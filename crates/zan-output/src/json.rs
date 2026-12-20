@@ -1,0 +1,123 @@
+//! The `--json` event stream.
+//!
+//! Each event is one JSON object on one line. Each event has the fields
+//! `zan` (the schema version), `type` and `t` (milliseconds since the
+//! process started).
+
+use serde_json::{Map, Value};
+use std::io::{self, Write};
+use zan_errors::Diagnostic;
+
+/// The version of the event schema.
+pub const SCHEMA_VERSION: u64 = 1;
+
+/// One event in the `--json` stream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    fields: Map<String, Value>,
+}
+
+impl Event {
+    /// Make an event with a type and a time in milliseconds.
+    pub fn new(kind: &str, t_ms: u64) -> Self {
+        let mut fields = Map::new();
+        fields.insert("zan".into(), Value::from(SCHEMA_VERSION));
+        fields.insert("type".into(), Value::from(kind));
+        fields.insert("t".into(), Value::from(t_ms));
+        Self { fields }
+    }
+
+    /// Add a field. A field with the name of an envelope field is ignored.
+    #[must_use]
+    pub fn field(mut self, name: &str, value: impl Into<Value>) -> Self {
+        if !matches!(name, "zan" | "type" | "t") {
+            self.fields.insert(name.into(), value.into());
+        }
+        self
+    }
+
+    /// Make an `error` or `warning` event from a diagnostic.
+    pub fn diagnostic(diagnostic: &Diagnostic, t_ms: u64) -> Self {
+        let event = Event::new(diagnostic.level().as_str(), t_ms)
+            .field("code", diagnostic.code().as_str())
+            .field("message", diagnostic.message())
+            .field("details", diagnostic.details().to_vec())
+            .field("causes", diagnostic.causes().to_vec())
+            .field("hints", diagnostic.hints().to_vec())
+            .field("url", diagnostic.code().url());
+        if diagnostic.level() == zan_errors::Level::Error {
+            event.field("exit_code", diagnostic.exit_status().code())
+        } else {
+            event
+        }
+    }
+
+    /// The event as one line of JSON, with no newline.
+    pub fn to_line(&self) -> String {
+        Value::Object(self.fields.clone()).to_string()
+    }
+
+    /// Write the event and a newline, then flush.
+    pub fn write_to(&self, mut w: impl Write) -> io::Result<()> {
+        serde_json::to_writer(&mut w, &self.fields)?;
+        w.write_all(b"\n")?;
+        w.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zan_errors::Code;
+
+    #[test]
+    fn envelope_comes_first() {
+        let line = Event::new("phase", 2)
+            .field("name", "plan")
+            .field("state", "begin")
+            .to_line();
+        assert_eq!(
+            line,
+            r#"{"zan":1,"type":"phase","t":2,"name":"plan","state":"begin"}"#
+        );
+    }
+
+    #[test]
+    fn envelope_fields_cannot_be_replaced() {
+        let line = Event::new("phase", 2).field("type", "other").to_line();
+        assert_eq!(line, r#"{"zan":1,"type":"phase","t":2}"#);
+    }
+
+    #[test]
+    fn error_event() {
+        let d = Diagnostic::new(Code::NoProject, "No project found")
+            .cause("no lakefile")
+            .hint("Run `zan new`");
+        let line = Event::diagnostic(&d, 5).to_line();
+        assert_eq!(
+            line,
+            r#"{"zan":1,"type":"error","t":5,"code":"Z0304","message":"No project found","details":[],"causes":["no lakefile"],"hints":["Run `zan new`"],"url":"https://zan.tamnd.com/docs/errors/Z0304","exit_code":1}"#
+        );
+    }
+
+    #[test]
+    fn warning_event_has_no_exit_code() {
+        let d = Diagnostic::new(Code::LinkFallback, "Using copies");
+        let line = Event::diagnostic(&d, 0).to_line();
+        assert!(line.contains(r#""type":"warning""#));
+        assert!(!line.contains("exit_code"));
+    }
+
+    #[test]
+    fn write_to_adds_a_newline() {
+        let mut buf = Vec::new();
+        Event::new("result", 9)
+            .field("ok", true)
+            .write_to(&mut buf)
+            .unwrap();
+        assert_eq!(
+            buf,
+            b"{\"zan\":1,\"type\":\"result\",\"t\":9,\"ok\":true}\n"
+        );
+    }
+}
