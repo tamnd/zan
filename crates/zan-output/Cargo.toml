@@ -1,0 +1,16 @@
+[package]
+name = "zan-output"
+description = "Output formatting, styles and the JSON event stream for zan."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+zan-errors.workspace = true
+
+[lints]
+workspace = true
