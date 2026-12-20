@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -14,7 +14,7 @@ authors = ["zan contributors"]
 reflink-copy = { version = "0.1.34", default-features = false }
 serde_json = { version = "1.0.140", default-features = false, features = ["std", "preserve_order"] }
 tempfile = "3.27.0"
-zan-errors = { path = "crates/zan-errors", version = "0.0.0" }
+zan-errors = { path = "crates/zan-errors", version = "0.0.1" }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
