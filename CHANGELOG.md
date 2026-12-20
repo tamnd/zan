@@ -10,6 +10,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan help <code>` shows the summary of an error code and the link to its page. `zan help <command>` shows the help of a command.
 - `zan generate-shell-completion` writes completion scripts for Bash, Elvish, Fish, PowerShell and Zsh.
 - `zan-fetch`: one-pass verification and extraction of `.tar.zst` archives. It computes the SHA-256 while it reads, checks the zstd magic and rejects HTML pages, limits the zstd window to 128 MiB, and reads the tar stream with a strict reader of its own. Each entry is checked against the extraction rules before it is written.
+- `zan-http`: one HTTP client for all requests, with rustls and HTTP/2. It retries transient failures with backoff and jitter, honours `Retry-After`, continues an interrupted body with `Range` and `If-Range`, detects stalls (under 1 KiB/s for 15 s), follows at most 5 redirects and only to HTTPS URLs, and fails at once with `Z0101` in offline mode. `ZAN_HTTP_TIMEOUT`, `ZAN_NATIVE_TLS` and `SSL_CERT_FILE` change its settings.
+- `zan_fetch::download` reads an archive from a URL through `zan-http` and downloads it one more time if the first copy fails verification.
 
 ## 0.0.1 - 2026-12-20
 

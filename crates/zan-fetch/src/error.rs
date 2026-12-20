@@ -25,6 +25,8 @@ pub enum LimitKind {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// The request failed.
+    Http(zan_http::Error),
     /// The download is an HTML page, not an archive.
     Html,
     /// The download does not start with the zstd magic.
@@ -84,6 +86,7 @@ impl Error {
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self {
+            Error::Http(e) => e.code(),
             Error::Html
             | Error::NotZstd { .. }
             | Error::Read(_)
@@ -113,6 +116,9 @@ impl Error {
 
     /// Make a diagnostic with the code, the message and the causes.
     pub fn to_diagnostic(&self) -> Diagnostic {
+        if let Error::Http(e) = self {
+            return e.to_diagnostic();
+        }
         let mut diagnostic = Diagnostic::new(self.code(), self.to_string());
         if let Some(source) = std::error::Error::source(self) {
             diagnostic = diagnostic.cause_chain(source);
@@ -130,6 +136,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Http(e) => e.fmt(f),
             Error::Html => {
                 f.write_str("received HTML instead of an archive; is a proxy intercepting?")
             }
@@ -176,8 +183,30 @@ impl std::error::Error for Error {
         match self {
             Error::Read(e) | Error::Io { source: e, .. } => Some(e),
             Error::Tar(e) => e.source(),
+            Error::Http(e) => e.source(),
             _ => None,
         }
+    }
+}
+
+impl Error {
+    /// Take out an HTTP error that came through a read. The body of a
+    /// response gives its errors as I/O errors, and the reader of the
+    /// archive keeps them in [`Error::Read`].
+    pub(crate) fn lift(self) -> Self {
+        match self {
+            Error::Read(io) => match zan_http::Error::from_io(io) {
+                Ok(http) => Error::Http(http),
+                Err(io) => Error::Read(io),
+            },
+            other => other,
+        }
+    }
+
+    /// Whether a second download can fix this error.
+    pub(crate) fn is_verification(&self) -> bool {
+        !matches!(self, Error::Http(_))
+            && matches!(self.code(), Code::VerifyFailed | Code::ChecksumMismatch)
     }
 }
 
