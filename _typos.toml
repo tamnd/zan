@@ -8,4 +8,4 @@ leanc = "leanc"
 ba = "ba"
 
 [files]
-extend-exclude = ["crates/*/tests/golden/**", "*.snap"]
+extend-exclude = ["crates/*/tests/golden/**", "crates/*/tests/fixtures/**", "*.snap"]

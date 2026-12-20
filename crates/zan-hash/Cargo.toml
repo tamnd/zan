@@ -1,0 +1,15 @@
+[package]
+name = "zan-hash"
+description = "Lake's MurmurHash64A trace hashes, ported to Rust."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -130,6 +130,13 @@ name = "zan-errors"
 version = "0.0.0"
 
 [[package]]
+name = "zan-hash"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "zan-output"
 version = "0.0.0"
 dependencies = [
