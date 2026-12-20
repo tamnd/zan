@@ -1,0 +1,57 @@
+# Contributing to zan
+
+Thank you for your help. This file tells you how to build zan, how to test it, and how to send a change.
+
+## Before you start
+
+- For a large change, open an issue first. Describe the problem and the change that you want to make.
+- Each pull request must do one thing. Keep it small.
+- Link the pull request to its issue and to the milestone tracking issue, if there is one.
+
+## Build and test
+
+You need the Rust toolchain in `rust-toolchain.toml`. rustup installs it for you.
+
+```console
+$ cargo build
+$ cargo test --workspace
+```
+
+We use cargo-nextest in CI. You can use it locally too:
+
+```console
+$ cargo nextest run --workspace
+```
+
+Before you push, run these checks:
+
+```console
+$ cargo fmt --all
+$ cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Some tests need a Lean toolchain or network access. These tests are ignored by default. Run them with `cargo test -- --ignored` on a machine that has Lean installed.
+
+## Snapshot tests
+
+We use insta for snapshot tests of command output. When the output changes on purpose, review the new snapshots with `cargo insta review` and commit them with your change.
+
+## Commit messages
+
+- Write the subject line in the imperative mood, for example "Add the toolchain name parser".
+- Keep the subject line under 72 characters.
+- In the body, tell why you made the change.
+
+## Pull requests
+
+- Use the pull request template.
+- Add one `type:` label and one or more `area:` labels.
+- CI must pass before a merge. We squash commits when we merge.
+
+## Writing rules
+
+All text in this repository uses simple technical English. Read [STYLE.md](STYLE.md). In short: use short sentences, use the active voice, and use one word for one meaning.
+
+## License
+
+By contributing, you agree that your contributions are dual licensed under the MIT license and the Apache License, Version 2.0.

@@ -1,0 +1,27 @@
+name: Bug report
+description: Tell us about a problem in zan.
+labels: ["type: bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Tell what you did, what you expected and what zan did.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Give the commands that show the problem.
+      render: console
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `zan doctor --report`
+      description: Paste the output. If the command does not exist in your version, give the output of `zan --version` and your operating system.
+      render: text
+    validations:
+      required: true

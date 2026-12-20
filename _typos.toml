@@ -1,0 +1,11 @@
+[default]
+extend-ignore-re = ["[0-9a-f]{16,}"]
+
+[default.extend-words]
+olean = "olean"
+ilean = "ilean"
+leanc = "leanc"
+ba = "ba"
+
+[files]
+extend-exclude = ["crates/*/tests/golden/**", "*.snap"]
