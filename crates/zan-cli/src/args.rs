@@ -1,0 +1,852 @@
+//! The clap definitions of all commands and options.
+//!
+//! This file is the one source for the help text, the CLI reference on the
+//! website and the shell completions. Keep the text in plain English: short
+//! sentences, one idea in each sentence, and the active voice.
+
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::value::{MemLimit, Mirror};
+
+/// An extremely fast Lean toolchain and package manager.
+#[derive(Debug, Parser)]
+#[command(
+    name = "zan",
+    version,
+    disable_help_subcommand = true,
+    subcommand_required = true,
+    arg_required_else_help = true,
+    max_term_width = 100
+)]
+pub struct Cli {
+    /// The command to run.
+    #[command(subcommand)]
+    pub command: Command,
+
+    /// The options for all commands.
+    #[command(flatten)]
+    pub global: GlobalArgs,
+}
+
+/// The value of `--color`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ColorArg {
+    /// Use colour when the output is a terminal.
+    Auto,
+    /// Always use colour.
+    Always,
+    /// Never use colour.
+    Never,
+}
+
+/// The value of `--link-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LinkModeArg {
+    /// Copy-on-write clones, with a fall back to hard links and then copies.
+    Clone,
+    /// Hard links, with a fall back to copies.
+    Hardlink,
+    /// Full copies.
+    Copy,
+    /// Symbolic links into the store. Use this for read-only and network stores.
+    Symlink,
+}
+
+/// The options for all commands. Each option also has an environment variable.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default, Args)]
+#[command(next_help_heading = "Global options")]
+pub struct GlobalArgs {
+    /// Write less output. Use `-qq` to write errors only.
+    #[arg(short, long, global = true, action = clap::ArgAction::Count, conflicts_with = "verbose")]
+    pub quiet: u8,
+
+    /// Write more output. Use `-vv` and `-vvv` for more detail.
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    pub verbose: u8,
+
+    /// Control the use of colour.
+    #[arg(long, global = true, value_name = "WHEN", env = "ZAN_COLOR")]
+    pub color: Option<ColorArg>,
+
+    /// Do not show progress bars.
+    #[arg(long, global = true, env = "ZAN_NO_PROGRESS")]
+    pub no_progress: bool,
+
+    /// Write one JSON event on each line of stdout.
+    #[arg(long, global = true, env = "ZAN_JSON")]
+    pub json: bool,
+
+    /// Do not use the network. Fail if the operation needs data that is not in the store.
+    #[arg(long, global = true, env = "ZAN_OFFLINE")]
+    pub offline: bool,
+
+    /// Fail if the manifest or `lean-toolchain` must change.
+    #[arg(long, global = true, env = "ZAN_LOCKED")]
+    pub locked: bool,
+
+    /// Use the manifest as it is. Do not check if it is current.
+    #[arg(long, global = true, env = "ZAN_FROZEN")]
+    pub frozen: bool,
+
+    /// Get cached indexes and remote metadata again.
+    #[arg(long, global = true, env = "ZAN_REFRESH")]
+    pub refresh: bool,
+
+    /// Run as if zan started in this directory.
+    #[arg(short = 'C', long, global = true, value_name = "DIR")]
+    pub directory: Option<PathBuf>,
+
+    /// Use the project in this directory.
+    #[arg(long, global = true, value_name = "DIR", env = "ZAN_PROJECT")]
+    pub project: Option<PathBuf>,
+
+    /// Use this toolchain for this command. `+<toolchain>` before the command does the same.
+    #[arg(long, global = true, value_name = "TOOLCHAIN", env = "ZAN_TOOLCHAIN")]
+    pub toolchain: Option<String>,
+
+    /// The location of the store.
+    #[arg(long, global = true, value_name = "DIR", env = "ZAN_CACHE_DIR")]
+    pub cache_dir: Option<PathBuf>,
+
+    /// How to put store files into projects.
+    #[arg(long, global = true, value_name = "MODE", env = "ZAN_LINK_MODE")]
+    pub link_mode: Option<LinkModeArg>,
+
+    /// The maximum number of parallel build jobs.
+    #[arg(short, long, global = true, value_name = "N", env = "ZAN_JOBS")]
+    pub jobs: Option<NonZeroUsize>,
+
+    /// The memory limit for build jobs and pools, for example `16GiB` or `80%`.
+    #[arg(long, global = true, value_name = "SIZE", env = "ZAN_MEM")]
+    pub mem: Option<MemLimit>,
+
+    /// Get data from a mirror first, for example `toolchains=https://mirror.example/lean`.
+    #[arg(
+        long,
+        global = true,
+        value_name = "NAME=URL",
+        env = "ZAN_MIRROR",
+        value_delimiter = ','
+    )]
+    pub mirror: Vec<Mirror>,
+
+    /// Use the TLS stack and the certificates of the operating system.
+    #[arg(long, global = true, env = "ZAN_NATIVE_TLS")]
+    pub native_tls: bool,
+
+    /// A file with more CA certificates, for example for a company proxy.
+    #[arg(long, global = true, value_name = "FILE", env = "ZAN_CA_BUNDLE")]
+    pub cert: Option<PathBuf>,
+
+    /// Windows only: do not check if certificates are revoked.
+    #[arg(long, global = true, env = "ZAN_TLS_NO_REVOCATION")]
+    pub no_revocation_check: bool,
+
+    /// Turn on all preview features.
+    #[arg(long, global = true, env = "ZAN_PREVIEW")]
+    pub preview: bool,
+
+    /// Turn on these preview features.
+    #[arg(long, global = true, value_name = "LIST", value_delimiter = ',')]
+    pub preview_features: Vec<String>,
+
+    /// Use this settings file and do not look for other settings files.
+    #[arg(long, global = true, value_name = "PATH", env = "ZAN_CONFIG_FILE")]
+    pub config_file: Option<PathBuf>,
+
+    /// Ignore all `zan.toml` files.
+    #[arg(long, global = true, env = "ZAN_NO_CONFIG")]
+    pub no_config: bool,
+
+    /// Evaluate `lakefile.lean` again, also when zan thinks that it is current.
+    #[arg(short = 'R', long, global = true)]
+    pub reconfigure: bool,
+
+    /// Write the settings and the source of each value, then stop.
+    #[arg(long, global = true)]
+    pub show_settings: bool,
+}
+
+/// All commands.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    // Projects
+    /// Create a new project.
+    New(NewArgs),
+    /// Make a directory a project.
+    Init(InitArgs),
+    /// Add dependencies to the lakefile and the manifest.
+    Add(AddArgs),
+    /// Remove dependencies.
+    Remove(PackagesArgs),
+    /// Update dependency pins within their requirements.
+    Update(UpdateArgs),
+    /// Move to a newer Mathlib and toolchain together, and show a report.
+    Upgrade(UpgradeArgs),
+    /// Make `.lake` agree with the manifest: sources, artifacts and toolchain.
+    Sync(SyncArgs),
+    /// Resolve the manifest again, and do not change `.lake`.
+    Lock,
+    /// Show the dependency tree.
+    Tree(TreeArgs),
+    /// Change the workspace.
+    #[command(subcommand)]
+    Workspace(WorkspaceCommand),
+    /// Change the lakefile.
+    #[command(subcommand)]
+    Lakefile(LakefileCommand),
+    /// Tell why a package or a module is in the graph.
+    Why(WhyArgs),
+    /// List dependencies that have newer versions.
+    Outdated,
+    /// Copy all sources, toolchains and artifacts that the project needs, for offline use.
+    Vendor(VendorArgs),
+    /// Write a single-file offline bundle, or load one.
+    Pack(PackArgs),
+    /// Write files for other build systems.
+    #[command(subcommand)]
+    Export(ExportCommand),
+    /// Tag a release and register it with Reservoir.
+    Publish,
+
+    // Building and running
+    /// Build targets: plan, then fetch, then build.
+    Build(BuildArgs),
+    /// Show what a build would do, and do not do it.
+    Plan(TargetsArgs),
+    /// Tell which input of a module is different from the last build.
+    WhyRebuild(WhyRebuildArgs),
+    /// Build the affected modules again when files change.
+    Watch(WatchArgs),
+    /// Build and run an executable.
+    #[command(visible_alias = "exe")]
+    Run(RunArgs),
+    /// Run the test drivers of the project.
+    Test(PassArgs),
+    /// Run the checkers of the toolchain.
+    Check,
+    /// Run `lake lint` and the configured linters.
+    Lint,
+    /// Format the sources with the formatter for the toolchain.
+    Fmt,
+    /// Write the Lean environment of the project, or run a command in it.
+    Env(EnvArgs),
+    /// Remove the build outputs of this project. Shared data stays.
+    Clean(CleanArgs),
+
+    // Toolchains
+    /// Install, list and remove toolchains.
+    #[command(subcommand)]
+    Toolchain(ToolchainCommand),
+
+    // Caches and the store
+    /// Download, upload and manage build artifacts.
+    #[command(subcommand)]
+    Cache(CacheCommand),
+    /// Remove toolchains and store objects that no project uses.
+    Gc(GcArgs),
+
+    // Tools and fleets
+    /// Run and install tools for the active toolchain.
+    #[command(subcommand)]
+    Tool(ToolCommand),
+    /// Run a pool of Lean workers with imports loaded.
+    Pool(PassArgs),
+    /// Run the Lean language server.
+    Serve(PassArgs),
+
+    // Self
+    /// Update, install or remove zan.
+    #[command(subcommand, name = "self")]
+    Zan(SelfCommand),
+    /// Find problems in the environment and show how to fix them.
+    Doctor(DoctorArgs),
+    /// Write a shell completion script to stdout.
+    GenerateShellCompletion(CompletionArgs),
+    /// Show help for a command, an error code or a topic.
+    Help(HelpArgs),
+}
+
+/// The template of a new project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Template {
+    /// A package with a library and an executable.
+    Std,
+    /// A library.
+    Lib,
+    /// An executable.
+    Exe,
+    /// A library that depends on Mathlib, with the Mathlib linters.
+    Math,
+    /// A library that depends on Mathlib, with fewer linters.
+    MathLax,
+}
+
+/// Arguments of `zan new`.
+#[derive(Debug, Args)]
+pub struct NewArgs {
+    /// The directory of the new project.
+    pub path: PathBuf,
+    /// The project template.
+    #[arg(long, value_enum)]
+    pub template: Option<Template>,
+    /// Add Mathlib as a dependency, at this revision if one is given.
+    #[arg(long, value_name = "REV", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    pub mathlib: Option<String>,
+    /// Write `lakefile.lean` and not `lakefile.toml`.
+    #[arg(long)]
+    pub lean: bool,
+}
+
+/// Arguments of `zan init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// The directory. The default is the current directory.
+    pub path: Option<PathBuf>,
+    /// The project template.
+    #[arg(long, value_enum)]
+    pub template: Option<Template>,
+    /// Write `lakefile.lean` and not `lakefile.toml`.
+    #[arg(long)]
+    pub lean: bool,
+}
+
+/// Arguments of `zan add`.
+#[derive(Debug, Args)]
+pub struct AddArgs {
+    /// The packages, with an optional requirement: `<pkg>@<req>`.
+    #[arg(required = true)]
+    pub packages: Vec<String>,
+    /// Get the package from this Git URL.
+    #[arg(long, value_name = "URL", conflicts_with = "path")]
+    pub git: Option<String>,
+    /// The Git revision.
+    #[arg(long, value_name = "REV")]
+    pub rev: Option<String>,
+    /// Use the package in this local directory.
+    #[arg(long, value_name = "DIR")]
+    pub path: Option<PathBuf>,
+    /// The Reservoir scope of the package.
+    #[arg(long, value_name = "SCOPE")]
+    pub scope: Option<String>,
+}
+
+/// A list of packages.
+#[derive(Debug, Args)]
+pub struct PackagesArgs {
+    /// The package names.
+    #[arg(required = true)]
+    pub packages: Vec<String>,
+}
+
+/// Arguments of `zan update`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// The packages to update. The default is all packages.
+    pub packages: Vec<String>,
+    /// Also update the toolchain.
+    #[arg(long)]
+    pub toolchain_update: bool,
+    /// Do not update the toolchain.
+    #[arg(long, conflicts_with = "toolchain_update")]
+    pub no_toolchain_update: bool,
+    /// Show the changes, and do not write them.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Give the same result as `lake update`.
+    #[arg(long)]
+    pub lake_compat: bool,
+}
+
+/// Arguments of `zan upgrade`.
+#[derive(Debug, Args)]
+pub struct UpgradeArgs {
+    /// The package to upgrade. The default is Mathlib.
+    pub package: Option<String>,
+    /// Upgrade to this tag or revision.
+    #[arg(long, value_name = "REV")]
+    pub to: Option<String>,
+    /// Show the changes, and do not write them.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Do not build after the upgrade.
+    #[arg(long)]
+    pub no_build: bool,
+}
+
+/// Arguments of `zan sync`.
+#[derive(Debug, Args)]
+pub struct SyncArgs {
+    /// Do not download build artifacts.
+    #[arg(long)]
+    pub no_artifacts: bool,
+    /// Do not install the toolchain.
+    #[arg(long = "no-toolchain")]
+    pub no_toolchain: bool,
+}
+
+/// Arguments of `zan tree`.
+#[derive(Debug, Args)]
+pub struct TreeArgs {
+    /// The maximum depth.
+    #[arg(long, value_name = "N")]
+    pub depth: Option<usize>,
+    /// Show the packages that depend on this package.
+    #[arg(long, value_name = "PKG")]
+    pub invert: Option<String>,
+    /// Show the toolchain of each package.
+    #[arg(long = "toolchains")]
+    pub show_toolchains: bool,
+}
+
+/// Subcommands of `zan workspace`.
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCommand {
+    /// Add a member package to the workspace.
+    Add {
+        /// The directory of the member package.
+        path: PathBuf,
+    },
+}
+
+/// Subcommands of `zan lakefile`.
+#[derive(Debug, Subcommand)]
+pub enum LakefileCommand {
+    /// Convert `lakefile.lean` to `lakefile.toml` if the conversion is possible.
+    Translate,
+}
+
+/// Arguments of `zan why`.
+#[derive(Debug, Args)]
+pub struct WhyArgs {
+    /// A package or a module name.
+    pub name: String,
+}
+
+/// Arguments of `zan vendor`.
+#[derive(Debug, Args)]
+pub struct VendorArgs {
+    /// The output directory.
+    pub dir: Option<PathBuf>,
+    /// Also copy the toolchain.
+    #[arg(long)]
+    pub with_toolchain: bool,
+    /// Also copy the build artifacts.
+    #[arg(long)]
+    pub artifacts: bool,
+}
+
+/// Arguments of `zan pack`.
+#[derive(Debug, Args)]
+pub struct PackArgs {
+    /// `import` loads a bundle. With no value, zan writes a bundle.
+    pub action: Option<String>,
+    /// The bundle file.
+    pub file: Option<PathBuf>,
+}
+
+/// Subcommands of `zan export`.
+#[derive(Debug, Subcommand)]
+pub enum ExportCommand {
+    /// Write Nix expressions for the resolved workspace.
+    Nix {
+        /// Check that the files are current, and do not write them.
+        #[arg(long)]
+        check: bool,
+    },
+}
+
+/// Arguments of `zan build`.
+#[derive(Debug, Args)]
+pub struct BuildArgs {
+    /// The targets. The default is the default targets of the workspace.
+    pub targets: Vec<String>,
+    /// Let zan compile dependencies that should come from the cache.
+    #[arg(long, value_name = "PKG", num_args = 0.., value_delimiter = ',', require_equals = true)]
+    pub allow_build: Option<Vec<String>>,
+    /// Continue after a module fails.
+    #[arg(long, conflicts_with = "fail_fast")]
+    pub keep_going: bool,
+    /// Stop at the first module that fails.
+    #[arg(long)]
+    pub fail_fast: bool,
+    /// Write a report of the time that each module took.
+    #[arg(long)]
+    pub timings: bool,
+}
+
+/// A list of targets.
+#[derive(Debug, Args)]
+pub struct TargetsArgs {
+    /// The targets.
+    pub targets: Vec<String>,
+}
+
+/// Arguments of `zan why-rebuild`.
+#[derive(Debug, Args)]
+pub struct WhyRebuildArgs {
+    /// The module name.
+    pub module: String,
+}
+
+/// Arguments of `zan watch`.
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// The targets.
+    pub targets: Vec<String>,
+    /// The time to wait after a change, in milliseconds.
+    #[arg(long, value_name = "MS")]
+    pub debounce: Option<u64>,
+}
+
+/// Arguments of `zan run`.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// The executable target.
+    pub exe: String,
+    /// The arguments for the executable.
+    #[arg(last = true)]
+    pub args: Vec<String>,
+}
+
+/// Arguments that go to another program with no change.
+#[derive(Debug, Args)]
+pub struct PassArgs {
+    /// The arguments.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
+}
+
+/// Arguments of `zan env`.
+#[derive(Debug, Args)]
+pub struct EnvArgs {
+    /// The command to run. With no command, zan writes the environment.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+/// Arguments of `zan clean`.
+#[derive(Debug, Args)]
+pub struct CleanArgs {
+    /// Show what zan would remove, and do not remove it.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Also remove the dependency trees in `.lake/packages`.
+    #[arg(long)]
+    pub deps: bool,
+}
+
+/// Subcommands of `zan toolchain`.
+#[derive(Debug, Subcommand)]
+pub enum ToolchainCommand {
+    /// Install toolchains.
+    Install {
+        /// The toolchain names, for example `stable` or `v4.21.0`.
+        #[arg(required = true)]
+        toolchains: Vec<String>,
+    },
+    /// List the installed and the available toolchains.
+    List,
+    /// Remove toolchains.
+    Uninstall {
+        /// The toolchain names.
+        #[arg(required = true)]
+        toolchains: Vec<String>,
+    },
+    /// Write `lean-toolchain` for this project.
+    Pin {
+        /// The toolchain name.
+        toolchain: String,
+        /// Set a directory override, as `elan override set` does.
+        #[arg(long = "override")]
+        set_override: bool,
+    },
+    /// Set the default toolchain.
+    Default {
+        /// The toolchain name.
+        toolchain: String,
+    },
+    /// Write the path of a program in the active toolchain.
+    Which {
+        /// The program name, for example `lean`.
+        tool: String,
+    },
+    /// Show the active toolchain and the reason for it.
+    Show,
+    /// Use the toolchains that elan installed, without a copy of the data.
+    ImportElan,
+    /// Keep a toolchain when `zan gc` runs.
+    Keep {
+        /// The toolchain name.
+        toolchain: String,
+        /// Remove the mark.
+        #[arg(long)]
+        unset: bool,
+    },
+}
+
+/// Subcommands of `zan cache`.
+#[derive(Debug, Subcommand)]
+pub enum CacheCommand {
+    /// Download build artifacts for the workspace.
+    Get(CacheGetArgs),
+    /// Upload artifacts to a configured Lake cache service.
+    Put,
+    /// Put artifacts in the staging directory for a later upload.
+    Stage,
+    /// Remove the staging directory.
+    Unstage,
+    /// Upload the staged artifacts.
+    PutStaged,
+    /// Remove cached artifacts.
+    Clean {
+        /// Remove the artifacts of these packages only.
+        packages: Vec<String>,
+    },
+    /// Remove data that no project uses.
+    Prune {
+        /// Keep only the data that a CI cache needs.
+        #[arg(long)]
+        ci: bool,
+    },
+    /// Write the path of the store.
+    Dir,
+    /// Show the disk use of the store and of each project.
+    Size,
+    /// Show hit rates, bytes saved and the slowest downloads.
+    Stats,
+    /// Hash the store objects again, and report or repair damage.
+    Verify,
+}
+
+/// Arguments of `zan cache get`.
+#[derive(Debug, Args)]
+pub struct CacheGetArgs {
+    /// Packages, files or modules. The default is the full workspace.
+    pub items: Vec<String>,
+    /// The name of the cache service.
+    #[arg(long, value_name = "NAME")]
+    pub service: Option<String>,
+    /// Get the artifacts for this revision.
+    #[arg(long, value_name = "REV")]
+    pub rev: Option<String>,
+    /// Use the Mathlib cache protocol.
+    #[arg(long, conflicts_with = "lake")]
+    pub mathlib: bool,
+    /// Use the Lake cache protocol.
+    #[arg(long)]
+    pub lake: bool,
+    /// Download again, also when the artifacts are in the store.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments of `zan gc`.
+#[derive(Debug, Args)]
+pub struct GcArgs {
+    /// Show what zan would remove, and do not remove it.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Keep data that a project used in the last N days.
+    #[arg(long, value_name = "N")]
+    pub keep_days: Option<u32>,
+}
+
+/// Subcommands of `zan tool`.
+#[derive(Debug, Subcommand)]
+pub enum ToolCommand {
+    /// Run a tool for the active toolchain.
+    Run {
+        /// The tool, for example `repl` or `owner/repo@rev`.
+        tool: String,
+        /// The arguments for the tool.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Install a tool for the active toolchain.
+    Install {
+        /// The tool.
+        tool: String,
+    },
+    /// List the installed tools.
+    List,
+}
+
+/// Subcommands of `zan self`.
+#[derive(Debug, Subcommand)]
+pub enum SelfCommand {
+    /// Update zan.
+    Update {
+        /// Install this version.
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Show what zan would do, and do not do it.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Install the proxies, or take over the `elan` name.
+    Install {
+        /// Take over the `elan` name after zan moves the state of elan.
+        #[arg(long)]
+        as_elan: bool,
+    },
+    /// Remove zan and its proxies.
+    Uninstall {
+        /// Also remove the store.
+        #[arg(long)]
+        purge: bool,
+    },
+}
+
+/// Arguments of `zan doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Do the slow checks too.
+    #[arg(long)]
+    pub deep: bool,
+    /// Check that the network hosts are reachable.
+    #[arg(long)]
+    pub network: bool,
+    /// Write a block with no private data for a bug report.
+    #[arg(long)]
+    pub report: bool,
+}
+
+/// The shells for `zan generate-shell-completion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Shell {
+    /// Bash.
+    Bash,
+    /// Elvish.
+    Elvish,
+    /// Fish.
+    Fish,
+    /// PowerShell.
+    Powershell,
+    /// Zsh.
+    Zsh,
+}
+
+/// Arguments of `zan generate-shell-completion`.
+#[derive(Debug, Args)]
+pub struct CompletionArgs {
+    /// The shell.
+    #[arg(value_enum)]
+    pub shell: Shell,
+}
+
+/// Arguments of `zan help`.
+#[derive(Debug, Args)]
+pub struct HelpArgs {
+    /// A command (for example `cache get`), an error code (for example `Z0201`) or a topic.
+    pub topic: Vec<String>,
+}
+
+impl Command {
+    /// The command path, for example `cache get`.
+    pub fn path(&self) -> String {
+        let (name, sub) = match self {
+            Self::New(_) => ("new", None),
+            Self::Init(_) => ("init", None),
+            Self::Add(_) => ("add", None),
+            Self::Remove(_) => ("remove", None),
+            Self::Update(_) => ("update", None),
+            Self::Upgrade(_) => ("upgrade", None),
+            Self::Sync(_) => ("sync", None),
+            Self::Lock => ("lock", None),
+            Self::Tree(_) => ("tree", None),
+            Self::Workspace(WorkspaceCommand::Add { .. }) => ("workspace", Some("add")),
+            Self::Lakefile(LakefileCommand::Translate) => ("lakefile", Some("translate")),
+            Self::Why(_) => ("why", None),
+            Self::Outdated => ("outdated", None),
+            Self::Vendor(_) => ("vendor", None),
+            Self::Pack(_) => ("pack", None),
+            Self::Export(ExportCommand::Nix { .. }) => ("export", Some("nix")),
+            Self::Publish => ("publish", None),
+            Self::Build(_) => ("build", None),
+            Self::Plan(_) => ("plan", None),
+            Self::WhyRebuild(_) => ("why-rebuild", None),
+            Self::Watch(_) => ("watch", None),
+            Self::Run(_) => ("run", None),
+            Self::Test(_) => ("test", None),
+            Self::Check => ("check", None),
+            Self::Lint => ("lint", None),
+            Self::Fmt => ("fmt", None),
+            Self::Env(_) => ("env", None),
+            Self::Clean(_) => ("clean", None),
+            Self::Toolchain(sub) => ("toolchain", Some(sub.name())),
+            Self::Cache(sub) => ("cache", Some(sub.name())),
+            Self::Gc(_) => ("gc", None),
+            Self::Tool(sub) => ("tool", Some(sub.name())),
+            Self::Pool(_) => ("pool", None),
+            Self::Serve(_) => ("serve", None),
+            Self::Zan(sub) => ("self", Some(sub.name())),
+            Self::Doctor(_) => ("doctor", None),
+            Self::GenerateShellCompletion(_) => ("generate-shell-completion", None),
+            Self::Help(_) => ("help", None),
+        };
+        match sub {
+            Some(sub) => format!("{name} {sub}"),
+            None => name.to_owned(),
+        }
+    }
+}
+
+impl ToolchainCommand {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Install { .. } => "install",
+            Self::List => "list",
+            Self::Uninstall { .. } => "uninstall",
+            Self::Pin { .. } => "pin",
+            Self::Default { .. } => "default",
+            Self::Which { .. } => "which",
+            Self::Show => "show",
+            Self::ImportElan => "import-elan",
+            Self::Keep { .. } => "keep",
+        }
+    }
+}
+
+impl CacheCommand {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Get(_) => "get",
+            Self::Put => "put",
+            Self::Stage => "stage",
+            Self::Unstage => "unstage",
+            Self::PutStaged => "put-staged",
+            Self::Clean { .. } => "clean",
+            Self::Prune { .. } => "prune",
+            Self::Dir => "dir",
+            Self::Size => "size",
+            Self::Stats => "stats",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+impl ToolCommand {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Run { .. } => "run",
+            Self::Install { .. } => "install",
+            Self::List => "list",
+        }
+    }
+}
+
+impl SelfCommand {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Update { .. } => "update",
+            Self::Install { .. } => "install",
+            Self::Uninstall { .. } => "uninstall",
+        }
+    }
+}

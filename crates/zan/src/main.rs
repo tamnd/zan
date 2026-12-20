@@ -1,22 +1,131 @@
 //! The `zan` binary.
+//!
+//! The binary selects its behaviour from the program name (`argv[0]`). Then
+//! it parses the arguments, reads the environment one time and runs the
+//! command.
 
-use std::io::Write;
+use std::ffi::OsString;
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
+use zan_cli::args::{Command, GlobalArgs};
+use zan_cli::{OverrideError, Personality};
+use zan_errors::Exit;
+use zan_output::{Environment, Event, Mode, Painter, Style};
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const PLAN_URL: &str = "https://github.com/tamnd/zan/issues/1";
 
 fn main() -> ExitCode {
-    let first = std::env::args().nth(1);
-    if let Some("--version" | "-V" | "version") = first.as_deref() {
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "zan {VERSION}");
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let argv0 = args.first().cloned().unwrap_or_default();
+    match Personality::from_argv0(&argv0) {
+        Personality::Zan => run_zan(args),
+        Personality::Zanx => run_zan(zan_cli::zanx_to_zan(args)),
+        Personality::Lake => not_a_proxy_yet("lake"),
+        Personality::Elan => not_a_proxy_yet("elan"),
+        Personality::Proxy(name) => not_a_proxy_yet(&name),
+    }
+}
+
+fn run_zan(mut args: Vec<OsString>) -> ExitCode {
+    // The fast path: no clap and no environment for `zan --version`.
+    if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
+        let _ = writeln!(io::stdout().lock(), "zan {VERSION}");
         return ExitCode::SUCCESS;
     }
-    let mut err = std::io::stderr().lock();
+
+    let toolchain = match zan_cli::take_toolchain_override(&mut args) {
+        Ok(toolchain) => toolchain,
+        Err(err) => {
+            let text = match err {
+                OverrideError::Empty => "`+` must have a toolchain name after it",
+                OverrideError::NotUtf8 => "the toolchain name after `+` is not valid UTF-8",
+            };
+            return usage_error(text);
+        }
+    };
+
+    let mut cli = match zan_cli::parse(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            let _ = err.print();
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
+        }
+    };
+    if toolchain.is_some() {
+        cli.global.toolchain = toolchain;
+    }
+
+    let out = Output::new(&cli.global);
+    match cli.command {
+        Command::GenerateShellCompletion(args) => {
+            let mut stdout = io::stdout().lock();
+            zan_cli::write_completions(args.shell, &mut stdout);
+            Exit::Success.into()
+        }
+        Command::Help(args) => match zan_cli::help_text(&args.topic) {
+            Ok(text) => {
+                let _ = io::stdout().lock().write_all(text.as_bytes());
+                Exit::Success.into()
+            }
+            Err(err) => out.error(&err.to_string(), Exit::Usage),
+        },
+        command => out.error(
+            &format!(
+                "`zan {}` is not available in zan {VERSION}. See {PLAN_URL} for the plan",
+                command.path()
+            ),
+            Exit::Failure,
+        ),
+    }
+}
+
+/// Writes errors in the output mode of the command.
+struct Output {
+    mode: Mode,
+    painter: Painter,
+}
+
+impl Output {
+    fn new(global: &GlobalArgs) -> Self {
+        let lookup = |name: &str| std::env::var_os(name);
+        let settings = global.output(lookup);
+        let env = Environment::from_lookup(lookup);
+        let color = settings.color.use_color(&env, io::stderr().is_terminal());
+        Self {
+            mode: settings.mode,
+            painter: Painter::new(color && settings.mode != Mode::Json),
+        }
+    }
+
+    fn error(&self, message: &str, exit: Exit) -> ExitCode {
+        if self.mode == Mode::Json {
+            let event = Event::new("error", 0)
+                .field("message", message)
+                .field("exit", exit.code());
+            let _ = event.write_to(io::stdout().lock());
+        } else {
+            let label = self.painter.paint(Style::Error, "error");
+            let text = self.painter.paint_code_spans(message);
+            let _ = writeln!(io::stderr().lock(), "{label}: {text}");
+        }
+        exit.into()
+    }
+}
+
+fn usage_error(message: &str) -> ExitCode {
+    let painter =
+        Painter::new(io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let label = painter.paint(Style::Error, "error");
+    let _ = writeln!(io::stderr().lock(), "{label}: {message}");
+    Exit::Usage.into()
+}
+
+fn not_a_proxy_yet(name: &str) -> ExitCode {
     let _ = writeln!(
-        err,
-        "zan {VERSION}: this is a development build with no commands yet."
+        io::stderr().lock(),
+        "error: zan {VERSION} cannot run `{name}` as a proxy yet. See {PLAN_URL} for the plan"
     );
-    let _ = writeln!(err, "See https://github.com/tamnd/zan for the plan.");
-    ExitCode::from(2)
+    Exit::Failure.into()
 }

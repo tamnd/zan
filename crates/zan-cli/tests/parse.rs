@@ -1,0 +1,173 @@
+use std::ffi::OsString;
+
+use zan_cli::args::{BuildArgs, CacheCommand, ColorArg, Command, LinkModeArg, NewArgs, Template};
+use zan_cli::value::MemLimit;
+use zan_output::{ColorChoice, Mode};
+
+fn parse(args: &[&str]) -> zan_cli::Cli {
+    let mut all = vec!["zan"];
+    all.extend_from_slice(args);
+    zan_cli::parse(all).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+}
+
+fn no_env(_: &str) -> Option<OsString> {
+    None
+}
+
+#[test]
+fn global_options_after_the_command() {
+    let cli = parse(&[
+        "build",
+        "Foo",
+        "--offline",
+        "-j",
+        "8",
+        "--link-mode",
+        "hardlink",
+        "--mem",
+        "80%",
+    ]);
+    assert!(cli.global.offline);
+    assert_eq!(cli.global.jobs.map(usize::from), Some(8));
+    assert_eq!(cli.global.link_mode, Some(LinkModeArg::Hardlink));
+    assert_eq!(cli.global.mem, Some(MemLimit::Percent(80)));
+    match cli.command {
+        Command::Build(BuildArgs {
+            targets,
+            allow_build,
+            ..
+        }) => {
+            assert_eq!(targets, ["Foo"]);
+            assert_eq!(allow_build, None);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn allow_build_with_and_without_packages() {
+    match parse(&["build", "--allow-build"]).command {
+        Command::Build(args) => assert_eq!(args.allow_build, Some(vec![])),
+        other => panic!("{other:?}"),
+    }
+    match parse(&["build", "--allow-build=batteries,aesop"]).command {
+        Command::Build(args) => assert_eq!(
+            args.allow_build,
+            Some(vec!["batteries".into(), "aesop".into()])
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn new_with_mathlib() {
+    match parse(&["new", "foo", "--template", "math-lax", "--mathlib"]).command {
+        Command::New(NewArgs {
+            path,
+            template,
+            mathlib,
+            lean,
+        }) => {
+            assert_eq!(path.to_str(), Some("foo"));
+            assert_eq!(template, Some(Template::MathLax));
+            assert_eq!(mathlib.as_deref(), Some(""));
+            assert!(!lean);
+        }
+        other => panic!("{other:?}"),
+    }
+    match parse(&["new", "--mathlib=v4.21.0", "foo"]).command {
+        Command::New(args) => assert_eq!(args.mathlib.as_deref(), Some("v4.21.0")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn command_paths() {
+    assert_eq!(
+        parse(&["cache", "get", "--mathlib"]).command.path(),
+        "cache get"
+    );
+    assert_eq!(parse(&["self", "update"]).command.path(), "self update");
+    assert_eq!(
+        parse(&["toolchain", "import-elan"]).command.path(),
+        "toolchain import-elan"
+    );
+    assert_eq!(parse(&["exe", "main", "--", "-x"]).command.path(), "run");
+    assert!(matches!(
+        parse(&["cache", "dir"]).command,
+        Command::Cache(CacheCommand::Dir)
+    ));
+}
+
+#[test]
+fn trailing_arguments_pass_through() {
+    match parse(&["env", "lean", "--run", "Main.lean"]).command {
+        Command::Env(args) => assert_eq!(args.command, ["lean", "--run", "Main.lean"]),
+        other => panic!("{other:?}"),
+    }
+    match parse(&["run", "main", "--", "--flag"]).command {
+        Command::Run(args) => assert_eq!(args.args, ["--flag"]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn usage_errors() {
+    for args in [
+        vec!["zan", "build", "--jobs", "0"],
+        vec!["zan", "build", "--mem", "lots"],
+        vec!["zan", "build", "--mirror", "nourl"],
+        vec!["zan", "build", "-q", "-v"],
+        vec!["zan", "toolchain", "install"],
+        vec!["zan", "cache", "get", "--mathlib", "--lake"],
+    ] {
+        let err = zan_cli::parse(&args).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "{args:?}");
+    }
+}
+
+#[test]
+fn output_settings() {
+    let s = parse(&["build"]).global.output(no_env);
+    assert_eq!(
+        (s.mode, s.color, s.progress),
+        (Mode::Normal, ColorChoice::Auto, true)
+    );
+
+    let s = parse(&["build", "-qq"]).global.output(no_env);
+    assert_eq!((s.mode, s.progress), (Mode::Silent, false));
+
+    let s = parse(&["build", "-vv", "--color", "never"])
+        .global
+        .output(no_env);
+    assert_eq!(
+        (s.mode, s.verbosity, s.color),
+        (Mode::Verbose, 2, ColorChoice::Never)
+    );
+
+    let s = parse(&["build", "--json", "-v"]).global.output(no_env);
+    assert_eq!((s.mode, s.progress), (Mode::Json, false));
+
+    let env = |name: &str| (name == "ZAN_QUIET").then(|| OsString::from("1"));
+    assert_eq!(parse(&["build"]).global.output(env).mode, Mode::Quiet);
+    assert_eq!(
+        parse(&["build", "-v"]).global.output(env).mode,
+        Mode::Verbose
+    );
+
+    assert_eq!(
+        parse(&["build", "--color", "always"]).global.color,
+        Some(ColorArg::Always)
+    );
+}
+
+#[test]
+fn help_text() {
+    let top = zan_cli::help_text(&[]).unwrap();
+    assert!(top.contains("Usage: zan"));
+    let get = zan_cli::help_text(&["cache".into(), "get".into()]).unwrap();
+    assert!(get.contains("Usage: zan cache get"), "{get}");
+    let code = zan_cli::help_text(&["z0507".into()]).unwrap();
+    assert!(code.starts_with("Z0507: "));
+    assert!(zan_cli::help_text(&["cache".into(), "nope".into()]).is_err());
+}

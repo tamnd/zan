@@ -4,6 +4,12 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `zan-cli`: the command tree and the global options from the CLI reference, the dispatch on the program name (`zan`, `zanx`, `lake`, `elan` and the toolchain proxies), and the `+toolchain` argument.
+- `zan help <code>` shows the summary of an error code and the link to its page. `zan help <command>` shows the help of a command.
+- `zan generate-shell-completion` writes completion scripts for Bash, Elvish, Fish, PowerShell and Zsh.
+
 ## 0.0.1 - 2026-12-20
 
 This is the first release. It contains the base crates for milestone v0.1.0. The `zan` binary only prints its version in this release. Do not use it yet.
