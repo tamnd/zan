@@ -9,6 +9,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan-cli`: the command tree and the global options from the CLI reference, the dispatch on the program name (`zan`, `zanx`, `lake`, `elan` and the toolchain proxies), and the `+toolchain` argument.
 - `zan help <code>` shows the summary of an error code and the link to its page. `zan help <command>` shows the help of a command.
 - `zan generate-shell-completion` writes completion scripts for Bash, Elvish, Fish, PowerShell and Zsh.
+- `zan-fetch`: one-pass verification and extraction of `.tar.zst` archives. It computes the SHA-256 while it reads, checks the zstd magic and rejects HTML pages, limits the zstd window to 128 MiB, and reads the tar stream with a strict reader of its own. Each entry is checked against the extraction rules before it is written.
 
 ## 0.0.1 - 2026-12-20
 

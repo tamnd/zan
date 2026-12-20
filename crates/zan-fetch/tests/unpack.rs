@@ -1,0 +1,277 @@
+//! Archives that zan must accept, and what it writes for them.
+
+mod common;
+
+use std::fs;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use common::{Entry, Tar, zstd};
+use zan_fetch::{Error, Expected, ExtractOptions, Limits, MIN_MTIME, Sha256};
+
+fn options() -> ExtractOptions {
+    ExtractOptions {
+        case_insensitive: false,
+        ..ExtractOptions::default()
+    }
+}
+
+fn sample() -> Vec<u8> {
+    let long = format!("lean-4.0.0-linux/lib/{}/deep.olean", "n".repeat(150));
+    Tar::new()
+        .dir("lean-4.0.0-linux/")
+        .dir("lean-4.0.0-linux/bin/")
+        .exe("lean-4.0.0-linux/bin/lean", b"#!/bin/sh\necho lean\n")
+        .file("lean-4.0.0-linux/LICENSE", b"license text")
+        .file("lean-4.0.0-linux/lib/lean/Init.olean", &[7u8; 5000])
+        .gnu_long(b'L', long.as_bytes())
+        .file("lean-4.0.0-linux/ignored-gnu-name", b"gnu")
+        .pax(&[
+            ("path", b"lean-4.0.0-linux/pax/name.txt"),
+            ("mtime", b"1600000000.25"),
+            ("uid", b"1000"),
+            ("SCHILY.xattr.user.x", b"y"),
+        ])
+        .file("lean-4.0.0-linux/ignored-pax-name", b"pax")
+        .entry(Entry {
+            mtime: 0,
+            ..Entry::file("lean-4.0.0-linux/old", b"old")
+        })
+        .entry(Entry {
+            mtime: 99_999_999_999,
+            ..Entry::file("lean-4.0.0-linux/future", b"future")
+        })
+        .entry(Entry {
+            prefix: b"lean-4.0.0-linux/prefix".to_vec(),
+            ..Entry::file("name", b"prefixed")
+        })
+        .finish()
+}
+
+#[test]
+fn unpack_writes_the_tree() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    let archive = zstd(&sample());
+    let expected = Expected {
+        sha256: Some(Sha256::of(&archive)),
+        size: Some(archive.len() as u64),
+    };
+    let now = SystemTime::now();
+    let options = ExtractOptions { now, ..options() };
+    let unpacked = zan_fetch::unpack(&archive[..], &dest, &expected, &options).unwrap();
+
+    assert_eq!(unpacked.sha256, Sha256::of(&archive));
+    assert_eq!(unpacked.size, archive.len() as u64);
+    let s = &unpacked.summary;
+    assert_eq!(s.top.as_deref(), Some("lean-4.0.0-linux"));
+    assert_eq!((s.entries, s.files, s.dirs, s.symlinks), (10, 8, 1, 0));
+
+    assert_eq!(
+        fs::read(dest.join("bin/lean")).unwrap(),
+        b"#!/bin/sh\necho lean\n"
+    );
+    assert_eq!(
+        fs::read(dest.join("lib/lean/Init.olean")).unwrap(),
+        vec![7u8; 5000]
+    );
+    let long = dest.join("lib").join("n".repeat(150)).join("deep.olean");
+    assert_eq!(fs::read(long).unwrap(), b"gnu");
+    assert_eq!(fs::read(dest.join("pax/name.txt")).unwrap(), b"pax");
+    assert_eq!(fs::read(dest.join("prefix/name")).unwrap(), b"prefixed");
+    assert!(!dest.join("ignored-gnu-name").exists());
+    assert!(!dest.join("ignored-pax-name").exists());
+    assert!(!dest.join("lean-4.0.0-linux").exists());
+
+    let mtime = |p: &str| fs::metadata(dest.join(p)).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime("LICENSE"),
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    );
+    assert_eq!(
+        mtime("pax/name.txt"),
+        UNIX_EPOCH + Duration::from_secs(1_600_000_000)
+    );
+    assert_eq!(mtime("old"), UNIX_EPOCH + Duration::from_secs(MIN_MTIME));
+    let future = mtime("future").duration_since(now).unwrap();
+    assert!(future <= Duration::from_hours(24), "{future:?}");
+
+    for file in ["bin/lean", "LICENSE"] {
+        assert!(
+            fs::metadata(dest.join(file))
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "{file}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &str| fs::metadata(dest.join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("bin/lean"), 0o555);
+        assert_eq!(mode("LICENSE"), 0o444);
+    }
+}
+
+#[test]
+fn writable_when_asked() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    let options = ExtractOptions {
+        read_only: false,
+        ..options()
+    };
+    zan_fetch::extract(&sample()[..], &dest, &options).unwrap();
+    assert!(
+        !fs::metadata(dest.join("LICENSE"))
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_inside_the_root() {
+    let tar = Tar::new()
+        .dir("t/")
+        .file("t/lib2/libfoo.so.1", b"so")
+        .symlink("t/lib/libfoo.so", "../lib2/libfoo.so.1")
+        .symlink("t/lib/up", "..")
+        .symlink("t/lib/chain", "up/lib2")
+        .symlink("t/dangling", "missing/file")
+        .finish();
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    let summary = zan_fetch::extract(&tar[..], &dest, &options()).unwrap();
+    assert_eq!(summary.symlinks, 4);
+    assert_eq!(
+        fs::read_link(dest.join("lib/libfoo.so")).unwrap().to_str(),
+        Some("../lib2/libfoo.so.1")
+    );
+    assert_eq!(fs::read(dest.join("lib/libfoo.so")).unwrap(), b"so");
+    assert_eq!(fs::read(dest.join("lib/chain/libfoo.so.1")).unwrap(), b"so");
+    assert!(
+        fs::symlink_metadata(dest.join("dangling"))
+            .unwrap()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn pax_path_wins_over_gnu_name() {
+    let tar = Tar::new()
+        .dir("t/")
+        .gnu_long(b'L', b"t/../gnu")
+        .pax(&[("path", b"t/pax")])
+        .file("t/ustar", b"x")
+        .finish();
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    zan_fetch::extract(&tar[..], &dest, &options()).unwrap();
+    assert!(dest.join("pax").is_file());
+}
+
+#[test]
+fn global_pax_header_is_ignored() {
+    let tar = Tar::new()
+        .pax_raw(b'g', common::pax_record("path", b"/etc/passwd"))
+        .dir("t/")
+        .file("t/a", b"x")
+        .finish();
+    let root = tempfile::tempdir().unwrap();
+    zan_fetch::extract(&tar[..], &root.path().join("dest"), &options()).unwrap();
+}
+
+#[test]
+fn gnu_magic_and_top_without_entry() {
+    let tar = Tar::new()
+        .entry(Entry {
+            magic: common::Magic::Gnu,
+            ..Entry::file("t/a", b"x")
+        })
+        .file("t/b/c", b"y")
+        .finish();
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    let summary = zan_fetch::extract(&tar[..], &dest, &options()).unwrap();
+    assert_eq!(summary.top.as_deref(), Some("t"));
+    assert_eq!(fs::read(dest.join("b/c")).unwrap(), b"y");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn case_variants_on_a_case_sensitive_system() {
+    let tar = Tar::new()
+        .dir("t/")
+        .file("t/Readme", b"1")
+        .file("t/README", b"2")
+        .finish();
+    let root = tempfile::tempdir().unwrap();
+    zan_fetch::extract(&tar[..], &root.path().join("dest"), &options()).unwrap();
+}
+
+#[test]
+fn large_file_and_multiple_frames() {
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let tar = Tar::new().dir("t/").file("t/big", &big).finish();
+    let (first, second) = tar.split_at(tar.len() / 2);
+    let mut archive = zstd(first);
+    archive.extend_from_slice(&zstd(second));
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    let options = ExtractOptions {
+        limits: Limits::exact(2, big.len() as u64),
+        ..options()
+    };
+    let unpacked = zan_fetch::unpack(&archive[..], &dest, &Expected::default(), &options).unwrap();
+    assert_eq!(unpacked.summary.unpacked_size, big.len() as u64);
+    assert_eq!(fs::read(dest.join("big")).unwrap(), big);
+}
+
+#[test]
+fn reads_in_small_pieces() {
+    struct Trickle<'a>(&'a [u8]);
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.0.len()).min(7);
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+    let archive = zstd(&sample());
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    zan_fetch::unpack(Trickle(&archive), &dest, &Expected::default(), &options()).unwrap();
+    assert_eq!(fs::read(dest.join("LICENSE")).unwrap(), b"license text");
+}
+
+#[test]
+fn existing_destination() {
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    fs::create_dir(&dest).unwrap();
+    zan_fetch::extract(&sample()[..], &dest, &options()).unwrap();
+
+    let busy = root.path().join("busy");
+    fs::create_dir(&busy).unwrap();
+    fs::write(busy.join("keep"), b"keep").unwrap();
+    let error = zan_fetch::unpack(
+        &zstd(&sample())[..],
+        &busy,
+        &Expected::default(),
+        &options(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::DestNotEmpty(_)), "{error:?}");
+    assert_eq!(fs::read(busy.join("keep")).unwrap(), b"keep");
+}
+
+#[test]
+fn limits_from_archive_size() {
+    let limits = Limits::for_archive(1 << 30);
+    assert_eq!(limits.max_unpacked_size, 16 << 30);
+    assert_eq!(limits.max_entry_size, Limits::DEFAULT_ENTRY_SIZE);
+    assert_eq!(Limits::for_archive(10).max_entries, 65_536);
+}
