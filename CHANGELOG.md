@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.2 - 2026-12-21
+
+This release adds the command tree and the download path for milestone v0.1.0. The `zan` binary parses all commands and options, and it shows help, error code pages and shell completions. The other commands are not available yet, and they exit with status 1.
+
 ### Added
 
 - `zan-cli`: the command tree and the global options from the CLI reference, the dispatch on the program name (`zan`, `zanx`, `lake`, `elan` and the toolchain proxies), and the `+toolchain` argument.
