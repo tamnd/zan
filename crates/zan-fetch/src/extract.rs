@@ -215,6 +215,10 @@ pub(crate) fn extract_into<R: Read>(
 
 #[derive(Debug, Clone, Copy)]
 struct Mode {
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "Windows has no execute bit in the file mode")
+    )]
     exec: bool,
     read_only: bool,
 }
