@@ -46,10 +46,10 @@ fn no_arguments_is_a_usage_error() {
 
 #[test]
 fn unknown_command_is_a_usage_error() {
-    let out = zan(&["biuld"]);
+    let out = zan(&["toolchains"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        text(&out.stderr).contains("build"),
+        text(&out.stderr).contains("'toolchain'"),
         "a suggestion: {}",
         text(&out.stderr)
     );
