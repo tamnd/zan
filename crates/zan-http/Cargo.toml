@@ -1,0 +1,20 @@
+[package]
+name = "zan-http"
+description = "The HTTP client of zan: retries, resume, stall checks and strict redirects."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+tokio.workspace = true
+webpki-root-certs.workspace = true
+zan-errors.workspace = true
+
+[lints]
+workspace = true

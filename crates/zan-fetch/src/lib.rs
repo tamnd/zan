@@ -9,6 +9,10 @@
 //!
 //! The archive is never stored on disk as a whole. Nothing is written
 //! outside the destination directory.
+//!
+//! [`download`] does the same for a URL. It reads the body of the response
+//! through `zan-http`, which retries and resumes, and it downloads the
+//! archive one more time if the first copy fails verification.
 
 mod error;
 mod extract;
@@ -45,6 +49,33 @@ pub struct Unpacked {
     pub sha256: Sha256,
     /// The size of the compressed archive in bytes.
     pub size: u64,
+}
+
+/// Download a `.tar.zst` archive, verify it and extract it into `dest`.
+///
+/// The expected size is also the limit for the body of the response. If
+/// the archive fails verification, for example because a byte changed on
+/// the way, zan downloads it one more time. A second failure is an error.
+/// HTTP errors are not retried here, because the client retried them.
+pub fn download(
+    client: &zan_http::Client,
+    url: &str,
+    dest: &Path,
+    expected: &Expected,
+    options: &ExtractOptions,
+) -> Result<Unpacked, Error> {
+    let once = || {
+        let body = client
+            .get(url)
+            .limit(expected.size)
+            .send()
+            .map_err(Error::Http)?;
+        unpack(body, dest, expected, options).map_err(Error::lift)
+    };
+    match once() {
+        Err(e) if e.is_verification() => once(),
+        result => result,
+    }
 }
 
 /// Verify and extract a `.tar.zst` stream into `dest`.

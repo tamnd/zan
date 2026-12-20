@@ -1,0 +1,498 @@
+//! The body of a response, as a blocking reader that retries.
+
+use std::fmt;
+use std::io::{self, Read};
+use std::time::Instant;
+
+use bytes::Bytes;
+use reqwest::header::{
+    CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE,
+};
+use reqwest::{Response, Url};
+
+use crate::config::Config;
+use crate::error::{Error, ErrorKind};
+use crate::retry::{self, Failure};
+use crate::{Client, Permits};
+
+/// How much of a body zan has received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    /// The bytes received.
+    pub received: u64,
+    /// The size of the body, if the server gave it.
+    pub total: Option<u64>,
+    /// The body is complete.
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Open,
+    Done,
+    Failed,
+}
+
+/// The body of a response. It implements [`Read`].
+///
+/// If the connection fails in the middle of the body, the body sends the
+/// request again with `Range: bytes=N-` and continues. If the first
+/// response had an `ETag` or a `Last-Modified` header, the new request also
+/// has `If-Range`. Then a `200` instead of a `206` means that the file
+/// changed, and the read fails with [`ErrorKind::Changed`]. Without a
+/// validator, the body skips the first `N` bytes of a `200`.
+///
+/// A read error holds an [`Error`]. Use [`Error::from_io`] to get it back.
+pub struct Body<'c> {
+    client: &'c Client,
+    url: Url,
+    shown: String,
+    headers: HeaderMap,
+    limit: Option<u64>,
+    response: Option<Response>,
+    chunk: Bytes,
+    received: u64,
+    total: Option<u64>,
+    validator: Option<HeaderValue>,
+    skip: u64,
+    attempts: u32,
+    failures: u32,
+    pace: Pace,
+    progress: Option<Box<dyn FnMut(Progress) + 'c>>,
+    reported: Option<Instant>,
+    state: State,
+    permits: Option<Permits>,
+}
+
+impl fmt::Debug for Body<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Body")
+            .field("url", &self.shown)
+            .field("received", &self.received)
+            .field("total", &self.total)
+            .field("attempts", &self.attempts)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'c> Body<'c> {
+    pub(crate) fn new(
+        client: &'c Client,
+        url: Url,
+        shown: String,
+        headers: HeaderMap,
+        limit: Option<u64>,
+    ) -> Self {
+        Self {
+            client,
+            url,
+            shown,
+            headers,
+            limit,
+            response: None,
+            chunk: Bytes::new(),
+            received: 0,
+            total: None,
+            validator: None,
+            skip: 0,
+            attempts: 0,
+            failures: 0,
+            pace: Pace::new(Instant::now()),
+            progress: None,
+            reported: None,
+            state: State::Open,
+            permits: None,
+        }
+    }
+
+    /// Call `callback` while the body is read. The calls are at least
+    /// [`Config::progress_interval`] apart. The last call has `done` set.
+    #[must_use]
+    pub fn on_progress(mut self, callback: impl FnMut(Progress) + 'c) -> Self {
+        self.progress = Some(Box::new(callback));
+        self
+    }
+
+    /// The size of the body, if the server gave it.
+    pub fn total(&self) -> Option<u64> {
+        self.total
+    }
+
+    /// The bytes received so far.
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    /// The number of requests sent so far.
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// The URL, without credentials and without the query.
+    pub fn url(&self) -> &str {
+        &self.shown
+    }
+
+    pub(crate) async fn open(&mut self) -> Result<(), Error> {
+        let host = self.url.host_str().unwrap_or_default().to_owned();
+        self.permits = Some(self.client.permits(&host).await);
+        self.connect().await
+    }
+
+    /// Send requests until one gives a response that zan can use.
+    async fn connect(&mut self) -> Result<(), Error> {
+        loop {
+            let failure = match self.request().await {
+                Ok(response) => match self.accept(response) {
+                    Ok(()) => return Ok(()),
+                    Err(failure) => failure,
+                },
+                Err(failure) => failure,
+            };
+            self.fail(failure).await?;
+        }
+    }
+
+    async fn request(&mut self) -> Result<Response, Failure> {
+        let mut request = self
+            .client
+            .http
+            .get(self.url.clone())
+            .headers(self.headers.clone());
+        if self.received > 0 {
+            request = request.header(RANGE, format!("bytes={}-", self.received));
+            if let Some(validator) = &self.validator {
+                request = request.header(IF_RANGE, validator.clone());
+            }
+        }
+        self.attempts += 1;
+        request.send().await.map_err(Failure::from_reqwest)
+    }
+
+    fn accept(&mut self, response: Response) -> Result<(), Failure> {
+        let status = response.status().as_u16();
+        let length = response.content_length();
+        match status {
+            200 => {
+                if self.received == 0 {
+                    self.validator = validator(response.headers());
+                } else if self.validator.is_some() {
+                    return Err(Failure::new(ErrorKind::Changed));
+                } else {
+                    self.skip = self.received;
+                }
+                self.total = length;
+            }
+            206 if self.received > 0 => {
+                let (start, total) =
+                    content_range(response.headers()).ok_or(Failure::new(ErrorKind::BadRange))?;
+                if start != self.received {
+                    return Err(Failure::new(ErrorKind::BadRange));
+                }
+                self.total = total.or_else(|| length.map(|n| start + n));
+            }
+            _ => return Err(Failure::from_status(status, response.headers())),
+        }
+        if let (Some(limit), Some(total)) = (self.limit, self.total)
+            && total > limit
+        {
+            return Err(Failure::new(ErrorKind::TooLarge(limit)));
+        }
+        self.pace = Pace::new(Instant::now());
+        self.response = Some(response);
+        Ok(())
+    }
+
+    /// Record a failed attempt. Wait before the next attempt, or give the
+    /// error if zan must stop.
+    async fn fail(&mut self, failure: Failure) -> Result<(), Error> {
+        self.response = None;
+        self.failures += 1;
+        let config = &self.client.config;
+        let wait = if failure.kind.is_transient() && self.failures < config.attempts {
+            retry::delay(config, self.failures, failure.retry_after)
+        } else {
+            None
+        };
+        match wait {
+            Some(wait) => {
+                tokio::time::sleep(wait).await;
+                Ok(())
+            }
+            None => Err(self.error(failure)),
+        }
+    }
+
+    fn error(&self, failure: Failure) -> Error {
+        let error = Error::new(failure.kind, self.shown.clone()).with_attempts(self.attempts);
+        match failure.source {
+            Some(source) => error.with_source(source),
+            None => error,
+        }
+    }
+
+    /// The next part of the body, or `None` at the end.
+    async fn next(&mut self) -> Result<Option<Bytes>, Error> {
+        let client = self.client;
+        loop {
+            let Some(response) = self.response.as_mut() else {
+                self.connect().await?;
+                continue;
+            };
+            let failure = match read(response, &mut self.pace, &client.config).await {
+                Ok(Some(mut bytes)) => {
+                    if self.skip > 0 {
+                        let n = usize::try_from(self.skip)
+                            .unwrap_or(usize::MAX)
+                            .min(bytes.len());
+                        drop(bytes.split_to(n));
+                        self.skip -= n as u64;
+                        if bytes.is_empty() {
+                            continue;
+                        }
+                    }
+                    let len = bytes.len() as u64;
+                    if let Some(limit) = self.limit
+                        && self.received + len > limit
+                    {
+                        return Err(self.error(Failure::new(ErrorKind::TooLarge(limit))));
+                    }
+                    self.received += len;
+                    self.failures = 0;
+                    return Ok(Some(bytes));
+                }
+                Ok(None) if self.skip > 0 => {
+                    return Err(self.error(Failure::new(ErrorKind::Changed)));
+                }
+                Ok(None) => match self.total {
+                    Some(total) if self.received < total => Failure::new(ErrorKind::Truncated),
+                    _ => {
+                        self.response = None;
+                        return Ok(None);
+                    }
+                },
+                Err(failure) => failure,
+            };
+            self.fail(failure).await?;
+        }
+    }
+
+    fn report(&mut self, done: bool) {
+        let Some(callback) = self.progress.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let interval = self.client.config.progress_interval;
+        if !done
+            && self
+                .reported
+                .is_some_and(|t| now.duration_since(t) < interval)
+        {
+            return;
+        }
+        self.reported = Some(now);
+        callback(Progress {
+            received: self.received,
+            total: self.total,
+            done,
+        });
+    }
+}
+
+impl Read for Body<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.chunk.is_empty() {
+            match self.state {
+                State::Open => {}
+                State::Done => return Ok(0),
+                State::Failed => return Err(io::Error::other("the download failed before")),
+            }
+            let client = self.client;
+            match client.runtime.block_on(self.next()) {
+                Ok(Some(bytes)) => {
+                    self.chunk = bytes;
+                    self.report(false);
+                }
+                Ok(None) => {
+                    self.state = State::Done;
+                    self.permits = None;
+                    self.report(true);
+                }
+                Err(e) => {
+                    self.state = State::Failed;
+                    self.permits = None;
+                    return Err(e.into_io());
+                }
+            }
+        }
+        let n = buf.len().min(self.chunk.len());
+        buf[..n].copy_from_slice(&self.chunk.split_to(n));
+        Ok(n)
+    }
+}
+
+/// Wait for the next part of the body, with the read timeout and the stall
+/// check.
+async fn read(
+    response: &mut Response,
+    pace: &mut Pace,
+    config: &Config,
+) -> Result<Option<Bytes>, Failure> {
+    loop {
+        let deadline = tokio::time::Instant::from_std(pace.deadline(config));
+        match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => {
+                let now = Instant::now();
+                pace.data(now, bytes.len());
+                if pace.stalled(now, config) {
+                    return Err(Failure::new(ErrorKind::Stall));
+                }
+                return Ok(Some(bytes));
+            }
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(e)) => return Err(Failure::from_reqwest(e)),
+            Err(_) => {
+                let now = Instant::now();
+                if now >= pace.last + config.read_timeout {
+                    return Err(Failure::new(ErrorKind::Timeout));
+                }
+                if pace.stalled(now, config) {
+                    return Err(Failure::new(ErrorKind::Stall));
+                }
+            }
+        }
+    }
+}
+
+/// The data of one response over time, for the read timeout and the stall
+/// check.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    last: Instant,
+    window_start: Instant,
+    window_bytes: u64,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            window_start: now,
+            window_bytes: 0,
+        }
+    }
+
+    fn data(&mut self, now: Instant, len: usize) {
+        self.last = now;
+        self.window_bytes += len as u64;
+    }
+
+    fn deadline(&self, config: &Config) -> Instant {
+        (self.last + config.read_timeout).min(self.window_start + config.stall_window)
+    }
+
+    /// At the end of a window, tell if the window had too little data and
+    /// start a new window.
+    fn stalled(&mut self, now: Instant, config: &Config) -> bool {
+        if now.duration_since(self.window_start) < config.stall_window {
+            return false;
+        }
+        let need = u128::from(config.stall_rate) * config.stall_window.as_millis() / 1000;
+        let stalled = u128::from(self.window_bytes) < need;
+        self.window_start = now;
+        self.window_bytes = 0;
+        stalled
+    }
+}
+
+/// The value for `If-Range`: a strong `ETag`, else `Last-Modified`.
+fn validator(headers: &HeaderMap) -> Option<HeaderValue> {
+    if let Some(etag) = headers.get(ETAG)
+        && !etag.as_bytes().starts_with(b"W/")
+    {
+        return Some(etag.clone());
+    }
+    headers.get(LAST_MODIFIED).cloned()
+}
+
+/// Parse `Content-Range: bytes START-END/TOTAL`. Give the start and the
+/// total, which is `None` for `*`.
+fn content_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
+    let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        total => {
+            let total: u64 = total.parse().ok()?;
+            if end >= total {
+                return None;
+            }
+            Some(total)
+        }
+    };
+    Some((start, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn range(value: &str) -> Option<(u64, Option<u64>)> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_RANGE, HeaderValue::from_str(value).unwrap());
+        content_range(&headers)
+    }
+
+    #[test]
+    fn content_ranges() {
+        assert_eq!(range("bytes 500-999/1000"), Some((500, Some(1000))));
+        assert_eq!(range("bytes 0-0/1"), Some((0, Some(1))));
+        assert_eq!(range("bytes 5-9/*"), Some((5, None)));
+        assert_eq!(range("bytes 5-4/10"), None);
+        assert_eq!(range("bytes 5-10/10"), None);
+        assert_eq!(range("bytes */10"), None);
+        assert_eq!(range("items 0-1/2"), None);
+        assert_eq!(content_range(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn validators() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(validator(&headers), None);
+        headers.insert(LAST_MODIFIED, HeaderValue::from_static("Tue, 1 Dec 2026"));
+        headers.insert(ETAG, HeaderValue::from_static("W/\"weak\""));
+        assert_eq!(validator(&headers).unwrap(), "Tue, 1 Dec 2026");
+        headers.insert(ETAG, HeaderValue::from_static("\"strong\""));
+        assert_eq!(validator(&headers).unwrap(), "\"strong\"");
+    }
+
+    #[test]
+    fn pace() {
+        let config = Config {
+            stall_window: Duration::from_secs(10),
+            stall_rate: 100,
+            ..Config::default()
+        };
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        assert_eq!(pace.deadline(&config), start + Duration::from_secs(10));
+        pace.data(start + Duration::from_secs(1), 999);
+        assert!(!pace.stalled(start + Duration::from_secs(9), &config));
+        assert!(pace.stalled(start + Duration::from_secs(10), &config));
+        let next = start + Duration::from_secs(10);
+        pace.data(next, 1000);
+        assert!(!pace.stalled(next + Duration::from_secs(10), &config));
+    }
+}
