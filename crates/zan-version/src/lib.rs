@@ -1,0 +1,14 @@
+//! Lean release ordering and the elan toolchain name grammar.
+//!
+//! This crate does no I/O. [`LeanRelease`] parses and orders release tags.
+//! [`parse_name`] turns a toolchain name into its canonical form, as elan
+//! does.
+
+mod name;
+mod release;
+
+pub use name::{
+    Channel, DEFAULT_ORIGIN, Lookup, NameError, Remote, ToolchainName, dir_name, from_dir_name,
+    looks_like_path, match_grammar, parse_name,
+};
+pub use release::{Kind, LeanRelease, MAX_PRE, Pre};
