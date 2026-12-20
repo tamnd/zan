@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `zan-store`: the content-addressed store. Objects are in `objects-v1` and their names are BLAKE3 digests, with a `.x` suffix for executable files. Trees use the canonical text form and are in `trees-v1`. `adopt` changes an extracted directory into store objects with hard links, so the data is not copied a second time. `publish` moves a staging directory into place with one rename. `checkout` makes a project tree with the link mode from the `zan-fs` probe. The store refuses a layout version that is newer than the version it knows.
+
 ## 0.0.2 - 2026-12-21
 
 This release adds the command tree and the download path for milestone v0.1.0. The `zan` binary parses all commands and options, and it shows help, error code pages and shell completions. The other commands are not available yet, and they exit with status 1.

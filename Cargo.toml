@@ -11,6 +11,7 @@ repository = "https://github.com/tamnd/zan"
 authors = ["zan contributors"]
 
 [workspace.dependencies]
+blake3 = "1.8.9"
 bytes = "1.11.1"
 clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "suggestions", "wrap_help"] }
 clap_complete = "4.6.12"
@@ -25,6 +26,7 @@ unicode-normalization = "0.1.26"
 webpki-root-certs = "1.0.12"
 zan-cli = { path = "crates/zan-cli", version = "0.0.2" }
 zan-errors = { path = "crates/zan-errors", version = "0.0.2" }
+zan-fs = { path = "crates/zan-fs", version = "0.0.2" }
 zan-http = { path = "crates/zan-http", version = "0.0.2" }
 zan-output = { path = "crates/zan-output", version = "0.0.2" }
 zstd = { version = "0.14.5", default-features = false }
