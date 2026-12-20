@@ -1,0 +1,105 @@
+//! The command line of zan: the clap definitions of all commands and
+//! options, the dispatch on `argv[0]`, and the output settings.
+//!
+//! This crate and the `zan` binary are the only crates that read the process
+//! environment. They give typed settings to the library crates.
+
+pub mod args;
+pub mod dispatch;
+pub mod settings;
+pub mod value;
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::str::FromStr;
+
+use clap::{CommandFactory, FromArgMatches};
+use zan_errors::Code;
+
+pub use args::{Cli, Command, GlobalArgs};
+pub use dispatch::{OverrideError, Personality, take_toolchain_override, zanx_to_zan};
+pub use settings::OutputSettings;
+
+/// The clap command for zan, for help, completions and the CLI reference.
+pub fn command() -> clap::Command {
+    Cli::command()
+}
+
+/// Parses the arguments of the zan CLI. The first argument is the program name.
+pub fn parse<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut cmd = command();
+    let matches = cmd.try_get_matches_from_mut(args)?;
+    Cli::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))
+}
+
+/// Writes a completion script for `shell` to `out`.
+pub fn write_completions(shell: args::Shell, out: &mut dyn Write) {
+    use clap_complete::Shell as S;
+    let shell = match shell {
+        args::Shell::Bash => S::Bash,
+        args::Shell::Elvish => S::Elvish,
+        args::Shell::Fish => S::Fish,
+        args::Shell::Powershell => S::PowerShell,
+        args::Shell::Zsh => S::Zsh,
+    };
+    clap_complete::generate(shell, &mut command(), "zan", out);
+}
+
+/// An unknown topic for `zan help`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownTopic(pub String);
+
+impl std::fmt::Display for UnknownTopic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "there is no command, error code or topic `{}`", self.0)
+    }
+}
+
+impl std::error::Error for UnknownTopic {}
+
+/// The text for `zan help <topic>`.
+///
+/// With no topic, this is the help of zan. A command path (for example
+/// `cache get`) gives the help of that command. An error code (for example
+/// `Z0201`) gives its summary and the link to its page.
+pub fn help_text(topic: &[String]) -> Result<String, UnknownTopic> {
+    if let [one] = topic
+        && let Ok(code) = Code::from_str(one)
+    {
+        return Ok(format!(
+            "{code}: {}\n\nLevel: {}\nMore information: {}\n",
+            code.summary(),
+            code.level(),
+            code.url()
+        ));
+    }
+    let mut cmd = command();
+    cmd.build();
+    let mut current = &mut cmd;
+    for name in topic {
+        current = current
+            .find_subcommand_mut(name)
+            .ok_or_else(|| UnknownTopic(topic.join(" ")))?;
+    }
+    Ok(current.render_long_help().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clap_definitions_are_valid() {
+        fn check(cmd: &clap::Command) {
+            cmd.clone().debug_assert();
+            for sub in cmd.get_subcommands() {
+                check(sub);
+            }
+        }
+        let mut cmd = super::command();
+        cmd.build();
+        check(&cmd);
+    }
+}

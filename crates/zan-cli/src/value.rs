@@ -1,0 +1,113 @@
+//! Typed values for options.
+
+use std::fmt;
+use std::str::FromStr;
+
+/// The value of `--mem`: a size in bytes or a percentage of the available memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemLimit {
+    /// A size in bytes.
+    Bytes(u64),
+    /// A percentage of the available memory, from 1 to 100.
+    Percent(u8),
+}
+
+/// An option value that is not valid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidValue(String);
+
+impl fmt::Display for InvalidValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidValue {}
+
+impl FromStr for MemLimit {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        if let Some(n) = s.strip_suffix('%') {
+            return match n.trim().parse::<u8>() {
+                Ok(p @ 1..=100) => Ok(Self::Percent(p)),
+                _ => Err(InvalidValue(format!(
+                    "`{s}` is not a percentage from 1% to 100%"
+                ))),
+            };
+        }
+        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let (digits, unit) = s.split_at(split);
+        let bad = || {
+            InvalidValue(format!(
+                "`{s}` is not a size (use a number with a unit, for example 512MiB, 16GiB or 16G)"
+            ))
+        };
+        let n: u64 = digits.parse().map_err(|_| bad())?;
+        let shift = match unit.trim().to_ascii_lowercase().as_str() {
+            "" | "b" => 0,
+            "k" | "kb" | "kib" => 10,
+            "m" | "mb" | "mib" => 20,
+            "g" | "gb" | "gib" => 30,
+            "t" | "tb" | "tib" => 40,
+            _ => return Err(bad()),
+        };
+        n.checked_mul(1 << shift)
+            .map(Self::Bytes)
+            .ok_or_else(|| InvalidValue(format!("`{s}` is too large")))
+    }
+}
+
+/// The value of `--mirror`: a name and a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mirror {
+    /// What the mirror serves, for example `toolchains`.
+    pub name: String,
+    /// The base URL.
+    pub url: String,
+}
+
+impl FromStr for Mirror {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.split_once('=') {
+            Some((name, url)) if !name.is_empty() && !url.is_empty() => Ok(Self {
+                name: name.to_owned(),
+                url: url.to_owned(),
+            }),
+            _ => Err(InvalidValue(format!(
+                "`{s}` is not a mirror (use NAME=URL, for example toolchains=https://mirror.example/lean)"
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mem_sizes() {
+        assert_eq!("512MiB".parse(), Ok(MemLimit::Bytes(512 << 20)));
+        assert_eq!("16G".parse(), Ok(MemLimit::Bytes(16 << 30)));
+        assert_eq!("16 GiB".parse(), Ok(MemLimit::Bytes(16 << 30)));
+        assert_eq!("1024".parse(), Ok(MemLimit::Bytes(1024)));
+        assert_eq!("80%".parse(), Ok(MemLimit::Percent(80)));
+        assert!("0%".parse::<MemLimit>().is_err());
+        assert!("101%".parse::<MemLimit>().is_err());
+        assert!("16X".parse::<MemLimit>().is_err());
+        assert!("GiB".parse::<MemLimit>().is_err());
+        assert!("99999999999T".parse::<MemLimit>().is_err());
+    }
+
+    #[test]
+    fn mirrors() {
+        let m: Mirror = "toolchains=https://m.example/lean".parse().unwrap();
+        assert_eq!(m.name, "toolchains");
+        assert_eq!(m.url, "https://m.example/lean");
+        assert!("toolchains".parse::<Mirror>().is_err());
+        assert!("=https://x".parse::<Mirror>().is_err());
+    }
+}

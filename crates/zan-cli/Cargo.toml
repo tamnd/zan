@@ -1,0 +1,18 @@
+[package]
+name = "zan-cli"
+description = "The command line definitions for zan."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+zan-errors.workspace = true
+zan-output.workspace = true
+
+[lints]
+workspace = true

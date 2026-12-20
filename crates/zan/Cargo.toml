@@ -12,5 +12,13 @@ authors.workspace = true
 name = "zan"
 path = "src/main.rs"
 
+[dependencies]
+zan-cli.workspace = true
+zan-errors.workspace = true
+zan-output.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
