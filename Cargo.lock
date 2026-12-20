@@ -254,15 +254,15 @@ dependencies = [
 
 [[package]]
 name = "zan"
-version = "0.0.0"
+version = "0.0.1"
 
 [[package]]
 name = "zan-errors"
-version = "0.0.0"
+version = "0.0.1"
 
 [[package]]
 name = "zan-fs"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "reflink-copy",
  "tempfile",
@@ -270,14 +270,14 @@ dependencies = [
 
 [[package]]
 name = "zan-hash"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "zan-output"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "serde_json",
  "zan-errors",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "zan-version"
-version = "0.0.0"
+version = "0.0.1"
 
 [[package]]
 name = "zmij"

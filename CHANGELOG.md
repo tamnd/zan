@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.1 - 2026-12-20
+
+This is the first release. It contains the base crates for milestone v0.1.0. The `zan` binary only prints its version in this release. Do not use it yet.
+
 ### Added
 
 - `zan-errors`: the registry of error and warning codes (`Z0101` to `Z0903`), the `Diagnostic` type and the exit statuses.
