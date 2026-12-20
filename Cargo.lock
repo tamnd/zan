@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "zan"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "tempfile",
  "zan-cli",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "zan-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "clap",
  "clap_complete",
@@ -1723,11 +1723,11 @@ dependencies = [
 
 [[package]]
 name = "zan-errors"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "zan-fetch"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "sha2",
  "tempfile",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "zan-fs"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "reflink-copy",
  "tempfile",
@@ -1747,14 +1747,14 @@ dependencies = [
 
 [[package]]
 name = "zan-hash"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "zan-http"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bytes",
  "reqwest",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "zan-output"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde_json",
  "zan-errors",
@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "zan-version"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "zerofrom"
