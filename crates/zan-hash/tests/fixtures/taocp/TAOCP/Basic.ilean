@@ -1,0 +1,1 @@
+{"decls":{"TAOCP.version":[16,0,17,31,17,4,17,11]},"directImports":[["Mathlib.Init",false,false,false]],"module":"TAOCP.Basic","references":{"{\"c\":{\"m\":\"Init.Prelude\",\"n\":\"String\"}}":{"definition":null,"usages":[[17,14,17,20,"TAOCP.version"]]},"{\"c\":{\"m\":\"TAOCP.Basic\",\"n\":\"TAOCP.version\"}}":{"definition":[17,4,17,11],"usages":[]}},"version":5}

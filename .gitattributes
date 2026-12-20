@@ -1,0 +1,2 @@
+# Test fixtures are compared byte for byte. Do not change line endings.
+crates/*/tests/fixtures/** -text
