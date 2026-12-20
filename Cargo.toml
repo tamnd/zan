@@ -15,10 +15,13 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 clap_complete = "4.6.12"
 reflink-copy = { version = "0.1.34", default-features = false }
 serde_json = { version = "1.0.140", default-features = false, features = ["std", "preserve_order"] }
+sha2 = "0.11.3"
 tempfile = "3.27.0"
+unicode-normalization = "0.1.26"
 zan-cli = { path = "crates/zan-cli", version = "0.0.1" }
 zan-errors = { path = "crates/zan-errors", version = "0.0.1" }
 zan-output = { path = "crates/zan-output", version = "0.0.1" }
+zstd = { version = "0.14.5", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "warn"
