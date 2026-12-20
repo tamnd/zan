@@ -1,0 +1,234 @@
+//! Atomic writes: write to a temporary file in the same directory, sync it,
+//! then rename it into place.
+//!
+//! A reader sees the old file or the new file, never a part of the new file.
+//! If the process stops before the rename, the temporary file stays behind
+//! with a name that starts with `.` and ends with `.tmp`.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::error::{Context, Result};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes `data` to `path` atomically, with default options.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    let mut file = AtomicFile::create(path)?;
+    file.write_all(data).at("write", file.temp_path())?;
+    file.commit()
+}
+
+/// Options for an [`AtomicFile`].
+#[derive(Debug, Clone)]
+pub struct AtomicOptions {
+    mode: Option<u32>,
+    sync: bool,
+    sync_dir: bool,
+    staging: Option<PathBuf>,
+}
+
+impl Default for AtomicOptions {
+    fn default() -> Self {
+        Self {
+            mode: None,
+            sync: true,
+            sync_dir: true,
+            staging: None,
+        }
+    }
+}
+
+impl AtomicOptions {
+    /// Makes new options: sync the file, sync the directory, keep the default mode.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the Unix permission bits of the file before the rename. On other
+    /// platforms, a mode without a write bit makes the file read-only.
+    #[must_use]
+    pub fn mode(mut self, mode: u32) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Syncs the file data before the rename. The default is `true`.
+    #[must_use]
+    pub fn sync(mut self, sync: bool) -> Self {
+        self.sync = sync;
+        self
+    }
+
+    /// Syncs the parent directory after the rename. The default is `true`.
+    /// The store turns this off and syncs each directory once for a batch.
+    #[must_use]
+    pub fn sync_dir(mut self, sync_dir: bool) -> Self {
+        self.sync_dir = sync_dir;
+        self
+    }
+
+    /// Writes the temporary file in `dir` and not in the target directory.
+    /// `dir` must be on the same file system as the target.
+    #[must_use]
+    pub fn staging(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.staging = Some(dir.into());
+        self
+    }
+
+    /// Creates an [`AtomicFile`] for `path` with these options.
+    pub fn create(&self, path: &Path) -> Result<AtomicFile> {
+        AtomicFile::with_options(path, self.clone())
+    }
+}
+
+/// A file that appears at its path only when [`AtomicFile::commit`] is called.
+///
+/// If the value is dropped before the commit, the temporary file is removed.
+#[derive(Debug)]
+pub struct AtomicFile {
+    file: Option<File>,
+    temp: PathBuf,
+    target: PathBuf,
+    options: AtomicOptions,
+}
+
+impl AtomicFile {
+    /// Creates a temporary file next to `path`, with default options.
+    pub fn create(path: &Path) -> Result<Self> {
+        Self::with_options(path, AtomicOptions::default())
+    }
+
+    fn with_options(path: &Path, options: AtomicOptions) -> Result<Self> {
+        let dir = match &options.staging {
+            Some(dir) => dir.clone(),
+            None => parent(path).to_path_buf(),
+        };
+        let name = path
+            .file_name()
+            .map_or_else(|| "file".into(), |name| name.to_string_lossy().into_owned());
+        loop {
+            let temp = dir.join(temp_name(&name));
+            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => {
+                    return Ok(Self {
+                        file: Some(file),
+                        temp,
+                        target: path.to_path_buf(),
+                        options,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err).at("create", &temp),
+            }
+        }
+    }
+
+    /// The path of the temporary file.
+    pub fn temp_path(&self) -> &Path {
+        &self.temp
+    }
+
+    /// The path that the file gets at the commit.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// The open temporary file.
+    pub fn file(&self) -> &File {
+        self.file.as_ref().expect("the file is open until commit")
+    }
+
+    /// Syncs the file, sets its mode and renames it over the target.
+    pub fn commit(mut self) -> Result<()> {
+        let file = self.file.take().expect("the file is open until commit");
+        if self.options.sync {
+            file.sync_all().at("sync", &self.temp)?;
+        }
+        if let Some(mode) = self.options.mode {
+            set_mode(&file, mode).at("set permissions of", &self.temp)?;
+        }
+        drop(file);
+        fs::rename(&self.temp, &self.target).at("rename", &self.temp)?;
+        self.temp = PathBuf::new();
+        if self.options.sync_dir {
+            sync_dir(parent(&self.target))?;
+        }
+        Ok(())
+    }
+}
+
+impl Write for AtomicFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file
+            .as_mut()
+            .expect("the file is open until commit")
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file
+            .as_mut()
+            .expect("the file is open until commit")
+            .flush()
+    }
+}
+
+impl Drop for AtomicFile {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.temp.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+/// Syncs a directory, so that a rename into it is durable. This does nothing
+/// on Windows, where a directory cannot be opened for a sync.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .at("sync directory", dir)?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Returns `true` if `name` is the name of a temporary file from this module.
+#[allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "zan writes the suffix in lower case"
+)]
+pub fn is_temp_name(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".tmp")
+}
+
+fn temp_name(name: &str) -> String {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".{name}.{}-{n}.tmp", std::process::id())
+}
+
+fn parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(file: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(file: &File, mode: u32) -> io::Result<()> {
+    let mut perms = file.metadata()?.permissions();
+    perms.set_readonly(mode & 0o222 == 0);
+    file.set_permissions(perms)
+}

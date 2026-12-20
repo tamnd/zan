@@ -1,0 +1,236 @@
+//! Advisory file locks.
+//!
+//! A lock is a file that one process holds open with an OS lock (`flock` on
+//! Unix, `LockFileEx` on Windows). The OS releases the lock when the process
+//! stops, so a crash never leaves a stale lock. An exclusive holder writes its
+//! process id into the file, so that a waiting process can say who holds it,
+//! as elan does. zan never deletes a lock file, because a delete can race
+//! with a new holder.
+
+use std::fmt;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::error::{Context, Error};
+
+/// The default time to wait for a lock: 10 minutes.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(10);
+
+const FIRST_POLL: Duration = Duration::from_millis(5);
+const MAX_POLL: Duration = Duration::from_millis(200);
+
+/// The kind of a lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKind {
+    /// Many holders at the same time. No exclusive holder.
+    Shared,
+    /// One holder only.
+    Exclusive,
+}
+
+/// An error from [`LockFile`].
+#[derive(Debug)]
+pub enum LockError {
+    /// The lock was not free before the timeout.
+    Timeout {
+        /// The lock file.
+        path: PathBuf,
+        /// The process id in the lock file, if it has one.
+        holder: Option<u32>,
+        /// The time that we waited.
+        waited: Duration,
+    },
+    /// The lock was not free, and the caller did not want to wait.
+    WouldBlock {
+        /// The lock file.
+        path: PathBuf,
+        /// The process id in the lock file, if it has one.
+        holder: Option<u32>,
+    },
+    /// An I/O error.
+    Io(Error),
+}
+
+impl fmt::Display for LockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout { path, holder, .. } | Self::WouldBlock { path, holder } => {
+                write!(f, "the lock `{}` is held", path.display())?;
+                if let Some(pid) = holder {
+                    write!(f, " by process {pid}")?;
+                }
+                Ok(())
+            }
+            Self::Io(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LockError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<Error> for LockError {
+    fn from(err: Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Options to take a lock.
+#[derive(Debug, Clone, Copy)]
+pub struct LockOptions {
+    kind: LockKind,
+    timeout: Option<Duration>,
+}
+
+impl LockOptions {
+    /// An exclusive lock that waits up to [`DEFAULT_TIMEOUT`].
+    pub fn exclusive() -> Self {
+        Self {
+            kind: LockKind::Exclusive,
+            timeout: Some(DEFAULT_TIMEOUT),
+        }
+    }
+
+    /// A shared lock that waits up to [`DEFAULT_TIMEOUT`].
+    pub fn shared() -> Self {
+        Self {
+            kind: LockKind::Shared,
+            timeout: Some(DEFAULT_TIMEOUT),
+        }
+    }
+
+    /// Sets the time to wait. `None` waits with no limit. A zero duration does not wait.
+    #[must_use]
+    pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Takes the lock. If the lock is held, this calls `on_wait` one time with
+    /// the process id of the holder, then waits.
+    pub fn lock(
+        self,
+        path: &Path,
+        on_wait: impl FnOnce(Option<u32>),
+    ) -> Result<LockFile, LockError> {
+        LockFile::acquire(path, self, on_wait)
+    }
+
+    /// Takes the lock if it is free now. It does not wait.
+    pub fn try_lock(self, path: &Path) -> Result<LockFile, LockError> {
+        LockFile::acquire(path, self.timeout(Some(Duration::ZERO)), |_| {})
+    }
+}
+
+/// A held lock. The lock is released when this value is dropped.
+#[derive(Debug)]
+pub struct LockFile {
+    file: File,
+    path: PathBuf,
+    kind: LockKind,
+}
+
+impl LockFile {
+    fn acquire(
+        path: &Path,
+        options: LockOptions,
+        on_wait: impl FnOnce(Option<u32>),
+    ) -> Result<Self, LockError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .at("open lock", path)?;
+        let start = Instant::now();
+        let mut on_wait = Some(on_wait);
+        let mut poll = FIRST_POLL;
+        loop {
+            let attempt = match options.kind {
+                LockKind::Exclusive => file.try_lock(),
+                LockKind::Shared => file.try_lock_shared(),
+            };
+            match attempt {
+                Ok(()) => break,
+                Err(TryLockError::Error(err)) => return Err(Error::new("lock", path, err).into()),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let waited = start.elapsed();
+            match options.timeout {
+                Some(limit) if limit.is_zero() => {
+                    return Err(LockError::WouldBlock {
+                        path: path.to_path_buf(),
+                        holder: read_holder(&file),
+                    });
+                }
+                Some(limit) if waited >= limit => {
+                    return Err(LockError::Timeout {
+                        path: path.to_path_buf(),
+                        holder: read_holder(&file),
+                        waited,
+                    });
+                }
+                _ => {}
+            }
+            if let Some(f) = on_wait.take() {
+                f(read_holder(&file));
+            }
+            std::thread::sleep(poll);
+            poll = (poll * 2).min(MAX_POLL);
+        }
+        let mut lock = Self {
+            file,
+            path: path.to_path_buf(),
+            kind: options.kind,
+        };
+        if lock.kind == LockKind::Exclusive {
+            lock.write_holder().at("write lock", path)?;
+        }
+        Ok(lock)
+    }
+
+    /// The path of the lock file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The kind of the lock.
+    pub fn kind(&self) -> LockKind {
+        self.kind
+    }
+
+    fn write_holder(&mut self) -> io::Result<()> {
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        writeln!(self.file, "{}", std::process::id())
+    }
+}
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Reads the process id from a lock file. This works without the lock: the
+/// holder writes the id after it takes the lock.
+pub fn holder(path: &Path) -> Option<u32> {
+    File::open(path).ok().as_ref().and_then(read_holder)
+}
+
+fn read_holder(file: &File) -> Option<u32> {
+    let mut text = String::new();
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    reader.take(32).read_to_string(&mut text).ok()?;
+    text.trim().parse().ok()
+}

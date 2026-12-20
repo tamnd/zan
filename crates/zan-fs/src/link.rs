@@ -1,0 +1,212 @@
+//! Link modes: put a file from the store at a project path.
+//!
+//! zan tries three modes in this order: `clone` (copy-on-write, data blocks
+//! are shared), `hardlink` (the inode is shared) and `copy` (full data). A
+//! [`Linker`] probes with the first file. The first mode that works is the
+//! committed mode for all later files. After the commit, a `clone` that fails
+//! for one file falls back to a copy of that file, because some file systems
+//! refuse to clone some files. A failure in `hardlink` or `copy` mode after the
+//! commit is a real error.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::str::FromStr;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use crate::error::{Context, Result};
+
+/// A way to put a store file at a project path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LinkMode {
+    /// A copy-on-write clone: `FICLONE` on Linux, `clonefile` on macOS and
+    /// block cloning on Windows.
+    Clone,
+    /// A hard link to the same inode.
+    Hardlink,
+    /// A full copy of the data.
+    Copy,
+}
+
+impl LinkMode {
+    /// All modes, in the order that the probe tries them.
+    pub const ALL: [Self; 3] = [Self::Clone, Self::Hardlink, Self::Copy];
+
+    /// The name of the mode, as in the `link-mode` setting.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clone => "clone",
+            Self::Hardlink => "hardlink",
+            Self::Copy => "copy",
+        }
+    }
+
+    /// Puts `src` at `dst` with this mode only. `dst` must not exist.
+    pub fn link(self, src: &Path, dst: &Path) -> Result<()> {
+        match self {
+            Self::Clone => reflink_copy::reflink(src, dst).at("clone", src),
+            Self::Hardlink => fs::hard_link(src, dst).at("hard link", src),
+            Self::Copy => copy_new(src, dst),
+        }
+    }
+
+    fn from_u8(n: u8) -> Option<Self> {
+        match n {
+            1 => Some(Self::Clone),
+            2 => Some(Self::Hardlink),
+            3 => Some(Self::Copy),
+            _ => None,
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Clone => 1,
+            Self::Hardlink => 2,
+            Self::Copy => 3,
+        }
+    }
+}
+
+impl fmt::Display for LinkMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The error for an unknown link mode name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownLinkMode(pub String);
+
+impl fmt::Display for UnknownLinkMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unknown link mode `{}` (expected clone, hardlink or copy)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnknownLinkMode {}
+
+impl FromStr for LinkMode {
+    type Err = UnknownLinkMode;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "clone" => Ok(Self::Clone),
+            "hardlink" => Ok(Self::Hardlink),
+            "copy" => Ok(Self::Copy),
+            other => Err(UnknownLinkMode(other.to_owned())),
+        }
+    }
+}
+
+/// Puts files at project paths with one committed link mode.
+///
+/// A `Linker` is for one operation, for example one `zan sync`. It is `Sync`,
+/// so many threads can link files at the same time. Only one thread probes.
+#[derive(Debug)]
+pub struct Linker {
+    first: LinkMode,
+    committed: AtomicU8,
+    probe: Mutex<()>,
+    clone_fell_back: AtomicBool,
+}
+
+impl Linker {
+    /// Makes a linker that starts the probe at `first`. Use
+    /// [`LinkMode::Clone`] to try all modes. Use [`LinkMode::Copy`] to always copy.
+    pub fn new(first: LinkMode) -> Self {
+        Self {
+            first,
+            committed: AtomicU8::new(0),
+            probe: Mutex::new(()),
+            clone_fell_back: AtomicBool::new(false),
+        }
+    }
+
+    /// The committed mode, or `None` before the first link.
+    pub fn committed(&self) -> Option<LinkMode> {
+        LinkMode::from_u8(self.committed.load(Ordering::Acquire))
+    }
+
+    /// The first mode and the committed mode, if the probe had to use a
+    /// worse mode than the first. The caller prints one warning for this.
+    pub fn downgraded(&self) -> Option<(LinkMode, LinkMode)> {
+        self.committed()
+            .filter(|&mode| mode != self.first)
+            .map(|mode| (self.first, mode))
+    }
+
+    /// Returns `true` if one or more files were copied because a clone failed
+    /// after the commit.
+    pub fn clone_fell_back(&self) -> bool {
+        self.clone_fell_back.load(Ordering::Relaxed)
+    }
+
+    /// Puts `src` at `dst`. `dst` must not exist. Returns the mode that was used.
+    pub fn link(&self, src: &Path, dst: &Path) -> Result<LinkMode> {
+        if let Some(mode) = self.committed() {
+            return self.link_committed(mode, src, dst);
+        }
+        let _guard = self
+            .probe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mode) = self.committed() {
+            return self.link_committed(mode, src, dst);
+        }
+        let modes = LinkMode::ALL.into_iter().filter(|&m| m >= self.first);
+        let mut last = None;
+        for mode in modes {
+            match mode.link(src, dst) {
+                Ok(()) => {
+                    self.committed.store(mode.to_u8(), Ordering::Release);
+                    return Ok(mode);
+                }
+                Err(err) if is_caller_error(err.kind()) => return Err(err),
+                Err(err) => last = Some(err),
+            }
+        }
+        Err(last.expect("the probe tries one or more modes"))
+    }
+
+    fn link_committed(&self, mode: LinkMode, src: &Path, dst: &Path) -> Result<LinkMode> {
+        match mode.link(src, dst) {
+            Ok(()) => Ok(mode),
+            Err(err) if mode == LinkMode::Clone && !is_caller_error(err.kind()) => {
+                copy_new(src, dst)?;
+                self.clone_fell_back.store(true, Ordering::Relaxed);
+                Ok(LinkMode::Copy)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Errors that are the same for each mode: the source is missing or the
+/// target exists. The probe stops on these and does not try the next mode.
+fn is_caller_error(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
+    )
+}
+
+/// Copies `src` to a new file `dst`. It fails if `dst` exists.
+fn copy_new(src: &Path, dst: &Path) -> Result<()> {
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists)).at("copy to", dst);
+    }
+    match fs::copy(src, dst) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(dst);
+            Err(err).at("copy", src)
+        }
+    }
+}

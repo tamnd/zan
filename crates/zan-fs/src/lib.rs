@@ -1,0 +1,20 @@
+//! File system primitives for zan: atomic writes, advisory locks, link modes
+//! and `CACHEDIR.TAG`.
+//!
+//! Each error carries the operation and the path that failed, so that the
+//! caller can show the path to the user without more work.
+
+mod atomic;
+mod cachedir;
+mod error;
+mod link;
+mod lock;
+
+pub use atomic::{AtomicFile, AtomicOptions, is_temp_name, sync_dir, write_atomic};
+pub use cachedir::{
+    CACHEDIR_TAG, CONTENT as CACHEDIR_CONTENT, SIGNATURE as CACHEDIR_SIGNATURE,
+    ensure_cachedir_tag, is_cachedir,
+};
+pub use error::{Error, Result};
+pub use link::{LinkMode, Linker, UnknownLinkMode};
+pub use lock::{DEFAULT_TIMEOUT, LockError, LockFile, LockKind, LockOptions, holder};
