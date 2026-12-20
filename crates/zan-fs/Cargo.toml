@@ -1,0 +1,18 @@
+[package]
+name = "zan-fs"
+description = "Atomic writes, file locks and link modes for zan."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+reflink-copy.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

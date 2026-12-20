@@ -1,0 +1,260 @@
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use zan_fs::{
+    AtomicFile, AtomicOptions, LinkMode, Linker, LockError, LockKind, LockOptions,
+    ensure_cachedir_tag, is_cachedir, is_temp_name, write_atomic,
+};
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn atomic_write_replaces_and_leaves_no_temp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.json");
+    write_atomic(&path, b"one").unwrap();
+    write_atomic(&path, b"two").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"two");
+    assert_eq!(names(dir.path()), ["a.json"]);
+}
+
+#[test]
+fn atomic_drop_without_commit_removes_temp() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    write_atomic(&path, b"old").unwrap();
+    {
+        let mut file = AtomicFile::create(&path).unwrap();
+        file.write_all(b"new").unwrap();
+        let name = file.temp_path().file_name().unwrap().to_str().unwrap();
+        assert!(is_temp_name(name), "{name}");
+        assert!(file.temp_path().exists());
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert_eq!(names(dir.path()), ["a"]);
+}
+
+#[test]
+fn atomic_staging_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().join("tmp");
+    let out = dir.path().join("out");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    let mut file = AtomicOptions::new()
+        .staging(&tmp)
+        .sync_dir(false)
+        .create(&out.join("obj"))
+        .unwrap();
+    assert!(file.temp_path().starts_with(&tmp));
+    file.write_all(b"data").unwrap();
+    file.commit().unwrap();
+    assert_eq!(fs::read(out.join("obj")).unwrap(), b"data");
+    assert_eq!(names(&tmp), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ro");
+    let mut file = AtomicOptions::new().mode(0o444).create(&path).unwrap();
+    file.write_all(b"x").unwrap();
+    file.commit().unwrap();
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o444);
+}
+
+#[test]
+fn atomic_error_names_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("missing").join("a");
+    let err = write_atomic(&path, b"x").unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert_eq!(err.op(), "create");
+    assert!(err.to_string().starts_with("failed to create `"), "{err}");
+}
+
+#[test]
+fn exclusive_lock_blocks_a_second_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("x.lock");
+    let held = LockOptions::exclusive().try_lock(&path).unwrap();
+    assert_eq!(held.kind(), LockKind::Exclusive);
+    // Windows locks block reads from other handles, so only Unix can read the holder.
+    if cfg!(unix) {
+        assert_eq!(zan_fs::holder(&path), Some(std::process::id()));
+    }
+    match LockOptions::exclusive().try_lock(&path) {
+        Err(LockError::WouldBlock { holder, .. }) => {
+            if cfg!(unix) {
+                assert_eq!(holder, Some(std::process::id()));
+            }
+        }
+        other => panic!("expected WouldBlock, got {other:?}"),
+    }
+    assert!(matches!(
+        LockOptions::shared().try_lock(&path),
+        Err(LockError::WouldBlock { .. })
+    ));
+    drop(held);
+    LockOptions::exclusive().try_lock(&path).unwrap();
+    assert!(path.exists(), "the lock file stays");
+}
+
+#[test]
+fn shared_locks_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.lock");
+    let a = LockOptions::shared().try_lock(&path).unwrap();
+    let b = LockOptions::shared().try_lock(&path).unwrap();
+    assert!(LockOptions::exclusive().try_lock(&path).is_err());
+    drop((a, b));
+    LockOptions::exclusive().try_lock(&path).unwrap();
+}
+
+#[test]
+fn lock_times_out_and_calls_on_wait_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.lock");
+    let _held = LockOptions::exclusive().try_lock(&path).unwrap();
+    let mut calls = 0;
+    let err = LockOptions::exclusive()
+        .timeout(Some(Duration::from_millis(60)))
+        .lock(&path, |_| calls += 1)
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    match err {
+        LockError::Timeout { waited, .. } => assert!(waited >= Duration::from_millis(60)),
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+}
+
+#[test]
+fn lock_waits_for_the_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.lock");
+    let held = LockOptions::exclusive().try_lock(&path).unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+    });
+    let lock = LockOptions::exclusive()
+        .timeout(Some(Duration::from_secs(10)))
+        .lock(&path, |_| {})
+        .unwrap();
+    t.join().unwrap();
+    drop(lock);
+}
+
+#[test]
+fn link_mode_names() {
+    for mode in LinkMode::ALL {
+        assert_eq!(mode.as_str().parse::<LinkMode>().unwrap(), mode);
+    }
+    assert!("symlink".parse::<LinkMode>().is_err());
+}
+
+#[test]
+fn linker_probes_and_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::write(&src, b"olean bytes").unwrap();
+    let linker = Linker::new(LinkMode::Clone);
+    assert_eq!(linker.committed(), None);
+    let mode = linker.link(&src, &dir.path().join("a")).unwrap();
+    assert_eq!(linker.committed(), Some(mode));
+    assert_eq!(linker.link(&src, &dir.path().join("b")).unwrap(), mode);
+    assert_eq!(fs::read(dir.path().join("b")).unwrap(), b"olean bytes");
+    assert_eq!(linker.downgraded().is_some(), mode != LinkMode::Clone);
+    #[allow(clippy::print_stderr)]
+    {
+        eprintln!("committed link mode on this file system: {mode}");
+    }
+}
+
+#[test]
+fn linker_does_not_commit_on_caller_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let linker = Linker::new(LinkMode::Clone);
+    let err = linker
+        .link(&dir.path().join("missing"), &dir.path().join("a"))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert_eq!(linker.committed(), None);
+
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    fs::write(&src, b"new").unwrap();
+    fs::write(&dst, b"old").unwrap();
+    let err = linker.link(&src, &dst).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(linker.committed(), None);
+    assert_eq!(fs::read(&dst).unwrap(), b"old");
+}
+
+#[cfg(unix)]
+#[test]
+fn hardlink_shares_the_inode_and_copy_does_not() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::write(&src, b"x").unwrap();
+
+    let hard = Linker::new(LinkMode::Hardlink);
+    assert_eq!(
+        hard.link(&src, &dir.path().join("h")).unwrap(),
+        LinkMode::Hardlink
+    );
+    let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+    assert_eq!(ino(&src), ino(&dir.path().join("h")));
+
+    let copy = Linker::new(LinkMode::Copy);
+    assert_eq!(
+        copy.link(&src, &dir.path().join("c")).unwrap(),
+        LinkMode::Copy
+    );
+    assert_ne!(ino(&src), ino(&dir.path().join("c")));
+    assert_eq!(copy.downgraded(), None);
+}
+
+#[test]
+fn linker_from_many_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::write(&src, b"data").unwrap();
+    let linker = Arc::new(Linker::new(LinkMode::Clone));
+    let threads: Vec<_> = (0..16)
+        .map(|i| {
+            let linker = Arc::clone(&linker);
+            let src = src.clone();
+            let dst = dir.path().join(format!("f{i}"));
+            std::thread::spawn(move || linker.link(&src, &dst).unwrap())
+        })
+        .collect();
+    let modes: Vec<LinkMode> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let committed = linker.committed().unwrap();
+    assert!(modes.iter().all(|&m| m == committed || m == LinkMode::Copy));
+}
+
+#[test]
+fn cachedir_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!is_cachedir(dir.path()).unwrap());
+    assert!(ensure_cachedir_tag(dir.path()).unwrap());
+    assert!(is_cachedir(dir.path()).unwrap());
+    assert!(!ensure_cachedir_tag(dir.path()).unwrap());
+    let text = fs::read_to_string(dir.path().join("CACHEDIR.TAG")).unwrap();
+    assert!(text.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+}
