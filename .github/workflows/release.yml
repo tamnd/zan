@@ -81,7 +81,9 @@ jobs:
       - name: Install musl tools
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: rustup target add "${TARGET}"
+      - name: Add the target
+        shell: bash
+        run: rustup target add "${TARGET}"
         env:
           TARGET: ${{ matrix.target }}
       - name: Build
