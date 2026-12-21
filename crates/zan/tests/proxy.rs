@@ -20,6 +20,9 @@ printf 'ELAN_TOOLCHAIN=%s\n' "$ELAN_TOOLCHAIN"
 printf 'ZAN_TOOLCHAIN=%s\n' "$ZAN_TOOLCHAIN"
 printf 'LEAN_RECURSION_COUNT=%s\n' "$LEAN_RECURSION_COUNT"
 printf 'PATH=%s\n' "$PATH"
+printf 'LAKE_CACHE_DIR=%s\n' "${LAKE_CACHE_DIR-unset}"
+printf 'ELAN=%s\n' "${ELAN-unset}"
+printf 'LAKE=%s\n' "${LAKE-unset}"
 if [ -n "$SIGNAL" ]; then kill -"$SIGNAL" $$; fi
 exit "${EXIT:-0}"
 "#;
@@ -62,6 +65,18 @@ impl Home {
         self.root.join(dir)
     }
 
+    /// Make an installed toolchain whose `program` is the shell script
+    /// `body`.
+    fn program(&self, release: &str, program: &str, body: &str) {
+        self.installed(release);
+        let dir = format!("cache/toolchains-v1/leanprover--lean4---{release}");
+        let path = self.file(
+            &format!("{dir}/bin/{program}"),
+            &format!("#!/bin/sh\n{body}"),
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     /// Put zan in `dir` with the name `name`.
     fn proxy(&self, dir: &str, name: &str) -> PathBuf {
         let path = self.dir(dir).join(name);
@@ -83,6 +98,9 @@ impl Home {
             .env_remove("LEAN_RECURSION_COUNT")
             .env_remove("ELAN_NO_OVERRIDE_NOTICE")
             .env_remove("ZAN_NO_OVERRIDE_NOTICE")
+            .env_remove("LAKE_CACHE_DIR")
+            .env_remove("LAKE")
+            .env_remove("ELAN")
             .env_remove("XDG_CACHE_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env("HOME", self.root.join("home"))
@@ -366,4 +384,133 @@ fn no_toolchain_is_an_error() {
         "{}",
         text(&out.stderr)
     );
+}
+
+#[test]
+fn lake_uses_the_cache_of_zan_and_no_elan() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.installed("v4.37.1");
+    home.script("cache/toolchains-v1/leanprover--lean4---v4.37.1/bin/lake");
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+
+    let out = home
+        .command(&lake, &project, &[bin])
+        .arg("build")
+        .output()
+        .unwrap();
+    let stdout = ok(&out);
+    assert!(stdout.starts_with("arg:build\n"), "{stdout}");
+    let cache = home.root.join("cache/lake-v1");
+    assert_eq!(line(&stdout, "LAKE_CACHE_DIR="), cache.to_str().unwrap());
+    assert_eq!(line(&stdout, "ELAN="), "");
+
+    // A value of the user stays, also an empty value.
+    for value in ["", "/x"] {
+        let out = home
+            .command(&lake, &project, &[bin])
+            .env("LAKE_CACHE_DIR", value)
+            .output()
+            .unwrap();
+        assert_eq!(line(&ok(&out), "LAKE_CACHE_DIR="), value);
+    }
+
+    // The exit status and the signal of Lake pass through.
+    let out = home
+        .command(&lake, &project, &[bin])
+        .env("EXIT", "42")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42));
+    let out = home
+        .command(&lake, &project, &[bin])
+        .env("SIGNAL", "TERM")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.signal(), Some(15), "{:?}", out.status);
+}
+
+#[test]
+fn lake_runs_again_when_it_changes_the_toolchain() {
+    let home = Home::new();
+    let project = home.dir("p");
+    let file = home.file("p/lean-toolchain", "v4.36.0\n");
+    // As Lake does: write the new toolchain, and stop with exit code 4.
+    home.program(
+        "v4.36.0",
+        "lake",
+        "echo \"old $*\"; echo v4.37.1 > lean-toolchain; exit 4\n",
+    );
+    home.program("v4.37.1", "lake", "echo \"new $*\"\n");
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+
+    let out = home
+        .command(&lake, &project, &[bin])
+        .args(["update", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out), "old update x\nnew update x\n");
+    assert_eq!(
+        text(&out.stderr),
+        "note: Lake changed the toolchain from leanprover/lean4:v4.36.0 \
+         to leanprover/lean4:v4.37.1, so zan runs Lake again\n"
+    );
+
+    // Exit code 4 with the same toolchain is the result of Lake.
+    home.program("v4.37.1", "lake", "echo same; exit 4\n");
+    let out = home.command(&lake, &project, &[bin]).output().unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(text(&out.stdout), "same\n");
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+
+    // zan runs Lake again only one time.
+    fs::write(&file, "v4.36.0\n").unwrap();
+    home.program(
+        "v4.37.1",
+        "lake",
+        "echo new; echo v4.36.0 > lean-toolchain; exit 4\n",
+    );
+    let out = home.command(&lake, &project, &[bin]).output().unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert_eq!(text(&out.stdout), "old \nnew\n");
+}
+
+#[test]
+fn the_language_server_gets_the_lake_proxy() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.installed("v4.37.1");
+    let lean = home.proxy("bin", "lean");
+    let bin = lean.parent().unwrap();
+
+    // No `lake` proxy: no `LAKE`.
+    let out = home
+        .command(&lean, &project, &[bin])
+        .arg("--server")
+        .output()
+        .unwrap();
+    assert_eq!(line(&ok(&out), "LAKE="), "unset");
+
+    let lake = home.proxy("bin", "lake");
+    let out = home
+        .command(&lean, &project, &[bin])
+        .arg("--server")
+        .output()
+        .unwrap();
+    assert_eq!(line(&ok(&out), "LAKE="), lake.to_str().unwrap());
+
+    let out = home.command(&lean, &project, &[bin]).output().unwrap();
+    assert_eq!(line(&ok(&out), "LAKE="), "unset");
+
+    let out = home
+        .command(&lean, &project, &[bin])
+        .arg("--server")
+        .env("LAKE", "/my/lake")
+        .output()
+        .unwrap();
+    assert_eq!(line(&ok(&out), "LAKE="), "/my/lake");
 }

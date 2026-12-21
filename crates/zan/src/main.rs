@@ -26,7 +26,7 @@ fn main() -> ExitCode {
     match Personality::from_argv0(&argv0) {
         Personality::Zan => run_zan(args),
         Personality::Zanx => run_zan(zan_cli::zanx_to_zan(args)),
-        Personality::Lake => not_a_proxy_yet("lake"),
+        Personality::Lake => proxy::run("lake", args),
         Personality::Elan => not_a_proxy_yet("elan"),
         Personality::Proxy(name) => proxy::run(&name, args),
     }
