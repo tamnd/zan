@@ -1,6 +1,6 @@
 //! The fast paths of the `lake` proxy: `lake --version`, `lake env`,
-//! `lake setup-file` (in [`crate::setup`]) and `lake serve` (in
-//! [`crate::serve`]).
+//! `lake setup-file` (in [`crate::setup`]), `lake serve` (in
+//! [`crate::serve`]) and `lake exe cache get` (in [`crate::cache_get`]).
 //!
 //! zan does not compute these answers itself yet. The first time, it runs
 //! the real Lake and records the answer. After that, it gives the recorded
@@ -65,6 +65,9 @@ pub(crate) enum Fast {
     SetupFile,
     /// `lake serve [-- <args>]`, which starts the language server.
     Serve,
+    /// `lake exe cache get [<modules>]`, also `get!` and `get-`, with no
+    /// options.
+    CacheGet,
 }
 
 /// The result of a fast path.
@@ -92,6 +95,14 @@ pub(crate) fn fast(args: &[OsString]) -> Option<Fast> {
         }
         [serve] if serve == "serve" => Some(Fast::Serve),
         [serve, dashes, ..] if serve == "serve" && dashes == "--" => Some(Fast::Serve),
+        [exe, cache, get, items @ ..]
+            if exe == "exe"
+                && cache == "cache"
+                && (get == "get" || get == "get!" || get == "get-")
+                && !items.iter().any(|item| is_option(item)) =>
+        {
+            Some(Fast::CacheGet)
+        }
         _ => None,
     }
 }
@@ -102,6 +113,7 @@ pub(crate) fn run(fast: Fast, lake: Prepared, args: &[OsString]) -> Result<Ran, 
         Fast::Version => version(lake),
         Fast::SetupFile => crate::setup::run(lake, args),
         Fast::Serve => crate::serve::run(lake, args),
+        Fast::CacheGet => crate::cache_get::from_lake(lake, args),
         Fast::Print | Fast::Spawn => {
             let has_config = ["lakefile.lean", "lakefile.toml"]
                 .iter()
@@ -604,6 +616,19 @@ mod tests {
         );
         assert_eq!(fast(&args(&["lake", "serve", "-R"])), None);
         assert_eq!(fast(&args(&["lake", "-d", "x", "serve"])), None);
+        assert_eq!(
+            fast(&args(&["lake", "exe", "cache", "get"])),
+            Some(Fast::CacheGet)
+        );
+        assert_eq!(
+            fast(&args(&["lake", "exe", "cache", "get!", "Mathlib.Init"])),
+            Some(Fast::CacheGet)
+        );
+        assert_eq!(
+            fast(&args(&["lake", "exe", "cache", "get", "--repo=me/m"])),
+            None
+        );
+        assert_eq!(fast(&args(&["lake", "exe", "cache", "put"])), None);
     }
 
     #[test]

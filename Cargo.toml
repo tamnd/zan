@@ -30,6 +30,7 @@ unicode-normalization = "0.1.26"
 webpki-root-certs = "1.0.12"
 windows-sys = { version = "0.61.2", default-features = false }
 zan-cache-lake = { path = "crates/zan-cache-lake", version = "0.0.2" }
+zan-cache-mathlib = { path = "crates/zan-cache-mathlib", version = "0.0.2" }
 zan-catalogue = { path = "crates/zan-catalogue", version = "0.0.2" }
 zan-cli = { path = "crates/zan-cli", version = "0.0.2" }
 zan-errors = { path = "crates/zan-errors", version = "0.0.2" }
