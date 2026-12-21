@@ -254,12 +254,11 @@ fn exec(mut command: Command) -> Result<ExitCode, Diagnostic> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
     #[test]
-    #[cfg(unix)]
     fn a_path_names_the_directory() {
         let cwd = Path::new("/work");
         assert_eq!(
