@@ -1833,6 +1833,7 @@ dependencies = [
  "zan-fetch",
  "zan-fs",
  "zan-http",
+ "zan-lakefile",
  "zan-manifest",
  "zan-output",
  "zan-self",
@@ -1947,6 +1948,14 @@ dependencies = [
 [[package]]
 name = "zan-imports"
 version = "0.0.2"
+
+[[package]]
+name = "zan-lakefile"
+version = "0.0.2"
+dependencies = [
+ "tempfile",
+ "zan-errors",
+]
 
 [[package]]
 name = "zan-manifest"

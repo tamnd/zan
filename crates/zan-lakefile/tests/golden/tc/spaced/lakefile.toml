@@ -1,0 +1,6 @@
+name = "spaced"
+version = "0.1.0"
+defaultTargets = ["Spaced"]
+
+[[lean_lib]]
+name = "Spaced"

@@ -39,6 +39,7 @@ zan-fs = { path = "crates/zan-fs", version = "0.0.2" }
 zan-hash = { path = "crates/zan-hash", version = "0.0.2" }
 zan-http = { path = "crates/zan-http", version = "0.0.2" }
 zan-imports = { path = "crates/zan-imports", version = "0.0.2" }
+zan-lakefile = { path = "crates/zan-lakefile", version = "0.0.2" }
 zan-manifest = { path = "crates/zan-manifest", version = "0.0.2" }
 zan-output = { path = "crates/zan-output", version = "0.0.2" }
 zan-self = { path = "crates/zan-self", version = "0.0.2" }

@@ -1,0 +1,6 @@
+name = "my-pkg"
+version = "0.1.0"
+defaultTargets = ["MyPkg"]
+
+[[lean_lib]]
+name = "MyPkg"

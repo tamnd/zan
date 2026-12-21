@@ -1,0 +1,10 @@
+name = "My-Proj"
+version = "0.1.0"
+defaultTargets = ["my-proj"]
+
+[[lean_lib]]
+name = "MyProj"
+
+[[lean_exe]]
+name = "my-proj"
+root = "Main"

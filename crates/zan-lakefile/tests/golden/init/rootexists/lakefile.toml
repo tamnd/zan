@@ -1,0 +1,6 @@
+name = "rootexists"
+version = "0.1.0"
+defaultTargets = ["rootexists"]
+
+[[lean_lib]]
+name = "rootexists"

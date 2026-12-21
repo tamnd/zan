@@ -185,6 +185,10 @@ codes! {
     CaseCollision = ("0313", Error, "Two module names differ only in case"),
     /// `lakefile.toml` has a key that zan does not know.
     UnknownKey = ("0314", Warning, "lakefile.toml has a key that zan does not know"),
+    /// The name of a new package is not valid.
+    PackageNameInvalid = ("0315", Error, "The package name is not valid"),
+    /// `zan new` or `zan init` could not make a git repository.
+    GitInitFailed = ("0316", Warning, "zan could not make a git repository"),
 
     /// No set of versions satisfies the requirements.
     NoSolution = ("0401", Error, "No set of versions satisfies the requirements"),
@@ -202,6 +206,8 @@ codes! {
     NewerNeedsToolchain = ("0407", Warning, "A newer version exists but needs a different toolchain"),
     /// A transitive pin conflict, or an update that has no effect.
     PinConflict = ("0408", Warning, "A parent package pins this package, so the update has no effect"),
+    /// A new Mathlib project uses a toolchain that is not a release.
+    MathlibNotRelease = ("0409", Warning, "The toolchain is not a release, so Mathlib may not work with it"),
 
     /// The toolchain name is not known.
     UnknownToolchain = ("0501", Error, "The toolchain name is not known"),

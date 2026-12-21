@@ -23,6 +23,7 @@ zan-errors.workspace = true
 zan-fetch.workspace = true
 zan-fs.workspace = true
 zan-http.workspace = true
+zan-lakefile.workspace = true
 zan-manifest.workspace = true
 zan-output.workspace = true
 zan-self.workspace = true
