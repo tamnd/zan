@@ -15,21 +15,27 @@ use crate::Output;
 use crate::toolchain::{Context, Installer, source_name};
 
 /// The active toolchain after channels are resolved.
-struct Found {
-    resolution: Resolution,
+pub(crate) struct Found {
+    pub(crate) resolution: Resolution,
     /// The name with the channel resolved.
-    name: ToolchainName,
+    pub(crate) name: ToolchainName,
     /// The channel, if the name was a channel.
-    channel: Option<String>,
+    pub(crate) channel: Option<String>,
     /// The directory, if the toolchain is installed.
-    location: Option<(PathBuf, Source)>,
+    pub(crate) location: Option<(PathBuf, Source)>,
 }
 
-fn find(cx: &Context, global: &GlobalArgs, settings: &Settings) -> Result<Found, Diagnostic> {
+/// Find the active toolchain for `cx.cwd`. `argument` is the `+toolchain`
+/// argument.
+pub(crate) fn find(
+    cx: &Context,
+    argument: Option<&str>,
+    settings: &Settings,
+) -> Result<Found, Diagnostic> {
     let zan_toolchain = std::env::var("ZAN_TOOLCHAIN").ok();
     let elan_toolchain = std::env::var("ELAN_TOOLCHAIN").ok();
     let request = Request {
-        argument: global.toolchain.as_deref(),
+        argument,
         zan_toolchain: zan_toolchain.as_deref(),
         elan_toolchain: elan_toolchain.as_deref(),
         cwd: &cx.cwd,
@@ -39,7 +45,7 @@ fn find(cx: &Context, global: &GlobalArgs, settings: &Settings) -> Result<Found,
     let (name, channel) = match &resolution.active.name {
         ToolchainName::Remote(remote) => {
             let channel = remote.channel.map(|c| c.to_string());
-            let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue)
+            let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
                 .map_err(|e| e.to_diagnostic())?;
             (ToolchainName::Remote(resolved), channel)
         }
@@ -59,7 +65,7 @@ fn find(cx: &Context, global: &GlobalArgs, settings: &Settings) -> Result<Found,
 pub(crate) fn show(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
-    let found = find(&cx, global, &settings)?;
+    let found = find(&cx, global.toolchain.as_deref(), &settings)?;
     let reason = &found.resolution.active.reason;
     if out.mode() == Mode::Json {
         let path = found
@@ -117,7 +123,7 @@ fn status(found: &Found, verbose: bool) -> String {
 }
 
 /// One line that says why the toolchain is active.
-fn why(reason: &Reason, cx: &Context) -> String {
+pub(crate) fn why(reason: &Reason, cx: &Context) -> String {
     match reason {
         Reason::Argument => "set by the +toolchain argument".to_owned(),
         Reason::Environment(var) => format!("set by {var} in the environment"),
@@ -251,7 +257,7 @@ fn trace(found: &Found, global: &GlobalArgs, settings: &Settings) -> String {
 pub(crate) fn which(tool: &str, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
-    let found = find(&cx, global, &settings)?;
+    let found = find(&cx, global.toolchain.as_deref(), &settings)?;
     let dir = match found.location {
         Some((dir, _)) => dir,
         None => match &found.name {
@@ -395,7 +401,7 @@ pub(crate) fn default(
     let text = name.to_string();
     let (resolved, label) = match name {
         ToolchainName::Remote(remote) => {
-            let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue)
+            let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
                 .map_err(|e| e.to_diagnostic())?;
             install_if_missing(&resolved, &cx, global, out)?;
             let label = label(&remote, &resolved);
@@ -437,7 +443,7 @@ fn release(given: &str, keep_channel: bool, cx: &Context) -> Result<ToWrite, Dia
             return Err(zan_toolchain::Error::NotRelease(other.to_string()).to_diagnostic());
         }
     };
-    let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue)
+    let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
         .map_err(|e| e.to_diagnostic())?;
     let text = if keep_channel {
         remote.to_string()

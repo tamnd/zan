@@ -123,12 +123,12 @@ fn completions() {
 #[test]
 fn proxy_names_select_the_proxy() {
     let dir = tempfile::tempdir().unwrap();
-    let name = format!("lean{}", std::env::consts::EXE_SUFFIX);
-    let lean = dir.path().join(name);
-    std::fs::copy(BIN, &lean).unwrap();
-    let out = zan_at(&lean, &["--version"]);
+    let name = format!("lake{}", std::env::consts::EXE_SUFFIX);
+    let lake = dir.path().join(name);
+    std::fs::copy(BIN, &lake).unwrap();
+    let out = zan_at(&lake, &["--version"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("cannot run `lean` as a proxy yet"));
+    assert!(text(&out.stderr).contains("cannot run `lake` as a proxy yet"));
 }
 
 /// Run zan with an empty store and an empty elan home.
