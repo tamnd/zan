@@ -1,0 +1,53 @@
+{
+  "elan_version": {
+    "current": "4.5.0",
+    "newest": {
+      "Err": "Cannot fetch latest release tag under `--no-net`"
+    }
+  },
+  "toolchains": {
+    "installed": [
+      {
+        "resolved_name": "leanprover/lean4-nightly:nightly-2026-12-01",
+        "path": "$ROOT/elan/toolchains/leanprover--lean4-nightly---nightly-2026-12-01"
+      },
+      {
+        "resolved_name": "leanprover/lean4:v4.37.1",
+        "path": "$ROOT/elan/toolchains/leanprover--lean4---v4.37.1"
+      }
+    ],
+    "default": {
+      "unresolved": {
+        "Remote": {
+          "origin": "leanprover/lean4",
+          "release": "v4.37.1",
+          "from_channel": null
+        }
+      },
+      "resolved": {
+        "live": {
+          "Ok": "leanprover/lean4:v4.37.1"
+        },
+        "cached": "leanprover/lean4:v4.37.1"
+      }
+    },
+    "active_override": {
+      "unresolved": {
+        "Remote": {
+          "origin": "leanprover/lean4-nightly",
+          "release": "nightly",
+          "from_channel": "nightly"
+        }
+      },
+      "reason": {
+        "ToolchainFile": "$ROOT/proj/lean-toolchain"
+      }
+    },
+    "resolved_active": {
+      "live": {
+        "Err": "Cannot fetch latest release tag under `--no-net`"
+      },
+      "cached": "leanprover/lean4-nightly:nightly-2026-12-01"
+    }
+  }
+}

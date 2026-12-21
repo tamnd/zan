@@ -1,0 +1,27 @@
+{
+  "unused_toolchains": [
+    "leanprover/lean4:v4.36.0"
+  ],
+  "used_toolchains": [
+    {
+      "user": "$ROOT/p1",
+      "toolchain": "leanprover/lean4:v4.37.1"
+    },
+    {
+      "user": "$ROOT/p3",
+      "toolchain": "leanprover/lean4:v4.99.0"
+    },
+    {
+      "user": "default toolchain",
+      "toolchain": "other/fork:v4.40.0"
+    },
+    {
+      "user": "ELAN_TOOLCHAIN",
+      "toolchain": "leanprover/lean4:v4.38.0-rc2"
+    },
+    {
+      "user": "$ROOT/p4 (override)",
+      "toolchain": "leanprover/lean4-nightly:nightly-2026-12-01"
+    }
+  ]
+}
