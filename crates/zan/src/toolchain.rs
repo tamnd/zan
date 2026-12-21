@@ -25,10 +25,9 @@ const AVAILABLE: [(&str, &str, Channel); 3] = [
     ("nightly", "leanprover/lean4-nightly", Channel::Nightly),
 ];
 
-/// The directories, the catalogue and the working directory of a command.
+/// The directories and the working directory of a command.
 pub(crate) struct Context {
     pub(crate) dirs: Dirs,
-    pub(crate) catalogue: &'static Catalogue,
     pub(crate) cwd: PathBuf,
 }
 
@@ -41,11 +40,17 @@ impl Context {
             Some(dir) => cwd.join(dir),
             None => cwd,
         };
-        Ok(Self {
-            dirs,
-            catalogue: zan_catalogue::embedded(),
-            cwd,
-        })
+        Ok(Self { dirs, cwd })
+    }
+
+    /// The catalogue in the binary. zan decodes it the first time a command
+    /// needs it, so a proxy for a release does not pay for it.
+    #[allow(
+        clippy::unused_self,
+        reason = "the catalogue of a command will come from the release index too"
+    )]
+    pub(crate) fn catalogue(&self) -> &'static Catalogue {
+        zan_catalogue::embedded()
     }
 }
 
@@ -111,8 +116,8 @@ pub(crate) fn uninstall(
     let cx = Context::new(global)?;
     let store = open_store(&cx.dirs)?;
     for name in toolchains {
-        let remote =
-            zan_toolchain::canonical(name, &cx.cwd, cx.catalogue).map_err(|e| e.to_diagnostic())?;
+        let remote = zan_toolchain::canonical(name, &cx.cwd, cx.catalogue())
+            .map_err(|e| e.to_diagnostic())?;
         let removed =
             zan_toolchain::uninstall(&store, &cx.dirs, &remote).map_err(|e| e.to_diagnostic())?;
         out.event(
@@ -143,7 +148,7 @@ fn install_one(
     name: &str,
     out: &Output,
 ) -> Result<PathBuf, Diagnostic> {
-    let target = zan_toolchain::resolve(name, &cx.cwd, cx.catalogue, platform)
+    let target = zan_toolchain::resolve(name, &cx.cwd, cx.catalogue(), platform)
         .map_err(|e| e.to_diagnostic())?;
     let canonical = target.name.to_string();
     let mut bar = Bar::new(out, &canonical, target.asset.size);
@@ -315,7 +320,7 @@ pub(crate) fn list(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
         let _ = writeln!(stdout, "{}", line.trim_end());
     }
 
-    let available = available(cx.catalogue);
+    let available = available(cx.catalogue());
     if out.mode() == Mode::Json {
         let mut event = Event::new("toolchain.available", out.elapsed_ms());
         for (channel, tag) in &available {

@@ -9,6 +9,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 mod active;
+mod proxy;
 mod toolchain;
 
 use zan_cli::args::{Command, GlobalArgs, ToolchainCommand};
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
         Personality::Zanx => run_zan(zan_cli::zanx_to_zan(args)),
         Personality::Lake => not_a_proxy_yet("lake"),
         Personality::Elan => not_a_proxy_yet("elan"),
-        Personality::Proxy(name) => not_a_proxy_yet(&name),
+        Personality::Proxy(name) => proxy::run(&name, args),
     }
 }
 
@@ -40,13 +41,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
 
     let toolchain = match zan_cli::take_toolchain_override(&mut args) {
         Ok(toolchain) => toolchain,
-        Err(err) => {
-            let text = match err {
-                OverrideError::Empty => "`+` must have a toolchain name after it",
-                OverrideError::NotUtf8 => "the toolchain name after `+` is not valid UTF-8",
-            };
-            return usage_error(text);
-        }
+        Err(err) => return override_error(&err),
     };
 
     let mut cli = match zan_cli::parse(args) {
@@ -189,6 +184,14 @@ impl Output {
         }
         exit.into()
     }
+}
+
+/// The usage error for a bad `+toolchain` argument.
+fn override_error(err: &OverrideError) -> ExitCode {
+    usage_error(match err {
+        OverrideError::Empty => "`+` must have a toolchain name after it",
+        OverrideError::NotUtf8 => "the toolchain name after `+` is not valid UTF-8",
+    })
 }
 
 fn usage_error(message: &str) -> ExitCode {

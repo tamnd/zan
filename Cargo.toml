@@ -26,6 +26,7 @@ toml_edit = { version = "0.25.22", default-features = false, features = ["parse"
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "time", "sync"] }
 unicode-normalization = "0.1.26"
 webpki-root-certs = "1.0.12"
+windows-sys = { version = "0.61.2", default-features = false }
 zan-catalogue = { path = "crates/zan-catalogue", version = "0.0.2" }
 zan-cli = { path = "crates/zan-cli", version = "0.0.2" }
 zan-errors = { path = "crates/zan-errors", version = "0.0.2" }
