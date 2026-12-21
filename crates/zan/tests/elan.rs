@@ -581,6 +581,25 @@ const TEXT_CASES: &[Case] = &[
     },
 ];
 
+/// Remove the padding before each tab, after a check of its width. elan pads
+/// the path to 40 characters, thus the padding depends on the length of the
+/// temporary directory, which is not the same on each system.
+fn without_padding(stdout: &str) -> String {
+    let mut text = String::new();
+    for line in stdout.split_inclusive('\n') {
+        if let Some((column, rest)) = line.split_once('\t') {
+            let path = column.trim_end_matches(' ');
+            assert_eq!(column, format!("{path:<40}"), "the padding of {line:?}");
+            text.push_str(path);
+            text.push('\t');
+            text.push_str(rest);
+        } else {
+            text.push_str(line);
+        }
+    }
+    text
+}
+
 /// Run a text case with `program`. The record has the command, the exit
 /// code, stdout, stderr and elan's `settings.toml` after the command, with
 /// `$ROOT`.
@@ -593,7 +612,7 @@ fn run_text_case(case: &Case, program: &Path) -> String {
     let mut text = format!("$ elan {}\n", case.args.join(" "));
     writeln!(text, "exit: {}", output.status.code().unwrap()).unwrap();
     text.push_str("--- stdout\n");
-    text.push_str(&String::from_utf8(output.stdout).unwrap());
+    text.push_str(&without_padding(&String::from_utf8(output.stdout).unwrap()));
     text.push_str("--- stderr\n");
     text.push_str(&String::from_utf8(output.stderr).unwrap());
     text.push_str("--- settings.toml\n");
