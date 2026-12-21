@@ -63,10 +63,15 @@ pub fn parse(name: &str, cwd: &Path) -> Result<ToolchainName, Error> {
 /// that is not in the catalogue is not an error here, so that zan can
 /// uninstall it.
 pub fn canonical(name: &str, cwd: &Path, catalogue: &Catalogue) -> Result<Remote, Error> {
-    let remote = match parse(name, cwd)? {
-        ToolchainName::Remote(remote) => remote,
-        other => return Err(Error::NotRelease(other.to_string())),
-    };
+    match parse(name, cwd)? {
+        ToolchainName::Remote(remote) => resolve_channel(remote, catalogue),
+        other => Err(Error::NotRelease(other.to_string())),
+    }
+}
+
+/// Replace a channel with the newest release of the channel in the
+/// catalogue. A name that is not a channel does not change.
+pub fn resolve_channel(remote: Remote, catalogue: &Catalogue) -> Result<Remote, Error> {
     let Some(channel) = remote.channel else {
         return Ok(remote);
     };

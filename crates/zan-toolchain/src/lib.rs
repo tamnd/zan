@@ -3,6 +3,9 @@
 //! This crate finds the release for a toolchain name, installs it into the
 //! store, lists the installed toolchains and removes them.
 //!
+//! - [`active`] finds the active toolchain of a directory in the order of
+//!   elan: the `+toolchain` argument, the environment, the overrides,
+//!   `lean-toolchain`, `leanpkg.toml` and the default.
 //! - [`resolve`] parses a name with elan's grammar, replaces a channel with
 //!   the newest release of the channel, and finds the archive for the
 //!   platform in the catalogue.
@@ -13,22 +16,33 @@
 //! - [`uninstall`] removes a toolchain that zan installed. The objects stay
 //!   in the store until garbage collection.
 //!
-//! zan never writes to the toolchains of elan.
+//! - [`Settings`] reads the default toolchain and the directory overrides
+//!   of zan and elan, and [`set_default`] and [`set_override`] change the
+//!   files of zan.
+//! - [`pin`] writes the `lean-toolchain` file of a project.
+//!
+//! zan never writes to the toolchains or the settings of elan.
 
+mod active;
 mod dirs;
 mod error;
 mod install;
 mod list;
+mod pin;
 mod receipt;
 mod resolve;
+mod settings;
 mod uninstall;
 
+pub use active::{Active, Check, Reason, Request, Resolution, active, canonical_dir, locate};
 pub use dirs::Dirs;
 pub use error::Error;
 pub use install::{Event, Installed, Outcome, install};
 pub use list::{InstalledToolchain, Source, installed};
+pub use pin::{Pinned, pin, project_root};
 pub use receipt::{RECEIPT, Receipt};
-pub use resolve::{Target, canonical, parse, resolve};
+pub use resolve::{Target, canonical, parse, resolve, resolve_channel};
+pub use settings::{OVERRIDES_TOML, Owner, Settings, ZAN_TOML, set_default, set_override};
 pub use uninstall::{Removed, uninstall};
 
 /// The directory in the store that holds the toolchains.

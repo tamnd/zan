@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
+mod active;
 mod toolchain;
 
 use zan_cli::args::{Command, GlobalArgs, ToolchainCommand};
@@ -81,6 +82,29 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         }
         Command::Toolchain(ToolchainCommand::Uninstall { toolchains }) => {
             out.finish(toolchain::uninstall(&toolchains, &cli.global, &out))
+        }
+        Command::Toolchain(ToolchainCommand::Show) => out.finish(active::show(&cli.global, &out)),
+        Command::Toolchain(ToolchainCommand::Which { tool }) => {
+            out.finish(active::which(&tool, &cli.global, &out))
+        }
+        Command::Toolchain(ToolchainCommand::Default { toolchain }) => {
+            out.finish(active::default(&toolchain, &cli.global, &out))
+        }
+        Command::Toolchain(ToolchainCommand::Pin {
+            toolchain,
+            set_override,
+            path,
+            unset,
+            channel,
+        }) => {
+            let args = active::PinArgs {
+                toolchain: toolchain.as_deref(),
+                set_override,
+                path: path.as_deref(),
+                unset,
+                channel,
+            };
+            out.finish(active::pin(&args, &cli.global, &out))
         }
         command => out.error(
             &format!(

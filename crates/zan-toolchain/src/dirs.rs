@@ -10,6 +10,9 @@ use crate::{Error, TOOLCHAINS};
 pub struct Dirs {
     /// The store (`$ZAN_CACHE_DIR`).
     pub cache: PathBuf,
+    /// The user settings (`$ZAN_CONFIG_DIR`): `zan.toml` and
+    /// `overrides.toml`.
+    pub config: PathBuf,
     /// The home of elan, if zan found one. zan reads it and never writes to it.
     pub elan_home: Option<PathBuf>,
 }
@@ -19,9 +22,12 @@ impl Dirs {
     ///
     /// `cache_dir` comes from `--cache-dir` or `ZAN_CACHE_DIR`. Without it,
     /// the store is `%LOCALAPPDATA%\zan\cache` on Windows, and
-    /// `$XDG_CACHE_HOME/zan` or `~/.cache/zan` on other systems. The home of
-    /// elan is `ELAN_HOME`, or `.elan` in the home directory. `lookup` reads
-    /// an environment variable, for example `std::env::var_os`.
+    /// `$XDG_CACHE_HOME/zan` or `~/.cache/zan` on other systems. The settings
+    /// are in `ZAN_CONFIG_DIR`, else in `%APPDATA%\zan\config` on Windows,
+    /// and in `$XDG_CONFIG_HOME/zan` or `~/.config/zan` on other systems. The
+    /// home of elan is `ELAN_HOME`, or `.elan` in the home directory.
+    /// `lookup` reads an environment variable, for example
+    /// `std::env::var_os`.
     pub fn from_lookup(
         cache_dir: Option<PathBuf>,
         lookup: impl Fn(&str) -> Option<OsString>,
@@ -45,13 +51,35 @@ impl Dirs {
                     .ok_or(Error::NoHome("HOME"))?,
             },
         };
+        let config = match var("ZAN_CONFIG_DIR") {
+            Some(dir) => dir,
+            None if cfg!(windows) => var("APPDATA")
+                .map(|d| d.join("zan").join("config"))
+                .ok_or(Error::NoHome("APPDATA"))?,
+            None => match var("XDG_CONFIG_HOME").filter(|d| d.is_absolute()) {
+                Some(dir) => dir.join("zan"),
+                None => home
+                    .as_ref()
+                    .map(|h| h.join(".config").join("zan"))
+                    .ok_or(Error::NoHome("HOME"))?,
+            },
+        };
         let elan_home = var("ELAN_HOME").or_else(|| home.map(|h| h.join(".elan")));
-        Ok(Self { cache, elan_home })
+        Ok(Self {
+            cache,
+            config,
+            elan_home,
+        })
     }
 
     /// The directory of zan's toolchains in the store.
     pub fn toolchains(&self) -> PathBuf {
         self.cache.join(TOOLCHAINS)
+    }
+
+    /// The settings file of elan, `settings.toml`.
+    pub fn elan_settings(&self) -> Option<PathBuf> {
+        self.elan_home.as_deref().map(|h| h.join("settings.toml"))
     }
 
     /// The directory of elan's toolchains.
@@ -86,8 +114,10 @@ mod tests {
 
     #[test]
     fn cache_dir_wins() {
-        let dirs = Dirs::from_lookup(Some("/x".into()), lookup(&[])).unwrap();
+        let vars = [("ZAN_CONFIG_DIR", "/cfg")];
+        let dirs = Dirs::from_lookup(Some("/x".into()), lookup(&vars)).unwrap();
         assert_eq!(dirs.cache, PathBuf::from("/x"));
+        assert_eq!(dirs.config, PathBuf::from("/cfg"));
         assert_eq!(dirs.elan_home, None);
         assert_eq!(dirs.toolchains(), PathBuf::from("/x").join("toolchains-v1"));
     }
@@ -97,15 +127,22 @@ mod tests {
     fn unix_defaults() {
         let dirs = Dirs::from_lookup(None, lookup(&[("HOME", "/h")])).unwrap();
         assert_eq!(dirs.cache, PathBuf::from("/h/.cache/zan"));
+        assert_eq!(dirs.config, PathBuf::from("/h/.config/zan"));
         assert_eq!(dirs.elan_home, Some(PathBuf::from("/h/.elan")));
+        assert_eq!(
+            dirs.elan_settings(),
+            Some(PathBuf::from("/h/.elan/settings.toml"))
+        );
 
         let vars = [
             ("HOME", "/h"),
             ("XDG_CACHE_HOME", "/c"),
+            ("XDG_CONFIG_HOME", "/g"),
             ("ELAN_HOME", "/e"),
         ];
         let dirs = Dirs::from_lookup(None, lookup(&vars)).unwrap();
         assert_eq!(dirs.cache, PathBuf::from("/c/zan"));
+        assert_eq!(dirs.config, PathBuf::from("/g/zan"));
         assert_eq!(dirs.elan_home, Some(PathBuf::from("/e")));
 
         // A relative XDG directory is not used, as the XDG rules say.

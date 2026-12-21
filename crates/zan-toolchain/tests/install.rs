@@ -96,6 +96,7 @@ fn setup() -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let dirs = Dirs {
         cache: dir.path().join("cache"),
+        config: dir.path().join("config"),
         elan_home: Some(dir.path().join("elan")),
     };
     let store = Store::open(&dirs.cache).unwrap();

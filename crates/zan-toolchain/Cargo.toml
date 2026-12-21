@@ -1,6 +1,6 @@
 [package]
 name = "zan-toolchain"
-description = "Lean toolchains for zan: names, install, list and uninstall."
+description = "Lean toolchains for zan: names, resolution, install, list and uninstall."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ zan-fetch.workspace = true
 zan-fs.workspace = true
 zan-http.workspace = true
 zan-store.workspace = true
+toml_edit.workspace = true
 zan-version.workspace = true
 
 [dev-dependencies]

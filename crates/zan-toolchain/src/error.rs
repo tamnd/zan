@@ -58,6 +58,43 @@ pub enum Error {
         /// The directory of the toolchain in elan's home, if elan has it.
         elan: Option<PathBuf>,
     },
+    /// No setting names a toolchain for the directory.
+    NoToolchain,
+    /// A `lean-toolchain` file is empty or has a name that is not valid.
+    ToolchainFile {
+        /// The file.
+        path: PathBuf,
+        /// The first line, trimmed.
+        line: String,
+        /// Why the name is not valid. `None` for an empty file or a file
+        /// that is not UTF-8.
+        error: Option<NameError>,
+    },
+    /// A `leanpkg.toml` file is not valid.
+    Leanpkg {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        message: String,
+    },
+    /// A settings file is not valid.
+    Setting {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        message: String,
+    },
+    /// No directory from the start to the root has a lakefile.
+    NoProject(PathBuf),
+    /// The toolchain has no such program.
+    NoProgram {
+        /// The toolchain.
+        name: String,
+        /// The program.
+        program: String,
+        /// The `bin` directory of the toolchain.
+        dir: PathBuf,
+    },
     /// A lock was not free.
     Lock(zan_fs::LockError),
     /// The download or the extraction failed.
@@ -90,7 +127,13 @@ impl Error {
             | Error::UnknownOrigin(_)
             | Error::UnknownRelease(_)
             | Error::Channel { .. }
-            | Error::NotInstalled { .. } => Code::UnknownToolchain,
+            | Error::NotInstalled { .. }
+            | Error::NoProgram { .. } => Code::UnknownToolchain,
+            Error::NoToolchain | Error::ToolchainFile { .. } | Error::Leanpkg { .. } => {
+                Code::ToolchainFileInvalid
+            }
+            Error::Setting { .. } => Code::SettingInvalid,
+            Error::NoProject(_) => Code::NoProject,
             Error::NoPlatformBuild { .. } => Code::NoPlatformBuild,
             Error::NoChecksum { .. } => Code::ChecksumMismatch,
             Error::TreeMismatch { .. } => Code::VerifyFailed,
@@ -132,6 +175,24 @@ impl Error {
             Error::NotInstalled { elan: None, .. } => {
                 diagnostic.hint("Run `zan toolchain list` to see the installed toolchains")
             }
+            Error::NoToolchain => diagnostic
+                .cause("no `+toolchain` argument, `ZAN_TOOLCHAIN`, `ELAN_TOOLCHAIN`, override, `lean-toolchain` file or default names a toolchain")
+                .hint("Run `zan toolchain default stable`, or `zan new` to make a project"),
+            Error::ToolchainFile { error, .. } => {
+                let diagnostic = match error {
+                    Some(e) => diagnostic.cause(e.to_string()),
+                    None => diagnostic,
+                };
+                diagnostic.hint(
+                    "Write one toolchain name on the first line, for example `leanprover/lean4:v4.37.1`, `v4.37.1`, `stable` or the path of a toolchain",
+                )
+            }
+            Error::Setting { .. } => diagnostic.hint("Correct the file, or remove it"),
+            Error::NoProject(_) => diagnostic.hint(
+                "Run the command in a project, or use `zan toolchain pin --override` to set the toolchain of a directory",
+            ),
+            Error::NoProgram { dir, .. } => diagnostic
+                .hint(format!("See the programs in `{}`", dir.display())),
             Error::Lock(zan_fs::LockError::Timeout { .. }) => {
                 diagnostic.hint("Wait for the other zan process, or set `ZAN_LOCK_TIMEOUT`")
             }
@@ -173,6 +234,26 @@ impl fmt::Display for Error {
                 "the files of `{name}` have tree {actual}, but the catalogue has tree {expected}"
             ),
             Error::NotInstalled { name, .. } => write!(f, "zan did not install `{name}`"),
+            Error::NoToolchain => f.write_str("no toolchain is set for this directory"),
+            Error::ToolchainFile { path, line, .. } if line.is_empty() => {
+                write!(f, "`{}` has no toolchain name", path.display())
+            }
+            Error::ToolchainFile { path, line, .. } => write!(
+                f,
+                "`{}` names `{line}`, which is not a toolchain",
+                path.display()
+            ),
+            Error::Leanpkg { path, message } | Error::Setting { path, message } => {
+                write!(f, "`{}` is not valid: {message}", path.display())
+            }
+            Error::NoProject(dir) => write!(
+                f,
+                "no project in `{}` or in a parent directory",
+                dir.display()
+            ),
+            Error::NoProgram { name, program, .. } => {
+                write!(f, "`{name}` has no program `{program}`")
+            }
             Error::Lock(e) => e.fmt(f),
             Error::Fetch(e) => e.fmt(f),
             Error::Store(e) => e.fmt(f),

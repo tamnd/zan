@@ -1,4 +1,5 @@
-//! `zan toolchain install`, `list` and `uninstall`.
+//! `zan toolchain install`, `list` and `uninstall`, and the helpers of the
+//! other toolchain commands.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -25,21 +26,65 @@ const AVAILABLE: [(&str, &str, Channel); 3] = [
 ];
 
 /// The directories, the catalogue and the working directory of a command.
-struct Context {
-    dirs: Dirs,
-    catalogue: &'static Catalogue,
-    cwd: PathBuf,
+pub(crate) struct Context {
+    pub(crate) dirs: Dirs,
+    pub(crate) catalogue: &'static Catalogue,
+    pub(crate) cwd: PathBuf,
 }
 
 impl Context {
-    fn new(global: &GlobalArgs) -> Result<Self, Diagnostic> {
+    pub(crate) fn new(global: &GlobalArgs) -> Result<Self, Diagnostic> {
         let dirs = Dirs::from_lookup(global.cache_dir.clone(), |name| std::env::var_os(name))
             .map_err(|e| e.to_diagnostic())?;
+        let cwd = current_dir()?;
+        let cwd = match &global.directory {
+            Some(dir) => cwd.join(dir),
+            None => cwd,
+        };
         Ok(Self {
             dirs,
             catalogue: zan_catalogue::embedded(),
-            cwd: current_dir()?,
+            cwd,
         })
+    }
+}
+
+/// The store, the HTTP client and the platform for installs.
+pub(crate) struct Installer {
+    store: Store,
+    client: zan_http::Client,
+    platform: Platform,
+}
+
+impl Installer {
+    pub(crate) fn new(cx: &Context, global: &GlobalArgs) -> Result<Self, Diagnostic> {
+        let store = open_store(&cx.dirs)?;
+        let mut config = zan_http::Config::from_lookup(|name| std::env::var_os(name))
+            .map_err(|e| e.to_diagnostic())?;
+        config.offline = global.offline;
+        let client = zan_http::Client::new(config).map_err(|e| e.to_diagnostic())?;
+        let platform = Platform::host().ok_or_else(|| {
+            Diagnostic::new(
+                Code::NoPlatformBuild,
+                "Lean has no release build for this platform",
+            )
+            .hint("Build Lean from source and run `elan toolchain link` to use it")
+        })?;
+        Ok(Self {
+            store,
+            client,
+            platform,
+        })
+    }
+
+    /// Install a toolchain, and give its directory.
+    pub(crate) fn install(
+        &self,
+        cx: &Context,
+        name: &str,
+        out: &Output,
+    ) -> Result<PathBuf, Diagnostic> {
+        install_one(&self.store, &self.client, cx, self.platform, name, out)
     }
 }
 
@@ -50,20 +95,9 @@ pub(crate) fn install(
     out: &Output,
 ) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
-    let store = open_store(&cx.dirs)?;
-    let mut config = zan_http::Config::from_lookup(|name| std::env::var_os(name))
-        .map_err(|e| e.to_diagnostic())?;
-    config.offline = global.offline;
-    let client = zan_http::Client::new(config).map_err(|e| e.to_diagnostic())?;
-    let platform = Platform::host().ok_or_else(|| {
-        Diagnostic::new(
-            Code::NoPlatformBuild,
-            "Lean has no release build for this platform",
-        )
-        .hint("Build Lean from source and run `elan toolchain link` to use it")
-    })?;
+    let installer = Installer::new(&cx, global)?;
     for name in toolchains {
-        install_one(&store, &client, &cx, platform, name, out)?;
+        installer.install(&cx, name, out)?;
     }
     Ok(())
 }
@@ -108,7 +142,7 @@ fn install_one(
     platform: Platform,
     name: &str,
     out: &Output,
-) -> Result<(), Diagnostic> {
+) -> Result<PathBuf, Diagnostic> {
     let target = zan_toolchain::resolve(name, &cx.cwd, cx.catalogue, platform)
         .map_err(|e| e.to_diagnostic())?;
     let canonical = target.name.to_string();
@@ -123,6 +157,7 @@ fn install_one(
                     .field("path", path.display().to_string()),
             );
             out.summary(&format!("{canonical} is already installed"));
+            Ok(path)
         }
         Outcome::Installed(done) => {
             out.event(
@@ -147,9 +182,9 @@ fn install_one(
                 format::duration(done.elapsed),
                 format::bytes(done.receipt.bytes)
             ));
+            Ok(done.path)
         }
     }
-    Ok(())
 }
 
 /// The download progress of one toolchain.
@@ -297,10 +332,11 @@ pub(crate) fn list(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
     Ok(())
 }
 
-fn source_name(source: Source) -> &'static str {
+pub(crate) fn source_name(source: Source) -> &'static str {
     match source {
         Source::Zan => "zan",
         Source::Elan => "elan",
+        Source::Path => "path",
     }
 }
 

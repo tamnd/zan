@@ -17,6 +17,8 @@ pub enum Source {
     Zan,
     /// elan installed it. zan uses it, and never changes or removes it.
     Elan,
+    /// The name is a directory. zan uses it, and never changes or removes it.
+    Path,
 }
 
 /// A toolchain on this machine.

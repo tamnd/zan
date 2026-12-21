@@ -13,6 +13,7 @@ name = "zan"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
 zan-catalogue.workspace = true
 zan-cli.workspace = true
 zan-errors.workspace = true
