@@ -26,8 +26,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use reqwest::Url;
+use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Method, Url};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::redact;
@@ -102,8 +103,25 @@ impl Client {
         Get {
             client: self,
             url: url.to_owned(),
+            method: Method::GET,
+            payload: None,
             headers: HeaderMap::new(),
             limit: None,
+        }
+    }
+
+    /// Start a POST request that sends `payload` as the request body.
+    ///
+    /// zan retries a POST like a GET, so use it only for requests that do
+    /// not change data on the server, such as the Reservoir request that
+    /// turns a list of hashes into download URLs. The body of the response
+    /// cannot continue with `Range` after a failure, so a failure in the
+    /// middle of it is an error.
+    pub fn post(&self, url: &str, payload: impl Into<Vec<u8>>) -> Get<'_> {
+        Get {
+            method: Method::POST,
+            payload: Some(Bytes::from(payload.into())),
+            ..self.get(url)
         }
     }
 
@@ -145,11 +163,14 @@ impl Client {
     }
 }
 
-/// A GET request that is not sent yet.
+/// A request that is not sent yet. [`Client::get`] and [`Client::post`]
+/// make one.
 #[derive(Debug)]
 pub struct Get<'c> {
     client: &'c Client,
     url: String,
+    method: Method,
+    payload: Option<Bytes>,
     headers: HeaderMap,
     limit: Option<u64>,
 }
@@ -177,7 +198,8 @@ impl<'c> Get<'c> {
     pub fn send(self) -> Result<Body<'c>, Error> {
         let client = self.client;
         let (url, shown) = client.check(&self.url)?;
-        let mut body = Body::new(client, url, shown, self.headers, self.limit);
+        let mut body = Body::new(client, url, shown, self.headers, self.limit)
+            .with_payload(self.method, self.payload);
         client.runtime.block_on(body.open())?;
         Ok(body)
     }

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use reqwest::header::{
     CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE,
 };
-use reqwest::{Response, Url};
+use reqwest::{Method, Response, Url};
 
 use crate::config::Config;
 use crate::error::{Error, ErrorKind};
@@ -47,6 +47,8 @@ pub struct Body<'c> {
     client: &'c Client,
     url: Url,
     shown: String,
+    method: Method,
+    payload: Option<Bytes>,
     headers: HeaderMap,
     limit: Option<u64>,
     response: Option<Response>,
@@ -88,6 +90,8 @@ impl<'c> Body<'c> {
             client,
             url,
             shown,
+            method: Method::GET,
+            payload: None,
             headers,
             limit,
             response: None,
@@ -104,6 +108,13 @@ impl<'c> Body<'c> {
             state: State::Open,
             permits: None,
         }
+    }
+
+    /// Send `method` with the body `payload` instead of a GET.
+    pub(crate) fn with_payload(mut self, method: Method, payload: Option<Bytes>) -> Self {
+        self.method = method;
+        self.payload = payload;
+        self
     }
 
     /// Call `callback` while the body is read. The calls are at least
@@ -158,8 +169,11 @@ impl<'c> Body<'c> {
         let mut request = self
             .client
             .http
-            .get(self.url.clone())
+            .request(self.method.clone(), self.url.clone())
             .headers(self.headers.clone());
+        if let Some(payload) = &self.payload {
+            request = request.body(payload.clone());
+        }
         if self.received > 0 {
             request = request.header(RANGE, format!("bytes={}-", self.received));
             if let Some(validator) = &self.validator {
@@ -210,7 +224,9 @@ impl<'c> Body<'c> {
         self.response = None;
         self.failures += 1;
         let config = &self.client.config;
-        let wait = if failure.kind.is_transient() && self.failures < config.attempts {
+        // A request with a body cannot continue with `Range`.
+        let resumable = self.payload.is_none() || self.received == 0;
+        let wait = if failure.kind.is_transient() && resumable && self.failures < config.attempts {
             retry::delay(config, self.failures, failure.retry_after)
         } else {
             None

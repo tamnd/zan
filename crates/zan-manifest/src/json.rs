@@ -12,6 +12,20 @@
 //! - A lone surrogate in a `\u` escape becomes U+FFFD.
 //! - A byte order mark is an error.
 //! - A number keeps all its digits, so `1.0` and `1` are different values.
+//!
+//! Other parts of zan read and write Lake files with the same rules, so
+//! this module is public. For example, the Lake cache code reads cache
+//! maps with [`parse`] and writes output files with [`Value::pretty`].
+//!
+//! ```
+//! use zan_manifest::json::{self, Value};
+//!
+//! let value = json::parse(r#"{"a": [1, 2.50]}"#).unwrap();
+//! let Value::Object(map) = &value else { panic!() };
+//! assert!(matches!(&map["a"], Value::Array(items) if items.len() == 2));
+//! assert_eq!(value.render(), r#"{"a": [1, 2.5]}"#);
+//! assert!(json::parse("[1,]").is_err());
+//! ```
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -25,19 +39,24 @@ const MAX_EXPONENT: u64 = 100_000;
 
 /// A JSON value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Value {
+pub enum Value {
+    /// `null`.
     Null,
+    /// `true` or `false`.
     Bool(bool),
+    /// A number with all its digits.
     Number(Number),
+    /// A string.
     String(String),
+    /// An array.
     Array(Vec<Value>),
-    /// The keys are in ascending order, as in Lean's `TreeMap`.
+    /// An object. The keys are in ascending order, as in Lean's `TreeMap`.
     Object(BTreeMap<String, Value>),
 }
 
 /// A JSON number as Lean keeps it: `mantissa * 10^-exponent`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Number {
+pub struct Number {
     /// The mantissa is below zero. Zero is never negative.
     negative: bool,
     /// The decimal digits of the absolute value of the mantissa, with no
@@ -71,6 +90,22 @@ impl Number {
         (!self.negative && self.exponent == 0).then(|| saturating_nat(&self.digits))
     }
 
+    /// Whether the value is a natural number: not below zero and with no
+    /// decimal places. `2^64` is a natural number, but `1.0` is not.
+    pub fn is_nat(&self) -> bool {
+        !self.negative && self.exponent == 0
+    }
+
+    /// The value as a `u64`, if it is a natural number that fits. This is
+    /// the test that Lake uses to read a hash from a number: `1.0`, `-1`
+    /// and `2^64` give `None`.
+    pub fn as_u64(&self) -> Option<u64> {
+        if self.negative || self.exponent != 0 {
+            return None;
+        }
+        self.digits.parse().ok()
+    }
+
     /// `shiftl`: multiply by `10^n`.
     fn shift_left(&mut self, n: u64) {
         let zeros = n.saturating_sub(self.exponent);
@@ -85,7 +120,7 @@ impl Number {
     }
 
     /// `JsonNumber.toString`.
-    fn render(&self, out: &mut String) {
+    pub(crate) fn render(&self, out: &mut String) {
         if self.negative {
             out.push('-');
         }
@@ -128,6 +163,21 @@ impl Number {
     }
 }
 
+impl From<u64> for Number {
+    fn from(n: u64) -> Self {
+        Number::new(false, &n.to_string(), 0)
+    }
+}
+
+impl std::fmt::Display for Number {
+    /// The number as Lean prints it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut out = String::new();
+        self.render(&mut out);
+        f.write_str(&out)
+    }
+}
+
 /// A decimal number of any size, as a `u64` that saturates.
 pub(crate) fn saturating_nat(digits: &str) -> u64 {
     digits.bytes().fold(0u64, |n, b| {
@@ -138,7 +188,7 @@ pub(crate) fn saturating_nat(digits: &str) -> u64 {
 impl Value {
     /// The value as `Json.pretty` prints it when it fits on one line, which
     /// is how Lean puts a value in an error message.
-    pub(crate) fn render(&self) -> String {
+    pub fn render(&self) -> String {
         let mut out = String::new();
         self.render_into(&mut out);
         out
@@ -197,17 +247,31 @@ pub(crate) fn render_string(text: &str, out: &mut String) {
 
 /// An error from the JSON reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SyntaxError {
+pub struct SyntaxError {
     /// The byte offset, as Lean gives it.
-    pub(crate) offset: usize,
+    pub offset: usize,
     /// The message of Lean.
-    pub(crate) message: String,
+    pub message: String,
 }
+
+impl std::fmt::Display for SyntaxError {
+    /// The text that Lean gives, for example `offset 4: unexpected end of input`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "offset {}: {}", self.offset, self.message)
+    }
+}
+
+impl std::error::Error for SyntaxError {}
 
 type Result<T> = std::result::Result<T, SyntaxError>;
 
-/// `Json.parse`.
-pub(crate) fn parse(input: &str) -> Result<Value> {
+/// `Json.parse`: read one JSON value. Space is allowed before and after it.
+///
+/// # Errors
+///
+/// The text is not JSON as Lean reads it. The error has the offset and the
+/// message that Lean gives.
+pub fn parse(input: &str) -> Result<Value> {
     let mut p = Parser {
         input,
         pos: 0,

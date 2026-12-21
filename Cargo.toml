@@ -28,13 +28,16 @@ tokio = { version = "1.54.2", default-features = false, features = ["rt", "time"
 unicode-normalization = "0.1.26"
 webpki-root-certs = "1.0.12"
 windows-sys = { version = "0.61.2", default-features = false }
+zan-cache-lake = { path = "crates/zan-cache-lake", version = "0.0.2" }
 zan-catalogue = { path = "crates/zan-catalogue", version = "0.0.2" }
 zan-cli = { path = "crates/zan-cli", version = "0.0.2" }
 zan-errors = { path = "crates/zan-errors", version = "0.0.2" }
 zan-fetch = { path = "crates/zan-fetch", version = "0.0.2" }
 zan-fs = { path = "crates/zan-fs", version = "0.0.2" }
+zan-hash = { path = "crates/zan-hash", version = "0.0.2" }
 zan-http = { path = "crates/zan-http", version = "0.0.2" }
 zan-imports = { path = "crates/zan-imports", version = "0.0.2" }
+zan-manifest = { path = "crates/zan-manifest", version = "0.0.2" }
 zan-output = { path = "crates/zan-output", version = "0.0.2" }
 zan-store = { path = "crates/zan-store", version = "0.0.2" }
 zan-toolchain = { path = "crates/zan-toolchain", version = "0.0.2" }
