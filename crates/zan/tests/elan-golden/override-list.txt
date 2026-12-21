@@ -1,8 +1,8 @@
 $ elan override list
 exit: 0
 --- stdout
-$ROOT/gone (not a directory)  	leanprover/lean4:v4.37.1
-$ROOT/proj                    	mylink
+$ROOT/gone (not a directory)	leanprover/lean4:v4.37.1
+$ROOT/proj	mylink
 
 --- stderr
 info: you may remove overrides for non-existent directories with
