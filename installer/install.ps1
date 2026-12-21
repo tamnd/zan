@@ -1,0 +1,331 @@
+<#
+.SYNOPSIS
+Install zan, the Lean toolchain and package manager, on Windows.
+
+.DESCRIPTION
+Run it like this:
+
+    powershell -ExecutionPolicy ByPass -c "irm https://zan.tamnd.com/install.ps1 | iex"
+
+The installer downloads zan.exe from the GitHub release, checks its SHA-256,
+puts it in %USERPROFILE%\.local\bin with the proxies (lean.exe, lake.exe and
+the others) as hard links, writes an install receipt and adds the directory
+to the Path of the user. `zan self update` and `zan self uninstall` read the
+receipt.
+
+Environment variables:
+  ZAN_INSTALL_DIR             The install directory
+  ZAN_NO_MODIFY_PATH=1        Do not change the Path of the user
+  ZAN_UNMANAGED_INSTALL=<DIR> Install only the binary in DIR, with no receipt
+                              and no Path change, for CI and containers
+  ZAN_INSTALLER_DOWNLOAD_URL  A mirror with one directory for each release tag
+  ZAN_HOME                    The data directory of zan, for the receipt
+  ZAN_VERSION                 The version to install
+
+.PARAMETER Version
+Install this version, for example 0.1.0.
+
+.PARAMETER InstallDir
+Install in this directory.
+
+.PARAMETER NoModifyPath
+Do not change the Path of the user.
+
+.PARAMETER NoProxies
+Do not make the lean, lake and other proxies.
+
+.PARAMETER AsElan
+Also take over the elan name (zan self install --as-elan).
+
+.PARAMETER Yes
+Do not ask. Put zan before elan on the Path.
+
+.PARAMETER Quiet
+Show only warnings and errors.
+#>
+param(
+    [string]$Version = $env:ZAN_VERSION,
+    [string]$InstallDir = "",
+    [switch]$NoModifyPath,
+    [switch]$NoProxies,
+    [switch]$AsElan,
+    [switch]$Yes,
+    [switch]$Quiet
+)
+
+Set-StrictMode -Version 3
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+
+# The release workflow writes the version and the checksums of the release
+# into the two lines that end with "zan-stamp".
+$ZanStampedVersion = "" # zan-stamp: version
+$ZanStampedChecksums = "" # zan-stamp: checksums
+
+$DefaultDownloadUrl = "https://github.com/tamnd/zan/releases/download"
+$DefaultReleasesUrl = "https://api.github.com/repos/tamnd/zan/releases"
+$Proxies = @("zanx", "lean", "lake", "leanc", "leanmake", "leanchecker", "lean-beam", "lean-beam-mcp")
+
+function Say([string]$Text) {
+    if (-not $Quiet) { [Console]::Error.WriteLine($Text) }
+}
+
+function Warn([string]$Text) {
+    [Console]::Error.WriteLine("warning: $Text")
+}
+
+# Stop the install. The script does not call `exit`, because `irm | iex`
+# runs it in the shell of the user, and `exit` would close that shell.
+function Die([string]$Text) {
+    throw [InvalidOperationException]::new($Text)
+}
+
+function Get-File([string]$Url, [string]$Path) {
+    Invoke-WebRequest -Uri $Url -OutFile $Path -UseBasicParsing
+}
+
+function Get-LatestVersion {
+    $url = if ($env:ZAN_RELEASES_URL) { $env:ZAN_RELEASES_URL } else { $DefaultReleasesUrl }
+    try {
+        $releases = Invoke-RestMethod -Uri "$($url)?per_page=100" -UseBasicParsing
+    } catch {
+        Die "cannot get the list of zan releases: $_. Use -Version to pick a version"
+    }
+    $best = $null
+    foreach ($release in $releases) {
+        if ($release.draft) { continue }
+        if ($release.tag_name -notmatch '^v(\d+\.\d+\.\d+)$') { continue }
+        $candidate = [version]$Matches[1]
+        if ($null -eq $best -or $candidate -gt $best) { $best = $candidate }
+    }
+    if ($null -eq $best) { Die "the list of zan releases has no release" }
+    return $best.ToString()
+}
+
+function Get-Sha256([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+}
+
+function Test-Inside([string]$Path, [string]$Dir) {
+    $p = [IO.Path]::GetFullPath($Path).TrimEnd('\') + '\'
+    $d = [IO.Path]::GetFullPath($Dir).TrimEnd('\') + '\'
+    return $p.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)
+}
+
+# Move $From to $To. Windows does not replace a running executable, but it
+# renames one, so the old file moves aside first.
+function Move-Over([string]$From, [string]$To) {
+    if (Test-Path -LiteralPath $To) {
+        $aside = "$To.old-$PID"
+        Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $To -Destination $aside -Force
+        Move-Item -LiteralPath $From -Destination $To -Force
+        Remove-Item -LiteralPath $aside -Force -ErrorAction SilentlyContinue
+    } else {
+        Move-Item -LiteralPath $From -Destination $To -Force
+    }
+}
+
+function Install-Zan {
+    if ([Net.ServicePointManager]::SecurityProtocol -ne 0) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    }
+
+    $arch = $env:PROCESSOR_ARCHITECTURE
+    if ($env:PROCESSOR_ARCHITEW6432) { $arch = $env:PROCESSOR_ARCHITEW6432 }
+    switch ($arch) {
+        "AMD64" { }
+        "ARM64" { Say "zan has no ARM64 build for Windows yet. The x86_64 build runs in emulation." }
+        default { Die "zan has no build for the $arch processor. Build it from source with ``cargo install --locked zan``" }
+    }
+    $target = "x86_64-pc-windows-msvc"
+    $archive = "zan-$target.zip"
+
+    $base = if ($env:ZAN_INSTALLER_DOWNLOAD_URL) { $env:ZAN_INSTALLER_DOWNLOAD_URL.TrimEnd('/') } else { $DefaultDownloadUrl }
+    if ($base.StartsWith("http://")) { Warn "the download URL $base does not use HTTPS" }
+
+    $unmanaged = [bool]$env:ZAN_UNMANAGED_INSTALL
+    $modifyPath = -not ($NoModifyPath -or $env:ZAN_NO_MODIFY_PATH -eq "1" -or $unmanaged)
+
+    if ($Version) { $Version = $Version.TrimStart('v') }
+    elseif ($ZanStampedVersion) { $Version = $ZanStampedVersion }
+    else { $Version = Get-LatestVersion }
+
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "zan-install-$PID"
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    try {
+        Say "Installing zan $Version ($target)"
+        $zip = Join-Path $tmp $archive
+        try {
+            Get-File "$base/v$Version/$archive" $zip
+        } catch {
+            Die "cannot download $base/v$Version/$archive. Check that zan $Version exists: $_"
+        }
+        if ($Version -eq $ZanStampedVersion -and $ZanStampedChecksums) {
+            $sums = $ZanStampedChecksums
+        } else {
+            $sumsPath = Join-Path $tmp "sha256.sum"
+            try {
+                Get-File "$base/v$Version/sha256.sum" $sumsPath
+            } catch {
+                Die "cannot download the checksum file of zan $($Version): $_"
+            }
+            $sums = Get-Content -LiteralPath $sumsPath -Raw
+        }
+        $expected = $null
+        foreach ($line in ($sums -split "`r?`n")) {
+            $parts = $line.Trim() -split '\s+', 2
+            if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -eq $archive) {
+                $expected = $parts[0].ToLowerInvariant()
+                break
+            }
+        }
+        if (-not $expected) { Die "the checksum file of zan $Version has no line for $archive" }
+        $actual = Get-Sha256 $zip
+        if ($actual -ne $expected) {
+            Die "$archive has SHA-256 $actual, but the release says $expected. zan installed nothing"
+        }
+
+        Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+        $new = Join-Path $tmp "zan-$target\zan.exe"
+        if (-not (Test-Path -LiteralPath $new)) { Die "$archive has no zan-$target\zan.exe" }
+        $got = (& $new --version 2>&1 | Out-String).Trim()
+        if ($got -ne "zan $Version" -and -not $got.StartsWith("zan $Version ")) {
+            Die "the new zan binary does not run on this machine: $got"
+        }
+
+        if ($unmanaged) { $InstallDir = $env:ZAN_UNMANAGED_INSTALL }
+        elseif (-not $InstallDir) {
+            if ($env:ZAN_INSTALL_DIR) { $InstallDir = $env:ZAN_INSTALL_DIR }
+            elseif ($env:XDG_BIN_HOME) { $InstallDir = $env:XDG_BIN_HOME }
+            else { $InstallDir = Join-Path $env:USERPROFILE ".local\bin" }
+        }
+        $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+        $elanHome = if ($env:ELAN_HOME) { $env:ELAN_HOME } else { Join-Path $env:USERPROFILE ".elan" }
+        if (Test-Inside $InstallDir $elanHome) {
+            Die "$InstallDir is a directory of elan. zan never changes the files of elan"
+        }
+        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+        # Find the proxies that we may replace: missing ones, and copies or hard
+        # links of the old zan.exe.
+        $zanExe = Join-Path $InstallDir "zan.exe"
+        $oldHash = if (Test-Path -LiteralPath $zanExe) { Get-Sha256 $zanExe } else { $null }
+        $ourProxies = @()
+        if (-not $NoProxies) {
+            foreach ($name in $Proxies) {
+                $path = Join-Path $InstallDir "$name.exe"
+                if (-not (Test-Path -LiteralPath $path)) {
+                    $ourProxies += $name
+                } elseif ($oldHash -and (Get-Sha256 $path) -eq $oldHash) {
+                    $ourProxies += $name
+                } else {
+                    Warn "zan keeps $path, because it is not a link to zan"
+                }
+            }
+        }
+
+        $staged = Join-Path $InstallDir ".zan-new-$PID.exe"
+        Copy-Item -LiteralPath $new -Destination $staged -Force
+        Move-Over $staged $zanExe
+        foreach ($name in $ourProxies) {
+            $link = Join-Path $InstallDir ".zan-link-$PID.exe"
+            Remove-Item -LiteralPath $link -Force -ErrorAction SilentlyContinue
+            try {
+                New-Item -ItemType HardLink -Path $link -Target $zanExe | Out-Null
+            } catch {
+                Copy-Item -LiteralPath $zanExe -Destination $link -Force
+            }
+            Move-Over $link (Join-Path $InstallDir "$name.exe")
+        }
+
+        if ($unmanaged) {
+            Say "Installed zan $Version in $InstallDir"
+            return
+        }
+
+        # Find elan on the Path, and ask if zan goes before it.
+        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        if ($null -eq $userPath) { $userPath = "" }
+        $entries = @($userPath -split ';' | Where-Object { $_ })
+        $same = { param($a, $b) $a.TrimEnd('\') -ieq $b.TrimEnd('\') }
+        $elanBin = Join-Path $elanHome "bin"
+        $elanFirst = $false
+        $elanOnPath = @(($env:Path -split ';') | Where-Object { $_ -and (& $same $_ $elanBin) }).Count -gt 0
+        if ($elanOnPath) {
+            Say ""
+            Say "elan is installed in $elanHome. zan does not change or remove it."
+            Say "zan and elan both provide lean and lake, and Windows runs the first one on the Path."
+            Say "zan reads the toolchains of elan, so the two can live side by side."
+            if ($modifyPath) {
+                if ($Yes) {
+                    $elanFirst = $true
+                } elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+                    $answer = Read-Host "Put zan before elan on the Path? [Y/n]"
+                    $elanFirst = $answer -eq "" -or $answer -match '^(y|yes)$'
+                } else {
+                    Say "Run the installer with -Yes to put zan before elan on the Path."
+                }
+            }
+        }
+
+        $edits = @()
+        if ($modifyPath) {
+            $present = @($entries | Where-Object { & $same $_ $InstallDir }).Count -gt 0
+            $newEntries = $null
+            if ($elanFirst) {
+                $rest = @($entries | Where-Object { -not (& $same $_ $InstallDir) })
+                $newEntries = @($InstallDir) + $rest
+            } elseif (-not $present) {
+                $newEntries = $entries + @($InstallDir)
+            }
+            if ($null -ne $newEntries) {
+                [Environment]::SetEnvironmentVariable("Path", ($newEntries -join ';'), "User")
+                $env:Path = "$InstallDir;$env:Path"
+                if (-not $present) {
+                    $edits += [ordered]@{ kind = "windows_user_path"; dir = $InstallDir }
+                    Say "Added $InstallDir to the Path of the user. Open a new terminal to use it."
+                }
+            }
+        }
+
+        $zanHome = if ($env:ZAN_HOME) { $env:ZAN_HOME } else { Join-Path $env:APPDATA "zan\data" }
+        New-Item -ItemType Directory -Force -Path $zanHome | Out-Null
+        $receipt = [ordered]@{
+            schema = 1
+            installer = "install.ps1"
+            version = $Version
+            target = $target
+            install_dir = $InstallDir
+            binary = "zan.exe"
+            proxies = [string[]]$ourProxies
+        }
+        if ($env:ZAN_INSTALLER_DOWNLOAD_URL) { $receipt.download_url = $base }
+        $receipt.path_edits = [object[]]$edits
+        $json = ConvertTo-Json -InputObject $receipt -Depth 5
+        $receiptPath = Join-Path $zanHome "receipt.json"
+        $receiptTemp = "$receiptPath.tmp-$PID"
+        [IO.File]::WriteAllText($receiptTemp, $json + "`n", (New-Object Text.UTF8Encoding $false))
+        Move-Item -LiteralPath $receiptTemp -Destination $receiptPath -Force
+
+        Say ""
+        Say "Installed zan $Version in $InstallDir"
+
+        if ($AsElan) {
+            & $zanExe self install --as-elan
+            if ($LASTEXITCODE -ne 0) {
+                Warn "``zan self install --as-elan`` did not work. zan is installed, and elan is not changed"
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+try {
+    Install-Zan
+} catch {
+    [Console]::Error.WriteLine("error: $($_.Exception.Message)")
+    if ($PSCommandPath) { exit 1 }
+    $global:LASTEXITCODE = 1
+}

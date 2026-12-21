@@ -24,6 +24,7 @@ zan-fs.workspace = true
 zan-http.workspace = true
 zan-manifest.workspace = true
 zan-output.workspace = true
+zan-self.workspace = true
 zan-store.workspace = true
 zan-toolchain.workspace = true
 zan-version.workspace = true

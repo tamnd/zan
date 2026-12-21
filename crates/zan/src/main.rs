@@ -15,13 +15,14 @@ mod elan;
 mod lake;
 mod maintain;
 mod proxy;
+mod selfcmd;
 #[cfg(unix)]
 mod serve;
 #[cfg(unix)]
 mod setup;
 mod toolchain;
 
-use zan_cli::args::{CacheCommand, Command, GlobalArgs, ToolchainCommand};
+use zan_cli::args::{CacheCommand, Command, GlobalArgs, SelfCommand, ToolchainCommand};
 use zan_cli::{OverrideError, Personality};
 use zan_errors::{Diagnostic, Exit};
 use zan_output::{Environment, Event, Mode, Painter, Printer, Style};
@@ -50,6 +51,15 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
     if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
         let _ = writeln!(io::stdout().lock(), "zan {VERSION}");
         return ExitCode::SUCCESS;
+    }
+
+    // An update on Windows leaves the old binary as `zan.exe.old-<pid>`,
+    // because Windows does not delete a running executable.
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        zan_self::cleanup_old(dir);
     }
 
     let toolchain = match zan_cli::take_toolchain_override(&mut args) {
@@ -128,6 +138,15 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             out.finish(maintain::prune(ci, &cli.global, &out))
         }
         Command::Gc(args) => out.finish(maintain::gc(&args, &cli.global, &out)),
+        Command::Zan(SelfCommand::Update { version, dry_run }) => out.finish(selfcmd::update(
+            version.as_deref(),
+            dry_run,
+            &cli.global,
+            &out,
+        )),
+        Command::Zan(SelfCommand::Uninstall { purge, yes }) => {
+            selfcmd::uninstall(purge, yes, &cli.global, &out)
+        }
         command => out.error(
             &format!(
                 "`zan {}` is not available in zan {VERSION}. See {PLAN_URL} for the plan",

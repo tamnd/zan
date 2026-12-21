@@ -1,0 +1,293 @@
+//! `zan self update` against a local server that serves fake releases.
+
+#![cfg(unix)]
+
+mod common;
+#[path = "../../zan-http/tests/common/server.rs"]
+mod server;
+
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{Install, fake_zan, tar_gz};
+use server::{Reply, Server};
+use zan_errors::Code;
+use zan_fetch::Sha256;
+use zan_http::{Client, Config};
+use zan_self::{Error, Source, UpdateOptions, Version, same_file, update};
+
+const TARGET: &str = match zan_self::TARGET {
+    Some(target) => target,
+    None => "x86_64-unknown-linux-gnu",
+};
+
+fn client() -> Client {
+    Client::new(Config {
+        allow_http: true,
+        attempts: 1,
+        backoff_base: Duration::from_millis(1),
+        backoff_max: Duration::from_millis(5),
+        ..Config::default()
+    })
+    .unwrap()
+}
+
+fn v(text: &str) -> Version {
+    text.parse().unwrap()
+}
+
+/// A server with the releases `versions`. The release list is at
+/// `/releases`, and the files are at `/download/v<version>/<file>`.
+/// `bad_sum` gives a wrong checksum for that version.
+fn serve(versions: &[&str], bad_sum: Option<&str>) -> Server {
+    let asset = zan_self::archive_name(TARGET);
+    let member = zan_self::binary_member(TARGET);
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut list = Vec::new();
+    for version in versions {
+        let archive = tar_gz(&[
+            (&format!("zan-{TARGET}/"), b""),
+            (&format!("zan-{TARGET}/README.md"), b"readme"),
+            (&member, &fake_zan(version)),
+        ]);
+        let sum = if bad_sum == Some(*version) {
+            Sha256::of(b"something else")
+        } else {
+            Sha256::of(&archive)
+        };
+        let sums = format!("{sum}  {asset}\n{}  zan-other.zip\n", Sha256::of(b"x"));
+        files.insert(
+            format!("/download/v{version}/sha256.sum"),
+            sums.into_bytes(),
+        );
+        files.insert(format!("/download/v{version}/{asset}"), archive);
+        list.push(serde_json::json!({
+            "tag_name": format!("v{version}"),
+            "draft": false,
+            "prerelease": true,
+            "assets": [{ "name": asset }, { "name": "sha256.sum" }],
+        }));
+    }
+    list.push(
+        serde_json::json!({ "tag_name": "v9.0.0", "draft": true, "assets": [{ "name": asset }] }),
+    );
+    let list = serde_json::to_vec(&list).unwrap();
+    let files = Arc::new(files);
+    Server::start(move |_, request| {
+        let path = request.path.split('?').next().unwrap_or_default();
+        if path == "/releases" {
+            return Reply::ok(&list);
+        }
+        match files.get(path) {
+            Some(body) => Reply::ok(body),
+            None => Reply::status(404),
+        }
+    })
+}
+
+fn source(server: &Server) -> Source {
+    Source {
+        api: server.url("/releases"),
+        download: server.url("/download"),
+        token: None,
+    }
+}
+
+fn downloads(server: &Server) -> usize {
+    server
+        .requests()
+        .iter()
+        .filter(|r| r.path.contains("/download/"))
+        .count()
+}
+
+#[test]
+fn updates_binary_proxies_and_receipt() {
+    let install = Install::new("0.1.0");
+    let server = serve(&["0.1.0", "0.2.0", "0.1.5", "0.3.0-rc.1"], None);
+    let result = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &install.exe(),
+        &v("0.1.0"),
+        &UpdateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(result.to, v("0.2.0"));
+    assert!(!result.is_downgrade() && !result.is_up_to_date());
+    assert_eq!(
+        result.relinked,
+        [install.bin.join("lean"), install.bin.join("lake")]
+    );
+    assert_eq!(result.asset, zan_self::archive_name(TARGET));
+    assert_eq!(result.sha256.len(), 64);
+    assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.2.0"));
+    assert!(same_file(&install.exe(), &install.bin.join("lean")));
+    assert!(same_file(&install.exe(), &install.bin.join("lake")));
+    assert!(!install.bin.join("zanx").exists());
+    let receipt = zan_self::Receipt::load(&install.home.join(zan_self::RECEIPT))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.version, "0.2.0");
+    let names: Vec<_> = fs::read_dir(&install.bin)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+}
+
+#[test]
+fn pre_release_only_from_a_pre_release() {
+    let install = Install::new("0.3.0-rc.0");
+    let server = serve(&["0.2.0", "0.3.0-rc.1"], None);
+    let result = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &install.exe(),
+        &v("0.3.0-rc.0"),
+        &UpdateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(result.to, v("0.3.0-rc.1"));
+    assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.3.0-rc.1"));
+}
+
+#[test]
+fn dry_run_and_up_to_date_change_nothing() {
+    let install = Install::new("0.1.0");
+    let server = serve(&["0.1.0", "0.2.0"], None);
+    let options = UpdateOptions {
+        version: None,
+        dry_run: true,
+    };
+    let exe = install.exe();
+    let result = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &exe,
+        &v("0.1.0"),
+        &options,
+    )
+    .unwrap();
+    assert!(result.dry_run);
+    assert_eq!(result.to, v("0.2.0"));
+    assert_eq!(fs::read(&exe).unwrap(), fake_zan("0.1.0"));
+    let options = UpdateOptions::default();
+    let result = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &exe,
+        &v("0.2.0"),
+        &options,
+    )
+    .unwrap();
+    assert!(result.is_up_to_date());
+    assert_eq!(downloads(&server), 0);
+}
+
+#[test]
+fn pinned_version_can_downgrade() {
+    let install = Install::new("0.2.0");
+    let server = serve(&["0.1.0", "0.2.0"], None);
+    let options = UpdateOptions {
+        version: Some(v("0.1.0")),
+        dry_run: false,
+    };
+    let result = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &install.exe(),
+        &v("0.2.0"),
+        &options,
+    )
+    .unwrap();
+    assert!(result.is_downgrade());
+    assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.1.0"));
+    // A pinned version does not need the release list.
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|r| !r.path.starts_with("/releases"))
+    );
+}
+
+#[test]
+fn bad_checksum_changes_nothing() {
+    let install = Install::new("0.1.0");
+    let server = serve(&["0.2.0"], Some("0.2.0"));
+    let err = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &install.exe(),
+        &v("0.1.0"),
+        &UpdateOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Checksum { .. }), "{err}");
+    assert_eq!(err.code(), Code::VerifyFailed);
+    assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.1.0"));
+    assert!(same_file(&install.exe(), &install.bin.join("lean")));
+    assert_eq!(fs::read_dir(&install.bin).unwrap().count(), 3);
+}
+
+#[test]
+fn unknown_version() {
+    let install = Install::new("0.1.0");
+    let server = serve(&["0.2.0"], None);
+    let options = UpdateOptions {
+        version: Some(v("0.4.0")),
+        dry_run: false,
+    };
+    let err = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &install.exe(),
+        &v("0.1.0"),
+        &options,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::UnknownVersion(_)), "{err}");
+    assert_eq!(err.code(), Code::VersionNotFound);
+}
+
+#[test]
+fn refuses_without_receipt_or_for_another_zan() {
+    let install = Install::new("0.1.0");
+    let server = serve(&["0.2.0"], None);
+    let other = install.path("other/zan");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, fake_zan("0.1.0")).unwrap();
+    let err = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &other,
+        &v("0.1.0"),
+        &UpdateOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::OtherInstall { .. }), "{err}");
+    fs::remove_file(install.home.join(zan_self::RECEIPT)).unwrap();
+    let err = update(
+        &client(),
+        &source(&server),
+        &install.home,
+        &install.exe(),
+        &v("0.1.0"),
+        &UpdateOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::NoReceipt { .. }), "{err}");
+    assert_eq!(err.code(), Code::SettingInvalid);
+    assert!(server.requests().is_empty());
+}

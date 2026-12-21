@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 
-use zan_cli::args::{BuildArgs, CacheCommand, ColorArg, Command, LinkModeArg, NewArgs, Template};
+use zan_cli::args::{
+    BuildArgs, CacheCommand, ColorArg, Command, LinkModeArg, NewArgs, SelfCommand, Template,
+};
 use zan_cli::value::MemLimit;
 use zan_output::{ColorChoice, Mode};
 
@@ -96,6 +98,13 @@ fn command_paths() {
     assert!(matches!(
         parse(&["cache", "dir"]).command,
         Command::Cache(CacheCommand::Dir)
+    ));
+    assert!(matches!(
+        parse(&["self", "uninstall", "--purge", "-y"]).command,
+        Command::Zan(SelfCommand::Uninstall {
+            purge: true,
+            yes: true
+        })
     ));
 }
 

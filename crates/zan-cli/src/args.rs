@@ -712,11 +712,15 @@ pub enum SelfCommand {
         #[arg(long)]
         as_elan: bool,
     },
-    /// Remove zan and its proxies.
+    /// Remove zan, its proxies and the lines that the installer added to
+    /// shell profiles.
     Uninstall {
-        /// Also remove the store.
+        /// Also remove the store, the settings and the data directory of zan.
         #[arg(long)]
         purge: bool,
+        /// Do not ask before `--purge` removes files.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
