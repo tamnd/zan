@@ -1779,6 +1779,7 @@ dependencies = [
 name = "zan"
 version = "0.0.2"
 dependencies = [
+ "libc",
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",

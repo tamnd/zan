@@ -10,11 +10,17 @@
 //! The environment of the program is the same as with elan:
 //! `ELAN_TOOLCHAIN` names the toolchain, `LEAN_RECURSION_COUNT` goes up by
 //! one, and the directory of the proxies is first on `PATH`.
+//!
+//! `lake` is different in two ways. Its cache is in the cache of zan
+//! (`LAKE_CACHE_DIR`). And `ELAN` is empty, so when `lake update` changes
+//! `lean-toolchain`, Lake stops with exit code 4 and does not start elan.
+//! zan then runs the same Lake command again with the new toolchain. So
+//! zan waits for `lake` on all systems and does not replace itself.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, ExitStatus};
 
 use zan_cli::args::GlobalArgs;
 use zan_errors::Diagnostic;
@@ -30,6 +36,10 @@ use crate::{Output, override_error};
 /// (`LEAN_RECURSION_COUNT_MAX`).
 const RECURSION_MAX: u32 = 5;
 
+/// The exit code of Lake when it changed `lean-toolchain` and must start
+/// again (`restartCode` in Lake).
+const LAKE_RESTART: i32 = 4;
+
 /// Run the program `program` of the active toolchain with the arguments
 /// after `args[0]`.
 pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
@@ -37,24 +47,51 @@ pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
         Ok(argument) => argument,
         Err(err) => return override_error(&err),
     };
-    let argv0 = args.first().cloned().unwrap_or_default();
     let global = GlobalArgs {
         toolchain: argument,
         offline: flag("ZAN_OFFLINE"),
         ..GlobalArgs::default()
     };
-    let result = command(program, &argv0, &global).and_then(|mut command| {
-        command.args(args.iter().skip(1));
-        exec(command)
-    });
+    let result = if program == "lake" {
+        lake(&args, &global)
+    } else {
+        command(program, &args, &global).and_then(|(command, _)| exec(command))
+    };
     match result {
         Ok(code) => code,
         Err(diagnostic) => Output::new(&global).finish(Err(diagnostic)),
     }
 }
 
-/// Make the command for `program`, with its environment.
-fn command(program: &str, argv0: &OsStr, global: &GlobalArgs) -> Result<Command, Diagnostic> {
+/// Run `lake`. If Lake stops with exit code 4 and the active toolchain is
+/// now a different one, run the same command again one time with the new
+/// toolchain.
+fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> {
+    let (first, name) = command("lake", args, global)?;
+    let status = wait(first)?;
+    if status.code() != Some(LAKE_RESTART) {
+        return Ok(exit(status));
+    }
+    let (again, new) = command("lake", args, global)?;
+    if new == name {
+        return Ok(exit(status));
+    }
+    let note = painter().paint(Style::Hint, "note");
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{note}: Lake changed the toolchain from {name} to {new}, so zan runs Lake again"
+    );
+    Ok(exit(wait(again)?))
+}
+
+/// Make the command for `program` with the arguments after `args[0]`, and
+/// its environment. Also give the name of the toolchain.
+fn command(
+    program: &str,
+    args: &[OsString],
+    global: &GlobalArgs,
+) -> Result<(Command, String), Diagnostic> {
+    let argv0 = args.first().map_or(OsStr::new(""), OsString::as_os_str);
     let cx = Context::new(global)?;
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
@@ -90,12 +127,36 @@ fn command(program: &str, argv0: &OsStr, global: &GlobalArgs) -> Result<Command,
     }
 
     let mut command = new_command(&target);
+    command.args(args.iter().skip(1));
     command
         .env("ELAN_TOOLCHAIN", &name)
         .env("ZAN_TOOLCHAIN", &name)
         .env("LEAN_RECURSION_COUNT", (count + 1).to_string());
     if let Some(home) = cx.dirs.elan_home.as_deref().filter(|home| home.is_dir()) {
         command.env("ELAN_HOME", home);
+    }
+    match program {
+        "lake" => {
+            // An empty `LAKE_CACHE_DIR` turns the cache off, so zan keeps it.
+            if std::env::var_os("LAKE_CACHE_DIR").is_none() {
+                command.env("LAKE_CACHE_DIR", cx.dirs.cache.join("lake-v1"));
+            }
+            // Without elan, Lake stops with exit code 4 when it changes
+            // `lean-toolchain`, and zan runs it again.
+            command.env("ELAN", "");
+        }
+        "lean" if std::env::var_os("LAKE").is_none() && args.iter().any(|a| a == "--server") => {
+            // The language server runs `lake setup-file` through `LAKE`, so
+            // it uses the proxy, and the cache of zan.
+            let lake = proxies
+                .as_deref()
+                .map(|dir| dir.join(format!("lake{}", std::env::consts::EXE_SUFFIX)))
+                .filter(|lake| lake.is_file());
+            if let Some(lake) = lake {
+                command.env("LAKE", lake);
+            }
+        }
+        _ => {}
     }
     let mut first = Vec::new();
     first.extend(proxies);
@@ -106,7 +167,7 @@ fn command(program: &str, argv0: &OsStr, global: &GlobalArgs) -> Result<Command,
     if let Some(path) = prepend_path(first) {
         command.env("PATH", path);
     }
-    Ok(command)
+    Ok((command, name))
 }
 
 /// elan's two notes for a toolchain from an override. Scripts look for
@@ -239,19 +300,69 @@ fn exec(mut command: Command) -> Result<ExitCode, Diagnostic> {
     Err(run_error(&command, error))
 }
 
-/// Start the command, wait, and exit with its exit code. Ctrl+C goes to
-/// all the processes of the console, so zan ignores it and waits for the
-/// program to stop.
+/// Start the command, wait, and exit with its exit code.
 #[cfg(windows)]
-fn exec(mut command: Command) -> Result<ExitCode, Diagnostic> {
+fn exec(command: Command) -> Result<ExitCode, Diagnostic> {
+    Ok(exit(wait(command)?))
+}
+
+/// Start the command and wait for it. Ctrl+C goes to all the processes of
+/// the console, so zan ignores it and waits for the program to stop.
+#[cfg(windows)]
+fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
     #[allow(unsafe_code, reason = "the console API of Windows has no safe wrapper")]
     // SAFETY: a null handler with `TRUE` only tells Windows to ignore Ctrl+C
     // in this process. The child process does not inherit this setting.
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1);
     }
-    let status = command.status().map_err(|e| run_error(&command, e))?;
+    command.status().map_err(|e| run_error(&command, e))
+}
+
+/// Exit with the exit code of the program.
+#[cfg(windows)]
+fn exit(status: ExitStatus) -> ExitCode {
     std::process::exit(status.code().unwrap_or(1));
+}
+
+/// Start the command and wait for it. Ctrl+C and Ctrl+\ go to all the
+/// processes of the terminal, so zan catches them and waits for the
+/// program to stop. The program gets the default handlers.
+#[cfg(unix)]
+fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
+    extern "C" fn ignore(_: libc::c_int) {}
+    for signal in [libc::SIGINT, libc::SIGQUIT] {
+        #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
+        // SAFETY: the handler does nothing, so it is safe in a signal. A new
+        // program does not keep a handler, so the child gets the default.
+        unsafe {
+            libc::signal(
+                signal,
+                ignore as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
+        }
+    }
+    command.status().map_err(|e| run_error(&command, e))
+}
+
+/// Exit with the exit code of the program. If a signal stopped the
+/// program, stop zan with the same signal.
+#[cfg(unix)]
+fn exit(status: ExitStatus) -> ExitCode {
+    use std::os::unix::process::ExitStatusExt as _;
+    if let Some(signal) = status.signal() {
+        #[allow(unsafe_code, reason = "libc has no safe wrapper for signal and raise")]
+        // SAFETY: these calls change only the handler of one signal of this
+        // process, and send that signal to this process.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
+        }
+        return ExitCode::from(u8::try_from(128 + signal).unwrap_or(1));
+    }
+    status.code().map_or(ExitCode::FAILURE, |code| {
+        ExitCode::from(u8::try_from(code).unwrap_or(1))
+    })
 }
 
 #[cfg(all(test, unix))]
