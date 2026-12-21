@@ -1,5 +1,6 @@
 //! Adopt: turn a directory into objects and a tree without a second copy.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::num::NonZero;
@@ -49,6 +50,8 @@ struct FileJob {
     rel: String,
     path: PathBuf,
     exec: bool,
+    /// The object id, if the caller knows it.
+    known: Option<ObjectId>,
 }
 
 impl Store {
@@ -68,8 +71,27 @@ impl Store {
     /// executable if any execute bit is set. On other platforms no file is
     /// executable. Use [`Store::publish`] to move `dir` into its place.
     pub fn adopt(&self, dir: &Path) -> Result<Adopted, Error> {
-        let (mut entries, jobs) = walk(dir)?;
-        let results = self.adopt_files(&jobs)?;
+        self.adopt_hashed(dir, &HashMap::new())
+    }
+
+    /// [`Store::adopt`] with the BLAKE3 of some files, so that zan does not
+    /// read them again. The keys are paths relative to `dir` with `/`
+    /// separators. An extraction computes the digests while it writes the
+    /// files, and a toolchain of 3.4 GiB is then read from disk one time
+    /// fewer.
+    ///
+    /// The caller must make sure that no file changed after it computed the
+    /// digest. A wrong digest puts a bad object into the store.
+    pub fn adopt_hashed(
+        &self,
+        dir: &Path,
+        known: &HashMap<String, ObjectId>,
+    ) -> Result<Adopted, Error> {
+        let (mut entries, mut jobs) = walk(dir)?;
+        for job in &mut jobs {
+            job.known = known.get(&job.rel).copied();
+        }
+        let results = self.adopt_files(dir, &jobs)?;
         let mut adopted = Adopted {
             tree: Tree::new(Vec::new())?,
             files: 0,
@@ -101,64 +123,87 @@ impl Store {
         Ok(adopted)
     }
 
-    /// Adopt the files on up to [`MAX_THREADS`] threads. The results are in
-    /// the order of `jobs`.
-    fn adopt_files(&self, jobs: &[FileJob]) -> Result<Vec<(ObjectId, u64, Outcome)>, Error> {
-        let threads = thread::available_parallelism()
-            .map_or(1, NonZero::get)
-            .clamp(1, MAX_THREADS)
-            .min(jobs.len().max(1));
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
-        let mut results = vec![None; jobs.len()];
-        let parts = thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut done = Vec::new();
-                        while !stop.load(Ordering::Relaxed) {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(job) = jobs.get(i) else { break };
-                            match self.adopt_file(&job.path, job.exec) {
-                                Ok(result) => done.push((i, result)),
-                                Err(e) => {
-                                    stop.store(true, Ordering::Relaxed);
-                                    return Err(e);
-                                }
-                            }
-                        }
-                        Ok(done)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("an adopt thread does not panic"))
-                .collect::<Vec<_>>()
-        });
-        for part in parts {
-            for (i, result) in part? {
-                results[i] = Some(result);
-            }
+    /// Adopt the files in three steps, each on up to [`MAX_THREADS`]
+    /// threads. The results are in the order of `jobs`.
+    ///
+    /// 1. Find the object id of each file. A file that becomes a new object
+    ///    becomes read-only. On platforms without `syncfs`, zan syncs it.
+    /// 2. On Linux, sync the file system one time. An `fsync` for each of
+    ///    19,000 files takes minutes on a slow disk, and one `syncfs` takes
+    ///    a second.
+    /// 3. Link each file into `objects-v1`, or replace it with a link to the
+    ///    object that is there.
+    ///
+    /// So the data of each object is on the disk before its name is in
+    /// `objects-v1`.
+    fn adopt_files(
+        &self,
+        dir: &Path,
+        jobs: &[FileJob],
+    ) -> Result<Vec<(ObjectId, u64, Outcome)>, Error> {
+        let each = !cfg!(target_os = "linux");
+        let prepared = parallel(jobs, |job| self.prepare_file(job, each))?;
+        if !each && prepared.iter().any(|p| p.ready) {
+            zan_fs::sync_filesystem(dir)?;
         }
-        Ok(results
-            .into_iter()
-            .map(|r| r.expect("each job has a result"))
-            .collect())
+        let work: Vec<(&FileJob, Prepared)> = jobs.iter().zip(prepared).collect();
+        parallel(&work, |(job, prepared)| self.link_file(job, *prepared))
     }
 
-    fn adopt_file(&self, path: &Path, exec: bool) -> Result<(ObjectId, u64, Outcome), Error> {
+    /// Step 1 of [`Store::adopt_files`].
+    fn prepare_file(&self, job: &FileJob, sync: bool) -> Result<Prepared, Error> {
+        let (path, exec) = (job.path.as_path(), job.exec);
         let file = File::open(path).map_err(Error::io("open", path))?;
-        let (id, size) = hash_reader(&file).map_err(Error::io("read", path))?;
-        let target = self.object_path(&id, exec);
-        if target.is_file() {
-            drop(file);
-            return Ok((id, size, link_existing(&target, path, exec)?));
+        let (id, size) = match job.known {
+            Some(id) => {
+                let size = file
+                    .metadata()
+                    .map_err(Error::io("read the metadata of", path))?
+                    .len();
+                (id, size)
+            }
+            None => hash_reader(&file).map_err(Error::io("read", path))?,
+        };
+        if self.object_path(&id, exec).is_file() {
+            return Ok(Prepared {
+                id,
+                size,
+                ready: false,
+            });
         }
         set_read_only_path(path, exec)?;
-        #[cfg(unix)]
-        file.sync_all().map_err(Error::io("sync", path))?;
-        drop(file);
+        if sync && cfg!(unix) {
+            file.sync_all().map_err(Error::io("sync", path))?;
+        }
+        Ok(Prepared {
+            id,
+            size,
+            ready: true,
+        })
+    }
+
+    /// Step 3 of [`Store::adopt_files`].
+    fn link_file(
+        &self,
+        job: &FileJob,
+        prepared: Prepared,
+    ) -> Result<(ObjectId, u64, Outcome), Error> {
+        let (path, exec) = (job.path.as_path(), job.exec);
+        let Prepared { id, size, ready } = prepared;
+        let target = self.object_path(&id, exec);
+        if target.is_file() {
+            return Ok((id, size, link_existing(&target, path, exec)?));
+        }
+        if !ready {
+            // The object was in the store in step 1, and now it is not, for
+            // example because `gc` removed it. Prepare the file the slow way.
+            set_read_only_path(path, exec)?;
+            if cfg!(unix) {
+                File::open(path)
+                    .and_then(|f| f.sync_all())
+                    .map_err(Error::io("sync", path))?;
+            }
+        }
         let shard = self.shard(&target)?;
         match fs::hard_link(path, &target) {
             Ok(()) => {
@@ -175,6 +220,64 @@ impl Store {
             }
         }
     }
+}
+
+/// The result of step 1 of [`Store::adopt_files`].
+#[derive(Debug, Clone, Copy)]
+struct Prepared {
+    id: ObjectId,
+    size: u64,
+    /// The file is read-only, and synced or waiting for the one `syncfs`.
+    ready: bool,
+}
+
+/// Run `f` on each item on up to [`MAX_THREADS`] threads. The results are
+/// in the order of `items`. After the first error the threads stop.
+fn parallel<T: Sync, U: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> Result<U, Error> + Sync,
+) -> Result<Vec<U>, Error> {
+    let threads = thread::available_parallelism()
+        .map_or(1, NonZero::get)
+        .clamp(1, MAX_THREADS)
+        .min(items.len().max(1));
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let parts = thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        match f(item) {
+                            Ok(result) => done.push((i, result)),
+                            Err(e) => {
+                                stop.store(true, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(done)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("an adopt thread does not panic"))
+            .collect::<Vec<_>>()
+    });
+    let mut results: Vec<Option<U>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    for part in parts {
+        for (i, result) in part? {
+            results[i] = Some(result);
+        }
+    }
+    Ok(results
+        .into_iter()
+        .map(|r| r.expect("each item has a result"))
+        .collect())
 }
 
 /// Replace the file at `path` with a hard link to the object at `target`.
@@ -272,7 +375,12 @@ fn walk(root: &Path) -> Result<(Vec<Entry>, Vec<FileJob>), Error> {
                 entries.push(Entry::symlink(rel, target.replace('\\', "/")));
             } else if kind.is_file() {
                 let exec = is_exec(&item).map_err(Error::io("read the metadata of", &path))?;
-                jobs.push(FileJob { rel, path, exec });
+                jobs.push(FileJob {
+                    rel,
+                    path,
+                    exec,
+                    known: None,
+                });
             } else {
                 return Err(Error::Special(path));
             }

@@ -130,3 +130,61 @@ fn proxy_names_select_the_proxy() {
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stderr).contains("cannot run `lean` as a proxy yet"));
 }
+
+/// Run zan with an empty store and an empty elan home.
+fn zan_in(home: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .env_remove("ZAN_JSON")
+        .env_remove("ZAN_COLOR")
+        .env_remove("ZAN_OFFLINE")
+        .env("NO_COLOR", "1")
+        .env("ZAN_CACHE_DIR", home.join("cache"))
+        .env("ELAN_HOME", home.join("elan"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn toolchain_list_shows_the_channels() {
+    let home = tempfile::tempdir().unwrap();
+    let out = zan_in(home.path(), &["toolchain", "list"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.starts_with("Available: stable v4."), "{stdout}");
+    assert!(stdout.contains(" \u{b7} nightly nightly-"), "{stdout}");
+
+    let out = zan_in(home.path(), &["--json", "toolchain", "list"]);
+    assert!(out.status.success());
+    assert!(text(&out.stdout).contains(r#""type":"toolchain.available""#));
+}
+
+#[test]
+fn toolchain_uninstall_of_a_missing_toolchain_fails() {
+    let home = tempfile::tempdir().unwrap();
+    let out = zan_in(home.path(), &["toolchain", "uninstall", "v4.37.1"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.starts_with("error[Z0501]: zan did not install `leanprover/lean4:v4.37.1`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn toolchain_install_offline_fails() {
+    let home = tempfile::tempdir().unwrap();
+    let out = zan_in(
+        home.path(),
+        &["--offline", "toolchain", "install", "v4.37.1"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("Z0101"), "{err}");
+    let left = std::fs::read_dir(home.path().join("cache/toolchains-v1"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| Path::new(n).extension().is_none_or(|e| e != "lock"))
+        .count();
+    assert_eq!(left, 0);
+}

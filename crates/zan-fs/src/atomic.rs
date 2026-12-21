@@ -199,6 +199,29 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Write all data of the file system that has `path` to the disk.
+///
+/// One call is much faster than one `fsync` for each of many new files: a
+/// toolchain has about 19,000 files, and their `fsync` calls take minutes
+/// on a slow disk. Linux has `syncfs` for this. On other platforms the
+/// function does nothing and returns `false`, and the caller must sync each
+/// file.
+pub fn sync_filesystem(path: &Path) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = File::open(path).at("open", path)?;
+        rustix::fs::syncfs(&dir)
+            .map_err(std::io::Error::from)
+            .at("sync the file system of", path)?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
 /// Returns `true` if `name` is the name of a temporary file from this module.
 #[allow(
     clippy::case_sensitive_file_extension_comparisons,

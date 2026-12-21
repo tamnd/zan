@@ -1,0 +1,202 @@
+//! From a toolchain name to an archive in the catalogue.
+
+use std::path::Path;
+
+use zan_catalogue::{Asset, Catalogue, Origin, Platform, Release};
+use zan_version::{Channel, Lookup, Remote, ToolchainName};
+
+use crate::Error;
+use crate::dirs::has_lean;
+
+/// A release that zan can install, with the archive for one platform.
+#[derive(Debug, Clone)]
+pub struct Target<'a> {
+    /// The canonical name, for example `leanprover/lean4:v4.37.1`. It
+    /// names a release, never a channel.
+    pub name: Remote,
+    /// The channel that the user gave, if any.
+    pub channel: Option<Channel>,
+    /// The origin in the catalogue.
+    pub origin: &'a Origin,
+    /// The release in the catalogue.
+    pub release: &'a Release,
+    /// The archive for the platform.
+    pub asset: &'a Asset,
+    /// The SHA-256 of the archive.
+    pub sha256: [u8; 32],
+    /// The URL of the archive.
+    pub url: String,
+}
+
+impl Target<'_> {
+    /// The directory name of the toolchain, for example
+    /// `leanprover--lean4---v4.37.1`.
+    pub fn dir_name(&self) -> String {
+        self.name.dir_name()
+    }
+}
+
+/// Paths are toolchains if they have `bin/lean`. zan has no linked
+/// toolchains yet.
+struct FsLookup;
+
+impl Lookup for FsLookup {
+    fn has_lean(&self, dir: &Path) -> bool {
+        has_lean(dir)
+    }
+
+    fn is_linked(&self, _name: &str) -> bool {
+        false
+    }
+}
+
+/// Parse a toolchain name with elan's grammar. A relative path is relative
+/// to `cwd`.
+pub fn parse(name: &str, cwd: &Path) -> Result<ToolchainName, Error> {
+    zan_version::parse_name(name.trim(), cwd, &FsLookup).map_err(Error::Name)
+}
+
+/// Parse a name and replace a channel with the newest release of the
+/// channel in the catalogue.
+///
+/// A name that is not a release, for example a path, is an error. A release
+/// that is not in the catalogue is not an error here, so that zan can
+/// uninstall it.
+pub fn canonical(name: &str, cwd: &Path, catalogue: &Catalogue) -> Result<Remote, Error> {
+    let remote = match parse(name, cwd)? {
+        ToolchainName::Remote(remote) => remote,
+        other => return Err(Error::NotRelease(other.to_string())),
+    };
+    let Some(channel) = remote.channel else {
+        return Ok(remote);
+    };
+    let origin = catalogue
+        .origin(&remote.origin)
+        .ok_or_else(|| Error::UnknownOrigin(remote.origin.clone()))?;
+    if channel == Channel::LeanToolchain {
+        return Err(Error::Channel {
+            origin: remote.origin,
+            channel,
+        });
+    }
+    let release = origin.latest(channel).ok_or_else(|| Error::Channel {
+        origin: remote.origin.clone(),
+        channel,
+    })?;
+    Ok(Remote {
+        origin: remote.origin,
+        release: release.tag.clone(),
+        channel: None,
+    })
+}
+
+/// Find the archive of a toolchain for a platform.
+pub fn resolve<'a>(
+    name: &str,
+    cwd: &Path,
+    catalogue: &'a Catalogue,
+    platform: Platform,
+) -> Result<Target<'a>, Error> {
+    let channel = match parse(name, cwd)? {
+        ToolchainName::Remote(remote) => remote.channel,
+        _ => None,
+    };
+    let name = canonical(name, cwd, catalogue)?;
+    let origin = catalogue
+        .origin(&name.origin)
+        .ok_or_else(|| Error::UnknownOrigin(name.origin.clone()))?;
+    let release = origin
+        .release(&name.release)
+        .ok_or_else(|| Error::UnknownRelease(name.to_string()))?;
+    let asset = release
+        .asset(platform)
+        .ok_or_else(|| Error::NoPlatformBuild {
+            name: name.to_string(),
+            platform,
+        })?;
+    let sha256 = asset.sha256.ok_or_else(|| Error::NoChecksum {
+        name: name.to_string(),
+        asset: release.asset_name(platform),
+    })?;
+    let url = origin.url(release, platform);
+    Ok(Target {
+        name,
+        channel,
+        origin,
+        release,
+        asset,
+        sha256,
+        url,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zan_catalogue::{LEAN4, LEAN4_NIGHTLY, embedded};
+
+    fn cwd() -> &'static Path {
+        Path::new("/nonexistent-zan-test-dir")
+    }
+
+    #[test]
+    fn release() {
+        let target = resolve("v4.37.1", cwd(), embedded(), Platform::Linux).unwrap();
+        assert_eq!(target.name.to_string(), "leanprover/lean4:v4.37.1");
+        assert_eq!(target.dir_name(), "leanprover--lean4---v4.37.1");
+        assert_eq!(target.channel, None);
+        assert_eq!(target.asset.size, 661_235_214);
+        assert_eq!(
+            target.url,
+            "https://releases.lean-lang.org/lean4/v4.37.1/lean-4.37.1-linux.tar.zst"
+        );
+        // Without the `v`, and with the origin.
+        for name in ["4.37.1", "leanprover/lean4:v4.37.1", " v4.37.1\n"] {
+            let other = resolve(name, cwd(), embedded(), Platform::Linux).unwrap();
+            assert_eq!(other.name, target.name);
+        }
+    }
+
+    #[test]
+    fn channels() {
+        let lean4 = embedded().origin(LEAN4).unwrap();
+        let stable = resolve("stable", cwd(), embedded(), Platform::Darwin).unwrap();
+        assert_eq!(stable.channel, Some(Channel::Stable));
+        assert_eq!(
+            stable.release.tag,
+            lean4.latest(Channel::Stable).unwrap().tag
+        );
+        let beta = canonical("beta", cwd(), embedded()).unwrap();
+        assert_eq!(beta.release, lean4.latest(Channel::Beta).unwrap().tag);
+
+        let nightly = resolve("nightly", cwd(), embedded(), Platform::Linux).unwrap();
+        assert_eq!(nightly.name.origin, LEAN4_NIGHTLY);
+        assert!(nightly.release.tag.starts_with("nightly-"));
+        assert!(nightly.url.contains("lean4-nightly/releases/download"));
+
+        assert!(matches!(
+            canonical("leanprover/lean4:lean-toolchain", cwd(), embedded()),
+            Err(Error::Channel { .. })
+        ));
+    }
+
+    #[test]
+    fn errors() {
+        let catalogue = embedded();
+        let err = |name: &str| resolve(name, cwd(), catalogue, Platform::Linux).unwrap_err();
+        assert!(
+            matches!(err("v4.99.0"), Error::UnknownRelease(n) if n == "leanprover/lean4:v4.99.0")
+        );
+        assert!(matches!(err("me/lean:v1"), Error::UnknownOrigin(o) if o == "me/lean"));
+        assert!(matches!(err("me/lean:stable"), Error::UnknownOrigin(_)));
+        assert!(matches!(err("bad name"), Error::Name(_)));
+        assert!(matches!(err("/abs/path"), Error::NotRelease(_)));
+        // v4.19.0 has no SHA-256 from GitHub.
+        assert!(matches!(err("v4.19.0"), Error::NoChecksum { .. }));
+        // A release that zan does not know can still have a canonical name.
+        assert_eq!(
+            canonical("v4.99.0", cwd(), catalogue).unwrap().to_string(),
+            "leanprover/lean4:v4.99.0"
+        );
+    }
+}

@@ -258,3 +258,13 @@ fn cachedir_tag() {
     let text = fs::read_to_string(dir.path().join("CACHEDIR.TAG")).unwrap();
     assert!(text.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
 }
+
+#[test]
+fn sync_filesystem_runs_on_linux_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let synced = zan_fs::sync_filesystem(dir.path()).unwrap();
+    assert_eq!(synced, cfg!(target_os = "linux"));
+    if cfg!(target_os = "linux") {
+        assert!(zan_fs::sync_filesystem(&dir.path().join("missing")).is_err());
+    }
+}

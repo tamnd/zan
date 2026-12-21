@@ -64,12 +64,27 @@ pub fn download(
     expected: &Expected,
     options: &ExtractOptions,
 ) -> Result<Unpacked, Error> {
-    let once = || {
+    download_with_progress(client, url, dest, expected, options, &mut |_| {})
+}
+
+/// The same as [`download`], and it calls `progress` while the body is read.
+///
+/// If zan downloads the archive a second time, the counts start again at 0.
+pub fn download_with_progress(
+    client: &zan_http::Client,
+    url: &str,
+    dest: &Path,
+    expected: &Expected,
+    options: &ExtractOptions,
+    progress: &mut dyn FnMut(zan_http::Progress),
+) -> Result<Unpacked, Error> {
+    let mut once = || {
         let body = client
             .get(url)
             .limit(expected.size)
             .send()
-            .map_err(Error::Http)?;
+            .map_err(Error::Http)?
+            .on_progress(&mut *progress);
         unpack(body, dest, expected, options).map_err(Error::lift)
     };
     match once() {
