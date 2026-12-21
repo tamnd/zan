@@ -1,0 +1,284 @@
+//! `zan cache dir`, `size`, `clean` and `prune`, and `zan gc`, on a temporary
+//! store. No test uses the network.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
+
+use zan_store::{Store, TreeId};
+
+const BIN: &str = env!("CARGO_BIN_EXE_zan");
+const OLD: &str = "leanprover/lean4:v4.35.0";
+const KEPT: &str = "leanprover/lean4:v4.37.1";
+
+struct Home {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl Home {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        Self { _tmp: tmp, root }
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .args(args)
+            .current_dir(&self.root)
+            .env_remove("ZAN_JSON")
+            .env_remove("ZAN_COLOR")
+            .env_remove("ZAN_TOOLCHAIN")
+            .env_remove("ELAN_TOOLCHAIN")
+            .env("NO_COLOR", "1")
+            .env("ZAN_CACHE_DIR", self.cache())
+            .env("ZAN_CONFIG_DIR", self.root.join("config"))
+            .env("ELAN_HOME", self.root.join("elan"))
+            .output()
+            .unwrap()
+    }
+}
+
+/// A toolchain with real objects and a tree in the store. Its receipt
+/// is `days` days old.
+fn install(store: &Store, name: &str, days: u64) -> PathBuf {
+    let staging = store.staging("install").unwrap();
+    fs::create_dir_all(staging.path().join("bin")).unwrap();
+    fs::write(staging.path().join("bin/lean"), format!("lean {name}")).unwrap();
+    let tree = store.adopt(staging.path()).unwrap().tree.id();
+    let receipt = zan_toolchain::Receipt {
+        name: name.to_owned(),
+        tree,
+        files: 1,
+        bytes: 10,
+    };
+    let path = staging.path().join(zan_toolchain::RECEIPT);
+    fs::write(&path, receipt.encode()).unwrap();
+    set_age(&path, Duration::from_hours(24 * days));
+    let dest = store
+        .root()
+        .join("toolchains-v1")
+        .join(zan_version::dir_name(name));
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    store.publish(staging, &dest).unwrap();
+    dest
+}
+
+fn set_age(path: &Path, age: Duration) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::now() - age)
+        .unwrap();
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8(out.stderr.clone()).unwrap()
+}
+
+fn json_events(out: &Output) -> Vec<serde_json::Value> {
+    stdout(out)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn dir_writes_the_store_path() {
+    let home = Home::new();
+    let out = home.run(&["cache", "dir"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim_end(), home.cache().display().to_string());
+    let out = home.run(&["--json", "cache", "dir"]);
+    let events = json_events(&out);
+    assert_eq!(events[0]["type"], "cache.dir");
+    assert_eq!(events[0]["path"], home.cache().display().to_string());
+    assert!(!home.cache().exists());
+}
+
+#[test]
+fn size_reads_and_does_not_make_a_store() {
+    let home = Home::new();
+    let out = home.run(&["--json", "cache", "size"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let events = json_events(&out);
+    assert_eq!(events[0]["type"], "cache.size");
+    assert_eq!(events[0]["exists"], false);
+    assert!(!home.cache().exists());
+
+    let store = Store::open(home.cache()).unwrap();
+    install(&store, KEPT, 1);
+    let out = home.run(&["--json", "cache", "size"]);
+    let events = json_events(&out);
+    assert_eq!(events[0]["exists"], true);
+    let buckets = events[0]["buckets"].as_array().unwrap();
+    assert_eq!(buckets[0]["name"], "toolchains-v1");
+    assert_eq!(buckets[0]["dirs"], 1);
+    assert!(events[0]["bytes"].as_u64().unwrap() > 0);
+
+    let out = home.run(&["cache", "size"]);
+    let text = stdout(&out);
+    assert!(text.starts_with("Store "), "{text}");
+    assert!(text.contains(" on disk"), "{text}");
+    assert!(text.contains("  toolchains (1)"), "{text}");
+}
+
+#[test]
+fn clean_refuses_a_directory_that_is_not_a_store() {
+    let home = Home::new();
+    fs::create_dir_all(home.cache()).unwrap();
+    fs::write(home.cache().join("notes.txt"), "keep me").unwrap();
+    let out = home.run(&["cache", "clean"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("is not a zan store"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(home.cache().join("notes.txt").is_file());
+}
+
+#[test]
+fn clean_removes_the_data_and_keeps_the_store() {
+    let home = Home::new();
+    let out = home.run(&["cache", "clean"]);
+    assert!(out.status.success());
+    assert!(
+        stderr(&out).contains("Nothing to remove"),
+        "{}",
+        stderr(&out)
+    );
+
+    let store = Store::open(home.cache()).unwrap();
+    install(&store, KEPT, 1);
+    let out = home.run(&["cache", "clean"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).starts_with("Removed "), "{}", stderr(&out));
+    assert!(home.cache().join("CACHEDIR.TAG").is_file());
+    assert!(
+        fs::read_dir(home.cache().join("toolchains-v1"))
+            .unwrap()
+            .all(|e| e.unwrap().file_name().to_string_lossy().ends_with(".lock"))
+    );
+    assert!(
+        fs::read_dir(home.cache().join("objects-v1"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+
+    let out = home.run(&["cache", "clean", "mathlib"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("Z0303"), "{}", stderr(&out));
+}
+
+#[test]
+fn prune_removes_trash_and_keeps_toolchains() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    let toolchain = install(&store, KEPT, 90);
+    // A trash entry of an earlier run goes. A young part file stays,
+    // because a running download can own it.
+    let old = store.tmp().join("trash-1");
+    fs::create_dir_all(old.join("entry")).unwrap();
+    let young = store.tmp().join("download.part");
+    fs::write(&young, "young").unwrap();
+    let out = home.run(&["--json", "cache", "prune"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let events = json_events(&out);
+    let done = events.last().unwrap();
+    assert_eq!(done["type"], "cache.pruned");
+    assert_eq!(done["tmp"], 1);
+    assert_eq!(done["toolchains"], 0);
+    assert!(!old.exists());
+    assert!(young.exists());
+    assert!(toolchain.join("bin/lean").is_file());
+
+    let out = home.run(&["cache", "prune", "--ci"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("1 toolchain"), "{}", stderr(&out));
+    assert!(!toolchain.exists());
+}
+
+#[test]
+fn gc_dry_run_shows_the_plan_and_gc_removes_unused_toolchains() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    let old = install(&store, OLD, 90);
+    let kept = install(&store, KEPT, 90);
+    let config = home.root.join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("zan.toml"),
+        format!("[toolchain]\ndefault = \"{KEPT}\"\n"),
+    )
+    .unwrap();
+
+    let out = home.run(&["gc", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.starts_with("Would remove 1 toolchain, freeing "),
+        "{text}"
+    );
+    assert!(
+        text.contains(OLD) && text.contains("unused for 90 days"),
+        "{text}"
+    );
+    assert!(text.contains("Keeping:"), "{text}");
+    assert!(text.contains("used by the zan default"), "{text}");
+    assert!(old.is_dir());
+
+    let out = home.run(&["--json", "gc", "--dry-run"]);
+    let events = json_events(&out);
+    let plan = events.last().unwrap();
+    assert_eq!(plan["type"], "gc.plan");
+    assert_eq!(plan["toolchains"], 1);
+    // The objects are new, so they are in the grace period.
+    assert_eq!(plan["objects"], 0);
+    assert!(plan["young"].as_u64().unwrap() >= 1);
+    assert!(plan["toolchain_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["name"] == OLD && e["action"] == "remove")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["name"] == KEPT && e["action"] == "keep")
+    );
+
+    // A long keep period keeps the old toolchain.
+    let out = home.run(&["--json", "gc", "--keep-days", "100"]);
+    assert_eq!(events_of(&out).last().unwrap()["toolchains"], 0);
+    assert!(old.is_dir());
+
+    let out = home.run(&["gc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(&format!("Removed {OLD}")),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!old.exists());
+    assert!(kept.join("bin/lean").is_file());
+    let kept_tree: TreeId = zan_toolchain::Receipt::read(&kept).unwrap().unwrap().tree;
+    assert!(store.has_tree(&kept_tree));
+}
+
+fn events_of(out: &Output) -> Vec<serde_json::Value> {
+    assert!(out.status.success(), "{}", stderr(out));
+    json_events(out)
+}

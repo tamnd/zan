@@ -146,6 +146,7 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
         Some((dir, _)) => dir.clone(),
         None => install(&cx, global, &found)?,
     };
+    zan_toolchain::mark_used(&cx.dirs, &dir);
     let name = found.name.to_string();
     let bin = dir.join("bin");
     let proxies = proxy_dir(argv0, &cx.cwd);

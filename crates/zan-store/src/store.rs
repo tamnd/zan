@@ -118,6 +118,7 @@ impl Store {
     pub fn put_bytes(&self, bytes: &[u8], exec: bool) -> Result<Object, Error> {
         let id = ObjectId::of(bytes);
         if self.has_object(&id, exec) {
+            self.refresh(&id, exec);
             return Ok(Object {
                 id,
                 exec,
@@ -171,6 +172,7 @@ impl Store {
         }
         if self.has_object(&id, exec) {
             drop(file);
+            self.refresh(&id, exec);
             return Ok(Object {
                 id,
                 exec,
@@ -191,6 +193,15 @@ impl Store {
             size,
             added,
         })
+    }
+
+    /// Change the status time (ctime) of an object that a caller uses
+    /// again, with a `chmod` to the same mode. A prune keeps each object
+    /// whose status changed in its grace period, so the object stays while
+    /// the caller links it into a new tree. An error is not important: the
+    /// object is there.
+    fn refresh(&self, id: &ObjectId, exec: bool) {
+        refresh(&self.object_path(id, exec));
     }
 
     /// Move a finished file to its object path. The file must have the
@@ -260,6 +271,7 @@ impl Store {
         let id = tree.id();
         let path = self.tree_path(&id);
         if path.is_file() {
+            refresh(&path);
             return Ok(id);
         }
         fs::create_dir_all(&self.trees).map_err(Error::io("create directory", &self.trees))?;
@@ -540,4 +552,12 @@ pub(crate) fn sync_tree(root: &Path) -> Result<(), Error> {
         zan_fs::sync_dir(&dir)?;
     }
     Ok(())
+}
+
+/// Change the status time (ctime) of a file with a `chmod` to the same
+/// mode. Errors are ignored.
+fn refresh(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let _ = fs::set_permissions(path, meta.permissions());
+    }
 }

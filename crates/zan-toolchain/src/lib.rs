@@ -15,6 +15,9 @@
 //! - [`installed`] lists the toolchains of zan and of elan.
 //! - [`uninstall`] removes a toolchain that zan installed. The objects stay
 //!   in the store until garbage collection.
+//! - [`plan`] finds the toolchains that no root names and that nobody used
+//!   in the last days, and [`remove`] removes one of them. [`mark_used`]
+//!   records the last use of a toolchain.
 //!
 //! - [`Settings`] reads the default toolchain and the directory overrides
 //!   of zan and elan, and [`set_default`] and [`set_override`] change the
@@ -33,6 +36,7 @@ mod active;
 mod dirs;
 pub mod elan;
 mod error;
+mod gc;
 mod install;
 mod list;
 mod pin;
@@ -44,6 +48,10 @@ mod uninstall;
 pub use active::{Active, Check, Reason, Request, Resolution, active, canonical_dir, locate};
 pub use dirs::Dirs;
 pub use error::Error;
+pub use gc::{
+    Candidate, Decision, GcRequest, KEEP_DAYS, Plan, Root, RootKind, USED, last_used, mark_used,
+    plan, remove, remove_stale_stamps, roots,
+};
 pub use install::{Event, Installed, Outcome, install};
 pub use list::{InstalledToolchain, Source, installed};
 pub use pin::{Pinned, pin, project_root};

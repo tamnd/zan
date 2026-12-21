@@ -29,20 +29,30 @@
 //! directory into its place with one rename. [`Store::checkout`] makes a
 //! tree appear at a path through a [`zan_fs::Linker`], which uses clones,
 //! hard links or copies.
+//!
+//! [`Store::prune`] and [`Store::clean`] remove data under the exclusive
+//! store lock (`.lock`), and [`disk_usage`] measures the store.
 
 mod adopt;
 mod checkout;
 mod error;
 mod id;
+mod maintain;
 mod store;
 mod tree;
+mod usage;
 
 pub use adopt::Adopted;
 pub use checkout::Checkout;
 pub use error::Error;
 pub use id::{ObjectId, ParseIdError, TreeId};
+pub use maintain::{
+    BUCKETS, Cleaned, GRACE, MARKERS, PruneOptions, Pruned, StoreLock, TMP_AGE, disk_bytes,
+    remove_tree,
+};
 pub use store::{OBJECT_MTIME, Object, Staging, Store};
 pub use tree::{Entry, Node, Reason, Tree, TreeError};
+pub use usage::{BucketUsage, Usage, disk_usage};
 
 /// The layout version of the top level of the store, in the `VERSION` file.
 pub const VERSION: u32 = 1;

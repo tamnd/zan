@@ -13,6 +13,7 @@ mod cache;
 mod elan;
 #[cfg(unix)]
 mod lake;
+mod maintain;
 mod proxy;
 #[cfg(unix)]
 mod serve;
@@ -118,6 +119,15 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Cache(CacheCommand::Get(args)) if args.lake => {
             out.finish(cache::get(&args, &cli.global, &out))
         }
+        Command::Cache(CacheCommand::Dir) => out.finish(maintain::dir(&cli.global, &out)),
+        Command::Cache(CacheCommand::Size) => out.finish(maintain::size(&cli.global, &out)),
+        Command::Cache(CacheCommand::Clean { packages }) => {
+            out.finish(maintain::clean(&packages, &cli.global, &out))
+        }
+        Command::Cache(CacheCommand::Prune { ci }) => {
+            out.finish(maintain::prune(ci, &cli.global, &out))
+        }
+        Command::Gc(args) => out.finish(maintain::gc(&args, &cli.global, &out)),
         command => out.error(
             &format!(
                 "`zan {}` is not available in zan {VERSION}. See {PLAN_URL} for the plan",

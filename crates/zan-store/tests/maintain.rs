@@ -1,0 +1,501 @@
+//! Tests of prune, clean, the store lock and the disk use.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use zan_fs::LockOptions;
+use zan_store::{Entry, Error, ObjectId, PruneOptions, Store, Tree, TreeId};
+
+fn store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("cache")).unwrap();
+    (dir, store)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Put one file object for each text and a tree with them.
+fn tree_of(store: &Store, texts: &[&str]) -> TreeId {
+    let entries = texts
+        .iter()
+        .map(|text| {
+            let object = store.put_bytes(text.as_bytes(), false).unwrap();
+            Entry::file(format!("{text}.txt"), object.id, false)
+        })
+        .collect();
+    store.put_tree(&Tree::new(entries).unwrap()).unwrap()
+}
+
+/// Options that see all present data as older than the grace period.
+fn later(roots: Vec<TreeId>) -> PruneOptions {
+    let mut options = PruneOptions::new(roots);
+    options.now = SystemTime::now() + Duration::from_hours(2);
+    options
+}
+
+fn has(store: &Store, text: &str) -> bool {
+    store.has_object(&ObjectId::of(text.as_bytes()), false)
+}
+
+#[test]
+fn prune_keeps_the_roots_and_removes_the_rest() {
+    let (_dir, store) = store();
+    let kept = tree_of(&store, &["a", "shared"]);
+    let dropped = tree_of(&store, &["b", "shared"]);
+    store.put_bytes(b"loose", false).unwrap();
+
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(vec![kept])).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (2, 1));
+    assert!(pruned.object_bytes > 0 && pruned.tree_bytes > 0);
+    assert!(has(&store, "a") && has(&store, "shared"));
+    assert!(!has(&store, "b") && !has(&store, "loose"));
+    assert!(store.has_tree(&kept) && !store.has_tree(&dropped));
+    for (object, exec) in store.tree(&kept).unwrap().objects() {
+        store.verify_object(&object, exec).unwrap();
+    }
+
+    // A second prune finds nothing.
+    let again = store.prune(&lock, &later(vec![kept])).unwrap();
+    assert_eq!(again.bytes(), 0);
+}
+
+#[test]
+fn prune_keeps_young_data() {
+    let (_dir, store) = store();
+    let tree = tree_of(&store, &["a"]);
+    store.put_bytes(b"loose", false).unwrap();
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &PruneOptions::new(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (0, 0));
+    // The young tree, and the loose object. The object of the young tree is
+    // marked, so it does not count.
+    assert_eq!(pruned.young, 2);
+    assert!(store.has_tree(&tree) && has(&store, "a") && has(&store, "loose"));
+}
+
+// The refresh changes the status time (ctime). Windows has no ctime in
+// std, so there zan relies on the grace period alone.
+#[cfg(unix)]
+#[test]
+fn a_second_put_makes_an_object_young_again() {
+    let (_dir, store) = store();
+    store.put_bytes(b"again", false).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let between = SystemTime::now();
+    thread::sleep(Duration::from_millis(50));
+    store.put_bytes(b"again", false).unwrap();
+    let tree = tree_of(&store, &["t"]);
+    thread::sleep(Duration::from_millis(50));
+    let after_tree = SystemTime::now();
+    thread::sleep(Duration::from_millis(50));
+    tree_of(&store, &["t"]);
+
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = PruneOptions::new(Vec::new());
+    options.grace = Duration::ZERO;
+    options.now = between;
+    options.dry_run = true;
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!(pruned.objects, 0, "{pruned:?}");
+
+    // The second `put_tree` makes the tree young too. The object `again`
+    // is older than `after_tree`, so it goes.
+    options.now = after_tree;
+    options.dry_run = false;
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (1, 0), "{pruned:?}");
+    assert!(store.has_tree(&tree) && has(&store, "t") && !has(&store, "again"));
+}
+
+#[cfg(unix)]
+#[test]
+fn prune_keeps_objects_with_other_links() {
+    let (dir, store) = store();
+    store.put_bytes(b"linked", false).unwrap();
+    let path = store.object_path(&ObjectId::of(b"linked"), false);
+    fs::hard_link(&path, dir.path().join("project-file")).unwrap();
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.linked), (0, 1));
+    assert!(path.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dry_run_counts_released_links() {
+    let (_dir, store) = store();
+    let staging = store.staging("install").unwrap();
+    fs::create_dir_all(staging.path().join("bin")).unwrap();
+    fs::write(staging.path().join("bin/lean"), b"lean").unwrap();
+    fs::write(staging.path().join("LICENSE"), b"license").unwrap();
+    let tree = store.adopt(staging.path()).unwrap().tree.id();
+    let dest = store.root().join("toolchains-v1").join("x");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    store.publish(staging, &dest).unwrap();
+
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = later(Vec::new());
+    options.dry_run = true;
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!((pruned.objects, pruned.linked), (0, 2));
+    options.released = vec![tree];
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!((pruned.objects, pruned.linked), (2, 0));
+    assert!(dest.join("bin/lean").is_file());
+}
+
+#[test]
+fn a_dry_run_removes_nothing() {
+    let (_dir, store) = store();
+    let tree = tree_of(&store, &["a", "b"]);
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = later(Vec::new());
+    options.dry_run = true;
+    let plan = store.prune(&lock, &options).unwrap();
+    assert_eq!((plan.objects, plan.trees), (2, 1));
+    assert!(store.has_tree(&tree) && has(&store, "a"));
+    options.dry_run = false;
+    assert_eq!(store.prune(&lock, &options).unwrap(), plan);
+    assert!(!store.has_tree(&tree) && !has(&store, "a"));
+}
+
+#[test]
+fn a_root_without_a_tree_file_is_skipped() {
+    let (_dir, store) = store();
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(vec![TreeId([9; 32])])).unwrap();
+    assert_eq!(pruned.bytes(), 0);
+}
+
+#[test]
+fn a_corrupt_root_tree_stops_the_prune() {
+    let (_dir, store) = store();
+    let tree = tree_of(&store, &["a"]);
+    store.put_bytes(b"loose", false).unwrap();
+    let path = store.tree_path(&tree);
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&path, permissions).unwrap();
+    fs::write(&path, b"broken").unwrap();
+    let lock = store.lock(|_| {}).unwrap();
+    assert!(matches!(
+        store.prune(&lock, &later(vec![tree])),
+        Err(Error::Corrupt { .. })
+    ));
+    assert!(has(&store, "loose"));
+}
+
+#[test]
+fn prune_removes_old_tmp_entries_and_trash() {
+    let (_dir, store) = store();
+    let tmp = store.tmp().to_path_buf();
+    fs::write(tmp.join("old.part"), b"old").unwrap();
+    fs::create_dir_all(tmp.join("trash-1/entry")).unwrap();
+    fs::write(tmp.join("trash-1/entry/file"), b"x").unwrap();
+    thread::sleep(Duration::from_millis(50));
+    let cutoff = SystemTime::now();
+    thread::sleep(Duration::from_millis(50));
+    // A writer sets the time of an object before it renames the file out
+    // of `tmp/`. The file is new all the same, so it stays.
+    let fresh = fs::File::create(tmp.join("fresh.part")).unwrap();
+    fresh
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(zan_store::OBJECT_MTIME))
+        .unwrap();
+    drop(fresh);
+
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = PruneOptions::new(Vec::new());
+    options.now = cutoff;
+    options.tmp_age = Duration::ZERO;
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!(pruned.tmp, 2);
+    assert!(pruned.tmp_bytes > 0);
+    assert_eq!(names(&tmp), ["fresh.part"]);
+}
+
+#[test]
+fn prune_removes_old_versions_of_known_buckets_only() {
+    let (_dir, store) = store();
+    let root = store.root().to_path_buf();
+    for dir in [
+        "objects-v0/ab",
+        "toolchains-v0/x",
+        "objects-v2",
+        "photos-v0",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("objects-v0/ab/file"), b"old").unwrap();
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &PruneOptions::new(Vec::new())).unwrap();
+    assert_eq!(pruned.buckets, ["objects-v0", "toolchains-v0"]);
+    assert!(pruned.bucket_bytes > 0);
+    let names = names(&root);
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == "objects-v0" || n == "toolchains-v0")
+    );
+    assert!(names.iter().any(|n| n == "objects-v2"));
+    assert!(names.iter().any(|n| n == "photos-v0"));
+}
+
+#[test]
+fn clean_keeps_the_markers_the_locks_and_busy_entries() {
+    let (_dir, store) = store();
+    tree_of(&store, &["a"]);
+    let toolchains = store.root().join("toolchains-v1");
+    for name in ["free", "busy"] {
+        fs::create_dir_all(toolchains.join(name).join("bin")).unwrap();
+        fs::write(toolchains.join(name).join("bin/lean"), b"lean").unwrap();
+    }
+    fs::write(toolchains.join("free.used"), b"").unwrap();
+    let held = LockOptions::exclusive()
+        .try_lock(&toolchains.join("busy.lock"))
+        .unwrap();
+    LockOptions::exclusive()
+        .try_lock(&toolchains.join("free.lock"))
+        .unwrap();
+    fs::write(store.tmp().join("download.part"), b"young").unwrap();
+
+    let lock = store.lock(|_| {}).unwrap();
+    let cleaned = store.clean(&lock).unwrap();
+    assert_eq!(cleaned.busy, [toolchains.join("busy")]);
+    assert!(cleaned.entries >= 4, "{cleaned:?}");
+    assert!(cleaned.bytes > 0);
+    assert_eq!(
+        names(store.root()),
+        [
+            ".git",
+            ".gitignore",
+            ".lock",
+            "CACHEDIR.TAG",
+            "VERSION",
+            "objects-v1",
+            "tmp",
+            "toolchains-v1",
+            "trees-v1"
+        ]
+    );
+    assert_eq!(names(&toolchains), ["busy", "busy.lock", "free.lock"]);
+    assert_eq!(
+        names(&store.root().join("objects-v1")),
+        Vec::<String>::new()
+    );
+    assert_eq!(names(&store.root().join("trees-v1")), Vec::<String>::new());
+    // A young file in `tmp/` can belong to a running download.
+    assert_eq!(names(store.tmp()), ["download.part"]);
+    drop(held);
+
+    // The store still works.
+    let tree = tree_of(&store, &["a"]);
+    assert!(store.tree(&tree).is_ok());
+}
+
+#[test]
+fn clear_bucket_removes_one_bucket() {
+    let (_dir, store) = store();
+    let mathlib = store.root().join("mathlib-v1");
+    fs::create_dir_all(&mathlib).unwrap();
+    fs::write(mathlib.join("0123456789abcdef.ltar"), b"archive").unwrap();
+    let tree = tree_of(&store, &["a"]);
+    let lock = store.lock(|_| {}).unwrap();
+    let cleaned = store.clear_bucket(&lock, "mathlib-v1").unwrap();
+    assert_eq!(cleaned.entries, 1);
+    assert_eq!(names(&mathlib), Vec::<String>::new());
+    assert!(store.has_tree(&tree));
+    let none = store.clear_bucket(&lock, "sources-v1").unwrap();
+    assert_eq!(none.entries, 0);
+}
+
+#[test]
+fn open_existing_refuses_a_directory_that_is_not_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        Store::open_existing(dir.path().join("none"))
+            .unwrap()
+            .is_none()
+    );
+
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("notes.txt"), b"keep me").unwrap();
+    let err = Store::open_existing(&home).unwrap_err();
+    assert!(matches!(err, Error::NotAStore(_)), "{err:?}");
+    assert_eq!(err.code(), zan_errors::Code::SettingInvalid);
+    assert_eq!(err.to_diagnostic().hints().len(), 1);
+
+    // A `VERSION` file is not enough without `CACHEDIR.TAG`.
+    fs::write(home.join("VERSION"), b"1\n").unwrap();
+    assert!(matches!(
+        Store::open_existing(&home),
+        Err(Error::NotAStore(_))
+    ));
+    assert_eq!(names(&home), ["VERSION", "notes.txt"]);
+
+    let root = dir.path().join("cache");
+    Store::open(&root).unwrap();
+    assert!(Store::open_existing(&root).unwrap().is_some());
+}
+
+#[test]
+fn the_store_lock_waits_for_the_holder() {
+    let (_dir, store) = store();
+    let root = store.root().to_path_buf();
+    let first = store.lock(|_| {}).unwrap();
+    let waited = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let other = Store::open(&root).unwrap();
+            let _lock = other
+                .lock(|_| waited.store(true, Ordering::SeqCst))
+                .unwrap();
+        });
+        thread::sleep(Duration::from_millis(200));
+        drop(first);
+        handle.join().unwrap();
+    });
+    assert!(waited.load(Ordering::SeqCst));
+}
+
+#[test]
+fn disk_usage_counts_each_file_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    let none = zan_store::disk_usage(&root).unwrap();
+    assert!(!none.exists);
+    assert_eq!(none.bytes, 0);
+    assert!(!root.exists());
+
+    let store = Store::open(&root).unwrap();
+    let staging = store.staging("install").unwrap();
+    fs::create_dir_all(staging.path().join("bin")).unwrap();
+    fs::write(staging.path().join("bin/lean"), vec![7u8; 10_000]).unwrap();
+    fs::write(staging.path().join("LICENSE"), b"license").unwrap();
+    store.adopt(staging.path()).unwrap();
+    let dest = root.join("toolchains-v1").join("x");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    store.publish(staging, &dest).unwrap();
+    store.put_bytes(b"loose", false).unwrap();
+
+    let usage = zan_store::disk_usage(&root).unwrap();
+    assert!(usage.exists);
+    assert_eq!(usage.buckets[0].name, "toolchains-v1");
+    assert_eq!(usage.buckets[0].dirs, 1);
+    let objects = usage
+        .buckets
+        .iter()
+        .find(|b| b.name == "objects-v1")
+        .unwrap();
+    if cfg!(unix) {
+        // The two toolchain files are hard links, counted in `toolchains-v1`.
+        assert_eq!(usage.buckets[0].files, 2);
+        assert_eq!(objects.files, 1);
+    }
+    let sum: u64 = usage.buckets.iter().map(|b| b.bytes).sum();
+    assert!(usage.bytes >= sum && usage.bytes > 10_000);
+}
+
+/// The environment variable that turns [`writer_child`] on.
+const WRITER: &str = "ZAN_TEST_WRITER_STORE";
+
+/// The writer of `prune_while_another_process_writes`. It is a test so that
+/// the test binary can run it in a child process.
+#[test]
+#[ignore = "a helper process of `prune_while_another_process_writes`"]
+fn writer_child() {
+    let Some(root) = std::env::var_os(WRITER) else {
+        return;
+    };
+    let seed = std::env::var("ZAN_TEST_WRITER_SEED").unwrap();
+    let store = Store::open(PathBuf::from(root)).unwrap();
+    let list = store.root().join(format!("written-{seed}.txt"));
+    let mut out = fs::File::create(list).unwrap();
+    for i in 0..150 {
+        let entries = (0..4)
+            .map(|j| {
+                let text = format!("{seed} {i} {j} {}", "x".repeat(j * 100));
+                let object = store.put_bytes(text.as_bytes(), j == 3).unwrap();
+                Entry::file(format!("f{j}"), object.id, j == 3)
+            })
+            .collect();
+        let id = store.put_tree(&Tree::new(entries).unwrap()).unwrap();
+        writeln!(out, "{}", id.to_hex()).unwrap();
+    }
+    out.sync_all().unwrap();
+}
+
+#[test]
+fn prune_while_another_process_writes() {
+    let (_dir, store) = store();
+    let garbage = tree_of(&store, &["g1", "g2", "g3"]);
+    store.put_bytes(b"loose garbage", false).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let t0 = SystemTime::now();
+    thread::sleep(Duration::from_millis(100));
+
+    let exe = std::env::current_exe().unwrap();
+    let children: Vec<_> = (0..2)
+        .map(|seed| {
+            Command::new(&exe)
+                .args(["writer_child", "--exact", "--ignored", "--test-threads=1"])
+                .env(WRITER, store.root())
+                .env("ZAN_TEST_WRITER_SEED", seed.to_string())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+
+    // Prune again and again while the writers run. Data older than `t0` is
+    // garbage, and the data of the writers is newer.
+    let mut options = PruneOptions::new(Vec::new());
+    options.now = t0;
+    options.grace = Duration::ZERO;
+    let mut rounds = 0;
+    let mut children = children;
+    loop {
+        let lock = store.lock(|_| {}).unwrap();
+        store.prune(&lock, &options).unwrap();
+        drop(lock);
+        rounds += 1;
+        let done = children.iter_mut().all(|c| c.try_wait().unwrap().is_some());
+        if done {
+            break;
+        }
+    }
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    assert!(rounds >= 1);
+
+    let lock = store.lock(|_| {}).unwrap();
+    store.prune(&lock, &options).unwrap();
+    assert!(!store.has_tree(&garbage));
+    assert!(!has(&store, "g1") && !has(&store, "loose garbage"));
+    let mut trees = 0;
+    for seed in 0..2 {
+        let list = fs::read_to_string(store.root().join(format!("written-{seed}.txt"))).unwrap();
+        for line in list.lines() {
+            let id: TreeId = line.parse().unwrap();
+            for (object, exec) in store.tree(&id).unwrap().objects() {
+                store.verify_object(&object, exec).unwrap();
+            }
+            trees += 1;
+        }
+    }
+    assert_eq!(trees, 300);
+}
