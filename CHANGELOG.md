@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Fixed
+
+- The checksum file of the Windows archive named the file `*dist/zan-x86_64-pc-windows-msvc.zip`, so `sha256sum -c` could not find the archive. The checksum files now contain only the archive name.
+
 ### Added
 
 - `zan-store`: the content-addressed store. Objects are in `objects-v1` and their names are BLAKE3 digests, with a `.x` suffix for executable files. Trees use the canonical text form and are in `trees-v1`. `adopt` changes an extracted directory into store objects with hard links, so the data is not copied a second time. `publish` moves a staging directory into place with one rename. `checkout` makes a project tree with the link mode from the `zan-fs` probe. The store refuses a layout version that is newer than the version it knows.

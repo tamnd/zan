@@ -109,10 +109,18 @@ jobs:
             tar -C dist -czf "dist/${name}.tar.gz" "${name}"
             archive="dist/${name}.tar.gz"
           fi
+          # Hash the file inside dist, so that the checksum file names the
+          # archive without a directory. The output has a "*" before the
+          # name on Windows, and `sha256sum -c` accepts that.
+          file="${archive#dist/}"
           if command -v sha256sum > /dev/null; then
-            sha256sum "${archive}" | sed 's| dist/| |' > "${archive}.sha256"
+            (cd dist && sha256sum "${file}") > "${archive}.sha256"
           else
-            shasum -a 256 "${archive}" | sed 's| dist/| |' > "${archive}.sha256"
+            (cd dist && shasum -a 256 "${file}") > "${archive}.sha256"
+          fi
+          if grep -q / "${archive}.sha256"; then
+            echo "The checksum file has a path: $(cat "${archive}.sha256")" >&2
+            exit 1
           fi
           echo "archive=${archive}" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
