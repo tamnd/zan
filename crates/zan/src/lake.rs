@@ -1,5 +1,6 @@
-//! The fast paths of the `lake` proxy: `lake --version`, `lake env` and
-//! `lake setup-file` (in [`crate::setup`]).
+//! The fast paths of the `lake` proxy: `lake --version`, `lake env`,
+//! `lake setup-file` (in [`crate::setup`]) and `lake serve` (in
+//! [`crate::serve`]).
 //!
 //! zan does not compute these answers itself yet. The first time, it runs
 //! the real Lake and records the answer. After that, it gives the recorded
@@ -39,7 +40,7 @@ use crate::proxy::{Prepared, exec, exit, run_error, wait};
 pub(crate) const RECORD: &str = "--zan-record-lake-env";
 
 /// The name of the record of `lake env` in `.lake/zan`.
-const ENV_RECORD: &str = "env-v1.json";
+pub(crate) const ENV_RECORD: &str = "env-v1.json";
 
 /// The variables that Lake makes from its directories and the value that
 /// it gets (`augmentedEnvVars`).
@@ -62,6 +63,8 @@ pub(crate) enum Fast {
     Spawn,
     /// `lake setup-file <file> [<header>]`, for the language server.
     SetupFile,
+    /// `lake serve [-- <args>]`, which starts the language server.
+    Serve,
 }
 
 /// The result of a fast path.
@@ -87,6 +90,8 @@ pub(crate) fn fast(args: &[OsString]) -> Option<Fast> {
         [setup, rest @ ..] if setup == "setup-file" && crate::setup::parse(rest).is_some() => {
             Some(Fast::SetupFile)
         }
+        [serve] if serve == "serve" => Some(Fast::Serve),
+        [serve, dashes, ..] if serve == "serve" && dashes == "--" => Some(Fast::Serve),
         _ => None,
     }
 }
@@ -96,6 +101,7 @@ pub(crate) fn run(fast: Fast, lake: Prepared, args: &[OsString]) -> Result<Ran, 
     match fast {
         Fast::Version => version(lake),
         Fast::SetupFile => crate::setup::run(lake, args),
+        Fast::Serve => crate::serve::run(lake, args),
         Fast::Print | Fast::Spawn => {
             let has_config = ["lakefile.lean", "lakefile.toml"]
                 .iter()
@@ -141,10 +147,7 @@ fn version(lake: Prepared) -> Result<Ran, Diagnostic> {
 fn env(fast: Fast, lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> {
     let given = environment(&lake.command);
     let file = lake.cwd.join(".lake/zan").join(ENV_RECORD);
-    let record = fs::read(&file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|record| record["key"].as_str() == Some(&key(&lake, &given)));
+    let record = read_record(&file, &key(&lake, &given));
     let field = if fast == Fast::Print {
         "print"
     } else {
@@ -170,21 +173,9 @@ fn replay(
     entries: &[Value],
     args: &[OsString],
 ) -> Result<Option<Ran>, Diagnostic> {
-    let mut vars = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let (Some(name), Some(value)) = (entry[0].as_str(), entry.get(1)) else {
-            return Ok(None);
-        };
-        let value = match value {
-            Value::Null => None,
-            Value::String(value) if SEARCH.contains(&name) => {
-                Some(after(value, given.get(OsStr::new(name))))
-            }
-            Value::String(value) => Some(OsString::from(value)),
-            _ => return Ok(None),
-        };
-        vars.push((name, value));
-    }
+    let Some(vars) = parse_entries(entries, given) else {
+        return Ok(None);
+    };
 
     if fast == Fast::Print {
         let mut text = Vec::new();
@@ -212,6 +203,55 @@ fn replay(
         };
     }
     Ok(Some(Ran::Done(exec(command)?)))
+}
+
+/// The recorded changes `entries` as names and values, where `None`
+/// removes the variable. The directories of a search path go before the
+/// value in `given`. `None` if the record is not valid.
+fn parse_entries<'a>(
+    entries: &'a [Value],
+    given: &BTreeMap<OsString, OsString>,
+) -> Option<Vec<(&'a str, Option<OsString>)>> {
+    let mut vars = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (Some(name), Some(value)) = (entry[0].as_str(), entry.get(1)) else {
+            return None;
+        };
+        let value = match value {
+            Value::Null => None,
+            Value::String(value) if SEARCH.contains(&name) => {
+                Some(after(value, given.get(OsStr::new(name))))
+            }
+            Value::String(value) => Some(OsString::from(value)),
+            _ => return None,
+        };
+        vars.push((name, value));
+    }
+    Some(vars)
+}
+
+/// The environment `given` with the recorded changes `entries`. `None` if
+/// the record is not valid.
+pub(crate) fn replay_env(
+    entries: &[Value],
+    given: &BTreeMap<OsString, OsString>,
+) -> Option<BTreeMap<OsString, OsString>> {
+    let mut env = given.clone();
+    for (name, value) in parse_entries(entries, given)? {
+        match value {
+            Some(value) => env.insert(name.into(), value),
+            None => env.remove(OsStr::new(name)),
+        };
+    }
+    Some(env)
+}
+
+/// The record in `file`, if its key is `key`.
+pub(crate) fn read_record(file: &Path, key: &str) -> Option<Value> {
+    fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|record| record["key"].as_str() == Some(key))
 }
 
 /// Run `lake env`, write its answer, and record it.
@@ -297,7 +337,7 @@ fn record_spawn(
 
 /// The changes from `given` to `child`, as `[name, value]` pairs, where a
 /// `null` value removes the variable. `None` if a change cannot be replayed.
-fn changes(
+pub(crate) fn changes(
     given: &BTreeMap<OsString, OsString>,
     child: &BTreeMap<OsString, OsString>,
 ) -> Option<Vec<Value>> {
@@ -323,8 +363,9 @@ fn changes(
 }
 
 /// The recorder: write the environment to `args[2]` and run `args[3..]`.
+/// Without a program, the recorder only writes the environment.
 pub(crate) fn record_and_run(args: &[OsString]) -> ExitCode {
-    let [_, _, file, program, rest @ ..] = args else {
+    let [_, _, file, rest @ ..] = args else {
         return ExitCode::from(2);
     };
     let mut dump = Vec::new();
@@ -334,7 +375,14 @@ pub(crate) fn record_and_run(args: &[OsString]) -> ExitCode {
         dump.extend_from_slice(value.as_bytes());
         dump.push(0);
     }
-    let _ = fs::write(file, dump);
+    let written = fs::write(file, dump);
+    let Some((program, rest)) = rest.split_first() else {
+        return if written.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    };
     let mut command = Command::new(program);
     command.args(rest);
     match exec(command) {
@@ -347,7 +395,7 @@ pub(crate) fn record_and_run(args: &[OsString]) -> ExitCode {
 }
 
 /// The environment that the recorder wrote.
-fn parse_dump(dump: &[u8]) -> BTreeMap<OsString, OsString> {
+pub(crate) fn parse_dump(dump: &[u8]) -> BTreeMap<OsString, OsString> {
     let mut parts = dump.split(|&byte| byte == 0);
     let mut env = BTreeMap::new();
     while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
@@ -499,12 +547,8 @@ pub(crate) fn put(hasher: &mut blake3::Hasher, bytes: &[u8]) {
 /// Add `entries` as the answer `field` to the record in `file`. A record
 /// with another key is replaced. A record that zan cannot write is lost,
 /// and the next call runs Lake again.
-fn store(file: &Path, key: &str, field: &str, entries: Vec<Value>) {
-    let mut record = fs::read(file)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|record| record["key"].as_str() == Some(key))
-        .unwrap_or_else(|| json!({ "key": key }));
+pub(crate) fn store(file: &Path, key: &str, field: &str, entries: Vec<Value>) {
+    let mut record = read_record(file, key).unwrap_or_else(|| json!({ "key": key }));
     record[field] = Value::Array(entries);
     if let Ok(bytes) = serde_json::to_vec(&record) {
         save(file, &bytes);
@@ -553,6 +597,13 @@ mod tests {
         assert_eq!(fast(&args(&["lake", "--version", "x"])), None);
         assert_eq!(fast(&args(&["lake", "build"])), None);
         assert_eq!(fast(&args(&["lake"])), None);
+        assert_eq!(fast(&args(&["lake", "serve"])), Some(Fast::Serve));
+        assert_eq!(
+            fast(&args(&["lake", "serve", "--", "-Dx=1"])),
+            Some(Fast::Serve)
+        );
+        assert_eq!(fast(&args(&["lake", "serve", "-R"])), None);
+        assert_eq!(fast(&args(&["lake", "-d", "x", "serve"])), None);
     }
 
     #[test]

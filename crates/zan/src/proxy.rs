@@ -129,6 +129,8 @@ pub(crate) struct Prepared {
     pub(crate) cache: PathBuf,
     /// The current directory.
     pub(crate) cwd: PathBuf,
+    /// The directory of the proxies, if zan found it.
+    pub(crate) proxies: Option<PathBuf>,
 }
 
 /// Make the command for `program`, with its environment. `args` is the
@@ -201,7 +203,7 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
         _ => {}
     }
     let mut first = Vec::new();
-    first.extend(proxies);
+    first.extend(proxies.clone());
     if cfg!(windows) {
         // Windows finds the DLLs of the toolchain through `PATH`.
         first.push(bin);
@@ -215,6 +217,7 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
         dir,
         cache: cx.dirs.cache.clone(),
         cwd: cx.cwd.clone(),
+        proxies,
     })
 }
 

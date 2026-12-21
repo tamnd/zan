@@ -14,6 +14,8 @@ mod elan;
 mod lake;
 mod proxy;
 #[cfg(unix)]
+mod serve;
+#[cfg(unix)]
 mod setup;
 mod toolchain;
 
