@@ -1,5 +1,6 @@
 //! Tests of the store on a real file system.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -315,6 +316,38 @@ fn second_adopt_shares_everything() {
     let again = store.adopt(second.path()).unwrap();
     assert_eq!(again.tree.id(), one.tree.id());
     assert_eq!(again.shared, 4);
+}
+
+#[test]
+fn adopt_with_known_digests_reads_nothing() {
+    let (_dir, store) = store();
+    let plain = store.staging("plain").unwrap();
+    sample(plain.path());
+    let expected = store.adopt(plain.path()).unwrap();
+
+    let (_other, store) = self::store();
+    let staging = store.staging("install").unwrap();
+    sample(staging.path());
+    // A wrong digest shows that zan uses the digest and does not read the
+    // file. Callers must never give one.
+    let known: HashMap<String, ObjectId> = [
+        ("bin/lean", ObjectId::of(b"lean binary")),
+        ("lib/lean/Init.olean", ObjectId::of(b"olean")),
+        ("LICENSE", ObjectId::of(b"not the license")),
+    ]
+    .into_iter()
+    .map(|(path, id)| (path.to_owned(), id))
+    .collect();
+    let adopted = store.adopt_hashed(staging.path(), &known).unwrap();
+    assert_eq!(adopted.files, expected.files);
+    assert_eq!(adopted.bytes, expected.bytes);
+    let license = adopted.tree.get("LICENSE").unwrap();
+    assert!(
+        matches!(license.node, Node::File { object, .. } if object == ObjectId::of(b"not the license"))
+    );
+    // Without the wrong digest the trees are the same.
+    let olean = adopted.tree.get("lib/lean/Copy.olean").unwrap();
+    assert_eq!(Some(olean), expected.tree.get("lib/lean/Copy.olean"));
 }
 
 #[test]

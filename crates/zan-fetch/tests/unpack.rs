@@ -65,6 +65,13 @@ fn unpack_writes_the_tree() {
     let s = &unpacked.summary;
     assert_eq!(s.top.as_deref(), Some("lean-4.0.0-linux"));
     assert_eq!((s.entries, s.files, s.dirs, s.symlinks), (10, 8, 1, 0));
+    // The digest of each file is the BLAKE3 of the bytes on disk.
+    assert_eq!(s.blake3.len(), 8);
+    for (rel, digest) in &s.blake3 {
+        let bytes = fs::read(dest.join(rel)).unwrap();
+        assert_eq!(digest, blake3::hash(&bytes).as_bytes(), "{rel}");
+    }
+    assert!(s.blake3.iter().any(|(rel, _)| rel == "prefix/name"));
 
     assert_eq!(
         fs::read(dest.join("bin/lean")).unwrap(),

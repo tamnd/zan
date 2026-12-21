@@ -1,0 +1,316 @@
+//! `zan toolchain install`, `list` and `uninstall`.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use zan_catalogue::{Catalogue, Platform};
+use zan_cli::args::GlobalArgs;
+use zan_errors::{Code, Diagnostic};
+use zan_output::{Event, Mode, format};
+use zan_store::Store;
+use zan_toolchain::{Dirs, Outcome, Source};
+use zan_version::Channel;
+
+use crate::Output;
+
+/// The shortest time between two progress updates.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The origins and channels that `Available:` shows in `zan toolchain list`.
+const AVAILABLE: [(&str, &str, Channel); 3] = [
+    ("stable", "leanprover/lean4", Channel::Stable),
+    ("beta", "leanprover/lean4", Channel::Beta),
+    ("nightly", "leanprover/lean4-nightly", Channel::Nightly),
+];
+
+/// The directories, the catalogue and the working directory of a command.
+struct Context {
+    dirs: Dirs,
+    catalogue: &'static Catalogue,
+    cwd: PathBuf,
+}
+
+impl Context {
+    fn new(global: &GlobalArgs) -> Result<Self, Diagnostic> {
+        let dirs = Dirs::from_lookup(global.cache_dir.clone(), |name| std::env::var_os(name))
+            .map_err(|e| e.to_diagnostic())?;
+        Ok(Self {
+            dirs,
+            catalogue: zan_catalogue::embedded(),
+            cwd: current_dir()?,
+        })
+    }
+}
+
+/// `zan toolchain install`: install each toolchain.
+pub(crate) fn install(
+    toolchains: &[String],
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let store = open_store(&cx.dirs)?;
+    let mut config = zan_http::Config::from_lookup(|name| std::env::var_os(name))
+        .map_err(|e| e.to_diagnostic())?;
+    config.offline = global.offline;
+    let client = zan_http::Client::new(config).map_err(|e| e.to_diagnostic())?;
+    let platform = Platform::host().ok_or_else(|| {
+        Diagnostic::new(
+            Code::NoPlatformBuild,
+            "Lean has no release build for this platform",
+        )
+        .hint("Build Lean from source and run `elan toolchain link` to use it")
+    })?;
+    for name in toolchains {
+        install_one(&store, &client, &cx, platform, name, out)?;
+    }
+    Ok(())
+}
+
+/// `zan toolchain uninstall`: remove each toolchain from the store.
+pub(crate) fn uninstall(
+    toolchains: &[String],
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let store = open_store(&cx.dirs)?;
+    for name in toolchains {
+        let remote =
+            zan_toolchain::canonical(name, &cx.cwd, cx.catalogue).map_err(|e| e.to_diagnostic())?;
+        let removed =
+            zan_toolchain::uninstall(&store, &cx.dirs, &remote).map_err(|e| e.to_diagnostic())?;
+        out.event(
+            &Event::new("toolchain.removed", out.elapsed_ms())
+                .field("name", remote.to_string())
+                .field("path", removed.path.display().to_string()),
+        );
+        out.summary(&format!("Removed {remote}"));
+    }
+    Ok(())
+}
+
+fn current_dir() -> Result<PathBuf, Diagnostic> {
+    std::env::current_dir().map_err(|e| {
+        Diagnostic::new(Code::Internal, "Cannot read the current directory").cause(e.to_string())
+    })
+}
+
+fn open_store(dirs: &Dirs) -> Result<Store, Diagnostic> {
+    Store::open(&dirs.cache).map_err(|e| e.to_diagnostic())
+}
+
+fn install_one(
+    store: &Store,
+    client: &zan_http::Client,
+    cx: &Context,
+    platform: Platform,
+    name: &str,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let target = zan_toolchain::resolve(name, &cx.cwd, cx.catalogue, platform)
+        .map_err(|e| e.to_diagnostic())?;
+    let canonical = target.name.to_string();
+    let mut bar = Bar::new(out, &canonical, target.asset.size);
+    let outcome = zan_toolchain::install(store, client, &target, &mut |event| bar.event(event));
+    bar.clear();
+    match outcome.map_err(|e| e.to_diagnostic())? {
+        Outcome::Present(path) => {
+            out.event(
+                &Event::new("toolchain.present", out.elapsed_ms())
+                    .field("name", canonical.as_str())
+                    .field("path", path.display().to_string()),
+            );
+            out.summary(&format!("{canonical} is already installed"));
+        }
+        Outcome::Installed(done) => {
+            out.event(
+                &Event::new("toolchain.installed", out.elapsed_ms())
+                    .field("name", canonical.as_str())
+                    .field("path", done.path.display().to_string())
+                    .field("bytes", done.receipt.bytes)
+                    .field("shared_bytes", done.shared_bytes)
+                    .field("seconds", done.elapsed.as_secs_f64())
+                    .field("sha256", zan_fetch::Sha256(done.sha256).to_string())
+                    .field("tree", done.receipt.tree.to_hex()),
+            );
+            // Shared bytes were in the store before: in another toolchain, or
+            // in an identical file of this one.
+            let shared = if done.shared_bytes > 0 {
+                format!("; {} shared", format::bytes(done.shared_bytes))
+            } else {
+                String::new()
+            };
+            out.summary(&format!(
+                "Installed {canonical} in {} ({}{shared})",
+                format::duration(done.elapsed),
+                format::bytes(done.receipt.bytes)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The download progress of one toolchain.
+///
+/// On a terminal it is one line on stderr. In JSON mode it is
+/// `toolchain.download.progress` events on stdout. Both update at most
+/// every 100 ms.
+struct Bar<'a> {
+    out: &'a Output,
+    name: &'a str,
+    size: u64,
+    started: Instant,
+    last: Option<Instant>,
+    drawn: bool,
+}
+
+impl<'a> Bar<'a> {
+    fn new(out: &'a Output, name: &'a str, size: u64) -> Self {
+        Self {
+            out,
+            name,
+            size,
+            started: Instant::now(),
+            last: None,
+            drawn: false,
+        }
+    }
+
+    fn event(&mut self, event: zan_toolchain::Event) {
+        match event {
+            zan_toolchain::Event::Waiting { pid } => {
+                let who =
+                    pid.map_or_else(|| "another process".to_owned(), |p| format!("process {p}"));
+                self.out
+                    .summary(&format!("Waiting for {who} to install {}", self.name));
+            }
+            zan_toolchain::Event::Downloading => {
+                self.started = Instant::now();
+                self.out.summary(&format!(
+                    "Downloading {} ({})",
+                    self.name,
+                    format::bytes(self.size)
+                ));
+            }
+            zan_toolchain::Event::Progress(progress) => self.progress(progress),
+            zan_toolchain::Event::Storing => {
+                self.clear();
+                if self.out.progress {
+                    let _ = write!(io::stderr().lock(), "Adding {} to the store", self.name);
+                    self.drawn = true;
+                }
+            }
+        }
+    }
+
+    fn progress(&mut self, progress: zan_http::Progress) {
+        let now = Instant::now();
+        if !progress.done && self.last.is_some_and(|t| now - t < PROGRESS_INTERVAL) {
+            return;
+        }
+        self.last = Some(now);
+        let total = progress.total.unwrap_or(self.size);
+        if self.out.mode() == Mode::Json {
+            self.out.event(
+                &Event::new("toolchain.download.progress", self.out.elapsed_ms())
+                    .field("name", self.name)
+                    .field("received", progress.received)
+                    .field("total", total),
+            );
+        } else if self.out.progress {
+            let seconds = (now - self.started).as_secs_f64();
+            #[allow(
+                clippy::cast_precision_loss,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the rate is for display only"
+            )]
+            let rate = if seconds > 0.0 {
+                (progress.received as f64 / seconds) as u64
+            } else {
+                0
+            };
+            let _ = write!(
+                io::stderr().lock(),
+                "\r\x1b[2K{} {} / {} ({})",
+                self.name,
+                format::bytes(progress.received),
+                format::bytes(total),
+                format::rate(rate)
+            );
+            self.drawn = true;
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.drawn {
+            let _ = write!(io::stderr().lock(), "\r\x1b[2K");
+            self.drawn = false;
+        }
+    }
+}
+
+/// `zan toolchain list`: the installed toolchains, then the newest release
+/// of each channel.
+pub(crate) fn list(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let toolchains = zan_toolchain::installed(&cx.dirs).map_err(|e| e.to_diagnostic())?;
+    let mut stdout = io::stdout().lock();
+    let width = toolchains.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    for toolchain in &toolchains {
+        let bytes = toolchain.receipt.as_ref().map(|r| r.bytes);
+        if out.mode() == Mode::Json {
+            let mut event = Event::new("toolchain", out.elapsed_ms())
+                .field("name", toolchain.name.as_str())
+                .field("path", toolchain.path.display().to_string())
+                .field("source", source_name(toolchain.source));
+            if let Some(bytes) = bytes {
+                event = event.field("bytes", bytes);
+            }
+            out.event(&event);
+            continue;
+        }
+        let size = bytes.map_or_else(String::new, format::bytes);
+        let mut line = format!("  {:width$}  {size:>9}", toolchain.name);
+        if toolchain.source == Source::Elan {
+            line.push_str("  (elan)");
+        }
+        let _ = writeln!(stdout, "{}", line.trim_end());
+    }
+
+    let available = available(cx.catalogue);
+    if out.mode() == Mode::Json {
+        let mut event = Event::new("toolchain.available", out.elapsed_ms());
+        for (channel, tag) in &available {
+            event = event.field(channel, *tag);
+        }
+        out.event(&event);
+    } else if !available.is_empty() {
+        let parts: Vec<String> = available
+            .iter()
+            .map(|(channel, tag)| format!("{channel} {tag}"))
+            .collect();
+        let _ = writeln!(stdout, "Available: {}", parts.join(" \u{b7} "));
+    }
+    Ok(())
+}
+
+fn source_name(source: Source) -> &'static str {
+    match source {
+        Source::Zan => "zan",
+        Source::Elan => "elan",
+    }
+}
+
+/// The newest stable, beta and nightly release in the catalogue.
+fn available(catalogue: &Catalogue) -> Vec<(&'static str, &str)> {
+    AVAILABLE
+        .into_iter()
+        .filter_map(|(label, origin, channel)| {
+            let release = catalogue.origin(origin)?.latest(channel)?;
+            Some((label, release.tag.as_str()))
+        })
+        .collect()
+}

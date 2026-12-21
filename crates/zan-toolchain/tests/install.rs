@@ -1,0 +1,299 @@
+//! Install, list and uninstall with a local server and a small catalogue.
+
+#[path = "../../zan-fetch/tests/common/mod.rs"]
+mod common;
+#[path = "../../zan-http/tests/common/server.rs"]
+mod server;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use common::{Tar, zstd};
+use server::{Reply, Server};
+use zan_catalogue::{Asset, Catalogue, Origin, Platform, Release, Unpacked};
+use zan_errors::Code;
+use zan_fetch::Sha256;
+use zan_http::{Client, Config};
+use zan_store::Store;
+use zan_toolchain::{Dirs, Error, Event, Outcome, Source};
+use zan_version::Channel;
+
+fn client() -> Client {
+    Client::new(Config {
+        allow_http: true,
+        backoff_base: Duration::from_millis(1),
+        backoff_max: Duration::from_millis(5),
+        ..Config::default()
+    })
+    .unwrap()
+}
+
+fn archive(version: &str) -> Vec<u8> {
+    let top = format!("lean-{version}-linux");
+    let tar = Tar::new()
+        .dir(&format!("{top}/"))
+        .dir(&format!("{top}/bin/"))
+        .exe(&format!("{top}/bin/lean"), b"#!/bin/sh\necho lean\n")
+        .dir(&format!("{top}/lib/"))
+        .file(&format!("{top}/lib/Init.olean"), version.as_bytes())
+        .file(
+            &format!("{top}/lib/libshared.a"),
+            b"the same in each release",
+        )
+        .finish();
+    zstd(&tar)
+}
+
+/// A catalogue with v4.0.0 and v4.1.0 for Linux at a local server.
+fn catalogue(server: &Server, archives: &[(&str, &[u8])], unpacked: Option<Unpacked>) -> Catalogue {
+    let releases = archives
+        .iter()
+        .map(|(version, bytes)| Release {
+            tag: format!("v{version}"),
+            version: (*version).to_owned(),
+            channel: Channel::Stable,
+            created_at: 0,
+            assets: vec![Asset {
+                platform: Platform::Linux,
+                size: bytes.len() as u64,
+                sha256: Some(Sha256::of(bytes).0),
+                computed: false,
+                unpacked,
+            }],
+        })
+        .collect();
+    Catalogue {
+        generated_at: 0,
+        index_etag: None,
+        origins: vec![Origin {
+            name: "leanprover/lean4".into(),
+            url_template: server.url("/{tag}/lean-{version}-{platform}.tar.zst"),
+            releases,
+        }],
+    }
+}
+
+fn serve(archives: Vec<(String, Vec<u8>)>) -> Server {
+    Server::start(move |_, request| {
+        archives
+            .iter()
+            .find(|(path, _)| *path == request.path)
+            .map_or_else(
+                || Reply::status(404),
+                |(_, bytes)| Reply::file(bytes, None, request),
+            )
+    })
+}
+
+struct Setup {
+    _dir: tempfile::TempDir,
+    dirs: Dirs,
+    store: Store,
+}
+
+fn setup() -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let dirs = Dirs {
+        cache: dir.path().join("cache"),
+        elan_home: Some(dir.path().join("elan")),
+    };
+    let store = Store::open(&dirs.cache).unwrap();
+    Setup {
+        _dir: dir,
+        dirs,
+        store,
+    }
+}
+
+fn cwd() -> &'static Path {
+    Path::new("/nonexistent-zan-test-dir")
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one story from install to uninstall")]
+fn install_list_uninstall() {
+    let (a, b) = (archive("4.0.0"), archive("4.1.0"));
+    let server = serve(vec![
+        ("/v4.0.0/lean-4.0.0-linux.tar.zst".into(), a.clone()),
+        ("/v4.1.0/lean-4.1.0-linux.tar.zst".into(), b.clone()),
+    ]);
+    let catalogue = catalogue(&server, &[("4.0.0", &a), ("4.1.0", &b)], None);
+    let s = setup();
+    let client = client();
+
+    let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let mut events = Vec::new();
+    let outcome =
+        zan_toolchain::install(&s.store, &client, &target, &mut |e| events.push(e)).unwrap();
+    let Outcome::Installed(first) = outcome else {
+        panic!("not installed: {outcome:?}");
+    };
+    assert_eq!(
+        first.path,
+        s.dirs.toolchains().join("leanprover--lean4---v4.0.0")
+    );
+    assert_eq!(first.receipt.name, "leanprover/lean4:v4.0.0");
+    assert_eq!(first.receipt.files, 3);
+    assert_eq!(first.shared_bytes, 0);
+    assert_eq!(first.download_size, a.len() as u64);
+    assert_eq!(events.first(), Some(&Event::Downloading));
+    assert_eq!(events.last(), Some(&Event::Storing));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Progress(p) if p.done))
+    );
+    assert_eq!(
+        fs::read(first.path.join("lib/Init.olean")).unwrap(),
+        b"4.0.0"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(first.path.join("bin/lean"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o555);
+    }
+    assert!(s.store.has_tree(&first.receipt.tree));
+
+    // A second install does nothing.
+    let again = zan_toolchain::install(&s.store, &client, &target, &mut |_| {}).unwrap();
+    assert_eq!(again, Outcome::Present(first.path.clone()));
+    assert_eq!(server.requests().len(), 1);
+
+    // The second release shares bin/lean and lib/libshared.a with the first.
+    let target = zan_toolchain::resolve(
+        "leanprover/lean4:v4.1.0",
+        cwd(),
+        &catalogue,
+        Platform::Linux,
+    )
+    .unwrap();
+    let Outcome::Installed(second) =
+        zan_toolchain::install(&s.store, &client, &target, &mut |_| {}).unwrap()
+    else {
+        panic!("not installed");
+    };
+    assert_eq!(
+        second.shared_bytes,
+        (b"#!/bin/sh\necho lean\n".len() + b"the same in each release".len()) as u64
+    );
+
+    // elan has v4.1.0 and v4.2.0. The list has zan's v4.1.0 and elan's v4.2.0.
+    for version in ["4.1.0", "4.2.0"] {
+        let bin = s
+            .dirs
+            .elan_toolchains()
+            .unwrap()
+            .join(format!("leanprover--lean4---v{version}/bin"));
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            bin.join(if cfg!(windows) { "lean.exe" } else { "lean" }),
+            "",
+        )
+        .unwrap();
+    }
+    let list = zan_toolchain::installed(&s.dirs).unwrap();
+    let names: Vec<(&str, Source)> = list.iter().map(|t| (t.name.as_str(), t.source)).collect();
+    assert_eq!(
+        names,
+        [
+            ("leanprover/lean4:v4.2.0", Source::Elan),
+            ("leanprover/lean4:v4.1.0", Source::Zan),
+            ("leanprover/lean4:v4.0.0", Source::Zan),
+        ]
+    );
+    assert_eq!(list[2].receipt.as_ref(), Some(&first.receipt));
+
+    // Uninstall.
+    let name = zan_toolchain::canonical("v4.0.0", cwd(), &catalogue).unwrap();
+    let removed = zan_toolchain::uninstall(&s.store, &s.dirs, &name).unwrap();
+    assert_eq!(removed.path, first.path);
+    assert_eq!(removed.receipt, Some(first.receipt.clone()));
+    assert!(!first.path.exists());
+    // The objects stay for the other toolchain and for garbage collection.
+    assert!(s.store.has_tree(&first.receipt.tree));
+    let err = zan_toolchain::uninstall(&s.store, &s.dirs, &name).unwrap_err();
+    assert!(matches!(err, Error::NotInstalled { elan: None, .. }));
+    assert_eq!(err.code(), Code::UnknownToolchain);
+
+    // zan does not remove the toolchains of elan.
+    let name = zan_toolchain::canonical("v4.2.0", cwd(), &catalogue).unwrap();
+    let err = zan_toolchain::uninstall(&s.store, &s.dirs, &name).unwrap_err();
+    assert!(matches!(err, Error::NotInstalled { elan: Some(_), .. }));
+    let diagnostic = err.to_diagnostic();
+    assert!(
+        diagnostic
+            .hints()
+            .iter()
+            .any(|h| h.contains("elan toolchain uninstall")),
+        "{diagnostic:?}"
+    );
+
+    // Only the toolchain of v4.1.0 and the lock files are left.
+    let left: Vec<String> = entries(&s.dirs.toolchains());
+    assert_eq!(
+        left,
+        [
+            "leanprover--lean4---v4.0.0.lock",
+            "leanprover--lean4---v4.1.0",
+            "leanprover--lean4---v4.1.0.lock",
+        ]
+    );
+    assert_eq!(entries(s.store.tmp()), Vec::<String>::new());
+}
+
+fn assert_nothing_installed(s: &Setup) {
+    let left: Vec<PathBuf> = fs::read_dir(s.dirs.toolchains())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_none_or(|e| e != "lock"))
+        .collect();
+    assert_eq!(left, Vec::<PathBuf>::new());
+    assert_eq!(entries(s.store.tmp()), Vec::<String>::new());
+}
+
+#[test]
+fn wrong_tree_installs_nothing() {
+    let a = archive("4.0.0");
+    let server = serve(vec![("/v4.0.0/lean-4.0.0-linux.tar.zst".into(), a.clone())]);
+    let unpacked = Unpacked {
+        size: 5 + 24 + 20,
+        entries: 5,
+        tree: [9; 32],
+    };
+    let catalogue = catalogue(&server, &[("4.0.0", &a)], Some(unpacked));
+    let s = setup();
+    let target = zan_toolchain::resolve("v4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let err = zan_toolchain::install(&s.store, &client(), &target, &mut |_| {}).unwrap_err();
+    assert!(matches!(err, Error::TreeMismatch { .. }), "{err:?}");
+    assert_eq!(err.code(), Code::VerifyFailed);
+    assert_nothing_installed(&s);
+}
+
+#[test]
+fn wrong_checksum_installs_nothing() {
+    let a = archive("4.0.0");
+    let server = serve(vec![("/v4.0.0/lean-4.0.0-linux.tar.zst".into(), a.clone())]);
+    let mut catalogue = catalogue(&server, &[("4.0.0", &a)], None);
+    catalogue.origins[0].releases[0].assets[0].sha256 = Some([0; 32]);
+    let s = setup();
+    let target = zan_toolchain::resolve("v4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let err = zan_toolchain::install(&s.store, &client(), &target, &mut |_| {}).unwrap_err();
+    assert_eq!(err.code(), Code::ChecksumMismatch, "{err:?}");
+    // zan downloads a second time before it gives up.
+    assert_eq!(server.requests().len(), 2);
+    assert_nothing_installed(&s);
+}

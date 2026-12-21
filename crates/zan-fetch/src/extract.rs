@@ -101,6 +101,10 @@ pub struct Summary {
     pub symlinks: u64,
     /// The sum of all file sizes in bytes.
     pub unpacked_size: u64,
+    /// The BLAKE3 of each regular file, by its path relative to `dest`
+    /// with `/` separators. zan computes it while it writes the file, so a
+    /// store can adopt the files without reading them again.
+    pub blake3: Vec<(String, [u8; 32])>,
 }
 
 /// Extract a tar stream into `dest`.
@@ -187,7 +191,7 @@ pub(crate) fn extract_into<R: Read>(
                     read_only: options.read_only,
                 };
                 let offset = reader.offset();
-                write_file(
+                let digest = write_file(
                     &mut reader,
                     header.size,
                     &path,
@@ -196,6 +200,7 @@ pub(crate) fn extract_into<R: Read>(
                     mode,
                     offset,
                 )?;
+                summary.blake3.push((rel, digest));
                 summary.files += 1;
                 summary.unpacked_size += header.size;
             }
@@ -231,7 +236,8 @@ fn write_file<R: Read>(
     mtime: SystemTime,
     mode: Mode,
     offset: u64,
-) -> Result<(), Error> {
+) -> Result<[u8; 32], Error> {
+    let mut hasher = blake3::Hasher::new();
     let mut file = File::options()
         .write(true)
         .create_new(true)
@@ -249,13 +255,14 @@ fn write_file<R: Read>(
             }
             Err(e) => return Err(Error::Read(e)),
         };
+        hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(io_error("write", path))?;
         left -= n as u64;
     }
     file.set_modified(mtime)
         .map_err(io_error("set the time of", path))?;
     set_mode(&file, mode).map_err(io_error("set the permissions of", path))?;
-    Ok(())
+    Ok(*hasher.finalize().as_bytes())
 }
 
 #[cfg(unix)]

@@ -1734,9 +1734,15 @@ name = "zan"
 version = "0.0.2"
 dependencies = [
  "tempfile",
+ "zan-catalogue",
  "zan-cli",
  "zan-errors",
+ "zan-fetch",
+ "zan-http",
  "zan-output",
+ "zan-store",
+ "zan-toolchain",
+ "zan-version",
 ]
 
 [[package]]
@@ -1777,6 +1783,7 @@ version = "0.0.2"
 name = "zan-fetch"
 version = "0.0.2"
 dependencies = [
+ "blake3",
  "sha2",
  "tempfile",
  "unicode-normalization",
@@ -1790,6 +1797,7 @@ name = "zan-fs"
 version = "0.0.2"
 dependencies = [
  "reflink-copy",
+ "rustix",
  "tempfile",
 ]
 
@@ -1828,6 +1836,21 @@ dependencies = [
  "tempfile",
  "zan-errors",
  "zan-fs",
+]
+
+[[package]]
+name = "zan-toolchain"
+version = "0.0.2"
+dependencies = [
+ "tempfile",
+ "zan-catalogue",
+ "zan-errors",
+ "zan-fetch",
+ "zan-fs",
+ "zan-http",
+ "zan-store",
+ "zan-version",
+ "zstd",
 ]
 
 [[package]]

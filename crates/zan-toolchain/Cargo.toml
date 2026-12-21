@@ -1,0 +1,25 @@
+[package]
+name = "zan-toolchain"
+description = "Lean toolchains for zan: names, install, list and uninstall."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+zan-catalogue.workspace = true
+zan-errors.workspace = true
+zan-fetch.workspace = true
+zan-fs.workspace = true
+zan-http.workspace = true
+zan-store.workspace = true
+zan-version.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zstd.workspace = true
+
+[lints]
+workspace = true

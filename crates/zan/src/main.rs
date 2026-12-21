@@ -8,10 +8,12 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
-use zan_cli::args::{Command, GlobalArgs};
+mod toolchain;
+
+use zan_cli::args::{Command, GlobalArgs, ToolchainCommand};
 use zan_cli::{OverrideError, Personality};
-use zan_errors::Exit;
-use zan_output::{Environment, Event, Mode, Painter, Style};
+use zan_errors::{Diagnostic, Exit};
+use zan_output::{Environment, Event, Mode, Painter, Printer, Style};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PLAN_URL: &str = "https://github.com/tamnd/zan/issues/1";
@@ -71,6 +73,15 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             }
             Err(err) => out.error(&err.to_string(), Exit::Usage),
         },
+        Command::Toolchain(ToolchainCommand::Install { toolchains }) => {
+            out.finish(toolchain::install(&toolchains, &cli.global, &out))
+        }
+        Command::Toolchain(ToolchainCommand::List) => {
+            out.finish(toolchain::list(&cli.global, &out))
+        }
+        Command::Toolchain(ToolchainCommand::Uninstall { toolchains }) => {
+            out.finish(toolchain::uninstall(&toolchains, &cli.global, &out))
+        }
         command => out.error(
             &format!(
                 "`zan {}` is not available in zan {VERSION}. See {PLAN_URL} for the plan",
@@ -81,10 +92,14 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
     }
 }
 
-/// Writes errors in the output mode of the command.
+/// Writes events, summaries and errors in the output mode of the command.
+#[derive(Debug)]
 struct Output {
-    mode: Mode,
+    printer: Printer,
     painter: Painter,
+    /// Draw progress on stderr. It is off for JSON, for `-q` and when stderr
+    /// is not a terminal.
+    progress: bool,
 }
 
 impl Output {
@@ -92,16 +107,54 @@ impl Output {
         let lookup = |name: &str| std::env::var_os(name);
         let settings = global.output(lookup);
         let env = Environment::from_lookup(lookup);
-        let color = settings.color.use_color(&env, io::stderr().is_terminal());
+        let terminal = io::stderr().is_terminal();
+        let color = settings.color.use_color(&env, terminal);
+        let printer = Printer::new(settings.mode, color);
         Self {
-            mode: settings.mode,
-            painter: Painter::new(color && settings.mode != Mode::Json),
+            painter: printer.painter(),
+            printer,
+            progress: settings.progress && terminal && settings.mode != Mode::Json,
+        }
+    }
+
+    fn mode(&self) -> Mode {
+        self.printer.mode()
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.printer.elapsed_ms()
+    }
+
+    /// Write a JSON event to stdout. Other modes write nothing.
+    fn event(&self, event: &Event) {
+        if self.mode() == Mode::Json {
+            let _ = event.write_to(io::stdout().lock());
+        }
+    }
+
+    /// Write a summary line to stderr, except in quiet and JSON modes.
+    fn summary(&self, line: &str) {
+        let _ = self.printer.summary(line, &mut io::stderr().lock());
+    }
+
+    /// Write the error of a command, if any, and give the exit code.
+    fn finish(&self, result: Result<(), Diagnostic>) -> ExitCode {
+        match result {
+            Ok(()) => Exit::Success.into(),
+            Err(diagnostic) => {
+                let _ = self.printer.diagnostic(
+                    &diagnostic,
+                    &mut io::stdout().lock(),
+                    &mut io::stderr().lock(),
+                );
+                diagnostic.exit_status().into()
+            }
         }
     }
 
     fn error(&self, message: &str, exit: Exit) -> ExitCode {
-        if self.mode == Mode::Json {
-            let event = Event::new("error", 0)
+        if self.mode() == Mode::Json {
+            let event = Event::new("error", self.elapsed_ms())
                 .field("message", message)
                 .field("exit", exit.code());
             let _ = event.write_to(io::stdout().lock());

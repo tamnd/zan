@@ -13,9 +13,15 @@ name = "zan"
 path = "src/main.rs"
 
 [dependencies]
+zan-catalogue.workspace = true
 zan-cli.workspace = true
 zan-errors.workspace = true
+zan-fetch.workspace = true
+zan-http.workspace = true
 zan-output.workspace = true
+zan-store.workspace = true
+zan-toolchain.workspace = true
+zan-version.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

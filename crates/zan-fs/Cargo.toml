@@ -11,6 +11,9 @@ authors.workspace = true
 [dependencies]
 reflink-copy.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
