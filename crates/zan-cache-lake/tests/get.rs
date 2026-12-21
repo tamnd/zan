@@ -5,7 +5,6 @@ mod common;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -560,6 +559,7 @@ fn a_second_name_for_a_hash_is_made_from_the_first() {
 #[test]
 fn executables_are_executable_store_objects() {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
 
     let artifacts = Arc::new(Artifacts::new(2));
     let server = {
