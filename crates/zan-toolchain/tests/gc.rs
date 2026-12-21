@@ -1,0 +1,354 @@
+//! Garbage collection of toolchains: the roots, the keep period and the
+//! removal. No test uses the network.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use zan_fs::LockOptions;
+use zan_store::{Store, TreeId};
+use zan_toolchain::{
+    Decision, Dirs, GcRequest, Owner, Plan, RECEIPT, Receipt, RootKind, Settings, USED,
+    canonical_dir, mark_used, plan, remove, remove_stale_stamps,
+};
+
+const OLD: &str = "leanprover/lean4:v4.35.0";
+const NEW: &str = "leanprover/lean4:v4.37.1";
+
+struct Home {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    dirs: Dirs,
+    now: SystemTime,
+}
+
+impl Home {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canonical_dir(tmp.path());
+        let dirs = Dirs {
+            cache: root.join("cache"),
+            config: root.join("config"),
+            elan_home: Some(root.join("elan")),
+        };
+        Self {
+            _tmp: tmp,
+            root,
+            dirs,
+            now: SystemTime::now(),
+        }
+    }
+
+    /// Install a fake toolchain that was used `days` days ago, and give its
+    /// directory.
+    fn toolchain(&self, name: &str, days: u64) -> PathBuf {
+        let path = self.dirs.toolchains().join(zan_version::dir_name(name));
+        write_file(&path.join("bin").join("lean"), "lean");
+        let receipt = Receipt {
+            name: name.to_owned(),
+            tree: TreeId([3; 32]),
+            files: 1,
+            bytes: 4,
+        };
+        write_file(&path.join(RECEIPT), &receipt.encode());
+        set_time(&path.join(RECEIPT), self.now - day(days));
+        path
+    }
+
+    fn request(&self, keep_days: u32) -> GcRequest<'_> {
+        GcRequest {
+            argument: None,
+            zan_toolchain: None,
+            elan_toolchain: None,
+            cwd: &self.root,
+            keep: GcRequest::days(keep_days),
+            now: self.now,
+        }
+    }
+
+    fn plan(&self, request: &GcRequest<'_>) -> Plan {
+        let settings = Settings::load(&self.dirs).unwrap();
+        plan(&self.dirs, &settings, zan_catalogue::embedded(), request).unwrap()
+    }
+
+    fn decision(&self, request: &GcRequest<'_>, name: &str) -> Decision {
+        self.plan(request)
+            .toolchains
+            .into_iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .decision
+    }
+}
+
+fn day(days: u64) -> Duration {
+    Duration::from_hours(24 * days)
+}
+
+fn set_time(path: &Path, time: SystemTime) {
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn stamp(path: &Path) -> PathBuf {
+    let mut stamp = path.as_os_str().to_owned();
+    stamp.push(USED);
+    PathBuf::from(stamp)
+}
+
+#[test]
+fn the_keep_period_has_a_boundary() {
+    let home = Home::new();
+    let path = home.toolchain(OLD, 90);
+    let request = home.request(30);
+    assert_eq!(home.decision(&request, OLD), Decision::Remove);
+    let plan = home.plan(&request);
+    assert_eq!(plan.toolchains[0].unused_days, Some(90));
+
+    // A use 29 days ago keeps it, and a use 31 days ago does not.
+    write_file(&stamp(&path), "");
+    set_time(&stamp(&path), home.now - day(29));
+    assert_eq!(home.decision(&request, OLD), Decision::Recent);
+    set_time(&stamp(&path), home.now - day(31));
+    assert_eq!(home.decision(&request, OLD), Decision::Remove);
+
+    // `--keep-days 0` keeps nothing for its age.
+    set_time(&stamp(&path), home.now - Duration::from_mins(1));
+    assert_eq!(home.decision(&home.request(0), OLD), Decision::Remove);
+}
+
+/// A step that makes a root in a home.
+type Setup = Box<dyn Fn(&Home)>;
+
+#[test]
+fn each_root_kind_keeps_a_toolchain() {
+    let cases: Vec<(&str, Setup, RootKind)> = vec![
+        (
+            "zan default",
+            Box::new(|h: &Home| {
+                write_file(
+                    &h.dirs.config.join("zan.toml"),
+                    &format!("[toolchain]\ndefault = \"{OLD}\"\n"),
+                );
+            }),
+            RootKind::Default(Owner::Zan),
+        ),
+        (
+            "elan default",
+            Box::new(|h: &Home| {
+                write_file(
+                    &h.root.join("elan").join("settings.toml"),
+                    &format!("version = \"12\"\ndefault_toolchain = \"{OLD}\"\n"),
+                );
+            }),
+            RootKind::Default(Owner::Elan),
+        ),
+        (
+            "zan override",
+            Box::new(|h: &Home| {
+                write_file(
+                    &h.dirs.config.join("overrides.toml"),
+                    &format!("[overrides]\n'{}' = \"{OLD}\"\n", h.root.display()),
+                );
+            }),
+            RootKind::Override {
+                dir: PathBuf::new(),
+                owner: Owner::Zan,
+            },
+        ),
+        (
+            "elan override",
+            Box::new(|h: &Home| {
+                write_file(
+                    &h.root.join("elan").join("settings.toml"),
+                    &format!("[overrides]\n'{}' = \"{OLD}\"\n", h.root.display()),
+                );
+            }),
+            RootKind::Override {
+                dir: PathBuf::new(),
+                owner: Owner::Elan,
+            },
+        ),
+        (
+            "known project",
+            Box::new(|h: &Home| {
+                let project = h.root.join("proj");
+                write_file(&project.join("lean-toolchain"), &format!("{OLD}\n"));
+                write_file(
+                    &h.root.join("elan").join("known-projects"),
+                    &format!("{}\n", project.display()),
+                );
+            }),
+            RootKind::Project(PathBuf::new()),
+        ),
+    ];
+    for (label, setup, expected) in cases {
+        let home = Home::new();
+        home.toolchain(OLD, 90);
+        home.toolchain(NEW, 90);
+        setup(&home);
+        let request = home.request(30);
+        let Decision::InUse(users) = home.decision(&request, OLD) else {
+            panic!("{label}: not in use");
+        };
+        assert_eq!(users.len(), 1, "{label}");
+        let same = match (&users[0], &expected) {
+            (RootKind::Override { owner: a, dir }, RootKind::Override { owner: b, .. }) => {
+                a == b && *dir == home.root
+            }
+            (RootKind::Project(dir), RootKind::Project(_)) => *dir == home.root.join("proj"),
+            (a, b) => a == b,
+        };
+        assert!(same, "{label}: {users:?}");
+        assert_eq!(home.decision(&request, NEW), Decision::Remove, "{label}");
+    }
+}
+
+#[test]
+fn the_environment_and_the_argument_are_roots() {
+    let home = Home::new();
+    home.toolchain(OLD, 90);
+    home.toolchain(NEW, 90);
+    let mut request = home.request(30);
+    request.zan_toolchain = Some(OLD);
+    request.elan_toolchain = Some("");
+    request.argument = Some(NEW);
+    assert_eq!(
+        home.decision(&request, OLD),
+        Decision::InUse(vec![RootKind::Environment("ZAN_TOOLCHAIN")])
+    );
+    assert_eq!(
+        home.decision(&request, NEW),
+        Decision::InUse(vec![RootKind::Argument])
+    );
+    request.zan_toolchain = None;
+    request.elan_toolchain = Some(OLD);
+    assert_eq!(
+        home.decision(&request, OLD),
+        Decision::InUse(vec![RootKind::Environment("ELAN_TOOLCHAIN")])
+    );
+}
+
+#[test]
+fn a_deleted_project_or_an_edited_file_releases_the_toolchain() {
+    let home = Home::new();
+    home.toolchain(OLD, 90);
+    let project = home.root.join("proj");
+    let gone = home.root.join("gone");
+    write_file(&project.join("lean-toolchain"), &format!("{OLD}\n"));
+    write_file(
+        &home.root.join("elan").join("known-projects"),
+        &format!("{}\n{}\n", gone.display(), project.display()),
+    );
+    let request = home.request(30);
+    assert!(matches!(home.decision(&request, OLD), Decision::InUse(_)));
+    write_file(&project.join("lean-toolchain"), &format!("{NEW}\n"));
+    assert_eq!(home.decision(&request, OLD), Decision::Remove);
+    fs::remove_dir_all(&project).unwrap();
+    assert_eq!(home.decision(&request, OLD), Decision::Remove);
+}
+
+#[test]
+fn elan_toolchains_are_external() {
+    let home = Home::new();
+    let elan = home
+        .root
+        .join("elan")
+        .join("toolchains")
+        .join(zan_version::dir_name(OLD));
+    write_file(
+        &elan
+            .join("bin")
+            .join(if cfg!(windows) { "lean.exe" } else { "lean" }),
+        "lean",
+    );
+    let plan = home.plan(&home.request(30));
+    assert_eq!(plan.toolchains, [] as [zan_toolchain::Candidate; 0]);
+    assert_eq!(plan.external.len(), 1);
+    assert_eq!(plan.external[0].name, OLD);
+}
+
+#[test]
+fn remove_skips_a_busy_toolchain() {
+    let home = Home::new();
+    let store = Store::open(&home.dirs.cache).unwrap();
+    let busy = home.toolchain(OLD, 90);
+    let free = home.toolchain(NEW, 90);
+    write_file(&stamp(&free), "");
+    let lock = store.lock(|_| {}).unwrap();
+    let held = LockOptions::exclusive()
+        .try_lock(
+            &home
+                .dirs
+                .toolchains()
+                .join(format!("{}.lock", zan_version::dir_name(OLD))),
+        )
+        .unwrap();
+    assert!(!remove(&store, &lock, &busy).unwrap());
+    assert!(busy.is_dir());
+    assert!(remove(&store, &lock, &free).unwrap());
+    assert!(!free.exists() && !stamp(&free).exists());
+    // A second removal finds nothing.
+    assert!(!remove(&store, &lock, &free).unwrap());
+    // A path outside `toolchains-v1` is never removed.
+    let outside = home.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    assert!(!remove(&store, &lock, &outside).unwrap());
+    assert!(outside.is_dir());
+    drop(held);
+    assert!(remove(&store, &lock, &busy).unwrap());
+    assert!(fs::read_dir(store.tmp()).unwrap().next().is_none());
+}
+
+#[test]
+fn mark_used_writes_at_most_one_time_in_an_hour() {
+    let home = Home::new();
+    let path = home.toolchain(OLD, 90);
+    mark_used(&home.dirs, &path);
+    let stamp = stamp(&path);
+    assert!(stamp.is_file());
+
+    let recent = home.now - Duration::from_mins(10);
+    set_time(&stamp, recent);
+    mark_used(&home.dirs, &path);
+    assert_eq!(fs::metadata(&stamp).unwrap().modified().unwrap(), recent);
+
+    let old = home.now - Duration::from_hours(2);
+    set_time(&stamp, old);
+    mark_used(&home.dirs, &path);
+    assert!(fs::metadata(&stamp).unwrap().modified().unwrap() > old);
+    assert_eq!(home.decision(&home.request(30), OLD), Decision::Recent);
+
+    // A toolchain outside the store gets no stamp.
+    let elsewhere = home.root.join("elan").join("toolchains").join("x");
+    fs::create_dir_all(&elsewhere).unwrap();
+    mark_used(&home.dirs, &elsewhere);
+    assert!(!stamp_exists(&elsewhere));
+}
+
+fn stamp_exists(path: &Path) -> bool {
+    stamp(path).exists()
+}
+
+#[test]
+fn stale_stamps_are_removed() {
+    let home = Home::new();
+    let store = Store::open(&home.dirs.cache).unwrap();
+    let path = home.toolchain(OLD, 1);
+    write_file(&stamp(&path), "");
+    let stale = home.dirs.toolchains().join(format!("gone{USED}"));
+    write_file(&stale, "");
+    let lock = store.lock(|_| {}).unwrap();
+    assert_eq!(remove_stale_stamps(&home.dirs, &lock).unwrap(), 1);
+    assert!(stamp(&path).is_file() && !stale.exists());
+}
+
+/// Write a file and make its parent directories.
+fn write_file(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}

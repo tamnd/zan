@@ -63,6 +63,11 @@ pub enum Error {
     Exists(PathBuf),
     /// A file system helper failed.
     Fs(zan_fs::Error),
+    /// The directory exists, but it has no `VERSION` file or no valid
+    /// `CACHEDIR.TAG`, so zan does not take it as a store.
+    NotAStore(PathBuf),
+    /// The store lock or the lock of an entry was not free.
+    Lock(zan_fs::LockError),
 }
 
 impl Error {
@@ -75,7 +80,9 @@ impl Error {
     pub fn code(&self) -> Code {
         match self {
             Error::Io { source, .. } => io_code(source.kind()),
-            Error::Fs(e) => io_code(e.kind()),
+            Error::Fs(e) | Error::Lock(zan_fs::LockError::Io(e)) => io_code(e.kind()),
+            Error::Lock(_) => Code::LockTimeout,
+            Error::NotAStore(_) => Code::SettingInvalid,
             Error::TooNew { .. } => Code::StoreTooNew,
             Error::Mismatch { .. } => Code::VerifyFailed,
             Error::Exists(_) => Code::Internal,
@@ -101,6 +108,12 @@ impl Error {
             Error::Corrupt { .. } | Error::MissingObject { .. } => {
                 diagnostic.hint("Run `zan cache clean`, then run the command again")
             }
+            Error::NotAStore(_) => diagnostic
+                .cause("the directory has no `VERSION` file or no valid `CACHEDIR.TAG`")
+                .hint("Set `ZAN_CACHE_DIR` or `--cache-dir` to the directory of the store"),
+            Error::Lock(_) => diagnostic.hint(
+                "Wait for the other zan process to finish, then run the command again",
+            ),
             _ => diagnostic,
         }
     }
@@ -150,6 +163,12 @@ impl fmt::Display for Error {
             ),
             Error::Exists(path) => write!(f, "`{}` exists", path.display()),
             Error::Fs(e) => e.fmt(f),
+            Error::NotAStore(path) => write!(
+                f,
+                "`{}` is not a zan store, so zan will not remove data in it",
+                path.display()
+            ),
+            Error::Lock(e) => e.fmt(f),
         }
     }
 }
@@ -159,6 +178,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io { source, .. } => Some(source),
             Error::Fs(e) => Some(e.io()),
+            Error::Lock(e) => e.source(),
             _ => None,
         }
     }
@@ -167,6 +187,12 @@ impl std::error::Error for Error {
 impl From<TreeError> for Error {
     fn from(e: TreeError) -> Self {
         Error::Tree(e)
+    }
+}
+
+impl From<zan_fs::LockError> for Error {
+    fn from(e: zan_fs::LockError) -> Self {
+        Error::Lock(e)
     }
 }
 

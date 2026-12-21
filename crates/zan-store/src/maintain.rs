@@ -1,0 +1,628 @@
+//! Maintenance of the store: the store lock, prune and clean.
+//!
+//! Readers and writers of the store take no store lock. Only prune, clean
+//! and garbage collection take `.lock`, and they take it exclusively, so
+//! that two of them never run at the same time. Because writers do not
+//! wait, prune keeps each object and tree that is newer than a grace
+//! period: an install that started before the prune keeps its data.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use zan_fs::{LockError, LockFile, LockOptions};
+
+use crate::error::Error;
+use crate::id::{ObjectId, TreeId};
+use crate::store::Store;
+use crate::tree::Node;
+use crate::{OBJECTS, TMP, TREES};
+
+/// The buckets of the current layout. Each name ends with the version of
+/// the format of the bucket.
+pub const BUCKETS: [&str; 12] = [
+    "builds-v1",
+    "catalogue-v1",
+    "git-v1",
+    "index-v1",
+    "lake-v1",
+    "mathlib-v1",
+    OBJECTS,
+    "sources-v1",
+    TMP,
+    "toolchains-v1",
+    "tools-v1",
+    TREES,
+];
+
+/// The files at the top level of a store. Clean keeps them.
+pub const MARKERS: [&str; 5] = [".git", ".gitignore", ".lock", "CACHEDIR.TAG", "VERSION"];
+
+/// The default grace period: prune keeps objects and trees that are newer.
+pub const GRACE: Duration = Duration::from_hours(1);
+
+/// The default age of a `tmp/` entry that prune removes.
+pub const TMP_AGE: Duration = Duration::from_hours(24);
+
+/// The prefix of the directories in `tmp/` that prune and clean fill with
+/// data to delete. Only a holder of the store lock makes them.
+const TRASH: &str = "trash";
+
+/// The exclusive store lock. Prune and clean need it.
+#[derive(Debug)]
+pub struct StoreLock {
+    _file: LockFile,
+}
+
+/// The options of [`Store::prune`].
+#[derive(Debug, Clone)]
+pub struct PruneOptions {
+    /// The trees to keep. Each object of these trees stays.
+    pub roots: Vec<TreeId>,
+    /// Trees whose copies outside `objects-v1` the caller will remove, for
+    /// example the trees of toolchains that garbage collection removes. In a
+    /// dry run, the hard links of these copies do not keep an object.
+    pub released: Vec<TreeId>,
+    /// Keep objects and trees whose status changed less than this time ago.
+    pub grace: Duration,
+    /// Remove `tmp/` entries that changed more than this time ago.
+    pub tmp_age: Duration,
+    /// The time from which the ages are measured.
+    pub now: SystemTime,
+    /// Measure only. Do not remove anything.
+    pub dry_run: bool,
+}
+
+impl PruneOptions {
+    /// Options with the default grace period and `tmp/` age.
+    pub fn new(roots: Vec<TreeId>) -> Self {
+        Self {
+            roots,
+            released: Vec::new(),
+            grace: GRACE,
+            tmp_age: TMP_AGE,
+            now: SystemTime::now(),
+            dry_run: false,
+        }
+    }
+}
+
+/// What [`Store::prune`] removed, or would remove in a dry run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// The number of objects that no kept tree uses.
+    pub objects: u64,
+    /// The disk bytes of these objects.
+    pub object_bytes: u64,
+    /// The number of trees that are not roots.
+    pub trees: u64,
+    /// The disk bytes of these trees.
+    pub tree_bytes: u64,
+    /// The number of old entries of `tmp/`.
+    pub tmp: u64,
+    /// The disk bytes of these entries.
+    pub tmp_bytes: u64,
+    /// The old bucket versions.
+    pub buckets: Vec<String>,
+    /// The disk bytes of the old buckets.
+    pub bucket_bytes: u64,
+    /// Objects that no kept tree uses, but that have another hard link, for
+    /// example in a project. Prune keeps them.
+    pub linked: u64,
+    /// Objects and trees that no root uses, but that are newer than the
+    /// grace period. Prune keeps them.
+    pub young: u64,
+}
+
+impl Pruned {
+    /// The sum of the disk bytes.
+    pub fn bytes(&self) -> u64 {
+        self.object_bytes + self.tree_bytes + self.tmp_bytes + self.bucket_bytes
+    }
+}
+
+/// What [`Store::clean`] removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cleaned {
+    /// The number of entries that zan removed from the buckets.
+    pub entries: u64,
+    /// The disk bytes of the removed data.
+    pub bytes: u64,
+    /// The entries that another process holds a lock on. Clean keeps them.
+    pub busy: Vec<PathBuf>,
+}
+
+impl Store {
+    /// Open the store at `root` if it exists. Do not make a store.
+    ///
+    /// Returns `None` if `root` does not exist. If `root` exists but has no
+    /// `VERSION` file or no valid `CACHEDIR.TAG`, it is not a store, and the
+    /// result is [`Error::NotAStore`]. Commands that delete data use this
+    /// function, so that they never delete outside a store.
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Option<Self>, Error> {
+        let root = root.into();
+        match fs::symlink_metadata(&root) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io("read the metadata of", root)(e)),
+        }
+        if !root.join("VERSION").is_file() || !zan_fs::is_cachedir(&root)? {
+            return Err(Error::NotAStore(root));
+        }
+        Self::open(root).map(Some)
+    }
+
+    /// Take the exclusive store lock, `.lock`. If another process holds it,
+    /// call `on_wait` one time with its process id, then wait.
+    pub fn lock(&self, on_wait: impl FnOnce(Option<u32>)) -> Result<StoreLock, Error> {
+        let file = LockOptions::exclusive().lock(&self.root().join(".lock"), on_wait)?;
+        Ok(StoreLock { _file: file })
+    }
+
+    /// Remove the data that no root uses.
+    ///
+    /// - An object stays if a root tree uses it, if a young tree uses it,
+    ///   if it has more than one hard link, or if its status changed in the
+    ///   grace period. The status time changes when the object is published
+    ///   and when it gets a new hard link. Other objects go.
+    /// - A tree stays if it is a root or if it is young.
+    /// - An entry of `tmp/` goes if nobody touched it for `tmp_age`. A
+    ///   trash entry of an earlier run always goes.
+    /// - An old version of a bucket goes, for example `objects-v0`. A newer
+    ///   or unknown bucket stays, because a newer zan can use the store.
+    ///
+    /// A root without a tree file is skipped. If a root tree cannot be read
+    /// or is corrupt, nothing is removed and the result is the error.
+    pub fn prune(&self, _lock: &StoreLock, options: &PruneOptions) -> Result<Pruned, Error> {
+        let cutoff = options
+            .now
+            .checked_sub(options.grace)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let roots: HashSet<TreeId> = options.roots.iter().copied().collect();
+        let mut marked = HashSet::new();
+        for id in &roots {
+            // A root without a tree file has no objects to keep here. Its
+            // files keep their own hard links.
+            if self.has_tree(id) {
+                mark(&self.tree(id)?, &mut marked);
+            }
+        }
+        let mut pruned = Pruned::default();
+
+        // Trees. A young tree is in use by a running command, so its objects
+        // stay too.
+        let mut dead_trees = Vec::new();
+        for (path, name) in files(&self.root().join(TREES))? {
+            let Some(id) = name
+                .strip_suffix(".tree")
+                .and_then(|hex| hex.parse::<TreeId>().ok())
+            else {
+                continue;
+            };
+            if roots.contains(&id) {
+                continue;
+            }
+            let Some(meta) = stat(&path)? else { continue };
+            if changed(&meta) > cutoff {
+                pruned.young += 1;
+                if let Ok(tree) = self.tree(&id) {
+                    mark(&tree, &mut marked);
+                }
+                continue;
+            }
+            dead_trees.push((path, disk_bytes(&meta)));
+        }
+
+        let mut released: HashMap<(ObjectId, bool), u64> = HashMap::new();
+        if options.dry_run {
+            for id in &options.released {
+                if let Ok(tree) = self.tree(id) {
+                    for entry in tree.entries() {
+                        if let Node::File { object, exec } = entry.node {
+                            *released.entry((object, exec)).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Objects.
+        for (shard, _) in dirs(&self.root().join(OBJECTS))? {
+            for (path, name) in files(&shard)? {
+                let (hex, exec) = match name.strip_suffix(".x") {
+                    Some(hex) => (hex, true),
+                    None => (name.as_str(), false),
+                };
+                let Ok(id) = hex.parse::<ObjectId>() else {
+                    continue;
+                };
+                if marked.contains(&(id, exec)) {
+                    continue;
+                }
+                let Some(meta) = stat(&path)? else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let gone = released.get(&(id, exec)).copied().unwrap_or(0);
+                if links(&meta).saturating_sub(gone) > 1 {
+                    pruned.linked += 1;
+                    continue;
+                }
+                if changed(&meta) > cutoff {
+                    pruned.young += 1;
+                    continue;
+                }
+                if !options.dry_run {
+                    remove_read_only(&path)?;
+                }
+                pruned.objects += 1;
+                pruned.object_bytes += disk_bytes(&meta);
+            }
+        }
+
+        for (path, bytes) in dead_trees {
+            if !options.dry_run {
+                remove_read_only(&path)?;
+            }
+            pruned.trees += 1;
+            pruned.tree_bytes += bytes;
+        }
+
+        self.prune_tmp(options, &mut pruned)?;
+        self.prune_buckets(options, &mut pruned)?;
+        pruned.buckets.sort();
+        Ok(pruned)
+    }
+
+    /// Remove the old entries of `tmp/` and all trash entries.
+    fn prune_tmp(&self, options: &PruneOptions, pruned: &mut Pruned) -> Result<(), Error> {
+        let tmp_cutoff = options
+            .now
+            .checked_sub(options.tmp_age)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        for (path, name) in entries(self.tmp())? {
+            let Some(meta) = stat(&path)? else { continue };
+            let old = touched(&meta) <= tmp_cutoff;
+            if !old && !name.starts_with(TRASH) {
+                continue;
+            }
+            pruned.tmp += 1;
+            pruned.tmp_bytes += tree_bytes(&path)?;
+            if !options.dry_run {
+                remove_tree(&path).map_err(Error::io("remove", &path))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove the old versions of the known buckets, for example `objects-v0`.
+    fn prune_buckets(&self, options: &PruneOptions, pruned: &mut Pruned) -> Result<(), Error> {
+        for (path, name) in dirs(self.root())? {
+            if !is_old_bucket(&name) {
+                continue;
+            }
+            pruned.bucket_bytes += tree_bytes(&path)?;
+            if !options.dry_run {
+                self.discard(&path)?;
+            }
+            pruned.buckets.push(name);
+        }
+        Ok(())
+    }
+
+    /// Remove all data from the store. The marker files at the top level,
+    /// the bucket directories and the lock files stay.
+    ///
+    /// For each entry `<name>` of a bucket that has a lock file
+    /// `<name>.lock` next to it, zan first takes that lock without a wait.
+    /// If another process holds it, for example during an install of a
+    /// toolchain, the entry stays and is in [`Cleaned::busy`]. Each removed
+    /// entry first moves into `tmp/` with one rename, so readers see the
+    /// entry or nothing. In `tmp/`, entries that are newer than the grace
+    /// period stay, because a running download can own them.
+    pub fn clean(&self, lock: &StoreLock) -> Result<Cleaned, Error> {
+        let mut cleaned = Cleaned::default();
+        for (path, name) in dirs(self.root())? {
+            if name != TMP {
+                self.clear_dir(lock, &path, &mut cleaned)?;
+            }
+        }
+        let cutoff = SystemTime::now()
+            .checked_sub(GRACE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        for (path, name) in entries(self.tmp())? {
+            let Some(meta) = stat(&path)? else { continue };
+            if name.starts_with(TRASH) || touched(&meta) <= cutoff {
+                cleaned.bytes += tree_bytes(&path)?;
+                cleaned.entries += 1;
+                remove_tree(&path).map_err(Error::io("remove", &path))?;
+            }
+        }
+        Ok(cleaned)
+    }
+
+    /// Remove all entries of one bucket, with the lock rule of
+    /// [`Store::clean`]. A bucket that does not exist has nothing to remove.
+    pub fn clear_bucket(&self, lock: &StoreLock, bucket: &str) -> Result<Cleaned, Error> {
+        let mut cleaned = Cleaned::default();
+        self.clear_dir(lock, &self.root().join(bucket), &mut cleaned)?;
+        Ok(cleaned)
+    }
+
+    fn clear_dir(&self, _lock: &StoreLock, dir: &Path, cleaned: &mut Cleaned) -> Result<(), Error> {
+        let list = entries(dir)?;
+        let names: HashSet<&str> = list.iter().map(|(_, n)| n.as_str()).collect();
+        for (path, name) in &list {
+            if Path::new(name).extension().is_some_and(|e| e == "lock") {
+                continue;
+            }
+            let _entry_lock = if names.contains(format!("{name}.lock").as_str()) {
+                match LockOptions::exclusive().try_lock(&dir.join(format!("{name}.lock"))) {
+                    Ok(held) => Some(held),
+                    Err(LockError::WouldBlock { .. } | LockError::Timeout { .. }) => {
+                        cleaned.busy.push(path.clone());
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                None
+            };
+            cleaned.bytes += tree_bytes(path)?;
+            cleaned.entries += 1;
+            self.discard(path)?;
+        }
+        Ok(())
+    }
+
+    /// Move a path into a new trash directory in `tmp/` with one rename,
+    /// then delete it. A path that does not exist is not an error.
+    pub(crate) fn discard(&self, path: &Path) -> Result<(), Error> {
+        let staging = self.staging(TRASH)?;
+        let trash = staging.path().join("entry");
+        match fs::rename(path, &trash) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io("rename", path)(e)),
+        }
+        let dir = staging.keep();
+        remove_tree(&dir).map_err(Error::io("remove", &dir))
+    }
+}
+
+/// Add the file objects of a tree to the set.
+fn mark(tree: &crate::Tree, marked: &mut HashSet<(ObjectId, bool)>) {
+    for entry in tree.entries() {
+        if let Node::File { object, exec } = entry.node {
+            marked.insert((object, exec));
+        }
+    }
+}
+
+/// Whether a top-level name is an older version of a current bucket.
+fn is_old_bucket(name: &str) -> bool {
+    let Some((base, version)) = name.rsplit_once("-v") else {
+        return false;
+    };
+    let Ok(version) = version.parse::<u32>() else {
+        return false;
+    };
+    BUCKETS.iter().any(|bucket| {
+        bucket
+            .rsplit_once("-v")
+            .and_then(|(b, v)| Some((b, v.parse::<u32>().ok()?)))
+            .is_some_and(|(b, current)| b == base && version < current)
+    })
+}
+
+/// The entries of a directory, with their names. A missing directory has
+/// no entries. Names that are not UTF-8 are skipped.
+fn entries(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
+    let iter = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io("read directory", dir)(e)),
+    };
+    let mut out = Vec::new();
+    for entry in iter {
+        let entry = entry.map_err(Error::io("read directory", dir))?;
+        if let Ok(name) = entry.file_name().into_string() {
+            out.push((entry.path(), name));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The subdirectories of a directory. Symlinks are not followed.
+fn dirs(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
+    let mut out = entries(dir)?;
+    out.retain(|(path, _)| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()));
+    Ok(out)
+}
+
+/// The entries of a directory that are not directories.
+fn files(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
+    let mut out = entries(dir)?;
+    out.retain(|(path, _)| fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()));
+    Ok(out)
+}
+
+/// The metadata of a path, without a follow of symlinks. `None` if another
+/// process removed the path.
+fn stat(path: &Path) -> Result<Option<fs::Metadata>, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("read the metadata of", path)(e)),
+    }
+}
+
+/// The time of the last status change: the ctime on Unix. The publish
+/// rename and each new hard link change it. Other systems use the creation
+/// time.
+#[cfg(unix)]
+pub(crate) fn changed(meta: &fs::Metadata) -> SystemTime {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(meta.ctime()).unwrap_or(0);
+    let nanos = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
+    SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn changed(meta: &fs::Metadata) -> SystemTime {
+    meta.created()
+        .or_else(|_| meta.modified())
+        .unwrap_or_else(|_| SystemTime::now())
+}
+
+/// The last time that a process touched an entry of `tmp/`: the newer of
+/// the modification time and [`changed`]. A writer sets the time of an
+/// object to [`crate::OBJECT_MTIME`] before it renames the file out of
+/// `tmp/`. The modification time alone then looks old, but the status time
+/// is new, so the file stays.
+fn touched(meta: &fs::Metadata) -> SystemTime {
+    meta.modified()
+        .map_or_else(|_| changed(meta), |t| t.max(changed(meta)))
+}
+
+/// The number of hard links. Other systems than Unix give 1.
+#[cfg(unix)]
+fn links(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(meta)
+}
+
+#[cfg(not(unix))]
+fn links(_meta: &fs::Metadata) -> u64 {
+    1
+}
+
+/// The bytes that a file uses on disk: the allocated blocks on Unix, the
+/// length on other systems.
+#[cfg(unix)]
+pub fn disk_bytes(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::blocks(meta) * 512
+}
+
+/// The bytes that a file uses on disk: the length.
+#[cfg(not(unix))]
+pub fn disk_bytes(meta: &fs::Metadata) -> u64 {
+    meta.len()
+}
+
+/// The disk bytes of a path and everything under it. Symlinks are not
+/// followed.
+fn tree_bytes(path: &Path) -> Result<u64, Error> {
+    let mut total = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Some(meta) = stat(&path)? else { continue };
+        total += disk_bytes(&meta);
+        if meta.is_dir() {
+            stack.extend(entries(&path)?.into_iter().map(|(p, _)| p));
+        }
+    }
+    Ok(total)
+}
+
+/// Remove a read-only file. Windows refuses to remove a read-only file, so
+/// zan clears the flag and tries again. A missing file is not an error.
+fn remove_read_only(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(path).map_err(Error::io("change the permissions of", path))?;
+            fs::remove_file(path).map_err(Error::io("remove", path))
+        }
+        Err(e) => Err(Error::io("remove", path)(e)),
+    }
+}
+
+/// Remove a file, a symlink or a directory tree with read-only entries.
+///
+/// zan never follows a symlink, so it never removes data outside `path`.
+/// If a directory is read-only, zan makes the directories writable and
+/// tries again. On Windows it also clears the read-only flag of the files.
+/// A missing path is not an error.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let first = if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    match first {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(path)?;
+            if meta.is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_file(path)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Make each directory under `path` writable, and on Windows each file too.
+/// Symlinks are not followed.
+fn make_writable(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() || cfg!(windows) {
+        let mut permissions = meta.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(permissions.mode() | 0o700);
+        }
+        #[cfg(not(unix))]
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            make_writable(&entry?.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_buckets() {
+        assert!(is_old_bucket("objects-v0"));
+        assert!(is_old_bucket("toolchains-v0"));
+        assert!(!is_old_bucket("objects-v1"));
+        assert!(!is_old_bucket("objects-v2"));
+        assert!(!is_old_bucket("photos-v0"));
+        assert!(!is_old_bucket("objects"));
+        assert!(!is_old_bucket("objects-vx"));
+        assert!(!is_old_bucket("tmp"));
+    }
+
+    #[test]
+    fn buckets_are_sorted_and_versioned() {
+        let mut sorted = BUCKETS;
+        sorted.sort_unstable();
+        assert_eq!(sorted, BUCKETS);
+        for bucket in BUCKETS {
+            assert!(bucket == TMP || bucket.ends_with("-v1"), "{bucket}");
+        }
+    }
+}

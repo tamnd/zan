@@ -1,0 +1,623 @@
+//! `zan cache dir`, `size`, `clean` and `prune`, and `zan gc`: the commands
+//! that read and maintain the store.
+//!
+//! The commands that remove data open the store with
+//! [`Store::open_existing`], so they never remove data in a directory that
+//! is not a store. They take the store lock, so that two of them never run
+//! at the same time. Other zan processes can read and write the store
+//! during the run.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Value, json};
+use zan_cli::args::{GcArgs, GlobalArgs};
+use zan_errors::{Code, Diagnostic};
+use zan_output::path::display_path;
+use zan_output::{Event, Mode, format};
+use zan_store::{ObjectId, PruneOptions, Pruned, Store, StoreLock, TreeId};
+use zan_toolchain::{Candidate, Decision, Dirs, GcRequest, Owner, Plan, RootKind, Settings};
+
+use crate::Output;
+use crate::toolchain::Context;
+
+/// The buckets that `zan cache prune --ci` clears, because zan can download
+/// their data again.
+const CI_BUCKETS: [&str; 3] = ["git-v1", "mathlib-v1", "sources-v1"];
+
+/// `zan cache dir`: write the path of the store to stdout.
+pub(crate) fn dir(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let path = cx.dirs.cache.display().to_string();
+    if out.mode() == Mode::Json {
+        out.event(&Event::new("cache.dir", out.elapsed_ms()).field("path", path));
+    } else {
+        let _ = writeln!(io::stdout().lock(), "{path}");
+    }
+    Ok(())
+}
+
+/// `zan cache size`: the disk use of the store and of each bucket.
+pub(crate) fn size(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let usage = zan_store::disk_usage(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
+    if out.mode() == Mode::Json {
+        let buckets: Vec<Value> = usage
+            .buckets
+            .iter()
+            .map(|b| json!({"name": b.name, "bytes": b.bytes, "files": b.files, "dirs": b.dirs}))
+            .collect();
+        out.event(
+            &Event::new("cache.size", out.elapsed_ms())
+                .field("path", usage.root.display().to_string())
+                .field("exists", usage.exists)
+                .field("bytes", usage.bytes)
+                .field("buckets", buckets),
+        );
+        return Ok(());
+    }
+    let rows: Vec<(String, String)> = usage
+        .buckets
+        .iter()
+        .filter(|b| b.files > 0 || b.dirs > 0)
+        .map(|b| {
+            (
+                bucket_label(&b.name, b.files, b.dirs),
+                format::bytes(b.bytes),
+            )
+        })
+        .collect();
+    let head = format!("Store {}", show(&cx, &usage.root));
+    let total = if usage.exists {
+        format!("{} on disk", format::bytes(usage.bytes))
+    } else {
+        "not created yet".to_owned()
+    };
+    let width = rows
+        .iter()
+        .map(|(label, _)| label.len() + 2)
+        .chain([head.len()])
+        .max()
+        .unwrap_or(0);
+    let mut stdout = io::stdout().lock();
+    let _ = writeln!(stdout, "{head:width$}  {total}");
+    for (label, bytes) in rows {
+        let label = format!("  {label}");
+        let _ = writeln!(stdout, "{label:width$}  {bytes:>9}");
+    }
+    Ok(())
+}
+
+/// The label of a bucket in `zan cache size`.
+fn bucket_label(name: &str, files: u64, dirs: u64) -> String {
+    let files_label = |noun: &str| format!("{noun} ({})", format::count(files, "file", "files"));
+    match name {
+        "toolchains-v1" => format!("toolchains ({dirs})"),
+        "objects-v1" => format!("other objects ({})", format::thousands(files)),
+        "trees-v1" => format!("trees ({})", format::thousands(files)),
+        "mathlib-v1" => files_label("mathlib archives"),
+        "lake-v1" => files_label("lake cache"),
+        "sources-v1" => files_label("sources"),
+        "builds-v1" => files_label("local builds"),
+        "git-v1" => files_label("git"),
+        "tools-v1" => format!("tools ({dirs})"),
+        "index-v1" => files_label("index"),
+        "catalogue-v1" => files_label("catalogue"),
+        "tmp" => files_label("temporary"),
+        other => files_label(other),
+    }
+}
+
+/// `zan cache clean`: remove all cached data.
+pub(crate) fn clean(
+    packages: &[String],
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    if let Some(package) = packages.first() {
+        return Err(Diagnostic::new(
+            Code::UnknownPackage,
+            format!("the store has no data for the package `{package}`"),
+        )
+        .cause("this zan does not keep the data of each package apart yet")
+        .hint("Run `zan cache clean` without a package to remove all cached data"));
+    }
+    let cx = Context::new(global)?;
+    let Some((store, lock)) = open_and_lock(&cx, out)? else {
+        return Ok(());
+    };
+    let cleaned = store.clean(&lock).map_err(|e| e.to_diagnostic())?;
+    let busy: Vec<String> = cleaned
+        .busy
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    out.event(
+        &Event::new("cache.cleaned", out.elapsed_ms())
+            .field("path", cx.dirs.cache.display().to_string())
+            .field("entries", cleaned.entries)
+            .field("bytes", cleaned.bytes)
+            .field("busy", busy),
+    );
+    for path in &cleaned.busy {
+        out.summary(&format!(
+            "Kept {}, because another zan process uses it",
+            show(&cx, path)
+        ));
+    }
+    out.summary(&format!(
+        "Removed {} ({}) in {}",
+        format::count(cleaned.entries, "entry", "entries"),
+        format::bytes(cleaned.bytes),
+        elapsed(out)
+    ));
+    Ok(())
+}
+
+/// `zan cache prune`: remove the data that no toolchain uses. With `--ci`,
+/// also remove the toolchains and the data that zan can download again.
+pub(crate) fn prune(ci: bool, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let Some((store, lock)) = open_and_lock(&cx, out)? else {
+        return Ok(());
+    };
+    let mut toolchains = 0;
+    let mut cleared = 0;
+    let mut cleared_bytes = 0;
+    if ci {
+        for toolchain in zan_toolchain::installed(&cx.dirs).map_err(|e| e.to_diagnostic())? {
+            if toolchain.source != zan_toolchain::Source::Zan {
+                continue;
+            }
+            if zan_toolchain::remove(&store, &lock, &toolchain.path)
+                .map_err(|e| e.to_diagnostic())?
+            {
+                toolchains += 1;
+            } else {
+                out.summary(&format!(
+                    "Kept {}, because another zan process uses it",
+                    toolchain.name
+                ));
+            }
+        }
+        for bucket in CI_BUCKETS {
+            let done = store
+                .clear_bucket(&lock, bucket)
+                .map_err(|e| e.to_diagnostic())?;
+            cleared += done.entries;
+            cleared_bytes += done.bytes;
+        }
+    }
+    zan_toolchain::remove_stale_stamps(&cx.dirs, &lock).map_err(|e| e.to_diagnostic())?;
+    let roots = installed_trees(&cx.dirs)?;
+    let pruned = store
+        .prune(&lock, &PruneOptions::new(roots))
+        .map_err(|e| e.to_diagnostic())?;
+    out.event(
+        &pruned_event("cache.pruned", out, &pruned)
+            .field("toolchains", toolchains)
+            .field("entries", cleared)
+            .field("entry_bytes", cleared_bytes),
+    );
+    let mut parts = Vec::new();
+    if toolchains > 0 {
+        parts.push(format::count(toolchains, "toolchain", "toolchains"));
+    }
+    if cleared > 0 {
+        parts.push(format::count(
+            cleared,
+            "downloaded entry",
+            "downloaded entries",
+        ));
+    }
+    parts.extend(pruned_parts(&pruned));
+    if parts.is_empty() {
+        out.summary(&format!("Nothing to remove ({})", elapsed(out)));
+    } else {
+        out.summary(&format!(
+            "Removed {} ({}) in {}",
+            join(&parts),
+            format::bytes(pruned.bytes() + cleared_bytes),
+            elapsed(out)
+        ));
+    }
+    Ok(())
+}
+
+/// `zan gc`: remove the toolchains that no root names and that nobody used
+/// in the last days, then the data that no toolchain uses.
+pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let Some((store, lock)) = open_and_lock(&cx, out)? else {
+        return Ok(());
+    };
+    let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
+    let keep_days = args.keep_days.unwrap_or(zan_toolchain::KEEP_DAYS);
+    let zan_toolchain = std::env::var("ZAN_TOOLCHAIN").ok();
+    let elan_toolchain = std::env::var("ELAN_TOOLCHAIN").ok();
+    let request = GcRequest {
+        argument: global.toolchain.as_deref(),
+        zan_toolchain: zan_toolchain.as_deref(),
+        elan_toolchain: elan_toolchain.as_deref(),
+        cwd: &cx.cwd,
+        keep: GcRequest::days(keep_days),
+        now: SystemTime::now(),
+    };
+    let plan = zan_toolchain::plan(&cx.dirs, &settings, cx.catalogue(), &request)
+        .map_err(|e| e.to_diagnostic())?;
+    let freed = freed_bytes(&store, &plan);
+
+    if args.dry_run {
+        let mut options = PruneOptions::new(trees(plan.kept()));
+        options.released = trees(plan.removals());
+        options.dry_run = true;
+        let pruned = store
+            .prune(&lock, &options)
+            .map_err(|e| e.to_diagnostic())?;
+        report_plan(&cx, out, &plan, &freed, keep_days, &pruned);
+        return Ok(());
+    }
+
+    let mut removed = 0;
+    for (candidate, bytes) in plan.removals().zip(&freed.each) {
+        let done =
+            zan_toolchain::remove(&store, &lock, &candidate.path).map_err(|e| e.to_diagnostic())?;
+        out.event(
+            &toolchain_event(&cx, out, candidate, keep_days, Some(*bytes))
+                .field("action", if done { "removed" } else { "busy" }),
+        );
+        if done {
+            removed += 1;
+            out.summary(&format!("Removed {}", candidate.name));
+        } else {
+            out.summary(&format!(
+                "Kept {}, because another zan process uses it",
+                candidate.name
+            ));
+        }
+    }
+    zan_toolchain::remove_stale_stamps(&cx.dirs, &lock).map_err(|e| e.to_diagnostic())?;
+    let roots = installed_trees(&cx.dirs)?;
+    let pruned = store
+        .prune(&lock, &PruneOptions::new(roots))
+        .map_err(|e| e.to_diagnostic())?;
+    out.event(&pruned_event("gc.done", out, &pruned).field("toolchains", removed));
+    let mut parts = Vec::new();
+    if removed > 0 {
+        parts.push(format::count(removed, "toolchain", "toolchains"));
+    }
+    parts.extend(pruned_parts(&pruned));
+    if parts.is_empty() {
+        out.summary(&format!("Nothing to remove ({})", elapsed(out)));
+    } else {
+        out.summary(&format!(
+            "Removed {}, freed {} in {}",
+            join(&parts),
+            format::bytes(pruned.bytes()),
+            elapsed(out)
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes that the removal of each toolchain frees: the disk bytes of
+/// its objects that no kept toolchain uses. An object that two removed
+/// toolchains use counts for the first one.
+#[derive(Debug, Default)]
+struct Freed {
+    /// The bytes of each removal, in the order of [`Plan::removals`].
+    each: Vec<u64>,
+    /// The number of these objects.
+    objects: u64,
+}
+
+fn freed_bytes(store: &Store, plan: &Plan) -> Freed {
+    let mut seen: HashSet<(ObjectId, bool)> = HashSet::new();
+    for id in trees(plan.kept()) {
+        if let Ok(tree) = store.tree(&id) {
+            seen.extend(tree.objects());
+        }
+    }
+    let mut freed = Freed::default();
+    for candidate in plan.removals() {
+        let tree = candidate
+            .receipt
+            .as_ref()
+            .and_then(|r| store.tree(&r.tree).ok());
+        let Some(tree) = tree else {
+            freed
+                .each
+                .push(candidate.receipt.as_ref().map_or(0, |r| r.bytes));
+            continue;
+        };
+        let mut bytes = 0;
+        for (id, exec) in tree.objects() {
+            if seen.insert((id, exec))
+                && let Ok(meta) = fs::symlink_metadata(store.object_path(&id, exec))
+            {
+                bytes += zan_store::disk_bytes(&meta);
+                freed.objects += 1;
+            }
+        }
+        freed.each.push(bytes);
+    }
+    freed
+}
+
+/// Write the plan of `zan gc --dry-run` to stdout, or as JSON events.
+fn report_plan(
+    cx: &Context,
+    out: &Output,
+    plan: &Plan,
+    freed: &Freed,
+    keep_days: u32,
+    pruned: &Pruned,
+) {
+    let removals: Vec<(&Candidate, u64)> = plan.removals().zip(freed.each.clone()).collect();
+    let toolchain_bytes: u64 = freed.each.iter().sum();
+    let other_objects = pruned.objects.saturating_sub(freed.objects);
+    let other_bytes = pruned.bytes().saturating_sub(toolchain_bytes);
+    if out.mode() == Mode::Json {
+        for (candidate, bytes) in &removals {
+            out.event(
+                &toolchain_event(cx, out, candidate, keep_days, Some(*bytes))
+                    .field("action", "remove"),
+            );
+        }
+        for candidate in plan.kept() {
+            out.event(
+                &toolchain_event(cx, out, candidate, keep_days, None).field("action", "keep"),
+            );
+        }
+        for toolchain in &plan.external {
+            out.event(
+                &Event::new("gc.toolchain", out.elapsed_ms())
+                    .field("name", toolchain.name.as_str())
+                    .field("path", toolchain.path.display().to_string())
+                    .field("action", "external"),
+            );
+        }
+        out.event(
+            &pruned_event("gc.plan", out, pruned)
+                .field("toolchains", removals.len() as u64)
+                .field("toolchain_bytes", toolchain_bytes),
+        );
+        return;
+    }
+
+    let mut lines = Vec::new();
+    let width = plan
+        .toolchains
+        .iter()
+        .map(|c| c.name.len())
+        .max()
+        .unwrap_or(0);
+    if removals.is_empty() {
+        lines.push("No toolchain to remove.".to_owned());
+    } else {
+        lines.push(format!(
+            "Would remove {}, freeing {}:",
+            format::count(removals.len() as u64, "toolchain", "toolchains"),
+            format::bytes(toolchain_bytes)
+        ));
+        for (candidate, bytes) in &removals {
+            lines.push(format!(
+                "  {:width$}  {:>9}   {}",
+                candidate.name,
+                format::bytes(*bytes),
+                reason(cx, candidate, keep_days)
+            ));
+        }
+    }
+    let kept: Vec<&Candidate> = plan.kept().collect();
+    if !kept.is_empty() {
+        lines.push("Keeping:".to_owned());
+        for candidate in kept {
+            lines.push(format!(
+                "  {:width$}  {}",
+                candidate.name,
+                reason(cx, candidate, keep_days)
+            ));
+        }
+    }
+    if !plan.external.is_empty() {
+        let names: Vec<&str> = plan.external.iter().map(|t| t.name.as_str()).collect();
+        lines.push(format!(
+            "External (elan, never removed by zan): {}. `elan toolchain gc --delete` removes these.",
+            names.join(", ")
+        ));
+    }
+    let mut parts = Vec::new();
+    if other_objects > 0 {
+        parts.push(format::count(other_objects, "object", "objects"));
+    }
+    let rest = Pruned {
+        objects: 0,
+        ..pruned.clone()
+    };
+    parts.extend(pruned_parts(&rest));
+    if parts.is_empty() {
+        lines.push("No other store data to remove.".to_owned());
+    } else {
+        lines.push(format!(
+            "Would also remove {} that no toolchain uses ({})",
+            join(&parts),
+            format::bytes(other_bytes)
+        ));
+    }
+    let mut stdout = io::stdout().lock();
+    for line in lines {
+        let _ = writeln!(stdout, "{line}");
+    }
+}
+
+/// Why `zan gc` removes or keeps a toolchain, for a person.
+fn reason(cx: &Context, candidate: &Candidate, keep_days: u32) -> String {
+    let unused = match candidate.unused_days {
+        Some(1) => "unused for 1 day".to_owned(),
+        Some(days) => format!("unused for {days} days"),
+        None => "never used".to_owned(),
+    };
+    match &candidate.decision {
+        Decision::Remove => unused,
+        Decision::Recent => format!("{unused} (< {keep_days})"),
+        Decision::InUse(users) => {
+            let users: Vec<String> = users.iter().map(|kind| user(cx, kind)).collect();
+            format!("used by {}", users.join(", "))
+        }
+    }
+}
+
+/// A root, for a person.
+fn user(cx: &Context, kind: &RootKind) -> String {
+    match kind {
+        RootKind::Argument => "--toolchain".to_owned(),
+        RootKind::Environment(var) => (*var).to_owned(),
+        RootKind::Default(Owner::Zan) => "the zan default".to_owned(),
+        RootKind::Default(Owner::Elan) => "the elan default".to_owned(),
+        RootKind::Override {
+            dir,
+            owner: Owner::Zan,
+        } => format!("the override for {}", show(cx, dir)),
+        RootKind::Override {
+            dir,
+            owner: Owner::Elan,
+        } => format!("the elan override for {}", show(cx, dir)),
+        RootKind::Project(dir) => show(cx, dir),
+    }
+}
+
+/// The `gc.toolchain` event of a toolchain.
+fn toolchain_event(
+    cx: &Context,
+    out: &Output,
+    candidate: &Candidate,
+    keep_days: u32,
+    bytes: Option<u64>,
+) -> Event {
+    let (reason_kind, users) = match &candidate.decision {
+        Decision::Remove => ("unused", Vec::new()),
+        Decision::Recent => ("recent", Vec::new()),
+        Decision::InUse(users) => ("in-use", users.iter().map(|k| user(cx, k)).collect()),
+    };
+    let mut event = Event::new("gc.toolchain", out.elapsed_ms())
+        .field("name", candidate.name.as_str())
+        .field("path", candidate.path.display().to_string())
+        .field("reason", reason_kind)
+        .field("users", users)
+        .field("keep_days", keep_days);
+    if let Some(days) = candidate.unused_days {
+        event = event.field("unused_days", days);
+    }
+    if let Some(bytes) = bytes {
+        event = event.field("bytes", bytes);
+    }
+    event
+}
+
+/// An event with the counts of a prune.
+fn pruned_event(kind: &str, out: &Output, pruned: &Pruned) -> Event {
+    Event::new(kind, out.elapsed_ms())
+        .field("objects", pruned.objects)
+        .field("trees", pruned.trees)
+        .field("tmp", pruned.tmp)
+        .field("buckets", pruned.buckets.clone())
+        .field("bytes", pruned.bytes())
+        .field("linked", pruned.linked)
+        .field("young", pruned.young)
+}
+
+/// The parts of a prune for a summary line, for example `3 trees`.
+fn pruned_parts(pruned: &Pruned) -> Vec<String> {
+    let mut parts = Vec::new();
+    if pruned.objects > 0 {
+        parts.push(format::count(pruned.objects, "object", "objects"));
+    }
+    if pruned.trees > 0 {
+        parts.push(format::count(pruned.trees, "tree", "trees"));
+    }
+    if pruned.tmp > 0 {
+        parts.push(format::count(
+            pruned.tmp,
+            "temporary entry",
+            "temporary entries",
+        ));
+    }
+    if !pruned.buckets.is_empty() {
+        parts.push(format!(
+            "{} ({})",
+            format::count(pruned.buckets.len() as u64, "old bucket", "old buckets"),
+            pruned.buckets.join(", ")
+        ));
+    }
+    parts
+}
+
+/// Join parts as `a, b and c`.
+fn join(parts: &[String]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The trees of the toolchains in a list.
+fn trees<'a>(candidates: impl Iterator<Item = &'a Candidate>) -> Vec<TreeId> {
+    candidates
+        .filter_map(|c| c.receipt.as_ref().map(|r| r.tree))
+        .collect()
+}
+
+/// The trees of the installed toolchains of zan.
+fn installed_trees(dirs: &Dirs) -> Result<Vec<TreeId>, Diagnostic> {
+    Ok(zan_toolchain::installed(dirs)
+        .map_err(|e| e.to_diagnostic())?
+        .into_iter()
+        .filter(|t| t.source == zan_toolchain::Source::Zan)
+        .filter_map(|t| t.receipt.map(|r| r.tree))
+        .collect())
+}
+
+/// Open the store and take its lock. If the store does not exist, tell the
+/// user that there is nothing to remove and give `None`.
+fn open_and_lock(cx: &Context, out: &Output) -> Result<Option<(Store, StoreLock)>, Diagnostic> {
+    let Some(store) = Store::open_existing(&cx.dirs.cache).map_err(|e| e.to_diagnostic())? else {
+        out.event(
+            &Event::new("cache.missing", out.elapsed_ms())
+                .field("path", cx.dirs.cache.display().to_string()),
+        );
+        out.summary(&format!(
+            "Nothing to remove: {} does not exist",
+            show(cx, &cx.dirs.cache)
+        ));
+        return Ok(None);
+    };
+    let lock = store
+        .lock(|pid| {
+            let who = pid.map_or_else(|| "another process".to_owned(), |p| format!("process {p}"));
+            out.summary(&format!("Waiting for {who} to finish with the store"));
+        })
+        .map_err(|e| e.to_diagnostic())?;
+    Ok(Some((store, lock)))
+}
+
+/// A path for a person: relative to the current directory, or with `~`.
+fn show(cx: &Context, path: &Path) -> String {
+    let home = home();
+    display_path(path, Some(&cx.cwd), home.as_deref())
+}
+
+fn home() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn elapsed(out: &Output) -> String {
+    format::duration(Duration::from_millis(out.elapsed_ms()))
+}

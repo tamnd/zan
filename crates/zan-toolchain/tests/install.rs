@@ -243,7 +243,8 @@ fn install_list_uninstall() {
         "{diagnostic:?}"
     );
 
-    // Only the toolchain of v4.1.0 and the lock files are left.
+    // Only the toolchain of v4.1.0, its usage stamp and the lock files are
+    // left.
     let left: Vec<String> = entries(&s.dirs.toolchains());
     assert_eq!(
         left,
@@ -251,6 +252,7 @@ fn install_list_uninstall() {
             "leanprover--lean4---v4.0.0.lock",
             "leanprover--lean4---v4.1.0",
             "leanprover--lean4---v4.1.0.lock",
+            "leanprover--lean4---v4.1.0.used",
         ]
     );
     assert_eq!(entries(s.store.tmp()), Vec::<String>::new());

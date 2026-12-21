@@ -42,6 +42,9 @@ pub fn uninstall(store: &Store, dirs: &Dirs, name: &Remote) -> Result<Removed, E
     zan_fs::sync_dir(&toolchains)?;
     remove_tree(&trash).map_err(Error::io("remove", &trash))?;
     drop(staging);
+    // The usage stamp of the toolchain goes too. `zan gc` removes a stamp
+    // that is left, so an error here does not matter.
+    let _ = fs::remove_file(toolchains.join(format!("{dir}{}", crate::gc::USED)));
     Ok(Removed {
         path: dest,
         receipt,
