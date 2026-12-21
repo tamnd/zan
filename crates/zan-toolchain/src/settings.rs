@@ -4,7 +4,8 @@
 //! `$ZAN_CONFIG_DIR/zan.toml`), its directory overrides
 //! (`$ZAN_CONFIG_DIR/overrides.toml`), and the same two values in elan's
 //! `settings.toml`. zan writes its own files and keeps their comments and
-//! layout. It never writes the file of elan.
+//! layout. The commands of zan never write the file of elan. Only the elan
+//! proxy writes it, in [`crate::elan::settings`].
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -212,7 +213,7 @@ fn strings(table: &dyn TableLike) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn invalid(path: &Path, message: impl Into<String>) -> Error {
+pub(crate) fn invalid(path: &Path, message: impl Into<String>) -> Error {
     Error::Setting {
         path: PathBuf::from(path),
         message: message.into(),

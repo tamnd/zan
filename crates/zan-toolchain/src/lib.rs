@@ -20,10 +20,14 @@
 //!   of zan and elan, and [`set_default`] and [`set_override`] change the
 //!   files of zan.
 //! - [`pin`] writes the `lean-toolchain` file of a project.
-//! - [`elan`] makes the JSON of `elan dump-state` and
-//!   `elan toolchain gc --json` for zan's `elan` proxy.
+//! - [`elan`] makes the output of `elan dump-state`, `elan show`,
+//!   `elan toolchain list` and `elan toolchain gc --json` for zan's `elan`
+//!   proxy, and reads and writes elan's `settings.toml` for
+//!   `elan default` and `elan override`.
 //!
-//! zan never writes to the toolchains or the settings of elan.
+//! zan never writes to the toolchains of elan. The commands of zan never
+//! write the settings of elan: only the `elan` proxy does, when the user
+//! runs `elan default` or `elan override`.
 
 mod active;
 mod dirs;
@@ -44,7 +48,7 @@ pub use install::{Event, Installed, Outcome, install};
 pub use list::{InstalledToolchain, Source, installed};
 pub use pin::{Pinned, pin, project_root};
 pub use receipt::{RECEIPT, Receipt};
-pub use resolve::{Target, canonical, parse, resolve, resolve_channel};
+pub use resolve::{Target, canonical, parse, parse_in, resolve, resolve_channel};
 pub use settings::{OVERRIDES_TOML, Owner, Settings, ZAN_TOML, set_default, set_override};
 pub use uninstall::{Removed, uninstall};
 

@@ -1,12 +1,12 @@
 //! From a toolchain name to an archive in the catalogue.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zan_catalogue::{Asset, Catalogue, Origin, Platform, Release};
 use zan_version::{Channel, Lookup, Remote, ToolchainName};
 
-use crate::Error;
 use crate::dirs::has_lean;
+use crate::{Dirs, Error};
 
 /// A release that zan can install, with the archive for one platform.
 #[derive(Debug, Clone)]
@@ -36,24 +36,47 @@ impl Target<'_> {
     }
 }
 
-/// Paths are toolchains if they have `bin/lean`. zan has no linked
-/// toolchains yet.
-struct FsLookup;
+/// Paths are toolchains if they have `bin/lean`. A linked toolchain is a
+/// symbolic link in the toolchains directory of elan, as `elan toolchain
+/// link` makes it.
+struct FsLookup {
+    elan_toolchains: Option<PathBuf>,
+}
 
 impl Lookup for FsLookup {
     fn has_lean(&self, dir: &Path) -> bool {
         has_lean(dir)
     }
 
-    fn is_linked(&self, _name: &str) -> bool {
-        false
+    fn is_linked(&self, name: &str) -> bool {
+        // elan checks `exists() && is_custom()`. For a local name that is
+        // a symbolic link, also a link to a missing directory.
+        self.elan_toolchains.as_ref().is_some_and(|dir| {
+            dir.join(name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+        })
     }
 }
 
 /// Parse a toolchain name with elan's grammar. A relative path is relative
-/// to `cwd`.
+/// to `cwd`. This form does not know the linked toolchains of elan: use
+/// [`parse_in`] when you have the directories.
 pub fn parse(name: &str, cwd: &Path) -> Result<ToolchainName, Error> {
-    zan_version::parse_name(name.trim(), cwd, &FsLookup).map_err(Error::Name)
+    let lookup = FsLookup {
+        elan_toolchains: None,
+    };
+    zan_version::parse_name(name.trim(), cwd, &lookup).map_err(Error::Name)
+}
+
+/// Parse a toolchain name as [`parse`] does, and find linked toolchains in
+/// the toolchains directory of elan. If `my-build` is a link there, the
+/// name `my-build` is the linked toolchain, as in elan.
+pub fn parse_in(name: &str, cwd: &Path, dirs: &Dirs) -> Result<ToolchainName, Error> {
+    let lookup = FsLookup {
+        elan_toolchains: dirs.elan_toolchains(),
+    };
+    zan_version::parse_name(name.trim(), cwd, &lookup).map_err(Error::Name)
 }
 
 /// Parse a name and replace a channel with the newest release of the

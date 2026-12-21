@@ -1,0 +1,11 @@
+$ elan default leanprover/lean4:v4.37.1
+exit: 0
+--- stdout
+--- stderr
+info: default toolchain set to 'leanprover/lean4:v4.37.1'
+--- settings.toml
+default_toolchain = "leanprover/lean4:v4.37.1"
+telemetry = false
+version = "12"
+
+[overrides]

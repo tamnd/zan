@@ -1,0 +1,23 @@
+$ elan show
+exit: 0
+--- stdout
+installed toolchains
+--------------------
+
+leanprover/lean4-nightly:nightly-2026-12-01
+leanprover/lean4:v4.37.1 (resolved from default '4.37.1')
+leanprover/lean4:v4.38.0-rc2
+mylink (linked to local path $ROOT/mytc)
+
+active toolchain
+----------------
+
+leanprover/lean4:v4.37.1 (resolved from default '4.37.1')
+Lean (version of leanprover--lean4---v4.37.1)
+
+--- stderr
+--- settings.toml
+version = "12"
+default_toolchain = "4.37.1"
+
+[overrides]

@@ -1,0 +1,12 @@
+$ elan default mylink
+exit: 0
+--- stdout
+--- stderr
+info: default toolchain set to 'mylink'
+--- settings.toml
+default_toolchain = "mylink"
+telemetry = false
+version = "12"
+
+[overrides]
+"$ROOT/proj" = "leanprover/lean4:v4.9.0"

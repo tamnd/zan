@@ -1,0 +1,10 @@
+$ elan override unset --path /nope
+exit: 0
+--- stdout
+--- stderr
+info: override toolchain for '/nope' removed
+--- settings.toml
+telemetry = false
+version = "12"
+
+[overrides]

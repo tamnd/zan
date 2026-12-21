@@ -1,0 +1,21 @@
+$ elan show
+exit: 0
+--- stdout
+installed toolchains
+--------------------
+
+leanprover/lean4:v4.37.1
+mylink (linked to local path $ROOT/mytc)
+
+active toolchain
+----------------
+
+mylink (overridden by '$ROOT/proj/lean-toolchain')
+Lean (version of mytc)
+
+--- stderr
+--- settings.toml
+version = "12"
+default_toolchain = "mylink"
+
+[overrides]

@@ -238,8 +238,9 @@ pub fn parse_name(
         return Err(NameError::Invalid(name.to_owned()));
     };
 
-    // 4. A linked toolchain.
-    if origin.is_none() && lookup.is_linked(release) {
+    // 4. A linked toolchain. As in elan, the release names it even if the
+    // name has an origin: `a/b:my-build` is the linked toolchain `my-build`.
+    if lookup.is_linked(release) {
         return Ok(ToolchainName::Local(release.to_owned()));
     }
 
@@ -380,8 +381,12 @@ mod tests {
         assert_eq!(parse("stage1"), ToolchainName::Path("/p/stage1".into()));
         assert_eq!(parse("/opt/lean"), ToolchainName::Path("/opt/lean".into()));
         assert_eq!(parse("my-build"), ToolchainName::Local("my-build".into()));
-        // A linked name with an origin is not a linked toolchain.
-        assert!(matches!(parse("a/b:my-build"), ToolchainName::Remote(_)));
+        // elan looks up the release of a name with an origin too.
+        assert_eq!(
+            parse("a/b:my-build"),
+            ToolchainName::Local("my-build".into())
+        );
+        assert!(matches!(parse("a/b:other"), ToolchainName::Remote(_)));
         // An absolute path with no bin/lean is still a path toolchain.
         if cfg!(unix) {
             assert_eq!(parse("/missing"), ToolchainName::Path("/missing".into()));

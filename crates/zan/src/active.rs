@@ -397,7 +397,8 @@ pub(crate) fn default(
     }
     // As elan does, the default keeps a channel, and zan installs the
     // release that the channel names today.
-    let name = zan_toolchain::parse(toolchain, &cx.cwd).map_err(|e| e.to_diagnostic())?;
+    let name =
+        zan_toolchain::parse_in(toolchain, &cx.cwd, &cx.dirs).map_err(|e| e.to_diagnostic())?;
     let text = name.to_string();
     let (resolved, label) = match name {
         ToolchainName::Remote(remote) => {
@@ -437,12 +438,13 @@ impl ToWrite {
 /// The name to write and the release that it names. Without `--channel`, a
 /// channel is written as the release.
 fn release(given: &str, keep_channel: bool, cx: &Context) -> Result<ToWrite, Diagnostic> {
-    let remote = match zan_toolchain::parse(given, &cx.cwd).map_err(|e| e.to_diagnostic())? {
-        ToolchainName::Remote(remote) => remote,
-        other => {
-            return Err(zan_toolchain::Error::NotRelease(other.to_string()).to_diagnostic());
-        }
-    };
+    let remote =
+        match zan_toolchain::parse_in(given, &cx.cwd, &cx.dirs).map_err(|e| e.to_diagnostic())? {
+            ToolchainName::Remote(remote) => remote,
+            other => {
+                return Err(zan_toolchain::Error::NotRelease(other.to_string()).to_diagnostic());
+            }
+        };
     let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
         .map_err(|e| e.to_diagnostic())?;
     let text = if keep_channel {

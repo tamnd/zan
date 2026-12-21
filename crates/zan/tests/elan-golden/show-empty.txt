@@ -1,0 +1,9 @@
+$ elan show
+exit: 0
+--- stdout
+no active toolchain
+--- stderr
+--- settings.toml
+version = "12"
+
+[overrides]

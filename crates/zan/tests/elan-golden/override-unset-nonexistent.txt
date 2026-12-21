@@ -1,0 +1,12 @@
+$ elan override unset --nonexistent
+exit: 0
+--- stdout
+--- stderr
+info: override toolchain for '/nope' removed
+info: override toolchain for '$ROOT/gone' removed
+--- settings.toml
+telemetry = false
+version = "12"
+
+[overrides]
+"$ROOT/proj" = "leanprover/lean4:v4.9.0"

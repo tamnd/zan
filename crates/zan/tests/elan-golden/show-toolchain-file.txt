@@ -1,0 +1,21 @@
+$ elan show
+exit: 0
+--- stdout
+installed toolchains
+--------------------
+
+leanprover/lean4:v4.37.1
+leanprover/lean4:v4.38.0-rc2 (default)
+
+active toolchain
+----------------
+
+leanprover/lean4:v4.37.1 (overridden by '$ROOT/proj/lean-toolchain')
+Lean (version of leanprover--lean4---v4.37.1)
+
+--- stderr
+--- settings.toml
+version = "12"
+default_toolchain = "leanprover/lean4:v4.38.0-rc2"
+
+[overrides]
