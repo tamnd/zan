@@ -19,6 +19,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan_fetch::download_with_progress` is `download` with a callback for the bytes that arrive.
 - `zan-fetch` computes the BLAKE3 of each file while it extracts the file. `Store::adopt_hashed` uses these digests, so zan does not read the files of a toolchain from disk a second time.
 - On Linux, `Store::adopt` syncs the file system one time with `syncfs` before it links the new objects, and does not sync each file. A toolchain has about 19,000 files, and their `fsync` calls took more than four minutes on a slow disk. `zan_fs::sync_filesystem` is the new helper.
+- `zan toolchain show` tells you the active toolchain and the reason. The order is the same as in elan: the `+toolchain` argument, `ZAN_TOOLCHAIN`, `ELAN_TOOLCHAIN`, then for each directory from the current directory up: an override, `lean-toolchain`, `leanpkg.toml` and the toolchain directory, and last the default. The overrides and the default of zan come before the overrides and the default of elan. With `-v`, zan shows each check. With `--json`, it writes a `toolchain.active` event.
+- `zan toolchain which <tool>` writes the path of a program in the active toolchain. It installs the toolchain first if it is not installed.
+- `zan toolchain pin <toolchain>` writes `lean-toolchain` in the project root, and keeps the line ending of the file. A channel is written as its release, unless you give `--channel`. `pin --override` sets an override for a directory in `overrides.toml` in the config directory, and `pin --override --unset` removes it.
+- `zan toolchain default <toolchain>` sets the default toolchain in `zan.toml` in the config directory. `default none` removes it. zan keeps the comments and the other keys of the file.
+- `ZAN_CONFIG_DIR` sets the config directory. The default is `~/.config/zan`, or `$XDG_CONFIG_HOME/zan`, or `%APPDATA%\zan\config` on Windows.
 
 ## 0.0.2 - 2026-12-21
 

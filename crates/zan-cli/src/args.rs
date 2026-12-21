@@ -105,7 +105,10 @@ pub struct GlobalArgs {
     pub project: Option<PathBuf>,
 
     /// Use this toolchain for this command. `+<toolchain>` before the command does the same.
-    #[arg(long, global = true, value_name = "TOOLCHAIN", env = "ZAN_TOOLCHAIN")]
+    ///
+    /// `ZAN_TOOLCHAIN` and `ELAN_TOOLCHAIN` also select a toolchain, after
+    /// this option and before the files of the project.
+    #[arg(long, global = true, value_name = "TOOLCHAIN")]
     pub toolchain: Option<String>,
 
     /// The location of the store.
@@ -560,15 +563,29 @@ pub enum ToolchainCommand {
     },
     /// Write `lean-toolchain` for this project.
     Pin {
-        /// The toolchain name.
-        toolchain: String,
-        /// Set a directory override, as `elan override set` does.
+        /// The toolchain name. A channel such as `stable` is written as the
+        /// release it names today, unless `--channel` is given.
+        #[arg(required_unless_present = "unset")]
+        toolchain: Option<String>,
+        /// Set a directory override, as `elan override set` does, and do not
+        /// write `lean-toolchain`.
         #[arg(long = "override")]
         set_override: bool,
+        /// The directory of the override. The default is the current
+        /// directory.
+        #[arg(long, requires = "set_override")]
+        path: Option<PathBuf>,
+        /// Remove the override, as `elan override unset` does.
+        #[arg(long, requires = "set_override", conflicts_with = "toolchain")]
+        unset: bool,
+        /// Write a channel such as `stable` as it is. The project then uses
+        /// a new release when the channel moves.
+        #[arg(long)]
+        channel: bool,
     },
     /// Set the default toolchain.
     Default {
-        /// The toolchain name.
+        /// The toolchain name, or `none` to remove the default.
         toolchain: String,
     },
     /// Write the path of a program in the active toolchain.
