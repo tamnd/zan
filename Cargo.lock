@@ -1913,6 +1913,7 @@ dependencies = [
 name = "zan-toolchain"
 version = "0.0.2"
 dependencies = [
+ "serde_json",
  "tempfile",
  "toml_edit",
  "zan-catalogue",

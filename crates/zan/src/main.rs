@@ -9,6 +9,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 mod active;
+mod elan;
 #[cfg(unix)]
 mod lake;
 mod proxy;
@@ -35,7 +36,7 @@ fn main() -> ExitCode {
         Personality::Zan => run_zan(args),
         Personality::Zanx => run_zan(zan_cli::zanx_to_zan(args)),
         Personality::Lake => proxy::run("lake", args),
-        Personality::Elan => not_a_proxy_yet("elan"),
+        Personality::Elan => elan::run(&args),
         Personality::Proxy(name) => proxy::run(&name, args),
     }
 }
@@ -208,12 +209,4 @@ fn usage_error(message: &str) -> ExitCode {
     let label = painter.paint(Style::Error, "error");
     let _ = writeln!(io::stderr().lock(), "{label}: {message}");
     Exit::Usage.into()
-}
-
-fn not_a_proxy_yet(name: &str) -> ExitCode {
-    let _ = writeln!(
-        io::stderr().lock(),
-        "error: zan {VERSION} cannot run `{name}` as a proxy yet. See {PLAN_URL} for the plan"
-    );
-    Exit::Failure.into()
 }

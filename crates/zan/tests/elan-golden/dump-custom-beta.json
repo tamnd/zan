@@ -1,0 +1,38 @@
+{
+  "elan_version": {
+    "current": "4.5.0",
+    "newest": {
+      "Err": "Cannot fetch latest release tag under `--no-net`"
+    }
+  },
+  "toolchains": {
+    "installed": [
+      {
+        "resolved_name": "other/fork:v4.40.0",
+        "path": "$ROOT/elan/toolchains/other--fork---v4.40.0"
+      }
+    ],
+    "default": {
+      "unresolved": {
+        "Remote": {
+          "origin": "other/fork",
+          "release": "beta",
+          "from_channel": "beta"
+        }
+      },
+      "resolved": {
+        "live": {
+          "Err": "channel 'beta' is not supported for custom origin 'other/fork'"
+        },
+        "cached": null
+      }
+    },
+    "active_override": null,
+    "resolved_active": {
+      "live": {
+        "Err": "channel 'beta' is not supported for custom origin 'other/fork'"
+      },
+      "cached": null
+    }
+  }
+}

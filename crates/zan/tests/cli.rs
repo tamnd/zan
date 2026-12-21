@@ -127,8 +127,8 @@ fn proxy_names_select_the_proxy() {
     let elan = dir.path().join(name);
     std::fs::copy(BIN, &elan).unwrap();
     let out = zan_at(&elan, &["--version"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("cannot run `elan` as a proxy yet"));
+    assert!(out.status.success());
+    assert!(text(&out.stdout).starts_with("elan 4.5.0 (zan "));
 }
 
 /// Run zan with an empty store and an empty elan home.

@@ -1,0 +1,14 @@
+{
+  "elan_version": {
+    "current": "4.5.0",
+    "newest": {
+      "Err": "Cannot fetch latest release tag under `--no-net`"
+    }
+  },
+  "toolchains": {
+    "installed": [],
+    "default": null,
+    "active_override": null,
+    "resolved_active": null
+  }
+}

@@ -20,11 +20,14 @@
 //!   of zan and elan, and [`set_default`] and [`set_override`] change the
 //!   files of zan.
 //! - [`pin`] writes the `lean-toolchain` file of a project.
+//! - [`elan`] makes the JSON of `elan dump-state` and
+//!   `elan toolchain gc --json` for zan's `elan` proxy.
 //!
 //! zan never writes to the toolchains or the settings of elan.
 
 mod active;
 mod dirs;
+pub mod elan;
 mod error;
 mod install;
 mod list;
