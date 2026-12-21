@@ -1868,6 +1868,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "zan-imports"
+version = "0.0.2"
+
+[[package]]
+name = "zan-manifest"
+version = "0.0.2"
+dependencies = [
+ "zan-errors",
+ "zan-imports",
+]
+
+[[package]]
+name = "zan-olean"
+version = "0.0.2"
+dependencies = [
+ "zan-errors",
+ "zan-imports",
+]
+
+[[package]]
 name = "zan-output"
 version = "0.0.2"
 dependencies = [

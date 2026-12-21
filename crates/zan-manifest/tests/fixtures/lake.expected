@@ -1,0 +1,350 @@
+file bad-escape.json
+error invalid JSON: offset 29: illegal \u escape
+file bad-literal.json
+error invalid JSON: offset 37: expected: true
+file bom.json
+error invalid JSON: offset 0: unexpected input
+file both.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file config-null.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file ctrl-char.json
+error invalid JSON: offset 29: unexpected character in string
+file defaults.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope= inherited=true configFile=lakefile manifestFile=lake-manifest.json type=git url=u rev=r inputRev=<none> subDir=<none>
+file dir-missing.json
+error packages: package entry 'p': property not found: dir
+file dup-keys.json
+error invalid JSON: offset 36: duplicate object key "name"
+file empty.json
+error invalid JSON: offset 0: unexpected end of input
+file entry-not-obj.json
+error packages: package entry: object expected
+file escapes.json
+name [s:α] α
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+package name=[s:été] été scope= inherited=false configFile=lakefile manifestFile=lake-manifest.json type=path dir=a/b
+ copy=false
+file extra.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file fixed-null.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file fixed-str.json
+error fixedToolchain: Bool expected
+file fixed-true.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain true
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file inh-missing.json
+error packages: package entry 'p': property not found: inherited
+file inh-null.json
+error packages: package entry 'p': inherited: Bool expected
+file inputrev-null.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=<none> subDir=<none>
+file lakedir-missing.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file lakedir-null.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file literals.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+file lone-surrogate.json
+name [s:x] x
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+package name=[s:p] p scope= inherited=false configFile=lakefile manifestFile=lake-manifest.json type=path dir=� copy=false
+file manifest-null.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-anon.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[] [anonymous] scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-bang.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:a!, s:b?'] a!.b?' scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-big.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:a, n:123456789012345678901234567890] a.123456789012345678901234567890 scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-dotdot.json
+error packages: package entry: name: expected a `Name`, got '"a..b"'
+file name-empty-esc.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:] «» scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-empty.json
+error packages: package entry: name: expected a `Name`, got '""'
+file name-esc.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:a, s:b.c, s:d] a.«b.c».d scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-escape-needed.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:a b, s:c] «a b».c scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-greek.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:αβ, s:x₁] αβ.x₁ scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-hyg.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:a, s:_hyg, n:3] a._hyg.3 scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-lambda.json
+error packages: package entry: name: expected a `Name`, got '"λx"'
+file name-missing.json
+error packages: package entry: property not found: name
+file name-num-first.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[n:3, s:a] 3.a scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-num.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:a, n:1, s:b] a.1.b scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file name-trail.json
+error packages: package entry: name: expected a `Name`, got '"a."'
+file name-unesc.json
+error packages: package entry: name: expected a `Name`, got '"doc-gen4"'
+file neg-zero.json
+error incompatible manifest version '0.0.0'
+file nested-deep.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+file not-obj.json
+error object expected
+file num-big.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+file num-exp.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+file num-frac.json
+error invalid version '5.5'; you may need to update your 'lean-toolchain'
+file path-nocopy.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope= inherited=false configFile=lakefile manifestFile=lake-manifest.json type=path dir=../x copy=false
+file path13.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=sc inherited=false configFile=lakefile manifestFile=lake-manifest.json type=path dir=../x copy=true
+file pdir-null.json
+name [s:root] root
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file pkgs-missing.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+file pkgs-null.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+file pkgs-obj.json
+error packages: expected JSON array, got '{}'
+file rev-num.json
+error packages: package entry 'p': rev: String expected
+file root-anon.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file root-bad.json
+error name: expected a `Name`, got '"x-y"'
+file schema.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file scope-null.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope= inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file single-quote.json
+error invalid JSON: offset 1: expected "
+file subdir-set.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=sub/dir
+file surrogate.json
+name [s:x] x
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+package name=[s:p] p scope= inherited=false configFile=lakefile manifestFile=lake-manifest.json type=path dir=😀 copy=false
+file trailing-comma.json
+error invalid JSON: offset 33: expected "
+file trailing-ws.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+file trailing.json
+error invalid JSON: offset 34: expected end of input
+file two-errors.json
+error packages: package entry 'p': unknown package entry type 'x'
+file type-foo.json
+error packages: package entry 'p': unknown package entry type 'foo'
+file type-missing.json
+error packages: package entry 'p': property not found: type
+file upper-escape.json
+name [s:É] É
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+file url-missing.json
+error packages: package entry 'p': property not found: url
+file v6-flat.json
+error packages: no inductive tag found
+file v6-git-min.json
+error packages: property not found: inputRev?
+file v6-git-noq.json
+error packages: property not found: inputRev?
+file v6-git-q.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir lake-packages
+fixedToolchain false
+package name=[s:std] std scope= inherited=false configFile=lakefile manifestFile=<none> type=git url=u rev=r inputRev=main subDir=<none>
+file v6-no-opts.json
+error packages: property not found: opts
+file v6-path.json
+name [s:rt] rt
+lakeDir .lake
+packagesDir lake-packages
+fixedToolchain false
+package name=[s:loc] loc scope= inherited=true configFile=lakefile manifestFile=<none> type=path dir=./loc copy=false
+file v7.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir lake-packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file ver-0.5.json
+error packages: no inductive tag found
+file ver-1.3.json
+error invalid version core: incorrect number of components: got 2, expected 3
+file ver-2.json
+error schema version '2.0.0' is of a higher major version than this Lake's '1.3.0'; you may need to update your 'lean-toolchain'
+file ver-4.json
+error incompatible manifest version '0.4.0'
+file ver-big.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+file ver-float.json
+error invalid version '7'; you may need to update your 'lean-toolchain'
+file ver-int-str.json
+error invalid version core: incorrect number of components: got 1, expected 3
+file ver-lead0.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false
+file ver-missing.json
+error property not found: schemaVersion
+file ver-neg.json
+error invalid version '-7'; you may need to update your 'lean-toolchain'
+file ver-null.json
+error invalid version 'null'; you may need to update your 'lean-toolchain'
+file ver-plus.json
+error unexpected characters at end of version: +build
+file ver-suffix.json
+name [s:root] root
+lakeDir .lake
+packagesDir .lake/packages
+fixedToolchain false
+package name=[s:p] p scope=s inherited=false configFile=lakefile.lean manifestFile=lake-manifest.json type=git url=u rev=r inputRev=main subDir=<none>
+file ver-v.json
+error invalid version core: invalid major version: expected numeral, got 'v1'
+file ws-kinds.json
+name [] [anonymous]
+lakeDir .lake
+packagesDir <none>
+fixedToolchain false

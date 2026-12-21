@@ -1,0 +1,1 @@
+{"version": 6, "packagesDir": "lake-packages", "name": "rt", "packages": [{"path": {"name": "loc", "opts": {"a": "b"}, "inherited": true, "dir": "./loc"}}]}

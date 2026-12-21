@@ -32,6 +32,7 @@ zan-errors = { path = "crates/zan-errors", version = "0.0.2" }
 zan-fetch = { path = "crates/zan-fetch", version = "0.0.2" }
 zan-fs = { path = "crates/zan-fs", version = "0.0.2" }
 zan-http = { path = "crates/zan-http", version = "0.0.2" }
+zan-imports = { path = "crates/zan-imports", version = "0.0.2" }
 zan-output = { path = "crates/zan-output", version = "0.0.2" }
 zan-store = { path = "crates/zan-store", version = "0.0.2" }
 zan-toolchain = { path = "crates/zan-toolchain", version = "0.0.2" }
