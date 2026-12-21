@@ -111,6 +111,13 @@ fn restart(
 
 /// A program of the active toolchain, ready to run.
 #[derive(Debug)]
+#[cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "only the fast paths of `lake` read the directories"
+    )
+)]
 pub(crate) struct Prepared {
     /// The program with its environment, without arguments.
     pub(crate) command: Command,
