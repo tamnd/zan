@@ -1,0 +1,1 @@
+{"version": 6, "packagesDir": "lake-packages", "packages": [{"git": {"name": "std", "opts": {}, "inherited": false, "url": "u", "rev": "r", "inputRev": "main", "subDir": "d"}}]}

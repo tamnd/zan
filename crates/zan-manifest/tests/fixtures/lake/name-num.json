@@ -1,0 +1,1 @@
+{"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [{"url": "u", "type": "git", "subDir": null, "scope": "s", "rev": "r", "name": "a.01.b", "manifestFile": "lake-manifest.json", "inputRev": "main", "inherited": false, "configFile": "lakefile.lean"}], "name": "root", "lakeDir": ".lake"}

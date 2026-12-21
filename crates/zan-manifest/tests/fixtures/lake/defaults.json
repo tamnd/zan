@@ -1,0 +1,1 @@
+{"version": "1.3.0", "packagesDir": ".lake/packages", "packages": [{"type": "git", "name": "p", "url": "u", "rev": "r", "inherited": true}], "name": "root", "lakeDir": ".lake"}
