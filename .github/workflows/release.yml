@@ -139,6 +139,8 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -154,6 +156,19 @@ jobs:
           cd dist
           cat ./*.sha256 > sha256.sum
           cat sha256.sum
+      - name: Stamp the installers
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          sh installer/stamp.sh installer/install.sh "${VERSION}" dist/sha256.sum > dist/install.sh
+          sh installer/stamp.sh installer/install.ps1 "${VERSION}" dist/sha256.sum > dist/install.ps1
+          sh -n dist/install.sh
+          grep -n "zan-stamp" dist/install.sh dist/install.ps1
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/install.sh
+            dist/install.ps1
       - name: Extract the release notes
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -173,4 +188,5 @@ jobs:
           prerelease=""
           case "${VERSION}" in 0.0.*|*-*) prerelease="--prerelease" ;; esac
           gh release create "${TAG}" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/sha256.sum \
+            dist/install.sh dist/install.ps1 \
             --repo "${GITHUB_REPOSITORY}" --title "zan ${VERSION}" --notes-file notes.md --verify-tag ${prerelease}

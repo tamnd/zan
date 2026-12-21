@@ -1,0 +1,23 @@
+[package]
+name = "zan-self"
+description = "zan self update and zan self uninstall: install receipts, verified updates and clean removal."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+flate2.workspace = true
+serde_json.workspace = true
+zan-errors.workspace = true
+zan-fetch.workspace = true
+zan-fs.workspace = true
+zan-http.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

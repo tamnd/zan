@@ -1,0 +1,393 @@
+//! `zan self uninstall`.
+//!
+//! zan removes the files that the receipt names: the binary, the proxies
+//! that are links to it and the lines that the installer added to shell
+//! profiles. With `--purge` it also removes the store, the settings and
+//! `$ZAN_HOME`. It never removes a file in the home of elan.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::replace::is_zan_file;
+use crate::{Error, LOCK, PathEdit, Receipt, load_receipt, lock};
+
+/// What `zan self uninstall` will remove. Make it with [`plan_uninstall`],
+/// show it to the user, then give it to [`uninstall`].
+#[derive(Debug, Clone)]
+pub struct Plan {
+    /// The receipt of the installation.
+    pub receipt: Receipt,
+    /// The path of the receipt.
+    pub receipt_path: PathBuf,
+    /// The data directory of zan.
+    pub home: PathBuf,
+    /// The binary.
+    pub binary: PathBuf,
+    /// The proxies that are links to the binary. zan removes them.
+    pub proxies: Vec<PathBuf>,
+    /// The files with proxy names that are not links to zan. zan keeps them.
+    pub kept: Vec<PathBuf>,
+    /// The directories that `--purge` removes, with their sizes in bytes.
+    pub purge: Vec<(PathBuf, u64)>,
+}
+
+impl Plan {
+    /// The total size of the directories that `--purge` removes.
+    pub fn purge_bytes(&self) -> u64 {
+        self.purge.iter().map(|(_, size)| size).sum()
+    }
+}
+
+/// What [`uninstall`] removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Removed {
+    /// The binary and the proxies that zan removed.
+    pub files: Vec<PathBuf>,
+    /// The shell profiles and files that zan changed or removed.
+    pub path_edits: Vec<PathBuf>,
+    /// The directories that zan removed.
+    pub purged: Vec<PathBuf>,
+    /// Problems that did not stop the removal.
+    pub warnings: Vec<String>,
+}
+
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    path.starts_with(dir)
+}
+
+/// The home of elan: `ELAN_HOME`, or `.elan` in the home directory.
+fn elan_home(lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |name: &str| lookup(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    var("ELAN_HOME").or_else(|| user_home(lookup).map(|home| home.join(".elan")))
+}
+
+fn user_home(lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |name: &str| lookup(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        var("USERPROFILE").or_else(|| var("HOME"))
+    } else {
+        var("HOME")
+    }
+}
+
+/// Make the plan to remove the zan that runs as `exe` and has its receipt in
+/// `home`.
+///
+/// `purge` lists the directories that `--purge` removes. An empty list means
+/// no purge. zan refuses a directory that is the root, the home directory or
+/// a directory that holds or is in the home of elan. `lookup` reads an
+/// environment variable, for example `std::env::var_os`.
+pub fn plan_uninstall(
+    home: &Path,
+    exe: &Path,
+    purge: &[PathBuf],
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<Plan, Error> {
+    let (receipt, receipt_path) = load_receipt(home, exe, true)?;
+    let elan = elan_home(&lookup);
+    let elan = elan.as_deref();
+    if let Some(elan) = elan
+        && is_inside(&receipt.install_dir, elan)
+    {
+        return Err(Error::ElanDir(receipt.install_dir.clone()));
+    }
+    let binary = receipt.binary_path();
+    let old = fs::read(&binary).map_err(Error::io("read", &binary))?;
+    let mut proxies = Vec::new();
+    let mut kept = Vec::new();
+    for name in &receipt.proxies {
+        let path = receipt.proxy_path(name);
+        if is_zan_file(&path, &binary, &old) {
+            proxies.push(path);
+        } else if fs::symlink_metadata(&path).is_ok() {
+            kept.push(path);
+        }
+    }
+
+    let user = user_home(&lookup);
+    let mut dirs: Vec<(PathBuf, u64)> = Vec::new();
+    for dir in purge {
+        let refused = !dir.is_absolute()
+            || dir.parent().is_none()
+            || user.as_deref() == Some(dir.as_path())
+            || is_inside(&receipt.install_dir, dir);
+        if refused {
+            return Err(Error::UnsafePurge(dir.clone()));
+        }
+        if let Some(elan) = elan
+            && (is_inside(dir, elan) || is_inside(elan, dir))
+        {
+            return Err(Error::ElanDir(dir.clone()));
+        }
+        if dirs.iter().any(|(d, _)| d == dir) || fs::symlink_metadata(dir).is_err() {
+            continue;
+        }
+        dirs.push((dir.clone(), dir_size(dir)));
+    }
+    // Remove a directory before the directories in it, and give each size once.
+    dirs.retain(|(d, _)| {
+        !purge
+            .iter()
+            .any(|other| other != d && d.starts_with(other) && other.exists())
+    });
+
+    Ok(Plan {
+        home: home.to_owned(),
+        binary,
+        proxies,
+        kept,
+        purge: dirs,
+        receipt,
+        receipt_path,
+    })
+}
+
+/// Remove what `plan` lists.
+///
+/// zan removes the profile lines first and the binary near the end, so that
+/// a failure leaves a zan that can run `zan self uninstall` again.
+pub fn uninstall(plan: &Plan) -> Result<Removed, Error> {
+    let guard = lock(&plan.home)?;
+    let mut removed = Removed::default();
+    for edit in &plan.receipt.path_edits {
+        match edit {
+            PathEdit::Line { file, line } => {
+                if remove_line(file, line)? {
+                    removed.path_edits.push(file.clone());
+                }
+            }
+            PathEdit::File(file) => match fs::remove_file(file) {
+                Ok(()) => removed.path_edits.push(file.clone()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io("remove", file)(e)),
+            },
+            PathEdit::WindowsUserPath(dir) => match remove_user_path(dir) {
+                Ok(true) => removed.path_edits.push(dir.clone()),
+                Ok(false) => {}
+                Err(message) => removed.warnings.push(format!(
+                    "cannot remove `{}` from the user Path: {message}",
+                    dir.display()
+                )),
+            },
+        }
+    }
+    for path in plan.proxies.iter().chain([&plan.binary]) {
+        if remove_file(path)? {
+            removed.files.push(path.clone());
+        }
+    }
+    remove_file(&plan.receipt_path)?;
+    drop(guard);
+    let _ = fs::remove_file(plan.home.join(LOCK));
+    for (dir, _) in &plan.purge {
+        remove_tree(dir).map_err(Error::io("remove", dir))?;
+        removed.purged.push(dir.clone());
+    }
+    // `$ZAN_HOME` holds only the receipt and the lock if the user did not
+    // put more files in it. Remove it only if it is empty now.
+    let _ = fs::remove_dir(&plan.home);
+    Ok(removed)
+}
+
+/// Remove a file. Gives `false` if it did not exist.
+///
+/// Windows does not delete a running executable. zan renames it and starts
+/// a `cmd` process that deletes it after zan exits.
+fn remove_file(path: &Path) -> Result<bool, Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        #[cfg(windows)]
+        Err(_) => {
+            remove_later(path)?;
+            Ok(true)
+        }
+        #[cfg(not(windows))]
+        Err(e) => Err(Error::io("remove", path)(e)),
+    }
+}
+
+#[cfg(windows)]
+fn remove_later(path: &Path) -> Result<(), Error> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".old-{}", std::process::id()));
+    let aside = PathBuf::from(aside);
+    fs::rename(path, &aside).map_err(Error::io("rename", path))?;
+    std::process::Command::new("cmd")
+        .raw_arg(format!(
+            "/C ping -n 3 127.0.0.1 >NUL & del /F /Q \"{}\"",
+            aside.display()
+        ))
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(Error::io("start cmd to remove", &aside))?;
+    Ok(())
+}
+
+/// Remove each line that is exactly `line` from the file. Gives `true` if
+/// the file changed. zan follows a symlink, so a profile that a dotfile
+/// manager links stays a link.
+fn remove_line(file: &Path, line: &str) -> Result<bool, Error> {
+    let target = match fs::canonicalize(file) {
+        Ok(target) => target,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io("read", file)(e)),
+    };
+    let data = fs::read(&target).map_err(Error::io("read", &target))?;
+    let mut out = Vec::with_capacity(data.len());
+    let mut found = false;
+    for piece in data.split_inclusive(|&b| b == b'\n') {
+        let body = piece.strip_suffix(b"\n").unwrap_or(piece);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        if body == line.as_bytes() {
+            found = true;
+        } else {
+            out.extend_from_slice(piece);
+        }
+    }
+    if !found {
+        return Ok(false);
+    }
+    #[allow(unused_mut)]
+    let mut options = zan_fs::AtomicOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&target)
+            .map_err(Error::io("read", &target))?
+            .permissions()
+            .mode();
+        options = options.mode(mode & 0o7777);
+    }
+    let mut new = options.create(&target)?;
+    new.write_all(&out).map_err(Error::io("write", &target))?;
+    new.commit()?;
+    Ok(true)
+}
+
+/// Remove `dir` from the `Path` of the Windows user. Gives `true` if the
+/// value changed.
+#[cfg(windows)]
+fn remove_user_path(dir: &Path) -> Result<bool, String> {
+    const SCRIPT: &str = "$d = $env:ZAN_PATH_DIR.TrimEnd('\\'); \
+        $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+        if (-not $p) { exit 1 }; \
+        $n = ($p -split ';' | Where-Object { $_ -and ($_.TrimEnd('\\') -ne $d) }) -join ';'; \
+        if ($n -eq $p) { exit 1 }; \
+        [Environment]::SetEnvironmentVariable('Path', $n, 'User')";
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("ZAN_PATH_DIR", dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+    }
+}
+
+/// On other systems there is no user `Path` to change.
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn remove_user_path(_dir: &Path) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// The total size of the files in `path`. zan does not follow symlinks.
+fn dir_size(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    fs::read_dir(path).map_or(0, |entries| {
+        entries.flatten().map(|entry| dir_size(&entry.path())).sum()
+    })
+}
+
+fn remove_tree(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if cfg!(windows) => {
+            make_writable(path)?;
+            fs::remove_dir_all(path).map_err(|_| e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn make_writable(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            make_writable(&entry?.path())?;
+        }
+    }
+    let mut permissions = meta.permissions();
+    if permissions.readonly() && !meta.file_type().is_symlink() {
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removes_only_the_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".profile");
+        fs::write(&file, "a\r\nexport X # zan\nb\nexport X # zan").unwrap();
+        assert!(remove_line(&file, "export X # zan").unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nb\n");
+        assert!(!remove_line(&file, "export X # zan").unwrap());
+        assert!(!remove_line(&tmp.path().join("missing"), "x").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_mode_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("dotfiles-profile");
+        fs::write(&real, "keep\nline\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.path().join(".profile");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(remove_line(&link, "line").unwrap());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), "keep\n");
+        let mode = fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn sizes() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("a/b")).unwrap();
+        fs::write(tmp.path().join("a/x"), [0; 10]).unwrap();
+        fs::write(tmp.path().join("a/b/y"), [0; 5]).unwrap();
+        assert_eq!(dir_size(tmp.path()), 15);
+        assert_eq!(dir_size(&tmp.path().join("missing")), 0);
+    }
+}
