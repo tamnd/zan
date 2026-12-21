@@ -9,6 +9,8 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 mod active;
+#[cfg(unix)]
+mod lake;
 mod proxy;
 mod toolchain;
 
@@ -23,6 +25,10 @@ const PLAN_URL: &str = "https://github.com/tamnd/zan/issues/1";
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let argv0 = args.first().cloned().unwrap_or_default();
+    #[cfg(unix)]
+    if args.get(1).is_some_and(|arg| arg == lake::RECORD) {
+        return lake::record_and_run(&args);
+    }
     match Personality::from_argv0(&argv0) {
         Personality::Zan => run_zan(args),
         Personality::Zanx => run_zan(zan_cli::zanx_to_zan(args)),

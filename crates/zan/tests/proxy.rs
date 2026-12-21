@@ -514,3 +514,161 @@ fn the_language_server_gets_the_lake_proxy() {
         .unwrap();
     assert_eq!(line(&ok(&out), "LAKE="), "/my/lake");
 }
+
+/// A Lake that writes each call to `$LAKE_LOG`, and changes the
+/// environment as Lake does.
+const FAKE_LAKE: &str = r#"echo "$*" >> "$LAKE_LOG"
+if [ "$1" = --version ]; then echo "Lake version fake"; exit 0; fi
+if [ "$1" = env ]; then
+  shift
+  export NEW=new LEAN_PATH="/t/lib${LEAN_PATH+:$LEAN_PATH}" PATH="/t/bin:$PATH"
+  unset GONE
+  if [ $# -eq 0 ]; then
+    printf 'NEW=%s\nLEAN_PATH=%s\nPATH=%s\n' "$NEW" "$LEAN_PATH" "$PATH"
+    exit 0
+  fi
+  exec "$@"
+fi
+exit 9
+"#;
+
+/// A project with a fake Lake, and the `lake` proxy.
+fn fake_lake(home: &Home) -> (PathBuf, PathBuf) {
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.program("v4.37.1", "lake", FAKE_LAKE);
+    let lake = home.proxy("bin", "lake");
+    (project, lake)
+}
+
+fn calls(home: &Home) -> usize {
+    fs::read_to_string(home.root.join("lake.log"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[test]
+fn lake_version_is_recorded() {
+    let home = Home::new();
+    let (project, lake) = fake_lake(&home);
+    let bin = lake.parent().unwrap();
+    for _ in 0..2 {
+        let out = home
+            .command(&lake, &project, &[bin])
+            .arg("--version")
+            .env("LAKE_LOG", home.root.join("lake.log"))
+            .output()
+            .unwrap();
+        assert_eq!(ok(&out), "Lake version fake\n");
+    }
+    assert_eq!(calls(&home), 1);
+}
+
+#[test]
+fn lake_env_is_recorded() {
+    let home = Home::new();
+    let (project, lake) = fake_lake(&home);
+    let bin = lake.parent().unwrap();
+    let env = |path: &[&Path], extra: &[(&str, &str)]| {
+        let mut command = home.command(&lake, &project, path);
+        command
+            .arg("env")
+            .env("LAKE_LOG", home.root.join("lake.log"));
+        for (name, value) in extra {
+            command.env(name, value);
+        }
+        ok(&command.output().unwrap())
+    };
+
+    let first = env(&[bin], &[]);
+    // The proxy puts its directory first on `PATH`, as elan does.
+    let path = format!("/t/bin:{0}:{0}:/usr/bin:/bin", bin.display());
+    assert_eq!(first, format!("NEW=new\nLEAN_PATH=/t/lib\nPATH={path}\n"));
+    assert_eq!(env(&[bin], &[]), first);
+    assert_eq!(calls(&home), 1);
+
+    // Lake puts its directories before `PATH` and `LEAN_PATH`, so zan
+    // does the same without Lake.
+    let other = home.dir("other");
+    let out = env(&[bin, &other], &[("LEAN_PATH", "/x")]);
+    assert_eq!(calls(&home), 2, "LEAN_PATH was not set before");
+    let path = format!(
+        "/t/bin:{0}:{0}:{1}:/usr/bin:/bin",
+        bin.display(),
+        other.display()
+    );
+    assert_eq!(out, format!("NEW=new\nLEAN_PATH=/t/lib:/x\nPATH={path}\n"));
+    let out = env(&[bin], &[("LEAN_PATH", "/y")]);
+    assert_eq!(calls(&home), 2);
+    assert!(out.contains("LEAN_PATH=/t/lib:/y\n"), "{out}");
+
+    // A variable of Lake, or a change to the configuration, runs Lake again.
+    env(&[bin], &[("LEAN_PATH", "/y"), ("SOMETHING_ELSE", "1")]);
+    assert_eq!(calls(&home), 2);
+    env(&[bin], &[("LEAN_PATH", "/y"), ("LAKE_NO_CACHE", "1")]);
+    assert_eq!(calls(&home), 3);
+    fs::write(project.join("lakefile.toml"), "name = \"q\"\n").unwrap();
+    env(&[bin], &[]);
+    assert_eq!(calls(&home), 4);
+    env(&[bin], &[]);
+    assert_eq!(calls(&home), 4);
+}
+
+#[test]
+fn lake_env_runs_the_program_with_the_recorded_environment() {
+    let home = Home::new();
+    let (project, lake) = fake_lake(&home);
+    let bin = lake.parent().unwrap();
+    let run = |gone: &str| {
+        home.command(&lake, &project, &[bin])
+            .args(["env", "sh", "-c"])
+            .arg(r#"echo "$NEW|$LEAN_PATH|${GONE-unset}|$PATH|$*"; exit 3"#)
+            .args(["sh", "a b"])
+            .env("LAKE_LOG", home.root.join("lake.log"))
+            .env("GONE", gone)
+            .output()
+            .unwrap()
+    };
+    let first = run("x");
+    assert_eq!(first.status.code(), Some(3), "{}", text(&first.stderr));
+    // The proxy puts its directory first on `PATH`, as elan does.
+    let path = format!("/t/bin:{0}:{0}:/usr/bin:/bin", bin.display());
+    assert_eq!(
+        text(&first.stdout),
+        format!("new|/t/lib|unset|{path}|a b\n")
+    );
+    let second = run("x");
+    assert_eq!(second.status.code(), Some(3));
+    assert_eq!(second.stdout, first.stdout);
+    assert_eq!(calls(&home), 1);
+    assert!(
+        !fs::read_dir(project.join(".lake/zan"))
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")),
+        "the recorder file stays"
+    );
+}
+
+#[test]
+fn lake_env_without_a_workspace_runs_lake() {
+    let home = Home::new();
+    let (project, lake) = fake_lake(&home);
+    fs::remove_file(project.join("lakefile.toml")).unwrap();
+    for _ in 0..2 {
+        let out = home
+            .command(&lake, &project, &[lake.parent().unwrap()])
+            .arg("env")
+            .env("LAKE_LOG", home.root.join("lake.log"))
+            .output()
+            .unwrap();
+        ok(&out);
+    }
+    assert_eq!(calls(&home), 2);
+    assert!(!project.join(".lake").exists());
+}

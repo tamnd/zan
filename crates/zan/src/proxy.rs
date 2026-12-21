@@ -55,7 +55,10 @@ pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
     let result = if program == "lake" {
         lake(&args, &global)
     } else {
-        command(program, &args, &global).and_then(|(command, _)| exec(command))
+        prepare(program, &args, &global).and_then(|mut prepared| {
+            prepared.command.args(args.iter().skip(1));
+            exec(prepared.command)
+        })
     };
     match result {
         Ok(code) => code,
@@ -67,12 +70,33 @@ pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
 /// now a different one, run the same command again one time with the new
 /// toolchain.
 fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> {
-    let (first, name) = command("lake", args, global)?;
-    let status = wait(first)?;
+    let mut first = prepare("lake", args, global)?;
+    let name = first.name.clone();
+    #[cfg(unix)]
+    if let Some(fast) = crate::lake::fast(args) {
+        return match crate::lake::run(fast, first, args)? {
+            crate::lake::Ran::Done(code) => Ok(code),
+            crate::lake::Ran::Lake(status) => restart(status, &name, args, global),
+        };
+    }
+    first.command.args(args.iter().skip(1));
+    let status = wait(first.command)?;
+    restart(status, &name, args, global)
+}
+
+/// The end of a run of Lake with the toolchain `name`: if Lake stopped with
+/// exit code 4 and the active toolchain changed, run Lake again.
+fn restart(
+    status: ExitStatus,
+    name: &str,
+    args: &[OsString],
+    global: &GlobalArgs,
+) -> Result<ExitCode, Diagnostic> {
     if status.code() != Some(LAKE_RESTART) {
         return Ok(exit(status));
     }
-    let (again, new) = command("lake", args, global)?;
+    let mut again = prepare("lake", args, global)?;
+    let new = again.name.clone();
     if new == name {
         return Ok(exit(status));
     }
@@ -81,16 +105,28 @@ fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> 
         io::stderr().lock(),
         "{note}: Lake changed the toolchain from {name} to {new}, so zan runs Lake again"
     );
-    Ok(exit(wait(again)?))
+    again.command.args(args.iter().skip(1));
+    Ok(exit(wait(again.command)?))
 }
 
-/// Make the command for `program` with the arguments after `args[0]`, and
-/// its environment. Also give the name of the toolchain.
-fn command(
-    program: &str,
-    args: &[OsString],
-    global: &GlobalArgs,
-) -> Result<(Command, String), Diagnostic> {
+/// A program of the active toolchain, ready to run.
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    /// The program with its environment, without arguments.
+    pub(crate) command: Command,
+    /// The name of the toolchain.
+    pub(crate) name: String,
+    /// The directory of the toolchain.
+    pub(crate) dir: PathBuf,
+    /// The cache directory of zan.
+    pub(crate) cache: PathBuf,
+    /// The current directory.
+    pub(crate) cwd: PathBuf,
+}
+
+/// Make the command for `program`, with its environment. `args` is the
+/// command line of the proxy: the proxy looks at it, but does not add it.
+fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prepared, Diagnostic> {
     let argv0 = args.first().map_or(OsStr::new(""), OsString::as_os_str);
     let cx = Context::new(global)?;
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
@@ -127,7 +163,6 @@ fn command(
     }
 
     let mut command = new_command(&target);
-    command.args(args.iter().skip(1));
     command
         .env("ELAN_TOOLCHAIN", &name)
         .env("ZAN_TOOLCHAIN", &name)
@@ -167,7 +202,13 @@ fn command(
     if let Some(path) = prepend_path(first) {
         command.env("PATH", path);
     }
-    Ok((command, name))
+    Ok(Prepared {
+        command,
+        name,
+        dir,
+        cache: cx.dirs.cache.clone(),
+        cwd: cx.cwd.clone(),
+    })
 }
 
 /// elan's two notes for a toolchain from an override. Scripts look for
@@ -282,7 +323,7 @@ fn new_command(target: &Path) -> Command {
     }
 }
 
-fn run_error(command: &Command, source: io::Error) -> Diagnostic {
+pub(crate) fn run_error(command: &Command, source: io::Error) -> Diagnostic {
     zan_toolchain::Error::Io {
         op: "run",
         path: PathBuf::from(command.get_program()),
@@ -294,7 +335,7 @@ fn run_error(command: &Command, source: io::Error) -> Diagnostic {
 /// Replace this process with the command. This returns only if the
 /// command cannot start.
 #[cfg(unix)]
-fn exec(mut command: Command) -> Result<ExitCode, Diagnostic> {
+pub(crate) fn exec(mut command: Command) -> Result<ExitCode, Diagnostic> {
     use std::os::unix::process::CommandExt as _;
     let error = command.exec();
     Err(run_error(&command, error))
@@ -302,14 +343,14 @@ fn exec(mut command: Command) -> Result<ExitCode, Diagnostic> {
 
 /// Start the command, wait, and exit with its exit code.
 #[cfg(windows)]
-fn exec(command: Command) -> Result<ExitCode, Diagnostic> {
+pub(crate) fn exec(command: Command) -> Result<ExitCode, Diagnostic> {
     Ok(exit(wait(command)?))
 }
 
 /// Start the command and wait for it. Ctrl+C goes to all the processes of
 /// the console, so zan ignores it and waits for the program to stop.
 #[cfg(windows)]
-fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
+pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
     #[allow(unsafe_code, reason = "the console API of Windows has no safe wrapper")]
     // SAFETY: a null handler with `TRUE` only tells Windows to ignore Ctrl+C
     // in this process. The child process does not inherit this setting.
@@ -321,7 +362,7 @@ fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
 
 /// Exit with the exit code of the program.
 #[cfg(windows)]
-fn exit(status: ExitStatus) -> ExitCode {
+pub(crate) fn exit(status: ExitStatus) -> ExitCode {
     std::process::exit(status.code().unwrap_or(1));
 }
 
@@ -329,7 +370,7 @@ fn exit(status: ExitStatus) -> ExitCode {
 /// processes of the terminal, so zan catches them and waits for the
 /// program to stop. The program gets the default handlers.
 #[cfg(unix)]
-fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
+pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
     extern "C" fn ignore(_: libc::c_int) {}
     for signal in [libc::SIGINT, libc::SIGQUIT] {
         #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
@@ -348,7 +389,7 @@ fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
 /// Exit with the exit code of the program. If a signal stopped the
 /// program, stop zan with the same signal.
 #[cfg(unix)]
-fn exit(status: ExitStatus) -> ExitCode {
+pub(crate) fn exit(status: ExitStatus) -> ExitCode {
     use std::os::unix::process::ExitStatusExt as _;
     if let Some(signal) = status.signal() {
         #[allow(unsafe_code, reason = "libc has no safe wrapper for signal and raise")]

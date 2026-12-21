@@ -1779,6 +1779,7 @@ dependencies = [
 name = "zan"
 version = "0.0.2"
 dependencies = [
+ "blake3",
  "libc",
  "serde_json",
  "tempfile",
@@ -1787,6 +1788,7 @@ dependencies = [
  "zan-cli",
  "zan-errors",
  "zan-fetch",
+ "zan-fs",
  "zan-http",
  "zan-output",
  "zan-store",
