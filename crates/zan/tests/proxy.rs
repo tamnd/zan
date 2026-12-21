@@ -5,11 +5,13 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, SystemTime};
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
@@ -519,6 +521,12 @@ fn the_language_server_gets_the_lake_proxy() {
 /// environment as Lake does.
 const FAKE_LAKE: &str = r#"echo "$*" >> "$LAKE_LOG"
 if [ "$1" = --version ]; then echo "Lake version fake"; exit 0; fi
+if [ "$1" = setup-file ]; then
+  if [ "$3" = - ]; then cat > "$LAKE_LOG.stdin"; fi
+  if [ -n "$SETUP_EXIT" ]; then echo "out of date" >&2; exit "$SETUP_EXIT"; fi
+  printf '%s\n' "$SETUP_ANSWER"
+  exit 0
+fi
 if [ "$1" = env ]; then
   shift
   export NEW=new LEAN_PATH="/t/lib${LEAN_PATH+:$LEAN_PATH}" PATH="/t/bin:$PATH"
@@ -671,4 +679,186 @@ fn lake_env_without_a_workspace_runs_lake() {
     }
     assert_eq!(calls(&home), 2);
     assert!(!project.join(".lake").exists());
+}
+
+/// Give `file` a time of one hour ago, so that it did not change while
+/// Lake ran.
+fn backdate(file: &Path) {
+    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(hour_ago)
+        .unwrap();
+}
+
+/// A project with the built module `A`, and the answer of Lake for a file
+/// that imports it.
+fn setup_project(home: &Home) -> (PathBuf, PathBuf, String) {
+    let (project, lake) = fake_lake(home);
+    let source = home.file("p/A.lean", "def a := 1\n");
+    let lib = project.join(".lake/build/lib/lean");
+    let olean = home.file("p/.lake/build/lib/lean/A.olean", "olean");
+    home.file("p/.lake/build/lib/lean/A.ilean", "ilean");
+    let trace = format!(r#"{{"inputs": [["{}", "0123"]]}}"#, source.display());
+    fs::write(lib.join("A.trace"), trace).unwrap();
+    let toolchain = home
+        .root
+        .join("cache/toolchains-v1/leanprover--lean4---v4.37.1");
+    for file in [
+        source,
+        project.join("lakefile.toml"),
+        project.join("lean-toolchain"),
+        toolchain.join("bin/lake"),
+    ] {
+        backdate(&file);
+    }
+    let answer = format!(
+        r#"{{"dynlibs":[],"importArts":{{"A":[["{}"]]}},"isModule":false,"name":"B","options":{{}},"package":"p","plugins":[]}}"#,
+        olean.display()
+    );
+    (project, lake, answer)
+}
+
+/// Run `lake setup-file B.lean -` with `header` on stdin and `extra` after
+/// the arguments.
+fn setup_file(
+    home: &Home,
+    project: &Path,
+    lake: &Path,
+    answer: &str,
+    header: &str,
+    extra: &[&str],
+) -> Output {
+    let mut child = home
+        .command(lake, project, &[lake.parent().unwrap()])
+        .args(["setup-file", "B.lean", "-"])
+        .args(extra)
+        .env("LAKE_LOG", home.root.join("lake.log"))
+        .env("SETUP_ANSWER", answer)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(header.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+const HEADER: &str = r#"{"imports":[{"module":"A","importAll":false,"isExported":false,"isMeta":false}],"isModule":false}"#;
+
+#[test]
+fn lake_setup_file_is_recorded() {
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    let run = |header: &str, extra: &[&str]| {
+        ok(&setup_file(&home, &project, &lake, &answer, header, extra))
+    };
+
+    assert_eq!(run(HEADER, &[]), format!("{answer}\n"));
+    assert_eq!(
+        fs::read_to_string(home.root.join("lake.log.stdin")).unwrap(),
+        HEADER,
+        "Lake gets the header"
+    );
+    assert_eq!(calls(&home), 1);
+    assert_eq!(run(HEADER, &[]), format!("{answer}\n"));
+    assert_eq!(calls(&home), 1);
+
+    // Another header or option is another request.
+    run(&HEADER.replace("false}]", "true}]"), &[]);
+    assert_eq!(calls(&home), 2);
+    run(HEADER, &["--no-build"]);
+    run(HEADER, &["--no-build"]);
+    assert_eq!(calls(&home), 3);
+    run(HEADER, &[]);
+    assert_eq!(calls(&home), 3);
+
+    // A change to an artifact, a trace, a source or the configuration runs
+    // Lake again.
+    let lib = project.join(".lake/build/lib/lean");
+    let mut expected = 3;
+    for file in [
+        lib.join("A.olean"),
+        lib.join("A.ilean"),
+        lib.join("A.trace"),
+        project.join("A.lean"),
+        project.join("lakefile.toml"),
+    ] {
+        let mut text = fs::read(&file).unwrap();
+        text.push(b' ');
+        fs::write(&file, text).unwrap();
+        backdate(&file);
+        run(HEADER, &[]);
+        expected += 1;
+        assert_eq!(calls(&home), expected, "{}", file.display());
+        run(HEADER, &[]);
+        assert_eq!(calls(&home), expected, "{}", file.display());
+    }
+    fs::remove_file(lib.join("A.ilean")).unwrap();
+    run(HEADER, &[]);
+    assert_eq!(calls(&home), expected + 1);
+}
+
+#[test]
+fn lake_setup_file_records_only_safe_answers() {
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+
+    // A failure is not recorded, and its exit code passes through.
+    for _ in 0..2 {
+        let out = home
+            .command(&lake, &project, &[lake.parent().unwrap()])
+            .args(["setup-file", "B.lean", "-"])
+            .env("LAKE_LOG", home.root.join("lake.log"))
+            .env("SETUP_EXIT", "3")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(text(&out.stderr), "out of date\n");
+    }
+    assert_eq!(calls(&home), 2);
+
+    // A source that changed just now can change again with the same time.
+    fs::write(project.join("A.lean"), "def a := 2\n").unwrap();
+    for _ in 0..2 {
+        ok(&setup_file(&home, &project, &lake, &answer, HEADER, &[]));
+    }
+    assert_eq!(calls(&home), 4);
+    backdate(&project.join("A.lean"));
+
+    // Shared libraries have sources that zan does not know.
+    let libraries = answer.replace(r#""dynlibs":[]"#, r#""dynlibs":["/x.so"]"#);
+    for _ in 0..2 {
+        let out = setup_file(&home, &project, &lake, &libraries, HEADER, &[]);
+        assert_eq!(ok(&out), format!("{libraries}\n"));
+    }
+    assert_eq!(calls(&home), 6);
+    for _ in 0..2 {
+        ok(&setup_file(&home, &project, &lake, &answer, HEADER, &[]));
+    }
+    assert_eq!(calls(&home), 7);
+}
+
+#[test]
+fn lake_setup_file_without_a_workspace_runs_lake() {
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    fs::remove_file(project.join("lakefile.toml")).unwrap();
+    for _ in 0..2 {
+        ok(&setup_file(&home, &project, &lake, &answer, HEADER, &[]));
+        assert_eq!(
+            fs::read_to_string(home.root.join("lake.log.stdin")).unwrap(),
+            HEADER
+        );
+    }
+    assert_eq!(calls(&home), 2);
+    assert!(!project.join(".lake/zan").exists());
 }

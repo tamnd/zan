@@ -12,6 +12,8 @@ mod active;
 #[cfg(unix)]
 mod lake;
 mod proxy;
+#[cfg(unix)]
+mod setup;
 mod toolchain;
 
 use zan_cli::args::{Command, GlobalArgs, ToolchainCommand};

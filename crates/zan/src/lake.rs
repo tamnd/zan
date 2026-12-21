@@ -1,4 +1,5 @@
-//! The fast paths of the `lake` proxy: `lake --version` and `lake env`.
+//! The fast paths of the `lake` proxy: `lake --version`, `lake env` and
+//! `lake setup-file` (in [`crate::setup`]).
 //!
 //! zan does not compute these answers itself yet. The first time, it runs
 //! the real Lake and records the answer. After that, it gives the recorded
@@ -42,7 +43,7 @@ const ENV_RECORD: &str = "env-v1.json";
 
 /// The variables that Lake makes from its directories and the value that
 /// it gets (`augmentedEnvVars`).
-const SEARCH: [&str; 4] = ["PATH", "LEAN_PATH", "LEAN_SRC_PATH", SHARED_LIBRARY_PATH];
+pub(crate) const SEARCH: [&str; 4] = ["PATH", "LEAN_PATH", "LEAN_SRC_PATH", SHARED_LIBRARY_PATH];
 
 /// The search path for shared libraries (`sharedLibPathEnvVar` in Lake).
 #[cfg(target_os = "macos")]
@@ -59,6 +60,8 @@ pub(crate) enum Fast {
     Print,
     /// `lake env <program> <args>`, which runs a program.
     Spawn,
+    /// `lake setup-file <file> [<header>]`, for the language server.
+    SetupFile,
 }
 
 /// The result of a fast path.
@@ -81,6 +84,9 @@ pub(crate) fn fast(args: &[OsString]) -> Option<Fast> {
         [env, program, ..] if env == "env" && !program.is_empty() && !is_option(program) => {
             Some(Fast::Spawn)
         }
+        [setup, rest @ ..] if setup == "setup-file" && crate::setup::parse(rest).is_some() => {
+            Some(Fast::SetupFile)
+        }
         _ => None,
     }
 }
@@ -89,6 +95,7 @@ pub(crate) fn fast(args: &[OsString]) -> Option<Fast> {
 pub(crate) fn run(fast: Fast, lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> {
     match fast {
         Fast::Version => version(lake),
+        Fast::SetupFile => crate::setup::run(lake, args),
         Fast::Print | Fast::Spawn => {
             let has_config = ["lakefile.lean", "lakefile.toml"]
                 .iter()
@@ -355,7 +362,7 @@ fn parse_dump(dump: &[u8]) -> BTreeMap<OsString, OsString> {
 }
 
 /// The environment that `command` gets.
-fn environment(command: &Command) -> BTreeMap<OsString, OsString> {
+pub(crate) fn environment(command: &Command) -> BTreeMap<OsString, OsString> {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for (name, value) in command.get_envs() {
         match value {
@@ -390,7 +397,7 @@ fn after(prefix: &str, given: Option<&OsString>) -> OsString {
 
 /// `true` if Lake can read the variable `name`. Only these variables are
 /// part of the key, so a change to another variable keeps the record.
-fn is_input(name: &[u8]) -> bool {
+pub(crate) fn is_input(name: &[u8]) -> bool {
     const PREFIXES: [&[u8]; 5] = [b"ELAN", b"LAKE", b"LEAN", b"RESERVOIR", b"ZAN"];
     const NAMES: [&[u8]; 5] = [b"HOME", b"XDG_CACHE_HOME", b"XDG_CONFIG_HOME", b"AR", b"CC"];
     name != b"LEAN_RECURSION_COUNT"
@@ -398,7 +405,7 @@ fn is_input(name: &[u8]) -> bool {
 }
 
 /// The key of the inputs of `lake env`.
-fn key(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> String {
+pub(crate) fn key(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> String {
     let mut hasher = blake3::Hasher::new();
     put(&mut hasher, b"zan lake env v1");
     put(&mut hasher, lake.name.as_bytes());
@@ -424,7 +431,7 @@ fn key(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> String {
 /// The files that Lake reads to make the environment: the configuration
 /// of the workspace and of each package, the manifest, `lean-toolchain`,
 /// the configuration of Lake and Lake itself.
-fn inputs(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> Vec<PathBuf> {
+pub(crate) fn inputs(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> Vec<PathBuf> {
     let cwd = &lake.cwd;
     let mut files = vec![lake.dir.join("bin/lake"), cwd.join("lean-toolchain")];
     let configs = |dir: &Path| [dir.join("lakefile.lean"), dir.join("lakefile.toml")];
@@ -464,7 +471,7 @@ fn inputs(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> Vec<PathBuf>
 }
 
 /// The size, times and inode of a file, or `-` if it does not exist.
-fn stat(path: &Path) -> String {
+pub(crate) fn stat(path: &Path) -> String {
     fs::metadata(path).map_or_else(
         |_| "-".to_owned(),
         |meta| {
@@ -484,7 +491,7 @@ fn stat(path: &Path) -> String {
 
 /// Add `bytes` to the hash with its length, so that two inputs cannot run
 /// together.
-fn put(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+pub(crate) fn put(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
 }
@@ -506,7 +513,7 @@ fn store(file: &Path, key: &str, field: &str, entries: Vec<Value>) {
 
 /// Write `bytes` to `file`, and make its directory. An error only means
 /// that the next call runs Lake again.
-fn save(file: &Path, bytes: &[u8]) {
+pub(crate) fn save(file: &Path, bytes: &[u8]) {
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
@@ -514,7 +521,7 @@ fn save(file: &Path, bytes: &[u8]) {
 }
 
 /// Write `bytes` to stdout. A closed stdout is exit code 1.
-fn write_stdout(bytes: &[u8]) -> ExitCode {
+pub(crate) fn write_stdout(bytes: &[u8]) -> ExitCode {
     let mut stdout = io::stdout().lock();
     match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
         Ok(()) => ExitCode::SUCCESS,
