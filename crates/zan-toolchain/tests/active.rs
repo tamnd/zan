@@ -31,15 +31,22 @@ impl Home {
         }
     }
 
+    /// The path of `rel` under the root. Each part is joined, so that the
+    /// path uses `\` on Windows, as a canonical path does.
+    fn path(&self, rel: &str) -> PathBuf {
+        rel.split('/')
+            .fold(self.root.clone(), |path, part| path.join(part))
+    }
+
     /// Make `root/<rel>` and give its path.
     fn dir(&self, rel: &str) -> PathBuf {
-        let dir = self.root.join(rel);
+        let dir = self.path(rel);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     fn file(&self, rel: &str, text: &str) -> PathBuf {
-        let path = self.root.join(rel);
+        let path = self.path(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
         path
@@ -49,7 +56,7 @@ impl Home {
     fn toolchain(&self, rel: &str) -> PathBuf {
         let exe = if cfg!(windows) { "lean.exe" } else { "lean" };
         self.file(&format!("{rel}/bin/{exe}"), "");
-        self.root.join(rel)
+        self.path(rel)
     }
 
     fn resolve(&self, request: Request<'_>) -> Result<(String, Reason), Error> {

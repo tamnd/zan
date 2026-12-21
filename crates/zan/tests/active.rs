@@ -46,14 +46,21 @@ impl Home {
         self.command(cwd, args).output().unwrap()
     }
 
+    /// The path of `rel` under the root. Each part is joined, so that the
+    /// path uses `\` on Windows, as the paths that zan prints do.
+    fn path(&self, rel: &str) -> PathBuf {
+        rel.split('/')
+            .fold(self.root.clone(), |path, part| path.join(part))
+    }
+
     fn dir(&self, rel: &str) -> PathBuf {
-        let dir = self.root.join(rel);
+        let dir = self.path(rel);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     fn file(&self, rel: &str, text: &str) -> PathBuf {
-        let path = self.root.join(rel);
+        let path = self.path(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, text).unwrap();
         path
@@ -64,7 +71,7 @@ impl Home {
         let dir = format!("cache/toolchains-v1/leanprover--lean4---{release}");
         let exe = format!("lean{}", std::env::consts::EXE_SUFFIX);
         self.file(&format!("{dir}/bin/{exe}"), "");
-        self.root.join(dir)
+        self.path(&dir)
     }
 }
 
