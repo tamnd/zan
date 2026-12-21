@@ -1,0 +1,57 @@
+//! The content-addressed store of zan.
+//!
+//! The store is a directory, by default `~/.cache/zan`. This crate manages
+//! the parts that hold files:
+//!
+//! - `objects-v1/<ab>/<id>`: immutable files. The name is the BLAKE3-256 of
+//!   the content, as 64 hex digits, with the suffix `.x` for an executable
+//!   file. The first 2 digits are a shard directory.
+//! - `trees-v1/<id>.tree`: trees. A tree is the sorted list of the entries
+//!   of one directory hierarchy, in a canonical text form. Its name is the
+//!   BLAKE3-256 of that form. See [`Tree`].
+//! - `tmp/`: staging. Each new object, tree and directory is first written
+//!   here and then renamed into its place, so that a reader sees nothing or
+//!   the complete result.
+//!
+//! The rules:
+//!
+//! 1. An object never changes after it is in `objects-v1`. It is read-only.
+//! 2. Each publish is one rename from `tmp/`, which is on the same file
+//!    system as the buckets.
+//! 3. Data is checked before it becomes an object. [`Store::put_reader`]
+//!    can compare the BLAKE3 with an expected id.
+//! 4. Readers take no locks. Many processes can add objects at the same time,
+//!    because two writers of one object write the same bytes.
+//!
+//! [`Store::adopt`] makes objects from a directory that is already on the
+//! same file system, for example an extracted toolchain, with hard links
+//! and no second copy of the data. [`Store::publish`] then moves the
+//! directory into its place with one rename. [`Store::checkout`] makes a
+//! tree appear at a path through a [`zan_fs::Linker`], which uses clones,
+//! hard links or copies.
+
+mod adopt;
+mod checkout;
+mod error;
+mod id;
+mod store;
+mod tree;
+
+pub use adopt::Adopted;
+pub use checkout::Checkout;
+pub use error::Error;
+pub use id::{ObjectId, ParseIdError, TreeId};
+pub use store::{OBJECT_MTIME, Object, Staging, Store};
+pub use tree::{Entry, Node, Reason, Tree, TreeError};
+
+/// The layout version of the top level of the store, in the `VERSION` file.
+pub const VERSION: u32 = 1;
+
+/// The directory of the objects.
+pub const OBJECTS: &str = "objects-v1";
+
+/// The directory of the trees.
+pub const TREES: &str = "trees-v1";
+
+/// The staging directory.
+pub const TMP: &str = "tmp";

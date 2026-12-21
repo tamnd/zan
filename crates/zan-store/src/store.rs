@@ -1,0 +1,543 @@
+//! The store root, objects, trees and staging directories.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use zan_fs::AtomicOptions;
+
+use crate::error::Error;
+use crate::id::{ObjectId, TreeId};
+use crate::tree::Tree;
+use crate::{OBJECTS, TMP, TREES, VERSION};
+
+/// The modification time of an object that zan wrote from a stream, in
+/// seconds after the Unix epoch: 2000-01-01T00:00:00Z. No tool can take a
+/// fixed time as a sign of change.
+pub const OBJECT_MTIME: u64 = 946_684_800;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// An open store.
+///
+/// A `Store` is `Sync`. Many threads can add objects at the same time. Many
+/// processes can use one store at the same time, because each object and
+/// each tree appears with one rename and never changes after that.
+#[derive(Debug)]
+pub struct Store {
+    root: PathBuf,
+    objects: PathBuf,
+    trees: PathBuf,
+    tmp: PathBuf,
+    dirty: Mutex<BTreeSet<PathBuf>>,
+}
+
+/// An object in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Object {
+    /// The BLAKE3-256 of the bytes.
+    pub id: ObjectId,
+    /// Whether the object is executable.
+    pub exec: bool,
+    /// The size in bytes.
+    pub size: u64,
+    /// Whether this call added the object. It is `false` if the object was
+    /// in the store before.
+    pub added: bool,
+}
+
+impl Store {
+    /// Open the store at `root`. If there is no store, make one.
+    ///
+    /// A new store gets `CACHEDIR.TAG`, a `.gitignore` with `*`, an empty
+    /// `.git` file that stops directory walkers, a `.lock` file, the
+    /// `tmp/`, `objects-v1/` and `trees-v1/` directories and, last, the
+    /// `VERSION` file. If a store has a higher version, the result is
+    /// [`Error::TooNew`].
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, Error> {
+        let root = root.into();
+        let version = root.join("VERSION");
+        match fs::read_to_string(&version) {
+            Ok(text) => check_version(&text)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => init(&root)?,
+            Err(e) => return Err(Error::io("read", version)(e)),
+        }
+        Ok(Self {
+            objects: root.join(OBJECTS),
+            trees: root.join(TREES),
+            tmp: root.join(TMP),
+            root,
+            dirty: Mutex::new(BTreeSet::new()),
+        })
+    }
+
+    /// The root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The `tmp/` directory. It is on the same file system as the store.
+    pub fn tmp(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// The path of an object: `objects-v1/<first 2 digits>/<id>`, with the
+    /// suffix `.x` for an executable object. A hard link shares the mode of
+    /// the file, so the executable and the plain copy of the same bytes are
+    /// two objects.
+    pub fn object_path(&self, id: &ObjectId, exec: bool) -> PathBuf {
+        let hex = id.to_hex();
+        let name = if exec {
+            format!("{hex}.x")
+        } else {
+            hex.clone()
+        };
+        self.objects.join(&hex[..2]).join(name)
+    }
+
+    /// The path of a tree: `trees-v1/<id>.tree`.
+    pub fn tree_path(&self, id: &TreeId) -> PathBuf {
+        self.trees.join(format!("{id}.tree"))
+    }
+
+    /// Whether the store has the object.
+    pub fn has_object(&self, id: &ObjectId, exec: bool) -> bool {
+        fs::symlink_metadata(self.object_path(id, exec)).is_ok_and(|m| m.is_file())
+    }
+
+    /// Whether the store has the tree.
+    pub fn has_tree(&self, id: &TreeId) -> bool {
+        fs::symlink_metadata(self.tree_path(id)).is_ok_and(|m| m.is_file())
+    }
+
+    /// Add the bytes as an object.
+    pub fn put_bytes(&self, bytes: &[u8], exec: bool) -> Result<Object, Error> {
+        let id = ObjectId::of(bytes);
+        if self.has_object(&id, exec) {
+            return Ok(Object {
+                id,
+                exec,
+                size: bytes.len() as u64,
+                added: false,
+            });
+        }
+        self.put_reader(bytes, exec, Some(id))
+    }
+
+    /// Add the bytes of a reader as an object.
+    ///
+    /// zan writes the bytes to a new file in `tmp/` and computes the BLAKE3
+    /// in the same pass. If `expect` is set and the id is different, zan
+    /// deletes the file and returns [`Error::Mismatch`]. Otherwise zan syncs
+    /// the file, makes it read-only, sets its time to [`OBJECT_MTIME`] and
+    /// renames it into `objects-v1`. Call [`Store::flush`] before a tree that
+    /// uses the object becomes visible.
+    pub fn put_reader<R: Read>(
+        &self,
+        mut reader: R,
+        exec: bool,
+        expect: Option<ObjectId>,
+    ) -> Result<Object, Error> {
+        let (mut file, part) = self.part_file()?;
+        let mut guard = Remove(Some(part.clone()));
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::io("read the data for", &part)(e)),
+            };
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .map_err(Error::io("write", &part))?;
+            size += n as u64;
+        }
+        let id = ObjectId::from(hasher.finalize());
+        if let Some(expected) = expect
+            && expected != id
+        {
+            drop(file);
+            return Err(Error::Mismatch {
+                expected,
+                actual: id,
+            });
+        }
+        if self.has_object(&id, exec) {
+            drop(file);
+            return Ok(Object {
+                id,
+                exec,
+                size,
+                added: false,
+            });
+        }
+        file.sync_all().map_err(Error::io("sync", &part))?;
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(OBJECT_MTIME))
+            .map_err(Error::io("set the time of", &part))?;
+        set_read_only(&file, exec).map_err(Error::io("set the permissions of", &part))?;
+        drop(file);
+        let added = self.commit_object(&part, &id, exec)?;
+        guard.0 = None;
+        Ok(Object {
+            id,
+            exec,
+            size,
+            added,
+        })
+    }
+
+    /// Move a finished file to its object path. The file must have the
+    /// content of `id` and must be read-only. Returns `false` if the object
+    /// was in the store before, and then the file is deleted.
+    fn commit_object(&self, file: &Path, id: &ObjectId, exec: bool) -> Result<bool, Error> {
+        let target = self.object_path(id, exec);
+        let shard = self.shard(&target)?;
+        match fs::rename(file, &target) {
+            Ok(()) => {
+                self.mark_dirty(shard);
+                Ok(true)
+            }
+            // On Windows a rename onto a read-only file fails. The object is
+            // there, and its content is the same.
+            Err(_) if target.is_file() => {
+                remove_file(file)?;
+                Ok(false)
+            }
+            Err(e) => Err(Error::io("rename", file)(e)),
+        }
+    }
+
+    /// Make the shard directory of an object path, and return it.
+    pub(crate) fn shard<'p>(&self, target: &'p Path) -> Result<&'p Path, Error> {
+        let shard = target.parent().expect("an object path has a shard");
+        match fs::create_dir(shard) {
+            Ok(()) => self.mark_dirty(&self.objects),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(shard).map_err(Error::io("create directory", shard))?;
+                self.mark_dirty(&self.objects);
+            }
+            Err(e) => return Err(Error::io("create directory", shard)(e)),
+        }
+        Ok(shard)
+    }
+
+    /// Remember that a directory has a new entry and must be synced.
+    pub(crate) fn mark_dirty(&self, dir: &Path) {
+        let mut dirty = self
+            .dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !dirty.contains(dir) {
+            dirty.insert(dir.to_path_buf());
+        }
+    }
+
+    /// Sync each directory that got a new object since the last flush. One
+    /// sync for each directory is enough for many objects.
+    pub fn flush(&self) -> Result<(), Error> {
+        let dirs = std::mem::take(
+            &mut *self
+                .dirty
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for dir in &dirs {
+            zan_fs::sync_dir(dir)?;
+        }
+        Ok(())
+    }
+
+    /// Write a tree to `trees-v1/<id>.tree`, if it is not there.
+    pub fn put_tree(&self, tree: &Tree) -> Result<TreeId, Error> {
+        let id = tree.id();
+        let path = self.tree_path(&id);
+        if path.is_file() {
+            return Ok(id);
+        }
+        fs::create_dir_all(&self.trees).map_err(Error::io("create directory", &self.trees))?;
+        let mut file = AtomicOptions::new()
+            .mode(0o444)
+            .staging(&self.tmp)
+            .create(&path)?;
+        file.write_all(&tree.encode())
+            .map_err(Error::io("write", file.temp_path()))?;
+        file.commit()?;
+        Ok(id)
+    }
+
+    /// Read a tree and check that its content has the BLAKE3 of its name.
+    pub fn tree(&self, id: &TreeId) -> Result<Tree, Error> {
+        let path = self.tree_path(id);
+        let bytes = fs::read(&path).map_err(Error::io("read", &path))?;
+        let actual = TreeId::of(&bytes);
+        if actual != *id {
+            return Err(Error::Corrupt {
+                path,
+                actual: actual.to_hex(),
+            });
+        }
+        Ok(Tree::decode(&bytes)?)
+    }
+
+    /// Read an object again and check that its content has the BLAKE3 of its
+    /// name.
+    pub fn verify_object(&self, id: &ObjectId, exec: bool) -> Result<(), Error> {
+        let path = self.object_path(id, exec);
+        let file = File::open(&path).map_err(Error::io("open", &path))?;
+        let (actual, _) = hash_reader(file).map_err(Error::io("read", &path))?;
+        if actual == *id {
+            Ok(())
+        } else {
+            Err(Error::Corrupt {
+                path,
+                actual: actual.to_hex(),
+            })
+        }
+    }
+
+    /// Make a new empty directory in `tmp/`. The directory is deleted when
+    /// the value is dropped, unless it was published.
+    pub fn staging(&self, name: &str) -> Result<Staging, Error> {
+        fs::create_dir_all(&self.tmp).map_err(Error::io("create directory", &self.tmp))?;
+        loop {
+            let path = self.tmp.join(unique(name));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Staging::new(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(Error::io("create directory", path)(e)),
+            }
+        }
+    }
+
+    /// Make the staging directory appear at `dest` with one rename.
+    ///
+    /// zan first syncs the directories that got new objects and each
+    /// directory of the staging tree, so that after the rename the tree and
+    /// all its objects are on disk. If `dest` exists, the result is
+    /// [`Error::Exists`] and the staging directory is deleted. `dest` must be
+    /// on the same file system as the store.
+    pub fn publish(&self, staging: Staging, dest: &Path) -> Result<(), Error> {
+        self.flush()?;
+        let path = staging.path().to_path_buf();
+        sync_tree(&path)?;
+        if fs::symlink_metadata(dest).is_ok() {
+            return Err(Error::Exists(dest.to_path_buf()));
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
+        }
+        match fs::rename(&path, dest) {
+            Ok(()) => {
+                staging.keep();
+                if let Some(parent) = dest.parent() {
+                    zan_fs::sync_dir(parent)?;
+                }
+                Ok(())
+            }
+            Err(_) if fs::symlink_metadata(dest).is_ok() => Err(Error::Exists(dest.to_path_buf())),
+            Err(e) => Err(Error::io("rename", path)(e)),
+        }
+    }
+
+    fn part_file(&self) -> Result<(File, PathBuf), Error> {
+        loop {
+            let path = self.tmp.join(format!("{}.part", unique("object")));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            match options.open(&path) {
+                Ok(file) => return Ok((file, path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir_all(&self.tmp)
+                        .map_err(Error::io("create directory", &self.tmp))?;
+                }
+                Err(e) => return Err(Error::io("create file", path)(e)),
+            }
+        }
+    }
+}
+
+/// A directory in `tmp/` that is deleted on drop.
+#[derive(Debug)]
+pub struct Staging {
+    path: Option<PathBuf>,
+}
+
+impl Staging {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// The path of the directory.
+    pub fn path(&self) -> &Path {
+        self.path.as_deref().expect("the path is set until drop")
+    }
+
+    /// Do not delete the directory on drop.
+    pub fn keep(mut self) -> PathBuf {
+        self.path.take().expect("the path is set until drop")
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// Deletes a file on drop, unless the path was taken.
+struct Remove(Option<PathBuf>);
+
+impl Drop for Remove {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn init(root: &Path) -> Result<(), Error> {
+    fs::create_dir_all(root).map_err(Error::io("create directory", root))?;
+    zan_fs::ensure_cachedir_tag(root)?;
+    create_file(&root.join(".gitignore"), b"*\n")?;
+    create_file(&root.join(".git"), b"")?;
+    create_file(&root.join(".lock"), b"")?;
+    for name in [TMP, OBJECTS, TREES] {
+        let dir = root.join(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Error::io("create directory", dir)(e)),
+        }
+    }
+    same_device(root, &root.join(TMP))?;
+    zan_fs::write_atomic(&root.join("VERSION"), format!("{VERSION}\n").as_bytes())?;
+    Ok(())
+}
+
+fn check_version(text: &str) -> Result<(), Error> {
+    match text.trim().parse::<u32>() {
+        Ok(found) if found > VERSION => Err(Error::TooNew { found }),
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::BadVersion {
+            found: text.to_owned(),
+        }),
+    }
+}
+
+/// Make a file with the content, unless it exists.
+fn create_file(path: &Path, content: &[u8]) -> Result<(), Error> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => file.write_all(content).map_err(Error::io("write", path)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(Error::io("create file", path)(e)),
+    }
+}
+
+/// Check that `tmp/` is not a mount of a different file system, because a
+/// publish must be one rename.
+#[cfg(unix)]
+fn same_device(root: &Path, tmp: &Path) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+    let a = fs::metadata(root).map_err(Error::io("read the metadata of", root))?;
+    let b = fs::metadata(tmp).map_err(Error::io("read the metadata of", tmp))?;
+    if a.dev() == b.dev() {
+        Ok(())
+    } else {
+        Err(Error::io("use", tmp)(io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            "tmp/ is on a different file system than the store",
+        )))
+    }
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Unix version can fail, and std has no stable device number on Windows"
+)]
+fn same_device(_root: &Path, _tmp: &Path) -> Result<(), Error> {
+    Ok(())
+}
+
+pub(crate) fn unique(name: &str) -> String {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!("{name}-{}-{n}-{nanos:08x}", std::process::id())
+}
+
+pub(crate) fn hash_reader<R: Read>(mut reader: R) -> io::Result<(ObjectId, u64)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut size = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                size += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((ObjectId::from(hasher.finalize()), size))
+}
+
+#[cfg(unix)]
+pub(crate) fn set_read_only(file: &File, exec: bool) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if exec { 0o555 } else { 0o444 };
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_read_only(file: &File, _exec: bool) -> io::Result<()> {
+    let mut permissions = file.metadata()?.permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)
+}
+
+pub(crate) fn remove_file(path: &Path) -> Result<(), Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("remove", path)(e)),
+    }
+}
+
+/// Sync each directory under `root`, and `root`.
+pub(crate) fn sync_tree(root: &Path) -> Result<(), Error> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(Error::io("read directory", &dir))? {
+            let entry = entry.map_err(Error::io("read directory", &dir))?;
+            if entry
+                .file_type()
+                .map_err(Error::io("read the type of", entry.path()))?
+                .is_dir()
+            {
+                stack.push(entry.path());
+            }
+        }
+        zan_fs::sync_dir(&dir)?;
+    }
+    Ok(())
+}
