@@ -527,10 +527,26 @@ if [ "$1" = setup-file ]; then
   printf '%s\n' "$SETUP_ANSWER"
   exit 0
 fi
-if [ "$1" = env ]; then
-  shift
+if grep -q broken lakefile.toml 2>/dev/null; then
+  echo "error: broken configuration" >&2
+  if [ "$1" = serve ]; then
+    shift; if [ "$1" = -- ]; then shift; fi
+    echo "warning: package configuration has errors, falling back to plain \`lean --server\`" >&2
+    export LAKE="$0" LAKE_INVALID_CONFIG="error: broken configuration"
+    exec "${0%/lake}/lean" --server "$@"
+  fi
+  exit 1
+fi
+if [ -n "$LAKE_WARN" ]; then echo "warning: $LAKE_WARN" >&2; fi
+if [ "$1" = env ] || [ "$1" = serve ]; then
   export NEW=new LEAN_PATH="/t/lib${LEAN_PATH+:$LEAN_PATH}" PATH="/t/bin:$PATH"
+  export LAKE="$0" LEAN="${0%/lake}/lean"
   unset GONE
+  if [ "$1" = serve ]; then
+    shift; if [ "$1" = -- ]; then shift; fi
+    exec "$LEAN" --server $SERVER_ARGS "$@"
+  fi
+  shift
   if [ $# -eq 0 ]; then
     printf 'NEW=%s\nLEAN_PATH=%s\nPATH=%s\n' "$NEW" "$LEAN_PATH" "$PATH"
     exit 0
@@ -861,4 +877,153 @@ fn lake_setup_file_without_a_workspace_runs_lake() {
     }
     assert_eq!(calls(&home), 2);
     assert!(!project.join(".lake/zan").exists());
+}
+
+/// A `lean` that writes what the server gets: its arguments, some of its
+/// environment, and the first line on stdin.
+const LEAN_SERVER: &str = r#"for arg in "$@"; do printf 'arg:%s\n' "$arg"; done
+printf 'LAKE=%s\nNEW=%s\nLEAN_PATH=%s\nGONE=%s\n' "$LAKE" "$NEW" "$LEAN_PATH" "${GONE-unset}"
+printf 'LAKE_INVALID_CONFIG=%s\n' "${LAKE_INVALID_CONFIG-unset}"
+read -r line; printf 'stdin:%s\n' "$line"
+exit 5
+"#;
+
+/// Run `lake serve` with `args` after `serve` and `extra` variables, and
+/// write a line on stdin.
+fn serve(
+    home: &Home,
+    project: &Path,
+    lake: &Path,
+    args: &[&str],
+    extra: &[(&str, &str)],
+) -> Output {
+    let mut command = home.command(lake, project, &[lake.parent().unwrap()]);
+    command
+        .arg("serve")
+        .args(args)
+        .env("LAKE_LOG", home.root.join("lake.log"))
+        .env("GONE", "x")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in extra {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"initialize\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+    out
+}
+
+fn serve_project(home: &Home) -> (PathBuf, PathBuf) {
+    let (project, lake) = fake_lake(home);
+    home.program("v4.37.1", "lean", LEAN_SERVER);
+    (project, lake)
+}
+
+fn real_lake(home: &Home) -> String {
+    let lake = home
+        .root
+        .join("cache/toolchains-v1/leanprover--lean4---v4.37.1/bin/lake");
+    lake.to_str().unwrap().to_owned()
+}
+
+#[test]
+fn lake_serve_gives_the_lake_proxy_to_the_server() {
+    let home = Home::new();
+    let (project, lake) = serve_project(&home);
+    let want = format!(
+        "arg:--server\narg:-Dx=1\narg:a b\nLAKE={}\nNEW=new\nLEAN_PATH=/t/lib\nGONE=unset\n\
+         LAKE_INVALID_CONFIG=unset\nstdin:initialize\n",
+        lake.display()
+    );
+    for _ in 0..2 {
+        let out = serve(&home, &project, &lake, &["--", "-Dx=1", "a b"], &[]);
+        assert_eq!(text(&out.stdout), want);
+        assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    }
+    // Lake ran one time, for the environment.
+    assert_eq!(calls(&home), 1);
+    let log = fs::read_to_string(home.root.join("lake.log")).unwrap();
+    assert!(log.starts_with("env "), "{log}");
+
+    let out = serve(&home, &project, &lake, &[], &[]);
+    assert!(text(&out.stdout).starts_with("arg:--server\nLAKE="));
+    assert_eq!(calls(&home), 1);
+}
+
+#[test]
+fn lake_serve_with_a_broken_configuration_runs_lake() {
+    let home = Home::new();
+    let (project, lake) = serve_project(&home);
+    fs::write(project.join("lakefile.toml"), "broken\n").unwrap();
+    let out = serve(&home, &project, &lake, &["--", "-Dx=1"], &[]);
+    assert_eq!(
+        text(&out.stdout),
+        format!(
+            "arg:--server\narg:-Dx=1\nLAKE={}\nNEW=\nLEAN_PATH=\nGONE=x\n\
+             LAKE_INVALID_CONFIG=error: broken configuration\nstdin:initialize\n",
+            real_lake(&home)
+        )
+    );
+    // Only the messages of `lake serve`, not those of `lake env`.
+    assert_eq!(
+        text(&out.stderr),
+        "error: broken configuration\n\
+         warning: package configuration has errors, falling back to plain `lean --server`\n"
+    );
+    assert_eq!(calls(&home), 2);
+    assert!(!project.join(".lake/zan/env-v1.json").exists());
+}
+
+#[test]
+fn lake_serve_with_warnings_is_not_recorded() {
+    let home = Home::new();
+    let (project, lake) = serve_project(&home);
+    for n in 1..=2 {
+        let out = serve(
+            &home,
+            &project,
+            &lake,
+            &[],
+            &[("LAKE_WARN", "old manifest")],
+        );
+        assert_eq!(text(&out.stderr), "warning: old manifest\n");
+        assert_eq!(line(&text(&out.stdout), "LAKE="), lake.to_str().unwrap());
+        assert_eq!(calls(&home), n);
+    }
+}
+
+#[test]
+fn lake_serve_with_server_args_runs_lake() {
+    let home = Home::new();
+    let (project, lake) = serve_project(&home);
+    fs::write(
+        project.join("lakefile.toml"),
+        "name = \"p\"\nmoreGlobalServerArgs = [\"-Dy=2\"]\n",
+    )
+    .unwrap();
+    let out = serve(&home, &project, &lake, &[], &[("SERVER_ARGS", "-Dy=2")]);
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.starts_with("arg:--server\narg:-Dy=2\nLAKE="),
+        "{stdout}"
+    );
+    assert_eq!(line(&stdout, "LAKE="), real_lake(&home));
+    assert_eq!(
+        fs::read_to_string(home.root.join("lake.log")).unwrap(),
+        "serve\n"
+    );
+
+    // An option that zan does not know goes to Lake too.
+    fs::write(project.join("lakefile.toml"), "name = \"p\"\n").unwrap();
+    let out = serve(&home, &project, &lake, &["-R"], &[]);
+    assert_eq!(line(&text(&out.stdout), "LAKE="), real_lake(&home));
+    assert_eq!(calls(&home), 2);
 }
