@@ -123,7 +123,9 @@ pub fn set_override(dirs: &Dirs, key: &str, name: Option<&str>) -> Result<Option
     let mut doc = match read(&path)? {
         Some(doc) => doc,
         None if name.is_none() => return Ok(None),
-        None => OVERRIDES_HEADER
+        // The header is the prefix of the table. As a comment at the end of
+        // an empty document, it would come after the table.
+        None => format!("{OVERRIDES_HEADER}\n[overrides]\n")
             .parse::<DocumentMut>()
             .expect("the header is valid TOML"),
     };

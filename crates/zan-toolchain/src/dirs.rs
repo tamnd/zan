@@ -20,8 +20,8 @@ pub struct Dirs {
 impl Dirs {
     /// Find the directories.
     ///
-    /// `cache_dir` comes from `--cache-dir` or `ZAN_CACHE_DIR`. Without it,
-    /// the store is `%LOCALAPPDATA%\zan\cache` on Windows, and
+    /// `cache_dir` comes from `--cache-dir`. Without it, the store is in
+    /// `ZAN_CACHE_DIR`, else in `%LOCALAPPDATA%\zan\cache` on Windows, and
     /// `$XDG_CACHE_HOME/zan` or `~/.cache/zan` on other systems. The settings
     /// are in `ZAN_CONFIG_DIR`, else in `%APPDATA%\zan\config` on Windows,
     /// and in `$XDG_CONFIG_HOME/zan` or `~/.config/zan` on other systems. The
@@ -38,7 +38,7 @@ impl Dirs {
         } else {
             var("HOME")
         };
-        let cache = match cache_dir {
+        let cache = match cache_dir.or_else(|| var("ZAN_CACHE_DIR")) {
             Some(dir) => dir,
             None if cfg!(windows) => var("LOCALAPPDATA")
                 .map(|d| d.join("zan").join("cache"))
@@ -120,6 +120,12 @@ mod tests {
         assert_eq!(dirs.config, PathBuf::from("/cfg"));
         assert_eq!(dirs.elan_home, None);
         assert_eq!(dirs.toolchains(), PathBuf::from("/x").join("toolchains-v1"));
+
+        let vars = [("ZAN_CONFIG_DIR", "/cfg"), ("ZAN_CACHE_DIR", "/y")];
+        let dirs = Dirs::from_lookup(None, lookup(&vars)).unwrap();
+        assert_eq!(dirs.cache, PathBuf::from("/y"));
+        let dirs = Dirs::from_lookup(Some("/x".into()), lookup(&vars)).unwrap();
+        assert_eq!(dirs.cache, PathBuf::from("/x"));
     }
 
     #[cfg(unix)]
