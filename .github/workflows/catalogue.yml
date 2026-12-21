@@ -1,0 +1,59 @@
+name: Catalogue
+
+# Make the release catalogue again each day. If it changed, open a pull
+# request with the new files.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: catalogue
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  refresh:
+    name: Refresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p zan-dev
+      - name: Make the catalogue
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./target/release/zan-dev catalogue
+      - name: Open a pull request
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet -- crates/zan-catalogue/data; then
+            echo "The catalogue did not change."
+            exit 0
+          fi
+          branch=catalogue/refresh
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$branch"
+          git add crates/zan-catalogue/data
+          git commit -m "Refresh the release catalogue"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$branch"
+          if ! gh pr view "$branch" --json state --jq .state | grep -q OPEN; then
+            gh pr create --head "$branch" --title "Refresh the release catalogue" \
+              --body "The scheduled catalogue job found new or changed releases. Look at the diff of \`catalogue.txt\` before you merge." \
+              --label "area: toolchain"
+          fi

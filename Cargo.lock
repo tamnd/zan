@@ -1740,6 +1740,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zan-catalogue"
+version = "0.0.2"
+dependencies = [
+ "serde_json",
+ "zan-errors",
+ "zan-version",
+]
+
+[[package]]
 name = "zan-cli"
 version = "0.0.2"
 dependencies = [
@@ -1747,6 +1756,17 @@ dependencies = [
  "clap_complete",
  "zan-errors",
  "zan-output",
+]
+
+[[package]]
+name = "zan-dev"
+version = "0.0.2"
+dependencies = [
+ "zan-catalogue",
+ "zan-fetch",
+ "zan-http",
+ "zan-store",
+ "zan-version",
 ]
 
 [[package]]

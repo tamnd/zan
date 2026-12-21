@@ -7,6 +7,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Added
 
 - `zan-store`: the content-addressed store. Objects are in `objects-v1` and their names are BLAKE3 digests, with a `.x` suffix for executable files. Trees use the canonical text form and are in `trees-v1`. `adopt` changes an extracted directory into store objects with hard links, so the data is not copied a second time. `publish` moves a staging directory into place with one rename. `checkout` makes a project tree with the link mode from the `zan-fs` probe. The store refuses a layout version that is newer than the version it knows.
+- `zan-catalogue`: the release catalogue that is in the binary. It lists each `lean4` release and the `lean4-nightly` releases of the last 120 days, with the size and SHA-256 of each archive. The URL of an archive comes from a template for each origin. The catalogue is in a small binary format, and `data/catalogue.txt` is a text copy for review. GitHub has no SHA-256 for releases before v4.20.0, so these archives have no SHA-256 in the catalogue yet.
+- `zan-dev catalogue` makes the catalogue from release.lean-lang.org and the GitHub API. `--unpack` downloads an archive and records its unpacked size, entry count and tree id. `--hash-missing` downloads archives that have no SHA-256 and records the SHA-256 that it computes. This tool is not published.
 
 ## 0.0.2 - 2026-12-21
 

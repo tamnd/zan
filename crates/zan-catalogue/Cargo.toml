@@ -1,0 +1,18 @@
+[package]
+name = "zan-catalogue"
+description = "The toolchain catalogue of zan: the size and SHA-256 of each Lean release asset."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+include = ["src/**", "data/catalogue.bin", "Cargo.toml"]
+
+[dependencies]
+serde_json.workspace = true
+zan-errors.workspace = true
+zan-version.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "zan-dev"
+description = "Development tasks for zan, such as the generator of the toolchain catalogue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+zan-catalogue.workspace = true
+zan-fetch.workspace = true
+zan-http.workspace = true
+zan-store.workspace = true
+zan-version.workspace = true
+
+[lints]
+workspace = true
