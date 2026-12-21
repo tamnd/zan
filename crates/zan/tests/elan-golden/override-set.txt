@@ -1,0 +1,11 @@
+$ elan override set v4.37.1
+exit: 0
+--- stdout
+--- stderr
+info: override toolchain for '$ROOT/proj' set to 'leanprover/lean4:v4.37.1'
+--- settings.toml
+telemetry = false
+version = "12"
+
+[overrides]
+"$ROOT/proj" = "leanprover/lean4:v4.37.1"

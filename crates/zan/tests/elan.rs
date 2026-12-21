@@ -6,6 +6,11 @@
 //! byte. One difference is expected: with `--no-net`, elan cannot read the
 //! newest version of elan, and zan always gives its own version.
 //!
+//! The `.txt` files hold the text commands: `elan show`, `elan toolchain
+//! list`, `elan default` and `elan override`. Each file has the exit code,
+//! stdout, stderr, and elan's `settings.toml` after the command, so the
+//! test compares the bytes that elan writes to the file too.
+//!
 //! To write the golden files again, build elan 4.5.0 and run:
 //!
 //! ```text
@@ -69,12 +74,29 @@ impl Home {
         fs::write(path, text).unwrap();
     }
 
-    /// A directory with an executable `bin/lean`.
+    /// A directory with an executable `bin/lean`. `lean --version` writes
+    /// the name of the directory.
     fn toolchain_at(&self, rel: &str) {
+        let name = Path::new(rel).file_name().unwrap().to_str().unwrap();
+        self.lean_script(rel, &format!("echo \"Lean (version of {name})\"\n"));
+    }
+
+    /// A directory with a `bin/lean` script with the body `body`.
+    fn lean_script(&self, rel: &str, body: &str) {
         let lean = self.path(rel).join("bin/lean");
         fs::create_dir_all(lean.parent().unwrap()).unwrap();
-        fs::write(&lean, "#!/bin/sh\n").unwrap();
+        fs::write(&lean, format!("#!/bin/sh\n{body}")).unwrap();
         fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The toolchain `mytc`, linked into elan's toolchains as `name`.
+    fn linked(&self, name: &str) {
+        self.toolchain_at("mytc");
+        symlink(
+            self.path("mytc"),
+            self.path(&format!("elan/toolchains/{name}")),
+        )
+        .unwrap();
     }
 
     fn elan_toolchains(&self, dirs: &[&str]) {
@@ -249,6 +271,28 @@ const CASES: &[Case] = &[
         env: &[],
     },
     Case {
+        name: "dump-linked-names",
+        setup: |h| {
+            h.linked("mylink");
+            h.elan_toolchains(&[V4_37]);
+            h.elan_settings(Some("mylink"), &[]);
+            h.write("proj/lean-toolchain", "leanprover/lean4:mylink\n");
+        },
+        cwd: "proj",
+        args: DUMP,
+        env: &[],
+    },
+    Case {
+        name: "dump-linked-env",
+        setup: |h| {
+            h.linked("mylink");
+            h.elan_settings(Some("other/fork:mylink"), &[]);
+        },
+        cwd: "",
+        args: DUMP,
+        env: &[("ELAN_TOOLCHAIN", "mylink")],
+    },
+    Case {
         name: "gc-empty",
         setup: |_| {},
         cwd: "",
@@ -280,6 +324,287 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// The settings of elan with more than elan writes: a comment, an unknown
+/// key, the old version and the keys in another order.
+const RICH_SETTINGS: &str = "# my settings\nversion = \"2\"\nextra = 1\n\
+    github_token_source = \"none\"\ntelemetry = true\n\
+    default_toolchain = \"stable\"\n\n[overrides]\n\"$ROOT/proj\" = \"mylink\"\n";
+
+/// The cases of the text commands. The golden file of a case is
+/// `<name>.txt`.
+const TEXT_CASES: &[Case] = &[
+    Case {
+        name: "list-empty",
+        setup: |_| {},
+        cwd: "",
+        args: &["toolchain", "list"],
+        env: &[],
+    },
+    Case {
+        name: "list",
+        setup: |h| {
+            h.elan_toolchains(&[V4_9, V4_10, V4_37, V4_38_RC2, NIGHTLY, FORK]);
+            h.linked("mylink");
+        },
+        cwd: "",
+        args: &["toolchain", "list"],
+        env: &[],
+    },
+    Case {
+        name: "show-empty",
+        setup: |h| h.elan_settings(None, &[]),
+        cwd: "",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "show-one",
+        setup: |h| {
+            h.elan_toolchains(&[V4_37]);
+            h.elan_settings(Some("leanprover/lean4:v4.37.1"), &[]);
+        },
+        cwd: "",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "show-default",
+        setup: |h| {
+            h.elan_toolchains(&[V4_37, V4_38_RC2, NIGHTLY]);
+            h.linked("mylink");
+            h.elan_settings(Some("4.37.1"), &[]);
+        },
+        cwd: "",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "show-override",
+        setup: |h| {
+            h.elan_toolchains(&[V4_37, V4_38_RC2]);
+            h.elan_settings(
+                Some("leanprover/lean4:v4.37.1"),
+                &[("$ROOT/proj", "leanprover/lean4:v4.38.0-rc2")],
+            );
+            fs::create_dir_all(h.path("proj/sub")).unwrap();
+        },
+        cwd: "proj/sub",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "show-toolchain-file",
+        setup: |h| {
+            h.elan_toolchains(&[V4_37, V4_38_RC2]);
+            h.elan_settings(Some("leanprover/lean4:v4.38.0-rc2"), &[]);
+            h.write("proj/lean-toolchain", "leanprover/lean4:v4.37.1\n");
+        },
+        cwd: "proj",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "show-env",
+        setup: |h| {
+            h.elan_toolchains(&[V4_37, V4_38_RC2]);
+            h.elan_settings(None, &[]);
+        },
+        cwd: "",
+        args: &["show"],
+        env: &[("ELAN_TOOLCHAIN", "4.38.0-rc2")],
+    },
+    Case {
+        name: "show-toolchain-dir",
+        setup: |h| {
+            h.elan_toolchains(&[V4_37, V4_38_RC2]);
+            h.elan_settings(None, &[]);
+        },
+        cwd: "elan/toolchains/leanprover--lean4---v4.37.1/bin",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "show-linked",
+        setup: |h| {
+            h.elan_toolchains(&[V4_37]);
+            h.linked("mylink");
+            h.elan_settings(Some("mylink"), &[]);
+            h.write("proj/lean-toolchain", "leanprover/lean4:mylink\n");
+        },
+        cwd: "proj",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "show-missing",
+        setup: |h| {
+            h.elan_toolchains(&[V4_37, V4_38_RC2]);
+            h.elan_settings(Some("leanprover/lean4:v4.99.0"), &[]);
+        },
+        cwd: "",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "show-lean-fails",
+        setup: |h| {
+            h.lean_script(&format!("elan/toolchains/{V4_37}"), "exit 1\n");
+            h.elan_settings(Some("leanprover/lean4:v4.37.1"), &[]);
+        },
+        cwd: "",
+        args: &["show"],
+        env: &[],
+    },
+    Case {
+        name: "default-new",
+        setup: |_| {},
+        cwd: "",
+        args: &["default", "leanprover/lean4:v4.37.1"],
+        env: &[],
+    },
+    Case {
+        name: "default-rewrite",
+        setup: |h| {
+            h.linked("mylink");
+            h.write("elan/settings.toml", RICH_SETTINGS);
+        },
+        cwd: "",
+        args: &["default", "4.37.1"],
+        env: &[],
+    },
+    Case {
+        name: "default-linked",
+        setup: |h| {
+            h.linked("mylink");
+            h.elan_settings(Some("stable"), &[("$ROOT/proj", "leanprover/lean4:v4.9.0")]);
+        },
+        cwd: "",
+        args: &["default", "mylink"],
+        env: &[],
+    },
+    Case {
+        name: "override-set",
+        setup: |h| fs::create_dir_all(h.path("proj")).unwrap(),
+        cwd: "proj",
+        args: &["override", "set", "v4.37.1"],
+        env: &[],
+    },
+    Case {
+        name: "override-add-linked",
+        setup: |h| {
+            h.linked("mylink");
+            h.write("elan/settings.toml", RICH_SETTINGS);
+            fs::create_dir_all(h.path("other")).unwrap();
+        },
+        cwd: "other",
+        args: &["override", "add", "other/fork:mylink"],
+        env: &[],
+    },
+    Case {
+        name: "override-unset",
+        setup: |h| {
+            h.elan_settings(
+                None,
+                &[
+                    ("$ROOT/proj", "leanprover/lean4:v4.9.0"),
+                    ("$ROOT/gone", "mylink"),
+                ],
+            );
+            fs::create_dir_all(h.path("proj")).unwrap();
+        },
+        cwd: "proj",
+        args: &["override", "unset"],
+        env: &[],
+    },
+    Case {
+        name: "override-unset-none",
+        setup: |h| fs::create_dir_all(h.path("proj")).unwrap(),
+        cwd: "proj",
+        args: &["override", "remove"],
+        env: &[],
+    },
+    Case {
+        name: "override-unset-path",
+        setup: |h| {
+            h.elan_settings(None, &[("/nope", "leanprover/lean4:v4.9.0")]);
+        },
+        cwd: "",
+        args: &["override", "unset", "--path", "/nope"],
+        env: &[],
+    },
+    Case {
+        name: "override-unset-nonexistent",
+        setup: |h| {
+            h.elan_settings(
+                None,
+                &[
+                    ("$ROOT/proj", "leanprover/lean4:v4.9.0"),
+                    ("$ROOT/gone", "mylink"),
+                    ("/nope", "leanprover/lean4:v4.37.1"),
+                ],
+            );
+            fs::create_dir_all(h.path("proj")).unwrap();
+        },
+        cwd: "",
+        args: &["override", "unset", "--nonexistent"],
+        env: &[],
+    },
+    Case {
+        name: "override-unset-nonexistent-none",
+        setup: |h| h.elan_settings(None, &[]),
+        cwd: "",
+        args: &["override", "unset", "--nonexistent"],
+        env: &[],
+    },
+    Case {
+        name: "override-list",
+        setup: |h| {
+            h.elan_settings(
+                None,
+                &[
+                    ("$ROOT/proj", "mylink"),
+                    ("$ROOT/gone", "leanprover/lean4:v4.37.1"),
+                ],
+            );
+            fs::create_dir_all(h.path("proj")).unwrap();
+        },
+        cwd: "",
+        args: &["override", "list"],
+        env: &[],
+    },
+    Case {
+        name: "override-list-empty",
+        setup: |_| {},
+        cwd: "",
+        args: &["override", "list"],
+        env: &[],
+    },
+];
+
+/// Run a text case with `program`. The record has the command, the exit
+/// code, stdout, stderr and elan's `settings.toml` after the command, with
+/// `$ROOT`.
+fn run_text_case(case: &Case, program: &Path) -> String {
+    let home = Home::new();
+    (case.setup)(&home);
+    let output = home.run(program, case.cwd, case.args, case.env);
+    let settings = fs::read_to_string(home.path("elan/settings.toml"))
+        .unwrap_or_else(|_| "(no file)\n".to_owned());
+    let mut text = format!("$ elan {}\n", case.args.join(" "));
+    writeln!(text, "exit: {}", output.status.code().unwrap()).unwrap();
+    text.push_str("--- stdout\n");
+    text.push_str(&String::from_utf8(output.stdout).unwrap());
+    text.push_str("--- stderr\n");
+    text.push_str(&String::from_utf8(output.stderr).unwrap());
+    text.push_str("--- settings.toml\n");
+    text.push_str(&settings);
+    home.relative(&text)
+}
+
+fn text_golden_path(case: &Case) -> PathBuf {
+    Path::new(GOLDEN).join(format!("{}.txt", case.name))
+}
+
 /// Run a case with `program` and give its stdout with `$ROOT`.
 fn run_case(case: &Case, program: &Path) -> String {
     let home = Home::new();
@@ -302,6 +627,10 @@ fn write_goldens() {
         let text = run_case(case, Path::new(&elan));
         fs::write(golden_path(case), text).unwrap();
     }
+    for case in TEXT_CASES {
+        let text = run_text_case(case, Path::new(&elan));
+        fs::write(text_golden_path(case), text).unwrap();
+    }
 }
 
 #[test]
@@ -311,6 +640,56 @@ fn output_is_the_output_of_elan() {
         let expected = golden.replace(ELAN_NEWEST, ZAN_NEWEST);
         let actual = run_case(case, Path::new(BIN));
         assert_eq!(actual, expected, "case {}", case.name);
+    }
+}
+
+#[test]
+fn text_output_and_settings_are_the_ones_of_elan() {
+    for case in TEXT_CASES {
+        let expected = fs::read_to_string(text_golden_path(case)).unwrap();
+        let actual = run_text_case(case, Path::new(BIN));
+        assert_eq!(actual, expected, "case {}", case.name);
+    }
+}
+
+#[test]
+fn settings_of_zan_come_first_with_a_warning() {
+    let home = Home::new();
+    home.write("config/zan.toml", "[toolchain]\ndefault = \"v4.9.0\"\n");
+    let output = home.run(Path::new(BIN), "", &["default", "v4.37.1"], &[]);
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.starts_with("info: default toolchain set to 'v4.37.1'\n"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("warning: the default toolchain of zan"),
+        "{stderr}"
+    );
+    let settings = fs::read_to_string(home.path("elan/settings.toml")).unwrap();
+    assert!(
+        settings.starts_with("default_toolchain = \"v4.37.1\"\n"),
+        "{settings}"
+    );
+}
+
+#[test]
+fn bad_names_and_bad_settings_change_nothing() {
+    let home = Home::new();
+    let output = home.run(Path::new(BIN), "", &["default", "./nope"], &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!home.path("elan/settings.toml").exists());
+
+    let bad = "version = \"12\"\n[overrides]\n\"/a\" = \"no/such/name\"\n";
+    home.write("elan/settings.toml", bad);
+    for args in [&["default", "v4.37.1"][..], &["override", "set", "v4.37.1"]] {
+        let output = home.run(Path::new(BIN), "", args, &[]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert_eq!(
+            fs::read_to_string(home.path("elan/settings.toml")).unwrap(),
+            bad
+        );
     }
 }
 
@@ -390,14 +769,8 @@ fn version() {
 fn other_commands_fail_with_a_hint() {
     let home = Home::new();
     let cases: &[(&[&str], &str)] = &[
-        (&["show"], "zan toolchain show"),
-        (&["toolchain", "list"], "zan toolchain list"),
         (&["toolchain", "install", "stable"], "zan toolchain install"),
-        (&["default", "stable"], "zan toolchain default"),
-        (
-            &["override", "set", "stable"],
-            "zan toolchain pin --override",
-        ),
+        (&["toolchain", "link", "x", "/y"], "zan --help"),
         (&["toolchain", "gc"], "elan toolchain gc --json"),
         (
             &["toolchain", "gc", "--json", "--delete"],
@@ -424,6 +797,13 @@ fn bad_usage_exits_with_two() {
         &["dump-state", "--bogus"],
         &["toolchain", "gc", "--bogus"],
         &["which"],
+        &["show", "--bogus"],
+        &["default"],
+        &["toolchain", "list", "--bogus"],
+        &["override"],
+        &["override", "set"],
+        &["override", "unset", "--bogus"],
+        &["override", "unset", "--path"],
     ];
     for args in cases {
         let output = home.run(Path::new(BIN), "", args, &[]);

@@ -1,10 +1,12 @@
-//! The JSON output of elan 4.5.0 that zan's `elan` proxy makes.
+//! The output of elan 4.5.0 that zan's `elan` proxy makes.
 //!
 //! Editors read two JSON documents from elan: `elan dump-state` and
 //! `elan toolchain gc --json`. vscode-lean4 checks them with a schema. This
 //! module makes the same documents from the toolchains and the settings of
 //! zan and elan. The order of the fields and the names of the variants are
-//! the names in elan's `json_dump.rs` and `gc.rs`.
+//! the names in elan's `json_dump.rs` and `gc.rs`. The [`show`] function
+//! makes the text of `elan show`, and [`settings`] reads and writes elan's
+//! `settings.toml`.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -16,7 +18,12 @@ use serde_json::{Map, Value, json};
 use zan_catalogue::Catalogue;
 use zan_version::{Channel, DEFAULT_ORIGIN, ToolchainName};
 
-use crate::{Dirs, Error, InstalledToolchain, Reason, Request, Settings, active, parse};
+use crate::{Dirs, Error, InstalledToolchain, Reason, Request, Settings, active, parse_in};
+
+pub mod settings;
+mod show;
+
+pub use show::{lookup, resolve_name, show, toolchain_list};
 
 /// The version of elan whose behaviour zan copies.
 ///
@@ -114,7 +121,7 @@ impl StateDump {
         let resolve = |name: &ToolchainName| resolve(name, &names, catalogue, no_net);
 
         let default = match settings.default_toolchain() {
-            Some((text, _)) => Some(parse(text, request.cwd)?),
+            Some((text, _)) => Some(parse_in(text, request.cwd, dirs)?),
             None => None,
         };
         let active_override = match active(request, dirs, settings) {
@@ -203,7 +210,7 @@ impl Gc {
         // catalogue.
         for root in known_projects(dirs)? {
             let dir = Path::new(&root);
-            let Some(name) = project_toolchain(dir) else {
+            let Some(name) = project_toolchain(dir, dirs) else {
                 continue;
             };
             let resolved = resolve(&name, &names, catalogue, false);
@@ -215,7 +222,7 @@ impl Gc {
         // The defaults and the environment use the installed toolchains
         // only, as `resolve_toolchain_desc_ext(.., true, true)` in elan.
         let mut cached = |user: &str, text: &str| -> Result<(), Error> {
-            let name = parse(text, request.cwd)?;
+            let name = parse_in(text, request.cwd, dirs)?;
             if let Some(toolchain) = resolve(&name, &names, catalogue, true).cached {
                 used.push((user.to_owned(), toolchain));
             }
@@ -250,7 +257,7 @@ impl Gc {
         // The name that zan uses for an override is used too, so that zan
         // never calls a toolchain unused when zan runs it.
         for (dir, text) in overrides {
-            if let Ok(name) = parse(text, Path::new(dir)) {
+            if let Ok(name) = parse_in(text, Path::new(dir), dirs) {
                 let resolved = resolve(&name, &names, catalogue, false);
                 names_used.extend(resolved.live.ok().into_iter().chain(resolved.cached));
             }
@@ -315,10 +322,10 @@ fn known_projects(dirs: &Dirs) -> Result<Vec<String>, Error> {
 
 /// The toolchain in `dir/lean-toolchain`. elan skips a project whose file
 /// is missing or not valid.
-fn project_toolchain(dir: &Path) -> Option<ToolchainName> {
+fn project_toolchain(dir: &Path, dirs: &Dirs) -> Option<ToolchainName> {
     let text = fs::read_to_string(dir.join("lean-toolchain")).ok()?;
     let line = text.lines().next()?.trim();
-    parse(line, dir).ok()
+    parse_in(line, dir, dirs).ok()
 }
 
 /// Resolve a name as elan's `mk_toolchain_resolution`. `installed` is in

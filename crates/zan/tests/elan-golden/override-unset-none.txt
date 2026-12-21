@@ -1,0 +1,11 @@
+$ elan override remove
+exit: 0
+--- stdout
+--- stderr
+info: no override toolchain for '$ROOT/proj'
+info: you may use `--path <path>` option to remove override toolchain for a specific path
+--- settings.toml
+telemetry = false
+version = "12"
+
+[overrides]

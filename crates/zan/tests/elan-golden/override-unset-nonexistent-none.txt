@@ -1,0 +1,9 @@
+$ elan override unset --nonexistent
+exit: 0
+--- stdout
+--- stderr
+info: no nonexistent paths detected
+--- settings.toml
+version = "12"
+
+[overrides]

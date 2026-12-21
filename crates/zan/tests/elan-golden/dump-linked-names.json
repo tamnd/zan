@@ -1,0 +1,49 @@
+{
+  "elan_version": {
+    "current": "4.5.0",
+    "newest": {
+      "Err": "Cannot fetch latest release tag under `--no-net`"
+    }
+  },
+  "toolchains": {
+    "installed": [
+      {
+        "resolved_name": "leanprover/lean4:v4.37.1",
+        "path": "$ROOT/elan/toolchains/leanprover--lean4---v4.37.1"
+      },
+      {
+        "resolved_name": "mylink",
+        "path": "$ROOT/elan/toolchains/mylink"
+      }
+    ],
+    "default": {
+      "unresolved": {
+        "Local": {
+          "name": "mylink"
+        }
+      },
+      "resolved": {
+        "live": {
+          "Ok": "mylink"
+        },
+        "cached": "mylink"
+      }
+    },
+    "active_override": {
+      "unresolved": {
+        "Local": {
+          "name": "mylink"
+        }
+      },
+      "reason": {
+        "ToolchainFile": "$ROOT/proj/lean-toolchain"
+      }
+    },
+    "resolved_active": {
+      "live": {
+        "Ok": "mylink"
+      },
+      "cached": "mylink"
+    }
+  }
+}

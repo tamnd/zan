@@ -1,0 +1,7 @@
+$ elan toolchain list
+exit: 0
+--- stdout
+no installed toolchains
+--- stderr
+--- settings.toml
+(no file)

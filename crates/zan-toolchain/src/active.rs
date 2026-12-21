@@ -17,7 +17,7 @@ use toml_edit::DocumentMut;
 use zan_version::ToolchainName;
 
 use crate::dirs::has_lean;
-use crate::resolve::parse;
+use crate::resolve::parse_in;
 use crate::settings::{Owner, Settings};
 use crate::{Dirs, Error, Receipt, Source};
 
@@ -136,7 +136,7 @@ pub fn active(
         Ok(Resolution {
             active: Active {
                 text: text.to_owned(),
-                name: parse(text, request.cwd)?,
+                name: parse_in(text, request.cwd, dirs)?,
                 reason,
             },
             walk: Vec::new(),
@@ -196,7 +196,7 @@ fn walk_up(
                 dir: d.to_path_buf(),
                 owner,
             };
-            return named(text, d, reason).map(Some);
+            return named(text, d, dirs, reason).map(Some);
         }
 
         let file = d.join("lean-toolchain");
@@ -204,7 +204,7 @@ fn walk_up(
             let line = read_toolchain_file(&file)?;
             check.toolchain_file = Some(line.clone());
             walk.push(check);
-            let name = parse(&line, d).map_err(|e| Error::ToolchainFile {
+            let name = parse_in(&line, d, dirs).map_err(|e| Error::ToolchainFile {
                 path: file.clone(),
                 line: line.clone(),
                 error: name_error(e),
@@ -222,7 +222,7 @@ fn walk_up(
         {
             check.leanpkg_file = Some(text.clone());
             walk.push(check);
-            return named(&text, d, Reason::LeanpkgFile(file)).map(Some);
+            return named(&text, d, dirs, Reason::LeanpkgFile(file)).map(Some);
         }
 
         let parent = d.parent();
@@ -239,7 +239,13 @@ fn walk_up(
                     .map_or_else(|| zan_version::from_dir_name(dir_name), |r| r.name),
                 Source::Elan | Source::Path => zan_version::from_dir_name(dir_name),
             };
-            return named(&text, d, Reason::InToolchainDirectory(d.to_path_buf())).map(Some);
+            return named(
+                &text,
+                d,
+                dirs,
+                Reason::InToolchainDirectory(d.to_path_buf()),
+            )
+            .map(Some);
         }
         walk.push(check);
         dir = parent;
@@ -247,11 +253,11 @@ fn walk_up(
     Ok(None)
 }
 
-fn named(text: &str, base: &Path, reason: Reason) -> Result<Active, Error> {
+fn named(text: &str, base: &Path, dirs: &Dirs, reason: Reason) -> Result<Active, Error> {
     let text = text.trim();
     Ok(Active {
         text: text.to_owned(),
-        name: parse(text, base)?,
+        name: parse_in(text, base, dirs)?,
         reason,
     })
 }

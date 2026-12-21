@@ -1,0 +1,43 @@
+{
+  "elan_version": {
+    "current": "4.5.0",
+    "newest": {
+      "Err": "Cannot fetch latest release tag under `--no-net`"
+    }
+  },
+  "toolchains": {
+    "installed": [
+      {
+        "resolved_name": "mylink",
+        "path": "$ROOT/elan/toolchains/mylink"
+      }
+    ],
+    "default": {
+      "unresolved": {
+        "Local": {
+          "name": "mylink"
+        }
+      },
+      "resolved": {
+        "live": {
+          "Ok": "mylink"
+        },
+        "cached": "mylink"
+      }
+    },
+    "active_override": {
+      "unresolved": {
+        "Local": {
+          "name": "mylink"
+        }
+      },
+      "reason": "Environment"
+    },
+    "resolved_active": {
+      "live": {
+        "Ok": "mylink"
+      },
+      "cached": "mylink"
+    }
+  }
+}

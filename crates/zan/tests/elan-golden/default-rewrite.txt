@@ -1,0 +1,13 @@
+$ elan default 4.37.1
+exit: 0
+--- stdout
+--- stderr
+info: default toolchain set to '4.37.1'
+--- settings.toml
+default_toolchain = "4.37.1"
+github_token_source = "none"
+telemetry = true
+version = "2"
+
+[overrides]
+"$ROOT/proj" = "mylink"

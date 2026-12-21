@@ -1,0 +1,14 @@
+$ elan override add other/fork:mylink
+exit: 0
+--- stdout
+--- stderr
+info: override toolchain for '$ROOT/other' set to 'mylink'
+--- settings.toml
+default_toolchain = "stable"
+github_token_source = "none"
+telemetry = true
+version = "2"
+
+[overrides]
+"$ROOT/proj" = "mylink"
+"$ROOT/other" = "mylink"

@@ -1,0 +1,10 @@
+$ elan override list
+exit: 0
+--- stdout
+no overrides
+--- stderr
+--- settings.toml
+telemetry = false
+version = "12"
+
+[overrides]
