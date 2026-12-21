@@ -23,8 +23,9 @@
 //! from (Apache-2.0).
 
 mod error;
-mod json;
+pub mod json;
 mod model;
+mod pretty;
 mod version;
 
 pub use error::Error;

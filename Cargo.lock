@@ -1784,16 +1784,32 @@ dependencies = [
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
+ "zan-cache-lake",
  "zan-catalogue",
  "zan-cli",
  "zan-errors",
  "zan-fetch",
  "zan-fs",
  "zan-http",
+ "zan-manifest",
  "zan-output",
  "zan-store",
  "zan-toolchain",
  "zan-version",
+]
+
+[[package]]
+name = "zan-cache-lake"
+version = "0.0.2"
+dependencies = [
+ "tempfile",
+ "toml_edit",
+ "zan-errors",
+ "zan-fs",
+ "zan-hash",
+ "zan-http",
+ "zan-manifest",
+ "zan-store",
 ]
 
 [[package]]

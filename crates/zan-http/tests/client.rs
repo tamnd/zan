@@ -482,3 +482,51 @@ fn bad_cert_file_is_a_setting_error() {
     std::fs::remove_file(&dir).unwrap();
     assert_eq!(e.code(), Code::SettingInvalid);
 }
+
+#[test]
+fn post_sends_the_body_and_headers() {
+    let server = Server::start(|_, req| {
+        if req.method == "POST" && req.body == b"[\"a\"]" {
+            Reply::ok(b"yes")
+        } else {
+            Reply::status(400)
+        }
+    });
+    let body = client()
+        .post(&server.url("/p"), b"[\"a\"]".to_vec())
+        .header(
+            zan_http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )
+        .bytes()
+        .unwrap();
+    assert_eq!(body, b"yes");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].header("content-type"), Some("application/json"));
+    assert_eq!(requests[0].header("content-length"), Some("5"));
+}
+
+#[test]
+fn post_retries_a_transient_status_with_the_same_body() {
+    let server = Server::start(|i, _| {
+        if i == 0 {
+            Reply::status(503)
+        } else {
+            Reply::ok(b"done")
+        }
+    });
+    let body = client()
+        .post(&server.url("/p"), b"abc".to_vec())
+        .bytes()
+        .unwrap();
+    assert_eq!(body, b"done");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.method == "POST" && r.body == b"abc")
+    );
+}

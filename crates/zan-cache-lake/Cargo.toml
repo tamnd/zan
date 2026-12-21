@@ -1,0 +1,24 @@
+[package]
+name = "zan-cache-lake"
+description = "Download build outputs from a Lake cache service (Reservoir or S3) into zan's store and Lake's cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+toml_edit.workspace = true
+zan-errors.workspace = true
+zan-fs.workspace = true
+zan-hash.workspace = true
+zan-http.workspace = true
+zan-manifest.workspace = true
+zan-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

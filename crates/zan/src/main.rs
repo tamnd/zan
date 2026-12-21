@@ -9,6 +9,7 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 mod active;
+mod cache;
 mod elan;
 #[cfg(unix)]
 mod lake;
@@ -19,7 +20,7 @@ mod serve;
 mod setup;
 mod toolchain;
 
-use zan_cli::args::{Command, GlobalArgs, ToolchainCommand};
+use zan_cli::args::{CacheCommand, Command, GlobalArgs, ToolchainCommand};
 use zan_cli::{OverrideError, Personality};
 use zan_errors::{Diagnostic, Exit};
 use zan_output::{Environment, Event, Mode, Painter, Printer, Style};
@@ -112,6 +113,11 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             };
             out.finish(active::pin(&args, &cli.global, &out))
         }
+        // The Lake protocol only. The Mathlib protocol and the choice
+        // between the two come in a later change.
+        Command::Cache(CacheCommand::Get(args)) if args.lake => {
+            out.finish(cache::get(&args, &cli.global, &out))
+        }
         command => out.error(
             &format!(
                 "`zan {}` is not available in zan {VERSION}. See {PLAN_URL} for the plan",
@@ -180,6 +186,27 @@ impl Output {
                 diagnostic.exit_status().into()
             }
         }
+    }
+
+    /// Write a warning to stderr, or a `warning` event in JSON mode.
+    /// Silent mode writes nothing.
+    fn warn(&self, message: &str) {
+        match self.mode() {
+            Mode::Json => {
+                self.event(&Event::new("warning", self.elapsed_ms()).field("message", message));
+            }
+            Mode::Silent => {}
+            _ => {
+                let label = self.painter.paint(Style::Warning, "warning");
+                let text = self.painter.paint_code_spans(message);
+                let _ = writeln!(io::stderr().lock(), "{label}: {text}");
+            }
+        }
+    }
+
+    /// Write a note to stderr, except in quiet, silent and JSON modes.
+    fn note(&self, message: &str) {
+        self.summary(&format!("note: {message}"));
     }
 
     fn error(&self, message: &str, exit: Exit) -> ExitCode {

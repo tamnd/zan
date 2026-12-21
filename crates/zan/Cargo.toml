@@ -15,12 +15,14 @@ path = "src/main.rs"
 [dependencies]
 blake3.workspace = true
 serde_json.workspace = true
+zan-cache-lake.workspace = true
 zan-catalogue.workspace = true
 zan-cli.workspace = true
 zan-errors.workspace = true
 zan-fetch.workspace = true
 zan-fs.workspace = true
 zan-http.workspace = true
+zan-manifest.workspace = true
 zan-output.workspace = true
 zan-store.workspace = true
 zan-toolchain.workspace = true
