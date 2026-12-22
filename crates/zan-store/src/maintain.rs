@@ -430,7 +430,7 @@ impl Store {
             // The delete makes these objects young again.
             young.restarted.extend(inodes.intersection(&links));
             if !options.dry_run {
-                match remove_tree(path) {
+                match remove_tree_once(path) {
                     Ok(()) => {}
                     // The next prune removes the rest.
                     Err(e) if busy_in_trash(&e) => continue,
@@ -1033,7 +1033,29 @@ fn remove_read_only(path: &Path) -> Result<(), Error> {
 /// If zan may not remove an entry even after it made the entries
 /// writable, for example because the parent of `path` is read-only, the
 /// result is the first "permission denied" error.
+///
+/// On Windows the other process can still have an entry open while it
+/// deletes it. Until it closes the entry, each stat, open or delete of it
+/// fails (see [`busy_in_trash`]). zan then tries again for about
+/// [`zan_fs::BUSY_WAIT`].
 pub fn remove_tree(path: &Path) -> io::Result<()> {
+    let mut wait = Duration::from_millis(10);
+    let mut waited = Duration::ZERO;
+    loop {
+        match remove_tree_once(path) {
+            Err(e) if busy_in_trash(&e) && waited < zan_fs::BUSY_WAIT => {
+                std::thread::sleep(wait);
+                waited += wait;
+                wait = (wait * 2).min(Duration::from_millis(500));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Like [`remove_tree`], but with no wait for an entry that another
+/// process has open on Windows.
+fn remove_tree_once(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

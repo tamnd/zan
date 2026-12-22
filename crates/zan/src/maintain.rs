@@ -409,11 +409,19 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             .field("toolchains", removed)
             .field("bytes", bytes),
     );
+    report_done(out, removed, &pruned, bytes);
+    report_kept(out, global, &pruned, "zan gc", false);
+    Ok(())
+}
+
+/// The last line of a real `zan gc`: what it removed and the bytes it
+/// freed, or that it found nothing to remove.
+fn report_done(out: &Output, removed: u64, pruned: &Pruned, bytes: u64) {
     let mut parts = Vec::new();
     if removed > 0 {
         parts.push(format::count(removed, "toolchain", "toolchains"));
     }
-    parts.extend(pruned_parts(&pruned));
+    parts.extend(pruned_parts(pruned));
     if parts.is_empty() {
         out.summary(&format!("Nothing to remove ({})", elapsed(out)));
     } else {
@@ -424,8 +432,6 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             elapsed(out)
         ));
     }
-    report_kept(out, global, &pruned, "zan gc", false);
-    Ok(())
 }
 
 /// The bytes that the removal of each toolchain frees: the disk bytes of
@@ -709,7 +715,7 @@ fn report_kept(out: &Output, global: &GlobalArgs, pruned: &Pruned, command: &str
 fn young_line(pruned: &Pruned, command: &str, dry_run: bool) -> Option<String> {
     let until = pruned.young_until?;
     let hours = zan_store::GRACE.as_secs() / 3600;
-    let age = if zan_store::GRACE.as_secs() % 3600 == 0 {
+    let age = if zan_store::GRACE.as_secs().is_multiple_of(3600) {
         format::count(hours, "hour", "hours")
     } else {
         format::count(zan_store::GRACE.as_secs().div_ceil(60), "minute", "minutes")

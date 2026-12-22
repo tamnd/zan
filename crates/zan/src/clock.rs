@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) fn minute_after(time: SystemTime) -> String {
     let since = time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
     let mut secs = since.as_secs();
-    if secs % 60 != 0 || since.subsec_nanos() != 0 {
+    if !secs.is_multiple_of(60) || since.subsec_nanos() != 0 {
         secs = secs - secs % 60 + 60;
     }
     match local(secs) {
@@ -21,6 +21,10 @@ pub(crate) fn minute_after(time: SystemTime) -> String {
 /// The local hour and minute of a time in seconds after the Unix epoch.
 #[cfg(unix)]
 fn local(secs: u64) -> Option<(u32, u32)> {
+    #[allow(
+        deprecated,
+        reason = "musl marks the name `time_t` as deprecated, but `localtime_r` takes this type"
+    )]
     let time = libc::time_t::try_from(secs).ok()?;
     #[allow(unsafe_code, reason = "libc has no safe wrapper for localtime_r")]
     // SAFETY: `tm` is plain data, so all zeros is a valid value, and
