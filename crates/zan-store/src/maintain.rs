@@ -5,6 +5,13 @@
 //! that two of them never run at the same time. Because writers do not
 //! wait, prune keeps each object and tree that is newer than a grace
 //! period: an install that started before the prune keeps its data.
+//!
+//! Prune reads the age of an object from its status time (ctime). Each new
+//! hard link and each removal of a hard link sets the ctime to now. So zan
+//! never deletes the files of a removed toolchain before the prune that
+//! frees their objects. [`Store::release`] moves the directory into a trash
+//! entry of `tmp/`, and the prune counts the hard links in the trash as
+//! gone. Only a writer can then make an object young.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -61,10 +68,12 @@ pub struct StoreLock {
 pub struct PruneOptions {
     /// The trees to keep. Each object of these trees stays.
     pub roots: Vec<TreeId>,
-    /// Trees whose copies outside `objects-v1` the caller will remove, for
-    /// example the trees of toolchains that garbage collection removes. In a
-    /// dry run, the hard links of these copies do not keep an object.
-    pub released: Vec<TreeId>,
+    /// Directories that the caller will release, for example the
+    /// toolchains that garbage collection removes. Their hard links do not
+    /// keep an object. Use this in a dry run: in a real run, the caller
+    /// first moves the directories into the trash with [`Store::release`],
+    /// and prune counts the trash itself.
+    pub released: Vec<PathBuf>,
     /// Keep objects and trees whose status changed less than this time ago.
     pub grace: Duration,
     /// Remove `tmp/` entries that changed more than this time ago.
@@ -100,9 +109,11 @@ pub struct Pruned {
     pub trees: u64,
     /// The disk bytes of these trees.
     pub tree_bytes: u64,
-    /// The number of old entries of `tmp/`.
+    /// The number of entries of `tmp/`: the old entries and the trash
+    /// entries.
     pub tmp: u64,
-    /// The disk bytes of these entries.
+    /// The disk bytes of the old entries. The bytes of the trash entries
+    /// are in `released_bytes`.
     pub tmp_bytes: u64,
     /// The old bucket versions.
     pub buckets: Vec<String>,
@@ -114,12 +125,22 @@ pub struct Pruned {
     /// Objects and trees that no root uses, but that are newer than the
     /// grace period. Prune keeps them.
     pub young: u64,
+    /// The disk bytes of the trash entries and of the released directories
+    /// that are not objects: the directories, and the files that no object
+    /// shares.
+    pub released_bytes: u64,
+    /// The objects that prune removed, with their disk bytes.
+    pub removed: HashMap<(ObjectId, bool), u64>,
 }
 
 impl Pruned {
     /// The sum of the disk bytes.
     pub fn bytes(&self) -> u64 {
-        self.object_bytes + self.tree_bytes + self.tmp_bytes + self.bucket_bytes
+        self.object_bytes
+            + self.tree_bytes
+            + self.tmp_bytes
+            + self.bucket_bytes
+            + self.released_bytes
     }
 }
 
@@ -169,7 +190,9 @@ impl Store {
     ///   and when it gets a new hard link. Other objects go.
     /// - A tree stays if it is a root or if it is young.
     /// - An entry of `tmp/` goes if nobody touched it for `tmp_age`. A
-    ///   trash entry of an earlier run always goes.
+    ///   trash entry always goes, and its hard links do not keep an object.
+    ///   A trash entry that appears during the prune stays for the next
+    ///   prune.
     /// - An old version of a bucket goes, for example `objects-v0`. A newer
     ///   or unknown bucket stays, because a newer zan can use the store.
     ///
@@ -215,17 +238,15 @@ impl Store {
             dead_trees.push((path, disk_bytes(&meta)));
         }
 
-        let mut released: HashMap<(ObjectId, bool), u64> = HashMap::new();
-        if options.dry_run {
-            for id in &options.released {
-                if let Ok(tree) = self.tree(id) {
-                    for entry in tree.entries() {
-                        if let Node::File { object, exec } = entry.node {
-                            *released.entry((object, exec)).or_default() += 1;
-                        }
-                    }
-                }
-            }
+        // The hard links that go away with this prune.
+        let mut released = Released::default();
+        let trash: Vec<PathBuf> = entries(self.tmp())?
+            .into_iter()
+            .filter(|(_, name)| name.starts_with(TRASH))
+            .map(|(path, _)| path)
+            .collect();
+        for path in trash.iter().chain(&options.released) {
+            released.scan(path)?;
         }
 
         // Objects.
@@ -245,8 +266,7 @@ impl Store {
                 if !meta.is_file() {
                     continue;
                 }
-                let gone = released.get(&(id, exec)).copied().unwrap_or(0);
-                if links(&meta).saturating_sub(gone) > 1 {
+                if links(&meta).saturating_sub(released.links(&meta)) > 1 {
                     pruned.linked += 1;
                     continue;
                 }
@@ -259,6 +279,7 @@ impl Store {
                 }
                 pruned.objects += 1;
                 pruned.object_bytes += disk_bytes(&meta);
+                pruned.removed.insert((id, exec), disk_bytes(&meta));
             }
         }
 
@@ -270,22 +291,31 @@ impl Store {
             pruned.tree_bytes += bytes;
         }
 
+        pruned.released_bytes = released.bytes();
+        for path in &trash {
+            pruned.tmp += 1;
+            if !options.dry_run {
+                remove_tree(path).map_err(Error::io("remove", path))?;
+            }
+        }
         self.prune_tmp(options, &mut pruned)?;
         self.prune_buckets(options, &mut pruned)?;
         pruned.buckets.sort();
         Ok(pruned)
     }
 
-    /// Remove the old entries of `tmp/` and all trash entries.
+    /// Remove the old entries of `tmp/` that are not trash.
     fn prune_tmp(&self, options: &PruneOptions, pruned: &mut Pruned) -> Result<(), Error> {
         let tmp_cutoff = options
             .now
             .checked_sub(options.tmp_age)
             .unwrap_or(SystemTime::UNIX_EPOCH);
         for (path, name) in entries(self.tmp())? {
+            if name.starts_with(TRASH) {
+                continue;
+            }
             let Some(meta) = stat(&path)? else { continue };
-            let old = touched(&meta) <= tmp_cutoff;
-            if !old && !name.starts_with(TRASH) {
+            if touched(&meta) > tmp_cutoff {
                 continue;
             }
             pruned.tmp += 1;
@@ -295,6 +325,57 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Release a directory, for example a toolchain that zan removes.
+    ///
+    /// zan moves the directory into a new trash entry of `tmp/` with one
+    /// rename, so it is gone at once. Then zan deletes each file that has no
+    /// other hard link, because no object shares it. The other files stay in
+    /// the trash until the next prune. A delete of such a file would make
+    /// its object young (see [`Store::prune`]), and the prune would keep the
+    /// object for the grace period. The prune counts the hard links in the
+    /// trash as gone, frees the objects, and deletes the trash.
+    ///
+    /// If no file has another hard link, the trash entry goes at once. The
+    /// result is the disk bytes that zan freed now, or `None` if `path`
+    /// does not exist. On systems other than Unix zan cannot count hard
+    /// links, and it deletes all files at once. There a delete does not
+    /// change the time that prune reads.
+    pub fn release(&self, path: &Path) -> Result<Option<u64>, Error> {
+        fs::create_dir_all(self.tmp()).map_err(Error::io("create directory", self.tmp()))?;
+        let trash = self.tmp().join(crate::store::unique(TRASH));
+        match fs::rename(path, &trash) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io("rename", path)(e)),
+        }
+        if let Some(parent) = path.parent() {
+            zan_fs::sync_dir(parent)?;
+        }
+        let mut freed = 0;
+        let mut dir_bytes = 0;
+        let mut kept = false;
+        let mut stack = vec![trash.clone()];
+        while let Some(path) = stack.pop() {
+            let Some(meta) = stat(&path)? else { continue };
+            if meta.is_dir() {
+                dir_bytes += disk_bytes(&meta);
+                stack.extend(entries(&path)?.into_iter().map(|(p, _)| p));
+            } else if links(&meta) <= 1 {
+                remove_read_only(&path)?;
+                freed += disk_bytes(&meta);
+            } else {
+                kept = true;
+            }
+        }
+        // With no hard links left, the prune has nothing to count, and the
+        // empty directories go now.
+        if !kept {
+            remove_tree(&trash).map_err(Error::io("remove", &trash))?;
+            freed += dir_bytes;
+        }
+        Ok(Some(freed))
     }
 
     /// Remove the old versions of the known buckets, for example `objects-v0`.
@@ -390,6 +471,89 @@ impl Store {
         let dir = staging.keep();
         remove_tree(&dir).map_err(Error::io("remove", &dir))
     }
+}
+
+/// The disk bytes under `path` that are not objects: the directories, the
+/// symlinks, and the files with no hard link outside `path`. A release of
+/// `path` and the next prune free these bytes and the objects that nothing
+/// else uses. A missing path gives 0.
+pub fn own_bytes(path: &Path) -> Result<u64, Error> {
+    let mut released = Released::default();
+    released.scan(path)?;
+    Ok(released.bytes())
+}
+
+/// The hard links in the trash entries and in the released directories.
+#[derive(Debug, Default)]
+struct Released {
+    /// For each inode with more than one link: the links in these
+    /// directories, the links in all, and the disk bytes.
+    inodes: HashMap<(u64, u64), (u64, u64, u64)>,
+    /// The disk bytes of the directories, the symlinks and the files that
+    /// have one link.
+    own_bytes: u64,
+}
+
+impl Released {
+    /// Count the entries under `path`. Symlinks are not followed.
+    fn scan(&mut self, path: &Path) -> Result<(), Error> {
+        let mut stack = vec![path.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let Some(meta) = stat(&path)? else { continue };
+            if meta.is_dir() {
+                self.own_bytes += disk_bytes(&meta);
+                stack.extend(entries(&path)?.into_iter().map(|(p, _)| p));
+                continue;
+            }
+            match inode(&meta) {
+                Some(key) if links(&meta) > 1 => {
+                    let entry =
+                        self.inodes
+                            .entry(key)
+                            .or_insert((0, links(&meta), disk_bytes(&meta)));
+                    entry.0 += 1;
+                }
+                _ => self.own_bytes += disk_bytes(&meta),
+            }
+        }
+        Ok(())
+    }
+
+    /// The links of a file that are in these directories.
+    fn links(&self, meta: &fs::Metadata) -> u64 {
+        inode(meta)
+            .and_then(|key| self.inodes.get(&key))
+            .map_or(0, |entry| entry.0)
+    }
+
+    /// The bytes that the removal of these directories frees, apart from
+    /// the objects: the own bytes, and each inode whose links are all here.
+    fn bytes(&self) -> u64 {
+        self.own_bytes
+            + self
+                .inodes
+                .values()
+                .filter(|(here, all, _)| here >= all)
+                .map(|(_, _, bytes)| bytes)
+                .sum::<u64>()
+    }
+}
+
+/// The device and inode numbers of a file. Other systems than Unix give
+/// `None`.
+#[cfg(unix)]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "the same signature as on other systems"
+)]
+fn inode(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn inode(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 /// Add the file objects of a tree to the set.

@@ -235,6 +235,11 @@ codes! {
     UnmanagedToolchain = ("0512", Warning, "An unmanaged toolchain is in use"),
     /// On Windows, old files were in use during a tree swap.
     FilesInUse = ("0513", Warning, "Old files were in use during a tree swap"),
+    /// A linked toolchain of elan points to a directory that is missing or
+    /// has no `bin/lean`.
+    LinkTargetMissing = ("0514", Error, "The target of a linked toolchain is missing"),
+    /// An elan link points to a toolchain of zan, so zan does not remove it.
+    ToolchainLinked = ("0515", Error, "An elan link points to the toolchain"),
 
     /// `setup-file`: imports need a build, and the editor asked for no builds.
     SetupNeedsBuild = ("0601", Error, "The imports need a build, and the editor asked for no builds"),

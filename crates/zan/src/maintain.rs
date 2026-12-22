@@ -18,7 +18,7 @@ use zan_cli::args::{GcArgs, GlobalArgs};
 use zan_errors::{Code, Diagnostic};
 use zan_output::path::display_path;
 use zan_output::{Event, Mode, format};
-use zan_store::{ObjectId, PruneOptions, Pruned, Store, StoreLock, TreeId};
+use zan_store::{ObjectId, PruneOptions, Pruned, Store, StoreLock, Tree, TreeId};
 use zan_toolchain::{Candidate, Decision, Dirs, GcRequest, Owner, Plan, RootKind, Settings};
 
 use crate::Output;
@@ -159,7 +159,13 @@ pub(crate) fn clean(
 
 /// `zan cache prune`: remove the data that no toolchain uses. With `--ci`,
 /// also remove the toolchains and the data that zan can download again.
-pub(crate) fn prune(ci: bool, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+/// With `--dry-run`, only show what zan would remove.
+pub(crate) fn prune(
+    ci: bool,
+    dry_run: bool,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
     let Some((store, lock)) = open_and_lock(&cx, out)? else {
         return Ok(());
@@ -167,40 +173,66 @@ pub(crate) fn prune(ci: bool, global: &GlobalArgs, out: &Output) -> Result<(), D
     let mut toolchains = 0;
     let mut cleared = 0;
     let mut cleared_bytes = 0;
+    let mut freed_now = 0;
+    let mut released = Vec::new();
     if ci {
         for toolchain in zan_toolchain::installed(&cx.dirs).map_err(|e| e.to_diagnostic())? {
             if toolchain.source != zan_toolchain::Source::Zan {
                 continue;
             }
-            if zan_toolchain::remove(&store, &lock, &toolchain.path)
+            if dry_run {
+                toolchains += 1;
+                released.push(toolchain.path);
+                continue;
+            }
+            match zan_toolchain::remove(&store, &lock, &toolchain.path)
                 .map_err(|e| e.to_diagnostic())?
             {
-                toolchains += 1;
-            } else {
-                out.summary(&format!(
+                Some(bytes) => {
+                    toolchains += 1;
+                    freed_now += bytes;
+                }
+                None => out.summary(&format!(
                     "Kept {}, because another zan process uses it",
                     toolchain.name
-                ));
+                )),
             }
         }
         for bucket in CI_BUCKETS {
-            let done = store
-                .clear_bucket(&lock, bucket)
-                .map_err(|e| e.to_diagnostic())?;
-            cleared += done.entries;
-            cleared_bytes += done.bytes;
+            let (entries, bytes) = if dry_run {
+                bucket_size(&store, bucket)?
+            } else {
+                let done = store
+                    .clear_bucket(&lock, bucket)
+                    .map_err(|e| e.to_diagnostic())?;
+                (done.entries, done.bytes)
+            };
+            cleared += entries;
+            cleared_bytes += bytes;
         }
     }
-    zan_toolchain::remove_stale_stamps(&cx.dirs, &lock).map_err(|e| e.to_diagnostic())?;
-    let roots = installed_trees(&cx.dirs)?;
+    if !dry_run {
+        zan_toolchain::remove_stale_stamps(&cx.dirs, &lock).map_err(|e| e.to_diagnostic())?;
+    }
+    let roots = if dry_run && ci {
+        Vec::new()
+    } else {
+        installed_trees(&cx.dirs)?
+    };
+    let mut options = PruneOptions::new(roots);
+    options.released = released;
+    options.dry_run = dry_run;
     let pruned = store
-        .prune(&lock, &PruneOptions::new(roots))
+        .prune(&lock, &options)
         .map_err(|e| e.to_diagnostic())?;
+    let bytes = pruned.bytes() + freed_now + cleared_bytes;
     out.event(
         &pruned_event("cache.pruned", out, &pruned)
+            .field("dry_run", dry_run)
             .field("toolchains", toolchains)
             .field("entries", cleared)
-            .field("entry_bytes", cleared_bytes),
+            .field("entry_bytes", cleared_bytes)
+            .field("bytes", bytes),
     );
     let mut parts = Vec::new();
     if toolchains > 0 {
@@ -216,19 +248,51 @@ pub(crate) fn prune(ci: bool, global: &GlobalArgs, out: &Output) -> Result<(), D
     parts.extend(pruned_parts(&pruned));
     if parts.is_empty() {
         out.summary(&format!("Nothing to remove ({})", elapsed(out)));
+    } else if dry_run {
+        out.summary(&format!(
+            "Would remove {} ({})",
+            join(&parts),
+            format::bytes(bytes)
+        ));
     } else {
         out.summary(&format!(
             "Removed {} ({}) in {}",
             join(&parts),
-            format::bytes(pruned.bytes() + cleared_bytes),
+            format::bytes(bytes),
             elapsed(out)
         ));
     }
     Ok(())
 }
 
+/// The entries of a bucket that `zan cache prune --ci` would remove, and
+/// their disk bytes. The lock files stay, so they do not count.
+fn bucket_size(store: &Store, bucket: &str) -> Result<(u64, u64), Diagnostic> {
+    let dir = store.root().join(bucket);
+    let Ok(list) = fs::read_dir(&dir) else {
+        return Ok((0, 0));
+    };
+    let mut entries = 0;
+    let mut bytes = 0;
+    for entry in list.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "lock") {
+            continue;
+        }
+        entries += 1;
+        bytes += zan_store::disk_usage(&path)
+            .map_err(|e| e.to_diagnostic())?
+            .bytes;
+    }
+    Ok((entries, bytes))
+}
+
 /// `zan gc`: remove the toolchains that no root names and that nobody used
 /// in the last days, then the data that no toolchain uses.
+///
+/// zan first releases the toolchains into the trash and then prunes, so the
+/// prune frees their objects in the same run. A dry run counts the same
+/// objects, so it shows the bytes that a real run frees.
 pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
     let Some((store, lock)) = open_and_lock(&cx, out)? else {
@@ -248,28 +312,55 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
     };
     let plan = zan_toolchain::plan(&cx.dirs, &settings, cx.catalogue(), &request)
         .map_err(|e| e.to_diagnostic())?;
-    let freed = freed_bytes(&store, &plan);
+    // Read the trees and the bytes of the files that are not objects
+    // before the removal.
+    let trees: Vec<Option<Tree>> = plan
+        .removals()
+        .map(|c| c.receipt.as_ref().and_then(|r| store.tree(&r.tree).ok()))
+        .collect();
+    let own = plan
+        .removals()
+        .map(|c| zan_store::own_bytes(&c.path))
+        .collect::<Result<Vec<u64>, _>>()
+        .map_err(|e| e.to_diagnostic())?;
 
     if args.dry_run {
-        let mut options = PruneOptions::new(trees(plan.kept()));
-        options.released = trees(plan.removals());
+        let mut options = PruneOptions::new(receipt_trees(plan.kept()));
+        options.released = plan.removals().map(|c| c.path.clone()).collect();
         options.dry_run = true;
         let pruned = store
             .prune(&lock, &options)
             .map_err(|e| e.to_diagnostic())?;
+        let freed = freed_bytes(&trees, &pruned, &own);
         report_plan(&cx, out, &plan, &freed, keep_days, &pruned);
         return Ok(());
     }
 
+    let mut now = Vec::new();
+    for candidate in plan.removals() {
+        now.push(
+            zan_toolchain::remove(&store, &lock, &candidate.path).map_err(|e| e.to_diagnostic())?,
+        );
+    }
+    zan_toolchain::remove_stale_stamps(&cx.dirs, &lock).map_err(|e| e.to_diagnostic())?;
+    let roots = installed_trees(&cx.dirs)?;
+    let pruned = store
+        .prune(&lock, &PruneOptions::new(roots))
+        .map_err(|e| e.to_diagnostic())?;
+    let own: Vec<u64> = own
+        .iter()
+        .zip(&now)
+        .map(|(own, done)| if done.is_some() { *own } else { 0 })
+        .collect();
+    let freed = freed_bytes(&trees, &pruned, &own);
+
     let mut removed = 0;
-    for (candidate, bytes) in plan.removals().zip(&freed.each) {
-        let done =
-            zan_toolchain::remove(&store, &lock, &candidate.path).map_err(|e| e.to_diagnostic())?;
+    for ((candidate, done), bytes) in plan.removals().zip(&now).zip(&freed.each) {
         out.event(
             &toolchain_event(&cx, out, candidate, keep_days, Some(*bytes))
-                .field("action", if done { "removed" } else { "busy" }),
+                .field("action", if done.is_some() { "removed" } else { "busy" }),
         );
-        if done {
+        if done.is_some() {
             removed += 1;
             out.summary(&format!("Removed {}", candidate.name));
         } else {
@@ -279,12 +370,12 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             ));
         }
     }
-    zan_toolchain::remove_stale_stamps(&cx.dirs, &lock).map_err(|e| e.to_diagnostic())?;
-    let roots = installed_trees(&cx.dirs)?;
-    let pruned = store
-        .prune(&lock, &PruneOptions::new(roots))
-        .map_err(|e| e.to_diagnostic())?;
-    out.event(&pruned_event("gc.done", out, &pruned).field("toolchains", removed));
+    let bytes = pruned.bytes() + now.iter().flatten().sum::<u64>();
+    out.event(
+        &pruned_event("gc.done", out, &pruned)
+            .field("toolchains", removed)
+            .field("bytes", bytes),
+    );
     let mut parts = Vec::new();
     if removed > 0 {
         parts.push(format::count(removed, "toolchain", "toolchains"));
@@ -296,7 +387,7 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
         out.summary(&format!(
             "Removed {}, freed {} in {}",
             join(&parts),
-            format::bytes(pruned.bytes()),
+            format::bytes(bytes),
             elapsed(out)
         ));
     }
@@ -304,41 +395,61 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
 }
 
 /// The bytes that the removal of each toolchain frees: the disk bytes of
-/// its objects that no kept toolchain uses. An object that two removed
+/// its objects that the prune removed, and the bytes of its other files
+/// (`own`, see [`zan_store::own_bytes`]). An object that two removed
 /// toolchains use counts for the first one.
 #[derive(Debug, Default)]
-pub(crate) struct Freed {
+struct Freed {
     /// The bytes of each removal, in the order of [`Plan::removals`].
-    pub(crate) each: Vec<u64>,
+    each: Vec<u64>,
     /// The number of these objects.
     objects: u64,
 }
 
-pub(crate) fn freed_bytes(store: &Store, plan: &Plan) -> Freed {
+/// Estimate the bytes that `zan gc` frees for `plan`, without a lock
+/// and without a prune. `zan doctor` uses this. The estimate counts
+/// each object of a removed toolchain once, if no kept toolchain uses
+/// it.
+pub(crate) fn estimate_freed(store: &Store, plan: &Plan) -> u64 {
     let mut seen: HashSet<(ObjectId, bool)> = HashSet::new();
-    for id in trees(plan.kept()) {
+    for id in receipt_trees(plan.kept()) {
         if let Ok(tree) = store.tree(&id) {
             seen.extend(tree.objects());
         }
     }
-    let mut freed = Freed::default();
+    let mut bytes = 0;
     for candidate in plan.removals() {
         let tree = candidate
             .receipt
             .as_ref()
             .and_then(|r| store.tree(&r.tree).ok());
         let Some(tree) = tree else {
-            freed
-                .each
-                .push(candidate.receipt.as_ref().map_or(0, |r| r.bytes));
+            bytes += candidate.receipt.as_ref().map_or(0, |r| r.bytes);
             continue;
         };
-        let mut bytes = 0;
         for (id, exec) in tree.objects() {
             if seen.insert((id, exec))
                 && let Ok(meta) = fs::symlink_metadata(store.object_path(&id, exec))
             {
                 bytes += zan_store::disk_bytes(&meta);
+            }
+        }
+        bytes += zan_store::own_bytes(&candidate.path).unwrap_or(0);
+    }
+    bytes
+}
+
+/// Split the bytes that the prune freed over the removed toolchains.
+fn freed_bytes(trees: &[Option<Tree>], pruned: &Pruned, own: &[u64]) -> Freed {
+    let mut seen: HashSet<(ObjectId, bool)> = HashSet::new();
+    let mut freed = Freed::default();
+    for (tree, own) in trees.iter().zip(own) {
+        let mut bytes = *own;
+        for key in tree.iter().flat_map(Tree::objects) {
+            if seen.insert(key)
+                && let Some(object_bytes) = pruned.removed.get(&key)
+            {
+                bytes += object_bytes;
                 freed.objects += 1;
             }
         }
@@ -426,7 +537,7 @@ fn report_plan(
     if !plan.external.is_empty() {
         let names: Vec<&str> = plan.external.iter().map(|t| t.name.as_str()).collect();
         lines.push(format!(
-            "External (elan, never removed by zan): {}. `elan toolchain gc --delete` removes these.",
+            "External (elan, never removed by zan): {}",
             names.join(", ")
         ));
     }
@@ -487,6 +598,7 @@ fn user(cx: &Context, kind: &RootKind) -> String {
             owner: Owner::Elan,
         } => format!("the elan override for {}", show(cx, dir)),
         RootKind::Project(dir) => show(cx, dir),
+        RootKind::Link(link) => format!("the elan link {}", show(cx, link)),
     }
 }
 
@@ -566,7 +678,7 @@ fn join(parts: &[String]) -> String {
 }
 
 /// The trees of the toolchains in a list.
-fn trees<'a>(candidates: impl Iterator<Item = &'a Candidate>) -> Vec<TreeId> {
+fn receipt_trees<'a>(candidates: impl Iterator<Item = &'a Candidate>) -> Vec<TreeId> {
     candidates
         .filter_map(|c| c.receipt.as_ref().map(|r| r.tree))
         .collect()

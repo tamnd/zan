@@ -205,7 +205,8 @@ impl Gc {
     ///
     /// The roots are the projects in elan's `known-projects`, the defaults
     /// of zan and elan, `ZAN_TOOLCHAIN` and `ELAN_TOOLCHAIN`, and the
-    /// overrides of elan and zan. A linked toolchain is never unused.
+    /// overrides of elan and zan. A linked toolchain is never unused, and
+    /// neither is a toolchain of zan that a link points to.
     ///
     /// When zan is `offline`, a project with a channel uses the newest
     /// installed toolchain of the channel, as in elan with no network.
@@ -285,6 +286,14 @@ impl Gc {
             if let Ok(name) = parse_in(text, Path::new(dir), dirs) {
                 let resolved = resolve(&name, &names, catalogue, net);
                 names_used.extend(resolved.live.ok().into_iter().chain(resolved.cached));
+            }
+        }
+
+        // A link of elan into the store of zan uses its target, so that
+        // a gc never breaks the link.
+        for link in crate::elan_links(dirs) {
+            if let Some(dir) = crate::link::store_dir(dirs, &link) {
+                names_used.insert(zan_version::from_dir_name(&dir));
             }
         }
 

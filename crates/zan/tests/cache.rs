@@ -205,6 +205,22 @@ fn prune_removes_trash_and_keeps_toolchains() {
     assert!(young.exists());
     assert!(toolchain.join("bin/lean").is_file());
 
+    // A dry run counts the toolchains and removes nothing.
+    let out = home.run(&["--json", "cache", "prune", "--ci", "--dry-run"]);
+    let plan = events_of(&out).last().unwrap().clone();
+    assert_eq!(plan["type"], "cache.pruned");
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["toolchains"], 1);
+    assert!(plan["bytes"].as_u64().unwrap() > 0);
+    assert!(toolchain.join("bin/lean").is_file());
+    let out = home.run(&["cache", "prune", "--ci", "--dry-run"]);
+    assert!(
+        stderr(&out).starts_with("Would remove 1 toolchain"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(toolchain.join("bin/lean").is_file());
+
     let out = home.run(&["cache", "prune", "--ci"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stderr(&out).contains("1 toolchain"), "{}", stderr(&out));

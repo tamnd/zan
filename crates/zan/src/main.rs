@@ -105,8 +105,8 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Cache(CacheCommand::Clean { packages }) => {
             out.finish(maintain::clean(&packages, &cli.global, &out))
         }
-        Command::Cache(CacheCommand::Prune { ci }) => {
-            out.finish(maintain::prune(ci, &cli.global, &out))
+        Command::Cache(CacheCommand::Prune { ci, dry_run }) => {
+            out.finish(maintain::prune(ci, dry_run, &cli.global, &out))
         }
         Command::Gc(args) => out.finish(maintain::gc(&args, &cli.global, &out)),
         Command::Zan(SelfCommand::Update { version, dry_run }) => out.finish(selfcmd::update(

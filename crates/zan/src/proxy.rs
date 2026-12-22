@@ -362,7 +362,7 @@ pub(crate) fn install(
     found: &Found,
 ) -> Result<PathBuf, Diagnostic> {
     let ToolchainName::Remote(remote) = &found.name else {
-        return Err(zan_toolchain::Error::NotRelease(found.name.to_string()).to_diagnostic());
+        return Err(zan_toolchain::not_found(&cx.dirs, &found.name).to_diagnostic());
     };
     let note = painter().paint(Style::Hint, "note");
     let _ = writeln!(

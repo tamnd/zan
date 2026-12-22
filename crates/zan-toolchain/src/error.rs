@@ -61,6 +61,27 @@ pub enum Error {
     /// The toolchain is not installed, and zan is offline, so it cannot
     /// install it or resolve its channel.
     Offline(String),
+    /// A linked toolchain of elan points to a directory that is missing or
+    /// has no `bin/lean`.
+    BrokenLink {
+        /// The name of the link.
+        name: String,
+        /// The link in the toolchains of elan.
+        link: PathBuf,
+        /// The target of the link.
+        target: PathBuf,
+        /// Whether the target exists. It has no `bin/lean` then.
+        exists: bool,
+        /// The release, if the target was a toolchain of zan.
+        release: Option<String>,
+    },
+    /// Links of elan point to the toolchain, so zan does not remove it.
+    Linked {
+        /// The canonical toolchain name.
+        name: String,
+        /// The links in the toolchains of elan.
+        links: Vec<PathBuf>,
+    },
     /// No setting names a toolchain for the directory.
     NoToolchain,
     /// A `lean-toolchain` file is empty or has a name that is not valid.
@@ -137,6 +158,8 @@ impl Error {
             }
             Error::Setting { .. } => Code::SettingInvalid,
             Error::Offline(_) => Code::OfflineMissing,
+            Error::BrokenLink { .. } => Code::LinkTargetMissing,
+            Error::Linked { .. } => Code::ToolchainLinked,
             Error::NoProject(_) => Code::NoProject,
             Error::NoPlatformBuild { .. } => Code::NoPlatformBuild,
             Error::NoChecksum { .. } => Code::ChecksumMismatch,
@@ -178,6 +201,27 @@ impl Error {
                 .hint(format!("Run `elan toolchain uninstall {name}`")),
             Error::NotInstalled { elan: None, .. } => {
                 diagnostic.hint("Run `zan toolchain list` to see the installed toolchains")
+            }
+            Error::BrokenLink {
+                link,
+                release: Some(release),
+                ..
+            } => diagnostic.hint(format!(
+                "Run `zan toolchain install {release}` to install the target again, or remove the link `{}`",
+                link.display()
+            )),
+            Error::BrokenLink { link, .. } => diagnostic.hint(format!(
+                "Build the toolchain at the target again, or remove the link `{}`",
+                link.display()
+            )),
+            Error::Linked { links, .. } => {
+                let names: Vec<String> = links
+                    .iter()
+                    .map(|l| format!("`{}`", l.display()))
+                    .collect();
+                diagnostic
+                    .cause("the toolchain would stop working through these links")
+                    .hint(format!("Remove the links first: {}", names.join(", ")))
             }
             Error::NoToolchain => diagnostic
                 .cause("no `+toolchain` argument, `ZAN_TOOLCHAIN`, `ELAN_TOOLCHAIN`, override, `lean-toolchain` file or default names a toolchain")
@@ -241,6 +285,37 @@ impl fmt::Display for Error {
             Error::NotInstalled { name, .. } => write!(f, "zan did not install `{name}`"),
             Error::Offline(name) => {
                 write!(f, "toolchain {name} is not installed and --offline is set")
+            }
+            Error::BrokenLink {
+                name,
+                target,
+                exists,
+                ..
+            } => {
+                if *exists {
+                    write!(
+                        f,
+                        "the linked toolchain `{name}` points to `{}`, which has no `bin/lean`",
+                        target.display()
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the linked toolchain `{name}` points to `{}`, which does not exist",
+                        target.display()
+                    )
+                }
+            }
+            Error::Linked { name, links } => {
+                if links.len() == 1 {
+                    write!(f, "an elan link points to `{name}`, so zan keeps it")
+                } else {
+                    write!(
+                        f,
+                        "{} elan links point to `{name}`, so zan keeps it",
+                        links.len()
+                    )
+                }
             }
             Error::NoToolchain => f.write_str("no toolchain is set for this directory"),
             Error::ToolchainFile { path, line, .. } if line.is_empty() => {
