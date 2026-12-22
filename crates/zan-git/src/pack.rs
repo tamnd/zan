@@ -1,0 +1,486 @@
+//! The pack of each revision, in `git-v1/<id>/zan-packs/`.
+//!
+//! A package checkout gets the pack of its revision as a hard link, or as
+//! a copy when a link is not possible. The package then has all the
+//! objects that it needs, and it does not need the store.
+
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use zan_fs::{LinkMode, LockFile};
+
+use crate::error::Error;
+use crate::repo::{GitStore, Repo, unique};
+use crate::rev::Rev;
+
+/// The directory of the packs in a store repository.
+pub const PACKS: &str = "zan-packs";
+
+/// The number of threads of `git pack-objects`. zan checks out many
+/// packages at the same time, so each pack gets only a few.
+pub const PACK_THREADS: u32 = 2;
+
+/// The start of an index file of version 2.
+const IDX_HEADER: [u8; 8] = [0xff, b't', b'O', b'c', 0, 0, 0, 2];
+
+/// The size of the fan-out table of an index file.
+const FANOUT: usize = 256 * 4;
+
+/// The three files of the pack of one revision.
+#[derive(Debug)]
+pub(crate) struct RevPack {
+    /// `<rev>.pack`.
+    pack: PathBuf,
+    /// `<rev>.idx`.
+    idx: PathBuf,
+    /// `<rev>.tags`: lines `<id> refs/tags/<name>`, as in `packed-refs`.
+    tags: PathBuf,
+    /// The checksum at the end of the pack, in hex. git names a pack
+    /// `pack-<checksum>.pack`.
+    name: String,
+}
+
+/// What [`GitStore::remove_unused_packs`] removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemovedPacks {
+    /// The number of packs.
+    pub packs: u64,
+    /// The disk bytes of the removed files.
+    pub bytes: u64,
+}
+
+impl Repo<'_> {
+    /// The pack of `rev` in the store, if it is complete. The check is
+    /// cheap: the three files exist, and the checksum at the end of the
+    /// pack is the one that the index names. The caller holds the lock.
+    pub(crate) fn rev_pack(&self, rev: &Rev) -> Option<RevPack> {
+        let (pack, idx, tags) = self.pack_paths(rev);
+        if !tags.is_file() {
+            return None;
+        }
+        let name = pack_name(&pack, &idx, rev.as_str().len() / 2).ok()??;
+        Some(RevPack {
+            pack,
+            idx,
+            tags,
+            name,
+        })
+    }
+
+    fn pack_paths(&self, rev: &Rev) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = self.path().join(PACKS);
+        (
+            dir.join(format!("{rev}.pack")),
+            dir.join(format!("{rev}.idx")),
+            dir.join(format!("{rev}.tags")),
+        )
+    }
+
+    /// Makes the pack of `rev`: all objects of the commit, all commits of
+    /// its history, and the tags that point into these with their tag
+    /// objects. The store must have the objects of the commit, for example
+    /// after a checkout of it. The caller holds the lock.
+    ///
+    /// The tags are the tags that the store had when zan made the pack. A
+    /// tag that upstream adds or moves later is not in the pack. A tag
+    /// whose object is not in the pack is left out, so each tag in a
+    /// package points to an object that the package has.
+    ///
+    /// zan makes the files in `tmp/`, syncs them, makes them read-only
+    /// and renames them into place: the tags, the pack, then the index. A
+    /// crash leaves no index or an index that does not match the pack, and
+    /// [`Repo::rev_pack`] does not take that as a pack.
+    pub(crate) fn build_pack(&self, rev: &Rev) -> Result<RevPack, Error> {
+        let staging = self
+            .store()
+            .tmp_dir()
+            .join(format!("git-{}-pack-{}", self.id(), unique()));
+        fs::create_dir_all(&staging).map_err(Error::io("create directory", &staging))?;
+        let result = self.build_pack_in(rev, &staging);
+        let _ = zan_store::remove_tree(&staging);
+        result
+    }
+
+    fn build_pack_in(&self, rev: &Rev, staging: &Path) -> Result<RevPack, Error> {
+        let git = self.store().git();
+        // The objects of the commit, with their paths, which help git find
+        // deltas. Then all commits of the history, with no trees.
+        let mut list = Vec::new();
+        for args in [
+            &["rev-list", "--objects", "--no-walk", rev.as_str()][..],
+            &["rev-list", rev.as_str()][..],
+        ] {
+            let mut cmd = git.local();
+            cmd.arg("--git-dir").arg(self.path()).args(args);
+            list.extend(git.run(cmd, "rev-list", None)?.stdout);
+        }
+        let list_file = staging.join("objects");
+        fs::write(&list_file, &list).map_err(Error::io("write", &list_file))?;
+        let input = File::open(&list_file).map_err(Error::io("open", &list_file))?;
+        let mut cmd = git.local();
+        cmd.arg("-c")
+            .arg(format!("pack.threads={PACK_THREADS}"))
+            .args(["-c", "pack.writeReverseIndex=false", "--git-dir"])
+            .arg(self.path())
+            .args(["pack-objects", "-q", "--delta-base-offset", "--include-tag"])
+            .arg(staging.join("p"));
+        let out = git.run_with_stdin(cmd, "pack-objects", None, Stdio::from(input))?;
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Git {
+                op: "pack-objects",
+                url: None,
+                status: Some(0),
+                stderr: format!("git pack-objects gave `{name}` and not the name of a pack"),
+            });
+        }
+        let new_pack = staging.join(format!("p-{name}.pack"));
+        let new_idx = staging.join(format!("p-{name}.idx"));
+        let new_tags = staging.join("tags");
+        let idx_bytes = fs::read(&new_idx).map_err(Error::io("read", &new_idx))?;
+        let tags = self.tags_in(&idx_bytes, rev.as_str().len() / 2)?;
+        fs::write(&new_tags, tags).map_err(Error::io("write", &new_tags))?;
+
+        let (pack, idx, tag_file) = self.pack_paths(rev);
+        let dir = self.path().join(PACKS);
+        fs::create_dir_all(&dir).map_err(Error::io("create directory", &dir))?;
+        // The index goes first, so no old pack looks complete while zan
+        // replaces it.
+        for old in [&idx, &pack, &tag_file] {
+            zan_store::remove_tree(old).map_err(Error::io("remove", old))?;
+        }
+        for (from, to) in [(&new_tags, &tag_file), (&new_pack, &pack), (&new_idx, &idx)] {
+            sync_read_only(from)?;
+            fs::rename(from, to).map_err(Error::io("rename", from))?;
+        }
+        zan_fs::sync_dir(&dir)?;
+        Ok(RevPack {
+            pack,
+            idx,
+            tags: tag_file,
+            name,
+        })
+    }
+
+    /// The lines of `packed-refs` for the tags of the store whose object is
+    /// in the pack with the index `idx`, sorted by name.
+    fn tags_in(&self, idx: &[u8], hash_len: usize) -> Result<String, Error> {
+        let git = self.store().git();
+        let mut cmd = git.local();
+        cmd.arg("--git-dir").arg(self.path()).args([
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/tags",
+        ]);
+        let out = git.run(cmd, "for-each-ref", None)?.stdout;
+        let text = String::from_utf8_lossy(&out);
+        let mut lines: Vec<(&str, &str)> = text
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(id, name)| {
+                name.starts_with("refs/tags/")
+                    && !name.contains(char::is_control)
+                    && decode_hex(id).is_some_and(|id| id.len() == hash_len && idx_has(idx, &id))
+            })
+            .collect();
+        lines.sort_by(|a, b| a.1.cmp(b.1));
+        let mut tags = String::new();
+        for (id, name) in lines {
+            let _ = writeln!(tags, "{id} {name}");
+        }
+        Ok(tags)
+    }
+
+    /// Puts the pack into the `.git` of a new checkout: the pack and the
+    /// index with [`zan_fs::link_or_copy`], a `.promisor` file, and the
+    /// tags in `packed-refs`. The `.promisor` file tells git that the
+    /// remote has the objects that the pack does not have, for example the
+    /// files of older commits. Gives the mode of the pack.
+    pub(crate) fn place_pack(&self, pack: &RevPack, git_dir: &Path) -> Result<LinkMode, Error> {
+        let dir = git_dir.join("objects/pack");
+        let base = dir.join(format!("pack-{}", pack.name));
+        let first = self.store().link_mode();
+        let mode = zan_fs::link_or_copy(first, &pack.pack, &base.with_extension("pack"))?;
+        zan_fs::link_or_copy(first, &pack.idx, &base.with_extension("idx"))?;
+        let promisor = base.with_extension("promisor");
+        fs::write(&promisor, "").map_err(Error::io("write", &promisor))?;
+        let tags = fs::read(&pack.tags).map_err(Error::io("read", &pack.tags))?;
+        if !tags.is_empty() {
+            let refs = git_dir.join("packed-refs");
+            fs::write(&refs, tags).map_err(Error::io("write", &refs))?;
+        }
+        Ok(mode)
+    }
+}
+
+impl GitStore {
+    /// Removes each pack in `git-v1/*/zan-packs/` that no package links.
+    /// A package with a copy of the pack does not need it either, so the
+    /// removal never breaks a package. The next checkout of the revision
+    /// makes the pack again.
+    ///
+    /// On Unix a pack is unused when its link count is 1. Other systems
+    /// give no link count, and there zan removes all packs. zan takes the
+    /// lock of each repository, so a checkout that runs at the same time
+    /// keeps its pack.
+    pub fn remove_unused_packs(&self) -> Result<RemovedPacks, Error> {
+        let mut removed = RemovedPacks::default();
+        let iter = match fs::read_dir(self.dir()) {
+            Ok(iter) => iter,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
+            Err(e) => return Err(Error::io("read directory", self.dir())(e)),
+        };
+        for entry in iter.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let _lock: LockFile = self.lock_repo(&name)?;
+            remove_unused_in(&entry.path().join(PACKS), &mut removed)?;
+        }
+        Ok(removed)
+    }
+}
+
+/// Removes the unused packs in `dir`, and the files of packs that a crash
+/// left incomplete.
+fn remove_unused_in(dir: &Path, removed: &mut RemovedPacks) -> Result<(), Error> {
+    let iter = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read directory", dir)(e)),
+    };
+    let mut stems: Vec<String> = iter
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let (stem, ext) = name.rsplit_once('.')?;
+            matches!(ext, "pack" | "idx" | "tags").then(|| stem.to_owned())
+        })
+        .collect();
+    stems.sort();
+    stems.dedup();
+    for stem in stems {
+        let files = ["idx", "pack", "tags"].map(|ext| dir.join(format!("{stem}.{ext}")));
+        let metas = files.each_ref().map(|f| fs::symlink_metadata(f).ok());
+        let used = metas.iter().flatten().any(|m| links(m) > 1);
+        let complete = metas.iter().all(Option::is_some);
+        if used && complete {
+            continue;
+        }
+        for (file, meta) in files.iter().zip(&metas) {
+            zan_store::remove_tree(file).map_err(Error::io("remove", file))?;
+            removed.bytes += meta.as_ref().map_or(0, zan_store::disk_bytes);
+        }
+        if complete {
+            removed.packs += 1;
+        }
+    }
+    Ok(())
+}
+
+/// The number of hard links. Other systems than Unix give 1.
+#[cfg(unix)]
+fn links(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(meta)
+}
+
+#[cfg(not(unix))]
+fn links(_meta: &fs::Metadata) -> u64 {
+    1
+}
+
+/// Syncs a new file to the disk and makes it read-only, so that no
+/// process writes to a pack that projects share through hard links.
+fn sync_read_only(path: &Path) -> Result<(), Error> {
+    // git makes its packs read-only, and a sync on Windows needs write
+    // access. The file is new and only this process uses it.
+    let mut perms = fs::metadata(path)
+        .map_err(Error::io("read the metadata of", path))?
+        .permissions();
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "the file is new and only this process uses it"
+    )]
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms.clone())
+        .map_err(Error::io("change the permissions of", path))?;
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(Error::io("open", path))?;
+    file.sync_all().map_err(Error::io("sync", path))?;
+    #[cfg(unix)]
+    {
+        perms = std::os::unix::fs::PermissionsExt::from_mode(0o444);
+    }
+    #[cfg(not(unix))]
+    perms.set_readonly(true);
+    file.set_permissions(perms)
+        .map_err(Error::io("change the permissions of", path))
+}
+
+/// The checksum at the end of the pack, in hex, if the pack and the
+/// index look complete and belong together. A missing file gives `None`.
+///
+/// An index of version 2 ends with the checksum of its pack and then its
+/// own checksum.
+fn pack_name(pack: &Path, idx: &Path, hash_len: usize) -> io::Result<Option<String>> {
+    let (Some(pack_end), Some(idx_end)) = (
+        read_ends(pack, 4, 12 + hash_len, hash_len)?,
+        read_ends(
+            idx,
+            IDX_HEADER.len(),
+            IDX_HEADER.len() + FANOUT + 2 * hash_len,
+            2 * hash_len,
+        )?,
+    ) else {
+        return Ok(None);
+    };
+    let ((pack_head, pack_sum), (idx_head, idx_sums)) = (pack_end, idx_end);
+    if pack_head != b"PACK" || idx_head != IDX_HEADER || idx_sums[..hash_len] != pack_sum[..] {
+        return Ok(None);
+    }
+    Ok(Some(encode_hex(&pack_sum)))
+}
+
+/// The first `head` and the last `tail` bytes of a file of at least `min`
+/// bytes. A missing or shorter file gives `None`.
+fn read_ends(
+    path: &Path,
+    head: usize,
+    min: usize,
+    tail: usize,
+) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    if len < min as u64 {
+        return Ok(None);
+    }
+    let mut start = vec![0; head];
+    file.read_exact(&mut start)?;
+    let mut end = vec![0; tail];
+    file.seek(SeekFrom::End(-i64::try_from(tail).unwrap_or(i64::MAX)))?;
+    file.read_exact(&mut end)?;
+    Ok(Some((start, end)))
+}
+
+/// Whether the index of version 2 `idx` names the object `id`. The names
+/// come after the fan-out table, sorted.
+fn idx_has(idx: &[u8], id: &[u8]) -> bool {
+    let Some(&first) = id.first() else {
+        return false;
+    };
+    let count = |i: usize| -> Option<usize> {
+        let at = IDX_HEADER.len() + i * 4;
+        let bytes: [u8; 4] = idx.get(at..at + 4)?.try_into().ok()?;
+        usize::try_from(u32::from_be_bytes(bytes)).ok()
+    };
+    let lo = if first == 0 {
+        Some(0)
+    } else {
+        count(usize::from(first) - 1)
+    };
+    let (Some(lo), Some(hi)) = (lo, count(usize::from(first))) else {
+        return false;
+    };
+    let names = IDX_HEADER.len() + FANOUT;
+    let Some(slice) = idx.get(names + lo * id.len()..names + hi * id.len()) else {
+        return false;
+    };
+    let ids: Vec<&[u8]> = slice.chunks_exact(id.len()).collect();
+    ids.binary_search(&id).is_ok()
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(text, "{b:02x}");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An index of version 2 with the sorted names `ids` and no offsets.
+    fn index(ids: &[[u8; 20]]) -> Vec<u8> {
+        let mut out = IDX_HEADER.to_vec();
+        for b in 0..=255_u8 {
+            let n = ids.iter().filter(|id| id[0] <= b).count();
+            out.extend(u32::try_from(n).unwrap().to_be_bytes());
+        }
+        for id in ids {
+            out.extend(id);
+        }
+        out
+    }
+
+    #[test]
+    fn finds_names_in_an_index() {
+        let mut ids = [[0_u8; 20], [0x10; 20], [0x10; 20], [0xff; 20]];
+        ids[2][19] = 0x11;
+        let idx = index(&ids);
+        for id in &ids {
+            assert!(idx_has(&idx, id));
+        }
+        let mut other = [0x10_u8; 20];
+        other[19] = 0x05;
+        assert!(!idx_has(&idx, &other));
+        assert!(!idx_has(&idx, &[0x80; 20]));
+        assert!(!idx_has(&idx[..100], &[0xff; 20]));
+        assert!(!idx_has(&idx, &[]));
+    }
+
+    #[test]
+    fn hex_goes_both_ways() {
+        let bytes = decode_hex("00ff10Ab").unwrap();
+        assert_eq!(bytes, [0, 0xff, 0x10, 0xab]);
+        assert_eq!(encode_hex(&bytes), "00ff10ab");
+        assert_eq!(decode_hex("abc"), None);
+        assert_eq!(decode_hex("zz"), None);
+    }
+
+    #[test]
+    fn a_pack_and_an_index_must_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pack, idx) = (dir.path().join("p.pack"), dir.path().join("p.idx"));
+        let sum = [7_u8; 20];
+        let mut pack_bytes = b"PACK\0\0\0\x02\0\0\0\0".to_vec();
+        pack_bytes.extend(sum);
+        let mut idx_bytes = index(&[]);
+        idx_bytes.extend(sum);
+        idx_bytes.extend([9_u8; 20]);
+        assert_eq!(pack_name(&pack, &idx, 20).unwrap(), None);
+        fs::write(&pack, &pack_bytes).unwrap();
+        assert_eq!(pack_name(&pack, &idx, 20).unwrap(), None);
+        fs::write(&idx, &idx_bytes).unwrap();
+        assert_eq!(pack_name(&pack, &idx, 20).unwrap(), Some("07".repeat(20)));
+        // A pack from another run.
+        pack_bytes.pop();
+        pack_bytes.push(8);
+        fs::write(&pack, &pack_bytes).unwrap();
+        assert_eq!(pack_name(&pack, &idx, 20).unwrap(), None);
+        // A short pack.
+        fs::write(&pack, b"PACK").unwrap();
+        assert_eq!(pack_name(&pack, &idx, 20).unwrap(), None);
+    }
+}

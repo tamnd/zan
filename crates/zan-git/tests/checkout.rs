@@ -6,7 +6,8 @@ use std::fs;
 use std::path::Path;
 
 use common::{Fixture, files, names_with_prefix};
-use zan_git::{BUCKET, Error, GitStore, GitVersion, Verdict};
+use zan_fs::LinkMode;
+use zan_git::{BUCKET, Error, GitStore, GitVersion, PACKS, Rev, Verdict};
 
 /// The checks that a user or Lake runs in a package.
 fn assert_like_a_clone(fx: &Fixture, pkg: &Path, clone: &Path) {
@@ -20,7 +21,51 @@ fn assert_like_a_clone(fx: &Fixture, pkg: &Path, clone: &Path) {
     assert_eq!(fx.git(pkg, &["remote", "get-url", "origin"]).trim(), fx.url);
     let log = ["log", "-p", "-3", "--format=%H %s"];
     assert_eq!(fx.git(pkg, &log), fx.git(clone, &log));
+    for describe in [&["describe"][..], &["describe", "--tags"]] {
+        assert_eq!(fx.result(pkg, describe), fx.result(clone, describe));
+    }
+    assert_eq!(
+        fx.git(pkg, &["tag", "--merged", "HEAD"]),
+        fx.git(clone, &["tag", "--merged", "HEAD"])
+    );
     fx.git(pkg, &["fsck", "--no-progress"]);
+}
+
+/// The checks that work offline, in a package with no store, as in a
+/// partial clone by Lake: the files, `git status`, the log and the tags.
+fn assert_works_alone(fx: &Fixture, pkg: &Path, rev: &Rev) {
+    assert!(!pkg.join(".git/objects/info/alternates").exists());
+    assert_eq!(fx.git(pkg, &["status", "--porcelain"]), "");
+    fx.git(pkg, &["diff", "--exit-code", "HEAD"]);
+    assert_eq!(fx.git(pkg, &["rev-parse", "HEAD"]).trim(), rev.as_str());
+    let log = fx.git(pkg, &["log", "--format=%H"]);
+    assert_eq!(log.lines().next(), Some(rev.as_str()));
+    fx.git(pkg, &["fsck", "--no-progress"]);
+    fx.git(pkg, &["fsck", "--no-progress", "--connectivity-only"]);
+}
+
+/// The pack of `rev` in the store.
+fn store_pack(repos: &GitStore, fx: &Fixture, rev: &Rev) -> std::path::PathBuf {
+    let repo = repos.open(&fx.remote()).unwrap();
+    repo.path().join(PACKS).join(format!("{rev}.pack"))
+}
+
+/// The pack of a package. A package has one pack until git fetches more
+/// objects into it, for example for `git log -p`.
+fn package_pack(pkg: &Path) -> std::path::PathBuf {
+    let dir = pkg.join(".git/objects/pack");
+    let packs = names_with_prefix(&dir, "pack-");
+    let packs: Vec<&String> = packs
+        .iter()
+        .filter(|n| Path::new(n).extension().is_some_and(|e| e == "pack"))
+        .collect();
+    assert_eq!(packs.len(), 1, "{packs:?}");
+    dir.join(packs[0])
+}
+
+#[cfg(unix)]
+fn inode(path: &Path) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap())
 }
 
 #[test]
@@ -31,12 +76,13 @@ fn a_checkout_matches_a_clone() {
     let [c0, c1, c2] = [&fx.revs[0], &fx.revs[1], &fx.revs[2]];
     let pkg = fx.path("project/.lake/packages/dep");
     fx.checkout(&repos, c2, &pkg);
+    let pack = package_pack(&pkg);
     let clone = fx.path("clone");
     fx.lake_clone(c2, &clone);
     assert_like_a_clone(&fx, &pkg, &clone);
 
-    // The store has one repository, with the URL, and the package uses
-    // its objects.
+    // The store has one repository, with the URL, and the package has a
+    // hard link to its pack of c2.
     let repo = repos.open(&fx.remote()).unwrap();
     assert_eq!(
         repo.path(),
@@ -45,14 +91,22 @@ fn a_checkout_matches_a_clone() {
     let config = fs::read_to_string(repo.path().join("config")).unwrap();
     assert!(config.contains(&format!("url = \"{}\"", fx.remote().normalized())));
     assert!(!config.contains("[remote \"origin\"]\n\turl"), "{config}");
-    let alternates = fs::read_to_string(pkg.join(".git/objects/info/alternates")).unwrap();
+    assert!(!pkg.join(".git/objects/info/alternates").exists());
     assert_eq!(
-        fs::canonicalize(alternates.trim()).unwrap(),
-        fs::canonicalize(repo.objects()).unwrap()
+        fs::read(&pack).unwrap(),
+        fs::read(store_pack(&repos, &fx, c2)).unwrap()
+    );
+    #[cfg(unix)]
+    assert_eq!(inode(&pack), inode(&store_pack(&repos, &fx, c2)));
+    assert!(fs::metadata(&pack).unwrap().permissions().readonly());
+    assert!(pack.with_extension("promisor").exists());
+    assert_eq!(
+        fs::read_to_string(pkg.join(".git/info/exclude")).unwrap(),
+        "/.lake/\n"
     );
     assert!(repo.has(c2));
     assert!(!repo.has(c1));
-    assert_eq!(repos.verify(&pkg, c2, &fx.url).unwrap(), Verdict::Ok);
+    assert_eq!(zan_git::verify(&pkg, c2, &fx.url).unwrap(), Verdict::Ok);
 
     // Another commit, as `git checkout` in the package. git fetches what
     // the store does not have.
@@ -463,4 +517,207 @@ fn kill_helper() {
         repo.checkout(&revs[i % 3], &dir, &url, &remote).unwrap();
         i += 1;
     }
+}
+
+/// A package keeps working with no store and no upstream, and it has the
+/// tags of its history and no other tags.
+#[test]
+fn a_package_works_with_no_store_and_no_upstream() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let c2 = &fx.revs[2];
+    let pkg = fx.path("project/.lake/packages/dep");
+    fx.checkout(&repos, c2, &pkg);
+    let clone = fx.path("clone");
+    fx.lake_clone(c2, &clone);
+
+    zan_store::remove_tree(store.root()).unwrap();
+    fx.go_offline();
+    assert_works_alone(&fx, &pkg, c2);
+    assert_eq!(files(&pkg), files(&clone));
+    assert_eq!(fx.git(&pkg, &["tag"]), "v0\nv1\nv1-again\n");
+    for describe in [&["describe"][..], &["describe", "--tags"]] {
+        assert_eq!(fx.result(&pkg, describe), fx.result(&clone, describe));
+    }
+    assert_eq!(zan_git::verify(&pkg, c2, &fx.url).unwrap(), Verdict::Ok);
+}
+
+/// The tags of a pack are the tags that the store had when zan made it.
+/// A new commit fetches the tags again.
+#[test]
+fn a_pack_keeps_the_tags_of_its_time() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let c2 = &fx.revs[2];
+    fx.checkout(&repos, c2, &fx.path("a/dep"));
+    let up = fx.path("up");
+    let bare = fx.bare.to_string_lossy().into_owned();
+    fx.git(&up, &["tag", "-a", "-m", "v2", "v2", c2.as_str()]);
+    fx.git(&up, &["push", "-q", &bare, "v2"]);
+
+    fx.checkout(&repos, c2, &fx.path("b/dep"));
+    assert_eq!(fx.git(&fx.path("b/dep"), &["tag"]), "v0\nv1\nv1-again\n");
+    let c3 = fx.add_commit(&["rm", "-q", "text.txt"]);
+    fx.checkout(&repos, &c3, &fx.path("c/dep"));
+    assert_eq!(
+        fx.git(&fx.path("c/dep"), &["tag"]),
+        "v0\nv1\nv1-again\nv2\n"
+    );
+    assert_eq!(
+        fx.git(&fx.path("c/dep"), &["describe"]).trim(),
+        format!("v2-1-g{}", &c3.as_str()[..7])
+    );
+    fx.git(&fx.path("c/dep"), &["fsck", "--no-progress"]);
+}
+
+/// A failed fetch of the tags does not stop the checkout.
+#[test]
+fn a_failed_fetch_of_the_tags_is_not_an_error() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    assert!(repo.fetch(&fx.revs[0], &remote).unwrap());
+    // A directory where git wants to write the tag `v1`.
+    let tags = repo.path().join("refs/tags");
+    let _ = fs::remove_file(tags.join("v1"));
+    let _ = fs::remove_file(repo.path().join("packed-refs"));
+    fs::create_dir_all(tags.join("v1")).unwrap();
+    fs::write(tags.join("v1/x"), format!("{}\n", fx.revs[0])).unwrap();
+    let c3 = fx.add_commit(&["rm", "-q", "text.txt"]);
+    let pkg = fx.path("p/dep");
+    repo.checkout(&c3, &pkg, &fx.url, &remote).unwrap();
+    assert_eq!(fx.git(&pkg, &["status", "--porcelain"]), "");
+    fx.git(&pkg, &["fsck", "--no-progress"]);
+    assert!(!fx.git(&pkg, &["tag"]).contains("v1\n"));
+}
+
+/// Two projects share the pack. `git gc`, `git repack -a -d` and a removal
+/// of one project leave the pack of the other one and of the store as they
+/// were. On Windows the removal of a package with read-only packs works.
+#[test]
+fn projects_share_the_pack_and_cannot_change_it() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let c2 = &fx.revs[2];
+    let [one, two] = [fx.path("one/dep"), fx.path("two/dep")];
+    fx.checkout(&repos, c2, &one);
+    fx.checkout(&repos, c2, &two);
+    let shared = store_pack(&repos, &fx, c2);
+    let bytes = fs::read(&shared).unwrap();
+    for pkg in [&one, &two] {
+        let pack = package_pack(pkg);
+        assert!(fs::metadata(&pack).unwrap().permissions().readonly());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&pack).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o444);
+            assert_eq!(inode(&pack), inode(&shared));
+        }
+    }
+    let removed = repos.remove_unused_packs().unwrap();
+    if cfg!(unix) {
+        assert_eq!(removed.packs, 0);
+    } else {
+        assert_eq!(removed.packs, 1);
+        fx.checkout(&repos, c2, &fx.path("three/dep"));
+    }
+    let shared_bytes = fs::read(&shared).unwrap();
+
+    fx.git(&one, &["gc", "--quiet"]);
+    fx.git(&one, &["repack", "-a", "-d", "-q"]);
+    assert_works_alone(&fx, &one, c2);
+    fs::remove_dir_all(&one).unwrap();
+
+    assert_eq!(fs::read(&shared).unwrap(), shared_bytes);
+    if cfg!(unix) {
+        assert_eq!(shared_bytes, bytes);
+    }
+    assert_eq!(fs::read(package_pack(&two)).unwrap(), bytes);
+    fx.go_offline();
+    assert_works_alone(&fx, &two, c2);
+    fs::remove_dir_all(&two).unwrap();
+    assert_eq!(fs::read(&shared).unwrap(), shared_bytes);
+}
+
+/// `remove_unused_packs` removes a pack that no package links. The next
+/// checkout makes it again from the store, with no upstream.
+#[test]
+fn an_unused_pack_is_removed_and_made_again() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let c2 = &fx.revs[2];
+    let pkg = fx.path("a/dep");
+    fx.checkout(&repos, c2, &pkg);
+    fs::remove_dir_all(&pkg).unwrap();
+    let removed = repos.remove_unused_packs().unwrap();
+    assert_eq!(removed.packs, 1);
+    assert!(removed.bytes > 0);
+    assert!(!store_pack(&repos, &fx, c2).exists());
+    assert_eq!(repos.remove_unused_packs().unwrap().packs, 0);
+
+    fx.go_offline();
+    fx.checkout(&repos, c2, &pkg);
+    assert!(store_pack(&repos, &fx, c2).exists());
+    assert_works_alone(&fx, &pkg, c2);
+    assert_eq!(fx.git(&pkg, &["tag"]), "v0\nv1\nv1-again\n");
+}
+
+/// A crash can leave a pack with no index, or files of two runs. zan
+/// makes the pack again.
+#[test]
+fn a_broken_pack_is_made_again() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let c2 = &fx.revs[2];
+    fx.checkout(&repos, c2, &fx.path("a/dep"));
+    let pack = store_pack(&repos, &fx, c2);
+    let idx = pack.with_extension("idx");
+    let mut bad = fs::read(&pack).unwrap();
+    fx.go_offline();
+
+    zan_store::remove_tree(&idx).unwrap();
+    fx.checkout(&repos, c2, &fx.path("b/dep"));
+    assert!(idx.exists());
+    assert_works_alone(&fx, &fx.path("b/dep"), c2);
+
+    // A pack whose checksum is not the one in the index.
+    zan_store::remove_tree(&pack).unwrap();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    fs::write(&pack, &bad).unwrap();
+    fx.checkout(&repos, c2, &fx.path("c/dep"));
+    assert_ne!(fs::read(&pack).unwrap(), bad);
+    assert_works_alone(&fx, &fx.path("c/dep"), c2);
+    // The packages of before keep their own files.
+    assert_works_alone(&fx, &fx.path("a/dep"), c2);
+}
+
+/// With `LinkMode::Copy` the package gets its own copy of the pack.
+#[test]
+fn a_copy_of_the_pack_is_a_file_of_its_own() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git()).with_link_mode(LinkMode::Copy);
+    assert_eq!(repos.link_mode(), LinkMode::Copy);
+    let c2 = &fx.revs[2];
+    let pkg = fx.path("a/dep");
+    fx.checkout(&repos, c2, &pkg);
+    let pack = package_pack(&pkg);
+    let shared = store_pack(&repos, &fx, c2);
+    assert_eq!(fs::read(&pack).unwrap(), fs::read(&shared).unwrap());
+    assert!(fs::metadata(&pack).unwrap().permissions().readonly());
+    #[cfg(unix)]
+    assert_ne!(inode(&pack), inode(&shared));
+    // The store does not need the pack any more.
+    assert_eq!(repos.remove_unused_packs().unwrap().packs, 1);
+    fx.go_offline();
+    assert_works_alone(&fx, &pkg, c2);
 }
