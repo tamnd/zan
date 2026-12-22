@@ -760,3 +760,204 @@ fn a_get_of_one_module_leaves_the_full_list_to_a_full_get() {
     assert_eq!(archives::read(&fx.root), want);
     assert!(fx.fresh(&options()).is_some());
 }
+
+/// The package directory and the path of each module of [`Fixture`],
+/// relative to the project.
+const MODULES: [(&str, &str, &str); 3] = [
+    ("Mathlib", ".lake/packages/mathlib", "Mathlib"),
+    ("Mathlib.A", ".lake/packages/mathlib", "Mathlib/A"),
+    ("Batteries.B", ".lake/packages/batteries", "Batteries/B"),
+];
+
+/// The `.olean` file of `module`, as Lean builds it.
+fn olean(module: &str) -> Vec<u8> {
+    format!("olean of {module}").into_bytes()
+}
+
+/// An `.ltar` file that [`unpacking_leantar`] can unpack: the header, then
+/// a line with the path of the trace, a line with the trace, a line with
+/// the path of the `.olean` file, and the `.olean` file. The trace has the
+/// hash of [`olean`]; `bytes` go into the `.olean` file.
+fn module_ltar(module: &str, hash: u64, bytes: &[u8]) -> Vec<u8> {
+    let (_, package, path) = MODULES.iter().find(|m| m.0 == module).unwrap();
+    let lib = format!("{package}/.lake/build/lib/lean/{path}");
+    let want = zan_hash::Hash::of_bytes(&olean(module));
+    let trace = format!(
+        r#"{{"depHash": "{:016x}", "outputs": {{"o": ["{want}.olean"]}}}}"#,
+        hash & 0xff
+    );
+    let mut ltar = b"LTR3".to_vec();
+    ltar.extend_from_slice(&(hash & 0xff).to_le_bytes());
+    ltar.extend_from_slice(format!("\n{lib}.trace\n{trace}\n{lib}.olean\n").as_bytes());
+    ltar.extend_from_slice(bytes);
+    ltar
+}
+
+/// A `leantar` that unpacks the files of [`module_ltar`] and writes down
+/// what it gets.
+fn unpacking_leantar(fx: &Fixture) -> PathBuf {
+    let leantar = fx.log.with_file_name("unpacking-leantar");
+    write_program(
+        &leantar,
+        &format!(
+            r#"#!/bin/sh
+list=$(cat)
+echo "args: $* $list" >> '{log}'
+for f in $(printf '%s' "$list" | grep -o '[^"]*\.ltar'); do
+  tail -c +14 "$f" | {{
+    read -r trace; read -r json; read -r olean
+    mkdir -p "$(dirname "$trace")"
+    cat > "$olean"
+    printf '%s' "$json" > "$trace"
+  }}
+done
+"#,
+            log = fx.log.display()
+        ),
+    );
+    leantar
+}
+
+/// A server with the [`module_ltar`] of each module. The first `bad`
+/// requests for `Mathlib.A` get a file with one byte of the `.olean` file
+/// changed.
+fn module_server(hashes: &HashMap<&'static str, u64>, bad: usize) -> Server {
+    let files: HashMap<String, Vec<u8>> = hashes
+        .iter()
+        .map(|(module, hash)| {
+            let path = format!("/mathlib4-master/f/{}", ltar_name(*hash));
+            (path, module_ltar(module, *hash, &olean(module)))
+        })
+        .collect();
+    let bad_path = format!("/mathlib4-master/f/{}", ltar_name(hashes["Mathlib.A"]));
+    let mut bytes = olean("Mathlib.A");
+    bytes[3] ^= 0x01;
+    let bad_file = module_ltar("Mathlib.A", hashes["Mathlib.A"], &bytes);
+    let asked = AtomicUsize::new(0);
+    Server::start(move |_, request| {
+        if request.path == bad_path && asked.fetch_add(1, Ordering::SeqCst) < bad {
+            return Reply::ok(&bad_file);
+        }
+        match files.get(&request.path) {
+            Some(body) => Reply::ok(body),
+            None => Reply::status(404),
+        }
+    })
+}
+
+fn olean_path(fx: &Fixture, module: &str) -> PathBuf {
+    let (_, package, path) = MODULES.iter().find(|m| m.0 == module).unwrap();
+    fx.root
+        .join(package)
+        .join(".lake/build/lib/lean")
+        .join(format!("{path}.olean"))
+}
+
+fn requests_for(server: &Server, hash: u64) -> usize {
+    let name = ltar_name(hash);
+    server
+        .requests()
+        .iter()
+        .filter(|r| r.path.ends_with(&name))
+        .count()
+}
+
+#[test]
+fn a_damaged_file_downloads_again() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 1);
+    let leantar = Leantar::at(unpacking_leantar(&fx));
+    let (result, events) = fx.run_with(&server, &options(), config(), leantar);
+    let summary = result.unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.unpacked),
+        (4, 3),
+        "{summary:?}"
+    );
+    assert_eq!(requests_for(&server, hashes["Mathlib.A"]), 2);
+    let warnings: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Warning(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("`Mathlib.A`"), "{}", warnings[0]);
+    for (module, _, _) in MODULES {
+        assert_eq!(fs::read(olean_path(&fx, module)).unwrap(), olean(module));
+    }
+    let lists = fx.root.join(".lake/zan/mathlib-unchecked-v1");
+    assert_eq!(fs::read_dir(lists).unwrap().count(), 0);
+}
+
+#[test]
+fn a_file_that_is_damaged_twice_is_an_error() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, usize::MAX);
+    let leantar = Leantar::at(unpacking_leantar(&fx));
+    let (result, _) = fx.run_with(&server, &options(), config(), leantar);
+    let e = result.unwrap_err();
+    let Error::Damaged { module, path, .. } = &e else {
+        panic!("{e:?}");
+    };
+    assert_eq!(module, "Mathlib.A");
+    assert_eq!(
+        *path,
+        Path::new(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/A.olean")
+    );
+    assert_eq!(e.code(), Code::VerifyFailed);
+    assert_eq!(requests_for(&server, hashes["Mathlib.A"]), 2);
+    // zan leaves no file that failed the check, and no `.ltar` file that
+    // gave it.
+    let a = olean_path(&fx, "Mathlib.A");
+    assert!(!a.exists());
+    assert!(!a.with_extension("trace").exists());
+    assert!(!fx.cache.join(ltar_name(hashes["Mathlib.A"])).exists());
+    assert_eq!(
+        fs::read(olean_path(&fx, "Batteries.B")).unwrap(),
+        olean("Batteries.B")
+    );
+}
+
+#[test]
+fn a_run_that_stopped_before_the_check_is_checked_next_time() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    let (result, _) = fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    result.unwrap();
+    // A run that was killed after `leantar` wrote a bad file of
+    // `Mathlib.A`, and before the check, leaves this.
+    let a = olean_path(&fx, "Mathlib.A");
+    let mut bytes = fs::read(&a).unwrap();
+    bytes[0] ^= 0x01;
+    fs::write(&a, &bytes).unwrap();
+    let line = serde_json::json!([
+        ltar_name(hashes["Mathlib.A"]),
+        ".lake/packages/mathlib",
+        "Mathlib.A"
+    ]);
+    write(
+        &fx.root.join(".lake/zan/mathlib-unchecked-v1/1-1.0"),
+        &format!("{line}\n"),
+    );
+
+    let (result, events) = fx.run_with(&server, &options(), config(), Leantar::at(leantar));
+    let summary = result.unwrap();
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Warning(text) if text.contains("An earlier run unpacked `Mathlib.A`"))),
+        "{events:?}"
+    );
+    assert_eq!(
+        (summary.downloaded, summary.unpacked),
+        (1, 1),
+        "{summary:?}"
+    );
+    assert_eq!(fs::read(&a).unwrap(), olean("Mathlib.A"));
+    let lists = fx.root.join(".lake/zan/mathlib-unchecked-v1");
+    assert_eq!(fs::read_dir(lists).unwrap().count(), 0);
+}
