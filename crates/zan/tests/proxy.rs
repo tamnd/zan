@@ -1177,6 +1177,62 @@ fn lake_setup_file_with_an_old_build_directory() {
 }
 
 #[test]
+fn lake_setup_file_sees_the_real_path_of_the_file() {
+    // With the header on stdin, Lake does not read the file, but it finds
+    // the module from the real path of the file. With no file, its answer
+    // is for a file outside the workspace. A replay of 400 requests on
+    // Batteries found this: zan gave this answer after the file came back.
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    let outside = answer.replace(r#""name":"B""#, r#""name":"_unknown""#);
+    let run = |answer: &str| ok(&setup_file(&home, &project, &lake, answer, HEADER, &[]));
+
+    // B.lean does not exist.
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 1);
+
+    // The file comes back: Lake runs, then the new answer is recorded.
+    let source = home.file("p/B.lean", "import A\n");
+    backdate(&source);
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(calls(&home), 2);
+
+    // An edit of the file does not change the request, because the header
+    // is on stdin.
+    fs::write(&source, "import A\ndef b := 1\n").unwrap();
+    backdate(&source);
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(calls(&home), 2);
+
+    // The file is removed again: the answer of the file outside the
+    // workspace is a new request for Lake, then it is recorded again.
+    fs::remove_file(&source).unwrap();
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 3);
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 3);
+
+    // B.lean is a symbolic link: its real path is another file, and Lake
+    // looks for the module of that path.
+    let elsewhere = home.file("q/B.lean", "import A\n");
+    std::os::unix::fs::symlink(&elsewhere, &source).unwrap();
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 4);
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 4);
+    // The link now points at a file of the project.
+    let inside = home.file("p/Inside.lean", "import A\n");
+    fs::remove_file(&source).unwrap();
+    std::os::unix::fs::symlink(&inside, &source).unwrap();
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(calls(&home), 5);
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(calls(&home), 5);
+}
+
+#[test]
 fn lake_setup_file_records_only_safe_answers() {
     let home = Home::new();
     let (project, lake, answer) = setup_project(&home);
@@ -1504,7 +1560,7 @@ fn lake_exe_cache_get_in_a_fresh_clone_lets_lake_clone_the_packages() {
     // A lakefile newer than the manifest, as `git clone` writes them.
     home.file("p/lakefile.toml", "name = \"p\"\n");
     home.program("v4.37.1", "lake", CLONING_LAKE);
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
@@ -1566,7 +1622,7 @@ fn a_lake_run_lets_the_next_cache_get_skip_lake() {
     // A lakefile newer than the manifest, as `git clone` writes them.
     let lakefile = home.file("p/lakefile.toml", "name = \"p\"\n");
     home.program("v4.37.1", "lake", CLONING_LAKE);
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
@@ -1871,7 +1927,7 @@ fn cache_get_clones_the_packages_itself_and_keeps_local_changes() {
         "lake",
         "printf '%s\\n' \"$*\" >> \"$LAKE_LOG\"\nexit 7\n",
     );
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
@@ -1919,7 +1975,7 @@ fn cache_get_lets_lake_clone_when_the_manifest_is_not_enough() {
             home.file("p/.lake/package-overrides.json", "{}");
         }
         home.program("v4.37.1", "lake", CLONING_LAKE);
-        home.program("v4.37.1", "leantar", "exit 0\n");
+        home.program("v4.37.1", "leantar", "cat > /dev/null\n");
         let log = home.root.join("lake.log");
         let lake = home.proxy("bin", "lake");
         let bin = lake.parent().unwrap();
@@ -1961,7 +2017,7 @@ fn cache_get_reports_a_failed_clone_of_zan() {
             "1111111111111111111111111111111111111111",
         )]),
     );
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let out = output_within(
         home.command(Path::new(BIN), &project, &[])
             .args(["cache", "get"])
@@ -2049,7 +2105,7 @@ fn a_failed_install_keeps_the_downloaded_files() {
     home.program(
         "v4.36.0",
         "leantar",
-        &format!("echo \"$*\" >> '{}'\n", unpacks.display()),
+        &format!("cat > /dev/null\necho \"$*\" >> '{}'\n", unpacks.display()),
     );
     let out = output_within(&mut get_from(&home, &server, "http://127.0.0.1:9"));
     let stderr = text(&out.stderr);
@@ -2099,7 +2155,7 @@ fn ctrl_c_after_lake_stops_the_download() {
     // With overrides, Lake clones the packages.
     home.file("p/.lake/package-overrides.json", "{}");
     home.program("v4.37.1", "lake", CLONING_LAKE);
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
     let server = Server::start(&ltar_body(), Answer::Stall);
     let mut command = get_from(&home, &server, "http://127.0.0.1:9");

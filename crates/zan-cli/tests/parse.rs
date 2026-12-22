@@ -69,16 +69,21 @@ fn new_with_mathlib() {
             template,
             mathlib,
             lean,
+            no_artifacts,
         }) => {
             assert_eq!(path.to_str(), Some("foo"));
             assert_eq!(template, Some(Template::MathLax));
             assert_eq!(mathlib.as_deref(), Some(""));
             assert!(!lean);
+            assert!(!no_artifacts);
         }
         other => panic!("{other:?}"),
     }
-    match parse(&["new", "--mathlib=v4.21.0", "foo"]).command {
-        Command::New(args) => assert_eq!(args.mathlib.as_deref(), Some("v4.21.0")),
+    match parse(&["new", "--mathlib=v4.21.0", "foo", "--no-artifacts"]).command {
+        Command::New(args) => {
+            assert_eq!(args.mathlib.as_deref(), Some("v4.21.0"));
+            assert!(args.no_artifacts);
+        }
         other => panic!("{other:?}"),
     }
 }
