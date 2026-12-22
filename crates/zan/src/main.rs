@@ -11,6 +11,7 @@ use std::process::ExitCode;
 mod active;
 mod cache;
 mod cache_get;
+mod clock;
 mod doctor;
 mod elan;
 #[cfg(unix)]

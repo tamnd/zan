@@ -148,8 +148,14 @@ pub struct Pruned {
     /// example in a project. Prune keeps them.
     pub linked: u64,
     /// Objects and trees that no root uses, but that are newer than the
-    /// grace period. Prune keeps them.
+    /// grace period, and the objects of such trees. Prune keeps them.
     pub young: u64,
+    /// The disk bytes of the young objects and trees.
+    pub young_bytes: u64,
+    /// The time when the last young object or tree gets older than the
+    /// grace period. After that time a prune removes them, if nothing uses
+    /// them again. `None` if nothing is young.
+    pub young_until: Option<SystemTime>,
     /// The disk bytes of the trash entries and of the released directories
     /// that are not objects: the directories, and the files that no object
     /// shares.
@@ -225,10 +231,12 @@ impl Store {
     ///   grace period. The status time changes when the object is published
     ///   and when it gets a new hard link. Other objects go.
     /// - A tree stays if it is a root or if it is young.
-    /// - An entry of `tmp/` goes if nobody touched it for `tmp_age`. A
-    ///   trash entry always goes, and its hard links do not keep an object.
-    ///   A trash entry that appears during the prune stays for the next
-    ///   prune.
+    /// - An entry of `tmp/` goes if nobody touched it for `tmp_age`. The
+    ///   hard links of a trash entry do not keep an object. A trash entry
+    ///   goes, but the links of young objects in it stay until the objects
+    ///   get old, so that their delete does not make the objects young
+    ///   again. A trash entry that appears during the prune stays for the
+    ///   next prune.
     /// - An old version of a bucket goes, for example `objects-v0`. A newer
     ///   or unknown bucket stays, because a newer zan can use the store.
     ///
@@ -249,9 +257,28 @@ impl Store {
             }
         }
         let mut pruned = Pruned::default();
+        let mut young = Young {
+            cutoff,
+            files: Vec::new(),
+            restarted: HashSet::new(),
+        };
+
+        // The hard links that go away with this prune, and the inodes in
+        // each trash entry and each released directory.
+        let mut released = Released::default();
+        let trash: Vec<PathBuf> = entries(self.tmp())?
+            .into_iter()
+            .filter(|(_, name)| name.starts_with(TRASH))
+            .map(|(path, _)| path)
+            .collect();
+        let mut held = Vec::new();
+        for path in trash.iter().chain(&options.released) {
+            held.push(released.scan(path)?);
+        }
 
         // Trees. A young tree is in use by a running command, so its objects
         // stay too.
+        let mut in_young = HashSet::new();
         let mut dead_trees = Vec::new();
         for (path, name) in files(&self.root().join(TREES))? {
             let Some(id) = name
@@ -265,24 +292,13 @@ impl Store {
             }
             let Some(meta) = stat(&path)? else { continue };
             if changed(&meta) > cutoff {
-                pruned.young += 1;
+                young.add(&path, None, &mut pruned);
                 if let Ok(tree) = self.tree(&id) {
-                    mark(&tree, &mut marked);
+                    mark(&tree, &mut in_young);
                 }
                 continue;
             }
             dead_trees.push(path);
-        }
-
-        // The hard links that go away with this prune.
-        let mut released = Released::default();
-        let trash: Vec<PathBuf> = entries(self.tmp())?
-            .into_iter()
-            .filter(|(_, name)| name.starts_with(TRASH))
-            .map(|(path, _)| path)
-            .collect();
-        for path in trash.iter().chain(&options.released) {
-            released.scan(path)?;
         }
 
         // Objects.
@@ -300,7 +316,8 @@ impl Store {
                     continue;
                 }
                 let Some(meta) = stat(&path)? else { continue };
-                if !keep(&meta, &released, cutoff, &mut pruned) {
+                let used = in_young.contains(&(id, exec));
+                if !keep(&path, &meta, used, &released, &mut young, &mut pruned) {
                     old.push((path, (id, exec)));
                 }
             }
@@ -312,7 +329,7 @@ impl Store {
             let _lock = self.delete_lock(options)?;
             for (path, key) in old {
                 let Some(meta) = stat(&path)? else { continue };
-                if keep(&meta, &released, cutoff, &mut pruned) {
+                if keep(&path, &meta, false, &released, &mut young, &mut pruned) {
                     continue;
                 }
                 if !options.dry_run {
@@ -324,23 +341,15 @@ impl Store {
             }
         }
 
-        self.prune_trees(dead_trees, cutoff, options, &mut pruned)?;
+        self.prune_trees(dead_trees, options, &mut young, &mut pruned)?;
 
-        pruned.released_bytes = released.bytes();
-        for path in &trash {
-            if !options.dry_run {
-                match remove_tree(path) {
-                    Ok(()) => {}
-                    // The next prune removes the rest.
-                    Err(e) if busy_in_trash(&e) => continue,
-                    Err(e) => return Err(Error::io("remove", path)(e)),
-                }
-            }
-            pruned.tmp += 1;
-        }
+        let kept = Self::prune_trash(&trash, &held, options, &mut young, &mut pruned)?;
+        pruned.released_bytes = released.bytes().saturating_sub(kept);
+        pruned.young_bytes += kept;
         self.prune_tmp(options, &mut pruned)?;
         self.prune_buckets(options, &mut pruned)?;
         pruned.buckets.sort();
+        young.measure(options, &mut pruned)?;
         Ok(pruned)
     }
 
@@ -352,8 +361,8 @@ impl Store {
     fn prune_trees(
         &self,
         dead: Vec<PathBuf>,
-        cutoff: SystemTime,
         options: &PruneOptions,
+        young: &mut Young,
         pruned: &mut Pruned,
     ) -> Result<(), Error> {
         if dead.is_empty() {
@@ -362,8 +371,8 @@ impl Store {
         let _lock = self.delete_lock(options)?;
         for path in dead {
             let Some(meta) = stat(&path)? else { continue };
-            if changed(&meta) > cutoff {
-                pruned.young += 1;
+            if changed(&meta) > young.cutoff {
+                young.add(&path, None, pruned);
                 continue;
             }
             if !options.dry_run {
@@ -373,6 +382,64 @@ impl Store {
             pruned.tree_bytes += disk_bytes(&meta);
         }
         Ok(())
+    }
+
+    /// Remove the trash entries, but keep the hard links of young objects.
+    ///
+    /// The delete of a hard link sets the status time of its object to now.
+    /// If prune deleted the link of a young object in the trash, the object
+    /// would stay young for one more grace period, and the next prune would
+    /// keep it again. So a trash entry with such links stays, with only these
+    /// links and their directories in it. A later prune frees the objects
+    /// when they get old, and then removes the entry. An entry that is older
+    /// than `tmp_age` goes in any case, so no entry stays for ever.
+    ///
+    /// `held` has the inodes of each trash entry and then of each released
+    /// directory. A dry run counts a released directory as a new trash
+    /// entry, because a real run moves it into the trash first. The result
+    /// is the disk bytes of the directories that stay.
+    fn prune_trash(
+        trash: &[PathBuf],
+        held: &[HashSet<(u64, u64)>],
+        options: &PruneOptions,
+        young: &mut Young,
+        pruned: &mut Pruned,
+    ) -> Result<u64, Error> {
+        let links = young.links();
+        let tmp_cutoff = options
+            .now
+            .checked_sub(options.tmp_age)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut kept = 0;
+        for (i, (path, inodes)) in trash.iter().chain(&options.released).zip(held).enumerate() {
+            let in_trash = i < trash.len();
+            let holds = !inodes.is_disjoint(&links);
+            let old = in_trash && trash_stat(path)?.is_none_or(|meta| touched(&meta) <= tmp_cutoff);
+            if holds && !old {
+                match thin(path, &links, options.dry_run || !in_trash) {
+                    Ok(bytes) => kept += bytes.unwrap_or(0),
+                    // The next prune removes the rest.
+                    Err(Error::Io { source, .. }) if busy_in_trash(&source) => {}
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
+            if !in_trash {
+                continue;
+            }
+            // The delete makes these objects young again.
+            young.restarted.extend(inodes.intersection(&links));
+            if !options.dry_run {
+                match remove_tree_once(path) {
+                    Ok(()) => {}
+                    // The next prune removes the rest.
+                    Err(e) if busy_in_trash(&e) => continue,
+                    Err(e) => return Err(Error::io("remove", path)(e)),
+                }
+            }
+            pruned.tmp += 1;
+        }
+        Ok(kept)
     }
 
     /// Remove the old entries of `tmp/` that are not trash.
@@ -406,7 +473,8 @@ impl Store {
     /// the trash until the next prune. A delete of such a file would make
     /// its object young (see [`Store::prune`]), and the prune would keep the
     /// object for the grace period. The prune counts the hard links in the
-    /// trash as gone, frees the objects, and deletes the trash.
+    /// trash as gone, frees the objects, and deletes the trash. It keeps the
+    /// links of the young objects until these objects get old.
     ///
     /// If no file has another hard link, the trash entry goes at once. The
     /// result is the disk bytes that zan freed now, or `None` if `path`
@@ -574,8 +642,10 @@ struct Released {
 impl Released {
     /// Count the entries under `path`. Symlinks are not followed. On
     /// Windows an entry that another process deleted but still has open
-    /// counts as gone (see [`busy_in_trash`]).
-    fn scan(&mut self, path: &Path) -> Result<(), Error> {
+    /// counts as gone (see [`busy_in_trash`]). The result is the inodes of
+    /// the files under `path` that have more than one link.
+    fn scan(&mut self, path: &Path) -> Result<HashSet<(u64, u64)>, Error> {
+        let mut here = HashSet::new();
         let mut stack = vec![path.to_path_buf()];
         while let Some(path) = stack.pop() {
             let Some(meta) = trash_stat(&path)? else {
@@ -593,11 +663,12 @@ impl Released {
                             .entry(key)
                             .or_insert((0, links(&meta), disk_bytes(&meta)));
                     entry.0 += 1;
+                    here.insert(key);
                 }
                 _ => self.own_bytes += disk_bytes(&meta),
             }
         }
-        Ok(())
+        Ok(here)
     }
 
     /// The links of a file that are in these directories.
@@ -637,10 +708,18 @@ fn inode(_meta: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-/// Whether prune keeps an object that no kept tree uses: if it is not a
-/// file, if it has a hard link that does not go with this prune, or if its
-/// status changed after `cutoff`. Each kept file counts in `pruned`.
-fn keep(meta: &fs::Metadata, released: &Released, cutoff: SystemTime, pruned: &mut Pruned) -> bool {
+/// Whether prune keeps an object that no root uses: if it is not a file,
+/// if it has a hard link that does not go with this prune, if a young tree
+/// uses it (`used`), or if its status changed after the cutoff. Each kept
+/// file counts in `pruned`, and each young one goes into `young`.
+fn keep(
+    path: &Path,
+    meta: &fs::Metadata,
+    used: bool,
+    released: &Released,
+    young: &mut Young,
+    pruned: &mut Pruned,
+) -> bool {
     if !meta.is_file() {
         return true;
     }
@@ -648,11 +727,63 @@ fn keep(meta: &fs::Metadata, released: &Released, cutoff: SystemTime, pruned: &m
         pruned.linked += 1;
         return true;
     }
-    if changed(meta) > cutoff {
-        pruned.young += 1;
+    if used || changed(meta) > young.cutoff {
+        let link = if released.links(meta) > 0 {
+            inode(meta)
+        } else {
+            None
+        };
+        young.add(path, link, pruned);
         return true;
     }
     false
+}
+
+/// The objects and trees that prune keeps because they are young.
+#[derive(Debug)]
+struct Young {
+    /// A file whose status changed after this time is young.
+    cutoff: SystemTime,
+    /// The young files. A file with a hard link in the trash or in the
+    /// released directories has its inode here.
+    files: Vec<(PathBuf, Option<(u64, u64)>)>,
+    /// The young files whose hard link in the trash the prune deletes.
+    restarted: HashSet<(u64, u64)>,
+}
+
+impl Young {
+    /// Keep a young file.
+    fn add(&mut self, path: &Path, link: Option<(u64, u64)>, pruned: &mut Pruned) {
+        pruned.young += 1;
+        self.files.push((path.to_path_buf(), link));
+    }
+
+    /// The inodes of the young files that have a hard link in the trash or
+    /// in the released directories.
+    fn links(&self) -> HashSet<(u64, u64)> {
+        self.files.iter().filter_map(|(_, link)| *link).collect()
+    }
+
+    /// Count the disk bytes of the young files and find the time when the
+    /// last one gets old.
+    ///
+    /// Call this after the last delete of the prune. The delete of a hard
+    /// link sets the status time of the file to now, so the file is young
+    /// again. A dry run deletes nothing, so for a file whose link in the
+    /// trash a real prune deletes, it uses `now`.
+    fn measure(&self, options: &PruneOptions, pruned: &mut Pruned) -> Result<(), Error> {
+        for (path, link) in &self.files {
+            let Some(meta) = stat(path)? else { continue };
+            pruned.young_bytes += disk_bytes(&meta);
+            let mut since = changed(&meta);
+            if options.dry_run && link.is_some_and(|key| self.restarted.contains(&key)) {
+                since = since.max(options.now);
+            }
+            let until = since.checked_add(options.grace).unwrap_or(since);
+            pruned.young_until = Some(pruned.young_until.map_or(until, |t| t.max(until)));
+        }
+        Ok(())
+    }
 }
 
 /// Add the file objects of a tree to the set.
@@ -753,6 +884,38 @@ fn empty_trash(trash: &Path, freed: &mut u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Delete each file under `path` that is not one of the `kept` inodes, and
+/// each directory that is empty then. A dry run deletes nothing. The result
+/// is the disk bytes of the directories that stay, or `None` if nothing
+/// stays.
+fn thin(path: &Path, kept: &HashSet<(u64, u64)>, dry_run: bool) -> Result<Option<u64>, Error> {
+    let Some(meta) = trash_stat(path)? else {
+        return Ok(None);
+    };
+    if !meta.is_dir() {
+        if inode(&meta).is_some_and(|key| kept.contains(&key)) {
+            return Ok(Some(0));
+        }
+        if !dry_run {
+            remove_read_only(path)?;
+        }
+        return Ok(None);
+    }
+    let mut stays = None;
+    for (child, _) in trash_entries(path)? {
+        if let Some(bytes) = thin(&child, kept, dry_run)? {
+            stays = Some(stays.unwrap_or(0) + bytes);
+        }
+    }
+    if let Some(bytes) = stays {
+        return Ok(Some(bytes + disk_bytes(&meta)));
+    }
+    if !dry_run {
+        remove_tree(path).map_err(Error::io("remove", path))?;
+    }
+    Ok(None)
+}
+
 /// Whether an error in the trash comes from a file that another process
 /// still has open on Windows. Windows deletes such a file only when the
 /// last handle closes. Until then each stat, open or delete of it fails
@@ -848,7 +1011,9 @@ fn remove_read_only(path: &Path) -> Result<(), Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
             make_writable(path).map_err(Error::io("change the permissions of", path))?;
-            fs::remove_file(path).map_err(Error::io("remove", path))
+            missing(fs::remove_file(path))
+                .map(drop)
+                .map_err(Error::io("remove", path))
         }
         Err(e) => Err(Error::io("remove", path)(e)),
     }
@@ -860,36 +1025,100 @@ fn remove_read_only(path: &Path) -> Result<(), Error> {
 /// If a directory is read-only, zan makes the directories writable and
 /// tries again. On Windows it also clears the read-only flag of the files.
 /// A missing path is not an error.
+///
+/// Another process can remove the same tree at the same time, for example
+/// two prunes that both remove a trash entry. An entry that the other
+/// process removed first is not an error.
+///
+/// If zan may not remove an entry even after it made the entries
+/// writable, for example because the parent of `path` is read-only, the
+/// result is the first "permission denied" error.
+///
+/// On Windows the other process can still have an entry open while it
+/// deletes it. Until it closes the entry, each stat, open or delete of it
+/// fails (see [`busy_in_trash`]). zan then tries again for about
+/// [`zan_fs::BUSY_WAIT`].
 pub fn remove_tree(path: &Path) -> io::Result<()> {
+    let mut wait = Duration::from_millis(10);
+    let mut waited = Duration::ZERO;
+    loop {
+        match remove_tree_once(path) {
+            Err(e) if busy_in_trash(&e) && waited < zan_fs::BUSY_WAIT => {
+                std::thread::sleep(wait);
+                waited += wait;
+                wait = (wait * 2).min(Duration::from_millis(500));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Like [`remove_tree`], but with no wait for an entry that another
+/// process has open on Windows.
+fn remove_tree_once(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let first = if meta.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    };
-    match first {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            make_writable(path)?;
-            if meta.is_dir() {
-                fs::remove_dir_all(path)
-            } else {
-                fs::remove_file(path)
+    match remove_shared(path, meta.is_dir()) {
+        Err(first) if first.kind() == io::ErrorKind::PermissionDenied => {
+            if make_writable(path).is_err() {
+                return Err(first);
+            }
+            match remove_shared(path, meta.is_dir()) {
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(first),
+                result => result,
             }
         }
+        result => result,
+    }
+}
+
+/// Remove `path` and all under it. Another process can remove the same
+/// entries at the same time. A delete then fails with "not found" for
+/// `path` or for an entry under it. If `path` is gone, the work is done.
+/// On Windows a `path` that the other process deleted but still has open
+/// counts as gone (see [`busy_in_trash`]). Else zan tries again, and each
+/// try removes more. After 100 tries the result is the last error. Other
+/// errors, for example "permission denied", come back at once.
+fn remove_shared(path: &Path, dir: bool) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        let result = if dir {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound || zan_fs::is_busy(&gone) => {
+                    return Ok(());
+                }
+                _ if tries == 100 => return Err(e),
+                _ => tries += 1,
+            },
+            result => return result,
+        }
+    }
+}
+
+/// `None` for an error "not found": another process removed the entry.
+fn missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
 /// Make each directory under `path` writable, and on Windows each file too.
-/// Symlinks are not followed.
+/// Symlinks are not followed. An entry that another process removes in the
+/// meantime is skipped.
 fn make_writable(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+    let Some(meta) = missing(fs::symlink_metadata(path))? else {
+        return Ok(());
+    };
     if meta.file_type().is_symlink() {
         return Ok(());
     }
@@ -903,11 +1132,19 @@ fn make_writable(path: &Path) -> io::Result<()> {
         #[cfg(not(unix))]
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
-        fs::set_permissions(path, permissions)?;
+        if missing(fs::set_permissions(path, permissions))?.is_none() {
+            return Ok(());
+        }
     }
     if meta.is_dir() {
-        for entry in fs::read_dir(path)? {
-            make_writable(&entry?.path())?;
+        let Some(entries) = missing(fs::read_dir(path))? else {
+            return Ok(());
+        };
+        for entry in entries {
+            let Some(entry) = missing(entry)? else {
+                continue;
+            };
+            make_writable(&entry.path())?;
         }
     }
     Ok(())
@@ -916,6 +1153,13 @@ fn make_writable(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn make_writable_skips_a_removed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        make_writable(&dir.path().join("gone")).unwrap();
+        remove_tree(&dir.path().join("gone")).unwrap();
+    }
 
     #[test]
     fn old_buckets() {

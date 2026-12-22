@@ -292,6 +292,7 @@ pub(crate) fn prune(
             elapsed(out)
         ));
     }
+    report_kept(out, global, &pruned, "zan cache prune", dry_run);
     Ok(())
 }
 
@@ -356,7 +357,15 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             .prune(&lock, &options)
             .map_err(|e| e.to_diagnostic())?;
         let freed = freed_bytes(&trees, &pruned, &own);
-        report_plan(&cx, out, &plan, &freed, keep_days, &pruned);
+        report_plan(
+            &cx,
+            out,
+            &plan,
+            &freed,
+            keep_days,
+            &pruned,
+            global.verbose > 0,
+        );
         return Ok(());
     }
 
@@ -400,11 +409,19 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             .field("toolchains", removed)
             .field("bytes", bytes),
     );
+    report_done(out, removed, &pruned, bytes);
+    report_kept(out, global, &pruned, "zan gc", false);
+    Ok(())
+}
+
+/// The last line of a real `zan gc`: what it removed and the bytes it
+/// freed, or that it found nothing to remove.
+fn report_done(out: &Output, removed: u64, pruned: &Pruned, bytes: u64) {
     let mut parts = Vec::new();
     if removed > 0 {
         parts.push(format::count(removed, "toolchain", "toolchains"));
     }
-    parts.extend(pruned_parts(&pruned));
+    parts.extend(pruned_parts(pruned));
     if parts.is_empty() {
         out.summary(&format!("Nothing to remove ({})", elapsed(out)));
     } else {
@@ -415,7 +432,6 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             elapsed(out)
         ));
     }
-    Ok(())
 }
 
 /// The bytes that the removal of each toolchain frees: the disk bytes of
@@ -490,6 +506,7 @@ fn report_plan(
     freed: &Freed,
     keep_days: u32,
     pruned: &Pruned,
+    verbose: bool,
 ) {
     let removals: Vec<(&Candidate, u64)> = plan.removals().zip(freed.each.clone()).collect();
     let toolchain_bytes: u64 = freed.each.iter().sum();
@@ -583,6 +600,10 @@ fn report_plan(
             format::bytes(other_bytes)
         ));
     }
+    lines.extend(young_line(pruned, "zan gc", true));
+    if verbose {
+        lines.extend(kept_counts(pruned));
+    }
     let mut stdout = io::stdout().lock();
     for line in lines {
         let _ = writeln!(stdout, "{line}");
@@ -654,8 +675,14 @@ fn toolchain_event(
     event
 }
 
-/// An event with the counts of a prune.
+/// An event with the counts of a prune. `young_until_ms` is the time in
+/// milliseconds after the Unix epoch when the young data gets old, or
+/// `null` if nothing is young.
 fn pruned_event(kind: &str, out: &Output, pruned: &Pruned) -> Event {
+    let until = pruned.young_until.map(|time| {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    });
     Event::new(kind, out.elapsed_ms())
         .field("objects", pruned.objects)
         .field("trees", pruned.trees)
@@ -664,6 +691,59 @@ fn pruned_event(kind: &str, out: &Output, pruned: &Pruned) -> Event {
         .field("bytes", pruned.bytes())
         .field("linked", pruned.linked)
         .field("young", pruned.young)
+        .field("young_bytes", pruned.young_bytes)
+        .field("young_until_ms", until)
+}
+
+/// Write the lines about the data that a prune kept: the young data, and
+/// with `-v` the counts.
+fn report_kept(out: &Output, global: &GlobalArgs, pruned: &Pruned, command: &str, dry_run: bool) {
+    if let Some(line) = young_line(pruned, command, dry_run) {
+        out.summary(&line);
+    }
+    if global.verbose > 0
+        && let Some(line) = kept_counts(pruned)
+    {
+        out.summary(&line);
+    }
+}
+
+/// The line about the data that a prune keeps because it is new, for
+/// example "Kept 3 GiB of data that is less than 1 hour old. Run `zan gc`
+/// again after 09:58 to remove it." A running install can own such data,
+/// so the prune keeps it for the grace period. `None` if nothing is young.
+fn young_line(pruned: &Pruned, command: &str, dry_run: bool) -> Option<String> {
+    let until = pruned.young_until?;
+    let hours = zan_store::GRACE.as_secs() / 3600;
+    let age = if zan_store::GRACE.as_secs().is_multiple_of(3600) {
+        format::count(hours, "hour", "hours")
+    } else {
+        format::count(zan_store::GRACE.as_secs().div_ceil(60), "minute", "minutes")
+    };
+    let bytes = format::bytes(pruned.young_bytes);
+    let at = crate::clock::minute_after(until);
+    Some(if dry_run {
+        format!(
+            "Would keep {bytes} of data that is less than {age} old. Run `{command}` after {at} to remove it."
+        )
+    } else {
+        format!(
+            "Kept {bytes} of data that is less than {age} old. Run `{command}` again after {at} to remove it."
+        )
+    })
+}
+
+/// The counts of the objects and trees that a prune keeps although no
+/// toolchain uses them, for `-v`. `None` if there are none.
+fn kept_counts(pruned: &Pruned) -> Option<String> {
+    if pruned.young == 0 && pruned.linked == 0 {
+        return None;
+    }
+    Some(format!(
+        "Young objects and trees: {}. Objects with another hard link, for example in a project: {}.",
+        format::thousands(pruned.young),
+        format::thousands(pruned.linked)
+    ))
 }
 
 /// The parts of a prune for a summary line, for example `3 trees`.
