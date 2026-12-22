@@ -140,6 +140,24 @@ impl ProbeOutput {
         &self.json
     }
 
+    /// The probe epoch that made the output. It is 0 if Lake's
+    /// `translate-config` made it (spec 8.6.6).
+    pub fn epoch(&self) -> u8 {
+        self.json
+            .get("probe")
+            .and_then(|p| p.get("epoch"))
+            .and_then(Value::as_u64)
+            .and_then(|e| u8::try_from(e).ok())
+            .unwrap_or_default()
+    }
+
+    /// `true` if Lake's `translate-config` made the output in place of the
+    /// probe. The output then has no custom targets, facets, scripts or
+    /// hooks, and no `require` positions.
+    pub fn is_partial(&self) -> bool {
+        self.json.get("partial") == Some(&Value::Bool(true))
+    }
+
     /// The package fields, with Lake's TOML names, for example
     /// `{"name": "mathlib", "testDriver": "MathlibTest"}`.
     pub fn package(&self) -> &Map<String, Value> {

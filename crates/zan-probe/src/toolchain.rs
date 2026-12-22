@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use zan_version::{LeanRelease, Pre};
+
 use crate::error::Error;
 
 /// The first bytes of each `.olean` file.
@@ -17,14 +19,15 @@ const OLEAN_HEADER: usize = 88;
 pub struct Toolchain {
     dir: PathBuf,
     githash: String,
+    release: Option<LeanRelease>,
 }
 
 impl Toolchain {
     /// Open the toolchain in `dir`.
     ///
-    /// zan reads the Git commit from the header of `lib/lean/Init.olean`.
-    /// This does not start `lean`, so it is fast enough for each cache
-    /// lookup.
+    /// zan reads the Git commit and the Lean version from the header of
+    /// `lib/lean/Init.olean`. This does not start `lean`, so it is fast
+    /// enough for each cache lookup.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, Error> {
         let dir = dir.into();
         let path = dir.join("lib").join("lean").join("Init.olean");
@@ -36,16 +39,32 @@ impl Toolchain {
             dir: dir.clone(),
             message: format!("{} has no Lean commit in its header", path.display()),
         })?;
-        Ok(Self { dir, githash })
+        let release = release_of(&header);
+        Ok(Self {
+            dir,
+            githash,
+            release,
+        })
     }
 
     /// Use the toolchain in `dir` with a commit that the caller knows, for
-    /// example from the catalogue.
+    /// example from the catalogue. zan does not know the release, so it
+    /// cannot pick an epoch for an unknown commit. Use
+    /// [`Toolchain::with_release`] to give it.
     pub fn with_githash(dir: impl Into<PathBuf>, githash: impl Into<String>) -> Self {
         Self {
             dir: dir.into(),
             githash: githash.into(),
+            release: None,
         }
+    }
+
+    /// The same toolchain with the release `release`, for example
+    /// `v4.38.0-rc2`.
+    #[must_use]
+    pub fn with_release(mut self, release: LeanRelease) -> Self {
+        self.release = Some(release);
+        self
     }
 
     /// The toolchain directory.
@@ -56,6 +75,15 @@ impl Toolchain {
     /// The Git commit of the toolchain's Lean, as `lean --githash` prints it.
     pub fn githash(&self) -> &str {
         &self.githash
+    }
+
+    /// The Lean release, if zan knows it.
+    ///
+    /// A nightly or a local build has a version such as
+    /// `4.39.0-nightly-2026-12-21`. zan puts it before `v4.39.0-rc1` and
+    /// after each `v4.38` release.
+    pub fn release(&self) -> Option<&LeanRelease> {
+        self.release.as_ref()
     }
 
     /// A program in `bin/`.
@@ -80,6 +108,39 @@ fn githash_of(header: &[u8; OLEAN_HEADER]) -> Option<String> {
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
     let text = std::str::from_utf8(&text[..end]).ok()?;
     (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())).then(|| text.to_owned())
+}
+
+/// The Lean version in an `.olean` header: text at bytes 7 to 40, for
+/// example `4.38.0-rc2`.
+fn release_of(header: &[u8; OLEAN_HEADER]) -> Option<LeanRelease> {
+    let text = &header[7..40];
+    let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+    parse_release(std::str::from_utf8(&text[..end]).ok()?)
+}
+
+/// Parse the Lean version of a header. A version with a suffix that is not
+/// `-rcN` or `-mN` is a build between two releases. It sorts before each
+/// pre-release of its version.
+fn parse_release(version: &str) -> Option<LeanRelease> {
+    let release = LeanRelease::parse(&format!("v{version}"));
+    if release.packed().is_some() {
+        return Some(release);
+    }
+    let core = version.split_once('-')?.0;
+    match LeanRelease::parse(&format!("v{core}")) {
+        LeanRelease::Version {
+            major,
+            minor,
+            patch,
+            pre: Pre::Release,
+        } => Some(LeanRelease::Version {
+            major,
+            minor,
+            patch,
+            pre: Pre::M(0),
+        }),
+        _ => None,
+    }
 }
 
 /// The platform of this zan build, for example `x86_64-linux`.
@@ -122,6 +183,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_release_from_the_header() {
+        let h = header("f0762daa887268d43a6198ba4c4eed7f8e3ad59b");
+        assert_eq!(release_of(&h), Some(LeanRelease::parse("v4.38.0-rc2")));
+        assert_eq!(parse_release("4.32.0"), Some(LeanRelease::parse("v4.32.0")));
+    }
+
+    #[test]
+    fn a_nightly_comes_between_two_releases() {
+        let nightly = parse_release("4.39.0-nightly-2026-12-21").unwrap();
+        assert!(nightly > LeanRelease::parse("v4.38.0"));
+        assert!(nightly < LeanRelease::parse("v4.39.0-rc1"));
+        assert_eq!(parse_release("x.y"), None);
+        assert_eq!(parse_release("nightly-2026-12-21"), None);
+    }
+
+    #[test]
     fn opens_a_toolchain_directory() {
         let dir = tempfile::tempdir().unwrap();
         let lib = dir.path().join("lib").join("lean");
@@ -133,6 +210,7 @@ mod tests {
         .unwrap();
         let t = Toolchain::open(dir.path()).unwrap();
         assert_eq!(t.githash(), "f0762daa887268d43a6198ba4c4eed7f8e3ad59b");
+        assert_eq!(t.release(), Some(&LeanRelease::parse("v4.38.0-rc2")));
         assert!(Toolchain::open(dir.path().join("missing")).is_err());
     }
 }

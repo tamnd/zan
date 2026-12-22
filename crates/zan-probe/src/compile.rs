@@ -21,13 +21,25 @@
 //! starts would get it too.
 //!
 //! A lock file `<tools>/probe/<epoch>/<githash>.lock` lets one zan at a time
-//! check, build and link the probe.
+//! check, build and link the probe. A zan that waits for the lock waits as
+//! long as the holder lives, not the 10 minutes of other locks of zan. The
+//! holder builds with no time limit, and the OS frees the lock when the holder
+//! stops. On a busy host the build can take longer than 10 minutes: on one
+//! test host, a build that takes 7 s on a quiet machine took more than 10
+//! minutes, and the second zan stopped while the first one went on.
+//! `ZAN_LOCK_TIMEOUT` still sets a limit when it is set.
+//!
+//! For a toolchain that zan does not know, zan tries the epoch of the nearest
+//! older known toolchain. If `lean -c` fails on that source, zan writes
+//! `<tools>/probe/<epoch>/<githash>.failed` with the source hash, the exit
+//! code and the error, so that it does not try the same build again.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use zan_fs::LockOptions;
 
@@ -41,6 +53,10 @@ const PROGRAM: &str = "zan-probe";
 
 /// The name of the file with the source hash.
 const STAMP: &str = "source.b3";
+
+/// The build step that compiles the probe source. It fails when the source
+/// does not fit the toolchain's Lake.
+const LEAN_C: &str = "lean -c";
 
 /// The name of the link to the toolchain's libraries.
 const LIB: &str = "lib";
@@ -63,6 +79,62 @@ fn temp_name(prefix: &str) -> String {
         std::process::id(),
         TEMP.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// The file that records a failed `lean -c` of one epoch with one toolchain.
+fn failed_path(tools: &Path, epoch: &Epoch, toolchain: &Toolchain) -> PathBuf {
+    probe_dir(tools, epoch, toolchain).with_extension("failed")
+}
+
+/// The `lean -c` failure of this epoch's source with this toolchain, if zan
+/// recorded one. A record of another source does not count.
+pub(crate) fn failed(tools: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Option<Error> {
+    let text = fs::read_to_string(failed_path(tools, epoch, toolchain)).ok()?;
+    let mut lines = text.splitn(3, '\n');
+    if lines.next()? != epoch.source_hash().to_hex().as_str() {
+        return None;
+    }
+    // A record with `-` in place of the exit code does not count: a signal
+    // stopped that `lean`. Earlier builds of this code wrote such records.
+    let status = lines.next()?.parse().ok()?;
+    Some(Error::Compile {
+        step: LEAN_C,
+        status: Some(status),
+        stderr: lines.next().unwrap_or_default().to_owned(),
+    })
+}
+
+/// Record that `lean -c` failed, if `error` says that the source does not
+/// compile. Other errors can pass, for example a full disk, so zan does not
+/// record them.
+pub(crate) fn remember_failure(
+    tools: &Path,
+    epoch: &Epoch,
+    toolchain: &Toolchain,
+    error: &Error,
+) -> Result<(), Error> {
+    let Some((status, stderr)) = source_failure(error) else {
+        return Ok(());
+    };
+    let text = format!("{}\n{status}\n{stderr}", epoch.source_hash().to_hex());
+    zan_fs::write_atomic(&failed_path(tools, epoch, toolchain), text.as_bytes())?;
+    Ok(())
+}
+
+/// The exit code and the error text of a `lean -c` that failed on the
+/// source. A `lean` that a signal stopped has no exit code, and 137 and 143
+/// are the codes that a shell gives for `SIGKILL` and `SIGTERM`. Then the OOM
+/// killer or a user stopped `lean`, for example on a full host, and the same
+/// source can compile at the next try.
+fn source_failure(error: &Error) -> Option<(i32, &str)> {
+    match error {
+        Error::Compile {
+            step: LEAN_C,
+            status: Some(status),
+            stderr,
+        } if !matches!(*status, 137 | 143) => Some((*status, stderr.as_str())),
+        _ => None,
+    }
 }
 
 /// The directory of the probe for one epoch and one toolchain.
@@ -98,7 +170,9 @@ pub(crate) fn ensure(
     let parent = dir.parent().unwrap_or(tools);
     fs::create_dir_all(parent).map_err(Error::io("create", parent))?;
     let lock_path = parent.join(format!("{}.lock", toolchain.githash()));
+    let wait = lock_wait(std::env::var_os(zan_fs::TIMEOUT_VAR).as_deref());
     let _lock = LockOptions::exclusive()
+        .timeout(wait)
         .lock(&lock_path, |holder| progress(Step::Wait { holder }))
         .map_err(Error::Lock)?;
 
@@ -118,6 +192,12 @@ pub(crate) fn ensure(
             dir.display()
         ),
     })
+}
+
+/// The time to wait for the build lock: the value of `ZAN_LOCK_TIMEOUT`, or
+/// no limit if it is not set or not valid.
+fn lock_wait(var: Option<&OsStr>) -> Option<Duration> {
+    var.and_then(zan_fs::parse_timeout)
 }
 
 /// Build the probe in a staging directory, then move it to `dir`. The
@@ -175,7 +255,7 @@ fn build_in(staging: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Result<(), 
     let libs = shared_libs(&lib)?;
 
     step(
-        "lean -c",
+        LEAN_C,
         Command::new(toolchain.bin("lean"))
             .current_dir(staging)
             .args(["-c", "Main.c", "Main.lean"]),
@@ -275,6 +355,36 @@ fn order(names: &[String]) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failure_of_the_source_is_recorded() {
+        let compile = |step, status| Error::Compile {
+            step,
+            status,
+            stderr: "Main.lean:31:10: error: Function expected".to_owned(),
+        };
+        assert_eq!(
+            source_failure(&compile(LEAN_C, Some(1))),
+            Some((1, "Main.lean:31:10: error: Function expected"))
+        );
+        // A signal stopped `lean`, or a shell killed it.
+        assert_eq!(source_failure(&compile(LEAN_C, None)), None);
+        assert_eq!(source_failure(&compile(LEAN_C, Some(137))), None);
+        assert_eq!(source_failure(&compile(LEAN_C, Some(143))), None);
+        // A failure after `lean -c` is not a failure of the source.
+        assert_eq!(source_failure(&compile("leanc -o", Some(1))), None);
+    }
+
+    #[test]
+    fn the_build_lock_waits_as_long_as_the_holder_lives() {
+        assert_eq!(lock_wait(None), None);
+        assert_eq!(lock_wait(Some(OsStr::new("soon"))), None);
+        assert_eq!(
+            lock_wait(Some(OsStr::new("90"))),
+            Some(Duration::from_secs(90))
+        );
+        assert_eq!(lock_wait(Some(OsStr::new("0"))), Some(Duration::ZERO));
+    }
 
     #[test]
     fn orders_the_shared_libraries_as_lake_does() {

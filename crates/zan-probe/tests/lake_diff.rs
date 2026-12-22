@@ -1,9 +1,9 @@
 //! Compare the probe with Lake itself, on real packages.
 //!
-//! For each package, Lake's `translate-config toml` writes the configuration
-//! as Lake sees it, and the probe loads the same file. The test builds the
-//! same TOML view from the probe output and compares the two. It also times
-//! the warm cache hit.
+//! For each package, the probe loads the configuration, and
+//! [`Probe::ask_lake`] asks the toolchain's Lake for it with
+//! `translate-config toml`, as zan does when the probe cannot run. The test
+//! compares the parts that both give, and times the warm cache hit.
 //!
 //! It needs a toolchain and a directory with one package in each
 //! subdirectory, so it runs only when both are set:
@@ -14,250 +14,88 @@
 //! ```
 //!
 //! `ZAN_PROBE_TOOLS` keeps the built probe between runs. `ZAN_PROBE_TIMEOUT`
-//! sets the time limit of one probe run in seconds, for a busy machine.
+//! sets the CPU time limit of one probe run in seconds.
 //! `ZAN_PROBE_ONLY` takes a list of package directory names, separated by
 //! commas, and skips the other packages.
+//!
+//! `translate-config toml` cannot keep every `require` as it is (see
+//! `as_toml_gives_it`), so the test changes both sides in the same way and
+//! prints a line for each `require` that it changed.
+//!
+//! A package that neither the probe nor Lake can load counts as the same.
+//! A corpus for an old toolchain often has a few, for example a lakefile
+//! that needs a newer Lake.
 
 #![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 use zan_probe::{Limits, Probe, ProbeOutput, Request, Toolchain};
 
-/// Lake writes option names with dots as bare keys in inline tables, for
-/// example `leanOptions = {doc.verso = true, doc.verso.suggestions = false}`.
-/// That is not valid TOML, because `doc.verso` is then a value and a table.
-/// Quote each such key, so that it stays one name.
-fn quote_dotted_inline_keys(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut open: Vec<char> = Vec::new();
-    let mut expect_key = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' | '\'' => {
-                expect_key = false;
-                out.push(c);
-                while let Some(d) = chars.next() {
-                    out.push(d);
-                    if d == '\\' && c == '"' {
-                        if let Some(e) = chars.next() {
-                            out.push(e);
-                        }
-                    } else if d == c {
-                        break;
-                    }
-                }
-            }
-            '{' | '[' => {
-                open.push(c);
-                expect_key = c == '{';
-                out.push(c);
-            }
-            '}' | ']' => {
-                open.pop();
-                expect_key = false;
-                out.push(c);
-            }
-            ',' => {
-                expect_key = open.last() == Some(&'{');
-                out.push(c);
-            }
-            c if c.is_whitespace() => out.push(c),
-            c if expect_key => {
-                expect_key = false;
-                let mut key = String::from(c);
-                while let Some(&d) = chars.peek() {
-                    if d == '=' || d.is_whitespace() {
-                        break;
-                    }
-                    key.push(d);
-                    chars.next();
-                }
-                if key.contains('.') {
-                    out.push('"');
-                    out.push_str(&key);
-                    out.push('"');
-                } else {
-                    out.push_str(&key);
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
+/// The fields that the probe and Lake both give.
+const COMMON: [&str; 8] = [
+    "package",
+    "requires",
+    "lean_libs",
+    "lean_exes",
+    "input_files",
+    "input_dirs",
+    "default_targets",
+    "cache_services",
+];
 
-fn value_json(v: &toml_edit::Value) -> Value {
-    use toml_edit::Value as T;
-    match v {
-        T::String(s) => Value::from(s.value().clone()),
-        T::Integer(i) => Value::from(*i.value()),
-        T::Float(f) => Value::from(*f.value()),
-        T::Boolean(b) => Value::from(*b.value()),
-        T::Datetime(d) => Value::from(d.value().to_string()),
-        T::Array(a) => Value::Array(a.iter().map(value_json).collect()),
-        T::InlineTable(t) => Value::Object(
-            t.iter()
-                .map(|(k, v)| (k.to_owned(), value_json(v)))
-                .collect(),
-        ),
-    }
-}
-
-fn table_json(t: &toml_edit::Table) -> Map<String, Value> {
-    t.iter()
-        .filter_map(|(k, item)| item_json(item).map(|v| (k.to_owned(), v)))
-        .collect()
-}
-
-fn item_json(item: &toml_edit::Item) -> Option<Value> {
-    match item {
-        toml_edit::Item::None => None,
-        toml_edit::Item::Value(v) => Some(value_json(v)),
-        toml_edit::Item::Table(t) => Some(Value::Object(table_json(t))),
-        toml_edit::Item::ArrayOfTables(a) => Some(Value::Array(
-            a.iter().map(|t| Value::Object(table_json(t))).collect(),
-        )),
-    }
-}
-
-/// Write nested option tables with dotted names, as the probe does.
-fn flatten_options(v: Value) -> Value {
-    fn flat(prefix: &str, v: Value, out: &mut Map<String, Value>) {
-        match v {
-            Value::Object(m) => {
-                for (k, v) in m {
-                    flat(&format!("{prefix}{k}."), v, out);
-                }
-            }
-            v => {
-                out.insert(prefix.trim_end_matches('.').to_owned(), v);
-            }
-        }
-    }
-    match v {
-        Value::Object(m) => Value::Object(
-            m.into_iter()
-                .map(|(k, v)| {
-                    let v = if matches!(k.as_str(), "leanOptions" | "moreServerOptions" | "options")
-                        && v.is_object()
-                    {
-                        let mut out = Map::new();
-                        flat("", v, &mut out);
-                        Value::Object(out)
-                    } else {
-                        flatten_options(v)
-                    };
-                    (k, v)
-                })
-                .collect(),
-        ),
-        Value::Array(a) => Value::Array(a.into_iter().map(flatten_options).collect()),
-        v => v,
-    }
-}
-
-/// Lake's view of a configuration, from `lake translate-config toml`.
-fn lake_view(toolchain: &Path, pkg: &Path, file: &str) -> Map<String, Value> {
-    let tmp = tempfile::tempdir().unwrap();
-    fs::copy(pkg.join(file), tmp.path().join(file)).unwrap();
-    let out = Command::new(toolchain.join("bin").join("lake"))
-        .args(["translate-config", "toml", "lake-view.toml"])
-        .current_dir(tmp.path())
-        .env_remove("LEAN_PATH")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}: lake translate-config failed:\n{}",
-        pkg.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = fs::read_to_string(tmp.path().join("lake-view.toml")).unwrap();
-    let doc: toml_edit::DocumentMut = quote_dotted_inline_keys(&text).parse().unwrap();
-    let Value::Object(mut view) = flatten_options(Value::Object(table_json(doc.as_table()))) else {
-        unreachable!()
-    };
-    // The probe gives cache services by name only.
-    view.remove("cache_service");
-    view
-}
-
-/// A `require` as Lake's `Dependency.toToml` writes it.
-fn require_toml(r: &Value) -> Value {
-    let mut t = Map::new();
-    t.insert("name".into(), r["name"].clone());
-    if r["scope"] != "" {
-        t.insert("scope".into(), r["scope"].clone());
-    }
-    let (ver, src) = (&r["version"], &r["src"]);
-    if !ver.is_null() {
-        if ver["kind"] == "git" {
-            if src["type"] == "git" && !src["rev"].is_null() {
-                if src["rev"] != ver["rev"] {
-                    t.insert(
-                        "version".into(),
-                        format!("git#{}", ver["rev"].as_str().unwrap()).into(),
-                    );
-                }
-            } else {
-                t.insert("rev".into(), ver["rev"].clone());
-            }
-        } else {
-            t.insert("version".into(), ver["range"].clone());
-        }
-    }
-    if src["type"] == "path" {
-        t.insert("path".into(), src["dir"].clone());
-        if src["copy"] == true {
-            t.insert("copy".into(), true.into());
-        }
-    } else if src["type"] == "git" {
-        t.insert("git".into(), src["url"].clone());
-        for (from, to) in [("rev", "rev"), ("subDir", "subDir")] {
-            if !src[from].is_null() {
-                t.insert(to.into(), src[from].clone());
-            }
-        }
-    }
-    if r["options"].as_object().is_some_and(|o| !o.is_empty()) {
-        t.insert("options".into(), r["options"].clone());
-    }
-    Value::Object(t)
-}
-
-/// The same view, made from the probe output.
-fn probe_view(out: &ProbeOutput) -> Map<String, Value> {
+/// The common fields of one output. Lake cannot see the syntax of a
+/// `require`, so `static` and `pos` are left out. Each `require` is changed
+/// as the TOML round trip of Lake changes it, and the second value says
+/// which `require`s changed.
+fn view(out: &ProbeOutput) -> (Map<String, Value>, Vec<String>) {
     let json = out.json();
-    let mut view = out.package().clone();
-    let non_empty = |k: &str| json[k].as_array().is_some_and(|a| !a.is_empty());
-    if non_empty("default_targets") {
-        view.insert("defaultTargets".into(), json["default_targets"].clone());
+    let mut changed = Vec::new();
+    let view = COMMON
+        .iter()
+        .map(|k| {
+            let mut v = json.get(*k).cloned().unwrap_or(Value::Null);
+            if *k == "requires"
+                && let Value::Array(reqs) = &mut v
+            {
+                for r in reqs.iter_mut() {
+                    if let Some(r) = r.as_object_mut() {
+                        r.remove("static");
+                        r.remove("pos");
+                    }
+                    changed.extend(as_toml_gives_it(r));
+                }
+            }
+            ((*k).to_owned(), v)
+        })
+        .collect();
+    (view, changed)
+}
+
+/// Change a `require` as Lake changes it when it writes the configuration
+/// to TOML and reads it back, and say what changed. TOML has one `rev` key
+/// for the revision of the Git source and for the version. So `require bar
+/// from git "url" @ "v1"` comes back with the version `git#v1`, and
+/// `require qux @ git "main" from git "url"` comes back with the source
+/// revision `main`. Only these two cases change: TOML holds all others.
+fn as_toml_gives_it(r: &mut Value) -> Option<String> {
+    if r["src"]["type"] != "git" {
+        return None;
     }
-    if non_empty("requires") {
-        let reqs = json["requires"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(require_toml);
-        view.insert("require".into(), Value::Array(reqs.collect()));
+    let (rev, version) = (r["src"]["rev"].clone(), r["version"].clone());
+    let name = r["name"].as_str().unwrap_or_default().to_owned();
+    if rev.is_null() && version["kind"] == "git" {
+        r["src"]["rev"] = version["rev"].clone();
+        Some(format!("{name}: source revision set to {}", version["rev"]))
+    } else if rev.is_string() && version.is_null() {
+        r["version"] = serde_json::json!({"kind": "git", "rev": rev});
+        Some(format!("{name}: version set to git {rev}"))
+    } else {
+        None
     }
-    for (k, key) in [
-        ("lean_libs", "lean_lib"),
-        ("lean_exes", "lean_exe"),
-        ("input_files", "input_file"),
-        ("input_dirs", "input_dir"),
-    ] {
-        if non_empty(k) {
-            view.insert(key.into(), json[k].clone());
-        }
-    }
-    view
 }
 
 fn config_file(pkg: &Path) -> Option<&'static str> {
@@ -271,14 +109,88 @@ fn median(mut times: Vec<Duration>) -> Duration {
     times[times.len() / 2]
 }
 
-#[test]
-fn quotes_dotted_keys_in_inline_tables_only() {
-    let text =
-        "a.b = 1\nleanOptions = {doc.verso = true, x = [1.5, \"p.q\"], doc.verso.s = false}\n";
-    assert_eq!(
-        quote_dotted_inline_keys(text),
-        "a.b = 1\nleanOptions = {\"doc.verso\" = true, x = [1.5, \"p.q\"], \"doc.verso.s\" = false}\n"
+/// Load one package with the probe and with Lake, print the result and
+/// the times, and say if both give the same configuration.
+#[allow(clippy::print_stderr)]
+fn same_as_lake(
+    probe: &Probe,
+    toolchain: &Toolchain,
+    req: &Request,
+    name: &str,
+    file: &str,
+) -> bool {
+    let start = Instant::now();
+    let loaded = probe.load(toolchain, req);
+    let cold = start.elapsed();
+    let start = Instant::now();
+    let lake = probe.ask_lake(toolchain, req);
+    let lake_time = start.elapsed();
+    let (loaded, lake) = match (loaded, lake) {
+        (Ok(l), Ok(k)) => (l, k),
+        (Err(p), Err(k)) => {
+            eprintln!(
+                "{name}: same, both fail\n  probe {}\n  lake  {}",
+                p.to_diagnostic().message(),
+                k.to_diagnostic().message()
+            );
+            return true;
+        }
+        (p, k) => {
+            eprintln!(
+                "{name}: DIFFERENT, one fails\n  probe {:?}\n  lake  {:?}",
+                p.err().map(|e| e.to_string()),
+                k.err().map(|e| e.to_string())
+            );
+            return false;
+        }
+    };
+
+    // zan does not keep Lake's answer for a lakefile with a local
+    // import, so that one has no warm hit.
+    let warm = if loaded.output.is_partial() && probe.cached(toolchain, req).unwrap().is_none() {
+        "none".to_owned()
+    } else {
+        let times = (0..21)
+            .map(|_| {
+                let start = Instant::now();
+                let hit = probe.load(toolchain, req).unwrap();
+                assert!(!hit.fresh, "{name}: no cache hit");
+                start.elapsed()
+            })
+            .collect();
+        format!("{:.2?}", median(times))
+    };
+
+    let ((probe_view, probe_changed), (lake_view, lake_changed)) =
+        (view(&loaded.output), view(&lake.output));
+    let same = probe_view == lake_view;
+    eprintln!(
+        "{name} ({file}): {} | {} {cold:.2?} | lake {lake_time:.2?} | warm hit {warm} | {} requires",
+        if same { "same" } else { "DIFFERENT" },
+        if loaded.output.is_partial() {
+            "lake fallback"
+        } else {
+            "probe"
+        },
+        loaded.output.requires().len(),
     );
+    for (side, changed) in [("probe", &probe_changed), ("lake", &lake_changed)] {
+        for c in changed {
+            eprintln!("  as TOML gives it, {side}: {c}");
+        }
+    }
+    if !same {
+        for k in COMMON {
+            if probe_view.get(k) != lake_view.get(k) {
+                eprintln!(
+                    "  {k}:\n    lake  {:?}\n    probe {:?}",
+                    lake_view.get(k),
+                    probe_view.get(k)
+                );
+            }
+        }
+    }
+    same
 }
 
 #[test]
@@ -291,26 +203,27 @@ fn same_configuration_as_lake() {
     ) else {
         return;
     };
-    let tc = PathBuf::from(tc);
-    let toolchain = Toolchain::open(&tc).unwrap();
+    let toolchain = Toolchain::open(PathBuf::from(tc)).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let tools =
         std::env::var_os("ZAN_PROBE_TOOLS").map_or_else(|| tmp.path().join("tools"), PathBuf::from);
 
     let start = Instant::now();
-    let program = Probe::new(&tools, tmp.path()).program(&toolchain).unwrap();
-    eprintln!(
-        "probe {} ready in {:.1?}",
-        program.display(),
-        start.elapsed()
-    );
+    match Probe::new(&tools, tmp.path()).program(&toolchain) {
+        Ok(program) => eprintln!(
+            "probe {} ready in {:.1?}",
+            program.display(),
+            start.elapsed()
+        ),
+        Err(e) => eprintln!("no probe, zan asks Lake: {}", e.to_diagnostic().message()),
+    }
 
     let mut limits = Limits::default();
     if let Some(secs) = std::env::var("ZAN_PROBE_TIMEOUT")
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        limits.timeout = Duration::from_secs(secs);
+        limits.cpu = Duration::from_secs(secs);
     }
     let only: Option<Vec<String>> = std::env::var("ZAN_PROBE_ONLY")
         .ok()
@@ -338,50 +251,7 @@ fn same_configuration_as_lake() {
         let probe = Probe::new(&tools, &cache).limits(limits);
         let req = Request::new(pkg, file);
 
-        let start = Instant::now();
-        let loaded = match probe.load(&toolchain, &req) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("{name}: probe failed: {}", e.to_diagnostic().message());
-                failed.push(name.into_owned());
-                continue;
-            }
-        };
-        let cold = start.elapsed();
-        let start = Instant::now();
-        let lake = lake_view(&tc, pkg, file);
-        let lake_time = start.elapsed();
-
-        let warm = median(
-            (0..21)
-                .map(|_| {
-                    let start = Instant::now();
-                    let hit = probe.load(&toolchain, &req).unwrap();
-                    assert!(!hit.fresh, "{name}: no cache hit");
-                    start.elapsed()
-                })
-                .collect(),
-        );
-
-        let probe_view = probe_view(&loaded.output);
-        let same = Value::Object(lake.clone()) == Value::Object(probe_view.clone());
-        eprintln!(
-            "{name} ({file}): {} | probe {cold:.2?} | lake {lake_time:.2?} | warm hit {warm:.2?} | {} requires",
-            if same { "same" } else { "DIFFERENT" },
-            loaded.output.requires().len(),
-        );
-        if !same {
-            let keys: std::collections::BTreeSet<&String> =
-                lake.keys().chain(probe_view.keys()).collect();
-            for k in keys {
-                if lake.get(k) != probe_view.get(k) {
-                    eprintln!(
-                        "  {k}:\n    lake  {:?}\n    probe {:?}",
-                        lake.get(k),
-                        probe_view.get(k)
-                    );
-                }
-            }
+        if !same_as_lake(&probe, &toolchain, &req, &name, file) {
             failed.push(name.into_owned());
         }
     }

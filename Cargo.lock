@@ -2028,12 +2028,16 @@ name = "zan-probe"
 version = "0.0.6"
 dependencies = [
  "blake3",
+ "libc",
  "serde_json",
  "tempfile",
  "toml_edit",
+ "windows-sys 0.61.2",
  "zan-errors",
  "zan-fs",
+ "zan-imports",
  "zan-lakefile",
+ "zan-version",
 ]
 
 [[package]]

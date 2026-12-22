@@ -18,8 +18,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use zan_probe::{Probe, Request, Toolchain};
+use zan_probe::{Error, Limit, Limits, Probe, Request, Toolchain};
 
 fn toolchain_dir() -> Option<PathBuf> {
     std::env::var_os("ZAN_PROBE_TOOLCHAIN").map(PathBuf::from)
@@ -203,7 +204,7 @@ package hello
 fn names_keep_their_escapes() {
     // `«Http.lean»` has one part and `Http.lean` has two. Lake writes both
     // with `Name.toString` into `lake-manifest.json`, so the probe must keep
-    // them apart.
+    // them apart, and give the same text as Lake.
     let Some(tc) = toolchain_dir() else { return };
     let toolchain = Toolchain::open(&tc).unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -225,20 +226,64 @@ fn names_keep_their_escapes() {
             "import Lake\nopen Lake DSL\n\npackage {name}\n\n{requires}\n@[default_target]\nlean_lib {lib}\n"
         );
         fs::write(ws.join("lakefile.lean"), &lakefile).unwrap();
-        let out = probe
-            .load(&toolchain, &Request::new(&ws, "lakefile.lean"))
-            .unwrap()
-            .output;
-        assert_eq!(out.name(), Some(*name), "{lakefile}");
-        let requires: Vec<String> = out.requires().into_iter().map(|r| r.name).collect();
-        assert_eq!(requires, names);
-        assert_eq!(out.default_targets(), [lib.as_str()]);
-        assert_eq!(out.lean_libs()[0]["name"], lib.as_str());
-        let parsed = zan_lakefile::LeanName::parse(out.name().unwrap());
+        let req = Request::new(&ws, "lakefile.lean");
+        let loaded = probe.load(&toolchain, &req).unwrap();
+        let lake = probe.ask_lake(&toolchain, &req).unwrap();
+        for out in [&loaded.output, &lake.output] {
+            assert_eq!(out.name(), Some(*name), "{lakefile}");
+            let requires: Vec<String> = out.requires().into_iter().map(|r| r.name).collect();
+            assert_eq!(requires, names);
+            assert_eq!(out.default_targets(), [lib.as_str()]);
+            assert_eq!(out.lean_libs()[0]["name"], lib.as_str());
+        }
+        let parsed = zan_lakefile::LeanName::parse(loaded.output.name().unwrap());
         assert_eq!(parsed.to_string(), *name);
-        let parsed = zan_lakefile::LeanName::parse(out.default_targets()[0]);
+        let parsed = zan_lakefile::LeanName::parse(loaded.output.default_targets()[0]);
         assert_eq!(parsed.to_string(), lib);
     }
     assert_eq!(zan_lakefile::LeanName::parse(names[0]).parts().len(), 1);
     assert_eq!(zan_lakefile::LeanName::parse(names[1]).parts().len(), 2);
+}
+
+#[test]
+#[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
+fn the_cpu_limit_stops_a_loop_and_not_a_wait() {
+    // Reading `import Lake` takes about 2 s of CPU time, so the limit is
+    // well above that. The wait is longer than the limit.
+    let Some(tc) = toolchain_dir() else { return };
+    let toolchain = Toolchain::open(&tc).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        cpu: Duration::from_secs(20),
+        ..Limits::default()
+    };
+    let probe = Probe::new(tmp.path().join("tools"), tmp.path().join("cache")).limits(limits);
+    let ws = workspace(
+        tmp.path(),
+        "import Lake\nopen Lake DSL\n\npackage spin\n\n\
+         #eval show IO Unit from do\n  let mut n := 0\n  repeat\n    n := n + 1\n",
+    );
+    let e = probe
+        .load(&toolchain, &Request::new(&ws, "lakefile.lean"))
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::Limit {
+                limit: Limit::Cpu(_),
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+
+    fs::write(
+        ws.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\n\npackage nap\n\n#eval IO.sleep 25000\n",
+    )
+    .unwrap();
+    let loaded = probe
+        .load(&toolchain, &Request::new(&ws, "lakefile.lean"))
+        .unwrap();
+    assert_eq!(loaded.output.name(), Some("nap"));
 }
