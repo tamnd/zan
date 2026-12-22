@@ -1,0 +1,180 @@
+//! The questions of `zan update` about a remote: its refs, the commit of
+//! an object, and the paths of a commit.
+
+mod common;
+
+use common::Fixture;
+use zan_git::{GitStore, Rev};
+
+#[test]
+fn ls_remote_gives_the_branches_the_tags_and_head() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let refs = repos.open(&remote).unwrap().ls_remote(&remote).unwrap();
+    let [c0, c1, c2] = [&fx.revs[0], &fx.revs[1], &fx.revs[2]];
+    assert_eq!(refs.head.as_deref(), Some("refs/heads/main"));
+    let get = |name: &str| {
+        refs.refs
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("no {name} in {refs:?}"))
+    };
+    assert_eq!(get("HEAD").oid, c2.as_str());
+    assert_eq!(get("refs/heads/main").oid, c2.as_str());
+    assert_eq!(get("refs/heads/main").peeled, None);
+    assert_eq!(get("refs/tags/v0").oid, c0.as_str());
+    assert_eq!(get("refs/tags/v0").peeled, None);
+    let v1 = get("refs/tags/v1");
+    assert_ne!(v1.oid, c1.as_str());
+    assert_eq!(v1.peeled.as_deref(), Some(c1.as_str()));
+    // git peels a tag of a tag to the commit.
+    assert_eq!(
+        get("refs/tags/v1-again").peeled.as_deref(),
+        Some(c1.as_str())
+    );
+}
+
+#[test]
+fn commit_of_peels_tags_and_gives_none_for_a_missing_object() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    let c1 = &fx.revs[1];
+    assert_eq!(repo.commit_of(c1, &remote).unwrap().as_ref(), Some(c1));
+    let refs = repo.ls_remote(&remote).unwrap();
+    let tag = |name: &str| -> Rev {
+        let found = refs.refs.iter().find(|r| r.name == name).unwrap();
+        found.oid.parse().unwrap()
+    };
+    assert_eq!(
+        repo.commit_of(&tag("refs/tags/v1"), &remote)
+            .unwrap()
+            .as_ref(),
+        Some(c1)
+    );
+    // A tag of a file is not a commit.
+    assert_eq!(
+        repo.commit_of(&tag("refs/tags/blob"), &remote).unwrap(),
+        None
+    );
+    let missing: Rev = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+    assert_eq!(repo.commit_of(&missing, &remote).unwrap(), None);
+    // With no remote, the answer is an error, not `None`.
+    fx.go_offline();
+    let other: Rev = "1123456789abcdef0123456789abcdef01234567".parse().unwrap();
+    assert!(repo.commit_of(&other, &remote).is_err());
+}
+
+#[test]
+fn exists_sees_files_and_directories() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    let [c0, c2] = [&fx.revs[0], &fx.revs[2]];
+    assert!(repo.exists(c2, ".", &remote).unwrap());
+    assert!(repo.exists(c2, "lakefile.toml", &remote).unwrap());
+    assert!(repo.exists(c2, "Dep", &remote).unwrap());
+    assert!(repo.exists(c2, "Dep/Extra.lean", &remote).unwrap());
+    assert!(!repo.exists(c2, "Dep/None.lean", &remote).unwrap());
+    assert!(!repo.exists(c0, "Dep", &remote).unwrap());
+    assert!(repo.exists(c2, "../x", &remote).is_err());
+}
+
+#[test]
+fn clone_state_reads_head_and_origin_and_sees_changes() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let git = fx.zan_git();
+    let dir = fx.path("work/pkg");
+    assert_eq!(git.clone_state(&dir).unwrap(), None);
+    fx.checkout(&repos, &fx.revs[1], &dir);
+    let state = git.clone_state(&dir).unwrap().unwrap();
+    assert_eq!(state.head.as_ref(), Some(&fx.revs[1]));
+    assert_eq!(state.origin.as_deref(), Some(fx.url.as_str()));
+    assert!(!git.clone_changed(&dir).unwrap());
+
+    // The build directory of the package does not count.
+    std::fs::create_dir_all(dir.join(".lake/build")).unwrap();
+    std::fs::write(dir.join(".lake/build/out"), "x").unwrap();
+    assert!(!git.clone_changed(&dir).unwrap());
+    std::fs::write(dir.join("new.txt"), "x").unwrap();
+    assert!(git.clone_changed(&dir).unwrap());
+    std::fs::remove_file(dir.join("new.txt")).unwrap();
+    std::fs::write(dir.join("lakefile.toml"), "changed").unwrap();
+    assert!(git.clone_changed(&dir).unwrap());
+
+    git.set_origin(&dir, "https://example.com/other").unwrap();
+    let state = git.clone_state(&dir).unwrap().unwrap();
+    assert_eq!(state.origin.as_deref(), Some("https://example.com/other"));
+}
+
+#[test]
+fn clone_local_tips_sees_commits_of_the_user() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let git = fx.zan_git();
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    let old = &fx.revs[1];
+
+    // A checkout of zan has only HEAD. Its tip is the old revision, and the
+    // store has it.
+    let zan = fx.path("work/zan");
+    fx.checkout(&repos, old, &zan);
+    let tips = git.clone_local_tips(&zan, &[]).unwrap();
+    assert!(tips.iter().all(|t| repo.has_commit(t).unwrap()), "{tips:?}");
+    assert_eq!(
+        git.clone_local_tips(&zan, std::slice::from_ref(old))
+            .unwrap(),
+        []
+    );
+
+    // A clone of Lake has its remote branches, so nothing is local.
+    let lake = fx.path("work/lake");
+    fx.lake_clone(old, &lake);
+    assert_eq!(git.clone_local_tips(&lake, &[]).unwrap(), []);
+
+    // A commit on a detached HEAD.
+    let detached = fx.path("work/detached");
+    fx.lake_clone(old, &detached);
+    fx.git(&detached, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    let tips = git
+        .clone_local_tips(&detached, std::slice::from_ref(old))
+        .unwrap();
+    assert_eq!(tips.len(), 1);
+    assert!(!repo.has_commit(&tips[0]).unwrap());
+
+    // A commit on a branch that is not checked out.
+    let branch = fx.path("work/branch");
+    fx.lake_clone(old, &branch);
+    fx.git(&branch, &["checkout", "-q", "-b", "work"]);
+    fx.git(&branch, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    fx.git(&branch, &["checkout", "-q", "--detach", old.as_str()]);
+    assert_eq!(
+        git.clone_local_tips(&branch, std::slice::from_ref(old))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A stash.
+    let stash = fx.path("work/stash");
+    fx.lake_clone(old, &stash);
+    std::fs::write(stash.join("lakefile.toml"), "changed").unwrap();
+    fx.git(&stash, &["stash", "push", "-q"]);
+    assert!(!git.clone_changed(&stash).unwrap());
+    assert_eq!(
+        git.clone_local_tips(&stash, std::slice::from_ref(old))
+            .unwrap()
+            .len(),
+        1
+    );
+}

@@ -1842,15 +1842,20 @@ dependencies = [
  "zan-errors",
  "zan-fetch",
  "zan-fs",
+ "zan-git",
  "zan-http",
  "zan-imports",
  "zan-lakefile",
  "zan-manifest",
  "zan-output",
+ "zan-probe",
+ "zan-reservoir",
+ "zan-resolver",
  "zan-self",
  "zan-store",
  "zan-toolchain",
  "zan-version",
+ "zan-workspace",
 ]
 
 [[package]]

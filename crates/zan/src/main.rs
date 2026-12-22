@@ -26,6 +26,7 @@ mod serve;
 #[cfg(unix)]
 mod setup;
 mod toolchain;
+mod update;
 
 use zan_cli::args::{CacheCommand, Command, GlobalArgs, SelfCommand, ToolchainCommand};
 use zan_cli::{OverrideError, Personality};
@@ -54,6 +55,7 @@ const AVAILABLE: &[&str] = &[
     "cache dir",
     "cache size",
     "gc",
+    "update",
     "self update",
     "self install",
     "self uninstall",
@@ -154,6 +156,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::New(args) => project::new(&args, &cli.global, &out),
         Command::Init(args) => project::init(&args, &cli.global, &out),
         Command::Doctor(args) => doctor::run(&args, &cli.global, &out),
+        Command::Update(args) => update::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }
