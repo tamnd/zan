@@ -1292,12 +1292,18 @@ fn lake_serve_with_server_args_runs_lake() {
 
 /// A Lake that makes a small Mathlib on `lake env`, as the real Lake
 /// clones a package of the manifest that is not on disk. It writes its
-/// arguments to `$LAKE_LOG`, and other commands fail.
+/// arguments to `$LAKE_LOG`. `lake exe` fails if the file `fail` is in
+/// the project, and other commands fail.
 const CLONING_LAKE: &str = r#"
 printf '%s\n' "$*" >> "$LAKE_LOG"
+if [ "$1" = exe ]; then
+  if [ -e fail ]; then exit 7; fi
+  exit 0
+fi
 if [ "$*" != env ]; then exit 7; fi
 m=.lake/packages/mathlib
-mkdir -p "$m"
+mkdir -p "$m/.git"
+echo 1111111111111111111111111111111111111111 > "$m/.git/HEAD"
 printf 'v4.37.1\n' > "$m/lean-toolchain"
 echo '-- Mathlib' > "$m/lakefile.lean"
 printf '{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "mathlib", "lakeDir": ".lake"}' > "$m/lake-manifest.json"
@@ -1375,4 +1381,74 @@ fn cache_get_reports_a_failed_clone() {
     assert!(stderr.contains("error: no network"), "{stderr}");
     assert!(stderr.contains("Z0303"), "{stderr}");
     assert!(stderr.contains("`lake env` failed"), "{stderr}");
+}
+
+#[test]
+fn a_lake_run_lets_the_next_cache_get_skip_lake() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    let manifest = home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    backdate(&manifest);
+    // A lakefile newer than the manifest, as `git clone` writes them.
+    let lakefile = home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.program("v4.37.1", "lake", CLONING_LAKE);
+    home.program("v4.37.1", "leantar", "exit 0\n");
+    let log = home.root.join("lake.log");
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    // Run `lake exe cache get`, and give what Lake wrote to its log.
+    let get = || {
+        let out = home
+            .command(&lake, &project, &[bin])
+            .args(["exe", "cache", "get"])
+            .env("LAKE_LOG", &log)
+            .env("ZAN_OFFLINE", "1")
+            .output()
+            .unwrap();
+        let lines = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(&log);
+        (lines, text(&out.stderr))
+    };
+
+    // The first run lets Lake clone Mathlib. Then zan gets the cache, and
+    // it is offline, so the file is missing.
+    let (lines, stderr) = get();
+    assert_eq!(lines, "env\n", "{stderr}");
+    assert!(stderr.contains("Z0101"), "{stderr}");
+    // The lakefile is still newer than the manifest, but Lake read both
+    // files and exited with status 0. So zan does the second run.
+    let (lines, stderr) = get();
+    assert_eq!(lines, "", "{stderr}");
+    assert!(stderr.contains("Z0101"), "{stderr}");
+    // A new time on the lakefile changes nothing.
+    fs::File::options()
+        .write(true)
+        .open(&lakefile)
+        .unwrap()
+        .set_modified(SystemTime::now())
+        .unwrap();
+    assert_eq!(get().0, "");
+
+    // A changed file sends the next run to Lake. Lake exits with status 0,
+    // so zan does the run after it.
+    let edits = [
+        ("lakefile.toml", "name = \"p\"\n# a comment\n".to_owned()),
+        ("lake-manifest.json", format!("{MATHLIB_MANIFEST}\n")),
+        ("lean-toolchain", "leanprover/lean4:v4.37.1\n".to_owned()),
+    ];
+    for (name, contents) in edits {
+        fs::write(project.join(name), contents).unwrap();
+        backdate(&manifest);
+        assert_eq!(get().0, "exe cache get\n", "{name}");
+        assert_eq!(get().0, "", "{name}");
+    }
+
+    // After a failed Lake run, the next run goes to Lake again.
+    fs::write(&lakefile, "name = \"p\"\n# another comment\n").unwrap();
+    home.file("p/fail", "");
+    assert_eq!(get().0, "exe cache get\n");
+    fs::remove_file(project.join("fail")).unwrap();
+    assert_eq!(get().0, "exe cache get\n");
+    assert_eq!(get().0, "");
 }
