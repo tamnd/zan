@@ -48,18 +48,27 @@ pub(crate) fn size(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
         let buckets: Vec<Value> = usage
             .buckets
             .iter()
-            .map(|b| json!({"name": b.name, "bytes": b.bytes, "files": b.files, "dirs": b.dirs}))
+            .map(|b| {
+                json!({
+                    "name": b.name,
+                    "bytes": b.bytes,
+                    "shared": b.shared,
+                    "files": b.files,
+                    "dirs": b.dirs,
+                })
+            })
             .collect();
         out.event(
             &Event::new("cache.size", out.elapsed_ms())
                 .field("path", usage.root.display().to_string())
                 .field("exists", usage.exists)
                 .field("bytes", usage.bytes)
+                .field("shared", usage.shared)
                 .field("buckets", buckets),
         );
         return Ok(());
     }
-    let rows: Vec<(String, String)> = usage
+    let rows: Vec<(String, String, u64)> = usage
         .buckets
         .iter()
         .filter(|b| b.files > 0 || b.dirs > 0)
@@ -67,26 +76,41 @@ pub(crate) fn size(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
             (
                 bucket_label(&b.name, b.files, b.dirs),
                 format::bytes(b.bytes),
+                b.shared,
             )
         })
         .collect();
     let head = format!("Store {}", show(&cx, &usage.root));
-    let total = if usage.exists {
-        format!("{} on disk", format::bytes(usage.bytes))
-    } else {
+    let total = if !usage.exists {
         "not created yet".to_owned()
+    } else if usage.shared > 0 {
+        format!(
+            "{} on disk, {} of it shared with files outside the store",
+            format::bytes(usage.bytes),
+            format::bytes(usage.shared)
+        )
+    } else {
+        format!("{} on disk", format::bytes(usage.bytes))
     };
     let width = rows
         .iter()
-        .map(|(label, _)| label.len() + 2)
+        .map(|(label, _, _)| label.len() + 2)
         .chain([head.len()])
         .max()
         .unwrap_or(0);
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{head:width$}  {total}");
-    for (label, bytes) in rows {
+    for (label, bytes, shared) in rows {
         let label = format!("  {label}");
-        let _ = writeln!(stdout, "{label:width$}  {bytes:>9}");
+        if shared > 0 {
+            let _ = writeln!(
+                stdout,
+                "{label:width$}  {bytes:>9}  ({} shared with files outside the store)",
+                format::bytes(shared)
+            );
+        } else {
+            let _ = writeln!(stdout, "{label:width$}  {bytes:>9}");
+        }
     }
     Ok(())
 }
@@ -149,7 +173,7 @@ pub(crate) fn clean(
         ));
     }
     out.summary(&format!(
-        "Removed {} ({}) in {}",
+        "Removed {} and freed {} in {}",
         format::count(cleaned.entries, "entry", "entries"),
         format::bytes(cleaned.bytes),
         elapsed(out)
@@ -272,19 +296,13 @@ fn bucket_size(store: &Store, bucket: &str) -> Result<(u64, u64), Diagnostic> {
     let Ok(list) = fs::read_dir(&dir) else {
         return Ok((0, 0));
     };
-    let mut entries = 0;
-    let mut bytes = 0;
-    for entry in list.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "lock") {
-            continue;
-        }
-        entries += 1;
-        bytes += zan_store::disk_usage(&path)
-            .map_err(|e| e.to_diagnostic())?
-            .bytes;
-    }
-    Ok((entries, bytes))
+    let paths: Vec<PathBuf> = list
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_none_or(|e| e != "lock"))
+        .collect();
+    let bytes = zan_store::own_bytes(&paths).map_err(|e| e.to_diagnostic())?;
+    Ok((paths.len() as u64, bytes))
 }
 
 /// `zan gc`: remove the toolchains that no root names and that nobody used
@@ -320,7 +338,7 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
         .collect();
     let own = plan
         .removals()
-        .map(|c| zan_store::own_bytes(&c.path))
+        .map(|c| zan_store::own_bytes(std::slice::from_ref(&c.path)))
         .collect::<Result<Vec<u64>, _>>()
         .map_err(|e| e.to_diagnostic())?;
 
@@ -434,7 +452,7 @@ pub(crate) fn estimate_freed(store: &Store, plan: &Plan) -> u64 {
                 bytes += zan_store::disk_bytes(&meta);
             }
         }
-        bytes += zan_store::own_bytes(&candidate.path).unwrap_or(0);
+        bytes += zan_store::own_bytes(std::slice::from_ref(&candidate.path)).unwrap_or(0);
     }
     bytes
 }

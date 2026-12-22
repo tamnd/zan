@@ -134,6 +134,39 @@ fn size_reads_and_does_not_make_a_store() {
     assert!(text.contains("  toolchains (1)"), "{text}");
 }
 
+// Lake links the artifacts of a project into `lake-v1`. `size` shows that
+// part, and `clean` does not count it as freed.
+#[cfg(unix)]
+#[test]
+fn size_and_clean_show_files_shared_with_a_project() {
+    let home = Home::new();
+    Store::open(home.cache()).unwrap();
+    let lake = home.cache().join("lake-v1");
+    fs::create_dir_all(&lake).unwrap();
+    fs::write(lake.join("a.olean"), vec![1u8; 100_000]).unwrap();
+    let project = home.root.join("a.olean");
+    fs::hard_link(lake.join("a.olean"), &project).unwrap();
+
+    let out = home.run(&["--json", "cache", "size"]);
+    let size = &json_events(&out)[0];
+    let shared = size["shared"].as_u64().unwrap();
+    assert!(shared >= 100_000, "{size}");
+    let buckets = size["buckets"].as_array().unwrap();
+    let bucket = buckets.iter().find(|b| b["name"] == "lake-v1").unwrap();
+    assert_eq!(bucket["shared"], shared);
+    let out = home.run(&["cache", "size"]);
+    assert!(
+        stdout(&out).contains("shared with files outside the store"),
+        "{}",
+        stdout(&out)
+    );
+
+    let out = home.run(&["--json", "cache", "clean"]);
+    let cleaned = events_of(&out).last().unwrap().clone();
+    assert!(cleaned["bytes"].as_u64().unwrap() < 100_000, "{cleaned}");
+    assert!(project.is_file());
+}
+
 #[test]
 fn clean_refuses_a_directory_that_is_not_a_store() {
     let home = Home::new();

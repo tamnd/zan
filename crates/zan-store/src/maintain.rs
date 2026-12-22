@@ -149,7 +149,8 @@ impl Pruned {
 pub struct Cleaned {
     /// The number of entries that zan removed from the buckets.
     pub entries: u64,
-    /// The disk bytes of the removed data.
+    /// The disk bytes that the removal freed. A file with a hard link
+    /// outside the store, for example in a project, frees nothing.
     pub bytes: u64,
     /// The entries that another process holds a lock on. Clean keeps them.
     pub busy: Vec<PathBuf>,
@@ -473,13 +474,19 @@ impl Store {
     }
 }
 
-/// The disk bytes under `path` that are not objects: the directories, the
-/// symlinks, and the files with no hard link outside `path`. A release of
-/// `path` and the next prune free these bytes and the objects that nothing
-/// else uses. A missing path gives 0.
-pub fn own_bytes(path: &Path) -> Result<u64, Error> {
+/// The disk bytes that a removal of these paths frees: the directories,
+/// the symlinks, and each file whose hard links are all under these paths.
+/// A file with a link elsewhere, for example an object in `objects-v1` or
+/// an artifact that Lake also linked into a project, frees nothing. Each
+/// file counts once. A missing path gives 0.
+///
+/// zan reads the link count on Unix only. On other systems each file
+/// counts as if it had one link.
+pub fn own_bytes(paths: &[PathBuf]) -> Result<u64, Error> {
     let mut released = Released::default();
-    released.scan(path)?;
+    for path in paths {
+        released.scan(path)?;
+    }
     Ok(released.bytes())
 }
 
@@ -676,19 +683,11 @@ pub fn disk_bytes(meta: &fs::Metadata) -> u64 {
     meta.len()
 }
 
-/// The disk bytes of a path and everything under it. Symlinks are not
-/// followed.
+/// The disk bytes that a removal of `path` frees, see [`own_bytes`]. zan
+/// removes each path right after it counts it, so a file that two removed
+/// paths share counts with the last one.
 fn tree_bytes(path: &Path) -> Result<u64, Error> {
-    let mut total = 0;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        let Some(meta) = stat(&path)? else { continue };
-        total += disk_bytes(&meta);
-        if meta.is_dir() {
-            stack.extend(entries(&path)?.into_iter().map(|(p, _)| p));
-        }
-    }
-    Ok(total)
+    own_bytes(&[path.to_path_buf()])
 }
 
 /// Remove a read-only file. Windows refuses to remove a read-only file, so

@@ -420,6 +420,46 @@ fn clean_keeps_the_markers_the_locks_and_busy_entries() {
     assert!(store.tree(&tree).is_ok());
 }
 
+// Each inode counts once, and a file with a link outside the store frees
+// nothing. Lake 4.38 links the artifacts of a project into `lake-v1`, so
+// most of that bucket can be shared.
+#[cfg(unix)]
+#[test]
+fn clean_counts_the_bytes_that_it_frees() {
+    let (dir, store) = store();
+    toolchain(&store, "x", &[("bin/lean", &vec![1u8; 40_000])]);
+    let lake = store.root().join("lake-v1");
+    fs::create_dir_all(lake.join("artifacts")).unwrap();
+    // Two links in the store, and one artifact that a project links too.
+    fs::write(lake.join("artifacts/a.olean"), vec![2u8; 30_000]).unwrap();
+    fs::hard_link(lake.join("artifacts/a.olean"), lake.join("a-copy.olean")).unwrap();
+    fs::write(lake.join("artifacts/b.olean"), vec![3u8; 50_000]).unwrap();
+    let project = dir.path().join("project.olean");
+    fs::hard_link(lake.join("artifacts/b.olean"), &project).unwrap();
+
+    let usage = zan_store::disk_usage(store.root()).unwrap();
+    let bucket = usage.buckets.iter().find(|b| b.name == "lake-v1").unwrap();
+    let b = fs::metadata(&project).unwrap();
+    assert_eq!(bucket.shared, zan_store::disk_bytes(&b));
+    assert_eq!(usage.shared, bucket.shared);
+    let toolchains = usage
+        .buckets
+        .iter()
+        .find(|b| b.name == "toolchains-v1")
+        .unwrap();
+    assert_eq!(toolchains.shared, 0);
+
+    let lock = store.lock(|_| {}).unwrap();
+    let before = zan_store::disk_usage(store.root()).unwrap().bytes;
+    let cleaned = store.clean(&lock).unwrap();
+    let after = zan_store::disk_usage(store.root()).unwrap().bytes;
+    // The store no longer has the shared file, but the disk keeps it.
+    assert_eq!(cleaned.bytes, before - after - zan_store::disk_bytes(&b));
+    assert!(cleaned.bytes >= 70_000, "{cleaned:?}");
+    assert!(cleaned.bytes < 150_000, "{cleaned:?}");
+    assert_eq!(fs::read(&project).unwrap(), vec![3u8; 50_000]);
+}
+
 #[test]
 fn clear_bucket_removes_one_bucket() {
     let (_dir, store) = store();
