@@ -52,6 +52,20 @@ fail() {
     exit 1
 }
 
+# The time in seconds, with milliseconds.
+now() {
+    perl -MTime::HiRes=time -e 'printf "%.3f", time'
+}
+
+# The seconds of `lake --version` through the proxy.
+lake_version() {
+    local start end
+    start="$(now)"
+    lake "+$toolchain" --version > /dev/null || fail "lake --version failed"
+    end="$(now)"
+    echo "$end - $start" | bc
+}
+
 # The directory of the toolchain in the store $ZAN_CACHE_DIR.
 toolchain_dir() {
     dirname "$(dirname "$(find "$ZAN_CACHE_DIR/toolchains-v1" -maxdepth 3 -path '*/bin/lake' | head -1)")"
@@ -85,6 +99,8 @@ checked="$(find "$tc" -type f \( -perm +0111 -o -name '*.dylib' -o -name '*.so' 
 links="$(linked "$tc")"
 [ -z "$links" ] || fail "files with more than one name: $links"
 echo "$checked programs and libraries, each with one name"
+first="$(lake_version)"
+echo "first lake --version of a new install: $first s" | tee -a "$summary"
 build new
 
 step "2. the steps of an install, with the real lake"
@@ -108,16 +124,10 @@ grep -q 'are hard links of store files' "$work/doctor" || {
 grep 'hard links of store files' "$work/doctor"
 
 step "one run of lake --version repairs the toolchain"
-start="$(perl -MTime::HiRes=time -e 'printf "%.3f", time')"
-lake "+$toolchain" --version || fail "the run that repairs the toolchain failed"
-end="$(perl -MTime::HiRes=time -e 'printf "%.3f", time')"
-seconds="$(echo "$end - $start" | bc)"
+seconds="$(lake_version)"
 links="$(linked "$tc")"
 [ -z "$links" ] || fail "files with more than one name after the repair: $links"
-start="$(perl -MTime::HiRes=time -e 'printf "%.3f", time')"
-lake "+$toolchain" --version > /dev/null
-end="$(perl -MTime::HiRes=time -e 'printf "%.3f", time')"
-again="$(echo "$end - $start" | bc)"
+again="$(lake_version)"
 echo "repair of $before files and lake --version: $seconds s, next lake --version: $again s" |
     tee -a "$summary"
 zan doctor > "$work/doctor" 2>&1 || true

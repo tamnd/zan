@@ -11,7 +11,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use zan_fs::{LockOptions, clone_or_copy, loaded_by_dyld};
+use zan_fs::{LockOptions, clone_or_copy};
 
 use crate::Dirs;
 
@@ -142,7 +142,7 @@ fn walk(dir: &Path, found: &mut Vec<PathBuf>, temp: &mut dyn FnMut(&Path)) {
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if meta.nlink() > 1 && loaded_by_dyld(name, meta.mode() & 0o111 != 0) {
+        if meta.nlink() > 1 && zan_fs::loaded_by_dyld(name, meta.mode() & 0o111 != 0) {
             found.push(path);
         }
     }
@@ -242,10 +242,10 @@ mod tests {
         let before = modes(&fx.objects);
         let repaired = repair_links(&fx.dirs, &fx.dir, &lake);
         assert!(!repaired.busy);
-        assert!(repaired.failed.is_empty());
+        assert_eq!(repaired.failed, Vec::<PathBuf>::new());
         assert_eq!(repaired.fixed.len(), 4);
         assert_eq!(repaired.fixed.last(), Some(&lake));
-        assert!(hard_linked(&fx.dir).is_empty());
+        assert_eq!(hard_linked(&fx.dir), Vec::<PathBuf>::new());
         for file in &repaired.fixed {
             assert_eq!(links(file), 1);
             let rel = file.strip_prefix(&fx.dir).unwrap().to_str().unwrap();
@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(links(&lake), 3);
         assert_eq!(links(&lean), 1);
         let repaired = repair_links(&fx.dirs, &fx.dir, &lake);
-        assert_eq!(repaired.fixed, [lake.clone()]);
+        assert_eq!(repaired.fixed, std::slice::from_ref(&lake));
         assert!(!temp.exists());
         assert_eq!(links(&lake), 1);
     }
@@ -287,7 +287,7 @@ mod tests {
         let _held = LockOptions::exclusive().lock(&lock, |_| {}).unwrap();
         let repaired = repair_links(&fx.dirs, &fx.dir, &lake);
         assert!(repaired.busy);
-        assert!(repaired.fixed.is_empty());
+        assert_eq!(repaired.fixed, Vec::<PathBuf>::new());
         assert_eq!(links(&lake), 2);
     }
 
