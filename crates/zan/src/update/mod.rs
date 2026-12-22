@@ -56,6 +56,9 @@
 //! if one changed while zan ran, zan does not write them (Z0903), but
 //! `.lake/packages` can already have the new revisions.
 //!
+//! `zan new` and `zan init` get the packages of a Mathlib template with
+//! [`new_project`], in place of the `lake update` that `lake new` runs.
+//!
 //! After an update that changed the manifest, [`hooks`] runs the
 //! `post_update` hooks of the packages through Lake. `zan add` and
 //! `zan remove` run them in the same way.
@@ -91,8 +94,8 @@ use zan_imports::Name;
 use zan_output::Event as OutEvent;
 use zan_reservoir::Reservoir;
 use zan_resolver::{
-    ConfigLang, ExistingClone, Input, Level, Outcome, Require, RequireSource, Root, Step,
-    UpdateEpoch,
+    ConfigLang, ExistingClone, Input, Level, Outcome, Ref, Refs, Require, RequireSource, Root,
+    Step, UpdateEpoch,
 };
 use zan_store::Store;
 use zan_toolchain::Settings;
@@ -106,10 +109,12 @@ use crate::active::{self, Found as Active};
 use crate::toolchain::Context;
 use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, write_files};
+use hooks::MATHLIB;
 pub(crate) use plain::{cache_note, check_names, mathlib_clone_pins};
 pub(crate) use source::LazyGit;
+pub(crate) use source::Prober;
+use source::RealSource;
 pub(crate) use source::remote;
-use source::{Prober, RealSource};
 pub(crate) use steps::{Keep, Removal, Runner, tidy};
 
 /// The newest release of Lean whose `lake update` zan knows, as
@@ -122,6 +127,9 @@ const MAX_ROUNDS: usize = 4;
 
 /// The `lean-toolchain` file, relative to the workspace.
 pub(crate) const TOOLCHAIN_FILE: &str = "lean-toolchain";
+
+/// The Reservoir scope of Mathlib in the templates of `lake new`.
+const MATHLIB_SCOPE: &str = "leanprover-community";
 
 /// The lock of the workspace, relative to it.
 const LOCK: [&str; 3] = [".lake", "zan", "lock"];
@@ -386,9 +394,100 @@ pub(crate) fn update_in(
             if job.plain() {
                 session.check_names_for_lake(job, &toolchain)?;
             }
-            delegate(&ws, &toolchain, args, global, out)
+            if job.dry_run {
+                return Err(Error::DryRunDelegated { toolchain }.into());
+            }
+            delegate(
+                &ws,
+                &toolchain,
+                &args.packages,
+                args.no_toolchain_update,
+                global,
+                out,
+            )
         }
     }
+}
+
+/// Get the packages of the project that `zan new` or `zan init` just made
+/// in `dir` from a Mathlib template, as the `lake update` of `lake new`
+/// does. With `update_toolchain`, `lean-toolchain` takes the toolchain of
+/// the packages, as with `lake update`. Else it stays, as with
+/// `lake update --keep-toolchain`.
+///
+/// `tag` is the Mathlib tag of the lakefile, if it names a Lean release.
+/// A release tag does not move, so zan takes it from the store when the
+/// store has it and its commit, and says so. A new project needs only the
+/// Git URL of Mathlib from Reservoir, so zan uses a saved answer of any
+/// age. With the packages in the store too, zan then uses no network.
+///
+/// When another thread installs the toolchain of the project, `installing`
+/// says so. zan then waits for that install only when it needs the
+/// toolchain, for example to read the `lakefile.lean` of Mathlib.
+///
+/// The `bool` is `true` when zan ran the `lake update` of the toolchain,
+/// because it does not know that Lake. That run has the hook of Mathlib,
+/// which gets the build files.
+pub(crate) fn new_project(
+    dir: &Path,
+    tag: Option<&str>,
+    update_toolchain: bool,
+    installing: Option<&Installing<'_>>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(Ended, bool), Diagnostic> {
+    let job = Job {
+        to_update: Vec::new(),
+        update_toolchain,
+        dry_run: false,
+        hooks: HookMode::CacheNext,
+        style: Style::Lake,
+    };
+    let mut cx = Context::new(global)?;
+    cx.cwd = dir.to_path_buf();
+    open_session(&cx, global, Some(dir), false, installing, |session| {
+        let ws = session.ws().to_owned();
+        let _lock = lock_workspace(&ws, out)?;
+        if let Some(tag) = tag
+            && let Some(commit) = session.tag_from_store(MATHLIB_SCOPE, MATHLIB, tag)
+        {
+            show_stored_tag(MATHLIB, tag, &commit, out);
+        }
+        let mut hooks = Ended::Done;
+        let mut last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
+            hooks = finish(last, git, &job, global, out)?;
+            Ok(())
+        };
+        match session.rounds(&job, None, &mut last, out)? {
+            Rounds::Done => Ok((hooks, false)),
+            Rounds::Unknown { toolchain } => {
+                // Lake installs no toolchain that zan installs now.
+                if let Some(installing) = installing {
+                    let _ = (installing.wait)();
+                }
+                delegate(&ws, &toolchain, &[], !update_toolchain, global, out)
+                    .map(|ended| (ended, true))
+            }
+        }
+    })
+}
+
+/// Say that zan took the tag `tag` of `name` from the store, and its
+/// commit.
+fn show_stored_tag(name: &str, tag: &str, commit: &str, out: &Output) {
+    if out.mode() == zan_output::Mode::Json {
+        out.event(
+            &OutEvent::new("update.stored_tag", out.elapsed_ms())
+                .field("package", name)
+                .field("tag", tag)
+                .field("commit", commit),
+        );
+        return;
+    }
+    let short = commit.get(..12).unwrap_or(commit);
+    out.summary(&format!(
+        "zan took the tag {tag} of {name} from the store: commit {short}. It did not ask the remote"
+    ));
 }
 
 /// What `zan update`, `zan add` and `zan remove` share: the workspace,
@@ -407,6 +506,11 @@ pub(crate) struct Session<'a> {
     reservoir: &'a Reservoir<'a>,
     /// The git of zan and the Git store.
     pub(crate) git: LazyGit<'a>,
+    /// Refs that zan took from the store in place of `git ls-remote`, by
+    /// URL. See [`Session::tag_from_store`].
+    known_refs: BTreeMap<String, Refs>,
+    /// The toolchain that another thread installs, if any.
+    installing: Option<&'a Installing<'a>>,
 }
 
 impl fmt::Debug for Session<'_> {
@@ -423,20 +527,37 @@ pub(crate) fn with_session<T>(
     f: impl FnOnce(&mut Session<'_>) -> Result<T, Diagnostic>,
 ) -> Result<T, Diagnostic> {
     let cx = Context::new(global)?;
-    let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
-        .map_err(|e| e.to_diagnostic())?;
+    open_session(&cx, global, global.project.as_deref(), true, None, f)
+}
+
+/// [`with_session`] for the workspace at `cx.cwd` or `project`. With
+/// `refresh`, zan asks Reservoir each time. Without it, zan uses a saved
+/// answer of any age, and asks only when it has none. `installing` is a
+/// toolchain that another thread installs.
+fn open_session<T>(
+    cx: &Context,
+    global: &GlobalArgs,
+    project: Option<&Path>,
+    refresh: bool,
+    installing: Option<&Installing<'_>>,
+    f: impl FnOnce(&mut Session<'_>) -> Result<T, Diagnostic>,
+) -> Result<T, Diagnostic> {
+    let found = zan_workspace::find_root(&cx.cwd, project).map_err(|e| e.to_diagnostic())?;
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let url_map = url_map()?;
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
     let client = crate::net::client(global)?;
-    let reservoir = Reservoir::new(
+    let mut reservoir = Reservoir::new(
         &client,
         zan_reservoir::api_url(|name| std::env::var(name).ok()),
         &store,
     )
-    .refresh(true);
+    .refresh(refresh);
+    if !refresh {
+        reservoir = reservoir.max_age(std::time::Duration::MAX);
+    }
     let mut session = Session {
-        cx: &cx,
+        cx,
         global,
         found: &found,
         settings: &settings,
@@ -444,8 +565,44 @@ pub(crate) fn with_session<T>(
         store: &store,
         reservoir: &reservoir,
         git: LazyGit::new(&store),
+        known_refs: BTreeMap::new(),
+        installing,
     };
     f(&mut session)
+}
+
+/// A toolchain that another thread installs while `zan new` gets the
+/// packages.
+pub(crate) struct Installing<'a> {
+    /// The toolchain, as in `lean-toolchain`.
+    pub(crate) name: &'a str,
+    /// Wait for the install, and give the directory of the toolchain.
+    pub(crate) wait: &'a dyn Fn() -> Result<PathBuf, Diagnostic>,
+}
+
+impl fmt::Debug for Installing<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Installing")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The directory of the toolchain `active`. zan installs it if needed, or
+/// waits for `installing` if that is the same toolchain.
+fn toolchain_dir(
+    cx: &Context,
+    global: &GlobalArgs,
+    active: &Active,
+    installing: Option<&Installing<'_>>,
+) -> Result<PathBuf, Diagnostic> {
+    if active.location.is_none()
+        && let Some(installing) = installing
+        && active.name.to_string() == installing.name
+    {
+        return (installing.wait)();
+    }
+    crate::proxy::toolchain_dir(cx, global, active)
 }
 
 /// What the resolver must do in [`Session::rounds`].
@@ -458,8 +615,8 @@ pub(crate) struct Job {
     pub(crate) update_toolchain: bool,
     /// Show the steps, and change nothing.
     pub(crate) dry_run: bool,
-    /// Do not run the `post_update` hooks.
-    pub(crate) no_hooks: bool,
+    /// What to do with the `post_update` hooks.
+    pub(crate) hooks: HookMode,
     /// Plain `zan update`, or the messages and files of Lake only.
     pub(crate) style: Style,
 }
@@ -476,6 +633,19 @@ pub(crate) enum Style {
     Lake,
 }
 
+/// What the update does with the `post_update` hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookMode {
+    /// Run the hooks. For the hook of Mathlib, say to run `zan cache get`.
+    Run,
+    /// Run the hooks. The caller gets the build files of Mathlib after the
+    /// update, or says why not, so the update does not say to run
+    /// `zan cache get`.
+    CacheNext,
+    /// Do not run the hooks (`--no-hooks`).
+    Skip,
+}
+
 impl Job {
     /// Whether this is plain `zan update`.
     pub(crate) fn plain(&self) -> bool {
@@ -488,7 +658,11 @@ impl Job {
             to_update: args.packages.iter().map(|p| lake_name(p)).collect(),
             update_toolchain: !args.no_toolchain_update,
             dry_run: args.dry_run,
-            no_hooks: args.no_hooks,
+            hooks: if args.no_hooks {
+                HookMode::Skip
+            } else {
+                HookMode::Run
+            },
             style: if args.lake_compat {
                 Style::Lake
             } else {
@@ -592,6 +766,42 @@ impl<'a> Session<'a> {
         active::find(self.cx, self.global.toolchain.as_deref(), self.settings)
     }
 
+    /// Take the tag `tag` of the Reservoir package `scope/name` from the
+    /// store, if the store has the tag and its commit. The resolver then
+    /// does not run `git ls-remote` for the URL of the package. The URL
+    /// is the one of `LAKE_PKG_URL_MAP`, or else the one of Reservoir, as
+    /// the resolver takes it. Gives the commit of the tag, or `None` if
+    /// zan must ask the remote.
+    ///
+    /// Only a tag that does not move may come from the store, such as a
+    /// release tag of Mathlib. The store has the tags of the remote at
+    /// its last fetch.
+    pub(crate) fn tag_from_store(&mut self, scope: &str, name: &str, tag: &str) -> Option<String> {
+        let url = match self.url_map.get(&lake_name(name)) {
+            Some(url) => url.clone(),
+            None => self.reservoir.package(scope, name).ok()??.git?.url,
+        };
+        let user_urls = user_urls(&[], self.url_map);
+        let remote = source::remote(self.ws(), &url, &user_urls).ok()?;
+        let repos = self.git.repos().ok()?;
+        let repo = repos.open(&remote).ok()?;
+        let found = repo.local_tag(tag).ok()??;
+        let commit = found.peeled.clone().unwrap_or_else(|| found.oid.clone());
+        if !repo.has(&Rev::parse(&commit).ok()?) {
+            return None;
+        }
+        let refs = Refs {
+            head: None,
+            refs: vec![Ref {
+                name: found.name,
+                oid: found.oid,
+                peeled: found.peeled,
+            }],
+        };
+        self.known_refs.insert(url, refs);
+        Some(commit)
+    }
+
     /// A source for the toolchain `active`, for `f`.
     pub(crate) fn with_source<T>(
         &mut self,
@@ -599,10 +809,10 @@ impl<'a> Session<'a> {
         user_urls: BTreeSet<String>,
         f: impl FnOnce(&mut RealSource<'_, '_, '_>) -> T,
     ) -> T {
-        let (cx, global) = (self.cx, self.global);
+        let (cx, global, installing) = (self.cx, self.global, self.installing);
         let ws = self.found.dir.clone();
         let mut prober = Prober::new(self.store, &ws, || {
-            crate::proxy::toolchain_dir(cx, global, active)
+            toolchain_dir(cx, global, active, installing)
         });
         let name = active.name.to_string();
         let mut source = RealSource::new(
@@ -684,6 +894,9 @@ impl<'a> Session<'a> {
                         hooks: &round.hooks,
                     };
                     finish(&last, &mut self.git)?;
+                    if !job.dry_run {
+                        crate::proxy::note_project(self.cx, &ws, last.toolchain);
+                    }
                     return Ok(Rounds::Done);
                 }
                 Outcome::Restart { toolchain, steps } => {
@@ -761,9 +974,10 @@ impl<'a> Session<'a> {
         let ws = self.found.dir.clone();
         let name = wanted.active.name.to_string();
         let (cx, global, active) = (self.cx, self.global, wanted.active);
+        let installing = self.installing;
         // One prober for the round, so zan probes the root once.
         let mut prober = Prober::new(self.store, &ws, || {
-            crate::proxy::toolchain_dir(cx, global, active)
+            toolchain_dir(cx, global, active, installing)
         });
         // `zan add` and `zan remove` give the root.
         if wanted.root.is_none() {
@@ -809,6 +1023,13 @@ impl<'a> Session<'a> {
             user_urls.clone(),
             wanted.toolchain_file.map(str::to_owned),
         );
+        // Lake before v4.35 lists all refs of a clone, so the refs of one
+        // tag are not enough there.
+        if wanted.epoch.fetches_revisions() {
+            for (url, refs) in &self.known_refs {
+                source.know_refs(url, refs.clone());
+            }
+        }
         source.prefetch_refs(&refs_wanted(&input));
         let result = zan_resolver::resolve(&input, wanted.epoch, &mut source, &mut events);
         let mut hooks = source.hooks;
@@ -1222,7 +1443,7 @@ fn existing_clones(
 }
 
 /// `LAKE_PKG_URL_MAP`: a JSON object from package names to URLs.
-fn url_map() -> Result<BTreeMap<Name, String>, Error> {
+pub(crate) fn url_map() -> Result<BTreeMap<Name, String>, Error> {
     let Some(text) = std::env::var_os("LAKE_PKG_URL_MAP") else {
         return Ok(BTreeMap::new());
     };
@@ -1323,22 +1544,17 @@ pub(crate) fn run_steps(
 fn delegate(
     ws: &Path,
     toolchain: &str,
-    args: &UpdateArgs,
+    packages: &[String],
+    keep_toolchain: bool,
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Ended, Diagnostic> {
-    if args.dry_run {
-        return Err(Error::DryRunDelegated {
-            toolchain: toolchain.to_owned(),
-        }
-        .into());
-    }
     out.note(&format!(
         "zan does not know the `lake update` of {toolchain}, so it runs the `lake update` of the toolchain"
     ));
     let mut lake_args = vec!["update"];
-    lake_args.extend(args.packages.iter().map(String::as_str));
-    if args.no_toolchain_update {
+    lake_args.extend(packages.iter().map(String::as_str));
+    if keep_toolchain {
         lake_args.push("--keep-toolchain");
     }
     let status = crate::proxy::lake_in(ws, global.toolchain.as_deref(), &lake_args, global)?;

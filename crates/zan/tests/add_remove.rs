@@ -6,8 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[cfg(unix)]
 mod common;
+
+use common::recorded;
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
@@ -603,4 +604,31 @@ fn lake_sandbox_stops_add_before_the_lakefile_of_the_package() {
     assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
     assert!(!clone_of(&ws, "dep").exists());
     assert!(!toolchain.join("runs").exists());
+}
+
+// `zan gc` keeps the toolchain of a recorded project. zan writes one line a
+// day for a project, so each command runs with an empty record.
+#[test]
+fn add_and_remove_record_the_project() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (url, _) = home.package("dep", V38);
+    let ws = home.workspace(APP);
+    let expected = [(ws.clone(), V38.to_owned())];
+    let forget = || fs::remove_dir_all(home.root.join("data")).unwrap();
+
+    ok(&home.zan(&ws, &["add", "dep", "--git", &url]));
+    assert_eq!(recorded(&home.root.join("data")), expected);
+    forget();
+    ok(&home.zan(&ws, &["remove", "dep"]));
+    assert_eq!(recorded(&home.root.join("data")), expected);
+    forget();
+
+    // The manifest does not have the package, so zan runs no resolver.
+    let lakefile = format!("{APP}\n[[require]]\nname = \"dep\"\ngit = \"{url}\"\n");
+    fs::write(ws.join("lakefile.toml"), lakefile).unwrap();
+    ok(&home.zan(&ws, &["remove", "dep"]));
+    assert_eq!(recorded(&home.root.join("data")), expected);
 }

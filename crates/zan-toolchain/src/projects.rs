@@ -10,9 +10,11 @@
 //!   holds `projects.lock` writes it, and it writes a new file and renames
 //!   it.
 //! - `projects.journal` gets one short JSON line for each use. The proxies
-//!   append to it. A proxy writes at most one line in a day for each
-//!   project and toolchain. A stamp file in `projects-used/` records that
-//!   it did, so on most runs the proxy only reads the time of the stamp.
+//!   append to it, and so do the commands that make or change a project,
+//!   such as `zan new` and `zan add`. zan writes at most one line in a day
+//!   for each project and toolchain. A stamp file in `projects-used/`
+//!   records that it did, so on most runs zan only reads the time of the
+//!   stamp.
 //!
 //! `zan gc` and `zan cache get` fold the journal into `projects.json`
 //! under the lock. At that time zan drops a project whose directory has no

@@ -77,7 +77,7 @@ pub(crate) enum NotRead {
 
 impl NotRead {
     /// Why, for the line of the package.
-    fn why(&self) -> String {
+    pub(crate) fn why(&self) -> String {
         match self {
             NotRead::Missing { dir } => {
                 format!("{} is missing, so its requires are not known", clean(dir))

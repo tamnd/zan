@@ -258,6 +258,18 @@ fn note_use(cx: &Context, project: Option<&Path>, toolchain: &str) {
     }
 }
 
+/// Record a use of `toolchain` by the project of `dir`, for the commands
+/// that make or change a project. As for a proxy, the project is the
+/// nearest directory with a `lean-toolchain` file: with no such file there
+/// is nothing to record. The toolchain need not be installed.
+pub(crate) fn note_project(cx: &Context, dir: &Path, toolchain: &str) {
+    let dir = zan_toolchain::canonical_dir(dir);
+    let project = dir
+        .ancestors()
+        .find(|dir| dir.join("lean-toolchain").is_file());
+    note_use(cx, project, toolchain);
+}
+
 /// Make the command for `program`, with its environment. `args` is the
 /// command line of the proxy: the proxy looks at it, but does not add it.
 fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prepared, Diagnostic> {
