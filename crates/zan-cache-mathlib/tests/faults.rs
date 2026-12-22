@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use common::server::{Reply, Server, noise};
 use zan_cache_mathlib::location::{CANONICAL_REPO, Settings};
-use zan_cache_mathlib::{Context, Options, Project, get};
+use zan_cache_mathlib::{Context, Leantar, Options, Project, get};
 use zan_http::{Client, Config};
 
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0\n";
@@ -118,7 +118,7 @@ fn two_hundred_runs_with_faults_get_every_file() {
         client: &client,
         cache_dir: cache.clone(),
         staging: None,
-        leantar,
+        leantar: Leantar::at(leantar),
         settings,
     };
     let project = Project::open(&root).unwrap();
