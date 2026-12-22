@@ -31,6 +31,10 @@ on:
         description: "Runs of a cold `zan cache get` from a mirror on the runner, after the cold runs."
         required: false
         default: "1"
+      dirty-background-mb:
+        description: "An experiment: each zan run also runs once with vm.dirty_background_bytes set to this many MB, in turns with the default. Empty: no such runs."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -63,11 +67,13 @@ jobs:
           WARMUP: ${{ inputs.warmup }}
           COLD_RUNS: ${{ inputs.cold-runs }}
           MIRROR_RUNS: ${{ inputs.mirror-runs }}
+          DIRTY_BACKGROUND_MB: ${{ inputs.dirty-background-mb }}
         run: |
           [[ -z "$ZAN_VERSION" || "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
           [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
           [[ "$RUNS" =~ ^[0-9]+$ && "$WARMUP" =~ ^[0-9]+$ ]] || { echo "bad runs or warmup"; exit 1; }
           [[ "$COLD_RUNS" =~ ^[0-9]+$ && "$MIRROR_RUNS" =~ ^[0-9]+$ ]] || { echo "bad cold-runs or mirror-runs"; exit 1; }
+          [[ -z "$DIRTY_BACKGROUND_MB" || "$DIRTY_BACKGROUND_MB" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "bad dirty-background-mb"; exit 1; }
           {
             echo "ZAN_BIN=$RUNNER_TEMP/zan-bin"
             echo "PROJECT=$RUNNER_TEMP/bench"
@@ -270,11 +276,13 @@ jobs:
         env:
           COLD_RUNS: ${{ inputs.cold-runs }}
           MIRROR_RUNS: ${{ inputs.mirror-runs }}
+          DIRTY_BACKGROUND_MB: ${{ inputs.dirty-background-mb }}
         run: |
           set -o pipefail
           df -h /
           python3 -I .github/scripts/cold-get.py --zan "$ZAN_BIN/zan" --elan-bin ~/.elan/bin \
             --project "$PROJECT" --ltars "$MATHLIB_CACHE_DIR" --runs "$COLD_RUNS" --mirror-runs "$MIRROR_RUNS" \
+            ${DIRTY_BACKGROUND_MB:+--dirty-background-mb "$DIRTY_BACKGROUND_MB"} \
             --drop-caches --out "$RUNNER_TEMP/cold.json" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
