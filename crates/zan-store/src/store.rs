@@ -348,6 +348,14 @@ impl Store {
         Ok(())
     }
 
+    /// Forget the directories that a sync of the whole file system covered.
+    fn forget_dirty(&self) {
+        self.dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     /// Write a tree to `trees-v1/<id>.tree`, if it is not there.
     pub fn put_tree(&self, tree: &Tree) -> Result<TreeId, Error> {
         let id = tree.id();
@@ -463,11 +471,11 @@ impl Store {
         tree: Option<&Tree>,
     ) -> Result<(), Error> {
         let sync = !no_sync();
-        if sync {
-            self.flush()?;
-        }
         let path = staging.path().to_path_buf();
-        if sync {
+        if sync && dir_syncfs() && zan_fs::sync_filesystem(&path)? {
+            self.forget_dirty();
+        } else if sync {
+            self.flush()?;
             sync_tree(&path)?;
         }
         if let Some(parent) = dest.parent() {
@@ -701,6 +709,13 @@ pub(crate) fn remove_file(path: &Path) -> Result<(), Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io("remove", path)(e)),
     }
+}
+
+/// EXPERIMENT: `ZAN_DIR_SYNC=fs` syncs the file system one time in place of
+/// each directory.
+fn dir_syncfs() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("ZAN_DIR_SYNC").is_some_and(|v| v == "fs"))
 }
 
 /// EXPERIMENT: `ZAN_NO_SYNC=1` skips the syncfs and the directory syncs of
