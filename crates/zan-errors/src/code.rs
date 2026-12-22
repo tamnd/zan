@@ -191,6 +191,9 @@ codes! {
     GitInitFailed = ("0316", Warning, "zan could not make a git repository"),
     /// zan cannot make an edit of the `[[require]]` entries of `lakefile.toml`.
     LakefileEdit = ("0317", Error, "zan cannot make this change to lakefile.toml"),
+    /// `LAKE_SANDBOX=1` asks for a sandbox, and zan would run the code of a
+    /// `lakefile.lean` outside one.
+    LakefileSandbox = ("0318", Error, "LAKE_SANDBOX is set, and zan will not run lakefile code outside a sandbox"),
 
     /// No set of versions satisfies the requirements.
     NoSolution = ("0401", Error, "No set of versions satisfies the requirements"),

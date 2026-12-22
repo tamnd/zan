@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(unix)]
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
 const V38: &str = "leanprover/lean4:v4.38.0";
@@ -71,6 +74,8 @@ impl Home {
             .env_remove("ZAN_TOOLCHAIN")
             .env_remove("ELAN_TOOLCHAIN")
             .env_remove("LAKE_PKG_URL_MAP")
+            .env_remove("LAKE_SANDBOX")
+            .env_remove("LAKE_INADVISABLY_NO_SANDBOX")
             .env("NO_COLOR", "1")
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
@@ -509,4 +514,91 @@ fn lakefile_lean_gets_the_lines_to_paste() {
     assert!(stderr.contains("lakefile.lean:4 (dep)"), "{stderr}");
     fails(&home.zan(&ws, &["remove", "nothing"]), "Z0303");
     assert_eq!(fs::read_to_string(ws.join("lakefile.lean")).unwrap(), lean);
+}
+
+/// An installed toolchain `name` that says it is Lean `version`. Its
+/// `lean` and `lake` only write their arguments to `runs`, and its Lake
+/// has `Lake.CLI.Sandbox`.
+#[cfg(unix)]
+fn fake_toolchain(home: &Home, name: &str, version: &str) -> PathBuf {
+    let rel = format!(
+        "elan/toolchains/{}",
+        name.replace('/', "--").replace(':', "---")
+    );
+    let dir = home.dir(&rel);
+    let bin = home.dir(&format!("{rel}/bin"));
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$(basename \"$0\") $*\" >> '{}'\n",
+        dir.join("runs").display()
+    );
+    for program in ["lean", "lake"] {
+        common::write_program(&bin.join(program), &script);
+    }
+    let lib = home.dir(&format!("{rel}/lib/lean"));
+    let mut header = [0u8; 88];
+    header[..5].copy_from_slice(b"olean");
+    header[5] = 2;
+    header[7..7 + version.len()].copy_from_slice(version.as_bytes());
+    header[40..80].copy_from_slice("1".repeat(40).as_bytes());
+    fs::write(lib.join("Init.olean"), header).unwrap();
+    fs::create_dir_all(lib.join("Lake").join("CLI")).unwrap();
+    fs::write(lib.join("Lake").join("CLI").join("Sandbox.olean"), "").unwrap();
+    dir
+}
+
+/// `lake --sandbox update` does not add a package, so the hint of `zan
+/// add` gives no command.
+#[cfg(unix)]
+#[test]
+fn lake_sandbox_stops_add_before_the_lakefile_of_the_package() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let toolchain = fake_toolchain(&home, V38, "4.38.0");
+    let (other, _) = home.package("other", V38);
+    let ws = home.workspace(APP);
+    ok(&home.zan(&ws, &["add", "other", "--git", &other]));
+    let dep = home.dir("up/dep");
+    home.git(&dep, &["init", "-q"]);
+    fs::write(
+        dep.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\npackage dep\n",
+    )
+    .unwrap();
+    fs::write(dep.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+    home.git(&dep, &["add", "-A"]);
+    home.git(&dep, &["commit", "-q", "-m", "first"]);
+    let lakefile = fs::read(ws.join("lakefile.toml")).unwrap();
+    let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+
+    let out = home.zan_env(
+        &ws,
+        &["add", "dep", "--git", &file_url(&dep)],
+        &[("LAKE_SANDBOX", "1")],
+    );
+    let stderr = fails(&out, "Z0318");
+    // `zan add` first says which revision it chose.
+    let first = stderr.lines().find(|l| l.starts_with("error")).unwrap();
+    assert!(first.starts_with("error[Z0318]: "), "{stderr}");
+    assert!(
+        first.ends_with(
+            "lakefile.lean: LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(first.matches("lakefile.lean").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("give `--sandbox` to the Lake command"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("lake --sandbox update"), "{stderr}");
+    assert!(
+        stderr.contains("If you trust this lakefile, set LAKE_INADVISABLY_NO_SANDBOX=1"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(ws.join("lakefile.toml")).unwrap(), lakefile);
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
+    assert!(!clone_of(&ws, "dep").exists());
+    assert!(!toolchain.join("runs").exists());
 }

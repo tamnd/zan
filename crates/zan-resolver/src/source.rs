@@ -107,6 +107,10 @@ pub struct SourceError {
     pub code: Code,
     /// What went wrong, as one sentence.
     pub message: String,
+    /// What the user can do, for example the Lake command that runs a
+    /// lakefile in a sandbox. The error of the resolver shows them. A boxed
+    /// slice keeps the errors of the resolver small.
+    pub hints: Box<[String]>,
 }
 
 impl SourceError {
@@ -115,7 +119,17 @@ impl SourceError {
         SourceError {
             code,
             message: message.into(),
+            hints: Box::default(),
         }
+    }
+
+    /// The same error with one more hint.
+    #[must_use]
+    pub fn hint(mut self, hint: impl Into<String>) -> Self {
+        let mut hints = self.hints.into_vec();
+        hints.push(hint.into());
+        self.hints = hints.into_boxed_slice();
+        self
     }
 }
 
