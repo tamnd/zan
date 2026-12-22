@@ -1,0 +1,865 @@
+//! `zan add` and `zan remove`: change the `require` entries of
+//! `lakefile.toml`, then update the manifest and the packages directory
+//! as `lake update NAME` does.
+//!
+//! zan holds the lock of the workspace for the whole command. It reads
+//! the lakefile, the manifest and `lean-toolchain` once at the start, and
+//! works from these bytes. Before it writes, it reads them again. If
+//! another program changed one in that time, zan writes nothing. It
+//! writes the three files together, with the plan of [`crate::update`],
+//! and then checks out the packages.
+//!
+//! zan does not edit `lakefile.lean`: it shows the line to add or the
+//! line to delete.
+
+mod files;
+mod wish;
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use zan_cli::args::{AddArgs, GlobalArgs, PackagesArgs};
+use zan_errors::{Code, Diagnostic, Exit};
+use zan_imports::Name;
+use zan_lakefile::{Change, LakeVersion, Lakefile, NewRequire, NewSource, Pin};
+use zan_manifest::{Manifest, PackageEntry};
+use zan_resolver::select::{Choice, Rule, ToolchainMatch, Wanted, select};
+use zan_resolver::{ConfigLang, Require, Source, Step};
+use zan_version::lake::ToolchainVer;
+use zan_workspace::{DEFAULT_PACKAGES_DIR, PackageConfig, ReadError, config_of_toml, lake_name};
+
+use crate::Output;
+use crate::active::Found as Active;
+use crate::update::{
+    self, Given, Job, Keep, Last, LazyGit, NewFile, Removal, Rounds, Runner, Session, Snapshot,
+    Start, TOOLCHAIN_FILE, known_revs, lock_workspace, recover, run_steps, show_hooks, tidy,
+    user_urls, with_session, write_files,
+};
+
+/// An error of `zan add` or `zan remove`.
+#[derive(Debug)]
+pub(crate) enum Error {
+    /// The arguments do not go together.
+    Usage {
+        /// What is wrong.
+        message: String,
+    },
+    /// A name with no scope, and zan does not know its scope.
+    NoScope {
+        /// The name.
+        name: String,
+    },
+    /// Reservoir does not have the package.
+    NotIndexed {
+        /// `scope/name`.
+        full_name: String,
+    },
+    /// The Reservoir package has no Git repository.
+    NoGitSource {
+        /// `scope/name`.
+        full_name: String,
+    },
+    /// A file changed while zan worked.
+    Changed {
+        /// The file, relative to the workspace.
+        file: String,
+    },
+    /// A file operation failed.
+    Io {
+        /// The operation, for example `read`.
+        op: &'static str,
+        /// The path.
+        path: PathBuf,
+        /// The error of the operating system.
+        source: io::Error,
+    },
+    /// The workspace has `lakefile.lean`. These are the lines to add.
+    LeanAdd {
+        /// The `require` lines.
+        lines: Vec<String>,
+        /// The names, for `lake update`.
+        names: String,
+    },
+    /// The workspace has `lakefile.lean`. These are the entries to
+    /// delete.
+    LeanRemove {
+        /// The places of the entries, such as `lakefile.lean:4`.
+        places: Vec<String>,
+        /// The names, for `lake update`.
+        names: String,
+    },
+    /// `lakefile.lean` has no `require` with the name.
+    LeanNotFound {
+        /// The name.
+        name: String,
+    },
+    /// zan does not know the `lake update` of the toolchain.
+    UnknownRules {
+        /// The toolchain.
+        toolchain: String,
+        /// `add` or `remove`.
+        command: &'static str,
+        /// The names, for `lake update`.
+        names: String,
+    },
+}
+
+impl Error {
+    /// The zan code of the error.
+    pub(crate) fn code(&self) -> Code {
+        match self {
+            Error::Usage { .. } | Error::UnknownRules { .. } => Code::SettingInvalid,
+            Error::NoScope { .. }
+            | Error::NotIndexed { .. }
+            | Error::NoGitSource { .. }
+            | Error::LeanNotFound { .. } => Code::UnknownPackage,
+            Error::Changed { .. } => Code::LockTimeout,
+            Error::Io { source, .. } => match source.kind() {
+                io::ErrorKind::NotFound => Code::UnknownPackage,
+                io::ErrorKind::PermissionDenied => Code::PermissionDenied,
+                _ => Code::Internal,
+            },
+            Error::LeanAdd { .. } | Error::LeanRemove { .. } => Code::LakefileLean,
+        }
+    }
+
+    /// Make a diagnostic for the error.
+    pub(crate) fn to_diagnostic(&self) -> Diagnostic {
+        let base = Diagnostic::new(self.code(), self.to_string());
+        match self {
+            Error::Usage { .. } => base.exit(Exit::Usage),
+            Error::NoScope { name } => base.hint(format!(
+                "Give the scope, as in `zan add leanprover-community/{name}`, or use `--scope`"
+            )),
+            Error::Changed { .. } => base.hint("Run the command again"),
+            Error::Io { source, .. } => base.cause(source.to_string()),
+            Error::LeanAdd { lines, names } => lines
+                .iter()
+                .fold(base, |d, line| d.detail(line.clone()))
+                .hint(format!("Then run `lake update {names}`")),
+            Error::LeanRemove { places, names } => places
+                .iter()
+                .fold(base, |d, place| d.detail(place.clone()))
+                .hint(format!("Then run `lake update {names}`")),
+            Error::UnknownRules { command, names, .. } => base.hint(format!(
+                "{} the `require` in the lakefile yourself, then run `lake update {names}`",
+                if *command == "add" { "Add" } else { "Delete" }
+            )),
+            Error::NotIndexed { .. } | Error::NoGitSource { .. } | Error::LeanNotFound { .. } => {
+                base
+            }
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Usage { message } => f.write_str(message),
+            Error::NoScope { name } => write!(f, "zan does not know the scope of `{name}`"),
+            Error::NotIndexed { full_name } => write!(f, "Reservoir has no package {full_name}"),
+            Error::NoGitSource { full_name } => {
+                write!(f, "Reservoir has no Git repository for {full_name}")
+            }
+            Error::Changed { file } => write!(
+                f,
+                "{file} changed while zan worked, so zan did not change the lakefile, \
+                 the manifest or lean-toolchain"
+            ),
+            Error::Io { op, path, .. } => write!(f, "cannot {op} {}", path.display()),
+            Error::LeanAdd { .. } => {
+                f.write_str("zan does not edit lakefile.lean. Add this to it:")
+            }
+            Error::LeanRemove { .. } => {
+                f.write_str("zan does not edit lakefile.lean. Delete the `require` at:")
+            }
+            Error::LeanNotFound { name } => {
+                write!(f, "zan found no `require` of {name} in lakefile.lean")
+            }
+            Error::UnknownRules {
+                toolchain, command, ..
+            } => write!(
+                f,
+                "zan does not know the `lake update` of {toolchain}, so `zan {command}` cannot run"
+            ),
+        }
+    }
+}
+
+impl From<Error> for Diagnostic {
+    fn from(e: Error) -> Diagnostic {
+        e.to_diagnostic()
+    }
+}
+
+/// `zan add`.
+pub(crate) fn run_add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
+    out.finish(add(args, global, out))
+}
+
+/// `zan remove`.
+pub(crate) fn run_remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
+    out.finish(remove(args, global, out))
+}
+
+/// The new lakefile, and the lines to show for it.
+struct Plan<'p> {
+    /// The lakefile as zan read it at the start.
+    lakefile: &'p Snapshot,
+    /// The new text of the lakefile.
+    text: &'p str,
+    lines: Vec<String>,
+    /// The names, for `lake update` in a hint.
+    names: String,
+    /// `add` or `remove`.
+    command: &'static str,
+}
+
+impl Plan<'_> {
+    /// The lakefile to write.
+    fn new_lakefile(&self) -> NewFile<'_> {
+        self.lakefile.with(self.text.as_bytes())
+    }
+}
+
+/// What zan read at the start of `zan add` or `zan remove`.
+struct Opened {
+    /// The lakefile.
+    lakefile: Snapshot,
+    /// The manifest and `lean-toolchain`.
+    start: Start,
+    /// The toolchain of the workspace.
+    active: Active,
+    /// The lakefile, parsed from the bytes of `lakefile`.
+    file: Lakefile,
+    /// The configuration of the root.
+    config: PackageConfig,
+}
+
+fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    with_session(global, |session| {
+        let ws = session.ws().to_owned();
+        let mut wanted = wish::wishes(args, &session.cx.cwd, &ws)?;
+        let names = names_of(wanted.iter().map(|w| w.name.as_str()));
+        let config_file = session.found.config_file();
+        if session.found.lang == ConfigLang::Lean {
+            let active = session.active()?;
+            let lake = lake_version(&active.name.to_string())?;
+            choose(session, &active, &[], &mut wanted, out)?;
+            let lines = wanted
+                .iter()
+                .map(|new| zan_lakefile::lean_require_line(new, lake))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_diagnostic())?;
+            return Err(Error::LeanAdd { lines, names }.into());
+        }
+        let _lock = lock_workspace(&ws, out)?;
+        let opened = open(session, config_file, out)?;
+        choose(
+            session,
+            &opened.active,
+            &opened.config.requires,
+            &mut wanted,
+            out,
+        )?;
+        let mut edited = opened.file;
+        let mut lines = Vec::new();
+        for new in &wanted {
+            let next = edited.add_require(new).map_err(|e| e.to_diagnostic())?;
+            lines.extend(change_line(&new.name, config_file, &next.change));
+            edited = next.file;
+        }
+        let text = edited.to_string();
+        let plan = Plan {
+            lakefile: &opened.lakefile,
+            text: &text,
+            lines,
+            names,
+            command: "add",
+        };
+        let job = Job {
+            to_update: wanted.iter().map(|w| lake_name(&w.name)).collect(),
+            update_toolchain: true,
+            dry_run: false,
+        };
+        resolve_and_write(session, &job, &plan, opened.start, None, out)
+    })
+}
+
+fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    with_session(global, |session| {
+        let ws = session.ws().to_owned();
+        let names = names_of(args.packages.iter().map(String::as_str));
+        let config_file = session.found.config_file();
+        if session.found.lang == ConfigLang::Lean {
+            let text = files::read(&ws, config_file)?.unwrap_or_default();
+            return Err(lean_places(&String::from_utf8_lossy(&text), args, names)?.into());
+        }
+        let _lock = lock_workspace(&ws, out)?;
+        let opened = open(session, config_file, out)?;
+        let lake = lake_version(&opened.active.name.to_string())?;
+        let manifest_file = &opened.start.manifest.rel;
+        let mut edited = opened.file;
+        let mut lines = Vec::new();
+        for name in &args.packages {
+            let next = edited.remove_require(name).map_err(|e| e.to_diagnostic())?;
+            lines.extend(change_line(name, config_file, &next.change));
+            edited = next.file;
+        }
+        let text = edited.to_string();
+        let plan = Plan {
+            lakefile: &opened.lakefile,
+            text: &text,
+            lines,
+            names,
+            command: "remove",
+        };
+        let old = opened
+            .start
+            .manifest
+            .bytes
+            .as_deref()
+            .map(zan_manifest::parse)
+            .transpose()
+            .map_err(|e| e.to_diagnostic(manifest_file))?;
+        // `lake update NAME` for a name that the manifest does not have is
+        // an error, and with no name it updates all packages.
+        let to_update: Vec<Name> = args
+            .packages
+            .iter()
+            .map(|name| lake_name(name))
+            .filter(|name| {
+                old.as_ref()
+                    .is_some_and(|m| m.packages.iter().any(|e| e.name == *name))
+            })
+            .collect();
+        if to_update.is_empty() {
+            write_files(&ws, &[plan.new_lakefile()]).map_err(|e| changed(&ws, e))?;
+            show_lines(&plan.lines, out);
+            return Ok(());
+        }
+        let job = Job {
+            to_update,
+            update_toolchain: false,
+            dry_run: false,
+        };
+        let removing = old.as_ref().map(|old| Removing {
+            old,
+            names: &job.to_update,
+            lake,
+        });
+        resolve_and_write(session, &job, &plan, opened.start, removing.as_ref(), out)
+    })
+}
+
+/// Read the files at the start of `zan add` or `zan remove`: the
+/// lakefile and `lean-toolchain` before zan looks at the toolchain, then
+/// the manifest, whose name is in the lakefile. zan parses the lakefile
+/// from the bytes that it read, so [`write_files`] sees an edit after
+/// this read. Also finish an earlier write, and clean the packages
+/// directory after a kill.
+fn open(session: &mut Session<'_>, config_file: &str, out: &Output) -> Result<Opened, Diagnostic> {
+    let ws = session.ws().to_owned();
+    recover(&ws, out)?;
+    let lakefile = Snapshot::take(&ws, config_file)?;
+    let toolchain = Snapshot::take(&ws, TOOLCHAIN_FILE)?;
+    let active = session.active()?;
+    let lake = lake_version(&active.name.to_string())?;
+    let (file, config) = lakefile_of(&lakefile, lake)?;
+    for key in file.unknown_keys() {
+        out.warn_diagnostic(&key.to_diagnostic(config_file));
+    }
+    let manifest = Snapshot::take(&ws, &manifest_file(&config))?;
+    let packages_dir = config
+        .packages_dir
+        .as_deref()
+        .unwrap_or(DEFAULT_PACKAGES_DIR);
+    for warning in tidy(&ws, &zan_resolver::path::normalize(packages_dir))? {
+        out.warn_diagnostic(&warning);
+    }
+    Ok(Opened {
+        lakefile,
+        start: Start {
+            manifest,
+            toolchain,
+        },
+        active,
+        file,
+        config,
+    })
+}
+
+/// The error of [`write_files`], with the text of `zan add` and
+/// `zan remove` for a file that changed.
+fn changed(ws: &Path, e: update::Error) -> Diagnostic {
+    let update::Error::Changed { path } = e else {
+        return e.into();
+    };
+    let real = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
+    let file = path
+        .strip_prefix(ws)
+        .or_else(|_| path.strip_prefix(&real))
+        .map_or_else(
+            |_| path.display().to_string(),
+            |rel| rel.display().to_string(),
+        );
+    Error::Changed { file }.into()
+}
+
+/// What `zan remove` needs after the resolver.
+struct Removing<'r> {
+    /// The manifest before.
+    old: &'r Manifest,
+    /// The packages that the user removes and the old manifest has.
+    names: &'r [Name],
+    /// The Lake of the workspace, to read the lakefiles of the packages.
+    lake: LakeVersion,
+}
+
+/// Run the resolver with the edited lakefile of `plan`, then write the
+/// files and change the packages directory. For `zan remove`, zan then
+/// removes the clones of the packages that are gone.
+fn resolve_and_write(
+    session: &mut Session<'_>,
+    job: &Job,
+    plan: &Plan<'_>,
+    start: Start,
+    removing: Option<&Removing<'_>>,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let file = &plan.lakefile.rel;
+    let root = |toolchain: &str| config_of_text(file, plan.text, toolchain);
+    let mut finish = |last: &Last<'_>, git: &mut LazyGit<'_>| {
+        let written = write(last, git, plan, out)?;
+        if let Some(removing) = removing {
+            show_kept(last, removing, out);
+            unlink(last, git, removing.old, &written, out)?;
+        }
+        Ok(())
+    };
+    let given = Given { root: &root, start };
+    match session.rounds(job, Some(given), &mut finish, out)? {
+        Rounds::Done => Ok(()),
+        Rounds::Unknown { toolchain } => Err(Error::UnknownRules {
+            toolchain,
+            command: plan.command,
+            names: plan.names.clone(),
+        }
+        .into()),
+    }
+}
+
+/// Write the lakefile, the manifest and `lean-toolchain` of the last
+/// round, then run its steps. Gives the files that zan wrote.
+fn write(
+    last: &Last<'_>,
+    git: &mut LazyGit<'_>,
+    plan: &Plan<'_>,
+    out: &Output,
+) -> Result<Vec<String>, Diagnostic> {
+    let disk = last.disk;
+    let new = last.files(&[plan.new_lakefile()]);
+    let written = write_files(disk.ws, &new).map_err(|e| changed(disk.ws, e))?;
+    if written.contains(&plan.lakefile.rel) {
+        show_lines(&plan.lines, out);
+    }
+    let manifest_file = &disk.start.manifest.rel;
+    if written.contains(manifest_file) {
+        let old = disk
+            .start
+            .manifest
+            .bytes
+            .as_deref()
+            .and_then(|bytes| zan_manifest::parse(bytes).ok());
+        let change = files::manifest_change(old.as_ref(), &last.resolution.manifest);
+        out.summary(&format!("Updated {manifest_file} ({change})"));
+    }
+    if let Some(toolchain) = last.toolchain_file
+        && written.iter().any(|rel| rel == TOOLCHAIN_FILE)
+    {
+        out.summary(&format!("Updated {TOOLCHAIN_FILE} to {}", toolchain.trim()));
+    }
+    show_hooks(last, &written, out);
+    let start = Instant::now();
+    let steps = &last.resolution.steps;
+    run_steps(disk, git, steps, out).map_err(|d| checkout_failed(d, &written, manifest_file))?;
+    let checkouts = steps
+        .iter()
+        .filter(|s| matches!(s, Step::Checkout { .. }))
+        .count();
+    if checkouts > 0 {
+        out.summary(&format!(
+            "Checked out {checkouts} {} in {}ms",
+            if checkouts == 1 {
+                "package"
+            } else {
+                "packages"
+            },
+            start.elapsed().as_millis()
+        ));
+    }
+    Ok(written)
+}
+
+/// Remove the clones of the Git packages that the new manifest does not
+/// have. A clone with work of the user stays, and zan says why. When zan
+/// cannot remove a clone, it goes on with the others, then gives the
+/// error: the files are written and the packages are complete.
+fn unlink(
+    last: &Last<'_>,
+    git: &mut LazyGit<'_>,
+    old: &Manifest,
+    written: &[String],
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let disk = last.disk;
+    let packages_dir = &disk.root.packages_dir;
+    let gone = files::gone_clones(old, &last.resolution.manifest, packages_dir);
+    let known = known_revs(disk.start.manifest.bytes.as_deref(), packages_dir);
+    // The URL of a package that the root needed comes from the old
+    // lakefile, which the user wrote, so it can be a local path.
+    let mut user_urls = disk.user_urls.clone();
+    user_urls.extend(gone.iter().filter(|g| g.direct).map(|g| g.url.clone()));
+    let mut runner = Runner::new(disk.ws, packages_dir, git, &user_urls, &known);
+    let mut failed: Option<Diagnostic> = None;
+    let mut left = Vec::new();
+    for gone in &gone {
+        let dir = &gone.dir;
+        match runner.remove_clone(dir, &gone.url, &gone.commit) {
+            Ok(Removal::Removed) => out.summary(&format!("Removed {dir}")),
+            Ok(Removal::Missing) => {}
+            Ok(Removal::Kept(why)) => {
+                out.note(&format!("zan kept {dir}: {why}"));
+                if why != Keep::NotZan {
+                    out.note("delete it yourself when you do not need its changes");
+                }
+            }
+            Ok(Removal::NotDeleted { aside, cause }) => out.warn(&format!(
+                "zan could not delete {}: {cause}. The next `zan update`, `zan add` or `zan remove` deletes it",
+                aside.display()
+            )),
+            Err(e) => {
+                left.push(dir.as_str());
+                let note = format!("zan could not remove {dir}");
+                failed = Some(match failed {
+                    Some(d) => d.detail(note),
+                    None => Diagnostic::from(e)
+                        .detail(files_written(written))
+                        .detail(note),
+                });
+            }
+        }
+    }
+    match (failed, left.as_slice()) {
+        (Some(d), [one]) => Err(d.hint(format!("Delete {one} yourself when you do not need it"))),
+        (Some(d), _) => Err(d.hint("Delete these directories yourself when you do not need them")),
+        (None, _) => Ok(()),
+    }
+}
+
+/// For `zan remove`: say which removed packages stay in the manifest,
+/// because another package needs them. Lake keeps them too.
+fn show_kept(last: &Last<'_>, removing: &Removing<'_>, out: &Output) {
+    let manifest = &last.resolution.manifest;
+    for name in removing.names {
+        if !manifest.packages.iter().any(|e| e.name == *name) {
+            continue;
+        }
+        let by = manifest
+            .packages
+            .iter()
+            .filter(|e| e.name != *name)
+            .find(|e| needs(last, e, name, removing.lake));
+        out.summary(&match by {
+            Some(e) => format!(
+                "{name} stays in {}, because {} needs it",
+                last.disk.root.manifest_file, e.name
+            ),
+            None => format!(
+                "{name} stays in {}, because another package needs it",
+                last.disk.root.manifest_file
+            ),
+        });
+    }
+}
+
+/// Whether the lakefile of the package `entry`, as it is in the packages
+/// directory, has a `require` of `name`. zan reads a `lakefile.lean` as
+/// text, with no Lean.
+fn needs(last: &Last<'_>, entry: &PackageEntry, name: &Name, lake: LakeVersion) -> bool {
+    let Ok(dir) = zan_resolver::entry_dir(entry, &last.disk.root.packages_dir, false) else {
+        return false;
+    };
+    let file = entry.config_file.as_str();
+    let is_lean = |file: &str| {
+        std::path::Path::new(file)
+            .extension()
+            .is_some_and(|e| e == "lean")
+    };
+    let has_ext = std::path::Path::new(file)
+        .extension()
+        .is_some_and(|e| e == "lean" || e == "toml");
+    let candidates = if has_ext {
+        vec![file.to_owned()]
+    } else {
+        vec![format!("{file}.lean"), format!("{file}.toml")]
+    };
+    let Some((file, text)) = candidates.into_iter().find_map(|file| {
+        let text = std::fs::read_to_string(last.disk.ws.join(&dir).join(&file)).ok()?;
+        Some((file, text))
+    }) else {
+        return false;
+    };
+    if is_lean(&file) {
+        return zan_lakefile::lean_requires(&text).is_some_and(|requires| {
+            requires
+                .iter()
+                .filter_map(|r| r.name.as_ref())
+                .any(|n| lake_name(&n.plain()) == *name)
+        });
+    }
+    Lakefile::parse(&file, &text, lake)
+        .ok()
+        .and_then(|lakefile| config_of_toml(&lakefile).ok())
+        .is_some_and(|config| config.requires.iter().any(|r| r.name == *name))
+}
+
+/// The detail that says which files zan wrote.
+fn files_written(written: &[String]) -> String {
+    if written.is_empty() {
+        "zan changed no file".to_owned()
+    } else {
+        format!("zan already wrote {}", written.join(" and "))
+    }
+}
+
+/// A failed checkout after zan wrote the files: say what is written and
+/// how to go on. `lake build` checks out each package at the revision of
+/// the manifest and chooses no new revision, as `lake update` would.
+fn checkout_failed(diagnostic: Diagnostic, written: &[String], manifest_file: &str) -> Diagnostic {
+    diagnostic
+        .detail(files_written(written))
+        .detail("the packages directory is not complete")
+        .hint(format!(
+            "Run `lake build`: Lake checks out the packages at the revisions of {manifest_file}"
+        ))
+}
+
+/// Choose a revision for each entry that has none, for the toolchain of
+/// the workspace, and show the choice.
+fn choose(
+    session: &mut Session<'_>,
+    active: &Active,
+    requires: &[Require],
+    wanted: &mut [NewRequire],
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let have = ToolchainVer::parse(&active.name.to_string());
+    for new in wanted.iter_mut() {
+        let needs = matches!(
+            &new.source,
+            NewSource::Reservoir { pin: Pin::None, .. } | NewSource::Git { rev: None, .. }
+        );
+        if !needs {
+            continue;
+        }
+        let mut urls = user_urls(requires, session.url_map);
+        if let NewSource::Git { url, .. } = &new.source {
+            urls.insert(url.clone());
+        }
+        let wish: &NewRequire = new;
+        let (shown, choice) =
+            session.with_source(active, urls, |source| pick(wish, &have, source))?;
+        show_choice(&new.name, &shown, &choice, out);
+        match &mut new.source {
+            NewSource::Reservoir { pin, .. } => *pin = Pin::Rev(choice.rev),
+            NewSource::Git { rev, .. } => *rev = Some(choice.rev),
+            NewSource::Path { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// Choose the revision of `new` with the rules of 8.4.4 of the spec.
+/// Gives the package as zan shows it, and the choice.
+fn pick(
+    new: &NewRequire,
+    have: &ToolchainVer,
+    source: &mut dyn Source,
+) -> Result<(String, Choice), Diagnostic> {
+    let source_error = |e: zan_resolver::SourceError| Diagnostic::new(e.code, e.message);
+    let (url, sub_dir, versions, shown) = match &new.source {
+        NewSource::Reservoir { scope, .. } => {
+            let full_name = format!("{scope}/{}", new.name);
+            let pkg = source
+                .reservoir_package(scope, &new.name)
+                .map_err(source_error)?
+                .ok_or_else(|| Error::NotIndexed {
+                    full_name: full_name.clone(),
+                })?;
+            let git = pkg.git.ok_or_else(|| Error::NoGitSource {
+                full_name: full_name.clone(),
+            })?;
+            let versions = source
+                .reservoir_versions(scope, &new.name)
+                .map_err(source_error)?;
+            (git.url, git.sub_dir, versions, full_name)
+        }
+        NewSource::Git { url, sub_dir, .. } => (
+            url.clone(),
+            sub_dir.clone(),
+            Vec::new(),
+            zan_git::redact(url),
+        ),
+        NewSource::Path { dir, .. } => (dir.clone(), None, Vec::new(), dir.clone()),
+    };
+    let wanted = Wanted {
+        name: &new.name,
+        url: &url,
+        sub_dir: sub_dir.as_deref(),
+        versions: &versions,
+        mathlib: new.name.eq_ignore_ascii_case("mathlib"),
+    };
+    let choice =
+        select(&wanted, have, ToolchainMatch::default(), source).map_err(|e| e.to_diagnostic())?;
+    Ok((shown, choice))
+}
+
+/// Show a choice of [`pick`] and its notes.
+fn show_choice(name: &str, shown: &str, choice: &Choice, out: &Output) {
+    let how = match choice.rule {
+        Rule::Older => "older toolchain",
+        Rule::Unchecked => "toolchain not checked",
+        _ => "toolchain matches",
+    };
+    let short = choice.commit.get(..7).unwrap_or(&choice.commit);
+    out.summary(&format!(
+        "Resolved {name} → {shown}@{} (rev {short}, {how})",
+        choice.rev
+    ));
+    for notice in &choice.notices {
+        match notice.to_diagnostic() {
+            Some(diagnostic) => out.warn_diagnostic(&diagnostic),
+            None => out.note(&notice.to_string()),
+        }
+    }
+}
+
+/// The line to show for a change of the lakefile.
+fn change_line(name: &str, file: &str, change: &Change) -> Option<String> {
+    match change {
+        Change::Added => Some(format!("Added `{name}` to {file}")),
+        Change::Removed => Some(format!("Removed `{name}` from {file}")),
+        Change::Updated(keys) => Some(format!(
+            "Updated requirement {name}: {}",
+            keys.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        Change::Unchanged => None,
+    }
+}
+
+fn show_lines(lines: &[String], out: &Output) {
+    for line in lines {
+        out.summary(line);
+    }
+}
+
+/// The places of the `require`s of `args` in `lakefile.lean`, for
+/// [`Error::LeanRemove`].
+fn lean_places(text: &str, args: &PackagesArgs, names: String) -> Result<Error, Error> {
+    let found = zan_lakefile::lean_requires(text);
+    let mut places = Vec::new();
+    for name in &args.packages {
+        match &found {
+            Some(requires) => {
+                let line = requires
+                    .iter()
+                    .find(|r| r.name.as_ref().is_some_and(|n| n.plain() == *name))
+                    .map(|r| r.line)
+                    .ok_or_else(|| Error::LeanNotFound { name: name.clone() })?;
+                places.push(format!("lakefile.lean:{line} ({name})"));
+            }
+            None => places.push(format!("lakefile.lean ({name})")),
+        }
+    }
+    Ok(Error::LeanRemove { places, names })
+}
+
+/// The names for a hint, with a space between them.
+fn names_of<'n>(names: impl Iterator<Item = &'n str>) -> String {
+    names.collect::<Vec<_>>().join(" ")
+}
+
+/// The release of Lake in the toolchain.
+fn lake_version(toolchain: &str) -> Result<LakeVersion, Diagnostic> {
+    LakeVersion::of_toolchain(toolchain).ok_or_else(|| {
+        ReadError::OldLake {
+            toolchain: toolchain.to_owned(),
+        }
+        .to_diagnostic()
+    })
+}
+
+/// Parse and check `lakefile.toml` from the bytes of `snapshot`.
+fn lakefile_of(
+    snapshot: &Snapshot,
+    lake: LakeVersion,
+) -> Result<(Lakefile, PackageConfig), Diagnostic> {
+    let file = &snapshot.rel;
+    let bytes = snapshot.bytes.as_deref().unwrap_or_default();
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        Diagnostic::new(Code::LakefileInvalid, format!("{file} is not valid UTF-8"))
+    })?;
+    let lakefile = Lakefile::parse(file, text, lake).map_err(|e| e.to_diagnostic())?;
+    let config = config_of_toml(&lakefile).map_err(|e| e.to_diagnostic())?;
+    Ok((lakefile, config))
+}
+
+/// The configuration of the edited lakefile, with the rules of the Lake
+/// of `toolchain`.
+fn config_of_text(file: &str, text: &str, toolchain: &str) -> Result<PackageConfig, Diagnostic> {
+    let lake = lake_version(toolchain)?;
+    let lakefile = Lakefile::parse(file, text, lake).map_err(|e| e.to_diagnostic())?;
+    config_of_toml(&lakefile).map_err(|e| e.to_diagnostic())
+}
+
+/// The manifest file of the root.
+fn manifest_file(config: &PackageConfig) -> String {
+    config
+        .manifest_file
+        .clone()
+        .unwrap_or_else(|| zan_manifest::DEFAULT_MANIFEST_FILE.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lakefile_comes_from_the_bytes_that_zan_compares() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("lakefile.toml");
+        std::fs::write(&path, "name = \"a\"\n").unwrap();
+        let snapshot = Snapshot::take(tmp.path(), "lakefile.toml").unwrap();
+        // An editor saves the file after the read of zan.
+        std::fs::write(&path, "name = \"b\"\n").unwrap();
+        let lake = LakeVersion::of_toolchain("leanprover/lean4:v4.38.0").unwrap();
+        let (file, _) = lakefile_of(&snapshot, lake).unwrap();
+        assert_eq!(file.to_string(), "name = \"a\"\n");
+        let e = write_files(tmp.path(), &[snapshot.with(b"name = \"c\"\n")]).unwrap_err();
+        // A restart round can have changed `.lake/packages` already, so the
+        // error names only the files that zan did not write.
+        assert_eq!(
+            changed(tmp.path(), e).message(),
+            "lakefile.toml changed while zan worked, so zan did not change \
+             the lakefile, the manifest or lean-toolchain"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "name = \"b\"\n");
+    }
+}

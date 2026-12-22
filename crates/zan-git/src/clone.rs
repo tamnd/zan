@@ -76,6 +76,23 @@ impl Git {
         Ok(!output.stdout.is_empty())
     }
 
+    /// Whether zan made the clone in `dir`: a checkout of zan has the key
+    /// `zan.store` in its own `.git/config`. A clone of Lake or of the
+    /// user does not have it.
+    ///
+    /// # Errors
+    ///
+    /// git cannot start, or it cannot read the config.
+    pub fn made_by_zan(&self, dir: &Path) -> Result<bool, Error> {
+        let output = self.in_clone(dir, &["config", "--local", "--get", "zan.store"])?;
+        match output.status.code() {
+            Some(0) => Ok(!output.stdout.trim_ascii().is_empty()),
+            // `git config --get` exits with 1 when the key is not set.
+            Some(1) => Ok(false),
+            _ => Err(failed("config", &output)),
+        }
+    }
+
     /// The tips of the clone in `dir` that hold commits of the user:
     /// `HEAD`, each branch in `refs/heads` and `refs/stash`, if the tip
     /// is not reachable from `refs/remotes/*` or a commit of `known`. A
