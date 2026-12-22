@@ -33,6 +33,7 @@ zan-version.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+zan-imports.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }

@@ -14,7 +14,11 @@
 //! - the inputs of `lake env`: the toolchain, the current directory and the
 //!   configuration files of the workspace;
 //! - for each module that the file imports: the artifacts in the answer,
-//!   the `.trace` and `.ilean` files, and the source file.
+//!   the `.trace` and `.ilean` files, and the source file;
+//! - for each module that these modules import, also through other modules:
+//!   the `.olean` and `.trace` files and the source file. The answer of
+//!   Lake does not name these modules when the file starts with `module`,
+//!   but Lake checks them and builds them again when they changed.
 //!
 //! zan compares files by size, times and inode, not by contents. A file
 //! that changed in the last seconds before Lake finished can change again
@@ -25,7 +29,7 @@
 //! The records are in `.lake/zan/setup-file-v1` in the workspace, one file
 //! for each request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
@@ -185,9 +189,22 @@ fn record(
     stdout: &[u8],
     ended: SystemTime,
 ) {
+    let configs = lake::inputs(lake, given);
+    let mut packages: Vec<&Path> = configs
+        .iter()
+        .filter(|config| {
+            config
+                .file_name()
+                .is_some_and(|name| name == "lakefile.lean" || name == "lakefile.toml")
+        })
+        .filter_map(|config| config.parent())
+        .collect();
+    packages.sort();
+    packages.dedup();
+    let core = lake.dir.join("lib/lean");
     let Some(mut files) = serde_json::from_slice::<Value>(stdout)
         .ok()
-        .and_then(|answer| answer_files(&answer))
+        .and_then(|answer| answer_files(&answer, &packages, &core))
     else {
         return;
     };
@@ -195,7 +212,6 @@ fn record(
         files.push(lake.cwd.join(&request.file));
     }
     let sources = files.iter().filter(|file| is_source(file));
-    let configs = lake::inputs(lake, given);
     if sources.chain(&configs).any(|file| is_recent(file, ended)) {
         return;
     }
@@ -260,9 +276,15 @@ fn full_key(name: &str, env: &str) -> String {
 
 /// The files that the answer of Lake depends on, after the configuration.
 /// For each module that the file imports, these are the artifacts in the
-/// answer, the `.trace` and `.ilean` files, and the source file. `None` if
-/// zan cannot find them all, or if the answer loads shared libraries.
-fn answer_files(answer: &Value) -> Option<Vec<PathBuf>> {
+/// answer, the `.trace` and `.ilean` files, and the source file. For each
+/// module that these modules import, also through other modules, these are
+/// the `.olean` and `.trace` files and the source file. zan looks for these
+/// modules in the packages `packages` and in the library `core` of the
+/// toolchain, and it does not look further into the toolchain.
+///
+/// `None` if zan cannot find them all, or if the answer loads shared
+/// libraries.
+fn answer_files(answer: &Value, packages: &[&Path], core: &Path) -> Option<Vec<PathBuf>> {
     let object = answer.as_object()?;
     for libraries in ["dynlibs", "plugins"] {
         if !object.get(libraries)?.as_array()?.is_empty() {
@@ -270,6 +292,8 @@ fn answer_files(answer: &Value) -> Option<Vec<PathBuf>> {
         }
     }
     let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = Vec::new();
     for (module, artifacts) in object.get("importArts")?.as_object()? {
         let mut paths = Vec::new();
         strings(artifacts, &mut paths)?;
@@ -280,8 +304,39 @@ fn answer_files(answer: &Value) -> Option<Vec<PathBuf>> {
         let source = source(&trace, lib, &rel)?;
         files.push(PathBuf::from(format!("{lib}/{rel}.ilean")));
         files.push(trace);
-        files.push(source);
+        files.push(source.clone());
         files.extend(paths.into_iter().map(PathBuf::from));
+        seen.insert(module.clone());
+        todo.push(source);
+    }
+    while let Some(file) = todo.pop() {
+        let text = fs::read_to_string(&file).ok()?;
+        for import in zan_imports::parse(&text).ok()?.imports {
+            let module = import.module.to_string();
+            if !seen.insert(module.clone()) {
+                continue;
+            }
+            let rel = module_path(&module)?;
+            let olean = format!("{rel}.olean");
+            let found: Vec<PathBuf> = packages
+                .iter()
+                .map(|package| package.join(".lake/build/lib/lean").join(&olean))
+                .filter(|path| path.is_file())
+                .collect();
+            match found.as_slice() {
+                [] if core.join(&olean).is_file() => {}
+                [path] => {
+                    let lib = path.to_str()?.strip_suffix(&format!("/{olean}"))?;
+                    let trace = PathBuf::from(format!("{lib}/{rel}.trace"));
+                    let file = source(&trace, lib, &rel)?;
+                    files.push(path.clone());
+                    files.push(trace);
+                    files.push(file.clone());
+                    todo.push(file);
+                }
+                _ => return None,
+            }
+        }
     }
     Some(files)
 }
@@ -587,6 +642,15 @@ mod tests {
         assert_eq!(newline.to_bytes(), None);
     }
 
+    /// The files of `answer` for the package `root`, with a toolchain that
+    /// has `Init`.
+    fn files_of(answer: &Value, root: &Path) -> Option<Vec<PathBuf>> {
+        let core = root.join("toolchain/lib/lean");
+        fs::create_dir_all(&core).unwrap();
+        fs::write(core.join("Init.olean"), "").unwrap();
+        answer_files(answer, &[root], &core)
+    }
+
     /// A built package in `root` with the modules `names`.
     fn package(root: &Path, names: &[&str]) -> Value {
         let lib = root.join(".lake/build/lib/lean");
@@ -623,7 +687,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            answer_files(&answer).unwrap(),
+            files_of(&answer, &root).unwrap(),
             [
                 lib.join("A/B.ilean"),
                 lib.join("A/B.trace"),
@@ -638,17 +702,17 @@ mod tests {
         fs::write(&other, "").unwrap();
         let trace = serde_json::json!({"inputs": [["x", "00"], [other.to_str().unwrap(), "00"]]});
         fs::write(lib.join("A/B.trace"), trace.to_string()).unwrap();
-        assert_eq!(answer_files(&answer).unwrap()[2], other);
+        assert_eq!(files_of(&answer, &root).unwrap()[2], other);
 
         // With no trace and no source directory, the source is below the
         // root.
         fs::remove_file(lib.join("A/B.trace")).unwrap();
-        assert_eq!(answer_files(&answer).unwrap()[2], root.join("A/B.lean"));
+        assert_eq!(files_of(&answer, &root).unwrap()[2], root.join("A/B.lean"));
         // The source is in two directories, so zan does not know the source.
         fs::write(root.join("lakefile.toml"), "srcDir = \"src\"\n").unwrap();
-        assert_eq!(answer_files(&answer), None);
+        assert_eq!(files_of(&answer, &root), None);
         fs::remove_file(root.join("A/B.lean")).unwrap();
-        assert_eq!(answer_files(&answer).unwrap()[2], other);
+        assert_eq!(files_of(&answer, &root).unwrap()[2], other);
     }
 
     #[test]
@@ -668,11 +732,11 @@ mod tests {
             "[[lean_exe]]\nname = \"lint\"\nsrcDir = \"scripts\"\n",
         )
         .unwrap();
-        assert_eq!(answer_files(&answer).unwrap()[2], root.join("A/B.lean"));
+        assert_eq!(files_of(&answer, &root).unwrap()[2], root.join("A/B.lean"));
         fs::remove_file(root.join("lakefile.toml")).unwrap();
         let lean = "lean_exe lint where\n  srcDir := \"scripts\"\n  supportInterpreter := true\n";
         fs::write(root.join("lakefile.lean"), lean).unwrap();
-        assert_eq!(answer_files(&answer).unwrap()[2], root.join("A/B.lean"));
+        assert_eq!(files_of(&answer, &root).unwrap()[2], root.join("A/B.lean"));
 
         // A library below the source directory of the package.
         fs::write(
@@ -684,7 +748,7 @@ mod tests {
         let nested = root.join("src/lib/A/B.lean");
         fs::create_dir_all(nested.parent().unwrap()).unwrap();
         fs::write(&nested, "").unwrap();
-        assert_eq!(answer_files(&answer).unwrap()[2], nested);
+        assert_eq!(files_of(&answer, &root).unwrap()[2], nested);
 
         // A source directory that zan cannot read.
         fs::write(
@@ -692,7 +756,7 @@ mod tests {
             "lean_lib L where\n  srcDir := \"src\" / \"lib\"\n",
         )
         .unwrap();
-        assert_eq!(answer_files(&answer), None);
+        assert_eq!(files_of(&answer, &root), None);
     }
 
     #[test]
@@ -724,27 +788,70 @@ mod tests {
     }
 
     #[test]
+    fn the_imports_of_the_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let answer = package(&root, &["A"]);
+        let lib = root.join(".lake/build/lib/lean");
+        // A module file: the answer names only the modules of the header.
+        fs::write(root.join("A.lean"), "module\n\npublic import B\n").unwrap();
+        fs::write(root.join("B.lean"), "module\n\nimport C\nimport A\n").unwrap();
+        fs::write(root.join("C.lean"), "import Std.Data.HashMap\n").unwrap();
+        // B is not built.
+        fs::write(lib.join("C.olean"), "").unwrap();
+        assert_eq!(files_of(&answer, &root), None);
+        fs::write(lib.join("B.olean"), "").unwrap();
+        // Std.Data.HashMap is not in the toolchain.
+        assert_eq!(files_of(&answer, &root), None);
+        let std = root.join("toolchain/lib/lean/Std/Data/HashMap.olean");
+        fs::create_dir_all(std.parent().unwrap()).unwrap();
+        fs::write(&std, "").unwrap();
+        assert_eq!(
+            files_of(&answer, &root).unwrap()[4..],
+            [
+                lib.join("B.olean"),
+                lib.join("B.trace"),
+                root.join("B.lean"),
+                lib.join("C.olean"),
+                lib.join("C.trace"),
+                root.join("C.lean"),
+            ]
+        );
+
+        // B is in two packages.
+        let other = root.join("other");
+        let copy = other.join(".lake/build/lib/lean/B.olean");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::write(&copy, "").unwrap();
+        let core = root.join("toolchain/lib/lean");
+        assert_eq!(answer_files(&answer, &[&root, &other], &core), None);
+        // A header that Lean cannot read.
+        fs::write(root.join("C.lean"), "import\n").unwrap();
+        assert_eq!(files_of(&answer, &root), None);
+    }
+
+    #[test]
     fn answers_that_zan_does_not_record() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let answer = package(&root, &["A"]);
-        assert!(answer_files(&answer).is_some());
+        assert!(files_of(&answer, &root).is_some());
 
         let mut libraries = answer.clone();
         libraries["dynlibs"] = serde_json::json!(["/x.so"]);
-        assert_eq!(answer_files(&libraries), None);
+        assert_eq!(files_of(&libraries, &root), None);
         let mut missing = answer.clone();
         missing.as_object_mut().unwrap().remove("plugins");
-        assert_eq!(answer_files(&missing), None);
+        assert_eq!(files_of(&missing, &root), None);
         let mut no_olean = answer.clone();
         no_olean["importArts"]["A"] = serde_json::json!([["/x/A.ilean"]]);
-        assert_eq!(answer_files(&no_olean), None);
+        assert_eq!(files_of(&no_olean, &root), None);
         let mut relative = answer.clone();
         relative["importArts"]["A"] = serde_json::json!([["A.olean"]]);
-        assert_eq!(answer_files(&relative), None);
+        assert_eq!(files_of(&relative, &root), None);
         fs::remove_file(root.join("A.lean")).unwrap();
-        assert_eq!(answer_files(&answer), None);
-        assert_eq!(answer_files(&serde_json::json!([])), None);
+        assert_eq!(files_of(&answer, &root), None);
+        assert_eq!(files_of(&serde_json::json!([]), &root), None);
     }
 
     #[test]
