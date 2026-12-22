@@ -1,4 +1,4 @@
-//! `zan lock --check` and `zan lock --normalize`.
+//! `zan lock`, `zan lock --check` and `zan lock --normalize`.
 //!
 //! [`drift`] compares the manifest with the lakefiles, as Lake's
 //! `validateManifest` does, and adds the checks of spec 8.9: each root
@@ -37,10 +37,15 @@ use crate::screen::clean;
 use crate::toolchain::Context;
 use crate::update::{self, Prober, Snapshot, TOOLCHAIN_FILE, write_files};
 
-/// `zan lock --check` or `zan lock --normalize`.
+mod write;
+
+/// `zan lock`, `zan lock --check` or `zan lock --normalize`.
 pub(crate) fn run(args: &LockArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
     if args.normalize {
         return out.finish(normalize(global, out));
+    }
+    if !args.check {
+        return out.finish(write::write(global, out));
     }
     match check(global, out) {
         Ok(code) => code,
@@ -170,25 +175,26 @@ impl Drift {
     pub(crate) fn to_diagnostic(&self, files: Files<'_>) -> Diagnostic {
         let Files { lakefile, manifest } = files;
         let error = |message: String| Diagnostic::new(Code::ManifestOutOfDate, message);
-        let run =
-            |names: &[&Name], what: &str| format!("Run `{}` to {what}", update_command(names));
+        // `zan lock` changes the packages that differ, and keeps each
+        // other pin.
+        let run = |what: &str| format!("Run `zan lock` to {what}");
         match self {
             Drift::NoManifest { requires } => error(format!(
                 "The workspace has no {manifest}, and {lakefile} has {requires} `require`{}",
                 if *requires == 1 { "" } else { "s" }
             ))
-            .hint(run(&[], "make it")),
+            .hint(run("make it")),
             Drift::NoEntry { name } => error(format!(
                 "{manifest} has no entry for {}, which {lakefile} requires",
                 shown(name)
             ))
-            .hint(run(&[name], "add it")),
+            .hint(run("add it")),
             Drift::NoEntryOfDependency { name, parent } => error(format!(
                 "{manifest} has no entry for {}, which {} requires",
                 shown(name),
                 shown(parent)
             ))
-            .hint(run(&[parent], "add it")),
+            .hint(run("add it")),
             Drift::Url {
                 name,
                 old,
@@ -205,7 +211,7 @@ impl Drift {
                 },
                 clean(new)
             ))
-            .hint(run(&[name], "use the new URL")),
+            .hint(run("use the new URL")),
             Drift::Rev {
                 name,
                 commit,
@@ -218,13 +224,13 @@ impl Drift {
                 clean(old),
                 clean(new)
             ))
-            .hint(run(&[name], "use the new directory")),
+            .hint(run("use the new directory")),
             Drift::Copy { name, copy } => {
-                error(copy_message(files, name, *copy)).hint(run(&[name], "change it"))
+                error(copy_message(files, name, *copy)).hint(run("change it"))
             }
             Drift::SubDir { name, old, new } => {
                 error(sub_dir_message(files, name, old.as_deref(), new.as_deref()))
-                    .hint(run(&[name], "change it"))
+                    .hint(run("change it"))
             }
             Drift::Kind { name, git } => {
                 let (was, now) = if *git {
@@ -236,7 +242,7 @@ impl Drift {
                     "{manifest} has {} as {was}, but {lakefile} requires it {now}",
                     shown(name)
                 ))
-                .hint(run(&[name], "change it"))
+                .hint(run("change it"))
             }
             Drift::Unreachable { name, inherited } => error(format!(
                 "{manifest} has an entry for {}, but {}",
@@ -247,10 +253,7 @@ impl Drift {
                     format!("{lakefile} does not require it")
                 }
             ))
-            .hint(run(
-                &[name],
-                "remove the entry, and the entries that only it needs",
-            )),
+            .hint(run("remove the entry, and the entries that only it needs")),
             Drift::PackagesDir { old, new } => error(match old {
                 Some(old) => format!(
                     "{manifest} has the packages directory {}, but the workspace uses {}",
@@ -262,10 +265,7 @@ impl Drift {
                     clean(new)
                 ),
             })
-            .hint(run(
-                &[],
-                "write the manifest again. It also updates each dependency",
-            )),
+            .hint(run("write the manifest again with the same pins")),
         }
     }
 }
@@ -330,11 +330,7 @@ fn rev_diagnostic(
             shown(name)
         ),
     )
-    .hint(format!(
-        "Run `{}` to move {}{to}",
-        update_command(&[name]),
-        shown(name)
-    ))
+    .hint(format!("Run `zan lock` to move {}{to}", shown(name)))
     .hint(format!(
         "Run `{} --dry-run` to see each pin that changes",
         update_command(&[name])
@@ -411,10 +407,10 @@ pub(crate) fn drift(
             });
             continue;
         };
-        match require_drift(require, entry, want) {
-            Checked::Same => {}
-            Checked::Drift(list) => report.drift.extend(list),
-            Checked::Unsure(why) => report.unchecked.push((require.name.clone(), why)),
+        let checked = require_drift(require, entry, want);
+        report.drift.extend(checked.drift);
+        if let Some(why) = checked.unsure {
+            report.unchecked.push((require.name.clone(), why));
         }
     }
     // Check 2: entries that nothing requires. Lake marks each entry of a
@@ -490,15 +486,15 @@ pub(crate) fn drift(
     report
 }
 
-/// The result of the check of one root `require`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Checked {
-    /// The entry matches the `require`.
-    Same,
+/// The result of the check of one root `require`. A part that zan
+/// cannot compare does not hide the differences that it found in the
+/// other parts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Checked {
     /// The differences.
-    Drift(Vec<Drift>),
-    /// zan cannot tell, for this reason.
-    Unsure(String),
+    drift: Vec<Drift>,
+    /// The part that zan cannot compare, and why.
+    unsure: Option<String>,
 }
 
 /// The differences between a root `require` and its entry. Lake's
@@ -509,10 +505,14 @@ enum Checked {
 /// check it.
 fn require_drift(require: &Require, entry: &PackageEntry, want: &Want<'_>) -> Checked {
     let Some(source) = require.source.as_ref() else {
-        return reservoir_check(require, entry);
+        return Checked {
+            drift: Vec::new(),
+            unsure: reservoir_check(require, entry),
+        };
     };
     let name = require.name.clone();
     let mut drift = Vec::new();
+    let mut unsure = None;
     match (source, &entry.source) {
         (
             RequireSource::Git { url, rev, sub_dir },
@@ -550,7 +550,7 @@ fn require_drift(require: &Require, entry: &PackageEntry, want: &Want<'_>) -> Ch
                     old: old_sub_dir.clone(),
                     new: sub_dir.clone(),
                 }),
-                None => return unsure_dir(&dir(old_sub_dir), &dir(sub_dir)),
+                None => unsure = Some(unsure_dir(&dir(old_sub_dir), &dir(sub_dir))),
             }
         }
         (
@@ -570,7 +570,7 @@ fn require_drift(require: &Require, entry: &PackageEntry, want: &Want<'_>) -> Ch
                     old: old_dir.clone(),
                     new: dir.clone(),
                 }),
-                None => return unsure_dir(old_dir, dir),
+                None => unsure = Some(unsure_dir(old_dir, dir)),
             }
             // Lake before the copy of path packages writes no copy.
             let copy = *copy && want.copies;
@@ -581,11 +581,7 @@ fn require_drift(require: &Require, entry: &PackageEntry, want: &Want<'_>) -> Ch
         (_, Source::Git { .. }) => drift.push(Drift::Kind { name, git: true }),
         (_, Source::Path { .. }) => drift.push(Drift::Kind { name, git: false }),
     }
-    if drift.is_empty() {
-        Checked::Same
-    } else {
-        Checked::Drift(drift)
-    }
+    Checked { drift, unsure }
 }
 
 /// The two paths, relative to the root, name the same directory. `None`
@@ -600,36 +596,34 @@ fn same_dir(old: &str, new: &str) -> Option<bool> {
     Some(zan_resolver::path::normalize(old) == zan_resolver::path::normalize(new))
 }
 
-fn unsure_dir(old: &str, new: &str) -> Checked {
-    Checked::Unsure(format!(
+fn unsure_dir(old: &str, new: &str) -> String {
+    format!(
         "zan cannot compare the directory {} of the manifest with {}",
         clean(old),
         clean(new)
-    ))
+    )
 }
 
-/// What zan can tell of a `require` from Reservoir with no network. It
-/// does not report drift, as Lake does not check such a `require`. A
-/// `require` with no version uses the default branch, which is not
-/// drift. A version range needs the versions of Reservoir.
-fn reservoir_check(require: &Require, entry: &PackageEntry) -> Checked {
+/// Why zan cannot check a `require` from Reservoir with no network, or
+/// `None` if it matches. It is never drift, as Lake does not check such
+/// a `require`. A `require` with no version uses the default branch,
+/// which is not drift. A version range needs the versions of Reservoir.
+fn reservoir_check(require: &Require, entry: &PackageEntry) -> Option<String> {
     let input_rev = match &entry.source {
         Source::Git { input_rev, .. } => input_rev.as_deref(),
         Source::Path { .. } => {
-            return Checked::Unsure(
-                "it comes from Reservoir, but its entry is a directory".to_owned(),
-            );
+            return Some("it comes from Reservoir, but its entry is a directory".to_owned());
         }
     };
     match &require.version {
-        InputVer::None | InputVer::Unsupported(_) => Checked::Same,
-        InputVer::Git(rev) if input_rev == Some(rev.as_str()) => Checked::Same,
-        InputVer::Git(rev) => Checked::Unsure(format!(
+        InputVer::None | InputVer::Unsupported(_) => None,
+        InputVer::Git(rev) if input_rev == Some(rev.as_str()) => None,
+        InputVer::Git(rev) => Some(format!(
             "it asks Reservoir for the revision {}, and the manifest has {}",
             clean(rev),
             input_rev.map_or_else(|| "no input revision".to_owned(), clean)
         )),
-        InputVer::Ver(range) => Checked::Unsure(format!(
+        InputVer::Ver(range) => Some(format!(
             "it asks Reservoir for the version {}, and zan needs the network to find its revision",
             clean(&range.to_string())
         )),
@@ -800,6 +794,35 @@ fn read_manifest(ws: &Path, file: &str) -> Result<Option<(Vec<u8>, Manifest)>, D
 /// `zan lock --check`: show each difference, and give exit code 1 if there
 /// is one. It uses no network and writes nothing.
 fn check(global: &GlobalArgs, out: &Output) -> Result<ExitCode, Diagnostic> {
+    let seen = inspect(global, out)?;
+    Ok(show(&seen.report, seen.files(), seen.overrides, out))
+}
+
+/// What [`inspect`] found in the workspace.
+#[derive(Debug)]
+struct Inspection {
+    /// The differences, and what zan did not check.
+    report: Report,
+    /// The lakefile of the root, relative to it.
+    lakefile: String,
+    /// The manifest of the root, relative to it.
+    manifest: String,
+    /// The workspace has [`OVERRIDES_FILE`].
+    overrides: bool,
+}
+
+impl Inspection {
+    fn files(&self) -> Files<'_> {
+        Files {
+            lakefile: &self.lakefile,
+            manifest: &self.manifest,
+        }
+    }
+}
+
+/// Compare the manifest of the workspace with the lakefiles. It uses no
+/// network and writes nothing.
+fn inspect(global: &GlobalArgs, out: &Output) -> Result<Inspection, Diagnostic> {
     let cx = Context::new(global)?;
     let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
         .map_err(|e| e.to_diagnostic())?;
@@ -838,13 +861,12 @@ fn check(global: &GlobalArgs, out: &Output) -> Result<ExitCode, Diagnostic> {
         copies,
     };
     let deps = |entry: &PackageEntry| deps_on_disk(ws, entry, &clones_dir, copies, lake);
-    let report = drift(&want, manifest.as_ref(), &deps);
-    let files = Files {
-        lakefile: found.config_file(),
-        manifest: &file,
-    };
-    let overrides = ws.join(OVERRIDES_FILE).is_file();
-    Ok(show(&report, files, overrides, out))
+    Ok(Inspection {
+        report: drift(&want, manifest.as_ref(), &deps),
+        lakefile: found.config_file().to_owned(),
+        manifest: file,
+        overrides: ws.join(OVERRIDES_FILE).is_file(),
+    })
 }
 
 /// The file of the local overrides of Lake, relative to the root.
@@ -863,8 +885,6 @@ fn show(report: &Report, files: Files<'_>, overrides: bool, out: &Output) -> Exi
     for d in &report.drift {
         out.warn_diagnostic(&d.to_diagnostic(files));
     }
-    let unchecked = reasons(&report.unchecked);
-    let unknown = reasons(&report.unknown);
     let exit = if report.drift.is_empty() {
         Exit::Success
     } else {
@@ -884,13 +904,26 @@ fn show(report: &Report, files: Files<'_>, overrides: bool, out: &Output) -> Exi
                 "data",
                 json!({
                     "differences": report.drift.len(),
-                    "not_checked": unchecked.iter().chain(&unknown).collect::<Vec<_>>(),
+                    "not_checked": reasons(&report.unchecked)
+                        .into_iter()
+                        .chain(reasons(&report.unknown))
+                        .collect::<Vec<_>>(),
                     "ignored": ignored,
                 }),
             );
         out.event(&event);
         return exit.into();
     }
+    notes(report, files, overrides, out);
+    out.summary(&verdict(report, files));
+    exit.into()
+}
+
+/// The notes of the parts that zan did not check, and of
+/// [`OVERRIDES_FILE`].
+fn notes(report: &Report, files: Files<'_>, overrides: bool, out: &Output) {
+    let unchecked = reasons(&report.unchecked);
+    let unknown = reasons(&report.unknown);
     if !unchecked.is_empty() {
         out.note(&format!(
             "zan did not check all of these `require`s of {}:",
@@ -919,26 +952,29 @@ fn show(report: &Report, files: Files<'_>, overrides: bool, out: &Output) -> Exi
             "The check ignores {OVERRIDES_FILE}, as Lake does when it reads the manifest. The build uses it"
         ));
     }
+}
+
+/// The last line of the check.
+fn verdict(report: &Report, files: Files<'_>) -> String {
     let n = report.drift.len();
     if n > 0 {
-        out.summary(&format!(
+        format!(
             "{} does not match {}: {n} difference{}",
             files.manifest,
             files.lakefile,
             if n == 1 { "" } else { "s" }
-        ));
-    } else if unchecked.is_empty() && unknown.is_empty() {
-        out.summary(&format!(
+        )
+    } else if report.unchecked.is_empty() && report.unknown.is_empty() {
+        format!(
             "{} matches {} and the lakefiles of the packages",
             files.manifest, files.lakefile
-        ));
+        )
     } else {
-        out.summary(&format!(
+        format!(
             "{} matches {} in each part that zan checked",
             files.manifest, files.lakefile
-        ));
+        )
     }
-    exit.into()
 }
 
 /// The paths of the fields of `old` that are missing in `new`, or that
@@ -1388,6 +1424,25 @@ mod tests {
                 new: None
             }]
         );
+    }
+
+    #[test]
+    fn a_directory_that_zan_cannot_compare_keeps_the_other_differences() {
+        let mut entry = git_entry("a", A, "main", false);
+        if let Source::Git { sub_dir, .. } = &mut entry.source {
+            *sub_dir = Some("lib".to_owned());
+        }
+        let m = manifest(vec![entry]);
+        let mut require = git_require("a", A, Some("v2"));
+        if let Some(RequireSource::Git { sub_dir, .. }) = &mut require.source {
+            *sub_dir = Some("a\\b".to_owned());
+        }
+        let report = run(&[require], &m, &[], &[("a", &[])]);
+        assert!(
+            matches!(report.drift[..], [Drift::Rev { .. }]),
+            "{report:?}"
+        );
+        assert_eq!(report.unchecked.len(), 1, "{report:?}");
     }
 
     #[test]

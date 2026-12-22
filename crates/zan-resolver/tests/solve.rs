@@ -273,6 +273,7 @@ fn input(requires: Vec<Require>) -> Input {
     Input {
         root,
         to_update: Vec::new(),
+        keep_pins: false,
         update_toolchain: true,
         url_map: BTreeMap::new(),
         clones: BTreeMap::new(),
