@@ -219,6 +219,55 @@ fn lake_proxy_answers_are_sized_pruned_and_cleaned() {
     assert_eq!(answers(), 0);
 }
 
+// The git repositories of `git-v1` hold history that zan cannot make
+// again offline. `size` counts them, and `gc` and plain `prune` keep them,
+// also when they are old. `prune --ci` removes them, as the spec says.
+#[test]
+fn git_repositories_are_sized_and_kept_by_gc_and_prune() {
+    let home = Home::new();
+    Store::open(home.cache()).unwrap();
+    let git = home.cache().join("git-v1");
+    let repo = git.join("0123456789abcdef");
+    let rev = "8d6c853f11a5172efa0e96b9f2be1a83d861cdd9";
+    let files = [
+        "HEAD".to_owned(),
+        "config".to_owned(),
+        "objects/pack/pack-1.pack".to_owned(),
+        "objects/pack/pack-1.idx".to_owned(),
+        "objects/pack/pack-1.promisor".to_owned(),
+        format!("refs/zan/{rev}"),
+    ];
+    let paths: Vec<PathBuf> = files
+        .iter()
+        .map(|f| repo.join(f))
+        .chain([git.join("0123456789abcdef.lock")])
+        .collect();
+    for path in &paths {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "git data").unwrap();
+        set_age(path, Duration::from_hours(24 * 400));
+    }
+    let all_there = || paths.iter().all(|p| p.is_file());
+
+    let out = home.run(&["cache", "size"]);
+    let text = stdout(&out);
+    assert!(text.contains("  git (7 files)"), "{text}");
+
+    let out = home.run(&["cache", "prune"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(all_there());
+    let out = home.run(&["gc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(all_there());
+    let out = home.run(&["gc", "--keep-days", "0"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(all_there());
+
+    let out = home.run(&["cache", "prune", "--ci"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!repo.exists());
+}
+
 #[test]
 fn clean_refuses_a_directory_that_is_not_a_store() {
     let home = Home::new();

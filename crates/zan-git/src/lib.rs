@@ -1,0 +1,47 @@
+//! Git sources for zan.
+//!
+//! zan keeps one bare repository for each remote in the store, in
+//! `git-v1/<16 hex digits>/`. The name is the start of the BLAKE3 hash of
+//! the normalized URL ([`RemoteUrl::normalized`]). Each fetch asks for one
+//! commit and no trees or files ([`FILTER`]). git fetches the trees and the
+//! files of a commit when zan checks it out or reads a file.
+//!
+//! A package in `.lake/packages/<name>` is a checkout with a small `.git`
+//! of its own ([`Repo::checkout`]). Its `objects/info/alternates` names the
+//! objects of the store repository, so no object is stored twice. `HEAD`
+//! and `remote.origin.url` match the manifest, so Lake finds the package up
+//! to date and does not clone it.
+//!
+//! zan runs the `git` program ([`Git`]). It keeps the user's git config
+//! and sets only the allowed protocols and a few settings of the store. A
+//! URL from a dependency can use only https and ssh ([`Origin`]).
+//!
+//! ```no_run
+//! use std::path::Path;
+//! use zan_git::{Git, GitStore, Origin, RemoteUrl, Rev};
+//!
+//! let store = zan_store::Store::open("/home/me/.cache/zan")?;
+//! let git = Git::find("git")?;
+//! let repos = GitStore::new(&store, git);
+//! let url = "https://github.com/leanprover-community/batteries";
+//! let remote = RemoteUrl::parse(url, Origin::User)?;
+//! let rev: Rev = "8d6c853f11a5172efa0e96b9f2be1a83d861cdd9".parse()?;
+//! let repo = repos.open(&remote)?;
+//! repo.checkout(&rev, Path::new(".lake/packages/batteries"), url, &remote)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+mod config;
+mod error;
+mod git;
+mod repo;
+mod rev;
+mod url;
+mod verify;
+
+pub use error::Error;
+pub use git::{Git, GitVersion, MIN_VERSION};
+pub use repo::{BUCKET, FILTER, GitStore, Repo};
+pub use rev::Rev;
+pub use url::{Origin, RemoteUrl, RepoId, Scheme, redact};
+pub use verify::Verdict;
