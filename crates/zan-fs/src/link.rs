@@ -47,7 +47,7 @@ impl LinkMode {
     pub fn link(self, src: &Path, dst: &Path) -> Result<()> {
         match self {
             Self::Clone => reflink_copy::reflink(src, dst).at("clone", src),
-            Self::Hardlink => fs::hard_link(src, dst).at("hard link", src),
+            Self::Hardlink => hard_link(src, dst).at("hard link", src),
             Self::Copy => copy_new(src, dst),
         }
     }
@@ -211,6 +211,32 @@ pub fn clone_or_copy(src: &Path, dst: &Path) -> Result<LinkMode> {
         Ok(()) => Ok(LinkMode::Clone),
         Err(err) if is_caller_error(err.kind()) => Err(err),
         Err(_) => copy_new(src, dst).map(|()| LinkMode::Copy),
+    }
+}
+
+/// How many times [`hard_link`] tries again.
+const LINK_RETRIES: u32 = 20;
+
+/// Makes `dst` a hard link to `src`. `dst` must not exist.
+///
+/// Another process can rename a new file over `src` at the same time, for
+/// example when two installs add the same object. If that takes away the
+/// last name of the old file between the lookup and the link, Linux gives
+/// `ENOENT`, but `src` is there. Then this function tries again with the new
+/// file.
+pub fn hard_link(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut left = LINK_RETRIES;
+    loop {
+        match fs::hard_link(src, dst) {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && left > 0
+                    && fs::symlink_metadata(src).is_ok() =>
+            {
+                left -= 1;
+            }
+            result => return result,
+        }
     }
 }
 
