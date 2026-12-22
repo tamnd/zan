@@ -147,7 +147,7 @@ jobs:
           "$ZAN_BIN/lake" setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-zan-first"
           "$ZAN_BIN/lake" setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-zan-repeat"
           PATH="$HOME/.elan/bin:$PATH" ~/.elan/bin/lake setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-elan"
-          ls .lake/zan/setup-file-v1 > /dev/null || fail "zan did not record the answer"
+          ls .lake/zan/setup-file-v*/* > /dev/null 2>&1 || fail "zan did not record the answer"
           cmp "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-first" || fail "setup-file differs on the first request"
           cmp "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-repeat" || fail "setup-file differs on a repeat"
           {

@@ -22,8 +22,9 @@ use crate::replay::parse_header;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// The records of the `setup-file` memo of the `lake` proxy.
-const SETUP_RECORDS: &str = ".lake/zan/setup-file-v1";
+/// The records of the `setup-file` memo of the `lake` proxy: of zan 0.0.4
+/// and of later versions.
+const SETUP_RECORDS: [&str; 2] = [".lake/zan/setup-file-v1", ".lake/zan/setup-file-v2"];
 
 const USAGE: &str = "usage: zan-dev bench --project DIR --zan DIR [--elan DIR] [--file FILE] [--runs N] [--warmup N] [--only ID]... [--out FILE]";
 
@@ -85,9 +86,9 @@ struct Side {
     program: PathBuf,
     args: Vec<String>,
     stdin: Option<Vec<u8>>,
-    /// A directory to remove before each run, so that each run is a first
-    /// run.
-    reset: Option<PathBuf>,
+    /// The directories to remove before each run, so that each run is a
+    /// first run.
+    reset: Vec<PathBuf>,
     /// `PATH` for the run.
     path: OsString,
 }
@@ -166,7 +167,7 @@ impl Tools {
             program: self.zan.join(exe(program)),
             args: args.clone(),
             stdin: None,
-            reset: None,
+            reset: Vec::new(),
             path: self.path(Some(&self.zan)),
         }];
         if let Some(elan) = &self.elan {
@@ -175,7 +176,7 @@ impl Tools {
                 program: elan.join(exe(program)),
                 args,
                 stdin: None,
-                reset: None,
+                reset: Vec::new(),
                 path: self.path(Some(elan)),
             });
         }
@@ -226,7 +227,7 @@ fn scenarios(options: &Options, tools: &Tools) -> Result<Vec<Scenario>> {
             program: bin.join(exe("lean")),
             args: vec!["--version".to_owned()],
             stdin: None,
-            reset: None,
+            reset: Vec::new(),
             path: tools.path(None),
         });
     }
@@ -260,7 +261,10 @@ fn scenarios(options: &Options, tools: &Tools) -> Result<Vec<Scenario>> {
             for side in &mut sides {
                 side.stdin = Some(header.clone());
                 if reset && side.tool == "zan" {
-                    side.reset = Some(options.project.join(SETUP_RECORDS));
+                    side.reset = SETUP_RECORDS
+                        .iter()
+                        .map(|dir| options.project.join(dir))
+                        .collect();
                 }
             }
             list.push(Scenario { id, what, sides });
@@ -285,7 +289,7 @@ fn scenarios(options: &Options, tools: &Tools) -> Result<Vec<Scenario>> {
 }
 
 fn reset(side: &Side) -> Result<()> {
-    if let Some(dir) = &side.reset {
+    for dir in &side.reset {
         match fs::remove_dir_all(dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -421,7 +425,7 @@ fn scenario_json(
             json!({
                 "tool": side.tool,
                 "command": side.text(),
-                "first_run": side.reset.is_some(),
+                "first_run": !side.reset.is_empty(),
                 "exit_codes": result.codes.iter().collect::<Vec<_>>(),
                 "failure": result.failure,
                 "wall_ms": Samples::new(result.wall.iter().copied()).to_json(),
