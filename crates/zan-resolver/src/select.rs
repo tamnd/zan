@@ -795,7 +795,7 @@ pub fn sorted_tags(refs: &Refs) -> Vec<&Ref> {
 }
 
 /// The short name of a toolchain, for example `v4.37.1`.
-fn short(toolchain: &ToolchainVer) -> String {
+pub(crate) fn short(toolchain: &ToolchainVer) -> String {
     let text = toolchain.to_string();
     match text.split_once(':') {
         Some((_, tag)) => tag.to_owned(),
