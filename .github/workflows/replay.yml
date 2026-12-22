@@ -2,8 +2,9 @@ name: Replay
 
 # Exit criterion 1.7 of v0.1.0: the `lake` proxy gives the same stdout and
 # exit code as `lake setup-file`. Each shard makes one project, gets a
-# released zan, and runs `zan-dev replay-setup-file` with one seed. A shard
-# fails on a difference, and each shard uploads its log and its JSON.
+# released zan or the zan of zan-ref, and runs `zan-dev replay-setup-file`
+# with one seed. A shard fails on a difference, and each shard uploads its
+# log and its JSON.
 #
 # The shards run on GitHub-hosted runners, at most 3 at a time, because the
 # runners are shared by all the repositories of the owner. A job has a limit
@@ -13,16 +14,21 @@ on:
   workflow_dispatch:
     inputs:
       zan-version:
-        description: "The released zan to test, such as 0.0.7."
-        required: true
+        description: "The released zan to test, such as 0.0.7. Leave it empty with zan-ref."
+        required: false
+        default: ""
+      zan-ref:
+        description: "A branch, tag or commit of zan to build and test, instead of a release."
+        required: false
+        default: ""
       shards:
         description: "The shards, separated by spaces: CORPUS:SEED:REQUESTS or CORPUS:SEED:REQUESTS:EDIT_DURING. CORPUS is mathlib, batteries or multi. EDIT_DURING N edits a source while the proxy runs Lake, in about one request of N."
         required: true
         default: "multi:1:300"
       edit-every:
-        description: "A change of the project between requests, about one in this many."
+        description: "A change of the project between requests, about one in this many. A shard fails with fewer than one change for each 10 requests, or with a kind of change that did not happen."
         required: false
-        default: "40"
+        default: "6"
       lean:
         description: "The Lean release of the Mathlib and multi projects, and the Mathlib tag."
         required: false
@@ -59,13 +65,19 @@ jobs:
         id: plan
         env:
           ZAN_VERSION: ${{ inputs.zan-version }}
+          ZAN_REF: ${{ inputs.zan-ref }}
           SHARDS: ${{ inputs.shards }}
           EDIT_EVERY: ${{ inputs.edit-every }}
           LEAN: ${{ inputs.lean }}
           BATTERIES: ${{ inputs.batteries }}
           SECOND: ${{ inputs.second }}
         run: |
-          [[ "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
+          if [ -n "$ZAN_REF" ]; then
+            [ -z "$ZAN_VERSION" ] || { echo "give zan-version or zan-ref, not both"; exit 1; }
+            [[ "$ZAN_REF" =~ ^[0-9A-Za-z._/-]{1,100}$ ]] || { echo "bad zan-ref"; exit 1; }
+          else
+            [[ "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
+          fi
           [[ "$EDIT_EVERY" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "bad edit-every"; exit 1; }
           for tag in "$LEAN" "$BATTERIES" "$SECOND"; do
             [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad tag $tag"; exit 1; }
@@ -107,6 +119,25 @@ jobs:
           name: zan-dev
           path: target/release/zan-dev
           retention-days: 3
+      # zan-dev comes from the branch of this workflow, and zan from zan-ref.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.zan-ref != '' }}
+        with:
+          ref: ${{ inputs.zan-ref }}
+          path: zan-src
+          persist-credentials: false
+      - name: Build zan
+        if: ${{ inputs.zan-ref != '' }}
+        working-directory: zan-src
+        run: |
+          cargo build --release --locked -p zan
+          git log --oneline -1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ inputs.zan-ref != '' }}
+        with:
+          name: zan
+          path: zan-src/target/release/zan
+          retention-days: 3
 
   replay:
     name: ${{ matrix.corpus }} seed ${{ matrix.seed }}, ${{ matrix.requests }} requests${{ matrix.during != '0' && format(', edit during 1/{0}', matrix.during) || '' }}
@@ -131,13 +162,23 @@ jobs:
           name: zan-dev
           path: ${{ runner.temp }}/zan-dev-bin
 
-      - name: Get the released zan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ inputs.zan-ref != '' }}
+        with:
+          name: zan
+          path: ${{ runner.temp }}/zan-install
+
+      - name: Get zan
         env:
           ZAN_VERSION: ${{ inputs.zan-version }}
+          ZAN_REF: ${{ inputs.zan-ref }}
         run: |
-          ZAN_UNMANAGED_INSTALL="$RUNNER_TEMP/zan-install" sh installer/install.sh --version "$ZAN_VERSION" --no-proxies -y
+          if [ -z "$ZAN_REF" ]; then
+            ZAN_UNMANAGED_INSTALL="$RUNNER_TEMP/zan-install" sh installer/install.sh --version "$ZAN_VERSION" --no-proxies -y
+          fi
           mkdir -p "$RUNNER_TEMP/zan-bin"
           cp "$RUNNER_TEMP/zan-install/zan" "$RUNNER_TEMP/zan-bin/zan"
+          chmod +x "$RUNNER_TEMP/zan-bin/zan"
           for proxy in lean lake elan; do ln -s zan "$RUNNER_TEMP/zan-bin/$proxy"; done
           chmod +x "$RUNNER_TEMP/zan-dev-bin/zan-dev"
           echo "$RUNNER_TEMP/zan-bin" >> "$GITHUB_PATH"
@@ -167,7 +208,7 @@ jobs:
           echo "NAME=$name" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/zan-dev-bin/zan-dev" replay-setup-file --project "$RUNNER_TEMP/bench" \
             --lake "$RUNNER_TEMP/zan-bin/lake" --requests "$REQUESTS" --seed "$SEED" \
-            --edit-every "$EDIT_EVERY" --edit-during "$DURING" "${options[@]}" \
+            --edit-every "$EDIT_EVERY" --edit-during "$DURING" --check-changes "${options[@]}" \
             --out "$RUNNER_TEMP/replay-$name.json" 2>&1 | tee "$RUNNER_TEMP/replay-$name.log"
 
       - name: Write the job summary
