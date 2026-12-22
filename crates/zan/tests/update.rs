@@ -1125,6 +1125,46 @@ fn a_pin_of_mathlib_gets_a_note_about_the_cache() {
 }
 
 #[test]
+fn the_cache_note_is_not_given_two_times() {
+    if !git_works() {
+        return;
+    }
+    // e and mathlib pin c at c1, and b pins c at c2. Lake uses the pin of
+    // b, so it does not use the pins of mathlib or of e.
+    let home = Home::new();
+    let (c, c_url) = home.package("c", V38);
+    let (e_dir, e_url) = package_with(&home, "e", &[("c", &c_url)]);
+    pin(&home, &e_dir);
+    let deps = [("c", c_url.as_str()), ("e", e_url.as_str())];
+    let (mathlib, mathlib_url) = package_with(&home, "mathlib", &deps);
+    pin(&home, &mathlib);
+    bump(&home, &c, "two");
+    let (b_dir, b_url) = package_with(&home, "b", &[("c", &c_url)]);
+    pin(&home, &b_dir);
+    let ws = home.dir("ws");
+    fs::write(
+        ws.join("lakefile.toml"),
+        format!(
+            "name = \"app\"\n\n[[require]]\nname = \"mathlib\"\ngit = \"{mathlib_url}\"\nrev = \"main\"\n\
+             \n[[require]]\nname = \"b\"\ngit = \"{b_url}\"\nrev = \"main\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+    // Without `-v`, zan does not show the pin of e, so `-v` gives both.
+    let stderr = ok(&home.zan(&ws, &["update", "-v"]));
+    assert_eq!(count(&stderr, "warning[Z0408]"), 2, "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("Lake does not use the pins of Mathlib for c,")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Mathlib pins c too"), "{stderr}");
+}
+
+#[test]
 fn locked_is_an_error_before_the_network() {
     let home = Home::new();
     let ws = home.workspace(V38, "https://example.invalid/dep");

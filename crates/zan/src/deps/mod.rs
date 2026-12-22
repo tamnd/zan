@@ -13,6 +13,7 @@
 //! line to delete.
 
 mod files;
+mod upgrade;
 mod wish;
 
 use std::collections::BTreeSet;
@@ -40,7 +41,9 @@ use crate::update::{
     lock_workspace, recover, run_steps, tidy, user_urls, with_session, write_files,
 };
 
-/// An error of `zan add` or `zan remove`.
+pub(crate) use upgrade::run_upgrade;
+
+/// An error of `zan add`, `zan remove` or `zan upgrade`.
 #[derive(Debug)]
 pub(crate) enum Error {
     /// The arguments do not go together.
@@ -101,10 +104,47 @@ pub(crate) enum Error {
     UnknownRules {
         /// The toolchain.
         toolchain: String,
-        /// `add`, `remove` or `update --promote`.
+        /// `add`, `remove`, `upgrade` or `update --promote`.
         command: &'static str,
         /// The names, for `lake update`.
         names: String,
+    },
+    /// `zan upgrade --locked`.
+    Locked,
+    /// `zan upgrade` with no name, and the project does not require
+    /// Mathlib.
+    NoTarget,
+    /// The root does not require the package.
+    NotRequired {
+        /// The name.
+        name: String,
+        /// The manifest has the package: another package requires it.
+        inherited: bool,
+    },
+    /// zan does not know the Git repository of the package.
+    NoRepo {
+        /// The name.
+        name: String,
+        /// The package comes from a directory.
+        from_dir: bool,
+    },
+    /// The workspace has `lakefile.lean`. These are the changes to make.
+    LeanUpgrade {
+        /// The changes, one for each line.
+        lines: Vec<String>,
+        /// The names, for `lake update`.
+        names: String,
+    },
+    /// A step of `zan upgrade` failed, so zan put the old state back.
+    NotApplied {
+        /// The package.
+        name: String,
+        /// Its target revision.
+        rev: String,
+        /// The step that failed.
+        reason: String,
+        /// What zan put back.
+        back: String,
     },
 }
 
@@ -116,14 +156,21 @@ impl Error {
             Error::NoScope { .. }
             | Error::NotIndexed { .. }
             | Error::NoGitSource { .. }
-            | Error::LeanNotFound { .. } => Code::UnknownPackage,
+            | Error::LeanNotFound { .. }
+            | Error::NoTarget
+            | Error::NotRequired { .. }
+            | Error::NoRepo { .. } => Code::UnknownPackage,
+            Error::Locked => Code::ManifestOutOfDate,
+            Error::NotApplied { .. } => Code::UpgradeFailed,
             Error::Changed { .. } => Code::LockTimeout,
             Error::Io { source, .. } => match source.kind() {
                 io::ErrorKind::NotFound => Code::UnknownPackage,
                 io::ErrorKind::PermissionDenied => Code::PermissionDenied,
                 _ => Code::Internal,
             },
-            Error::LeanAdd { .. } | Error::LeanRemove { .. } => Code::LakefileLean,
+            Error::LeanAdd { .. } | Error::LeanRemove { .. } | Error::LeanUpgrade { .. } => {
+                Code::LakefileLean
+            }
         }
     }
 
@@ -145,17 +192,37 @@ impl Error {
                 .iter()
                 .fold(base, |d, place| d.detail(place.clone()))
                 .hint(format!("Then run `lake update {names}`")),
+            Error::LeanUpgrade { lines, names } => lines
+                .iter()
+                .fold(base, |d, line| d.detail(line.clone()))
+                .hint(format!("Then run `lake update {names}` and `lake build`")),
             Error::UnknownRules { command, names, .. } => base.hint(format!(
                 "{} the `require` in the lakefile yourself, then run `lake update {names}`",
-                if *command == "remove" {
-                    "Delete"
-                } else {
-                    "Add"
+                match *command {
+                    "remove" => "Delete",
+                    "upgrade" => "Change",
+                    _ => "Add",
                 }
             )),
-            Error::NotIndexed { .. } | Error::NoGitSource { .. } | Error::LeanNotFound { .. } => {
-                base
-            }
+            Error::Locked => base.hint("Run `zan upgrade` without `--locked`"),
+            Error::NoTarget => base.hint("Name the package, as in `zan upgrade batteries`"),
+            Error::NotRequired {
+                name,
+                inherited: true,
+            } => base.hint(format!(
+                "Upgrade the package that requires {name}, or add {name} with `zan add`"
+            )),
+            Error::NotRequired { .. } => base.hint("Run `zan tree` to see the dependencies"),
+            Error::NoRepo {
+                from_dir: false, ..
+            } => base.hint("Run `zan update` first, so that the manifest has its URL"),
+            Error::NotApplied { name, back, .. } => base.detail(back.clone()).hint(format!(
+                "Fix the errors, then run `zan upgrade {name}` again"
+            )),
+            Error::NotIndexed { .. }
+            | Error::NoGitSource { .. }
+            | Error::LeanNotFound { .. }
+            | Error::NoRepo { .. } => base,
         }
     }
 }
@@ -190,6 +257,33 @@ impl fmt::Display for Error {
                 f,
                 "zan does not know the `lake update` of {toolchain}, so `zan {command}` cannot run"
             ),
+            Error::Locked => f.write_str(
+                "`zan upgrade` changes the lakefile and the manifest, and `--locked` does not allow a change",
+            ),
+            Error::NoTarget => f.write_str("this project does not require Mathlib"),
+            Error::NotRequired {
+                name,
+                inherited: true,
+            } => write!(
+                f,
+                "`{name}` comes from another package, and the lakefile does not require it"
+            ),
+            Error::NotRequired { name, .. } => {
+                write!(f, "`{name}` is not a dependency of this project")
+            }
+            Error::NoRepo {
+                name,
+                from_dir: true,
+            } => write!(f, "{name} comes from a directory, so it has no revisions"),
+            Error::NoRepo { name, .. } => {
+                write!(f, "zan does not know the Git repository of {name}")
+            }
+            Error::LeanUpgrade { .. } => {
+                f.write_str("zan does not edit lakefile.lean. Make these changes:")
+            }
+            Error::NotApplied { name, rev, reason, .. } => {
+                write!(f, "the upgrade to {name} {rev} did not apply: {reason}")
+            }
         }
     }
 }
@@ -586,7 +680,11 @@ fn resolve_and_write(
         ended = hooks::run(last, job, &written, global, out)?;
         Ok(())
     };
-    let given = Given { root: &root, start };
+    let given = Given {
+        root: &root,
+        start,
+        toolchain: None,
+    };
     match session.rounds(job, Some(given), &mut finish, out)? {
         Rounds::Done => Ok(ended),
         Rounds::Unknown { toolchain } => Err(Error::UnknownRules {

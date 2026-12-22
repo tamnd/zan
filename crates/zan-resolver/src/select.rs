@@ -415,25 +415,10 @@ pub fn select(
     mode: ToolchainMatch,
     source: &mut dyn Source,
 ) -> Result<Choice, SelectError> {
-    let lean_toolchain = match wanted.sub_dir {
-        Some(sub) => {
-            check_inside(&join("repo", sub), "repo", false).map_err(|refusal| {
-                SelectError::UnsafeSubDir {
-                    name: wanted.name.to_owned(),
-                    sub_dir: sub.to_owned(),
-                    refusal,
-                }
-            })?;
-            normalize(&join(sub, "lean-toolchain"))
-        }
-        None => "lean-toolchain".to_owned(),
-    };
+    let lean_toolchain = toolchain_path(wanted)?;
     let refs = source
         .refs(wanted.url)
-        .map_err(|cause| SelectError::Source {
-            name: wanted.name.to_owned(),
-            cause,
-        })?;
+        .map_err(|cause| source_error(wanted, cause))?;
     let mut selector = Selector {
         wanted,
         want: toolchain,
@@ -468,25 +453,43 @@ pub struct Newest {
 /// default branch, [`SelectError::UnsafeSubDir`], and the failures of the
 /// source.
 pub fn newest(wanted: &Wanted<'_>, source: &mut dyn Source) -> Result<Newest, SelectError> {
-    let source_error = |cause| SelectError::Source {
-        name: wanted.name.to_owned(),
-        cause,
+    newest_of(wanted, source, false)
+}
+
+/// The newest release of `wanted`, as `zan upgrade mathlib` takes it: the
+/// first tag of [`sorted_tags`] that is a version with no suffix, for
+/// example `v4.38.0` and not `v4.39.0-rc1`. With no such tag, the result
+/// is the one of [`newest`].
+///
+/// # Errors
+///
+/// The errors of [`newest`].
+pub fn newest_release(wanted: &Wanted<'_>, source: &mut dyn Source) -> Result<Newest, SelectError> {
+    newest_of(wanted, source, true)
+}
+
+/// A tag that is a version with no suffix.
+fn is_release(r: &Ref) -> bool {
+    let name = tag_name(r);
+    StdVer::parse(name.strip_prefix('v').unwrap_or(name)).is_ok_and(|v| v.special.is_empty())
+}
+
+fn newest_of(
+    wanted: &Wanted<'_>,
+    source: &mut dyn Source,
+    release: bool,
+) -> Result<Newest, SelectError> {
+    let path = toolchain_path(wanted)?;
+    let refs = source
+        .refs(wanted.url)
+        .map_err(|cause| source_error(wanted, cause))?;
+    let tags = sorted_tags(&refs);
+    let first = if release {
+        tags.iter().find(|r| is_release(r)).or(tags.first())
+    } else {
+        tags.first()
     };
-    let path = match wanted.sub_dir {
-        Some(sub) => {
-            check_inside(&join("repo", sub), "repo", false).map_err(|refusal| {
-                SelectError::UnsafeSubDir {
-                    name: wanted.name.to_owned(),
-                    sub_dir: sub.to_owned(),
-                    refusal,
-                }
-            })?;
-            normalize(&join(sub, "lean-toolchain"))
-        }
-        None => "lean-toolchain".to_owned(),
-    };
-    let refs = source.refs(wanted.url).map_err(source_error)?;
-    let (rev, commit, tag) = match sorted_tags(&refs).first() {
+    let (rev, commit, tag) = match first {
         Some(r) => (tag_name(r).to_owned(), r.commit().to_owned(), true),
         None => match default_branch(&refs) {
             Some((name, tip)) => (name.to_owned(), tip.commit().to_owned(), false),
@@ -498,12 +501,78 @@ pub fn newest(wanted: &Wanted<'_>, source: &mut dyn Source) -> Result<Newest, Se
             }
         },
     };
+    read_newest(wanted, source, path, rev, commit, tag)
+}
+
+/// The revision `rev` of `wanted`, as `zan upgrade --to` takes it: a tag,
+/// a branch or a full commit hash, with the `lean-toolchain` there. Gives
+/// `None` if the remote has no ref `rev` and `rev` is not a full commit
+/// hash. The resolver then says what is wrong.
+///
+/// # Errors
+///
+/// [`SelectError::UnsafeSubDir`], and the failures of the source.
+pub fn at_rev(
+    wanted: &Wanted<'_>,
+    rev: &str,
+    source: &mut dyn Source,
+) -> Result<Option<Newest>, SelectError> {
+    let path = toolchain_path(wanted)?;
+    let refs = source
+        .refs(wanted.url)
+        .map_err(|cause| source_error(wanted, cause))?;
+    let (commit, tag) = match crate::git::find_ref(&refs, rev) {
+        Some(r) => (r.commit().to_owned(), r.name.starts_with("refs/tags/")),
+        None if rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            (rev.to_ascii_lowercase(), false)
+        }
+        None => return Ok(None),
+    };
+    read_newest(wanted, source, path, rev.to_owned(), commit, tag).map(Some)
+}
+
+/// The path of `lean-toolchain` in the repository of `wanted`.
+fn toolchain_path(wanted: &Wanted<'_>) -> Result<String, SelectError> {
+    match wanted.sub_dir {
+        Some(sub) => {
+            check_inside(&join("repo", sub), "repo", false).map_err(|refusal| {
+                SelectError::UnsafeSubDir {
+                    name: wanted.name.to_owned(),
+                    sub_dir: sub.to_owned(),
+                    refusal,
+                }
+            })?;
+            Ok(normalize(&join(sub, "lean-toolchain")))
+        }
+        None => Ok("lean-toolchain".to_owned()),
+    }
+}
+
+/// The failure `cause` of the source for `wanted`.
+fn source_error(wanted: &Wanted<'_>, cause: SourceError) -> SelectError {
+    SelectError::Source {
+        name: wanted.name.to_owned(),
+        cause,
+    }
+}
+
+/// Read `lean-toolchain` at `path` in `commit`, for a [`Newest`].
+fn read_newest(
+    wanted: &Wanted<'_>,
+    source: &mut dyn Source,
+    path: String,
+    rev: String,
+    commit: String,
+    tag: bool,
+) -> Result<Newest, SelectError> {
     let at = Location::Git {
         url: wanted.url.to_owned(),
         commit: commit.clone(),
         path,
     };
-    let bytes = source.read(&at).map_err(source_error)?;
+    let bytes = source
+        .read(&at)
+        .map_err(|cause| source_error(wanted, cause))?;
     Ok(Newest {
         rev,
         commit,
