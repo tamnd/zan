@@ -134,10 +134,18 @@ impl Store {
     /// threads. The results are in the order of `jobs`.
     ///
     /// 1. Find the object id of each file. A file that becomes a new object
-    ///    becomes read-only. On platforms without `syncfs`, zan syncs it.
-    /// 2. On Linux, sync the file system one time. An `fsync` for each of
-    ///    19,000 files takes minutes on a slow disk, and one `syncfs` takes
-    ///    a second.
+    ///    becomes read-only. Off Linux, and on Linux before 4.17, zan also
+    ///    syncs the file here.
+    /// 2. On Linux 4.17 and later, sync the file system one time. An `fsync`
+    ///    for each of 19,000 files takes minutes on a slow disk, and one
+    ///    `syncfs` takes a second. Before 5.8, `syncfs` does not report a
+    ///    failed write-back (see [`zan_fs::syncfs_reports_errors`]), so zan
+    ///    then opens each new file again and syncs it. After the `syncfs`
+    ///    the file has no data to write, so the `fsync` is fast, but it
+    ///    still reports an earlier failed write of the file (see
+    ///    [`zan_fs::fsync_reports_earlier_errors`]). On a server this took
+    ///    about 3 s for a toolchain, and an `fsync` of each file in step 1
+    ///    took about 70 s.
     /// 3. Link each file into `objects-v1`, or replace it with a link to the
     ///    object that is there.
     ///
@@ -149,10 +157,23 @@ impl Store {
         dir: &Path,
         jobs: &[FileJob],
     ) -> Result<Vec<(ObjectId, u64, Outcome)>, Error> {
-        let each = self.syncs() && !cfg!(target_os = "linux");
+        let each = self.syncs() && !zan_fs::fsync_reports_earlier_errors();
         let prepared = parallel(jobs, |job| self.prepare_file(job, each))?;
         if self.syncs() && !each && prepared.iter().any(|p| p.ready) {
             zan_fs::sync_filesystem(dir)?;
+            if !zan_fs::syncfs_reports_errors() {
+                let new: Vec<&Path> = jobs
+                    .iter()
+                    .zip(&prepared)
+                    .filter(|(_, p)| p.ready)
+                    .map(|(job, _)| job.path.as_path())
+                    .collect();
+                parallel(&new, |&path| {
+                    File::open(path)
+                        .and_then(|f| f.sync_all())
+                        .map_err(Error::io("sync", path))
+                })?;
+            }
         }
         let work: Vec<(&FileJob, Prepared)> = jobs.iter().zip(prepared).collect();
         parallel(&work, |(job, prepared)| self.link_file(job, *prepared))
