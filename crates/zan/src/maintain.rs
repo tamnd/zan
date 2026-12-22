@@ -740,7 +740,7 @@ fn kept_counts(pruned: &Pruned) -> Option<String> {
         return None;
     }
     Some(format!(
-        "Young objects and trees: {}. Objects with another hard link, for example in a project: {}.",
+        "Young objects and trees: {}. Objects with another hard link or a clone, for example in a project: {}.",
         format::thousands(pruned.young),
         format::thousands(pruned.linked)
     ))

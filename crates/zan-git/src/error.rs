@@ -145,6 +145,30 @@ impl Error {
         }
     }
 
+    /// The remote answered, but it does not have the object that zan
+    /// asked for.
+    pub(crate) fn is_missing_object(&self) -> bool {
+        match self {
+            Error::NotFetched { .. } => true,
+            Error::Git {
+                op: "fetch",
+                stderr,
+                ..
+            } => {
+                let text = stderr.to_ascii_lowercase();
+                [
+                    "not our ref",
+                    "unadvertised object",
+                    "couldn't find remote ref",
+                    "no such remote ref",
+                ]
+                .iter()
+                .any(|w| text.contains(w))
+            }
+            _ => false,
+        }
+    }
+
     /// Makes a diagnostic with the code, the message, the details and a
     /// hint.
     pub fn to_diagnostic(&self) -> Diagnostic {

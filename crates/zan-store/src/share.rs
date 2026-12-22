@@ -162,6 +162,16 @@ impl<T> Groups<T> {
         (first, group)
     }
 
+    /// The group of `sharing`, if the count has seen it.
+    pub(crate) fn get(&self, sharing: &Sharing) -> Option<&Group<T>> {
+        self.groups.get(&self.key(sharing))
+    }
+
+    /// All groups.
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Group<T>> {
+        self.groups.values()
+    }
+
     /// All groups, by value.
     pub(crate) fn into_values(self) -> impl Iterator<Item = Group<T>> {
         self.groups.into_values()
