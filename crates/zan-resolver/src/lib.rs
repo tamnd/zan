@@ -10,6 +10,9 @@
 //! [`UpdateEpoch`] names the behaviour to copy; [`UpdateEpoch::of_toolchain`]
 //! gives it for a toolchain.
 //!
+//! When zan writes a `require` itself, [`select::select`] chooses the
+//! revision whose `lean-toolchain` is the toolchain of the project.
+//!
 //! # Unsafe paths
 //!
 //! Lake builds paths from text that other people write: package names,
@@ -39,6 +42,7 @@ mod git;
 pub mod path;
 mod require;
 mod resolve;
+pub mod select;
 mod source;
 
 pub use epoch::UpdateEpoch;

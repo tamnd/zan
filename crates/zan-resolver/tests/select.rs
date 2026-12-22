@@ -1,0 +1,390 @@
+//! Tests of the choice of a revision for a toolchain (spec 8.4.4), with
+//! a fake repository and no network.
+
+use std::collections::BTreeMap;
+
+use zan_errors::Code;
+use zan_reservoir::{Package, Version};
+use zan_resolver::select::{
+    Choice, Notice, Rule, SelectError, TAGS_TO_CHECK, ToolchainMatch, Wanted, select,
+};
+use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError};
+use zan_version::lake::ToolchainVer;
+
+const URL: &str = "https://example.com/batteries";
+
+/// A repository: the tip of `main`, tags, and the `lean-toolchain` of
+/// each commit.
+#[derive(Default)]
+struct Repo {
+    tip: Option<String>,
+    tags: Vec<(String, String)>,
+    /// The text of `lean-toolchain` (at `path`) for each commit.
+    toolchains: BTreeMap<String, String>,
+    /// The path of `lean-toolchain`.
+    path: String,
+    /// The commits that `read` was called for.
+    reads: Vec<String>,
+}
+
+impl Repo {
+    fn new() -> Repo {
+        Repo {
+            path: "lean-toolchain".to_owned(),
+            ..Repo::default()
+        }
+    }
+
+    /// Add a tag on a new commit with this toolchain.
+    fn tag(mut self, tag: &str, toolchain: &str) -> Repo {
+        let commit = format!("commit-{tag}");
+        self.tags.push((tag.to_owned(), commit.clone()));
+        self.toolchains.insert(commit, toolchain.to_owned());
+        self
+    }
+
+    /// Set the tip of `main` to a new commit with this toolchain.
+    fn tip(mut self, toolchain: &str) -> Repo {
+        self.tip = Some("commit-main".to_owned());
+        self.toolchains
+            .insert("commit-main".to_owned(), toolchain.to_owned());
+        self
+    }
+
+    /// Add a commit with no tag.
+    fn commit(mut self, commit: &str, toolchain: &str) -> Repo {
+        self.toolchains
+            .insert(commit.to_owned(), toolchain.to_owned());
+        self
+    }
+}
+
+impl Source for Repo {
+    fn refs(&mut self, url: &str) -> Result<Refs, SourceError> {
+        assert_eq!(url, URL);
+        let mut refs: Vec<Ref> = self
+            .tags
+            .iter()
+            .map(|(tag, commit)| Ref {
+                name: format!("refs/tags/{tag}"),
+                oid: commit.clone(),
+                peeled: None,
+            })
+            .collect();
+        if let Some(tip) = &self.tip {
+            refs.push(Ref {
+                name: "refs/heads/main".to_owned(),
+                oid: tip.clone(),
+                peeled: None,
+            });
+        }
+        Ok(Refs {
+            head: self.tip.as_ref().map(|_| "refs/heads/main".to_owned()),
+            refs,
+        })
+    }
+
+    fn commit(&mut self, _url: &str, oid: &str) -> Result<Option<String>, SourceError> {
+        Ok(self.toolchains.contains_key(oid).then(|| oid.to_owned()))
+    }
+
+    fn read(&mut self, at: &Location) -> Result<Option<Vec<u8>>, SourceError> {
+        let Location::Git { url, commit, path } = at else {
+            panic!("read of the workspace: {at:?}");
+        };
+        assert_eq!(url, URL);
+        self.reads.push(commit.clone());
+        if *path != self.path {
+            return Ok(None);
+        }
+        Ok(self
+            .toolchains
+            .get(commit)
+            .map(|t| format!("{t}\n").into_bytes()))
+    }
+
+    fn exists(&mut self, _at: &Location) -> Result<bool, SourceError> {
+        unreachable!()
+    }
+
+    fn requires(&mut self, _at: &Location, _lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
+        unreachable!()
+    }
+
+    fn reservoir_package(
+        &mut self,
+        _scope: &str,
+        _name: &str,
+    ) -> Result<Option<Package>, SourceError> {
+        unreachable!()
+    }
+
+    fn reservoir_versions(
+        &mut self,
+        _scope: &str,
+        _name: &str,
+    ) -> Result<Vec<Version>, SourceError> {
+        unreachable!()
+    }
+}
+
+fn lean(tag: &str) -> String {
+    format!("leanprover/lean4:{tag}")
+}
+
+fn tc(tag: &str) -> ToolchainVer {
+    ToolchainVer::parse(&lean(tag))
+}
+
+fn batteries(versions: &[Version]) -> Wanted<'_> {
+    Wanted {
+        name: "batteries",
+        url: URL,
+        sub_dir: None,
+        versions,
+        mathlib: false,
+    }
+}
+
+fn run(repo: &mut Repo, want: &str, mode: ToolchainMatch) -> Result<Choice, SelectError> {
+    select(&batteries(&[]), &tc(want), mode, repo)
+}
+
+fn version(revision: &str, tag: Option<&str>, toolchain: &str, date: &str) -> Version {
+    Version {
+        version: "0.0.0".to_owned(),
+        revision: revision.to_owned(),
+        tag: tag.map(str::to_owned),
+        toolchain: Some(lean(toolchain)),
+        date: Some(date.to_owned()),
+    }
+}
+
+#[test]
+fn the_release_tag_comes_first() {
+    let mut repo = Repo::new()
+        .tag("v4.37.1", &lean("v4.37.1"))
+        .tag("v4.38.0-rc2", &lean("v4.38.0-rc2"))
+        .tip(&lean("v4.37.1"));
+    let choice = run(&mut repo, "v4.37.1", ToolchainMatch::Strict).unwrap();
+    assert_eq!(choice.rev, "v4.37.1");
+    assert_eq!(choice.commit, "commit-v4.37.1");
+    assert_eq!(choice.rule, Rule::ReleaseTag);
+    assert_eq!(choice.toolchain, Some(tc("v4.37.1")));
+    let notes: Vec<String> = choice.notices.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        notes,
+        [
+            "batteries v4.38.0-rc2 is newer but needs leanprover/lean4:v4.38.0-rc2 (you have v4.37.1)"
+        ]
+    );
+    assert!(choice.notices[0].to_diagnostic().is_none());
+}
+
+#[test]
+fn a_release_tag_with_another_toolchain_is_skipped() {
+    let mut repo = Repo::new()
+        .tag("v4.37.1", &lean("v4.37.0"))
+        .tag("v1.2.0", &lean("v4.37.1"))
+        .tip(&lean("v4.37.1"));
+    let choice = run(&mut repo, "v4.37.1", ToolchainMatch::Strict).unwrap();
+    assert_eq!(choice.rev, "v1.2.0");
+    assert_eq!(choice.rule, Rule::OtherTag);
+    assert_eq!(choice.notices, []);
+}
+
+#[test]
+fn reservoir_versions_go_newest_by_date() {
+    let mut repo = Repo::new()
+        .tag("v1.0.0", &lean("v4.37.1"))
+        .tag("v1.1.0", &lean("v4.37.1"))
+        .commit("c-new", &lean("v4.37.1"))
+        .commit("c-lies", &lean("v4.36.0"))
+        .tip(&lean("v4.38.0"));
+    let versions = [
+        // Reservoir says v4.37.1, but the commit says v4.36.0.
+        version("c-lies", None, "v4.37.1", "2026-12-03T00:00:00Z"),
+        version(
+            "commit-v1.0.0",
+            Some("v1.0.0"),
+            "v4.37.1",
+            "2026-12-01T00:00:00Z",
+        ),
+        version("c-new", None, "v4.37.1", "2026-12-02T00:00:00Z"),
+        version("c-gone", None, "v4.37.1", "2026-12-04T00:00:00Z"),
+        version(
+            "commit-v1.1.0",
+            Some("v1.1.0"),
+            "v4.38.0",
+            "2026-12-05T00:00:00Z",
+        ),
+    ];
+    let choice = select(
+        &batteries(&versions),
+        &tc("v4.37.1"),
+        ToolchainMatch::Strict,
+        &mut repo,
+    )
+    .unwrap();
+    // c-gone is not in the remote and c-lies has another toolchain, so
+    // the newest is c-new, on the default branch.
+    assert_eq!(choice.rev, "main");
+    assert_eq!(choice.commit, "c-new");
+    assert_eq!(choice.rule, Rule::Reservoir);
+
+    let versions = [version(
+        "commit-v1.0.0",
+        Some("v1.0.0"),
+        "v4.37.1",
+        "2026-12-01T00:00:00Z",
+    )];
+    let choice = select(
+        &batteries(&versions),
+        &tc("v4.37.1"),
+        ToolchainMatch::Strict,
+        &mut repo,
+    )
+    .unwrap();
+    assert_eq!(choice.rev, "v1.0.0");
+    assert_eq!(choice.rule, Rule::Reservoir);
+}
+
+#[test]
+fn only_the_newest_tags_are_read() {
+    let mut repo = Repo::new();
+    // v0.0.0 has the toolchain but is the oldest of 25 tags.
+    for i in 0..25 {
+        let want = if i == 0 { "v4.37.1" } else { "v4.36.0" };
+        repo = repo.tag(&format!("v0.{i}.0"), &lean(want));
+    }
+    repo = repo.tip(&lean("v4.37.1"));
+    let choice = run(&mut repo, "v4.37.1", ToolchainMatch::Strict).unwrap();
+    assert_eq!(choice.rev, "main");
+    assert_eq!(choice.commit, "commit-main");
+    assert_eq!(choice.rule, Rule::BranchTip);
+    assert!(!repo.reads.contains(&"commit-v0.0.0".to_owned()));
+    // The newest tags, newest first, then the tip. Each commit is read
+    // once.
+    assert_eq!(repo.reads.len(), TAGS_TO_CHECK + 1);
+    assert_eq!(repo.reads[0], "commit-v0.24.0");
+    assert_eq!(repo.reads[1], "commit-v0.23.0");
+}
+
+#[test]
+fn prefer_takes_an_older_toolchain_with_a_warning() {
+    let mut repo = Repo::new()
+        .tag("v1.0.0", &lean("v4.35.0"))
+        .tag("v1.1.0", &lean("v4.36.0"))
+        .tag("v1.2.0", &lean("v4.38.0"))
+        .tag("nightly-build", "leanprover/lean4:nightly-2026-12-01")
+        .tip(&lean("v4.38.0"));
+    let choice = run(&mut repo, "v4.37.1", ToolchainMatch::Prefer).unwrap();
+    assert_eq!(choice.rev, "v1.1.0");
+    assert_eq!(choice.rule, Rule::Older);
+    assert_eq!(choice.toolchain, Some(tc("v4.36.0")));
+    let warning = &choice.notices[0];
+    assert!(matches!(warning, Notice::OlderToolchain { .. }));
+    assert_eq!(
+        warning.to_string(),
+        "batteries has no revision for leanprover/lean4:v4.37.1; using v1.1.0, which needs v4.36.0; \
+         the newest, v1.2.0, needs v4.38.0"
+    );
+    assert_eq!(
+        warning.to_diagnostic().unwrap().code(),
+        Code::NewerNeedsToolchain
+    );
+}
+
+#[test]
+fn strict_lists_the_nearest_tags() {
+    let mut repo = Repo::new()
+        .tag("v1.0.0", &lean("v4.35.0"))
+        .tag("v1.1.0", &lean("v4.36.0"))
+        .tag("v1.2.0", &lean("v4.38.0"))
+        .tag("v1.3.0", "")
+        .tip(&lean("v4.39.0"));
+    let err = run(&mut repo, "v4.37.1", ToolchainMatch::Strict).unwrap_err();
+    assert_eq!(err.code(), Code::VersionNotFound);
+    assert_eq!(
+        err.to_string(),
+        "batteries has no revision for leanprover/lean4:v4.37.1"
+    );
+    let diagnostic = err.to_diagnostic();
+    assert_eq!(
+        diagnostic.details(),
+        [
+            "v1.0.0 needs leanprover/lean4:v4.35.0",
+            "v1.1.0 needs leanprover/lean4:v4.36.0",
+            "v1.2.0 needs leanprover/lean4:v4.38.0",
+        ]
+    );
+}
+
+#[test]
+fn ignore_takes_the_tip_and_reads_nothing() {
+    let mut repo = Repo::new()
+        .tag("v1.0.0", &lean("v4.35.0"))
+        .tip(&lean("v4.39.0"));
+    let choice = run(&mut repo, "v4.37.1", ToolchainMatch::Ignore).unwrap();
+    assert_eq!(choice.rev, "main");
+    assert_eq!(choice.commit, "commit-main");
+    assert_eq!(choice.rule, Rule::Unchecked);
+    assert_eq!(choice.toolchain, None);
+    assert_eq!(repo.reads, Vec::<String>::new());
+
+    let mut repo = Repo::new();
+    let err = run(&mut repo, "v4.37.1", ToolchainMatch::Ignore).unwrap_err();
+    assert_eq!(err.code(), Code::VersionNotFound);
+}
+
+#[test]
+fn mathlib_lists_the_toolchains_with_tags() {
+    let mut repo = Repo::new()
+        .tag("v4.36.0", &lean("v4.36.0"))
+        .tag("v4.37.0", &lean("v4.37.0"))
+        .tag("v4.38.0", &lean("v4.38.0"))
+        .tag(
+            "nightly-testing-2026-12-01",
+            "leanprover/lean4:nightly-2026-12-01",
+        )
+        .tip(&lean("v4.39.0-rc1"));
+    let wanted = Wanted {
+        name: "mathlib",
+        mathlib: true,
+        ..batteries(&[])
+    };
+    let err = select(&wanted, &tc("v4.37.1"), ToolchainMatch::Strict, &mut repo).unwrap_err();
+    assert_eq!(err.code(), Code::NoMathlibTag);
+    assert_eq!(
+        err,
+        SelectError::NoMathlibTag {
+            toolchain: tc("v4.37.1"),
+            nearest: vec![
+                "v4.36.0".to_owned(),
+                "v4.37.0".to_owned(),
+                "v4.38.0".to_owned(),
+            ],
+        }
+    );
+}
+
+#[test]
+fn lean_toolchain_is_read_under_sub_dir() {
+    let mut repo = Repo::new().tag("v1.0.0", &lean("v4.37.1"));
+    repo.path = "pkg/lean-toolchain".to_owned();
+    let wanted = Wanted {
+        sub_dir: Some("./pkg/"),
+        ..batteries(&[])
+    };
+    let choice = select(&wanted, &tc("v4.37.1"), ToolchainMatch::Strict, &mut repo).unwrap();
+    assert_eq!(choice.rev, "v1.0.0");
+
+    for bad in ["../x", "a/../../x", "a\\b", "C:/x", "/abs"] {
+        let wanted = Wanted {
+            sub_dir: Some(bad),
+            ..batteries(&[])
+        };
+        let err = select(&wanted, &tc("v4.37.1"), ToolchainMatch::Strict, &mut repo).unwrap_err();
+        assert_eq!(err.code(), Code::UnsafePackagePath, "{bad}");
+    }
+}
