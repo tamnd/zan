@@ -112,6 +112,26 @@ fn wait(child: &mut Child) -> io::Result<(Option<i32>, Option<Duration>, Option<
     Ok((code, Some(cpu), Some(rss)))
 }
 
+/// The peak resident set of zan-dev itself, in bytes.
+#[cfg(unix)]
+pub(crate) fn own_peak() -> Option<u64> {
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for getrusage")]
+    // SAFETY: `rusage` is plain data, so all zero bytes are a valid value.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for getrusage")]
+    // SAFETY: the pointer points to a local value that lives for the call.
+    let done = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
+    // Linux gives kilobytes and macOS gives bytes.
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    (done == 0).then(|| u64::try_from(usage.ru_maxrss).unwrap_or(0) * unit)
+}
+
+/// The peak resident set of zan-dev. Windows gives none here.
+#[cfg(not(unix))]
+pub(crate) fn own_peak() -> Option<u64> {
+    None
+}
+
 /// Wait for `child`. Windows gives no resource use here.
 #[cfg(not(unix))]
 fn wait(child: &mut Child) -> io::Result<(Option<i32>, Option<Duration>, Option<u64>)> {

@@ -43,6 +43,14 @@ const CORE: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
 /// A call with a larger peak resident set than this started Lake. Lake
 /// loads the Lean runtime and uses more than 80 MB. The proxy uses less
 /// than 20 MB when it answers from its record, also for `import Mathlib`.
+///
+/// Linux gives a child the peak resident set of zan-dev itself: `execve`
+/// keeps the peak of the old address space, and a child of `posix_spawn`
+/// or `fork` starts with the address space of zan-dev. So this test is only
+/// true while zan-dev uses less than this value, see [`ran_lake`]. A replay
+/// of a Mathlib project that kept all the answers of Lake went above it
+/// near request 1450, and from then on each answer from the record counted
+/// as a run of Lake.
 const LAKE_RSS: u64 = 64 << 20;
 
 /// Where zan-dev cannot get the peak resident set: a call that used more
@@ -738,6 +746,39 @@ struct Answer {
     stdout: Vec<u8>,
 }
 
+impl Answer {
+    fn seal(&self) -> Seal {
+        Seal {
+            code: self.code,
+            size: self.stdout.len(),
+            hash: *blake3::hash(&self.stdout).as_bytes(),
+        }
+    }
+}
+
+/// The exit code and a hash of the stdout of an answer. The replay keeps
+/// one for each request in each state of the project, and not the answer
+/// itself: a Mathlib answer has many kilobytes, and zan-dev must stay small
+/// (see [`LAKE_RSS`]). If a seal differs, the replay asks Lake again and
+/// compares the full answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seal {
+    code: Option<i32>,
+    size: usize,
+    hash: [u8; 32],
+}
+
+/// `true` if the call `run` of the proxy started Lake. `own_peak` is the
+/// peak resident set of zan-dev before the call. A child gets this peak
+/// too (see [`LAKE_RSS`]), so if it is not below [`LAKE_RSS`], the resident
+/// set cannot tell, and the processor time decides.
+fn ran_lake(run: &Run, own_peak: Option<u64>) -> bool {
+    match (run.max_rss, own_peak) {
+        (Some(rss), Some(own)) if own < LAKE_RSS => rss > LAKE_RSS,
+        _ => run.cpu.is_some_and(|cpu| cpu > LAKE_CPU),
+    }
+}
+
 /// A difference between the proxy and Lake.
 #[derive(Debug)]
 struct Difference {
@@ -877,7 +918,8 @@ fn replay(
     rng: &mut Rng,
 ) -> Result<Tally> {
     let mut tally = Tally::default();
-    let mut answers: HashMap<(usize, u64, u64), Answer> = HashMap::new();
+    let mut answers: HashMap<(usize, u64, u64), Seal> = HashMap::new();
+    let mut warned = false;
     let mut asked: HashMap<usize, usize> = HashMap::new();
     let mut epoch = 0usize;
     for step in 0..options.requests {
@@ -908,14 +950,19 @@ fn replay(
         if let Entry::Vacant(entry) = answers.entry(key) {
             let (answer, run) = runner.lake(request, &header)?;
             tally.lake.push(run.wall);
-            entry.insert(answer);
+            entry.insert(answer.seal());
+        }
+        let own_peak = measure::own_peak();
+        if !warned && own_peak.is_some_and(|own| own >= LAKE_RSS) {
+            warned = true;
+            eprintln!(
+                "zan-dev uses more than {} MB: from step {step}, the processor time tells if the proxy ran Lake",
+                LAKE_RSS >> 20
+            );
         }
         let (zan, run) = runner.zan(request, &header)?;
         let repeat = asked.insert(index, epoch) == Some(epoch);
-        let ran_lake = match run.max_rss {
-            Some(rss) => rss > LAKE_RSS,
-            None => run.cpu.is_some_and(|cpu| cpu > LAKE_CPU),
-        };
+        let ran_lake = ran_lake(&run, own_peak);
         if repeat {
             tally.repeats += 1;
             tally.repeats_with_lake += usize::from(ran_lake);
@@ -925,7 +972,7 @@ fn replay(
         } else {
             tally.hits.push(run.wall);
         }
-        if answers[&key] != zan {
+        if answers[&key] != zan.seal() {
             let (fresh, lake_run) = runner.lake(request, &header)?;
             tally.lake.push(lake_run.wall);
             if fresh == zan {
@@ -951,7 +998,7 @@ fn replay(
                     events: tally.history[start..].to_vec(),
                 });
             }
-            answers.insert(key, fresh);
+            answers.insert(key, fresh.seal());
         }
         if (step + 1) % 500 == 0 {
             let hits = Samples::new(tally.hits.iter().copied());
@@ -1151,6 +1198,43 @@ mod tests {
         let second: Vec<usize> = (0..5).map(|_| b.below(100)).collect();
         assert_eq!(first, second);
         assert_eq!(a.below(0), 0);
+    }
+
+    fn call(max_rss: u64, cpu: u64) -> Run {
+        Run {
+            wall: Duration::from_millis(cpu),
+            cpu: Some(Duration::from_millis(cpu)),
+            max_rss: Some(max_rss << 20),
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_large_zan_dev_does_not_hide_the_answers_from_the_record() {
+        // An answer from the record: a few milliseconds, and the peak of
+        // zan-dev itself as the peak of the child.
+        assert!(!ran_lake(&call(12, 4), Some(10 << 20)));
+        assert!(!ran_lake(&call(300, 4), Some(300 << 20)));
+        // A run of Lake.
+        assert!(ran_lake(&call(250, 900), Some(10 << 20)));
+        assert!(ran_lake(&call(300, 900), Some(300 << 20)));
+        assert!(!ran_lake(&call(250, 4), None));
+    }
+
+    #[test]
+    fn seals_see_each_change_of_an_answer() {
+        let answer = |code, stdout: &[u8]| Answer {
+            code,
+            stdout: stdout.to_vec(),
+        };
+        let seal = answer(Some(0), b"{\"a\":1}").seal();
+        assert_eq!(seal, answer(Some(0), b"{\"a\":1}").seal());
+        assert_ne!(seal, answer(Some(0), b"{\"a\":2}").seal());
+        assert_ne!(seal, answer(Some(1), b"{\"a\":1}").seal());
+        assert_ne!(seal, answer(None, b"{\"a\":1}").seal());
+        assert_ne!(seal, answer(Some(0), b"{\"a\":1}\n").seal());
     }
 
     #[test]
