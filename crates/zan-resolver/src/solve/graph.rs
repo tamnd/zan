@@ -73,6 +73,9 @@ pub(super) struct Offer {
     pub(super) tagged: bool,
     /// The directory in the workspace.
     rel_dir: String,
+    /// The remote does not have the commit. Another version in the range
+    /// can still be good, so this is not an error at once.
+    gone: Option<Error>,
 }
 
 impl Offer {
@@ -212,6 +215,7 @@ impl Gather<'_> {
             location: Location::Workspace(".".to_owned()),
             tagged: false,
             rel_dir: ".".to_owned(),
+            gone: None,
         };
         let mut graph = Graph {
             have: match &self.toolchain {
@@ -503,6 +507,7 @@ impl Gather<'_> {
             location,
             tagged: false,
             rel_dir,
+            gone: None,
         })
     }
 
@@ -551,18 +556,13 @@ impl Gather<'_> {
                     location: under(&parent.location, dir),
                     tagged: false,
                     rel_dir,
+                    gone: None,
                 }])
             }
             Some(RequireSource::Git { url, rev, sub_dir }) => {
                 let dir = join(&self.input.root.packages_dir, &pretty);
                 let rev = rev.as_deref();
-                Ok(vec![self.git_offer(
-                    entry,
-                    &dir,
-                    url,
-                    rev,
-                    sub_dir.as_deref(),
-                )?])
+                only(self.git_offer(entry, &dir, url, rev, sub_dir.as_deref())?)
             }
             None => {
                 let (pkg, git) = reservoir_source(self.source, dep)?;
@@ -597,12 +597,13 @@ impl Gather<'_> {
                             .collect();
                     }
                 };
-                Ok(vec![self.git_offer(entry, &dir, &git.url, rev, sub)?])
+                only(self.git_offer(entry, &dir, &git.url, rev, sub)?)
             }
         }
     }
 
-    /// The commit that Lake checks out for a revision.
+    /// The commit that Lake checks out for a revision. If the remote does
+    /// not have the revision, the offer says so in [`Offer::gone`].
     fn git_offer(
         &mut self,
         mut entry: PackageEntry,
@@ -625,9 +626,13 @@ impl Gather<'_> {
             rev,
         };
         let commit = if self.epoch.fetches_revisions() {
-            git::fetch_revision(self.source, &checkout)?
+            git::fetch_revision(self.source, &checkout)
         } else {
-            git::clone_revision(self.source, &checkout, &mut BTreeMap::new())?
+            git::clone_revision(self.source, &checkout, &mut BTreeMap::new())
+        };
+        let (commit, gone) = match commit {
+            Err(e) if is_missing(&e) => (rev.unwrap_or_default().to_owned(), Some(e)),
+            commit => (commit?, None),
         };
         let origin = match rev {
             Some(rev) if is_sha(rev) => Origin::Commit,
@@ -660,6 +665,7 @@ impl Gather<'_> {
             location,
             tagged: false,
             rel_dir,
+            gone,
         })
     }
 
@@ -670,7 +676,11 @@ impl Gather<'_> {
         if let Some(meta) = self.metas.get(&key) {
             return Ok(meta.clone());
         }
-        let meta = match self.read_meta(offer) {
+        let read = match &offer.gone {
+            Some(e) => Err(e.clone()),
+            None => self.read_meta(offer),
+        };
+        let meta = match read {
             Err(e) if is_missing(&e) => Meta {
                 broken: Some(e),
                 config_file: offer.entry.config_file.clone(),
@@ -938,6 +948,14 @@ fn under(at: &Location, dir: &str) -> Location {
 fn read_error(file: &str) -> impl FnOnce(SourceError) -> Error {
     let file = file.to_owned();
     move |cause| Error::Read { file, cause }
+}
+
+/// The offer of a `require` that names one revision.
+fn only(offer: Offer) -> Result<Vec<Offer>, Error> {
+    match offer.gone {
+        Some(e) => Err(e),
+        None => Ok(vec![offer]),
+    }
 }
 
 /// Whether the error says that something is not there. Then only the
