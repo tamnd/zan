@@ -137,7 +137,9 @@ pub enum PartProblem {
     /// help: `con.txt` is also the device.
     Device,
     /// The part is `.git`, or `git~1` (its short name on Windows), in any
-    /// case. Only [`check_target`] refuses this part.
+    /// case. HFS+ on macOS ignores some code points in names, so `.git`
+    /// with one of them in it (such as `.g\u{200c}it`) is `.git` too. Only
+    /// [`check_target`] refuses this part.
     GitDir,
 }
 
@@ -210,16 +212,37 @@ pub fn check_target(path: &str, dir: &str) -> Result<(), Refusal> {
     check_inside(path, dir, true)?;
     let (path, dir) = (normalize(path), normalize(dir));
     let rest = strip_dir(&path, &dir).unwrap_or_default();
-    match rest
-        .split('/')
-        .find(|part| part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case("git~1"))
-    {
+    match rest.split('/').find(|part| is_git_dir(part)) {
         Some(part) => Err(Refusal::Part {
             part: part.to_owned(),
             problem: PartProblem::GitDir,
         }),
         None => Ok(()),
     }
+}
+
+/// Whether a part can name the Git directory: `git~1` or `.git` in any
+/// case, also with the code points that HFS+ ignores.
+fn is_git_dir(part: &str) -> bool {
+    if part.eq_ignore_ascii_case("git~1") {
+        return true;
+    }
+    let mut chars = part.chars().filter(|&c| !hfs_ignores(c));
+    ".git"
+        .chars()
+        .all(|g| chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&g)))
+        && chars.next().is_none()
+}
+
+/// The code points that HFS+ leaves out when it compares names, as
+/// `next_hfs_char` in `utf8.c` of Git lists them. Git uses the list to
+/// refuse `.git` in a tree. zan uses it only to find `.git`: other names
+/// can have these code points.
+fn hfs_ignores(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
 }
 
 /// Whether `path` stays inside `dir`: [`check_inside`] gives no refusal.
@@ -443,7 +466,18 @@ mod tests {
     #[test]
     fn targets() {
         let pkgs = ".lake/packages";
-        for bad in ["a/.git/hooks", ".git", "a/.GIT", "x/Git~1/hooks", "GIT~1"] {
+        for bad in [
+            "a/.git/hooks",
+            ".git",
+            "a/.GIT",
+            "x/Git~1/hooks",
+            "GIT~1",
+            // HFS+ leaves these code points out of names.
+            ".g\u{200c}it",
+            "\u{feff}.git/hooks",
+            ".GIT\u{206f}",
+            "a/.\u{200e}\u{202a}g\u{200d}i\u{200f}t\u{202e}",
+        ] {
             let refusal = check_target(&format!("{pkgs}/{bad}"), pkgs).unwrap_err();
             assert!(
                 matches!(
@@ -456,7 +490,18 @@ mod tests {
                 "{bad}"
             );
         }
-        for good in ["a", "a/b", ".github", "a/.gitignore", "git", "git~2"] {
+        for good in [
+            "a",
+            "a/b",
+            ".github",
+            "a/.gitignore",
+            "git",
+            "git~2",
+            ".gi\u{200b}t",
+            "\u{200c}",
+            "a\u{200d}b",
+            "g\u{200c}it~1",
+        ] {
             assert_eq!(
                 check_target(&format!("{pkgs}/{good}"), pkgs),
                 Ok(()),
