@@ -178,3 +178,21 @@ fn clone_local_tips_sees_commits_of_the_user() {
         1
     );
 }
+
+#[test]
+fn a_checkout_of_zan_is_marked() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let git = fx.zan_git();
+    let rev = &fx.revs[1];
+
+    let dir = fx.path("work/pkg");
+    fx.checkout(&repos, rev, &dir);
+    assert!(git.made_by_zan(&dir).unwrap());
+
+    // A clone as Lake makes it.
+    let lake = fx.path("work/lake");
+    fx.lake_clone(rev, &lake);
+    assert!(!git.made_by_zan(&lake).unwrap());
+}

@@ -14,6 +14,7 @@
 //! keeps it at the start of the next run.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -31,8 +32,53 @@ use super::source::{LazyGit, remote};
 /// The prefix of a clone that zan moved aside to replace it.
 const ASIDE: &str = ".zan-aside-";
 
-/// The prefix of a copy that is not complete.
+/// The prefix of a copy that is not complete, and of a clone that
+/// `zan remove` deletes.
 const COPY: &str = ".zan-copy-";
+
+/// What [`Runner::remove_clone`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// The clone is gone.
+    Removed,
+    /// There was no clone.
+    Missing,
+    /// The clone stays.
+    Kept(Keep),
+    /// zan moved the clone aside, but could not delete it. [`tidy`]
+    /// deletes it in a later run.
+    NotDeleted {
+        /// The directory that is left.
+        aside: PathBuf,
+        /// Why the removal failed.
+        cause: String,
+    },
+}
+
+/// Why a clone stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// zan did not make it: Lake or the user did, or it is not a clone.
+    NotZan,
+    /// Its `HEAD` is not the revision of the old manifest.
+    OtherHead,
+    /// `git status` shows changes.
+    Changed,
+    /// `HEAD`, a branch or the stash has commits that no remote branch,
+    /// old manifest or Git store of zan has.
+    Commits,
+}
+
+impl fmt::Display for Keep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Keep::NotZan => "zan did not make it",
+            Keep::OtherHead => "it is not at the revision of the manifest",
+            Keep::Changed => "it has changes that are not in a commit",
+            Keep::Commits => "it has commits that no remote or Git store of zan has",
+        })
+    }
+}
 
 /// Runs the steps of one resolution.
 pub(crate) struct Runner<'s, 'a> {
@@ -220,6 +266,64 @@ impl<'s, 'a> Runner<'s, 'a> {
             tips = missing;
         }
         Ok(!tips.is_empty())
+    }
+
+    /// Remove the clone at `dir` of a package that the manifest no longer
+    /// has, as `zan remove` does. `url` and `commit` are the URL and the
+    /// revision of the package in the old manifest.
+    ///
+    /// zan removes the clone only when zan made it, `HEAD` is `commit`,
+    /// `git status` is clean, and the clone has no commit that a remote
+    /// branch, the old manifest or the Git store does not have. In all
+    /// other cases the clone stays, and the result says why.
+    pub(crate) fn remove_clone(
+        &mut self,
+        dir: &str,
+        url: &str,
+        commit: &str,
+    ) -> Result<Removal, Error> {
+        if fs::symlink_metadata(native(self.ws, &normalize(dir)))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(Removal::Missing);
+        }
+        let target = self.checked(self.packages_dir, dir, true)?;
+        let meta = fs::symlink_metadata(&target).map_err(io_error("read", &target))?;
+        if !meta.is_dir() {
+            return Ok(Removal::Kept(Keep::NotZan));
+        }
+        let rev = Rev::parse(commit).map_err(Error::Git)?;
+        let git = self.git.git().map_err(Error::Git)?;
+        // A clone that git cannot read stays.
+        let state = match git.clone_state(&target) {
+            Ok(Some(state)) if git.made_by_zan(&target).unwrap_or(false) => state,
+            _ => return Ok(Removal::Kept(Keep::NotZan)),
+        };
+        if state.head.as_ref() != Some(&rev) {
+            return Ok(Removal::Kept(Keep::OtherHead));
+        }
+        if git.clone_changed(&target).unwrap_or(true) {
+            return Ok(Removal::Kept(Keep::Changed));
+        }
+        let remote = remote(self.ws, url, self.user_urls).map_err(Error::Git)?;
+        if self
+            .user_work(dir, &target, &remote, state.origin.as_deref())
+            .unwrap_or(true)
+        {
+            return Ok(Removal::Kept(Keep::Commits));
+        }
+        // Rename first, so a failed removal does not leave half a clone
+        // under the name of the package. The name is that of a copy that
+        // is not complete, so [`tidy`] deletes it after a kill.
+        let aside = target.with_file_name(format!("{COPY}{}", unique()));
+        fs::rename(&target, &aside).map_err(io_error("rename", &target))?;
+        match fs::remove_dir_all(&aside) {
+            Ok(()) => Ok(Removal::Removed),
+            Err(e) => Ok(Removal::NotDeleted {
+                aside,
+                cause: e.to_string(),
+            }),
+        }
     }
 
     /// Make a new clone at `target`, which does not exist.
