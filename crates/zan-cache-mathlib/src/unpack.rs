@@ -11,8 +11,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use crate::error::Error;
+
+/// The most files that one `leantar` process gets. When many files wait,
+/// this spreads them over the processes.
+const MAX_BATCH: usize = 256;
 
 /// The magic bytes at the start of each version of the `.ltar` format.
 pub const MAGICS: [&[u8; 4]; 3] = [b"LTAR", b"LTR2", b"LTR3"];
@@ -67,6 +73,10 @@ pub(crate) struct Unpacker {
     pub(crate) mathlib_dir: PathBuf,
     /// Pass `-f`, so that `leantar` writes over files that are there.
     pub(crate) force: bool,
+    /// The number of `leantar` processes that run at the same time.
+    pub(crate) processes: usize,
+    /// The number of threads of each `leantar` process.
+    pub(crate) threads: usize,
 }
 
 impl Unpacker {
@@ -100,6 +110,7 @@ impl Unpacker {
         }
         command
             .args(["-x", "--delete-corrupted", "-j", "-"])
+            .env("RAYON_NUM_THREADS", self.threads.max(1).to_string())
             .current_dir(&self.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -129,29 +140,59 @@ impl Unpacker {
 
     /// Unpack the files that come from `items` until the channel closes.
     ///
-    /// While one `leantar` runs, new files wait. When it stops, the next
-    /// `leantar` takes all the files that wait. `done` gets the size of
-    /// each batch that worked. After the first failure, zan drops the
+    /// Each of the `processes` threads takes the files that wait, up to
+    /// [`MAX_BATCH`], and runs one `leantar` for them. `done` gets the size
+    /// of each batch that worked. After the first failure, zan drops the
     /// files that come later and gives the error.
+    ///
+    /// One `leantar` uses a few cores at most, so on a machine with many
+    /// cores some processes side by side unpack Mathlib much faster than
+    /// one process with many threads.
     pub(crate) fn pipeline(
         &self,
-        items: &Receiver<Item>,
-        done: &dyn Fn(usize),
+        items: Receiver<Item>,
+        done: &(dyn Fn(usize) + Sync),
     ) -> Result<(), Error> {
-        let mut failure = None;
-        while let Ok(first) = items.recv() {
-            let mut batch = vec![first];
-            batch.extend(items.try_iter());
-            if failure.is_some() {
-                continue;
+        let items = Mutex::new(items);
+        let failure = Mutex::new(None);
+        thread::scope(|scope| {
+            for _ in 0..self.processes.max(1) {
+                scope.spawn(|| {
+                    while let Some(batch) = next_batch(&items) {
+                        if lock(&failure).is_some() {
+                            continue;
+                        }
+                        match self.run(&batch) {
+                            Ok(()) => done(batch.len()),
+                            Err(e) => {
+                                lock(&failure).get_or_insert(e);
+                            }
+                        }
+                    }
+                });
             }
-            match self.run(&batch) {
-                Ok(()) => done(batch.len()),
-                Err(e) => failure = Some(e),
-            }
-        }
-        failure.map_or(Ok(()), Err)
+        });
+        failure
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(Ok(()), Err)
     }
+}
+
+/// Wait for the next file, and take the files that wait after it, up to
+/// [`MAX_BATCH`]. This gives `None` when the channel is closed and empty.
+fn next_batch(items: &Mutex<Receiver<Item>>) -> Option<Vec<Item>> {
+    let items = lock(items);
+    let first = items.recv().ok()?;
+    let mut batch = vec![first];
+    batch.extend(items.try_iter().take(MAX_BATCH - 1));
+    Some(batch)
+}
+
+/// Lock `mutex`. A thread that panicked does not leave bad data here, so
+/// the lock is still good.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -189,6 +230,8 @@ mod tests {
             root: PathBuf::from("."),
             mathlib_dir: PathBuf::from(".lake/packages/mathlib"),
             force: false,
+            processes: 1,
+            threads: 1,
         };
         let items = [
             Item {
@@ -204,5 +247,98 @@ mod tests {
             unpacker.config(&items),
             r#"[{"file":"/c/a.ltar","base":".lake/packages/mathlib"},"/c/b.ltar"]"#
         );
+    }
+
+    /// A `leantar` that copies its input to a new file in `dir`, and that
+    /// fails if `dir/fail` exists.
+    #[cfg(unix)]
+    fn fake_leantar(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let leantar = dir.join("leantar");
+        std::fs::write(
+            &leantar,
+            format!(
+                "#!/bin/sh\n[ -e '{d}/fail' ] && exit 1\ncat > \"$(mktemp '{d}/out.XXXXXX')\"\n",
+                d = dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&leantar, std::fs::Permissions::from_mode(0o755)).unwrap();
+        leantar
+    }
+
+    #[cfg(unix)]
+    fn send(count: usize) -> Receiver<Item> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for i in 0..count {
+            sender
+                .send(Item {
+                    file: PathBuf::from(format!("{i}.ltar")),
+                    in_mathlib: false,
+                })
+                .unwrap();
+        }
+        receiver
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn processes_share_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let unpacker = Unpacker {
+            leantar: fake_leantar(dir.path()),
+            root: dir.path().to_path_buf(),
+            mathlib_dir: PathBuf::from("m"),
+            force: false,
+            processes: 4,
+            threads: 2,
+        };
+        let batches = Mutex::new(Vec::new());
+        unpacker
+            .pipeline(send(1000), &|files| lock(&batches).push(files))
+            .unwrap();
+        let batches = batches.into_inner().unwrap();
+        assert_eq!(batches.iter().sum::<usize>(), 1000);
+        assert!(batches.iter().all(|&n| n <= MAX_BATCH), "{batches:?}");
+        // Each file went to exactly one leantar.
+        let mut seen = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("out.")
+            {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let list: Vec<String> = serde_json::from_str(&text).unwrap();
+                seen.extend(list);
+            }
+        }
+        seen.sort();
+        let mut want: Vec<String> = (0..1000).map(|i| format!("{i}.ltar")).collect();
+        want.sort();
+        assert_eq!(seen, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_drops_the_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fail"), "").unwrap();
+        let unpacker = Unpacker {
+            leantar: fake_leantar(dir.path()),
+            root: dir.path().to_path_buf(),
+            mathlib_dir: PathBuf::from("m"),
+            force: false,
+            processes: 3,
+            threads: 1,
+        };
+        let done = Mutex::new(0);
+        let e = unpacker
+            .pipeline(send(600), &|files| *lock(&done) += files)
+            .unwrap_err();
+        assert!(matches!(e, Error::Leantar { .. }), "{e:?}");
+        assert_eq!(done.into_inner().unwrap(), 0);
     }
 }
