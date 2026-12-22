@@ -185,7 +185,7 @@ impl Error {
         match self {
             Error::NoManifest(_) => diagnostic.hint("Run `lake update` to write the manifest"),
             Error::PackageMissing { .. } => {
-                diagnostic.hint("Run `lake exe cache get`. zan lets Lake clone the packages first")
+                diagnostic.hint("Run `lake env` to let Lake clone the packages of the manifest")
             }
             Error::NoMathlib => diagnostic.hint("Add `require mathlib` to the lakefile"),
             Error::UnknownPrefix { search_path, .. } => {

@@ -13,7 +13,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use zan_cache_mathlib::location::Settings as MathlibSettings;
-use zan_cache_mathlib::{Context as MathlibContext, Event as MathlibEvent, Options, Project};
+use zan_cache_mathlib::{
+    Context as MathlibContext, Error as MathlibError, Event as MathlibEvent, Options, Project,
+};
 use zan_cli::args::{CacheGetArgs, GlobalArgs};
 use zan_errors::{Code, Diagnostic};
 use zan_output::{Event, Mode, Style, format};
@@ -133,7 +135,7 @@ fn mathlib(
     let lookup = |name: &str| std::env::var(name).ok();
     let (settings, warnings) =
         MathlibSettings::from_lookup(lookup).map_err(|e| e.to_diagnostic())?;
-    let project = Project::open(root).map_err(|e| e.to_diagnostic())?;
+    let project = open_project(root, global, out)?;
 
     // `MATHLIB_CACHE_DIR` is the directory of `lake exe cache`. zan uses
     // it if the user set it, so that both programs share the files.
@@ -211,6 +213,28 @@ fn mathlib(
         ));
     }
     Ok(())
+}
+
+/// Open the project in `root`.
+///
+/// In a fresh clone, or after `rm -rf .lake`, the packages of the manifest
+/// are not on disk. Then zan runs `lake env` first. Lake loads the
+/// workspace as it does before each command, so it clones each package at
+/// the commit of the manifest. It builds nothing, and it does not move a
+/// package to a new commit.
+fn open_project(root: &Path, global: &GlobalArgs, out: &Output) -> Result<Project, Diagnostic> {
+    let missing = match Project::open(root) {
+        Err(missing @ MathlibError::PackageMissing { .. }) => missing,
+        result => return result.map_err(|e| e.to_diagnostic()),
+    };
+    out.note(&format!("{missing}, so Lake clones the packages first"));
+    let status = crate::proxy::lake_quiet_in(root, global.toolchain.as_deref(), &["env"], global)?;
+    if !status.success() {
+        return Err(missing
+            .to_diagnostic()
+            .cause(format!("`lake env` failed ({status})")));
+    }
+    Project::open(root).map_err(|e| e.to_diagnostic())
 }
 
 fn files(n: usize) -> String {
@@ -339,7 +363,9 @@ impl<'a> Display<'a> {
 /// zan does the work itself when the workspace is ready: the manifest is
 /// newer than the lakefile, and each package is at the commit of the
 /// manifest. Then Lake has nothing to update and would only build and run
-/// the `cache` program of Mathlib. Otherwise zan runs Lake.
+/// the `cache` program of Mathlib. zan also does the work when a package
+/// is not on disk, as in a fresh clone: it lets Lake clone the packages
+/// first, but not build `cache`. Otherwise zan runs Lake.
 #[cfg(unix)]
 pub(crate) fn from_lake(
     lake: crate::proxy::Prepared,
@@ -370,9 +396,13 @@ pub(crate) fn from_lake(
 }
 
 /// Lake would not change the workspace in `root` before it runs
-/// `cache get`.
+/// `cache get`, or a package is not on disk and zan lets Lake clone it.
 #[cfg(unix)]
 fn ready(root: &Path) -> bool {
+    let project = Project::open(root);
+    if matches!(project, Err(MathlibError::PackageMissing { .. })) {
+        return true;
+    }
     let modified = |name: &str| {
         fs::metadata(root.join(name))
             .and_then(|m| m.modified())
@@ -384,5 +414,5 @@ fn ready(root: &Path) -> bool {
     let Some(lakefile) = modified("lakefile.lean").or_else(|| modified("lakefile.toml")) else {
         return false;
     };
-    lakefile <= manifest && Project::open(root).is_ok_and(|project| project.checked_out())
+    lakefile <= manifest && project.is_ok_and(|project| project.checked_out())
 }

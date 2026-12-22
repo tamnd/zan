@@ -128,6 +128,30 @@ pub(crate) fn lake_in(
     args: &[&str],
     global: &GlobalArgs,
 ) -> Result<ExitStatus, Diagnostic> {
+    run_lake(dir, toolchain, args, global, || {
+        std::process::Stdio::from(io::stderr())
+    })
+}
+
+/// Run `lake` with `args` in `dir` as [`lake_in`] does, but drop what
+/// Lake writes to stdout. Its messages on stderr stay.
+pub(crate) fn lake_quiet_in(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    global: &GlobalArgs,
+) -> Result<ExitStatus, Diagnostic> {
+    run_lake(dir, toolchain, args, global, std::process::Stdio::null)
+}
+
+/// The steps of [`lake_in`]. `stdout` gives the stdout of each run.
+fn run_lake(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    global: &GlobalArgs,
+    stdout: fn() -> std::process::Stdio,
+) -> Result<ExitStatus, Diagnostic> {
     let global = GlobalArgs {
         toolchain: toolchain.map(str::to_owned),
         directory: Some(dir.to_path_buf()),
@@ -137,10 +161,7 @@ pub(crate) fn lake_in(
     let line = [std::env::args_os().next().unwrap_or_default()];
     let start = |prepared: Prepared| {
         let mut command = prepared.command;
-        command
-            .args(args)
-            .current_dir(dir)
-            .stdout(std::process::Stdio::from(io::stderr()));
+        command.args(args).current_dir(dir).stdout(stdout());
         wait(command)
     };
     let first = prepare("lake", &line, &global)?;
