@@ -1,4 +1,4 @@
-//! Read `lake-manifest.json` as Lake reads it.
+//! Read and write `lake-manifest.json` as Lake does.
 //!
 //! The manifest is the lockfile of a Lake workspace: it records the exact
 //! revision of each dependency. [`parse`] accepts the files that Lake of
@@ -6,7 +6,11 @@
 //! with the message of Lake. It reads every schema version that Lake reads,
 //! from `5` to `1.3.0`.
 //!
-//! This crate does no I/O, and it does not write manifests.
+//! [`Manifest::to_text`] gives the bytes that Lake writes, in one of the
+//! formats of [`Format`], from `7` to `1.3.0`. Lake drops the fields that
+//! it does not know when it writes; [`unknown_fields`] lists them.
+//!
+//! This crate does no I/O.
 //!
 //! ```
 //! let text = br#"{"version": "1.3.0", "packagesDir": ".lake/packages", "name": "demo",
@@ -16,23 +20,28 @@
 //! let manifest = zan_manifest::parse(text).unwrap();
 //! assert_eq!(manifest.name.to_string(), "demo");
 //! assert_eq!(manifest.packages[0].config_file, "lakefile.toml");
+//! assert!(manifest.to_text(zan_manifest::Format::V1_3).starts_with("{\"version\": \"1.3.0\",\n"));
 //! ```
 //!
-//! The JSON reader is a port of the parser of Lean, and the decoder follows
-//! Lake's `Manifest.fromJson?`. Each file says which Lean file it comes
+//! The JSON reader is a port of the parser of Lean, the decoder follows
+//! Lake's `Manifest.fromJson?`, and the writer follows `Manifest.save`. Each file says which Lean file it comes
 //! from (Apache-2.0).
 
 mod error;
 pub mod json;
 mod model;
 mod pretty;
+mod unknown;
 mod version;
+mod write;
 
 pub use error::Error;
 pub use model::{
     DEFAULT_CONFIG_FILE, DEFAULT_LAKE_DIR, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry, Source,
 };
+pub use unknown::unknown_fields;
 pub use version::Version;
+pub use write::Format;
 
 /// Read a manifest from the bytes of the file.
 ///

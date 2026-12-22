@@ -714,8 +714,9 @@ fn check_unit(unit: &[Entry<&Path>], now: SystemTime) -> Seen {
 
 /// A recorded answer. On disk, it is the line [`MAGIC`], a line with the
 /// key, a line with the size of the answer, a line with the number of
-/// entries, the answer, and the entries. An entry is its kind (one byte), its stat ([`Stat::LEN`] bytes), the length
-/// of its path (4 bytes) and the path.
+/// entries, the answer, and the entries. An entry is its kind (one byte),
+/// its stat ([`Stat::LEN`] bytes), the length of its path (4 bytes) and the
+/// path.
 #[derive(Debug, PartialEq, Eq)]
 struct Record<'a> {
     key: &'a [u8],

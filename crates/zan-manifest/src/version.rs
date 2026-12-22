@@ -28,7 +28,7 @@ pub struct Version {
 }
 
 impl Version {
-    /// The version that Lake writes, from Lean v4.36 on.
+    /// The version that Lake writes, from Lean v4.35.0-rc3 on.
     pub const LAKE: Version = Version::new(1, 3, 0);
 
     /// A version with no suffix.

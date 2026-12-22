@@ -86,7 +86,7 @@ pub enum Source {
     },
 }
 
-type Object = BTreeMap<String, Value>;
+pub(crate) type Object = BTreeMap<String, Value>;
 type Decoded<T> = Result<T, String>;
 
 /// A type that a JSON value decodes to, as `FromJson` of Lean.
@@ -211,7 +211,7 @@ fn decode_fields(obj: &Object, version: Version) -> Decoded<Manifest> {
 }
 
 /// `getVersion`.
-fn version(obj: &Object) -> Decoded<Version> {
+pub(crate) fn version(obj: &Object) -> Decoded<Version> {
     let value = match obj.get("version") {
         Some(value) => value,
         None => obj

@@ -1,0 +1,3 @@
+{"version": "1.3.0", "name": "demo", "packagesDir": "pkgs\\dir",
+ "packages": [
+  {"type": "git", "name": "x", "url": "https://example.com/\"quoted\"/\u0001/\ttab/é/\u2028/\ud83d\ude00/a-long-path-that-makes-the-line-longer-than-eighty-characters", "rev": "r\n", "inputRev": "\u001f", "inherited": false}]}
