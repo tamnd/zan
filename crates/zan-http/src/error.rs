@@ -174,9 +174,11 @@ impl Error {
         let hint = match self.kind {
             ErrorKind::Offline => "Run the same command once without --offline",
             ErrorKind::Tls if cfg!(target_os = "linux") => {
-                "Set ZAN_NATIVE_TLS=1 to use the system certificate store, or set SSL_CERT_FILE"
+                "Set ZAN_NATIVE_TLS=1 to use the system certificate store. Behind a proxy with its own certificate, give the certificate file with --cert, ZAN_CA_BUNDLE or SSL_CERT_FILE"
             }
-            ErrorKind::Tls => "Set SSL_CERT_FILE to the certificate of your proxy",
+            ErrorKind::Tls => {
+                "Behind a proxy with its own certificate, give the certificate file with --cert, ZAN_CA_BUNDLE or SSL_CERT_FILE"
+            }
             ErrorKind::Proxy => "Check HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY",
             ErrorKind::Unreachable => "Check the network connection and the proxy settings",
             ErrorKind::RateLimited(_) => "Wait a few minutes and run the command again",

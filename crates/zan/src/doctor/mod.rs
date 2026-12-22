@@ -25,6 +25,7 @@ use zan_toolchain::Settings;
 use crate::Output;
 use crate::toolchain::Context;
 
+mod hosts;
 mod install;
 mod report;
 mod store;
@@ -317,7 +318,9 @@ pub(crate) fn run(args: &DoctorArgs, global: &GlobalArgs, out: &Output) -> ExitC
     store::link_mode(&mut doctor);
     store::project(&mut doctor);
     system::system(&mut doctor);
+    system::lock_timeout(&mut doctor);
     system::network(&mut doctor);
+    hosts::reach(&mut doctor);
     system::windows(&mut doctor);
     system::editor(&mut doctor);
     install::completions(&mut doctor);

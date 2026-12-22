@@ -21,4 +21,7 @@ pub use cachedir::{
 };
 pub use error::{Error, Result};
 pub use link::{LinkMode, Linker, UnknownLinkMode};
-pub use lock::{DEFAULT_TIMEOUT, LockError, LockFile, LockKind, LockOptions, holder};
+pub use lock::{
+    DEFAULT_TIMEOUT, LockError, LockFile, LockKind, LockOptions, TIMEOUT_VAR, holder,
+    parse_timeout, wait_time,
+};

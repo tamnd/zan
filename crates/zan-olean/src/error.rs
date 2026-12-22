@@ -40,7 +40,7 @@ impl Error {
         match self {
             Error::NotOlean => diagnostic
                 .cause("the file does not start with an .olean header")
-                .hint("Build the module again, or run `zan sync` to get the file again"),
+                .hint("Build the module again. If the file came from the Mathlib cache, run `zan cache get --force` to unpack it again"),
             Error::UnknownVersion {
                 version,
                 lean_version,
@@ -59,7 +59,7 @@ impl Error {
             }
             Error::Malformed { offset, message } => diagnostic
                 .cause(format!("the data at byte {offset} is not valid: {message}"))
-                .hint("Build the module again, or run `zan sync` to get the file again"),
+                .hint("Build the module again. If the file came from the Mathlib cache, run `zan cache get --force` to unpack it again"),
         }
     }
 }

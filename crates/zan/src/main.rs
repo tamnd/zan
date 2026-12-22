@@ -34,6 +34,33 @@ use zan_output::{Environment, Event, Mode, Painter, Printer, Style};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PLAN_URL: &str = "https://github.com/tamnd/zan/issues/1";
 
+/// The commands that this version of zan runs, as [`Command::path`] gives
+/// them. The other commands give the error of [`not_available`]. A test
+/// checks that the hints and messages name only these commands.
+const AVAILABLE: &[&str] = &[
+    "new",
+    "init",
+    "toolchain install",
+    "toolchain list",
+    "toolchain uninstall",
+    "toolchain pin",
+    "toolchain default",
+    "toolchain which",
+    "toolchain show",
+    "cache get",
+    "cache clean",
+    "cache prune",
+    "cache dir",
+    "cache size",
+    "gc",
+    "self update",
+    "self install",
+    "self uninstall",
+    "doctor",
+    "generate-shell-completion",
+    "help",
+];
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let argv0 = args.first().cloned().unwrap_or_default();
@@ -83,6 +110,10 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
     }
 
     let out = Output::new(&cli.global);
+    let path = cli.command.path();
+    if !AVAILABLE.contains(&path.as_str()) {
+        return not_available(&path, &out);
+    }
     match cli.command {
         Command::GenerateShellCompletion(args) => {
             // A closed pipe, as in `| head`, is not an error of zan.
@@ -122,7 +153,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::New(args) => project::new(&args, &cli.global, &out),
         Command::Init(args) => project::init(&args, &cli.global, &out),
         Command::Doctor(args) => doctor::run(&args, &cli.global, &out),
-        command => not_available(&command, &out),
+        command => not_available(&command.path(), &out),
     }
 }
 
@@ -157,17 +188,14 @@ fn toolchain_command(command: ToolchainCommand, global: &GlobalArgs, out: &Outpu
             };
             out.finish(active::pin(&args, global, out))
         }
-        command => not_available(&Command::Toolchain(command), out),
+        command => not_available(&Command::Toolchain(command).path(), out),
     }
 }
 
 /// The error for a command that this version of zan does not have yet.
-fn not_available(command: &Command, out: &Output) -> ExitCode {
+fn not_available(path: &str, out: &Output) -> ExitCode {
     out.error(
-        &format!(
-            "`zan {}` is not available in zan {VERSION}. See {PLAN_URL} for the plan",
-            command.path()
-        ),
+        &format!("`zan {path}` is not available in zan {VERSION}. See {PLAN_URL} for the plan"),
         Exit::Failure,
     )
 }
@@ -292,3 +320,6 @@ fn usage_error(message: &str) -> ExitCode {
     let _ = writeln!(io::stderr().lock(), "{label}: {message}");
     Exit::Usage.into()
 }
+
+#[cfg(test)]
+mod hint_commands;

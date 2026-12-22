@@ -29,6 +29,10 @@ impl Home {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_env(args, &[])
+    }
+
+    fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new(BIN)
             .args(args)
             .current_dir(&self.root)
@@ -40,6 +44,8 @@ impl Home {
             .env("ZAN_CACHE_DIR", self.cache())
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ELAN_HOME", self.root.join("elan"))
+            .env_remove("ZAN_LOCK_TIMEOUT")
+            .envs(env.iter().copied())
             .output()
             .unwrap()
     }
@@ -304,6 +310,25 @@ fn prune_removes_trash_and_keeps_toolchains() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stderr(&out).contains("1 toolchain"), "{}", stderr(&out));
     assert!(!toolchain.exists());
+}
+
+#[test]
+fn zan_lock_timeout_sets_the_wait_for_the_store_lock() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    // Another process holds the store lock.
+    let lock = fs::File::create(store.root().join(".lock")).unwrap();
+    lock.lock().unwrap();
+    let start = std::time::Instant::now();
+    let out = home.run_env(&["cache", "prune"], &[("ZAN_LOCK_TIMEOUT", "1")]);
+    let waited = start.elapsed();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("Z0507"), "{}", stderr(&out));
+    assert!(waited >= Duration::from_secs(1), "{waited:?}");
+    assert!(waited < Duration::from_secs(60), "{waited:?}");
+    lock.unlock().unwrap();
+    let out = home.run_env(&["cache", "prune"], &[("ZAN_LOCK_TIMEOUT", "1")]);
+    assert!(out.status.success(), "{}", stderr(&out));
 }
 
 #[test]
