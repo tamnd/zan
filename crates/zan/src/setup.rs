@@ -186,6 +186,7 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     let key = full_key(&name, &lake::key(&lake, &given));
 
     if let Some(code) = from_record(&file, &key) {
+        debug("from the record");
         return Ok(Ran::Done(code));
     }
 
@@ -213,9 +214,55 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     if output.status.success() {
         let lake = Prepared { command, ..lake };
         let run = started..SystemTime::now();
-        record(&lake, &given, &request, &file, &output.stdout, &key, &run);
+        match record(&lake, &given, &request, &file, &output.stdout, &key, &run) {
+            Ok(()) => debug("recorded"),
+            Err(reason) => debug(&format!("not recorded: {}", reason.text())),
+        }
     }
     Ok(Ran::Done(exit(output.status)))
+}
+
+/// With this variable set, the proxy tells on stderr if it recorded the
+/// answer of Lake, and if not, why. Lake does not read it, so it is not
+/// part of the key.
+pub(crate) const DEBUG: &str = "ZAN_DEBUG_SETUP_FILE";
+
+/// Write `text` on stderr after `zan: setup-file: `, if [`DEBUG`] is set.
+fn debug(text: &str) {
+    if std::env::var_os(DEBUG).is_some() {
+        let _ = writeln!(io::stderr().lock(), "zan: setup-file: {text}");
+    }
+}
+
+/// Why zan did not record an answer of Lake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Skip {
+    /// zan cannot find all the files of the answer, or the answer loads
+    /// shared libraries.
+    Answer,
+    /// A configuration file changed while Lake ran.
+    Config,
+    /// The key after Lake ran is not the key before.
+    Key,
+    /// A source changed while Lake ran.
+    Source,
+    /// A file changed after Lake ended, before zan took its stat.
+    Ctime,
+    /// zan cannot write the record.
+    Bytes,
+}
+
+impl Skip {
+    fn text(self) -> &'static str {
+        match self {
+            Skip::Answer => "answer (a file not found or shared libraries)",
+            Skip::Config => "config (a configuration file changed while Lake ran)",
+            Skip::Key => "key (the key changed while Lake ran)",
+            Skip::Source => "source (a source changed while Lake ran)",
+            Skip::Ctime => "ctime (a file changed after Lake ended)",
+            Skip::Bytes => "bytes (the record cannot be written)",
+        }
+    }
 }
 
 /// Record the answer `stdout` of Lake in `file`, if zan can know all its
@@ -233,7 +280,7 @@ fn record(
     stdout: &[u8],
     key: &str,
     run: &Range<SystemTime>,
-) {
+) -> Result<(), Skip> {
     let (start, ended) = (run.start, run.end);
     let configs = lake::inputs(lake, given);
     let mut packages: Vec<&Path> = configs
@@ -252,21 +299,21 @@ fn record(
         .ok()
         .and_then(|answer| answer_files(&answer, &packages, &core))
     else {
-        return;
+        return Err(Skip::Answer);
     };
     if let Header::File = request.header {
         files.push(lake.cwd.join(&request.file));
     }
     let changed = |path: &Path| Stat::of(path).is_some_and(|stat| stat.is_racy(start));
     if configs.iter().any(|path| changed(path)) {
-        return;
+        return Err(Skip::Config);
     }
     // A configuration file that Lake wrote or removed changes the key.
     let name = file
         .file_name()
         .map_or_else(Default::default, OsStr::to_string_lossy);
     if full_key(&name, &lake::key(lake, given)) != key {
-        return;
+        return Err(Skip::Key);
     }
     let builds: Vec<PathBuf> = packages
         .iter()
@@ -276,22 +323,22 @@ fn record(
         .get(OsStr::new("LAKE_CACHE_DIR"))
         .map(|dir| lake.cwd.join(dir));
     let Some(entries) = entries(&files, &builds, cache.as_deref(), ended) else {
-        return;
+        return Err(Skip::Answer);
     };
     // The sources come from the same stats as the record. A file whose
     // ctime is after the end of Lake changed after Lake used it.
-    let changed = entries.iter().any(|entry| {
-        entry.stat.is_some_and(|stat| {
-            (is_source(&entry.path) && stat.is_racy(start))
-                || is_before_racy(stat.ctime, stat.ctime_nsec, ended + RACY)
-        })
-    });
-    if changed {
-        return;
+    for entry in &entries {
+        let Some(now) = entry.stat else { continue };
+        if is_source(&entry.path) && now.is_racy(start) {
+            return Err(Skip::Source);
+        }
+        if is_before_racy(now.ctime, now.ctime_nsec, ended + RACY) {
+            return Err(Skip::Ctime);
+        }
     }
-    if let Some(bytes) = Record::to_bytes(key.as_bytes(), stdout, &entries) {
-        lake::save(file, &bytes);
-    }
+    let bytes = Record::to_bytes(key.as_bytes(), stdout, &entries).ok_or(Skip::Bytes)?;
+    lake::save(file, &bytes);
+    Ok(())
 }
 
 /// Write the answer in the record `file` if its key is `key` and no file

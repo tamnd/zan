@@ -6,7 +6,7 @@
 //! zan-dev bench --project DIR --zan DIR [--elan DIR] [--file FILE] [--runs N] [--warmup N] [--only ID]... [--out FILE]
 //! zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]
 //! zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]
-//! zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--toolchain NAME] [--file FILE]... [--out FILE]
+//! zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--toolchain NAME] [--file FILE]... [--out FILE]
 //! zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N]
 //!                [--no-faults] [--dir DIR] [--keep]
 //! ```
