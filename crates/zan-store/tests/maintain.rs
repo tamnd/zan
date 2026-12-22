@@ -1134,3 +1134,112 @@ fn prune_while_another_process_writes() {
     }
     assert_eq!(trees, 300);
 }
+
+/// Test data with a pattern that depends on `seed`.
+#[cfg(target_os = "macos")]
+fn data(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            seed.wrapping_add(u8::try_from(i % 251).unwrap())
+                .wrapping_mul(7)
+        })
+        .collect()
+}
+
+// On macOS a program and a library of a toolchain are clones of their
+// objects. A clone has its own inode, but the removal of a toolchain frees
+// its data only one time, with the object.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_released_toolchain_with_clones_frees_what_the_dry_run_said() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, store) = store();
+    let files: [(&str, Vec<u8>, u32); 3] = [
+        ("bin/lake", data(1, 300_000), 0o755),
+        ("lib/lean/libleanshared.dylib", data(2, 400_000), 0o644),
+        ("lib/lean/Init.olean", data(3, 200_000), 0o644),
+    ];
+    let staging = store.staging("install").unwrap();
+    for (rel, bytes, mode) in &files {
+        let path = staging.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(*mode)).unwrap();
+    }
+    store.adopt(staging.path()).unwrap();
+    let dest = store.root().join("toolchains-v1").join("old");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    store.publish(staging, &dest).unwrap();
+    for rel in ["bin/lake", "lib/lean/libleanshared.dylib"] {
+        let group = zan_fs::clone_group(&dest.join(rel));
+        assert_eq!(group.map(|g| g.files), Some(2), "{rel}");
+    }
+    // The clones are not data of the toolchain alone.
+    let own = zan_store::own_bytes(std::slice::from_ref(&dest)).unwrap();
+    assert!(own < 100_000, "{own}");
+
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = later(Vec::new());
+    options.dry_run = true;
+    options.released = vec![dest.clone()];
+    let plan = store.prune(&lock, &options).unwrap();
+    assert_eq!((plan.objects, plan.linked), (3, 0), "{plan:?}");
+    assert!(plan.bytes() >= 900_000, "{plan:?}");
+    assert!(plan.bytes() < 1_200_000, "{plan:?}");
+
+    // An earlier prune wrote its process id into the prune lock. The first
+    // write of the id fills one block, and that is not part of the plan.
+    drop(
+        LockOptions::exclusive()
+            .try_lock(&store.root().join(".prune.lock"))
+            .unwrap(),
+    );
+    let before = zan_store::disk_usage(store.root()).unwrap().bytes;
+    let now = store.release(&dest).unwrap().unwrap();
+    // The clones go at once, but their objects keep the data.
+    assert!(now < 100_000, "{now}");
+    options.dry_run = false;
+    options.released = Vec::new();
+    let pruned = store.prune(&lock, &options).unwrap();
+    let after = zan_store::disk_usage(store.root()).unwrap().bytes;
+    assert_eq!(pruned.removed, plan.removed);
+    assert_eq!(now + pruned.bytes(), plan.bytes());
+    assert_eq!(before - after, plan.bytes());
+}
+
+// A clone outside the store keeps its object, as a hard link does. The
+// delete of the object would free nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn prune_keeps_an_object_with_a_clone() {
+    let (dir, store) = store();
+    let bytes = data(4, 300_000);
+    let object = store.put_bytes(&bytes, true).unwrap();
+    let path = store.object_path(&object.id, true);
+    let project = dir.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let clone = project.join("libfoo.dylib");
+    let mode = zan_fs::clone_or_copy(&path, &clone).unwrap();
+    assert_eq!(mode, zan_fs::LinkMode::Clone);
+
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.linked), (0, 1), "{pruned:?}");
+    assert!(store.has_object(&object.id, true));
+
+    // The lake cache counts as a place outside the objects too: a clear of
+    // that bucket frees nothing while the object stays.
+    let lake = store.root().join("lake-v1");
+    fs::create_dir_all(&lake).unwrap();
+    zan_fs::clone_or_copy(&path, &lake.join("libfoo.dylib")).unwrap();
+    let own = zan_store::own_bytes(&[lake.join("libfoo.dylib")]).unwrap();
+    assert_eq!(own, 0);
+
+    fs::remove_file(&clone).unwrap();
+    fs::remove_file(lake.join("libfoo.dylib")).unwrap();
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.linked), (1, 0), "{pruned:?}");
+    assert!(pruned.object_bytes >= 300_000, "{pruned:?}");
+    assert!(!store.has_object(&object.id, true));
+}
