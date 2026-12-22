@@ -15,6 +15,7 @@ exclude = ["tests/**"]
 serde_json.workspace = true
 zan-errors.workspace = true
 zan-imports.workspace = true
+zan-lakefile.workspace = true
 zan-manifest.workspace = true
 zan-probe.workspace = true
 zan-resolver.workspace = true
