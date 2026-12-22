@@ -17,7 +17,8 @@
 //!   "proxies": ["zanx", "lean", "lake"],
 //!   "download_url": "https://github.com/tamnd/zan/releases/download",
 //!   "path_edits": [
-//!     { "kind": "line", "file": "/home/me/.profile", "line": "export PATH=..." },
+//!     { "kind": "line", "file": "/home/me/.profile", "line": "export PATH=...", "created": true },
+//!     { "kind": "line", "file": "/home/me/.bashrc", "line": "export PATH=..." },
 //!     { "kind": "file", "file": "/home/me/.config/fish/conf.d/zan.fish" },
 //!     { "kind": "windows_user_path", "dir": "C:\\Users\\me\\.local\\bin" }
 //!   ]
@@ -83,6 +84,10 @@ pub enum PathEdit {
         file: PathBuf,
         /// The line, without the line ending.
         line: String,
+        /// The installer made the profile for this line. Only then does
+        /// `zan self uninstall` remove the profile when it is empty
+        /// without the line. A receipt without `created` keeps the file.
+        created: bool,
     },
     /// The installer made this file, for example `conf.d/zan.fish`.
     File(PathBuf),
@@ -215,8 +220,16 @@ impl Receipt {
             .path_edits
             .iter()
             .map(|edit| match edit {
-                PathEdit::Line { file, line } => {
-                    json!({ "kind": "line", "file": lossy(file), "line": line })
+                PathEdit::Line {
+                    file,
+                    line,
+                    created,
+                } => {
+                    let mut edit = json!({ "kind": "line", "file": lossy(file), "line": line });
+                    if *created {
+                        edit["created"] = true.into();
+                    }
+                    edit
                 }
                 PathEdit::File(file) => json!({ "kind": "file", "file": lossy(file) }),
                 PathEdit::WindowsUserPath(dir) => {
@@ -270,6 +283,7 @@ fn parse_edit(item: &Value) -> Result<PathEdit, String> {
                 .filter(|line| !line.trim().is_empty() && !line.contains(['\n', '\r']))
                 .ok_or("a `line` edit has no line")?
                 .to_owned(),
+            created: item.get("created").and_then(Value::as_bool) == Some(true),
         }),
         Some("file") => Ok(PathEdit::File(path("file")?)),
         Some("windows_user_path") => Ok(PathEdit::WindowsUserPath(path("dir")?)),
@@ -418,6 +432,12 @@ mod tests {
                 PathEdit::Line {
                     file: root.join(".profile"),
                     line: "export PATH=\"/u/bin:$PATH\" # zan".into(),
+                    created: true,
+                },
+                PathEdit::Line {
+                    file: root.join(".bashrc"),
+                    line: "export PATH=\"/u/bin:$PATH\" # zan".into(),
+                    created: false,
                 },
                 PathEdit::File(root.join("zan.fish")),
                 PathEdit::WindowsUserPath(root.join("bin")),
@@ -432,6 +452,20 @@ mod tests {
         assert!(text.ends_with("}\n"));
         assert_eq!(Receipt::parse(&text).unwrap(), receipt);
         assert_eq!(receipt.proxy_path("lean"), receipt.install_dir.join("lean"));
+    }
+
+    // zan 0.0.3 and older wrote no `created`. Such an edit keeps the file.
+    #[test]
+    fn an_edit_without_created_keeps_the_file() {
+        let text = sample().to_json();
+        assert_eq!(text.matches("\"created\": true").count(), 1, "{text}");
+        let old = text.replace(",\n      \"created\": true", "");
+        assert!(!old.contains("created"), "{old}");
+        let receipt = Receipt::parse(&old).unwrap();
+        assert!(matches!(
+            receipt.path_edits[0],
+            PathEdit::Line { created: false, .. }
+        ));
     }
 
     #[test]
