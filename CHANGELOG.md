@@ -10,6 +10,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan doctor` warns with Z0517 when zan cannot read `$ZAN_HOME/projects.json`, because `zan gc` then removes nothing.
 - `zan outdated` lists each package of the manifest with its revision, the newest revision that fits the toolchain of the project, and the newest tag with the toolchain that it needs. `none` means that no revision fits, and `?` means that the remote did not answer. zan asks up to 8 remotes at the same time and fetches no history.
 - `zan update` runs with no `--lake-compat` and writes the same files as `lake update`. A name that is not a dependency is an error (Z0303), and two dependencies that pin a package at different commits give a warning (Z0408). zan shows a table of the changes, or `Already up to date`. `zan update batteries --promote` adds a `require` for a package that only a dependency pins.
+- `zan lock --check` tells if `lake-manifest.json` still matches the lakefiles. It uses no network and writes nothing. Each difference is an error Z0308 with the `zan update` command that repairs it, and the exit code is 1. A branch that moved upstream is not a difference.
+- `zan lock --normalize` writes `lake-manifest.json` again in the format of Lake. If the file has a field or a version that zan does not know, it stops and writes nothing.
 
 ### Changed
 
@@ -29,7 +31,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `cargo doc` with `-D warnings` no longer fails on links to private functions in the docs of `zan-self` and `zan-store`.
 - A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners for each Lean version that you give it. Start it with `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. A package with no tag for a version is skipped.
 - `zan_git::Peek` reads small files at a few commits of a remote with `--depth=1`, so it fetches no history. `zan_resolver::select::newest` gives the newest revision of a package in zan's order.
-- `zan-resolver` has a `solve` module, a second way to choose dependencies with the PubGrub algorithm (crate `pubgrub`, MPL-2.0). It searches for revisions that fit what each direct dependency requires and its toolchain, where `lake update` takes the first revision that it meets. When there is no solution, the error (Z0401, Z0403 or Z0405) names the requirements that do not agree and their files, and gives a change that works if zan finds one. No command uses the module yet: `resolve`, which does what Lake does, stays the default.
+- `zan-resolver` has a `solve` module, a second way to choose dependencies with the PubGrub algorithm (crate `pubgrub`, MPL-2.0). It searches for revisions that fit what each direct dependency requires and its toolchain, where `lake update` takes the first revision that it meets. When there is no solution, the error (Z0401, Z0403 or Z0405) names the requirements that do not agree and their files, and gives a change that ends the conflict if zan finds one. No command uses the module yet: `resolve`, which does what Lake does, stays the default.
 
 ## 0.0.7 - 2026-12-23
 

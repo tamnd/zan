@@ -108,8 +108,9 @@ use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, write_files};
 pub(crate) use plain::{cache_note, check_names, mathlib_clone_pins};
 pub(crate) use source::LazyGit;
+pub(crate) use source::Prober;
+use source::RealSource;
 pub(crate) use source::remote;
-use source::{Prober, RealSource};
 pub(crate) use steps::{Keep, Removal, Runner, tidy};
 
 /// The newest release of Lean whose `lake update` zan knows, as
@@ -1222,7 +1223,7 @@ fn existing_clones(
 }
 
 /// `LAKE_PKG_URL_MAP`: a JSON object from package names to URLs.
-fn url_map() -> Result<BTreeMap<Name, String>, Error> {
+pub(crate) fn url_map() -> Result<BTreeMap<Name, String>, Error> {
     let Some(text) = std::env::var_os("LAKE_PKG_URL_MAP") else {
         return Ok(BTreeMap::new());
     };

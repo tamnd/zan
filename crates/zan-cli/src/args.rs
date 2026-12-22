@@ -209,7 +209,7 @@ pub enum Command {
     /// Make `.lake` agree with the manifest: sources, artifacts and toolchain.
     Sync(SyncArgs),
     /// Resolve the manifest again, and do not change `.lake`.
-    Lock,
+    Lock(LockArgs),
     /// Show the dependency tree.
     Tree(TreeArgs),
     /// Change the workspace.
@@ -421,6 +421,18 @@ pub struct SyncArgs {
     /// Do not install the toolchain.
     #[arg(long = "no-toolchain")]
     pub no_toolchain: bool,
+}
+
+/// Arguments of `zan lock`.
+#[derive(Debug, Args)]
+pub struct LockArgs {
+    /// Change nothing. Exit with 1 if the manifest does not match the
+    /// lakefile.
+    #[arg(long, conflicts_with = "normalize")]
+    pub check: bool,
+    /// Write the manifest again in the format of Lake, and do not resolve.
+    #[arg(long)]
+    pub normalize: bool,
 }
 
 /// Arguments of `zan tree`.
@@ -820,7 +832,7 @@ impl Command {
             Self::Update(_) => ("update", None),
             Self::Upgrade(_) => ("upgrade", None),
             Self::Sync(_) => ("sync", None),
-            Self::Lock => ("lock", None),
+            Self::Lock(_) => ("lock", None),
             Self::Tree(_) => ("tree", None),
             Self::Workspace(WorkspaceCommand::Add { .. }) => ("workspace", Some("add")),
             Self::Lakefile(LakefileCommand::Translate) => ("lakefile", Some("translate")),
