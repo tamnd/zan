@@ -1912,6 +1912,7 @@ dependencies = [
  "zan-fetch",
  "zan-fs",
  "zan-http",
+ "zan-manifest",
  "zan-store",
  "zan-toolchain",
  "zan-version",
