@@ -203,7 +203,8 @@ impl fmt::Display for Error {
             }
             Error::Changed { path } => write!(
                 f,
-                "{} changed while zan ran, so zan wrote no file",
+                "{} changed while zan ran, so zan did not write `lake-manifest.json` and \
+                 `lean-toolchain`; `.lake/packages` can already have the new revisions",
                 path.display()
             ),
             Error::Lock(e) => write!(f, "cannot lock the workspace: {e}"),

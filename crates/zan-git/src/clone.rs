@@ -78,9 +78,10 @@ impl Git {
 
     /// The tips of the clone in `dir` that hold commits of the user:
     /// `HEAD`, each branch in `refs/heads` and `refs/stash`, if the tip
-    /// is not reachable from `refs/remotes/*`, `refs/tags/*` or a commit
-    /// of `known`. A commit of `known` that the clone does not have does
-    /// not count. Each tip is given once.
+    /// is not reachable from `refs/remotes/*` or a commit of `known`. A
+    /// commit of `known` that the clone does not have does not count.
+    /// Each tip is given once. A tag does not make a tip safe, because
+    /// the user can tag a commit of their own.
     ///
     /// The caller can then ask whether another place, such as the Git
     /// store, has the tip. A stash is always a tip of the user, because
@@ -125,8 +126,13 @@ impl Git {
         }
         let mut local = Vec::new();
         for tip in tips {
-            let mut args = vec!["rev-list", "--max-count=1", tip.as_str(), "--not"];
-            args.extend(["--remotes", "--tags"]);
+            let mut args = vec![
+                "rev-list",
+                "--max-count=1",
+                tip.as_str(),
+                "--not",
+                "--remotes",
+            ];
             args.extend(present.iter().map(String::as_str));
             let output = self.in_clone(dir, &args)?;
             if !output.status.success() {

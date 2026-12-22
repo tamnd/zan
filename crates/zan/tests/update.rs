@@ -371,6 +371,19 @@ fn commits_of_the_user_in_a_clone_are_kept() {
     let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
     assert!(stderr.contains("Z0311"), "{stderr}");
     assert_eq!(kept(&ws).len(), 3);
+
+    // A commit with a tag of the user at `HEAD`.
+    let fix = bump(&home, &clone, "fix");
+    home.git(&clone, &["tag", "my-fix"]);
+    bump(&home, &dep, "up4");
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(stderr.contains("Z0311"), "{stderr}");
+    assert_eq!(kept(&ws).len(), 4);
+    assert!(
+        kept(&ws)
+            .iter()
+            .any(|k| k.join(".git").exists() && home.git(k, &["rev-parse", "HEAD"]) == fix)
+    );
 }
 
 #[test]
@@ -411,6 +424,18 @@ fn clean_clones_of_zan_and_lake_are_removed() {
     let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
     assert!(!stderr.contains("Z0311"), "{stderr}");
     assert_eq!(home.git(&clone, &["rev-parse", "HEAD"]), c4);
+
+    // Lake from v4.35 fetches only a tag when the revision is a tag.
+    home.git(&dep, &["tag", "v1", &c4]);
+    fs::remove_dir_all(&clone).unwrap();
+    fs::create_dir_all(&clone).unwrap();
+    home.git(&clone, &["init", "-q"]);
+    home.git(&clone, &["fetch", "-q", &url, "+refs/tags/v1:refs/tags/v1"]);
+    home.git(&clone, &["checkout", "-q", "--detach", &c4]);
+    let c5 = bump(&home, &dep, "up4");
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(!stderr.contains("Z0311"), "{stderr}");
+    assert_eq!(home.git(&clone, &["rev-parse", "HEAD"]), c5);
     assert_eq!(kept(&ws), Vec::<PathBuf>::new());
 }
 
