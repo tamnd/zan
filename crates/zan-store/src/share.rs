@@ -171,9 +171,4 @@ impl<T> Groups<T> {
     pub(crate) fn values(&self) -> impl Iterator<Item = &Group<T>> {
         self.groups.values()
     }
-
-    /// All groups, by value.
-    pub(crate) fn into_values(self) -> impl Iterator<Item = Group<T>> {
-        self.groups.into_values()
-    }
 }

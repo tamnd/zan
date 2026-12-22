@@ -172,9 +172,24 @@ fn a_missing_git_is_a_clear_error() {
 fn an_old_git_is_a_clear_error() {
     use std::os::unix::fs::PermissionsExt;
     let fx = Fixture::new();
+    // A shell writes each script, not this process. Other tests start
+    // programs from their threads, and a child that this process forks
+    // holds its open files until it runs its program. If one of them held
+    // the script open for writing, the run of the script failed with
+    // "Text file busy" (ETXTBSY).
     let fake = |name: &str, output: &str| {
         let path = fx.path(name);
-        fs::write(&path, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\necho %s\\n' \"$2\" > \"$1\"",
+                "sh",
+            ])
+            .arg(&path)
+            .arg(format!("'{output}'"))
+            .status()
+            .unwrap();
+        assert!(status.success());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
     };
