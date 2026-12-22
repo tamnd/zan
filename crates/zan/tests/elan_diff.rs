@@ -405,24 +405,64 @@ impl Case {
 struct Home {
     _dir: tempfile::TempDir,
     root: PathBuf,
+    /// The script of each toolchain, to link to.
+    script: PathBuf,
+}
+
+/// The programs that the cases run: the tool as `elan` and `lean`, and the
+/// script of each toolchain. The test writes them once, before the cases
+/// start on threads, and each case only makes hard links to them. A case
+/// must not write a program itself: while the file is open for writing,
+/// another thread can fork, and the child keeps the file open until it
+/// runs its own program. A run of the file in that time fails with "Text
+/// file busy".
+struct Programs {
+    _dir: tempfile::TempDir,
+    tool: PathBuf,
+    script: PathBuf,
+}
+
+impl Programs {
+    fn new(tool: &Path) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("lean");
+        fs::write(&script, SCRIPT).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // The cases link to this file, so it must be on their file system.
+        let copy = dir.path().join("tool");
+        place(tool, &copy);
+        Self {
+            _dir: dir,
+            tool: copy,
+            script,
+        }
+    }
+}
+
+/// Put `program` at `dest`, as a hard link if it can.
+fn place(program: &Path, dest: &Path) {
+    if fs::hard_link(program, dest).is_err() {
+        fs::copy(program, dest).unwrap();
+    }
 }
 
 /// The script of each toolchain.
 const SCRIPT: &str = "#!/bin/sh\nprintf 'ran %s\\nELAN_TOOLCHAIN=%s\\nargs=%s\\n' \"$0\" \"$ELAN_TOOLCHAIN\" \"$*\"\n";
 
 impl Home {
-    fn new(case: &Case, program: &Path) -> Self {
+    fn new(case: &Case, programs: &Programs) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let home = Self { _dir: dir, root };
+        let home = Self {
+            _dir: dir,
+            root,
+            script: programs.script.clone(),
+        };
         for sub in ["home", "elan/toolchains", "cache", "config", "bin", "tc"] {
             fs::create_dir_all(home.path(sub)).unwrap();
         }
         for name in ["elan", "lean"] {
-            let link = home.path(&format!("bin/{name}"));
-            if fs::hard_link(program, &link).is_err() {
-                fs::copy(program, &link).unwrap();
-            }
+            place(&programs.tool, &home.path(&format!("bin/{name}")));
         }
         for dir in &case.toolchains {
             home.toolchain(&format!("elan/toolchains/{dir}"));
@@ -481,8 +521,7 @@ impl Home {
     fn toolchain(&self, rel: &str) {
         let lean = self.path(rel).join("bin/lean");
         fs::create_dir_all(lean.parent().unwrap()).unwrap();
-        fs::write(&lean, SCRIPT).unwrap();
-        fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+        place(&self.script, &lean);
     }
 
     fn cwd(&self, case: &Case) -> PathBuf {
@@ -608,10 +647,11 @@ fn json_or_stderr(output: &Output) -> String {
     }
 }
 
-/// Run the commands of a case with `program` as `elan` and `lean`.
-fn record(case: &Case, program: &Path) -> Record {
+/// Run the commands of a case with the tool of `programs` as `elan` and
+/// `lean`.
+fn record(case: &Case, programs: &Programs) -> Record {
     let strings = |args: &[&str]| args.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
-    let home = Home::new(case, program);
+    let home = Home::new(case, programs);
     let dump = home.run(case, "elan", &strings(&["dump-state", "--no-net"]));
     // After `dump-state`, because the walk adds to `known-projects`.
     let gc = home.run(case, "elan", &strings(&["toolchain", "gc", "--json"]));
@@ -620,7 +660,7 @@ fn record(case: &Case, program: &Path) -> Record {
     let dump_text = home.relative(&json_or_stderr(&dump));
     let gc_text = home.relative(&json_or_stderr(&gc));
     // A new copy of the files, because elan writes `settings.toml`.
-    let home = Home::new(case, program);
+    let home = Home::new(case, programs);
     let args: Vec<String> = case.lean_args().iter().map(|a| home.fill(a)).collect();
     let lean = home.run(case, "lean", &args);
     Record {
@@ -680,7 +720,8 @@ fn parallel<T: Send>(indexes: &[usize], f: impl Fn(usize) -> T + Sync) -> Vec<T>
 fn write_golden() {
     let elan = std::env::var_os("ZAN_ELAN_DIFF").expect("set ZAN_ELAN_DIFF to elan 4.5.0");
     let indexes: Vec<usize> = (0..COUNT).collect();
-    let records = parallel(&indexes, |i| record(&generate(i), Path::new(&elan)));
+    let programs = Programs::new(Path::new(&elan));
+    let records = parallel(&indexes, |i| record(&generate(i), &programs));
     let mut text = String::new();
     for (i, record) in records.iter().enumerate() {
         text.push_str(&record.text(i));
@@ -855,9 +896,10 @@ fn write_json(index: usize, name: &str, output: &Output) {
 fn resolution_is_the_resolution_of_elan() {
     let golden = read_golden();
     let indexes = selected();
+    let programs = Programs::new(Path::new(BIN));
     let problems: Vec<String> = parallel(&indexes, |i| {
         let case = generate(i);
-        let zan = record(&case, Path::new(BIN));
+        let zan = record(&case, &programs);
         compare(i, &golden[i], &zan)
     })
     .into_iter()
