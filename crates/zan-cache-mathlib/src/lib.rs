@@ -7,9 +7,10 @@
 //! cache, and unpacks them with the `leantar` of the toolchain.
 //!
 //! zan downloads many files at the same time on one HTTP client. While
-//! files arrive, one `leantar` process unpacks the files that arrived
-//! before it started. A file that is unpacked already, because its trace
-//! has the hash in the `.ltar` header, is not unpacked again.
+//! files arrive, some `leantar` processes side by side unpack the files
+//! that arrived before they started. A file that is unpacked already,
+//! because its trace has the hash in the `.ltar` header, is not unpacked
+//! again.
 //!
 //! After a `get` that leaves every file in place, zan writes a record of
 //! the stamps of the files that the result depends on. [`fresh`] checks
@@ -394,6 +395,46 @@ fn module_dirs(project: &Project, hashes: &Hashes) -> (BTreeSet<PathBuf>, BTreeS
     (sources, builds)
 }
 
+/// The threads of one `leantar` process. Each `leantar` uses only a part
+/// of its threads well, so zan runs one process for each pair of cores.
+/// On a busy 16 core machine, 8 processes with 2 threads each unpacked the
+/// 9,117 files of Mathlib in 199 s, and 1 process with 16 threads in 407 s.
+const LEANTAR_THREADS: usize = 2;
+
+/// The most `leantar` processes that run at the same time. More processes
+/// than this wait on the disk more than they unpack.
+const MAX_LEANTAR: usize = 8;
+
+/// The memory that zan sets aside for one `leantar` process. One process
+/// with 2 threads used at most 12 MiB while it unpacked Mathlib, so this
+/// leaves room for larger files.
+const LEANTAR_MEMORY: u64 = 64 << 20;
+
+/// The number of `leantar` processes for `threads` threads, when `memory`
+/// bytes are free: one for each [`LEANTAR_THREADS`] threads, at most one
+/// for each [`LEANTAR_MEMORY`] bytes, at most [`MAX_LEANTAR`], and at
+/// least one.
+fn leantar_processes(threads: usize, memory: Option<u64>) -> usize {
+    let by_memory = memory.map_or(usize::MAX, |bytes| {
+        usize::try_from(bytes / LEANTAR_MEMORY).unwrap_or(usize::MAX)
+    });
+    (threads / LEANTAR_THREADS)
+        .min(by_memory)
+        .clamp(1, MAX_LEANTAR)
+}
+
+/// The memory that new processes can use, from `MemAvailable` in
+/// `/proc/meminfo`. `None` if zan cannot read it, for example on macOS and
+/// Windows.
+fn available_memory() -> Option<u64> {
+    let text = fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
 /// The counts that the threads of [`get`] add to.
 #[derive(Default)]
 struct Counts {
@@ -417,8 +458,8 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    /// Unpack the cached files, and download and unpack the others. One
-    /// thread runs `leantar` while the other threads download.
+    /// Unpack the cached files, and download and unpack the others. Some
+    /// threads run `leantar` while the other threads download.
     fn run(
         &self,
         cached: &[&Module],
@@ -431,6 +472,8 @@ impl Job<'_> {
             root: self.project.root().to_path_buf(),
             mathlib_dir: self.project.mathlib_dir().to_path_buf(),
             force: self.options.force_unpack,
+            processes: leantar_processes(threads, available_memory()),
+            threads: LEANTAR_THREADS.min(threads),
         };
         let downloader = Downloader {
             client: self.cx.client,
@@ -444,7 +487,7 @@ impl Job<'_> {
             let leantar = self.options.unpack.then(|| {
                 let unpacker = &unpacker;
                 scope.spawn(move || {
-                    unpacker.pipeline(&receiver, &|files| {
+                    unpacker.pipeline(receiver, &|files| {
                         self.counts.unpacked.fetch_add(files, Ordering::Relaxed);
                         (self.report)(Event::Unpacked { files });
                     })
@@ -564,5 +607,21 @@ fn is_unpacked(project: &Project, module: &Module, ltar: &Path) -> bool {
     match (ltar_dep_hash(ltar), trace_dep_hash(&trace)) {
         (Some(a), Some(b)) => a == b,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leantar_processes_follow_cores_and_memory() {
+        let gib = 1 << 30;
+        assert_eq!(leantar_processes(16, None), 8);
+        assert_eq!(leantar_processes(64, None), MAX_LEANTAR);
+        assert_eq!(leantar_processes(4, Some(64 * gib)), 2);
+        assert_eq!(leantar_processes(1, None), 1);
+        assert_eq!(leantar_processes(16, Some(LEANTAR_MEMORY * 3)), 3);
+        assert_eq!(leantar_processes(16, Some(0)), 1);
     }
 }
