@@ -1,10 +1,13 @@
 name: Bench
 
 # A one-off measurement on a branch that is not merged: `zan cache get` in a
-# fresh clone of a Mathlib project, with no toolchain installed, for two
-# commits of zan. Each run starts with empty zan folders (no toolchain, no
-# Git store, no `.ltar` files) and an empty page cache. The two commits take
-# turns, and the first of each pair changes: B A, A B, B A, ...
+# Mathlib project for two commits of zan. The two commits take turns, and
+# the first of each pair changes: B A, A B, B A, ...
+#
+# cold: each run is in a fresh clone, with empty zan folders (no toolchain,
+# no Git store, no `.ltar` files) and an empty page cache.
+# warm: one clone, with the toolchain, the packages and the `.ltar` files
+# in place. Each run starts with no build files, so it unpacks all of them.
 
 on:
   workflow_dispatch:
@@ -23,6 +26,10 @@ on:
         description: "Runs for each commit."
         required: false
         default: "5"
+      mode:
+        description: "cold or warm."
+        required: false
+        default: "cold"
 
 permissions:
   contents: read
@@ -38,7 +45,7 @@ env:
 
 jobs:
   cold:
-    name: Cold get of a fresh clone
+    name: Get of a Mathlib project
     runs-on: ubuntu-latest
     timeout-minutes: 300
     steps:
@@ -53,7 +60,9 @@ jobs:
           AFTER: ${{ inputs.after }}
           LEAN: ${{ inputs.lean }}
           RUNS: ${{ inputs.runs }}
+          MODE: ${{ inputs.mode }}
         run: |
+          [[ "$MODE" = cold || "$MODE" = warm ]] || { echo "bad mode"; exit 1; }
           [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$AFTER" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
           [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
           [[ "$RUNS" =~ ^[1-9][0-9]?$ ]] || { echo "bad runs"; exit 1; }
@@ -96,21 +105,33 @@ jobs:
           rm -rf "$setup" "$RUNNER_TEMP/bench/.lake"
           df -h /
 
-      - name: Cold runs
+      - name: Runs
         env:
           RUNS: ${{ inputs.runs }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -o pipefail
           results=$RUNNER_TEMP/results.tsv
           : > "$results"
-          one() {
-            side=$1; run=$2
-            dir=$RUNNER_TEMP/run
-            rm -rf "$dir"
+          dir=$RUNNER_TEMP/run
+          if [ "$MODE" = warm ]; then
             git clone -q "$RUNNER_TEMP/bench" "$dir/p"
             mkdir -p "$dir/home" "$dir/cache" "$dir/config"
-            sync
-            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            (cd "$dir/p" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$dir/home" ZAN_CACHE_DIR="$dir/cache" \
+              ZAN_CONFIG_DIR="$dir/config" "$RUNNER_TEMP/bin-after/zan" cache get) 2>&1 | tail -5
+          fi
+          one() {
+            side=$1; run=$2
+            if [ "$MODE" = cold ]; then
+              rm -rf "$dir"
+              git clone -q "$RUNNER_TEMP/bench" "$dir/p"
+              mkdir -p "$dir/home" "$dir/cache" "$dir/config"
+              sync
+              echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            else
+              rm -rf "$dir/p/.lake/build" "$dir/p/.lake/zan" "$dir"/p/.lake/packages/*/.lake/build
+              sync
+            fi
             read -r load _ < /proc/loadavg
             start=$(date +%s.%N)
             (cd "$dir/p" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$dir/home" ZAN_CACHE_DIR="$dir/cache" \
@@ -125,7 +146,7 @@ jobs:
             echo "::group::$side run $run: exit $status, $wall s"
             tail -5 "$dir/out"
             echo "::endgroup::"
-            rm -rf "$dir"
+            if [ "$MODE" = cold ]; then rm -rf "$dir"; fi
           }
           for run in $(seq "$RUNS"); do
             if [ $((run % 2)) = 1 ]; then
@@ -135,7 +156,11 @@ jobs:
             fi
           done
           {
-            echo "## Cold \`zan cache get\` in a fresh clone, no toolchain"
+            if [ "$MODE" = cold ]; then
+              echo "## Cold \`zan cache get\` in a fresh clone, no toolchain"
+            else
+              echo "## Warm \`zan cache get\` with no build files, all \`.ltar\` files in the cache"
+            fi
             echo
             echo "| zan | run | exit | wall s | user s | sys s | load before | Mathlib build files |"
             echo "|---|---|---|---|---|---|---|---|"
