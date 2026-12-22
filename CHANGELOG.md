@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Changed
+
+- On Linux 5.8 and later, `zan toolchain install` makes the names of a new toolchain durable with one `syncfs` in place of an `fsync` for each of its about 920 directories. On a busy disk this step went from a median of 36.5 s to 3.9 s. On older kernels, where `syncfs` does not report a failed write, on macOS and on Windows, zan still syncs each directory, and it does so too when `syncfs` fails.
+
 ## 0.0.6 - 2026-12-22
 
 This release makes the Lean server start with less work: when zan answers `lake setup-file` from its record, it reads the state of far fewer files. A project where you turned on the artifact cache of Lake (`LAKE_ARTIFACT_CACHE`) gains less, because zan still checks each file that comes from that cache. `zan self uninstall` now also works for a zan from cargo, Homebrew or Scoop, and `zan cache get` can use a Mathlib mirror on your own computer. From this release, zan has one license, Apache-2.0. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
