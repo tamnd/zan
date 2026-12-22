@@ -408,12 +408,25 @@ impl Store {
     /// does not exist. On systems other than Unix zan cannot count hard
     /// links, and it deletes all files at once. There a delete does not
     /// change the time that prune reads.
+    ///
+    /// On Windows a directory does not move while another process has a
+    /// file in it open. zan tries again for about [`zan_fs::BUSY_WAIT`] and
+    /// then returns [`Error::InUse`]. The directory then stays as it was.
     pub fn release(&self, path: &Path) -> Result<Option<u64>, Error> {
         fs::create_dir_all(self.tmp()).map_err(Error::io("create directory", self.tmp()))?;
         let trash = self.tmp().join(crate::store::unique(TRASH));
-        match fs::rename(path, &trash) {
+        // On Windows a directory with an open file in it does not move. A
+        // virus scanner can hold a file for a short time, so zan tries again
+        // for some time.
+        match zan_fs::retry_busy(|| fs::rename(path, &trash)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) if zan_fs::is_busy(&source) => {
+                return Err(Error::InUse {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
             Err(e) => return Err(Error::io("rename", path)(e)),
         }
         if let Some(parent) = path.parent() {

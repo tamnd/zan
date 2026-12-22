@@ -364,7 +364,8 @@ pub fn plan(
 ///
 /// zan takes the lock `toolchains-v1/<dir>.lock` without a wait. If another
 /// process holds it, for example an install or an uninstall, the toolchain
-/// stays and the result is `None`. Else zan releases the directory with
+/// stays and the result is `None`. The same holds on Windows when another
+/// process has a file of the toolchain open. Else zan releases the directory with
 /// [`Store::release`] and deletes its stamp. The result is the disk bytes
 /// that zan freed now. The objects and the rest of the files go with the
 /// next prune.
@@ -381,15 +382,14 @@ pub fn remove(store: &Store, _lock: &StoreLock, path: &Path) -> Result<Option<u6
         Err(LockError::WouldBlock { .. } | LockError::Timeout { .. }) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let Some(freed) = store.release(path)? else {
-        return Ok(None);
+    let freed = match store.release(path) {
+        Ok(Some(freed)) => freed,
+        // On Windows a toolchain with an open file stays, like a toolchain
+        // that another process locks.
+        Ok(None) | Err(zan_store::Error::InUse { .. }) => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    let stamp = toolchains.join(format!("{dir}{USED}"));
-    match fs::remove_file(&stamp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::io("remove", &stamp)(e)),
-    }
+    remove_stamp(&toolchains.join(format!("{dir}{USED}")))?;
     Ok(Some(freed))
 }
 
@@ -412,15 +412,36 @@ pub fn remove_stale_stamps(dirs: &Dirs, _lock: &StoreLock) -> Result<u64, Error>
             continue;
         };
         if fs::symlink_metadata(toolchains.join(dir)).is_err() {
-            let path = entry.path();
-            match fs::remove_file(&path) {
-                Ok(()) => removed += 1,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io("remove", &path)(e)),
+            if remove_stamp(&entry.path())? {
+                removed += 1;
             }
         }
     }
     Ok(removed)
+}
+
+/// Remove a usage stamp. The result is `true` if zan removed it.
+///
+/// The stamp is only a hint, so a stamp that is busy on Windows stays for
+/// the next gc. Another process can hold it open for a moment, and then
+/// zan tries again for about [`zan_fs::BUSY_WAIT`]. A stamp that another
+/// process deleted while a third process had it open is "delete pending":
+/// Windows removes the name when the last handle closes, and until then
+/// each delete and each open is denied. A stamp that zan can read but may
+/// not delete gives an error.
+fn remove_stamp(path: &Path) -> Result<bool, Error> {
+    match zan_fs::retry_busy(|| fs::remove_file(path)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) if zan_fs::is_busy(&e) && !denied(&e, path) => Ok(false),
+        Err(e) => Err(Error::io("remove", path)(e)),
+    }
+}
+
+/// Whether a busy error is a real "access denied": Windows denied the
+/// delete, but the file can still be opened, so no delete is pending.
+fn denied(e: &io::Error, path: &Path) -> bool {
+    e.raw_os_error() == Some(5) && fs::symlink_metadata(path).is_ok()
 }
 
 #[cfg(test)]

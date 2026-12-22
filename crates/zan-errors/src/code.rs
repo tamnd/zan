@@ -240,6 +240,9 @@ codes! {
     LinkTargetMissing = ("0514", Error, "The target of a linked toolchain is missing"),
     /// An elan link points to a toolchain of zan, so zan does not remove it.
     ToolchainLinked = ("0515", Error, "An elan link points to the toolchain"),
+    /// On Windows, another process has a file of the directory open, so zan
+    /// cannot move the directory.
+    DirInUse = ("0516", Error, "Another process uses a file in the directory"),
 
     /// `setup-file`: imports need a build, and the editor asked for no builds.
     SetupNeedsBuild = ("0601", Error, "The imports need a build, and the editor asked for no builds"),
