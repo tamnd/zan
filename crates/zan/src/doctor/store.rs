@@ -173,7 +173,24 @@ fn unused(d: &mut Doctor<'_>) {
     let projects = match &cx.home {
         Some(home) => match projects::load(home, GcRequest::days(KEEP_DAYS), now) {
             Ok(projects) => projects,
-            Err(_) => return,
+            Err(e) => {
+                let diagnostic = e.to_diagnostic();
+                d.push(
+                    Check::warn(
+                        "store",
+                        "projects",
+                        format!(
+                            "{}; `zan gc` removes nothing until zan can read it",
+                            diagnostic.message()
+                        ),
+                    )
+                    .fix(
+                        "correct the file, or remove it; zan records each project again when you next use it",
+                    )
+                    .code(diagnostic.code()),
+                );
+                return;
+            }
         },
         None => Vec::new(),
     };

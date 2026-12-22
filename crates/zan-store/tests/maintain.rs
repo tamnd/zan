@@ -1045,6 +1045,52 @@ fn disk_usage_counts_each_file_once() {
     assert!(usage.bytes >= sum && usage.bytes > 10_000);
 }
 
+#[test]
+fn store_usage_splits_a_project_into_own_and_shared() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cache");
+    Store::open(&root).unwrap();
+    let artifact = root.join("lake-v1").join("artifact");
+    fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+    fs::write(&artifact, vec![1u8; 20_000]).unwrap();
+
+    let project = dir.path().join("project");
+    let build = project.join(".lake").join("build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(project.join("Main.lean"), vec![2u8; 30_000]).unwrap();
+    fs::hard_link(project.join("Main.lean"), build.join("Main.copy")).unwrap();
+    fs::hard_link(&artifact, build.join("artifact")).unwrap();
+    let missing = dir.path().join("missing");
+
+    let store = zan_store::store_usage(&root).unwrap();
+    assert_eq!(store.usage, zan_store::disk_usage(&root).unwrap());
+    let calls = std::sync::Mutex::new(Vec::new());
+    let dirs = store.measure(&[project.clone(), missing.clone()], &|done| {
+        calls.lock().unwrap().push(done);
+    });
+    let mut calls = calls.into_inner().unwrap();
+    calls.sort_unstable();
+    assert_eq!(calls, [1, 2]);
+    assert_eq!(dirs.len(), 2);
+    assert_eq!(dirs[0].path, project);
+    assert!(dirs[0].exists);
+    assert!(!dirs[1].exists);
+    assert_eq!((dirs[1].own, dirs[1].shared), (0, 0));
+
+    let bytes = |path: &Path| zan_store::disk_bytes(&fs::symlink_metadata(path).unwrap());
+    let folders = bytes(&project) + bytes(&project.join(".lake")) + bytes(&build);
+    let linked = bytes(&artifact);
+    if cfg!(unix) {
+        // The second name of `Main.lean` counts once, and the link of the
+        // store file is shared.
+        assert_eq!(dirs[0].own, folders + bytes(&project.join("Main.lean")));
+        assert_eq!(dirs[0].shared, linked);
+    } else {
+        assert_eq!(dirs[0].shared, 0);
+        assert!(dirs[0].own >= linked + 2 * bytes(&project.join("Main.lean")));
+    }
+}
+
 /// The environment variable that turns [`writer_child`] on.
 const WRITER: &str = "ZAN_TEST_WRITER_STORE";
 

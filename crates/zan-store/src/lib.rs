@@ -58,7 +58,7 @@ pub use maintain::{
 };
 pub use store::{OBJECT_MTIME, Object, Staging, Store};
 pub use tree::{Entry, Node, Reason, Tree, TreeError};
-pub use usage::{BucketUsage, Usage, disk_usage};
+pub use usage::{BucketUsage, DirUsage, StoreUsage, Usage, disk_usage, store_usage};
 
 /// The layout version of the top level of the store, in the `VERSION` file.
 pub const VERSION: u32 = 1;

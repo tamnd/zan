@@ -544,6 +544,106 @@ fn gc_says_when_it_can_remove_young_data() {
     assert_eq!(done["young_until_ms"], serde_json::Value::Null, "{done}");
 }
 
+// `zan cache size` shows each project in the record: its own files, its
+// files that are also in the store, and the Mathlib archives that it uses.
+#[test]
+fn size_shows_each_recorded_project() {
+    let home = Home::new();
+    Store::open(home.cache()).unwrap();
+    let lake = home.cache().join("lake-v1");
+    fs::create_dir_all(&lake).unwrap();
+    fs::write(lake.join("a.olean"), vec![1u8; 100_000]).unwrap();
+    let mathlib = home.cache().join(zan_store::MATHLIB);
+    fs::create_dir_all(&mathlib).unwrap();
+    fs::write(mathlib.join("00000000000000ab.ltar"), vec![2u8; 50_000]).unwrap();
+
+    let project = home.root.join("proj");
+    let build = project.join(".lake/build");
+    fs::create_dir_all(&build).unwrap();
+    fs::create_dir_all(project.join(".lake/zan")).unwrap();
+    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n").unwrap();
+    fs::write(project.join("Main.lean"), vec![3u8; 30_000]).unwrap();
+    fs::hard_link(lake.join("a.olean"), build.join("a.olean")).unwrap();
+    fs::write(
+        project.join(zan_cache_mathlib::archives::FILE),
+        "00000000000000ab.ltar\n00000000000000cd.ltar\n",
+    )
+    .unwrap();
+    let gone = home.root.join("gone");
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let entry = |path: &Path| {
+        serde_json::json!({
+            "path": path.display().to_string(),
+            "toolchain": "leanprover/lean4:v4.37.1",
+            "last_used": now,
+        })
+    };
+    let text = serde_json::json!({"version": 1, "projects": [entry(&gone), entry(&project)]});
+    fs::create_dir_all(home.root.join("data")).unwrap();
+    fs::write(home.root.join("data/projects.json"), text.to_string()).unwrap();
+
+    let out = home.run(&["--json", "cache", "size"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let size = &json_events(&out)[0];
+    let projects = size["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{size}");
+    assert_eq!(projects[0]["path"], gone.display().to_string());
+    assert_eq!(projects[0]["exists"], false);
+    let p = &projects[1];
+    assert_eq!(p["path"], project.display().to_string());
+    assert_eq!(p["exists"], true);
+    assert_eq!(p["toolchain"], "leanprover/lean4:v4.37.1");
+    let own = p["own_bytes"].as_u64().unwrap();
+    let shared = p["shared_bytes"].as_u64().unwrap();
+    assert!(own >= 30_000, "{p}");
+    // zan finds the files that a project shares with the store by their
+    // inode. On other systems it counts them as files of the project.
+    if cfg!(unix) {
+        assert!(own < 100_000, "{p}");
+        assert!(shared >= 100_000, "{p}");
+    }
+    // The list names one archive that is not in the store.
+    assert_eq!(p["archives"], 1, "{p}");
+    assert!(p["archive_bytes"].as_u64().unwrap() >= 50_000, "{p}");
+
+    let out = home.run(&["cache", "size"]);
+    let text = stdout(&out);
+    assert!(text.contains("\nProjects (2)\n"), "{text}");
+    // stderr is not a terminal here, so it has no progress line.
+    assert!(stderr(&out).is_empty(), "{}", stderr(&out));
+    // The path can be relative or full, so the line is the one with the
+    // name of the directory.
+    let line = |name: &str| {
+        text.lines()
+            .find(|l| l.contains(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("no line for {name} in\n{text}"))
+            .to_owned()
+    };
+    assert!(line("gone").ends_with("directory missing"), "{text}");
+    let proj = line("proj");
+    assert!(proj.contains(" own · "), "{text}");
+    assert!(proj.contains(" shared · 1 Mathlib archive ("), "{text}");
+}
+
+// A record that zan cannot read is a warning, and the store size still
+// shows.
+#[test]
+fn size_with_a_damaged_record_shows_the_store() {
+    let home = Home::new();
+    Store::open(home.cache()).unwrap();
+    fs::create_dir_all(home.root.join("data")).unwrap();
+    fs::write(home.root.join("data/projects.json"), "{\"projects\": [").unwrap();
+    let out = home.run(&["cache", "size"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).starts_with("Store "), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("Projects"), "{}", stdout(&out));
+    let err = stderr(&out);
+    assert!(err.contains("warning: ") && err.contains("Z0517"), "{err}");
+}
+
 /// Write the record of projects in `$ZAN_HOME` with one project.
 fn record(home: &Home, project: &Path, toolchain: &str, days: u64) {
     let used = SystemTime::now() - Duration::from_hours(24 * days);

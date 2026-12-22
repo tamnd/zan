@@ -3,6 +3,8 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use crate::error::Error;
 use crate::maintain::disk_bytes;
@@ -44,6 +46,22 @@ pub struct Usage {
     pub buckets: Vec<BucketUsage>,
 }
 
+/// The disk use of a directory outside the store, for example a project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirUsage {
+    /// The directory.
+    pub path: PathBuf,
+    /// Whether the directory exists.
+    pub exists: bool,
+    /// The disk bytes of the files and directories that are not in the
+    /// store, each one counted once.
+    pub own: u64,
+    /// The disk bytes of the files that are also in the store: hard links
+    /// of store files, and on macOS clones of the files that dyld loads.
+    /// A removal of the directory does not free these bytes.
+    pub shared: u64,
+}
+
 /// Measure the disk use of the store at `root`. The function reads only
 /// and does not make a store.
 ///
@@ -61,13 +79,82 @@ pub struct Usage {
 /// systems other than Unix, std gives no link count, so each path counts
 /// and `shared` is 0.
 pub fn disk_usage(root: &Path) -> Result<Usage, Error> {
+    Ok(measure_store(root)?.0)
+}
+
+/// The disk use of a store, with the data that the store shares. With it,
+/// zan can measure other directories against the store after it has shown
+/// the store. [`store_usage`] makes it.
+#[derive(Debug)]
+pub struct StoreUsage {
+    /// The disk use of the store, as [`disk_usage`] gives it.
+    pub usage: Usage,
+    seen: Seen,
+}
+
+/// Measure the store at `root` as [`disk_usage`] does, and keep what
+/// [`StoreUsage::measure`] needs to measure other directories.
+pub fn store_usage(root: &Path) -> Result<StoreUsage, Error> {
+    let (usage, seen) = measure_store(root)?;
+    Ok(StoreUsage { usage, seen })
+}
+
+impl StoreUsage {
+    /// Measure each directory in `dirs`, for example the projects that use
+    /// the store. The result is in the order of `dirs`. After each
+    /// directory, zan calls `done` with the number of directories done.
+    ///
+    /// In a directory, a file that is also in the store counts as shared,
+    /// and each other file and directory counts as its own. zan does not
+    /// follow symlinks, and skips the store if it is in the directory. A
+    /// part of the directory that zan cannot read counts as zero bytes. On
+    /// macOS zan sees a clone of a store file only for the files that dyld
+    /// loads. On systems other than Unix, `shared` is 0.
+    pub fn measure(&self, dirs: &[PathBuf], done: &(dyn Fn(usize) + Sync)) -> Vec<DirUsage> {
+        // One thread for each directory, up to the number of CPUs.
+        let threads = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(dirs.len());
+        let next = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
+        let mut measured: Vec<(usize, DirUsage)> = thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut measured = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(dir) = dirs.get(index) else {
+                                return measured;
+                            };
+                            measured.push((index, measure_dir(dir, &self.usage.root, &self.seen)));
+                            done(finished.fetch_add(1, Ordering::Relaxed) + 1);
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e))
+                })
+                .collect()
+        });
+        measured.sort_by_key(|(index, _)| *index);
+        measured.into_iter().map(|(_, dir)| dir).collect()
+    }
+}
+
+fn measure_store(root: &Path) -> Result<(Usage, Seen), Error> {
     let mut usage = Usage {
         root: root.to_path_buf(),
         ..Usage::default()
     };
     let top = match fs::read_dir(root) {
         Ok(iter) => iter,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(usage),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((usage, Seen::default())),
         Err(e) => return Err(Error::io("read directory", root)(e)),
     };
     usage.exists = true;
@@ -92,7 +179,7 @@ pub fn disk_usage(root: &Path) -> Result<Usage, Error> {
         usage.bytes += bucket.bytes;
         usage.buckets.push(bucket);
     }
-    for group in seen.groups.into_values() {
+    for group in seen.groups.values() {
         if group.here < group.names {
             let (bucket, bytes) = group.value;
             usage.shared += bytes;
@@ -101,7 +188,77 @@ pub fn disk_usage(root: &Path) -> Result<Usage, Error> {
             }
         }
     }
-    Ok(usage)
+    Ok((usage, seen))
+}
+
+/// Measure a directory outside the store. `seen` holds the shared data of
+/// the store. A store inside the directory does not count.
+fn measure_dir(dir: &Path, store: &Path, seen: &Seen) -> DirUsage {
+    let mut usage = DirUsage {
+        path: dir.to_path_buf(),
+        ..DirUsage::default()
+    };
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return usage;
+    };
+    usage.exists = true;
+    if dir == store {
+        return usage;
+    }
+    let mut here = Groups::<()>::default();
+    add_entry(&mut usage, &mut here, seen, dir, &meta);
+    if !meta.is_dir() {
+        return usage;
+    }
+    // The metadata of an entry comes from the open directory, so the
+    // kernel does not look up the full path again for each file.
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(iter) = fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in iter.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let path = entry.path();
+            if meta.is_dir() {
+                if path == store {
+                    continue;
+                }
+                add_entry(&mut usage, &mut here, seen, &path, &meta);
+                stack.push(path);
+            } else {
+                add_entry(&mut usage, &mut here, seen, &path, &meta);
+            }
+        }
+    }
+    usage
+}
+
+/// Add one entry of a directory outside the store to `usage`. Data with
+/// more than one name counts once.
+fn add_entry(
+    usage: &mut DirUsage,
+    here: &mut Groups<()>,
+    seen: &Seen,
+    path: &Path,
+    meta: &fs::Metadata,
+) {
+    let bytes = disk_bytes(meta);
+    match sharing(path, meta, false) {
+        Some(sharing) => {
+            if !here.add(&sharing, || ()).0 {
+                return;
+            }
+            if seen.groups.get(&sharing).is_some() {
+                usage.shared += bytes;
+            } else {
+                usage.own += bytes;
+            }
+        }
+        None => usage.own += bytes,
+    }
 }
 
 /// The order of the buckets: toolchains first, the shared objects late.
