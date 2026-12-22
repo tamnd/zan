@@ -12,7 +12,11 @@ and gives the tool an empty folder for the `.ltar` files
   files that the run made;
 - for zan, when it had the hashes, when the last download ended and when the
   last `leantar` ended, from the JSON events;
-- the files in the build folders at the end, compared with the first zan run.
+- the files in the build folders at the end, compared with the first zan run;
+- a timeline, one sample each 0.25 s: the cores busy in user and kernel mode
+  and in I/O wait (from /proc/stat), the dirty and writeback memory, the disk
+  writes and the `leantar` processes that run. For zan it also has the
+  download and unpack events, and the start and end of each `leantar`.
 
 The zan and Lake runs alternate: zan, Lake, zan, Lake. Lake builds the
 `cache` program of Mathlib the first time. A user pays that only once, so
@@ -22,14 +26,22 @@ One more Lake run starts without the program, so its time includes the build.
 
 A "network" run downloads from the cache server. A "mirror" run of zan
 downloads the same files from a local web server, so the difference between
-the two is the cost of the network. zan uses only HTTPS, so the mirror uses a
-certificate from a CA that the script makes, and zan gets the CA in
+the two is the cost of the network. The mirror serves the files from memory
+(/dev/shm) when there is room, because with an empty page cache it would read
+them from the disk that the run writes to. zan uses only HTTPS, so the mirror
+uses a certificate from a CA that the script makes, and zan gets the CA in
 `ZAN_CA_BUNDLE`. This needs `openssl`.
+
+`--dirty-background-mb N` is an experiment. Each zan run then runs twice,
+once as the system is and once with `vm.dirty_background_bytes` set to N MB,
+in turns, so that the kernel starts to write dirty pages to the disk sooner.
+The script sets the value back after each run.
 
 Linux only. Usage:
 
     python3 -I cold-get.py --zan ZAN --project DIR --ltars DIR \
-        [--elan-bin DIR] [--runs 5] [--mirror-runs 1] [--drop-caches] [--out cold.json]
+        [--elan-bin DIR] [--runs 5] [--mirror-runs 1] [--dirty-background-mb N] \
+        [--drop-caches] [--out cold.json]
 
 `--ltars` is a folder that holds the `.ltar` files of the project already.
 The mirror serves them, and the network check picks names from it. Without
@@ -101,6 +113,59 @@ def tree(root):
     return pids
 
 
+def cpu_jiffies():
+    """(user, kernel, iowait, idle) jiffies of all cores, from /proc/stat."""
+    with open("/proc/stat") as f:
+        p = [int(x) for x in f.readline().split()[1:9]]
+    user, nice, system, idle, iowait, irq, softirq, steal = p
+    return user + nice, system + irq + softirq, iowait, idle + steal
+
+
+def meminfo_mb(*names):
+    values = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            key, rest = line.split(":", 1)
+            if key in names:
+                values[key] = int(rest.split()[0]) / 1024
+    return [round(values.get(name, 0), 1) for name in names]
+
+
+def dirty_limits_mb():
+    """The dirty memory at which the kernel starts to write to the disk, and
+    at which it makes writers wait, in MB, from /proc/vmstat."""
+    values = {}
+    with open("/proc/vmstat") as f:
+        for line in f:
+            key, value = line.split()
+            values[key] = int(value)
+    return [round(values.get(key, 0) * PAGE / 1e6)
+            for key in ("nr_dirty_background_threshold", "nr_dirty_threshold")]
+
+
+def set_dirty_background(mb):
+    """Set `vm.dirty_background_bytes` to `mb` MB. Gives a function that
+    sets the old value back."""
+    def read(name):
+        with open(f"/proc/sys/vm/{name}") as f:
+            return f.read().strip()
+
+    def write(name, value):
+        subprocess.run(["sudo", "sysctl", "-q", f"vm.{name}={value}"], check=True)
+
+    old_bytes, old_ratio = read("dirty_background_bytes"), read("dirty_background_ratio")
+    write("dirty_background_bytes", mb << 20)
+
+    def restore():
+        # Setting one of the two sets the other to 0.
+        if old_bytes != "0":
+            write("dirty_background_bytes", old_bytes)
+        else:
+            write("dirty_background_ratio", old_ratio)
+
+    return restore
+
+
 def is_leantar(name):
     # Linux cuts the name to 15 bytes, and a downloaded leantar can have its
     # version in the name.
@@ -108,11 +173,21 @@ def is_leantar(name):
 
 
 class Sampler(threading.Thread):
-    """Samples the process tree of `pid` until `stop` is set."""
+    """Samples the process tree of `pid` until `stop` is set.
 
-    def __init__(self, pid):
+    About each `STEP` seconds it also adds a line to `timeline`.
+    """
+
+    STEP = 0.25
+
+    def __init__(self, pid, started, device):
         super().__init__(daemon=True)
         self.pid = pid
+        self.started = started
+        self.device = device
+        self.timeline = []
+        # The first and last sample that saw each leantar.
+        self.leantar_span = {}
         self.stop = threading.Event()
         self.peak_rss = 0
         self.peak_single = 0
@@ -122,7 +197,10 @@ class Sampler(threading.Thread):
         self.leantar_seen = set()
 
     def run(self):
+        last = (cpu_jiffies(), sectors_written(self.device) or 0, self.started)
+        next_step = self.started + self.STEP
         while not self.stop.is_set():
+            now = time.monotonic()
             rss = 0
             leantar = 0
             for pid in tree(self.pid):
@@ -135,11 +213,46 @@ class Sampler(threading.Thread):
                 if is_leantar(name):
                     leantar += 1
                     self.leantar_seen.add(pid)
+                    first, _ = self.leantar_span.get(pid, (now, now))
+                    self.leantar_span[pid] = (first, now)
                 else:
                     self.other_cpu[pid] = (name, own)
             self.peak_rss = max(self.peak_rss, rss)
             self.most_leantar = max(self.most_leantar, leantar)
+            if now >= next_step:
+                next_step = now + self.STEP
+                last = self.step(now, leantar, last)
             self.stop.wait(0.05)
+
+    def step(self, now, leantar, last):
+        """Add one line to the timeline: the cores that were busy since the
+        last line, and the state now."""
+        (cpu0, sectors0, t0) = last
+        cpu, sectors = cpu_jiffies(), sectors_written(self.device) or 0
+        span = max(now - t0, 1e-6)
+        cores = [round((b - a) / TICK / span, 2) for a, b in zip(cpu0, cpu)]
+        dirty, writeback = meminfo_mb("Dirty", "Writeback")
+        self.timeline.append({
+            "t": round(now - self.started, 2),
+            # The seconds since the last line.
+            "dt": round(span, 3),
+            "user": cores[0],
+            "kernel": cores[1],
+            "iowait": cores[2],
+            "idle": cores[3],
+            "dirty_mb": dirty,
+            "writeback_mb": writeback,
+            "disk_mb_s": round((sectors - sectors0) * 512 / 1e6 / span, 1),
+            "leantar": leantar,
+        })
+        return cpu, sectors, now
+
+    def spans(self):
+        """The (start, end) of each leantar, in seconds after the start."""
+        return sorted(
+            (round(a - self.started, 2), round(b - self.started, 2))
+            for a, b in self.leantar_span.values()
+        )
 
     def other_by_name(self):
         names = {}
@@ -371,8 +484,11 @@ def build_cache_program(lake, project, env):
     return round(time.monotonic() - started, 2), proc.returncode, (proc.stdout + proc.stderr)[-4000:]
 
 
-def one_run(tool, kind, args, mirror=None, build_first=False):
-    """One cold `cache get`. Gives the result and the files at the end."""
+def one_run(tool, kind, args, mirror=None, build_first=False, dirty_background=None):
+    """One cold `cache get`. Gives the result and the files at the end.
+
+    With `dirty_background` (MB), `vm.dirty_background_bytes` has that value
+    during the run."""
     work = tempfile.mkdtemp(prefix="cold-", dir=os.environ.get("RUNNER_TEMP"))
     try:
         if shutil.disk_usage(work).free < MIN_FREE:
@@ -406,89 +522,186 @@ def one_run(tool, kind, args, mirror=None, build_first=False):
         if args.drop_caches:
             drop_caches()
         os.sync()
-        device = device_of(work)
-        written0 = sectors_written(device)
-        load0 = load()
-        usage0 = resource.getrusage(resource.RUSAGE_CHILDREN)
-        started = time.monotonic()
-        proc = subprocess.Popen(
-            command, cwd=project, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        sampler = Sampler(proc.pid)
-        sampler.start()
-        out, err = proc.communicate()
-        wall = time.monotonic() - started
-        sampler.stop.set()
-        sampler.join()
-        usage1 = resource.getrusage(resource.RUSAGE_CHILDREN)
-        os.sync()
-        written1 = sectors_written(device)
-        load1 = load()
-
-        events = []
-        if tool == "zan":
-            for line in out.splitlines():
-                try:
-                    events.append(json.loads(line))
-                except ValueError:
-                    pass
-
-        def last_t(kind, test=lambda e: True):
-            ts = [e["t"] for e in events if e.get("type") == kind and test(e)]
-            return ts[-1] / 1000 if ts else None
-
-        hashed = [e["t"] for e in events if e.get("type") == "cache.hashed"]
-        got = next((e for e in events if e.get("type") == "cache.got"), {})
-        user = usage1.ru_utime - usage0.ru_utime
-        sys_ = usage1.ru_stime - usage0.ru_stime
-        other = sampler.other_by_name()
-        files = listing(build_dirs(project), project)
-        ltars = listing([ltar_dir], ltar_dir)
-        ltar_names = [p for p in ltars if p.endswith(".ltar")]
-        result = {
-            "tool": tool,
-            "kind": kind,
-            "cache_program": "built before" if build_first else ("in the run" if tool == "lake" else None),
-            "build": build,
-            "exit": proc.returncode,
-            "command": " ".join(command),
-            "wall_s": round(wall, 2),
-            "user_s": round(user, 2),
-            "sys_s": round(sys_, 2),
-            "cpu_s": round(user + sys_, 2),
-            # The CPU of the processes that are not `leantar`, at their last
-            # sample. The rest of the CPU is the `leantar`s.
-            "other_cpu_s": round(sum(other.values()), 2),
-            "other_cpu_by_name": other,
-            "leantar_cpu_s": round(user + sys_ - sum(other.values()), 2),
-            "leantar_processes": len(sampler.leantar_seen),
-            "most_leantar_at_once": sampler.most_leantar,
-            "peak_tree_rss_mb": round(sampler.peak_rss / 1e6, 1),
-            "peak_single_rss_mb": round(sampler.peak_single / 1e6, 1),
-            "disk_written_mb": None if written0 is None or written1 is None
-            else round((written1 - written0) * 512 / 1e6, 1),
-            "build_files": len(files),
-            "build_mb": round(sum(files.values()) / 1e6, 1),
-            "ltar_files": len(ltar_names),
-            "ltar_mb": round(sum(ltars[p] for p in ltar_names) / 1e6, 1),
-            "cache_dir_other": sorted(p for p in ltars if not p.endswith(".ltar"))[:EXAMPLES],
-            "hashed_s": hashed[0] / 1000 if hashed else None,
-            "download_done_s": last_t("cache.download.progress", lambda e: e.get("done") == e.get("total")),
-            "unpack_done_s": last_t("cache.unpacked"),
-            "zan_downloaded": got.get("downloaded"),
-            "zan_unpacked": got.get("unpacked"),
-            "zan_missing": got.get("missing"),
-            "load_before": load0,
-            "load_after": load1,
-        }
-        if proc.returncode != 0:
-            # zan --json gives its errors as events on stdout.
-            result["stderr"] = err[-4000:]
-            result["stdout"] = out[-4000:]
+        restore = set_dirty_background(dirty_background) if dirty_background else None
+        try:
+            limits = dirty_limits_mb()
+            result, files = measure(tool, kind, args, command, project, env, ltar_dir, work)
+        finally:
+            if restore:
+                restore()
+        result["cache_program"] = "built before" if build_first else ("in the run" if tool == "lake" else None)
+        result["build"] = build
+        result["dirty_background_mb"] = dirty_background
+        result["dirty_limits_mb"] = dict(zip(("background", "wait"), limits))
+        result["memory_available_mb"] = meminfo_mb("MemAvailable")[0]
         return result, files
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def measure(tool, kind, args, command, project, env, ltar_dir, work):
+    """Run `command` once and read what it did."""
+    device = device_of(work)
+    written0 = sectors_written(device)
+    load0 = load()
+    usage0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        command, cwd=project, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    sampler = Sampler(proc.pid, started, device)
+    sampler.start()
+    out, err = proc.communicate()
+    wall = time.monotonic() - started
+    sampler.stop.set()
+    sampler.join()
+    usage1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    os.sync()
+    written1 = sectors_written(device)
+    load1 = load()
+
+    events = []
+    if tool == "zan":
+        for line in out.splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                pass
+
+    def last_t(kind, test=lambda e: True):
+        ts = [e["t"] for e in events if e.get("type") == kind and test(e)]
+        return ts[-1] / 1000 if ts else None
+
+    hashed = [e["t"] for e in events if e.get("type") == "cache.hashed"]
+    progress = [(e["t"] / 1000, e.get("done", 0)) for e in events if e.get("type") == "cache.download.progress"]
+    unpacked = []
+    for e in events:
+        if e.get("type") == "cache.unpacked":
+            total = (unpacked[-1][1] if unpacked else 0) + e.get("files", 0)
+            unpacked.append((e["t"] / 1000, total))
+    got = next((e for e in events if e.get("type") == "cache.got"), {})
+    user = usage1.ru_utime - usage0.ru_utime
+    sys_ = usage1.ru_stime - usage0.ru_stime
+    other = sampler.other_by_name()
+    files = listing(build_dirs(project), project)
+    ltars = listing([ltar_dir], ltar_dir)
+    ltar_names = [p for p in ltars if p.endswith(".ltar")]
+    result = {
+        "tool": tool,
+        "kind": kind,
+        "exit": proc.returncode,
+        "command": " ".join(command),
+        "wall_s": round(wall, 2),
+        "user_s": round(user, 2),
+        "sys_s": round(sys_, 2),
+        "cpu_s": round(user + sys_, 2),
+        # The CPU of the processes that are not `leantar`, at their last
+        # sample. The rest of the CPU is the `leantar`s.
+        "other_cpu_s": round(sum(other.values()), 2),
+        "other_cpu_by_name": other,
+        "leantar_cpu_s": round(user + sys_ - sum(other.values()), 2),
+        "leantar_processes": len(sampler.leantar_seen),
+        "most_leantar_at_once": sampler.most_leantar,
+        "peak_tree_rss_mb": round(sampler.peak_rss / 1e6, 1),
+        "peak_single_rss_mb": round(sampler.peak_single / 1e6, 1),
+        "disk_written_mb": None if written0 is None or written1 is None
+        else round((written1 - written0) * 512 / 1e6, 1),
+        "build_files": len(files),
+        "build_mb": round(sum(files.values()) / 1e6, 1),
+        "ltar_files": len(ltar_names),
+        "ltar_mb": round(sum(ltars[p] for p in ltar_names) / 1e6, 1),
+        "cache_dir_other": sorted(p for p in ltars if not p.endswith(".ltar"))[:EXAMPLES],
+        "hashed_s": hashed[0] / 1000 if hashed else None,
+        "download_done_s": last_t("cache.download.progress", lambda e: e.get("done") == e.get("total")),
+        "unpack_done_s": last_t("cache.unpacked"),
+        "zan_downloaded": got.get("downloaded"),
+        "zan_unpacked": got.get("unpacked"),
+        "zan_missing": got.get("missing"),
+        "load_before": load0,
+        "load_after": load1,
+        "phases": phases(sampler.timeline, progress, unpacked, sampler.spans()),
+        "timeline": sampler.timeline,
+        "leantar_spans": sampler.spans(),
+        # The downloads done and the files unpacked, over time.
+        "downloaded_at": thin(progress),
+        "unpacked_at": unpacked,
+    }
+    if proc.returncode != 0:
+        # zan --json gives its errors as events on stdout.
+        result["stderr"] = err[-4000:]
+        result["stdout"] = out[-4000:]
+    return result, files
+
+
+def thin(points, count=200):
+    """At most about `count` of `points`, and always the first and the last."""
+    if len(points) <= count:
+        return points
+    step = len(points) / count
+    picked = [points[int(i * step)] for i in range(count)]
+    return picked + [points[-1]]
+
+
+def when(points, share):
+    """The first time at which `points` (time, count) reach `share` of their
+    last count."""
+    if not points:
+        return None
+    goal = points[-1][1] * share
+    return round(next(t for t, n in points if n >= goal), 2)
+
+
+def phases(timeline, progress, unpacked, spans):
+    """The times of the downloads and unpacks, and the mean cores in each
+    part of the run: until the last download, and after it."""
+    first = spans[0][0] if spans else None
+    last = max((b for _, b in spans), default=None)
+    out = {
+        "first_leantar_s": first,
+        "last_leantar_s": last,
+        # The time between the first and the last leantar with no leantar.
+        "no_leantar_s": round(sum(
+            line["dt"] for line in timeline
+            if first is not None and first < line["t"] < last and line["leantar"] == 0
+        ), 2),
+        "most_dirty_mb": max((line["dirty_mb"] for line in timeline), default=0),
+        "first_download_s": when(progress, 0),
+        "half_downloaded_s": when(progress, 0.5),
+        "last_download_s": when(progress, 1),
+        "first_unpack_s": when(unpacked, 0),
+        "half_unpacked_s": when(unpacked, 0.5),
+        "last_unpack_s": when(unpacked, 1),
+    }
+    end = out["last_download_s"]
+    for name, test in (("while downloading", lambda t: end is not None and t <= end),
+                       ("after the downloads", lambda t: end is None or t > end)):
+        lines = [line for line in timeline if test(line["t"])]
+        if not lines:
+            continue
+        seconds = sum(line["dt"] for line in lines)
+        mean = {key: round(sum(line[key] * line["dt"] for line in lines) / seconds, 2)
+                for key in ("user", "kernel", "iowait", "idle", "disk_mb_s")}
+        mean["seconds"] = round(seconds, 2)
+        out[name] = mean
+    return out
+
+
+def kind(r):
+    """Where the run got the files from, and the experiment, if any."""
+    setting = r.get("dirty_background_mb")
+    return r["kind"] + (f", background {setting} MB" if setting else "")
+
+
+def mirror_fits_in_memory(size):
+    """/dev/shm has room for `size` bytes, and after that there is still at
+    least 4 GB of memory free."""
+    try:
+        st = os.statvfs("/dev/shm")
+    except OSError:
+        return False
+    free = st.f_bavail * st.f_frsize
+    return free > size * 1.2 and meminfo_mb("MemAvailable")[0] * 1e6 - size > 4e9
 
 
 def machine():
@@ -519,6 +732,7 @@ def main():
     parser.add_argument("--elan-bin")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--mirror-runs", type=int, default=1)
+    parser.add_argument("--dirty-background-mb", type=int)
     parser.add_argument("--drop-caches", action="store_true")
     parser.add_argument("--out")
     args = parser.parse_args()
@@ -541,11 +755,20 @@ def main():
         result["compared"] = None if reference is None else compare(reference, files)
         report["runs"].append(result)
 
+    # The zan runs of each round: as the system is, and with the experiment.
+    # The order turns around each round.
+    settings = [None] + ([args.dirty_background_mb] if args.dirty_background_mb else [])
+
+    def zan_runs(i, kind, mirror=None):
+        for setting in settings if i % 2 == 0 else settings[::-1]:
+            label = f", vm.dirty_background_bytes {setting} MB" if setting else ""
+            log(f"{kind} run {i + 1}, zan{label}")
+            record(*one_run("zan", kind, args, mirror, dirty_background=setting))
+
     log("network check")
     report["network"] = network_check(args.ltars)
     for i in range(args.runs):
-        log(f"network run {i + 1}, zan")
-        record(*one_run("zan", "network", args))
+        zan_runs(i, "network")
         if args.elan_bin:
             log(f"network run {i + 1}, Lake")
             record(*one_run("lake", "network", args, build_first=True))
@@ -553,13 +776,18 @@ def main():
         log("network run, Lake without the cache program")
         record(*one_run("lake", "network", args))
     if args.mirror_runs > 0:
-        work = tempfile.mkdtemp(prefix="mirror-", dir=os.environ.get("RUNNER_TEMP"))
+        size = sum(os.path.getsize(os.path.join(args.ltars, name))
+                   for name in os.listdir(args.ltars) if name.endswith(".ltar"))
+        in_memory = mirror_fits_in_memory(size)
+        work = tempfile.mkdtemp(prefix="mirror-", dir="/dev/shm" if in_memory else os.environ.get("RUNNER_TEMP"))
         url, server, ca, stop = start_mirror(args.ltars, work)
         report["mirror_server"] = server
+        report["mirror_in_memory_mb"] = round(size / 1e6) if in_memory else None
+        if not in_memory:
+            log("not enough room in /dev/shm, so the mirror reads its files from the disk")
         try:
             for i in range(args.mirror_runs):
-                log(f"mirror run {i + 1}, zan")
-                record(*one_run("zan", "mirror", args, (url, ca)))
+                zan_runs(i, "mirror", (url, ca))
         finally:
             stop()
             shutil.rmtree(work, ignore_errors=True)
@@ -577,7 +805,13 @@ def main():
     print(f"- network check: {n['ok']} of {n['files']} files, {n['bytes'] / 1e6:.1f} MB in {n['seconds']} s "
           f"= {n['mbit_per_s']} Mbit/s from {CACHE_SERVER}, {n['parallel']} at a time")
     if report["mirror_server"]:
-        print(f"- mirror runs: the same files from {report['mirror_server']} on 127.0.0.1")
+        where = (f"from memory (/dev/shm, {report['mirror_in_memory_mb']} MB). These files take memory, so the "
+                 "kernel allows a little less dirty memory in the mirror runs (see \"dirty limits\")"
+                 if report["mirror_in_memory_mb"] else "from the disk, because /dev/shm had no room")
+        print(f"- mirror runs: the same files from {report['mirror_server']} on 127.0.0.1, read {where}")
+    if args.dirty_background_mb:
+        print(f"- experiment: each zan run also ran with `vm.dirty_background_bytes` set to "
+              f"{args.dirty_background_mb} MB, in turns with the default (the \"from\" column says which)")
     print("- each run: a copy of the project without its build folders, an empty folder for the `.ltar` files"
           + (", the page cache dropped" if args.drop_caches else ""))
     print("- \"cache program\": the time to build the `cache` program of Mathlib before the run. "
@@ -605,7 +839,7 @@ def main():
         else:
             compared = f"+{c['only_here']} ({c['only_here_mb']:.0f} MB), -{c['missing']}, {c['other_size']} other size"
         print(
-            f"| {i} | {r['tool']} | {r['kind']} | {r['exit']} | {r['wall_s']:.1f} s | {program} | "
+            f"| {i} | {r['tool']} | {kind(r)} | {r['exit']} | {r['wall_s']:.1f} s | {program} | "
             f"{fmt(r['hashed_s'], ' s')} | {fmt(r['download_done_s'], ' s')} | {fmt(r['unpack_done_s'], ' s')} | "
             f"{r['cpu_s']:.1f} s ({r['user_s']:.1f} + {r['sys_s']:.1f}) | {r['other_cpu_s']:.1f} s | "
             f"{r['leantar_cpu_s']:.1f} s | {r['leantar_processes']}, {r['most_leantar_at_once']} | "
@@ -613,6 +847,29 @@ def main():
             f"{r['build_files']}, {r['build_mb']:.0f} MB, {compared} | "
             f"{r['ltar_files']} .ltar, {r['ltar_mb']:.0f} MB | {r['load_before']:.2f}, {r['load_after']:.2f} |"
         )
+    print()
+    print("Where the time of each zan run goes: the mean cores that are busy in user mode, in kernel mode")
+    print("and in I/O wait, and idle, until the last download and after it.")
+    print()
+    print("| run | from | wall | first download | last download | first leantar | half unpacked | last leantar "
+          "| while downloading: user, kernel, iowait, idle | after: user, kernel, iowait, idle "
+          "| no leantar between first and last | most dirty | dirty limits: write, wait |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for i, r in enumerate(report["runs"], 1):
+        if r["tool"] != "zan" or not r.get("phases"):
+            continue
+        p = r["phases"]
+
+        def cores(name):
+            m = p.get(name)
+            return "-" if not m else f"{m['user']}, {m['kernel']}, {m['iowait']}, {m['idle']} ({m['seconds']} s)"
+
+        limits = r.get("dirty_limits_mb") or {}
+        print(f"| {i} | {kind(r)} | {r['wall_s']:.1f} s | {fmt(p['first_download_s'], ' s')} | {fmt(p['last_download_s'], ' s')} | "
+              f"{fmt(p['first_leantar_s'], ' s')} | {fmt(p['half_unpacked_s'], ' s')} | "
+              f"{fmt(p['last_leantar_s'], ' s')} | {cores('while downloading')} | "
+              f"{cores('after the downloads')} | {p['no_leantar_s']:.2f} s | {p['most_dirty_mb']:.0f} MB | "
+              f"{limits.get('background', '-')} MB, {limits.get('wait', '-')} MB |")
     print()
     shown = set()
     for i, r in enumerate(report["runs"], 1):
