@@ -241,6 +241,54 @@ fn add_then_remove_a_git_package() {
     assert!(!clone.exists());
 }
 
+/// A new project often has a patch release that a package has no tag for.
+#[test]
+fn add_takes_the_same_minor_version_with_a_note() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (url, commit) = home.package("dep", V38);
+    home.git(&home.dir("up/dep"), &["tag", "v4.38.0"]);
+    let ws = home.workspace(APP);
+    let toolchain = "leanprover/lean4:v4.38.1\n";
+    fs::write(ws.join("lean-toolchain"), toolchain).unwrap();
+
+    let stderr = ok(&home.zan(&ws, &["add", "dep", "--git", &url]));
+    let short = &commit[..7];
+    assert!(
+        stderr.contains(&format!(
+            "Resolved dep → {url}@v4.38.0 (rev {short}, same minor version)"
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "dep has no revision for leanprover/lean4:v4.38.1; using v4.38.0, \
+             which was made for v4.38.0"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(manifest(&ws)["packages"][0]["rev"], commit.as_str());
+    assert_eq!(
+        fs::read_to_string(ws.join("lean-toolchain")).unwrap(),
+        toolchain
+    );
+    // `zan outdated` shows the same choice.
+    let out = home.zan(&ws, &["outdated"]);
+    ok(&out);
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains(" v4.38.0 (for v4.38.0) "), "{stdout}");
+
+    // Another minor version is an error, with a command that works.
+    fs::write(ws.join("lakefile.toml"), APP).unwrap();
+    fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.39.1\n").unwrap();
+    let stderr = fails(&home.zan(&ws, &["add", "dep", "--git", &url]), "Z0404");
+    assert!(stderr.contains("`zan toolchain pin v4.38.0`"), "{stderr}");
+    assert!(!stderr.contains("toolchain-match"), "{stderr}");
+}
+
 #[test]
 fn remove_keeps_a_clone_with_work_of_the_user() {
     if !git_works() {
