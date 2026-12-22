@@ -330,7 +330,7 @@ fn lake_name(lake: LakeVersion, text: &str) -> Option<LeanName> {
 /// The `Require` that Lake must read after the edit. `base` is the entry
 /// before the edit, if there is one: it keeps its name, its options and,
 /// for a source that is not Reservoir, its scope.
-fn wanted(
+pub(crate) fn wanted(
     lake: LakeVersion,
     new: &NewRequire,
     base: Option<&Require>,
