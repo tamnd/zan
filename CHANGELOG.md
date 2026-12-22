@@ -6,7 +6,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### For zan developers
 
-- A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners, as the ignored test `crates/zan-probe/tests/lake_diff.rs` does on a server. Start it by hand with the Lean versions to test, for example `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. It runs one job for each version, and fetches each of 9 packages (Mathlib, Batteries, Aesop and others) at the tag of that version. A package with no such tag is skipped. It has no schedule, because the runners are shared.
+- A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners for each Lean version that you give it. Start it with `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. A package with no tag for a version is skipped.
 
 ## 0.0.7 - 2026-12-23
 
