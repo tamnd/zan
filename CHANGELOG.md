@@ -4,12 +4,25 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.6 - 2026-12-22
+
+This release makes the Lean server start with less work: when zan answers `lake setup-file` from its record, it reads the state of far fewer files. `zan self uninstall` now also works for a zan from cargo, Homebrew or Scoop, and `zan cache get` can use a Mathlib mirror on your own computer. From this release, zan has one license, Apache-2.0. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
+
+- After the first run, `lake setup-file` through zan stats one directory in place of each file in it, when nothing changed there. The first run in each project after the update is slower, because zan makes new records.
+- `zan self uninstall` for a zan from cargo, Homebrew or Scoop removes what zan made, and then names the command that removes the program, for example `cargo uninstall zan`. With `--purge`, it also removes the store and the settings.
+- `MATHLIB_CACHE_GET_URL=http://127.0.0.1:8080` works, for a Mathlib mirror on this computer. zan refuses `http://` for any other computer.
+- A request to this computer does not go through `HTTP_PROXY`.
+
 ### Changed
 
 - `zan cache get` takes an `http://` URL in `MATHLIB_CACHE_GET_URL` or `MATHLIB_CACHE_BASE_URL` when its host is this computer: `localhost`, an address in `127.0.0.0/8`, or `::1`. Use it for a local mirror, for example `MATHLIB_CACHE_GET_URL=http://127.0.0.1:8080`. Any other `http://` URL is an error that names the variable, because `.ltar` files have no hash that zan could check. Mathlib's `lake exe cache get` takes every `http://` URL. A redirect to `http://` is still refused. The other downloads of zan also take `http://` for this computer.
 - A request to this computer (`localhost`, `127.0.0.0/8` or `::1`) does not go through the proxy in `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, because the proxy is another computer. Such a request also does not follow a redirect to another computer. The error for an `http://` URL in `MATHLIB_CACHE_GET_URL` or `MATHLIB_CACHE_BASE_URL` does not show the user name, the password or the query of the URL, so a token in the URL does not go into a CI log.
 - An answer of `lake setup-file` from the record needs fewer file stats. zan still stats each source and each `.trace` file. For the other artifacts in the build directory of a package (`.lake/build`), zan first stats their directory, and stats the artifacts only when the directory changed. When Lake built another module in the same directory and the artifacts of the answer are the same, zan still gives the recorded answer, and keeps the new stat of the directory. zan stats each artifact on its own when it is in the artifact cache of Lake, when it is a symbolic link or has more than one link, and when its directory changed in the 2 seconds before the record. An artifact that a program changes in place, with no change to its directory, its trace or its source, is not seen. Lake does not see it either and gives the same answer. The records are now in `.lake/zan/setup-file-v2`, in a binary form. zan does not read the records of 0.0.5 and older, and a damaged record only makes zan run Lake.
 - zan now has one license, the Apache License 2.0. Before, you could choose between it and the MIT license. The releases up to 0.0.5 keep both.
+
+### Fixed
+
+- `zan self uninstall --purge` of a zan from `cargo install` removed the proxies and then failed with Z0309, because there was no receipt. The store stayed on the disk. Now it removes the proxies, the store, the settings and `$ZAN_HOME`, keeps the program for its owner, and ends with "Now run `cargo uninstall zan`" (`brew uninstall zan`, `scoop uninstall zan`). It checks each step that can fail before it removes the first file.
 
 ### For zan developers
 
