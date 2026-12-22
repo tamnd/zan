@@ -29,6 +29,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `cargo doc` with `-D warnings` no longer fails on links to private functions in the docs of `zan-self` and `zan-store`.
 - A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners for each Lean version that you give it. Start it with `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. A package with no tag for a version is skipped.
 - `zan_git::Peek` reads small files at a few commits of a remote with `--depth=1`, so it fetches no history. `zan_resolver::select::newest` gives the newest revision of a package in zan's order.
+- `zan-resolver` has a `solve` module, a second way to choose dependencies with the PubGrub algorithm (crate `pubgrub`, MPL-2.0). It searches for revisions that fit what each direct dependency requires and its toolchain, where `lake update` takes the first revision that it meets. When there is no solution, the error is Z0401 or Z0403. No command uses the module yet: `resolve`, which does what Lake does, stays the default.
 
 ## 0.0.7 - 2026-12-23
 

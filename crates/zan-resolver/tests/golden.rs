@@ -18,11 +18,14 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use toml_edit::{DocumentMut, Item, TableLike};
 use zan_imports::Name;
+use zan_manifest::PackageEntry;
 use zan_reservoir::{GitSource, Package, Version};
+use zan_resolver::solve::{Options, solve};
 use zan_resolver::{
     ConfigLang, Event, ExistingClone, Input, InputVer, Level, Location, Outcome, Ref, Refs,
     Require, RequireSource, Root, Source, SourceError, Step, UpdateEpoch, resolve,
@@ -484,18 +487,27 @@ fn check_clones(golden: &Golden, input: &Input, steps: &[Step], problems: &mut V
     }
 }
 
-fn run(golden: &Golden) -> Vec<String> {
+fn epoch(golden: &Golden) -> UpdateEpoch {
     let lake = golden.str(&["lake"]).expect("lake");
-    let epoch = UpdateEpoch::of_toolchain(&ToolchainVer::parse(&format!("v{lake}")))
-        .expect("a Lake version that the resolver knows");
-    let input = input(golden);
-    let empty = serde_json::Map::new();
-    let mut source = Recorded {
-        repos: golden.data["repos"].as_object().unwrap_or(&empty),
+    UpdateEpoch::of_toolchain(&ToolchainVer::parse(&format!("v{lake}")))
+        .expect("a Lake version that the resolver knows")
+}
+
+static EMPTY: LazyLock<serde_json::Map<String, Value>> = LazyLock::new(serde_json::Map::new);
+
+fn source<'a>(golden: &'a Golden, input: &Input) -> Recorded<'a> {
+    Recorded {
+        repos: golden.data["repos"].as_object().unwrap_or(&EMPTY),
         reservoir: golden.data["reservoir"].as_object(),
-        files: golden.data["root"]["files"].as_object().unwrap_or(&empty),
+        files: golden.data["root"]["files"].as_object().unwrap_or(&EMPTY),
         clone_dirs: input.clones.keys().cloned().collect(),
-    };
+    }
+}
+
+fn run(golden: &Golden) -> Vec<String> {
+    let epoch = epoch(golden);
+    let input = input(golden);
+    let mut source = source(golden, &input);
     let mut events = Vec::new();
     let result = resolve(&input, epoch, &mut source, &mut events);
 
@@ -587,6 +599,64 @@ fn golden_runs_match_lake() {
         "{failed} of {} golden runs differ from Lake\n{report}",
         goldens.len()
     );
+}
+
+/// Two packages need different commits. Lake takes the first one.
+const FIRST_WINS: &str = "conflict of commits";
+/// Lake only gives a warning about the toolchains.
+const LAKE_WARNS: &str = "conflict of toolchains";
+/// The root requires a package two times, and Lake writes it two times.
+const TWO_TIMES: &str = "duplicate";
+/// The rules of the Lake before v4.37: the root does not always win with
+/// `--keep-toolchain`, the default branch depends on the clone on the
+/// disk, and an unknown name to update is not an error.
+const OLD_RULES: &str = "old rules";
+/// Both fail, but the text is not the same.
+const BOTH_FAIL: &str = "text of the error";
+
+/// The runs where the solver does not do what Lake does, and why.
+const SOLVER_DIFFERS: &[(&str, &str)] = &[
+    ("/diamond.json", FIRST_WINS),
+    ("/diamond-swapped.json", FIRST_WINS),
+    ("/toolchain-clash.json", LAKE_WARNS),
+    ("/fixed-older.json", LAKE_WARNS),
+    ("/duplicate.json", TWO_TIMES),
+    ("v4.37.1/duplicate-keep.json", TWO_TIMES),
+    ("v4.38.0-rc2/duplicate-keep.json", TWO_TIMES),
+    ("v4.32.0/override-keep.json", OLD_RULES),
+    ("v4.32.0/defaultbranch-main-only.json", OLD_RULES),
+    ("v4.32.0/selective-unknown.json", OLD_RULES),
+    ("v4.37.1/copy.json", BOTH_FAIL),
+    ("v4.38.0-rc2/copy.json", BOTH_FAIL),
+];
+
+/// The solver gives the manifest, the toolchain or the error of Lake, but
+/// for the documented differences.
+#[test]
+fn the_solver_agrees_with_lake() {
+    let mut report = String::new();
+    for golden in &goldens() {
+        let (epoch, input) = (epoch(golden), input(golden));
+        let mut source = source(golden, &input);
+        let lake = resolve(&input, epoch, &mut source, &mut Vec::new());
+        let ours = solve(&input, epoch, Options::default(), &mut source);
+        let (lake, ours) = match (lake, ours) {
+            (Ok(Outcome::Done(lake)), Ok(ours)) => (lake.text, ours.text),
+            (Ok(Outcome::Restart { toolchain, .. }), Ok(ours)) => {
+                let ours = ours.toolchain.map(|tc| tc.to_string());
+                (toolchain.to_string(), ours.unwrap_or_default())
+            }
+            (Ok(_), Err(e)) => ("a result".to_owned(), e.to_string()),
+            (Err(e), Ok(_)) => (e.to_string(), "a result".to_owned()),
+            (Err(lake), Err(ours)) => (lake.to_string(), ours.to_string()),
+        };
+        let path = golden.path.to_string_lossy().replace('\\', "/");
+        let known = SOLVER_DIFFERS.iter().any(|(end, _)| path.ends_with(end));
+        if (lake != ours) != known {
+            let _ = writeln!(report, "== {path}\n--- ours\n{ours}\n--- Lake\n{lake}");
+        }
+    }
+    assert!(report.is_empty(), "{report}");
 }
 
 /// Run `lake update` a second time on the workspace that a golden run
@@ -702,4 +772,99 @@ fn toml_names() {
         legal_or_simple_name("my-pkg").to_string_unescaped(),
         "my-pkg"
     );
+}
+
+/// The commit hash and the URL of a package in [`solve_versions`].
+fn sha(n: u32) -> String {
+    format!("{n:040x}")
+}
+
+fn url(name: &str) -> String {
+    format!("https://example.com/{name}")
+}
+
+/// Solve a project that requires a version of `a`. Each version of `a`,
+/// newest first, has the packages and the commits of its manifest.
+/// Commit 1 of `l` needs commit 1 of `m`. `m` has the commits 1 and 2, and
+/// commit 9 is not there. The result has the chosen packages.
+fn solve_versions(versions: &[&[(&str, u32)]]) -> Result<Vec<(String, String)>, String> {
+    let package = |needs: &[(&str, u32)]| {
+        let entries: Vec<Value> = needs
+            .iter()
+            .map(|(name, commit)| {
+                json!({
+                    "type": "git", "url": url(name), "rev": sha(*commit),
+                    "inputRev": sha(*commit), "subDir": null, "name": name, "scope": "",
+                    "inherited": false, "configFile": "lakefile.lean",
+                    "manifestFile": "lake-manifest.json",
+                })
+            })
+            .collect();
+        let manifest = json!({
+            "version": "1.1.0", "name": "p", "lakeDir": ".lake",
+            "packagesDir": ".lake/packages", "packages": entries,
+        });
+        json!({ "lakefile.lean": "", "lake-manifest.json": manifest.to_string() })
+    };
+    let (mut commits, mut list) = (serde_json::Map::new(), Vec::new());
+    for (n, needs) in (1..).zip(versions.iter().rev()) {
+        commits.insert(sha(n), package(needs));
+        list.push(json!({
+            "version": format!("1.{n}.0"), "revision": sha(n), "date": format!("202{n}-01-01"),
+        }));
+    }
+    let golden = Golden {
+        path: PathBuf::new(),
+        data: json!({
+            "lake": "4.38.0-rc2",
+            "root": { "files": { "lakefile.toml":
+                "name = \"root\"\n[[require]]\nname = \"a\"\nscope = \"t\"\nversion = \"^1.0\"\n"
+            } },
+            "repos": {
+                url("a"): { "refs": [], "commits": commits },
+                url("l"): { "refs": [], "commits": { sha(1): package(&[("m", 1)]) } },
+                url("m"): { "refs": [], "commits": { sha(1): package(&[]), sha(2): package(&[]) } },
+            },
+            "reservoir": {
+                "t/a": { "data":
+                    { "name": "a", "fullName": "t/a", "sources": [{ "gitUrl": url("a") }] } },
+                "t/a/versions": { "data": list },
+            },
+        }),
+    };
+    let input = input(&golden);
+    let options = Options::default();
+    let solution = solve(
+        &input,
+        epoch(&golden),
+        options,
+        &mut source(&golden, &input),
+    );
+    let picks = solution.map_err(|e| e.to_string())?.manifest.packages;
+    let commit = |e: PackageEntry| match e.source {
+        zan_manifest::Source::Git { rev, .. } => (e.name.to_string(), rev),
+        zan_manifest::Source::Path { dir, .. } => (e.name.to_string(), dir),
+    };
+    Ok(picks.into_iter().map(commit).collect())
+}
+
+/// A version that the solver does not choose has no effect on the commits
+/// of the other packages. The first case is from a random problem (seed
+/// 3904 of the comparison with a brute-force search).
+#[test]
+fn a_version_that_is_not_chosen_does_not_count() {
+    let expect = |a| {
+        Ok(vec![
+            ("a".to_owned(), sha(a)),
+            ("l".to_owned(), sha(1)),
+            ("m".to_owned(), sha(1)),
+        ])
+    };
+    // The older version needs a commit that is not there.
+    assert_eq!(solve_versions(&[&[("l", 1)], &[("m", 9)]]), expect(2));
+    // The same for the newer version, so the solver must read both.
+    assert_eq!(solve_versions(&[&[("m", 9)], &[("l", 1)]]), expect(1));
+    // Lake takes `m` from `l`, not from the version that does not fit.
+    let newer: &[_] = &[("l", 9), ("m", 2)];
+    assert_eq!(solve_versions(&[newer, &[("l", 1)]]), expect(1));
 }

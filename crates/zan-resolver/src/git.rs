@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::Error;
-use crate::source::{Refs, Source};
+use crate::source::{Ref, Refs, Source};
 
 /// The branch that Lake uses when a `require` has no revision (from Lean
 /// v4.35), and when it updates a clone that already exists (before).
@@ -70,12 +70,17 @@ pub(crate) fn fetch_revision(source: &mut dyn Source, c: &Checkout<'_>) -> Resul
         };
     }
     let refs = source.refs(c.url).map_err(|e| failed(Some(e)))?;
-    for rule in RULES {
-        if let Some(found) = refs.get(&rule.replace("%s", rev)) {
-            return Ok(found.commit().to_owned());
-        }
+    match find_ref(&refs, rev) {
+        Some(found) => Ok(found.commit().to_owned()),
+        None => Err(failed(None)),
     }
-    Err(failed(None))
+}
+
+/// The ref of a remote that a short name means.
+pub(crate) fn find_ref<'a>(refs: &'a Refs, rev: &str) -> Option<&'a Ref> {
+    RULES
+        .iter()
+        .find_map(|rule| refs.get(&rule.replace("%s", rev)))
 }
 
 /// The commit that a clone and `git rev-parse` give, as Lake does before
@@ -202,7 +207,7 @@ impl LocalRefs<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source::{Location, Ref, SourceError};
+    use crate::source::{Location, SourceError};
     use crate::{ConfigLang, Require};
 
     struct Remote(Refs);
