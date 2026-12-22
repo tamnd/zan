@@ -150,7 +150,7 @@ impl Store {
     ) -> Result<Vec<(ObjectId, u64, Outcome)>, Error> {
         let each = !cfg!(target_os = "linux");
         let prepared = parallel(jobs, |job| self.prepare_file(job, each))?;
-        if !each && prepared.iter().any(|p| p.ready) {
+        if !each && !crate::store::no_sync() && prepared.iter().any(|p| p.ready) {
             zan_fs::sync_filesystem(dir)?;
         }
         let work: Vec<(&FileJob, Prepared)> = jobs.iter().zip(prepared).collect();

@@ -462,16 +462,21 @@ impl Store {
         dest: &Path,
         tree: Option<&Tree>,
     ) -> Result<(), Error> {
-        self.flush()?;
+        let sync = !no_sync();
+        if sync {
+            self.flush()?;
+        }
         let path = staging.path().to_path_buf();
-        sync_tree(&path)?;
+        if sync {
+            sync_tree(&path)?;
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
         }
         let lock = match tree {
             Some(tree) => {
                 let lock = self.keep_lock()?;
-                if self.renew(tree, &path)? {
+                if self.renew(tree, &path)? && sync {
                     self.flush()?;
                 }
                 lock
@@ -486,7 +491,7 @@ impl Store {
         match renamed {
             Ok(()) => {
                 staging.keep();
-                if let Some(parent) = dest.parent() {
+                if let Some(parent) = dest.parent().filter(|_| sync) {
                     zan_fs::sync_dir(parent)?;
                 }
                 Ok(())
@@ -696,6 +701,13 @@ pub(crate) fn remove_file(path: &Path) -> Result<(), Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io("remove", path)(e)),
     }
+}
+
+/// EXPERIMENT: `ZAN_NO_SYNC=1` skips the syncfs and the directory syncs of
+/// a toolchain install.
+pub(crate) fn no_sync() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("ZAN_NO_SYNC").is_some_and(|v| v == "1"))
 }
 
 /// Sync each directory under `root`, and `root`.
