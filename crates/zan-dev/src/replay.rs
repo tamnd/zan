@@ -9,11 +9,18 @@
 //! byte for byte.
 //!
 //! Between the requests it changes the project at random: it touches a
-//! file, edits the body or the imports of a file, changes an option in the
-//! lakefile, changes the manifest, and changes the toolchain if `--toolchain`
-//! names a second one. A memo that gives an old answer after one of these
-//! changes gives a difference. The seed of the random order is printed, so
-//! that a run can be done again.
+//! file with no change of its bytes, edits the body or the imports of a
+//! file, removes a file, edits the lakefile with no change of its options,
+//! changes an option in the lakefile, changes the manifest, builds a module
+//! again with Lake so that its `.olean` is new, and changes the toolchain if
+//! `--toolchain` names a second one. Each change is undone by the next
+//! change of the same kind. A memo that gives an old answer after one of
+//! these changes gives a difference. The seed of the random order is
+//! printed, so that a run can be done again.
+//!
+//! With `--check-changes`, the replay fails if it made fewer than one change
+//! for each 10 requests, or if a kind of change that is possible in the
+//! project did not happen.
 //!
 //! With `--edit-during N`, about one request in N also changes the project
 //! while the proxy runs: an import or a body edit of a source, 100 to 1000
@@ -37,7 +44,7 @@ use std::error::Error;
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -94,7 +101,14 @@ const LEAN_OPTIONS: [&str; 3] = [
     "synthInstance.maxHeartbeats = 40000",
 ];
 
-const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--toolchain NAME] [--file FILE]... [--out FILE]";
+const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--check-changes] [--toolchain NAME] [--file FILE]... [--out FILE]";
+
+/// The comment that a lakefile edit with no change of the options adds.
+const LAKEFILE_COMMENT_TOML: &str = "\n# zan-dev replay-setup-file: lakefile edit\n";
+const LAKEFILE_COMMENT_LEAN: &str = "\n-- zan-dev replay-setup-file: lakefile edit\n";
+
+/// With `--check-changes`, at least one change for each this many requests.
+const REQUESTS_PER_CHANGE: usize = 10;
 
 #[derive(Debug)]
 struct Options {
@@ -106,6 +120,8 @@ struct Options {
     /// About one request in this many has an edit while the proxy runs.
     /// 0 for none.
     edit_during: usize,
+    /// Fail if there were too few changes, or a possible kind is missing.
+    check_changes: bool,
     toolchain: Option<String>,
     files: Vec<PathBuf>,
     out: Option<PathBuf>,
@@ -123,6 +139,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             .map_or(1, |d| d.as_nanos().try_into().unwrap_or(u64::MAX)),
         edit_every: 25,
         edit_during: 0,
+        check_changes: false,
         toolchain: None,
         files: Vec::new(),
         out: None,
@@ -137,6 +154,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--seed" => options.seed = value()?.parse()?,
             "--edit-every" => options.edit_every = value()?.parse::<usize>()?.max(1),
             "--edit-during" => options.edit_during = value()?.parse()?,
+            "--check-changes" => options.check_changes = true,
             "--toolchain" => options.toolchain = Some(value()?.clone()),
             "--file" => options.files.push(PathBuf::from(value()?)),
             "--out" => options.out = Some(PathBuf::from(value()?)),
@@ -161,22 +179,39 @@ struct Request {
 /// A change to the project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Event {
+    /// A new mtime of a source, with the same bytes.
     Touch,
+    /// An edit of the body of a source, which other sources can import.
     Body,
+    /// A new import in a source, or the removal of the import that the
+    /// replay added.
     Import,
+    /// The removal of a source, or its return.
+    Remove,
+    /// A comment in the lakefile, so that its options do not change.
     Lakefile,
+    /// A Lean option in `lakefile.toml`.
+    Options,
+    /// A change of `lake-manifest.json`.
     Manifest,
+    /// The other toolchain in `lean-toolchain`, or the first one again.
     Toolchain,
+    /// `lake build` of a module after zan-dev removed its trace, so that
+    /// Lake writes its `.olean` again.
+    Rebuild,
 }
 
 impl Event {
-    const ALL: [Event; 6] = [
+    const ALL: [Event; 9] = [
         Event::Touch,
         Event::Body,
         Event::Import,
+        Event::Remove,
         Event::Lakefile,
+        Event::Options,
         Event::Manifest,
         Event::Toolchain,
+        Event::Rebuild,
     ];
 
     fn name(self) -> &'static str {
@@ -184,9 +219,12 @@ impl Event {
             Event::Touch => "touch",
             Event::Body => "body",
             Event::Import => "import",
+            Event::Remove => "remove",
             Event::Lakefile => "lakefile",
+            Event::Options => "options",
             Event::Manifest => "manifest",
             Event::Toolchain => "toolchain",
+            Event::Rebuild => "rebuild",
         }
     }
 }
@@ -234,6 +272,15 @@ struct Project {
     /// Other files that the replay changed, with their original contents.
     others: BTreeMap<PathBuf, Vec<u8>>,
     lakefile: PathBuf,
+    /// The lakefile has the comment of [`Event::Lakefile`].
+    lakefile_comment: bool,
+    /// The lakefile has the option of [`Event::Options`].
+    lakefile_option: bool,
+    /// The source that [`Event::Remove`] removed.
+    removed: Option<String>,
+    /// The number of touches and builds: they change the files, but not
+    /// their bytes.
+    generation: u64,
     toolchain: String,
     alternative: Option<String>,
 }
@@ -241,7 +288,8 @@ struct Project {
 impl Drop for Project {
     fn drop(&mut self) {
         for (module, source) in &self.sources {
-            if source.import.is_some() || source.body != 0 {
+            if source.import.is_some() || source.body != 0 || self.removed.as_ref() == Some(module)
+            {
                 let _ = fs::write(self.root.join(&self.files[module]), &source.original);
             }
         }
@@ -305,6 +353,10 @@ impl Project {
             modules,
             others: BTreeMap::new(),
             lakefile,
+            lakefile_comment: false,
+            lakefile_option: false,
+            removed: None,
+            generation: 0,
             toolchain,
             alternative,
         })
@@ -363,6 +415,28 @@ impl Project {
         false
     }
 
+    /// The kinds of change that are possible in this project.
+    fn possible(&self) -> Vec<Event> {
+        Event::ALL
+            .into_iter()
+            .filter(|event| match event {
+                Event::Toolchain => self.alternative.is_some(),
+                Event::Options => self.lakefile.extension().is_some_and(|e| e == "toml"),
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// The text of the source of `file` as the editor has it: from the
+    /// disk, or from the replay if it removed the file.
+    fn text_of(&self, file: &Path) -> Result<String> {
+        let module = module_name(file);
+        if self.removed.as_ref() == Some(&module) {
+            return Ok(self.sources[&module].text());
+        }
+        Ok(fs::read_to_string(self.root.join(file))?)
+    }
+
     /// A hash of all the files that the replay changes, as they are now.
     fn state(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -370,6 +444,8 @@ impl Project {
             source.import.hash(&mut hasher);
             source.body.hash(&mut hasher);
         }
+        self.removed.hash(&mut hasher);
+        self.generation.hash(&mut hasher);
         for path in [
             self.lakefile.clone(),
             self.root.join("lake-manifest.json"),
@@ -412,8 +488,16 @@ impl Project {
     /// Make the change `event`. Return a description, or `None` if the
     /// change is not possible now.
     fn change(&mut self, event: Event, rng: &mut Rng) -> Result<Option<String>> {
-        let names: Vec<String> = self.sources.keys().cloned().collect();
-        let module = names[rng.below(names.len())].clone();
+        // A removed source comes back only with the next removal.
+        let names: Vec<String> = self
+            .sources
+            .keys()
+            .filter(|name| self.removed.as_ref() != Some(*name))
+            .cloned()
+            .collect();
+        let Some(module) = names.get(rng.below(names.len())).cloned() else {
+            return Ok(None);
+        };
         let path = self.root.join(&self.files[&module]);
         Ok(Some(match event {
             Event::Touch => {
@@ -421,8 +505,20 @@ impl Project {
                     .write(true)
                     .open(&path)?
                     .set_modified(SystemTime::now())?;
+                self.generation += 1;
                 format!("touch {}", self.files[&module].display())
             }
+            Event::Remove => {
+                if let Some(removed) = self.removed.take() {
+                    self.write_source(&removed)?;
+                    format!("restore {}", self.files[&removed].display())
+                } else {
+                    fs::remove_file(&path)?;
+                    self.removed = Some(module.clone());
+                    format!("remove {}", self.files[&module].display())
+                }
+            }
+            Event::Rebuild => return Ok(None),
             Event::Body => {
                 let source = self.sources.get_mut(&module).ok_or("no source")?;
                 source.body = (source.body + 1 + rng.below(BODIES.len() - 1)) % BODIES.len();
@@ -456,19 +552,11 @@ impl Project {
                 self.write_source(&module)?;
                 text
             }
-            Event::Lakefile => {
-                let lakefile = self.lakefile.clone();
-                let (original, now) = self.other(&lakefile)?;
-                let next = if now == original {
-                    edit_lakefile(&lakefile, &original)
-                } else {
-                    original
+            Event::Lakefile | Event::Options => {
+                let Some(text) = self.change_lakefile(event)? else {
+                    return Ok(None);
                 };
-                self.write_other(&lakefile, &next)?;
-                format!(
-                    "lakefile {}",
-                    u8::from(fs::read(&lakefile)? != self.others[&lakefile])
-                )
+                text
             }
             Event::Manifest => {
                 let manifest = self.root.join("lake-manifest.json");
@@ -503,11 +591,84 @@ impl Project {
     }
 }
 
-/// The lakefile `bytes` with one more Lean option.
+impl Project {
+    /// Add or remove the comment ([`Event::Lakefile`]) or the option
+    /// ([`Event::Options`]) of the lakefile. `None` for an option in a
+    /// `lakefile.lean`.
+    fn change_lakefile(&mut self, event: Event) -> Result<Option<String>> {
+        let is_toml = self.lakefile.extension().is_some_and(|e| e == "toml");
+        if event == Event::Options && !is_toml {
+            return Ok(None);
+        }
+        let lakefile = self.lakefile.clone();
+        let (original, _) = self.other(&lakefile)?;
+        let on = if event == Event::Options {
+            self.lakefile_option = !self.lakefile_option;
+            self.lakefile_option
+        } else {
+            self.lakefile_comment = !self.lakefile_comment;
+            self.lakefile_comment
+        };
+        let mut next = if self.lakefile_option {
+            edit_lakefile(&lakefile, &original)
+        } else {
+            original
+        };
+        if self.lakefile_comment {
+            let comment = if is_toml {
+                LAKEFILE_COMMENT_TOML
+            } else {
+                LAKEFILE_COMMENT_LEAN
+            };
+            next.extend_from_slice(comment.as_bytes());
+        }
+        self.write_other(&lakefile, &next)?;
+        Ok(Some(format!("{} {}", event.name(), u8::from(on))))
+    }
+
+    /// Build a module of the project again with `lake`, the Lake of the
+    /// toolchain now. zan-dev removes the trace of the module first, so
+    /// that Lake compiles it and writes its artifacts again. The build can
+    /// fail, for example for a module that does not compile.
+    fn rebuild(&mut self, lake: &Path, rng: &mut Rng) -> Result<Option<String>> {
+        let names: Vec<String> = self
+            .sources
+            .keys()
+            .filter(|name| self.removed.as_ref() != Some(*name))
+            .cloned()
+            .collect();
+        let Some(module) = names.get(rng.below(names.len())).cloned() else {
+            return Ok(None);
+        };
+        let trace = self
+            .root
+            .join(".lake/build/lib/lean")
+            .join(self.files[&module].with_extension("trace"));
+        let _ = fs::remove_file(&trace);
+        let status = Command::new(lake)
+            .arg("build")
+            .arg(&module)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        self.generation += 1;
+        Ok(Some(format!(
+            "rebuild {module} (exit {})",
+            status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |code| code.to_string())
+        )))
+    }
+}
+
+/// The lakefile `bytes` with one more Lean option. A `lakefile.lean` gets a
+/// comment.
 fn edit_lakefile(path: &Path, bytes: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(bytes).into_owned();
     if path.extension().is_some_and(|e| e == "lean") {
-        return format!("{text}\n-- zan-dev replay-setup-file: lakefile edit\n").into_bytes();
+        return format!("{text}{LAKEFILE_COMMENT_LEAN}").into_bytes();
     }
     let option = LEAN_OPTIONS
         .iter()
@@ -1002,15 +1163,38 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         fs::write(out, serde_json::to_string_pretty(&report)? + "\n")?;
         println!("wrote {}", out.display());
     }
-    if tally.differences.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
+    if !tally.differences.is_empty() {
+        return Err(format!(
             "the proxy and Lake gave {} different answers",
             tally.differences.len()
         )
-        .into())
+        .into());
     }
+    if options.check_changes {
+        check_changes(&tally.events, options.requests)?;
+    }
+    Ok(())
+}
+
+/// With `--check-changes`: at least one change for each
+/// [`REQUESTS_PER_CHANGE`] requests, and each kind in `events` at least once.
+fn check_changes(events: &BTreeMap<&'static str, usize>, requests: usize) -> Result<()> {
+    let missing: Vec<&str> = events
+        .iter()
+        .filter(|&(_, &n)| n == 0)
+        .map(|(name, _)| *name)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("no change of the kinds {}", missing.join(", ")).into());
+    }
+    let changes: usize = events.values().sum();
+    if changes * REQUESTS_PER_CHANGE < requests {
+        return Err(format!(
+            "{changes} changes in {requests} requests: fewer than one for each {REQUESTS_PER_CHANGE}"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn replay(
@@ -1025,13 +1209,28 @@ fn replay(
     let mut warned = false;
     let mut asked: HashMap<usize, usize> = HashMap::new();
     let mut epoch = 0usize;
+    let possible = project.possible();
+    for event in &possible {
+        tally.events.insert(event.name(), 0);
+    }
     for step in 0..options.requests {
         if rng.below(options.edit_every) == 0 {
-            let event = Event::ALL[rng.below(Event::ALL.len())];
-            if let Some(text) = project.change(event, rng)? {
-                *tally.events.entry(event.name()).or_default() += 1;
-                tally.history.push(format!("{step}: {text}"));
-                epoch += 1;
+            // A kind that is not possible now, such as the other toolchain
+            // for a file that needs a dependency, gives another try.
+            for _ in 0..10 {
+                let event = possible[rng.below(possible.len())];
+                let text = if event == Event::Rebuild {
+                    let lake = runner.real_lake()?;
+                    project.rebuild(&lake, rng)?
+                } else {
+                    project.change(event, rng)?
+                };
+                if let Some(text) = text {
+                    *tally.events.entry(event.name()).or_default() += 1;
+                    tally.history.push(format!("{step}: {text}"));
+                    epoch += 1;
+                    break;
+                }
             }
         }
         let alternative = project.on_alternative()?;
@@ -1045,7 +1244,7 @@ fn replay(
             continue;
         };
         let request = &requests[index];
-        let text = fs::read_to_string(project.root.join(&request.file))?;
+        let text = project.text_of(&request.file)?;
         let header = parse_header(&text).to_json_line();
         let mut hasher = DefaultHasher::new();
         header.hash(&mut hasher);
@@ -1350,6 +1549,137 @@ mod tests {
                 .unwrap()
                 .ends_with("[leanOptions]\nmaxHeartbeats = 400000\n")
         );
+    }
+
+    /// A project with `lakefile.toml` and the sources `A` and `B`, which
+    /// imports `A`.
+    fn small_project() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::write(root.join("lakefile.toml"), "name = \"p\"\n").unwrap();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.37.0\n").unwrap();
+        fs::write(root.join("A.lean"), "def a := 1\n").unwrap();
+        fs::write(root.join("B.lean"), "import A\ndef b := a\n").unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn each_kind_of_change_is_undone_by_the_next() {
+        let (_dir, root) = small_project();
+        let lakefile = root.join("lakefile.toml");
+        let read = |path: &Path| fs::read_to_string(path).unwrap();
+        let original = read(&lakefile);
+        let mut rng = Rng(3);
+        {
+            let mut project = Project::open(&root, &[], None).unwrap();
+            assert_eq!(
+                project.possible(),
+                Event::ALL
+                    .into_iter()
+                    .filter(|event| *event != Event::Toolchain)
+                    .collect::<Vec<_>>()
+            );
+            let state = project.state();
+
+            // The option and the comment of the lakefile are apart.
+            project.change(Event::Options, &mut rng).unwrap().unwrap();
+            assert!(read(&lakefile).contains("maxHeartbeats = 400000"));
+            project.change(Event::Lakefile, &mut rng).unwrap().unwrap();
+            assert!(read(&lakefile).contains("maxHeartbeats = 400000"));
+            assert!(read(&lakefile).ends_with(LAKEFILE_COMMENT_TOML));
+            project.change(Event::Options, &mut rng).unwrap().unwrap();
+            assert_eq!(
+                read(&lakefile),
+                format!("{original}{LAKEFILE_COMMENT_TOML}")
+            );
+            project.change(Event::Lakefile, &mut rng).unwrap().unwrap();
+            assert_eq!(read(&lakefile), original);
+            assert_eq!(project.state(), state);
+
+            // A removed source keeps its text for the requests, and no
+            // other change brings it back.
+            let text = project.change(Event::Remove, &mut rng).unwrap().unwrap();
+            let file = PathBuf::from(text.strip_prefix("remove ").unwrap());
+            assert!(!root.join(&file).exists());
+            assert_eq!(
+                project.text_of(&file).unwrap(),
+                project.sources[&module_name(&file)].original
+            );
+            assert_ne!(project.state(), state);
+            for _ in 0..20 {
+                project.change(Event::Body, &mut rng).unwrap().unwrap();
+                project.change(Event::Touch, &mut rng).unwrap().unwrap();
+            }
+            assert!(!root.join(&file).exists());
+            let text = project.change(Event::Remove, &mut rng).unwrap().unwrap();
+            assert_eq!(text, format!("restore {}", file.display()));
+            assert!(root.join(&file).exists());
+
+            // A touch changes the state, so the replay asks Lake again.
+            let before = project.state();
+            project.change(Event::Touch, &mut rng).unwrap().unwrap();
+            assert_ne!(project.state(), before);
+
+            project.change(Event::Remove, &mut rng).unwrap().unwrap();
+            project.change(Event::Options, &mut rng).unwrap().unwrap();
+        }
+        // The drop puts all files back.
+        assert_eq!(read(&lakefile), original);
+        assert_eq!(read(&root.join("A.lean")), "def a := 1\n");
+        assert_eq!(read(&root.join("B.lean")), "import A\ndef b := a\n");
+    }
+
+    #[test]
+    fn a_lean_lakefile_has_no_option_change() {
+        let (_dir, root) = small_project();
+        fs::remove_file(root.join("lakefile.toml")).unwrap();
+        fs::write(root.join("lakefile.lean"), "import Lake\n").unwrap();
+        let mut project = Project::open(&root, &[], Some("other".to_owned())).unwrap();
+        assert!(!project.possible().contains(&Event::Options));
+        assert!(project.possible().contains(&Event::Toolchain));
+        let mut rng = Rng(1);
+        assert_eq!(project.change(Event::Options, &mut rng).unwrap(), None);
+        project.change(Event::Lakefile, &mut rng).unwrap().unwrap();
+        assert!(
+            fs::read_to_string(root.join("lakefile.lean"))
+                .unwrap()
+                .ends_with(LAKEFILE_COMMENT_LEAN)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rebuild_removes_the_trace_and_runs_lake_build() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, root) = small_project();
+        let lib = root.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("A.trace"), "{}").unwrap();
+        fs::write(lib.join("B.trace"), "{}").unwrap();
+        let lake = root.join("fake-lake");
+        fs::write(&lake, "#!/bin/sh\necho \"$@\" >> lake.log\nexit 1\n").unwrap();
+        fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut project = Project::open(&root, &[], None).unwrap();
+        let state = project.state();
+        let text = project.rebuild(&lake, &mut Rng(5)).unwrap().unwrap();
+        let module = text.split(' ').nth(1).unwrap();
+        assert!(text.ends_with("(exit 1)"), "{text}");
+        assert!(!lib.join(format!("{module}.trace")).exists());
+        assert_eq!(
+            fs::read_to_string(root.join("lake.log")).unwrap(),
+            format!("build {module}\n")
+        );
+        assert_ne!(project.state(), state);
+    }
+
+    #[test]
+    fn too_few_changes_fail_the_check() {
+        let mut events = BTreeMap::from([("touch", 5), ("body", 5)]);
+        assert!(check_changes(&events, 100).is_ok());
+        assert!(check_changes(&events, 101).is_err());
+        events.insert("remove", 0);
+        let error = check_changes(&events, 10).unwrap_err().to_string();
+        assert_eq!(error, "no change of the kinds remove");
     }
 
     #[test]
