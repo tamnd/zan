@@ -231,10 +231,12 @@ impl Store {
     ///   grace period. The status time changes when the object is published
     ///   and when it gets a new hard link. Other objects go.
     /// - A tree stays if it is a root or if it is young.
-    /// - An entry of `tmp/` goes if nobody touched it for `tmp_age`. A
-    ///   trash entry always goes, and its hard links do not keep an object.
-    ///   A trash entry that appears during the prune stays for the next
-    ///   prune.
+    /// - An entry of `tmp/` goes if nobody touched it for `tmp_age`. The
+    ///   hard links of a trash entry do not keep an object. A trash entry
+    ///   goes, but the links of young objects in it stay until the objects
+    ///   get old, so that their delete does not make the objects young
+    ///   again. A trash entry that appears during the prune stays for the
+    ///   next prune.
     /// - An old version of a bucket goes, for example `objects-v0`. A newer
     ///   or unknown bucket stays, because a newer zan can use the store.
     ///
@@ -258,17 +260,20 @@ impl Store {
         let mut young = Young {
             cutoff,
             files: Vec::new(),
+            restarted: HashSet::new(),
         };
 
-        // The hard links that go away with this prune.
+        // The hard links that go away with this prune, and the inodes in
+        // each trash entry and each released directory.
         let mut released = Released::default();
         let trash: Vec<PathBuf> = entries(self.tmp())?
             .into_iter()
             .filter(|(_, name)| name.starts_with(TRASH))
             .map(|(path, _)| path)
             .collect();
+        let mut held = Vec::new();
         for path in trash.iter().chain(&options.released) {
-            released.scan(path)?;
+            held.push(released.scan(path)?);
         }
 
         // Trees. A young tree is in use by a running command, so its objects
@@ -338,18 +343,9 @@ impl Store {
 
         self.prune_trees(dead_trees, options, &mut young, &mut pruned)?;
 
-        pruned.released_bytes = released.bytes();
-        for path in &trash {
-            if !options.dry_run {
-                match remove_tree(path) {
-                    Ok(()) => {}
-                    // The next prune removes the rest.
-                    Err(e) if busy_in_trash(&e) => continue,
-                    Err(e) => return Err(Error::io("remove", path)(e)),
-                }
-            }
-            pruned.tmp += 1;
-        }
+        let kept = Self::prune_trash(&trash, &held, options, &mut young, &mut pruned)?;
+        pruned.released_bytes = released.bytes().saturating_sub(kept);
+        pruned.young_bytes += kept;
         self.prune_tmp(options, &mut pruned)?;
         self.prune_buckets(options, &mut pruned)?;
         pruned.buckets.sort();
@@ -388,6 +384,64 @@ impl Store {
         Ok(())
     }
 
+    /// Remove the trash entries, but keep the hard links of young objects.
+    ///
+    /// The delete of a hard link sets the status time of its object to now.
+    /// If prune deleted the link of a young object in the trash, the object
+    /// would stay young for one more grace period, and the next prune would
+    /// keep it again. So a trash entry with such links stays, with only these
+    /// links and their directories in it. A later prune frees the objects
+    /// when they get old, and then removes the entry. An entry that is older
+    /// than `tmp_age` goes in any case, so no entry stays for ever.
+    ///
+    /// `held` has the inodes of each trash entry and then of each released
+    /// directory. A dry run counts a released directory as a new trash
+    /// entry, because a real run moves it into the trash first. The result
+    /// is the disk bytes of the directories that stay.
+    fn prune_trash(
+        trash: &[PathBuf],
+        held: &[HashSet<(u64, u64)>],
+        options: &PruneOptions,
+        young: &mut Young,
+        pruned: &mut Pruned,
+    ) -> Result<u64, Error> {
+        let links = young.links();
+        let tmp_cutoff = options
+            .now
+            .checked_sub(options.tmp_age)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut kept = 0;
+        for (i, (path, inodes)) in trash.iter().chain(&options.released).zip(held).enumerate() {
+            let in_trash = i < trash.len();
+            let holds = !inodes.is_disjoint(&links);
+            let old = in_trash && trash_stat(path)?.is_none_or(|meta| touched(&meta) <= tmp_cutoff);
+            if holds && !old {
+                match thin(path, &links, options.dry_run || !in_trash) {
+                    Ok(bytes) => kept += bytes.unwrap_or(0),
+                    // The next prune removes the rest.
+                    Err(Error::Io { source, .. }) if busy_in_trash(&source) => {}
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
+            if !in_trash {
+                continue;
+            }
+            // The delete makes these objects young again.
+            young.restarted.extend(inodes.intersection(&links));
+            if !options.dry_run {
+                match remove_tree(path) {
+                    Ok(()) => {}
+                    // The next prune removes the rest.
+                    Err(e) if busy_in_trash(&e) => continue,
+                    Err(e) => return Err(Error::io("remove", path)(e)),
+                }
+            }
+            pruned.tmp += 1;
+        }
+        Ok(kept)
+    }
+
     /// Remove the old entries of `tmp/` that are not trash.
     fn prune_tmp(&self, options: &PruneOptions, pruned: &mut Pruned) -> Result<(), Error> {
         let tmp_cutoff = options
@@ -419,7 +473,8 @@ impl Store {
     /// the trash until the next prune. A delete of such a file would make
     /// its object young (see [`Store::prune`]), and the prune would keep the
     /// object for the grace period. The prune counts the hard links in the
-    /// trash as gone, frees the objects, and deletes the trash.
+    /// trash as gone, frees the objects, and deletes the trash. It keeps the
+    /// links of the young objects until these objects get old.
     ///
     /// If no file has another hard link, the trash entry goes at once. The
     /// result is the disk bytes that zan freed now, or `None` if `path`
@@ -587,8 +642,10 @@ struct Released {
 impl Released {
     /// Count the entries under `path`. Symlinks are not followed. On
     /// Windows an entry that another process deleted but still has open
-    /// counts as gone (see [`busy_in_trash`]).
-    fn scan(&mut self, path: &Path) -> Result<(), Error> {
+    /// counts as gone (see [`busy_in_trash`]). The result is the inodes of
+    /// the files under `path` that have more than one link.
+    fn scan(&mut self, path: &Path) -> Result<HashSet<(u64, u64)>, Error> {
+        let mut here = HashSet::new();
         let mut stack = vec![path.to_path_buf()];
         while let Some(path) = stack.pop() {
             let Some(meta) = trash_stat(&path)? else {
@@ -606,11 +663,12 @@ impl Released {
                             .entry(key)
                             .or_insert((0, links(&meta), disk_bytes(&meta)));
                     entry.0 += 1;
+                    here.insert(key);
                 }
                 _ => self.own_bytes += disk_bytes(&meta),
             }
         }
-        Ok(())
+        Ok(here)
     }
 
     /// The links of a file that are in these directories.
@@ -689,6 +747,8 @@ struct Young {
     /// The young files. A file with a hard link in the trash or in the
     /// released directories has its inode here.
     files: Vec<(PathBuf, Option<(u64, u64)>)>,
+    /// The young files whose hard link in the trash the prune deletes.
+    restarted: HashSet<(u64, u64)>,
 }
 
 impl Young {
@@ -698,19 +758,25 @@ impl Young {
         self.files.push((path.to_path_buf(), link));
     }
 
+    /// The inodes of the young files that have a hard link in the trash or
+    /// in the released directories.
+    fn links(&self) -> HashSet<(u64, u64)> {
+        self.files.iter().filter_map(|(_, link)| *link).collect()
+    }
+
     /// Count the disk bytes of the young files and find the time when the
     /// last one gets old.
     ///
     /// Call this after the last delete of the prune. The delete of a hard
     /// link sets the status time of the file to now, so the file is young
-    /// again. A dry run deletes nothing, so for a file with a hard link in
-    /// the trash it uses `now`: a real prune deletes that link.
+    /// again. A dry run deletes nothing, so for a file whose link in the
+    /// trash a real prune deletes, it uses `now`.
     fn measure(&self, options: &PruneOptions, pruned: &mut Pruned) -> Result<(), Error> {
         for (path, link) in &self.files {
             let Some(meta) = stat(path)? else { continue };
             pruned.young_bytes += disk_bytes(&meta);
             let mut since = changed(&meta);
-            if options.dry_run && link.is_some() {
+            if options.dry_run && link.is_some_and(|key| self.restarted.contains(&key)) {
                 since = since.max(options.now);
             }
             let until = since.checked_add(options.grace).unwrap_or(since);
@@ -816,6 +882,38 @@ fn empty_trash(trash: &Path, freed: &mut u64) -> Result<(), Error> {
         *freed += dir_bytes;
     }
     Ok(())
+}
+
+/// Delete each file under `path` that is not one of the `kept` inodes, and
+/// each directory that is empty then. A dry run deletes nothing. The result
+/// is the disk bytes of the directories that stay, or `None` if nothing
+/// stays.
+fn thin(path: &Path, kept: &HashSet<(u64, u64)>, dry_run: bool) -> Result<Option<u64>, Error> {
+    let Some(meta) = trash_stat(path)? else {
+        return Ok(None);
+    };
+    if !meta.is_dir() {
+        if inode(&meta).is_some_and(|key| kept.contains(&key)) {
+            return Ok(Some(0));
+        }
+        if !dry_run {
+            remove_read_only(path)?;
+        }
+        return Ok(None);
+    }
+    let mut stays = None;
+    for (child, _) in trash_entries(path)? {
+        if let Some(bytes) = thin(&child, kept, dry_run)? {
+            stays = Some(stays.unwrap_or(0) + bytes);
+        }
+    }
+    if let Some(bytes) = stays {
+        return Ok(Some(bytes + disk_bytes(&meta)));
+    }
+    if !dry_run {
+        remove_tree(path).map_err(Error::io("remove", path))?;
+    }
+    Ok(None)
 }
 
 /// Whether an error in the trash comes from a file that another process

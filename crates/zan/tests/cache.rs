@@ -449,9 +449,15 @@ fn gc_says_when_it_can_remove_young_data() {
     let out = home.run(&["toolchain", "uninstall", OLD]);
     assert!(out.status.success(), "{}", stderr(&out));
 
+    // The gc keeps the trash links of the young objects, so it does not
+    // make them young again: the dry run before it gives the same time.
+    let out = home.run(&["--json", "gc", "--dry-run"]);
+    let plan = events_of(&out).pop().unwrap();
+    assert_eq!(plan["young_until_ms"], young_until_ms(&store), "{plan}");
     let out = home.run(&["--json", "gc"]);
     let done = events_of(&out).pop().unwrap();
     assert_eq!(done["type"], "gc.done");
+    assert_eq!(done["young_until_ms"], plan["young_until_ms"], "{done}");
     assert_eq!(done["objects"], 0);
     assert!(done["young"].as_u64().unwrap() >= 2, "{done}");
     assert!(done["young_bytes"].as_u64().unwrap() > 0, "{done}");

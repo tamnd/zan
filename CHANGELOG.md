@@ -22,6 +22,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - The release check of `zan doctor --network` could wait 30 seconds for each of three attempts. It now uses the short timeouts of the host checks.
 - `elan which` through the proxy did not read `ZAN_OFFLINE`, `ZAN_NATIVE_TLS` and `ZAN_CA_BUNDLE`. The other `elan` commands already read them.
 - `zan gc` and `zan cache prune` did not say when they kept data because it was less than one hour old. A running install can own such data, so prune keeps it for this grace period. After `zan toolchain uninstall` of a toolchain from the last hour, `zan gc --dry-run` said "No other store data to remove." while 3 GiB stayed in the store. Now they say, for example, "Kept 3 GiB of data that is less than 1 hour old. Run `zan gc` again after 09:58 to remove it." With `-v` they also give the counts of the young objects and trees, and of the objects with another hard link. The JSON events have the new fields `young_bytes` and `young_until_ms`.
+- `zan gc` after `zan toolchain uninstall` could keep the data of the toolchain for two hours, not one. The uninstall leaves the files that have another hard link in `tmp/`, and gc deleted them. The delete of a hard link makes the data young again, so gc kept it for one more hour. Now gc keeps these files in `tmp/` while their data is young, and removes them with the data in the first gc after the hour. Such a file never stays more than one day.
 
 ### For zan developers
 

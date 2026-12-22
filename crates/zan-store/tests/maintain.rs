@@ -369,8 +369,13 @@ fn a_released_toolchain_frees_what_the_dry_run_said() {
     assert_eq!(before - after, plan.bytes());
     assert!(plan.bytes() >= 70_000, "{plan:?}");
 
-    // The trash is gone. The kept toolchain and the young object stay.
-    assert_eq!(names(store.tmp()), Vec::<String>::new());
+    // The trash keeps only the link of the young object, so that the
+    // object does not get young again. The kept toolchain stays.
+    let trash = names(store.tmp());
+    assert_eq!(trash.len(), 1, "{trash:?}");
+    let entry = store.tmp().join(&trash[0]);
+    assert_eq!(names(&entry), ["lib"]);
+    assert_eq!(names(&entry.join("lib/lean")), ["b.olean"]);
     assert_eq!(fs::read(kept_dest.join("bin/lean")).unwrap(), shared);
     assert!(store.has_object(&ObjectId::of(&shared), false));
     assert!(store.has_object(&ObjectId::of(&young), false));
@@ -398,12 +403,13 @@ fn newest_object(store: &Store) -> SystemTime {
     newest
 }
 
-// The time when young data gets old must hold for the prune that reports
-// it. The delete of a hard link in the trash sets the ctime of the object
-// to now, so the time comes from after the delete.
+// The delete of a hard link sets the ctime of its object to now. A prune
+// that deleted the trash link of a young object would make it young again
+// and keep it for one more grace period. The trash entry keeps such links,
+// so the time of the young data holds, and a later prune frees it.
 #[cfg(unix)]
 #[test]
-fn the_young_time_comes_after_the_deletes_of_the_prune() {
+fn the_trash_keeps_the_links_of_young_objects() {
     let (_dir, store) = store();
     let (_, dest) = toolchain(&store, "x", &[("bin/lean", b"lean"), ("lib/a", b"a")]);
     let installed = newest_object(&store);
@@ -414,17 +420,106 @@ fn the_young_time_comes_after_the_deletes_of_the_prune() {
     options.dry_run = true;
     options.released = vec![dest.clone()];
     let plan = store.prune(&lock, &options).unwrap();
-    assert_eq!((plan.objects, plan.young), (0, 3), "{plan:?}");
-    assert!(plan.young_until.unwrap() >= options.now + options.grace);
+    assert_eq!((plan.objects, plan.young, plan.tmp), (0, 3, 0), "{plan:?}");
 
     store.release(&dest).unwrap().unwrap();
     let pruned = store.prune(&lock, &PruneOptions::new(Vec::new())).unwrap();
-    let until = pruned.young_until.unwrap();
-    assert!(until >= newest_object(&store) + zan_store::GRACE);
-    assert!(
-        until > installed + zan_store::GRACE + Duration::from_millis(150),
-        "{until:?} {installed:?}"
+    assert_eq!(
+        (pruned.objects, pruned.young, pruned.tmp),
+        (0, 3, 0),
+        "{pruned:?}"
     );
+    // No delete changed the objects, so the time is the one of the plan.
+    assert_eq!(newest_object(&store), installed);
+    assert_eq!(pruned.young_until, plan.young_until);
+    assert_eq!(pruned.young_bytes, plan.young_bytes);
+    let trash = names(store.tmp());
+    assert_eq!(trash.len(), 1, "{trash:?}");
+
+    // When the objects are old, a prune frees them and removes the entry.
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!(
+        (pruned.objects, pruned.young, pruned.tmp),
+        (2, 0, 1),
+        "{pruned:?}"
+    );
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
+}
+
+// Another toolchain still links an object of a removed one. The trash keeps
+// only the links of the young objects. The shared object has another link,
+// so its link in the trash goes, and the object stays.
+#[cfg(unix)]
+#[test]
+fn the_trash_keeps_only_the_links_of_young_objects() {
+    let (_dir, store) = store();
+    let both: &[u8] = b"shared";
+    let (_, gone) = toolchain(&store, "gone", &[("bin/lean", b"lean"), ("share/s", both)]);
+    let (kept_tree, kept) = toolchain(
+        &store,
+        "kept",
+        &[("bin/other", b"other"), ("share/s", both)],
+    );
+    store.release(&gone).unwrap().unwrap();
+    let lock = store.lock(|_| {}).unwrap();
+
+    // Without a root, the shared object stays for its link in `kept`.
+    let pruned = store.prune(&lock, &PruneOptions::new(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.tmp), (0, 0), "{pruned:?}");
+    let trash = store.tmp().join(&names(store.tmp())[0]);
+    assert_eq!(names(&trash), ["bin"]);
+    assert_eq!(names(&trash.join("bin")), ["lean"]);
+    assert_eq!(fs::read(kept.join("share/s")).unwrap(), both);
+
+    // With `kept` as a root, a later prune frees the object of `gone` only.
+    let pruned = store.prune(&lock, &later(vec![kept_tree])).unwrap();
+    assert_eq!((pruned.objects, pruned.tmp), (1, 1), "{pruned:?}");
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
+    assert!(has(&store, "shared") && has(&store, "other") && !has(&store, "lean"));
+    assert_eq!(fs::read(kept.join("share/s")).unwrap(), both);
+}
+
+// A prune that is killed while it deletes a trash entry leaves part of it.
+// The delete of one link made its object young again. The next prune keeps
+// the young objects and the rest of the entry. A later prune frees all, and
+// an entry older than `tmp_age` goes in any case.
+#[cfg(unix)]
+#[test]
+fn a_prune_killed_in_the_trash_leaves_no_entry_for_ever() {
+    let (_dir, store) = store();
+    let files: &[(&str, &[u8])] = &[("bin/lean", b"lean"), ("lib/a", b"a"), ("lib/b", b"b")];
+    let (_, dest) = toolchain(&store, "x", files);
+    store.release(&dest).unwrap().unwrap();
+    let trash = store.tmp().join(&names(store.tmp())[0]);
+    thread::sleep(Duration::from_millis(100));
+    // The killed prune deleted one link.
+    fs::remove_file(trash.join("lib/a")).unwrap();
+    let restarted = ctime(&store.object_path(&ObjectId::of(b"a"), false));
+
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &PruneOptions::new(Vec::new())).unwrap();
+    assert_eq!(
+        (pruned.objects, pruned.young, pruned.tmp),
+        (0, 4, 0),
+        "{pruned:?}"
+    );
+    assert!(pruned.young_until.unwrap() >= restarted + zan_store::GRACE);
+    assert!(trash.join("bin/lean").is_file() && trash.join("lib/b").is_file());
+
+    // An entry older than `tmp_age` goes, also with young links in it. The
+    // dry run says that this makes the objects young again.
+    let mut options = PruneOptions::new(Vec::new());
+    options.tmp_age = Duration::ZERO;
+    options.dry_run = true;
+    let plan = store.prune(&lock, &options).unwrap();
+    assert_eq!((plan.objects, plan.tmp), (0, 1), "{plan:?}");
+    assert!(plan.young_until.unwrap() >= options.now + options.grace);
+
+    // When the objects are old, a prune frees them and removes the entry.
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.tmp), (3, 1), "{pruned:?}");
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
+    assert!(!has(&store, "a") && !has(&store, "lean"));
 }
 
 #[test]
