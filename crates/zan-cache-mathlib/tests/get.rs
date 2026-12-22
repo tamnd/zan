@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::server::{Reply, Server};
 use zan_cache_mathlib::hash::{content_hash, file_hash, ltar_name, path_hash, root_hash};
 use zan_cache_mathlib::location::{CANONICAL_REPO, Settings};
-use zan_cache_mathlib::{Context, Error, Event, Options, Project, Summary, get};
+use zan_cache_mathlib::{Context, Error, Event, Options, Project, Summary, fresh, get};
 use zan_errors::Code;
 use zan_http::{Client, Config};
 use zan_imports::Name;
@@ -40,6 +40,14 @@ fn manifest(name: &str, packages: &[String]) -> String {
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
+}
+
+/// Write a file to a new name and rename it, as Lean, `leantar` and `git`
+/// do.
+fn replace(path: &Path, text: &str) {
+    let new = path.with_extension("new");
+    fs::write(&new, text).unwrap();
+    fs::rename(&new, path).unwrap();
 }
 
 /// A project that requires Mathlib. Mathlib has `Mathlib.lean` and
@@ -131,6 +139,32 @@ impl Fixture {
             &[a],
         );
         HashMap::from([("Batteries.B", b), ("Mathlib.A", a), ("Mathlib", m)])
+    }
+
+    /// Write a trace with the dep hash of the `.ltar` header for each
+    /// module, as `leantar` does.
+    fn write_traces(&self, hashes: &HashMap<&'static str, u64>) {
+        for (module, dir, path) in [
+            ("Mathlib", self.mathlib(), "Mathlib.trace"),
+            ("Mathlib.A", self.mathlib(), "Mathlib/A.trace"),
+            (
+                "Batteries.B",
+                self.root.join(".lake/packages/batteries"),
+                "Batteries/B.trace",
+            ),
+        ] {
+            let dep = hashes[module] & 0xff;
+            write(
+                &dir.join(".lake/build/lib/lean").join(path),
+                &format!(r#"{{"depHash": "{dep:016x}"}}"#),
+            );
+        }
+    }
+
+    /// The check of the record, with the paths of [`Fixture::run`].
+    fn fresh(&self, options: &Options) -> Option<Summary> {
+        let project = Project::open(&self.root).unwrap();
+        fresh(&project, options, &self.cache, &self.leantar)
     }
 
     fn log(&self) -> String {
@@ -257,21 +291,7 @@ fn downloads_and_unpacks_then_uses_the_cache() {
     assert_eq!(server.requests().len(), requests);
 
     // With a trace that has the hash of the header, a file is up to date.
-    for (module, dir, path) in [
-        ("Mathlib", fx.mathlib(), "Mathlib.trace"),
-        ("Mathlib.A", fx.mathlib(), "Mathlib/A.trace"),
-        (
-            "Batteries.B",
-            fx.root.join(".lake/packages/batteries"),
-            "Batteries/B.trace",
-        ),
-    ] {
-        let dep = hashes[module] & 0xff;
-        write(
-            &dir.join(".lake/build/lib/lean").join(path),
-            &format!(r#"{{"depHash": "{dep:016x}"}}"#),
-        );
-    }
+    fx.write_traces(&hashes);
     fs::remove_file(&fx.log).unwrap();
     let (result, _) = fx.run(&server, &options(), config());
     let summary = result.unwrap();
@@ -397,4 +417,117 @@ fn the_toolchain_must_match_mathlib() {
     let (result, _) = fx.run(&server, &options(), config());
     assert!(matches!(result, Err(Error::ToolchainMismatch { .. })));
     assert!(server.requests().is_empty());
+}
+
+/// Wait until the files that a test just wrote are older than the time in
+/// which zan does not trust a stamp.
+fn settle() {
+    std::thread::sleep(Duration::from_millis(120));
+}
+
+#[test]
+fn the_record_sees_each_change() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let all: Vec<u64> = hashes.values().copied().collect();
+    let server = server(&all);
+    let olean = fx.mathlib().join(".lake/build/lib/lean/Mathlib/A.olean");
+    let full = |fx: &Fixture| {
+        settle();
+        let (result, _) = fx.run(&server, &options(), config());
+        result.unwrap()
+    };
+
+    // No record before the first `get`.
+    assert_eq!(fx.fresh(&options()), None);
+    fx.write_traces(&hashes);
+    write(&olean, "olean");
+    let (result, _) = fx.run(&server, &options(), config());
+    assert_eq!(result.unwrap().unpacked, 0);
+    // The files of the first `get` can be too young to trust, so a second
+    // `get` after a pause writes the record. `stamp.rs` tests the rule.
+    assert_eq!(full(&fx).up_to_date, 3);
+    let summary = fx.fresh(&options()).expect("nothing changed");
+    assert_eq!(
+        (summary.modules, summary.up_to_date, summary.unpacked),
+        (3, 3, 0)
+    );
+    let requests = server.requests().len();
+
+    // Other options have no record.
+    let one = Options {
+        items: vec!["Mathlib.A".to_owned()],
+        ..options()
+    };
+    assert_eq!(fx.fresh(&one), None);
+    let forced = Options {
+        force_unpack: true,
+        ..options()
+    };
+    assert_eq!(fx.fresh(&forced), None);
+
+    // A build file that is removed changes its directory.
+    fs::remove_file(&olean).unwrap();
+    assert_eq!(fx.fresh(&options()), None);
+    write(&olean, "olean");
+    full(&fx);
+    assert!(fx.fresh(&options()).is_some());
+
+    // A trace that is replaced, with the same text.
+    let trace = fx.mathlib().join(".lake/build/lib/lean/Mathlib/A.trace");
+    let text = fs::read_to_string(&trace).unwrap();
+    replace(&trace, &text);
+    assert_eq!(fx.fresh(&options()), None);
+    full(&fx);
+    assert!(fx.fresh(&options()).is_some());
+
+    // The record has no stamp for single files, so a write in place does
+    // not show.
+    fs::write(&trace, &text).unwrap();
+    assert!(fx.fresh(&options()).is_some());
+
+    // A source that changes.
+    let source = fx.root.join(".lake/packages/batteries/Batteries/B.lean");
+    replace(&source, "def b := 3\n");
+    assert_eq!(fx.fresh(&options()), None);
+    replace(&source, "def b := 2\n");
+    full(&fx);
+    assert!(fx.fresh(&options()).is_some());
+
+    // A new file at the top of a package can change where a library is.
+    write(&fx.root.join(".lake/packages/batteries/Mathlib.lean"), "");
+    assert_eq!(fx.fresh(&options()), None);
+    fs::remove_file(fx.root.join(".lake/packages/batteries/Mathlib.lean")).unwrap();
+    full(&fx);
+
+    // A file that leaves the `.ltar` cache.
+    fs::remove_file(fx.cache.join(ltar_name(hashes["Mathlib"]))).unwrap();
+    assert_eq!(fx.fresh(&options()), None);
+    // The full `get` downloads it again.
+    assert_eq!(full(&fx).downloaded, 1);
+    assert_eq!(server.requests().len(), requests + 1);
+    settle();
+    full(&fx);
+    assert!(fx.fresh(&options()).is_some());
+
+    // The manifest of the project.
+    let manifest = fx.root.join("lake-manifest.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+    write(&manifest, &format!("{text} "));
+    assert_eq!(fx.fresh(&options()), None);
+}
+
+#[test]
+fn a_get_with_missing_files_keeps_no_record() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = server(&[hashes["Mathlib"], hashes["Batteries.B"]]);
+    fx.write_traces(&hashes);
+    settle();
+    let (result, _) = fx.run(&server, &options(), config());
+    assert_eq!(result.unwrap().missing, 1);
+    settle();
+    let (result, _) = fx.run(&server, &options(), config());
+    assert_eq!(result.unwrap().missing, 1);
+    assert_eq!(fx.fresh(&options()), None);
 }
