@@ -1,0 +1,246 @@
+name: Bench
+
+# Time zan against elan and Lake on a Mathlib project (spec 13). Both tools
+# use the same project and the same Lean release. The job writes the table to
+# the job summary and uploads the JSON of `zan-dev bench`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      zan-version:
+        description: "A released zan version, such as 0.0.3. Empty: build zan from the ref."
+        required: false
+        default: ""
+      lean:
+        description: "The Lean release and the Mathlib tag."
+        required: false
+        default: "v4.37.1"
+      runs:
+        description: "Measured runs for each scenario."
+        required: false
+        default: "20"
+      warmup:
+        description: "Warm-up runs for each scenario."
+        required: false
+        default: "3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  ELAN_VERSION: "4.5.0"
+
+jobs:
+  bench:
+    name: Bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        env:
+          ZAN_VERSION: ${{ inputs.zan-version }}
+          LEAN: ${{ inputs.lean }}
+          RUNS: ${{ inputs.runs }}
+          WARMUP: ${{ inputs.warmup }}
+        run: |
+          [[ -z "$ZAN_VERSION" || "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
+          [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
+          [[ "$RUNS" =~ ^[0-9]+$ && "$WARMUP" =~ ^[0-9]+$ ]] || { echo "bad runs or warmup"; exit 1; }
+          {
+            echo "ZAN_BIN=$RUNNER_TEMP/zan-bin"
+            echo "PROJECT=$RUNNER_TEMP/bench"
+            echo "MATHLIB_CACHE_DIR=$RUNNER_TEMP/mathlib-cache"
+            echo "TOOLCHAIN=leanprover/lean4:$LEAN"
+          } >> "$GITHUB_ENV"
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Build zan-dev, and zan if no version is given
+        env:
+          ZAN_VERSION: ${{ inputs.zan-version }}
+        run: |
+          mkdir -p "$ZAN_BIN"
+          if [ -z "$ZAN_VERSION" ]; then
+            cargo build --release --locked -p zan -p zan-dev
+            cp target/release/zan "$ZAN_BIN/zan"
+          else
+            cargo build --release --locked -p zan-dev
+            ZAN_UNMANAGED_INSTALL="$RUNNER_TEMP/zan-install" sh installer/install.sh --version "$ZAN_VERSION" --no-proxies -y
+            cp "$RUNNER_TEMP/zan-install/zan" "$ZAN_BIN/zan"
+          fi
+          cp target/release/zan-dev "$RUNNER_TEMP/zan-dev"
+          for proxy in lean lake elan; do ln -s zan "$ZAN_BIN/$proxy"; done
+          rm -rf target
+          "$ZAN_BIN/zan" --version
+
+      - name: Install elan and the toolchain for elan
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
+          ~/.elan/bin/elan toolchain install "$TOOLCHAIN"
+          ~/.elan/bin/elan --version
+
+      - name: Make the Mathlib project with zan and get the cache
+        env:
+          LEAN: ${{ inputs.lean }}
+        run: |
+          cd "$RUNNER_TEMP"
+          "$ZAN_BIN/zan" toolchain install "$TOOLCHAIN"
+          PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" new bench --mathlib="$LEAN"
+          cd "$PROJECT"
+          cat lean-toolchain
+          printf 'import Mathlib.Data.Real.Basic\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/Real.lean
+          PATH="$ZAN_BIN:$PATH" lake exe cache get
+          # Lake of elan builds the `cache` program of Mathlib here, and not
+          # in the measured runs.
+          PATH="$HOME/.elan/bin:$PATH" lake exe cache get
+          git add -A && git -c user.name=bench -c user.email=bench@localhost commit -qm "Bench project"
+          du -sh "$PROJECT" "$MATHLIB_CACHE_DIR"
+          df -h /
+
+      - name: Check that the two sides are fair
+        run: |
+          status=ok
+          fail() { echo "::error::$1"; status=failed; }
+          cd "$PROJECT"
+          zan_root=$("$ZAN_BIN/zan" toolchain which lean); zan_root=${zan_root%/bin/lean}
+          elan_root=$(~/.elan/bin/elan which lean); elan_root=${elan_root%/bin/lean}
+          {
+            echo "## Fairness"
+            echo
+            echo "- elan proxy: \`$(readlink -f ~/.elan/bin/lake)\`, $(~/.elan/bin/elan --version)"
+            echo "- zan proxy: \`$(readlink -f "$ZAN_BIN/lake")\`, $("$ZAN_BIN/zan" --version)"
+            echo "- toolchain of elan: \`$elan_root\`"
+            echo "- toolchain of zan: \`$zan_root\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cmp -s ~/.elan/bin/elan "$ZAN_BIN/zan" && fail "the elan proxy is zan"
+          [ "$(readlink -f ~/.elan/bin/lake)" = "$(readlink -f ~/.elan/bin/elan)" ] || fail "the lake proxy of elan is not elan"
+          zan_lake=$("$ZAN_BIN/lake" --version)
+          elan_lake=$(PATH="$HOME/.elan/bin:$PATH" ~/.elan/bin/lake --version)
+          [ "$zan_lake" = "$elan_lake" ] || fail "different Lake versions: $zan_lake, $elan_lake"
+          norm() { sed -e "s#$zan_root#<toolchain>#g" -e "s#$elan_root#<toolchain>#g"; }
+          # `lake env` without the variables that name the tool or PATH.
+          env_of() { "$1" env | grep -vE '^(PATH|ELAN[A-Z_]*|LAKE_CACHE_DIR|MATHLIB_CACHE_DIR)=' | sort | norm; }
+          rm -rf .lake/zan
+          env_of "$ZAN_BIN/lake" > "$RUNNER_TEMP/env-zan"
+          PATH="$HOME/.elan/bin:$PATH" env_of ~/.elan/bin/lake > "$RUNNER_TEMP/env-elan"
+          diff "$RUNNER_TEMP/env-elan" "$RUNNER_TEMP/env-zan" || fail "lake env differs"
+          "$ZAN_BIN/lake" setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-zan-first"
+          "$ZAN_BIN/lake" setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-zan-repeat"
+          PATH="$HOME/.elan/bin:$PATH" ~/.elan/bin/lake setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-elan"
+          ls .lake/zan/setup-file-v1 > /dev/null || fail "zan did not record the answer"
+          cmp "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-first" || fail "setup-file differs on the first request"
+          cmp "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-repeat" || fail "setup-file differs on a repeat"
+          {
+            echo "- \`lake env\`: $(cmp -s "$RUNNER_TEMP/env-elan" "$RUNNER_TEMP/env-zan" && echo same || echo different) ($(wc -l < "$RUNNER_TEMP/env-zan") variables compared)"
+            echo "- \`lake setup-file Bench/Real.lean\`: first $(cmp -s "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-first" && echo same || echo different), repeat $(cmp -s "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-repeat" && echo same || echo different) ($(wc -c < "$RUNNER_TEMP/setup-elan") bytes)"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "FAIR=$status" >> "$GITHUB_ENV"
+
+      - name: Warm the page cache
+        run: |
+          zan_root=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lean)
+          find -L "$PROJECT" "${zan_root%/bin/lean}" ~/.elan "$ZAN_BIN" -type f -print0 2>/dev/null \
+            | xargs -0 cat > /dev/null
+          cat /proc/loadavg
+
+      - name: Bench
+        env:
+          RUNS: ${{ inputs.runs }}
+          WARMUP: ${{ inputs.warmup }}
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/zan-dev" bench --project "$PROJECT" --zan "$ZAN_BIN" --elan ~/.elan/bin \
+            --file Bench/Real.lean --runs "$RUNS" --warmup "$WARMUP" --out "$RUNNER_TEMP/bench.json" \
+            | tee "$RUNNER_TEMP/bench.txt"
+
+      - name: Write the job summary
+        env:
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref_name }}
+        run: |
+          python3 - "$RUNNER_TEMP/bench.json" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          import json, os, sys
+          d = json.load(open(sys.argv[1]))
+          m, v, p = d["machine"], d["versions"], d["project"]
+          print("## Bench")
+          print()
+          print(f"- machine: {m.get('cpu')}, {m.get('cores')} cores, {round((m.get('memory_bytes') or 0) / 2**30)} GiB, {m.get('os')} {m.get('kernel')}")
+          print(f"- zan: {v.get('zan')}, commit {os.environ['SHA']} ({os.environ['REF']})")
+          print(f"- elan: {v.get('elan')}; lean: {v.get('lean')}; lake: {v.get('lake')}")
+          print(f"- project: {p.get('toolchain')}, Mathlib, {d['method']['warmup']} warm-up and {d['method']['runs']} measured runs, tools in alternating order")
+          print()
+          print("| scenario | tool | median | 95% interval | CPU | peak RSS | load before, after | loaded |")
+          print("|---|---|---|---|---|---|---|---|")
+          def ms(x):
+              return "-" if x is None else (f"{x / 1000:.2f} s" if x >= 1000 else f"{x:.3g} ms")
+          for s in d["scenarios"]:
+              for r in s["results"]:
+                  w, c = r["wall_ms"], r["cpu_ms"] or {}
+                  rss = r["max_rss_bytes"]
+                  codes = "" if r["exit_codes"] == [0] else f" (exit {r['exit_codes']})"
+                  print(f"| {s['id']} | {r['tool']}{codes} | {ms(w.get('median'))} | {ms(w.get('p2.5'))} to {ms(w.get('p97.5'))} | {ms(c.get('median'))} | "
+                        f"{'-' if rss is None else f'{rss / 1e6:.0f} MB'} | {s['load_before']['1m']:.2f}, {s['load_after']['1m']:.2f} | {'yes' if s['loaded'] else 'no'} |")
+          print()
+          print("The command of each side:")
+          print()
+          for s in d["scenarios"]:
+              for r in s["results"]:
+                  print(f"- {s['id']} {r['tool']}: `{r['command']}`")
+          EOF
+          cat "$RUNNER_TEMP/bench.txt"
+
+      - name: Check the commands of the measured runs
+        run: |
+          python3 - "$RUNNER_TEMP/bench.json" <<'EOF'
+          import json, os, sys
+          d = json.load(open(sys.argv[1]))
+          elan = os.path.expanduser("~/.elan/bin/")
+          zan = os.environ["ZAN_BIN"] + "/"
+          bad = []
+          for s in d["scenarios"]:
+              for r in s["results"]:
+                  if r["tool"] == "elan" and not r["command"].startswith(elan):
+                      bad.append(f"{s['id']}: elan side runs {r['command']}")
+                  if r["tool"] == "zan" and not r["command"].startswith(zan):
+                      bad.append(f"{s['id']}: zan side runs {r['command']}")
+                  if r["exit_codes"] != [0]:
+                      bad.append(f"{s['id']} {r['tool']}: exit codes {r['exit_codes']}")
+                  # Lake loads the Lean runtime, which is more than 64 MB.
+                  if s["id"].startswith(("setup-file", "lake-env", "cache-get")) and r["tool"] == "elan" and (r["max_rss_bytes"] or 0) < 64 << 20:
+                      bad.append(f"{s['id']}: the elan side used only {r['max_rss_bytes']} bytes, so Lake did not run")
+          for line in bad:
+              print(f"::error::{line}")
+          sys.exit(1 if bad else 0)
+          EOF
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench
+          path: |
+            ${{ runner.temp }}/bench.json
+            ${{ runner.temp }}/bench.txt
+            ${{ runner.temp }}/env-*
+            ${{ runner.temp }}/setup-*
+
+      - name: Fail if the two sides were not fair
+        run: |
+          [ "$FAIR" = ok ]
