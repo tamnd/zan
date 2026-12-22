@@ -2,6 +2,25 @@
 //!
 //! The paths of the resolver are text with `/` as the separator. A path is
 //! relative to the workspace directory, unless it starts with `/`.
+//!
+//! # Windows
+//!
+//! [`join`] and [`normalize`] know only `/`, as Lake on Unix does. On
+//! Windows, Lake also reads `\` as a separator and `C:\x` as an absolute
+//! path. The resolver does not copy that. Instead:
+//!
+//! - The caller gives the paths of the root (`packagesDir`, `lakeDir`, the
+//!   lakefile and the manifest) with `/` as the separator.
+//! - The paths that come from other people (package names, Reservoir
+//!   names, `subDir`, `configFile`, `manifestFile` and an old
+//!   `packagesDir`) go through [`is_inside`] before the resolver uses them
+//!   to change the disk. [`is_inside`] refuses a part with `\` or a drive
+//!   letter on every host. Thus a path that the resolver accepts means the
+//!   same on Windows and on Unix.
+//! - The paths of a [`crate::Step`] use `/`. The caller splits them at `/`
+//!   to make a native path.
+//! - The resolver only reads the directory of a path dependency, so that
+//!   path can contain `\`. The [`crate::Source`] reads it as the host does.
 
 /// Join two paths as Lake's `joinRelative` does (`Lake/Util/FilePath.lean`):
 /// if one path is `.`, the result is the other path. An absolute `b` is the
@@ -80,11 +99,55 @@ pub(crate) fn extension(path: &str) -> Option<&str> {
     }
 }
 
+/// Whether `path` stays inside `dir` after [`normalize`]. With `strict`,
+/// `path` must not be `dir` itself.
+///
+/// Each part of `path` under `dir` must also be a part that means the same
+/// on Windows and on Unix: it must not contain `\` and must not start
+/// with a drive letter such as `C:`. These checks use only the text.
+/// They do not follow symbolic links, so the code that changes the disk
+/// must check again (see [`crate::Step`]).
+///
+/// ```
+/// use zan_resolver::path::is_inside;
+///
+/// let pkgs = ".lake/packages";
+/// assert!(is_inside(".lake/packages/mathlib", pkgs, true));
+/// assert!(is_inside(".lake/packages/a/b", pkgs, true));
+/// assert!(!is_inside(".lake/packages", pkgs, true));
+/// assert!(is_inside(".lake/packages", pkgs, false));
+/// assert!(!is_inside(".lake/packages/../../x", pkgs, true));
+/// assert!(!is_inside("/etc", pkgs, true));
+/// assert!(!is_inside(".lake/packages/..\\..\\x", pkgs, true));
+/// assert!(!is_inside(".lake/packages/C:\\x", pkgs, true));
+/// ```
+pub fn is_inside(path: &str, dir: &str, strict: bool) -> bool {
+    let (path, dir) = (normalize(path), normalize(dir));
+    match strip_dir(&path, &dir) {
+        None => false,
+        Some(".") => !strict,
+        Some(rest) => rest.split('/').all(is_portable_part),
+    }
+}
+
+/// Whether a part of a path is a plain name on Windows and on Unix.
+fn is_portable_part(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    !part.contains('\\') && !drive
+}
+
+/// Whether a normal path starts with `..`, so that it is outside the
+/// directory that it is relative to.
+fn goes_up(path: &str) -> bool {
+    path == ".." || path.starts_with("../")
+}
+
 /// The part of `path` under `dir`, if `path` is `dir` or is in `dir`. Both
 /// paths must be normal.
 pub(crate) fn strip_dir<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
     if dir == "." {
-        return (!path.starts_with('/') && !path.starts_with("..")).then_some(path);
+        return (!path.starts_with('/') && !goes_up(path)).then_some(path);
     }
     if path == dir {
         return Some(".");
@@ -118,6 +181,51 @@ mod tests {
         assert_eq!(strip_dir(".lake/packages/ab", ".lake/packages/a"), None);
         assert_eq!(strip_dir("x", "."), Some("x"));
         assert_eq!(strip_dir("../x", "."), None);
+        assert_eq!(strip_dir("..x", "."), Some("..x"));
+        assert_eq!(strip_dir("/x", "."), None);
+    }
+
+    #[test]
+    fn inside() {
+        let pkgs = ".lake/packages";
+        assert!(is_inside(".lake/packages/«a.b»", pkgs, true));
+        assert!(is_inside(".lake/packages/..x", pkgs, true));
+        assert!(is_inside(".lake/packages/a/../b", pkgs, true));
+        assert!(!is_inside(".lake/packages/a/..", pkgs, true));
+        assert!(!is_inside(".lake/packages/.", pkgs, true));
+        assert!(!is_inside(".lake/packagesx", pkgs, true));
+        assert!(!is_inside(".lake/packages/../packages", pkgs, true));
+        assert!(is_inside("x", ".", true));
+        assert!(!is_inside(".", ".", true));
+        assert!(!is_inside("../x", ".", true));
+        assert!(!is_inside("a/../../x", ".", true));
+        // A packages directory outside the workspace is the choice of the
+        // root, so its own parts may go up.
+        assert!(is_inside("../pkgs/a", "../pkgs", true));
+        assert!(!is_inside("../pkgs", "../pkgs", true));
+    }
+
+    /// Paths that Lake on Windows reads with `\` as a separator or as
+    /// absolute paths. The answer is the same on every host.
+    #[test]
+    fn windows_paths() {
+        let pkgs = ".lake/packages";
+        for bad in [
+            ".lake/packages/C:\\x",
+            ".lake/packages/c:x",
+            ".lake/packages/a\\..\\b",
+            ".lake/packages/..\\..\\x",
+            ".lake/packages/\\\\server\\share",
+            ".lake/packages/a/Z:",
+        ] {
+            assert!(!is_inside(bad, pkgs, true), "{bad}");
+        }
+        assert!(!is_inside("C:\\x", ".", true));
+        assert!(!is_inside("a\\..\\b", ".", true));
+        // `a:b` is a path relative to drive A. A colon later in the part
+        // is not a drive.
+        assert!(!is_inside(".lake/packages/a:b", pkgs, true));
+        assert!(is_inside(".lake/packages/ab:c", pkgs, true));
     }
 
     #[test]

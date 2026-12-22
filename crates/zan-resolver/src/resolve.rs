@@ -16,10 +16,10 @@ use zan_imports::Name;
 use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
 use zan_version::lake::{StdVer, ToolchainVer};
 
-use crate::error::Error;
+use crate::error::{Error, PathKind};
 use crate::event::{Candidate, Event};
 use crate::git::{self, Checkout, ExistingClone};
-use crate::path::{extension, join, normalize, strip_dir};
+use crate::path::{extension, is_inside, join, normalize, strip_dir};
 use crate::source::{ConfigLang, Location, Source, SourceError};
 use crate::{InputVer, Require, RequireSource, UpdateEpoch};
 
@@ -79,6 +79,17 @@ pub struct Input {
 }
 
 /// A change to the disk that `lake update` makes, in order.
+///
+/// The resolver checks the paths of the steps as text (see
+/// [`crate::path::is_inside`]): the target of [`Step::Checkout`] and of
+/// [`Step::Copy`] is strictly inside the packages directory, and the
+/// `from` of [`Step::MovePackagesDir`] is strictly inside the workspace.
+/// The text check cannot see symbolic links. A link in the packages
+/// directory can point anywhere. So the code that runs the steps must
+/// check again on the disk: it must open each part of the path with
+/// `O_NOFOLLOW` (or an equal call on Windows), or make the parent
+/// directory canonical and check that it is still inside, before it
+/// removes, writes or renames anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Rename the packages directory.
@@ -332,6 +343,7 @@ impl Resolver<'_> {
                     && old != self.pkgs_dir
                     && self.dir_exists(&old)?
                 {
+                    guard(&file, PathKind::PackagesDir, &old, ".")?;
                     let new = self.pkgs_dir.clone();
                     self.events.push(Event::PackagesDirChanged {
                         old: old.clone(),
@@ -414,7 +426,7 @@ impl Resolver<'_> {
                 let rel_src = join(parent_dir, dir);
                 let rel_path = if copy {
                     let dst = join(&self.pkgs_dir, &pretty);
-                    self.copy(&rel_src, &dst)?;
+                    self.copy(&pretty, &rel_src, &dst)?;
                     dst
                 } else {
                     rel_src.clone()
@@ -529,11 +541,8 @@ impl Resolver<'_> {
             .get(&entry.name)
             .cloned()
             .unwrap_or(git.url);
+        let rel_pkg_dir = package_dir(&git.name, &git.dir, git.sub_dir.as_deref())?;
         let commit = self.checkout(&git.name, &git.dir, &url, git.input_rev.as_deref())?;
-        let rel_pkg_dir = match &git.sub_dir {
-            Some(sub) => join(&git.dir, sub),
-            None => git.dir,
-        };
         entry.source = zan_manifest::Source::Git {
             url,
             rev: commit,
@@ -577,7 +586,7 @@ impl Resolver<'_> {
                 if *copy && self.epoch.copies_paths() {
                     let dst = join(&self.pkgs_dir, &pretty);
                     if !self.dir_exists(&normalize(&dst))? {
-                        self.copy(dir, &dst)?;
+                        self.copy(&pretty, dir, &dst)?;
                     }
                     dst
                 } else {
@@ -589,14 +598,24 @@ impl Resolver<'_> {
             } => {
                 let git_dir = join(&self.pkgs_dir, &pretty);
                 let url = self.input.url_map.get(&entry.name).unwrap_or(url).clone();
+                let rel_pkg_dir = package_dir(&pretty, &git_dir, sub_dir.as_deref())?;
                 self.checkout(&pretty, &git_dir, &url, Some(rev))?;
-                match sub_dir {
-                    Some(sub) => join(&git_dir, sub),
-                    None => git_dir,
-                }
+                rel_pkg_dir
             }
         };
         let pkg_dir = normalize(&rel_pkg_dir);
+        // The entry can come from the manifest of another package. Its
+        // files must stay in the package directory.
+        let config = join(&pkg_dir, &entry.config_file);
+        guard(&pretty, PathKind::ConfigFile, &config, &pkg_dir)?;
+        if let Some(file) = &entry.manifest_file {
+            guard(
+                &pretty,
+                PathKind::ManifestFile,
+                &join(&pkg_dir, file),
+                &pkg_dir,
+            )?;
+        }
         if !self.dir_exists(&pkg_dir)? {
             return Err(Error::PackageDirNotFound {
                 name: pretty,
@@ -625,6 +644,7 @@ impl Resolver<'_> {
         url: &str,
         rev: Option<&str>,
     ) -> Result<String, Error> {
+        guard(name, PathKind::Clone, git_dir, &self.pkgs_dir)?;
         let dir = normalize(git_dir);
         let c = Checkout {
             name,
@@ -654,7 +674,8 @@ impl Resolver<'_> {
     }
 
     /// `copyDirAll`, after the removal of the target.
-    fn copy(&mut self, from: &str, to: &str) -> Result<(), Error> {
+    fn copy(&mut self, name: &str, from: &str, to: &str) -> Result<(), Error> {
+        guard(name, PathKind::Copy, to, &self.pkgs_dir)?;
         let src = normalize(from);
         if !self.dir_exists(&src)? {
             return Err(Error::NoSuchFile {
@@ -957,5 +978,31 @@ impl Resolver<'_> {
             return Ok(true);
         }
         self.exists(&path)
+    }
+}
+
+/// Refuse a path that leaves `dir`, before a step uses it.
+fn guard(name: &str, kind: PathKind, path: &str, dir: &str) -> Result<(), Error> {
+    if is_inside(path, dir, kind.strict()) {
+        Ok(())
+    } else {
+        Err(Error::UnsafePath {
+            name: name.to_owned(),
+            kind,
+            path: path.to_owned(),
+            dir: dir.to_owned(),
+        })
+    }
+}
+
+/// The directory of a Git package: the clone, or `subDir` in the clone.
+fn package_dir(name: &str, git_dir: &str, sub: Option<&str>) -> Result<String, Error> {
+    match sub {
+        Some(sub) => {
+            let dir = join(git_dir, sub);
+            guard(name, PathKind::SubDir, &dir, git_dir)?;
+            Ok(dir)
+        }
+        None => Ok(git_dir.to_owned()),
     }
 }

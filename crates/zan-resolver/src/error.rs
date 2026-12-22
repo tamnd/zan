@@ -152,6 +152,63 @@ pub enum Error {
         /// The failure.
         cause: SourceError,
     },
+    /// A path that comes from a lakefile, a manifest or Reservoir leaves
+    /// the directory that must hold it, or does not mean the same on
+    /// Windows and on Unix. Lake accepts such a path. zan refuses it,
+    /// because a step at this path could change files outside the
+    /// directory. See [`crate::path::is_inside`].
+    UnsafePath {
+        /// The package, or the manifest for an old packages directory.
+        name: String,
+        /// What the path is for.
+        kind: PathKind,
+        /// The path, as the resolver made it.
+        path: String,
+        /// The directory that must hold the path.
+        dir: String,
+    },
+}
+
+/// What a path that the resolver refuses is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PathKind {
+    /// The clone of a Git dependency. It must be in the packages
+    /// directory.
+    Clone,
+    /// The copy of a path dependency with `copy = true`. It must be in
+    /// the packages directory.
+    Copy,
+    /// The `subDir` of a Git dependency. It must be in the clone.
+    SubDir,
+    /// The `configFile` of a manifest entry. It must be in the package
+    /// directory.
+    ConfigFile,
+    /// The `manifestFile` of a manifest entry. It must be in the package
+    /// directory.
+    ManifestFile,
+    /// The `packagesDir` of the old manifest, which Lake renames. It must
+    /// be in the workspace.
+    PackagesDir,
+}
+
+impl PathKind {
+    /// Whether the path must not be the directory itself.
+    pub(crate) fn strict(self) -> bool {
+        !matches!(self, PathKind::SubDir)
+    }
+}
+
+impl fmt::Display for PathKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            PathKind::Clone => "package directory",
+            PathKind::Copy => "copy target",
+            PathKind::SubDir => "`subDir`",
+            PathKind::ConfigFile => "`configFile`",
+            PathKind::ManifestFile => "`manifestFile`",
+            PathKind::PackagesDir => "old packages directory",
+        })
+    }
 }
 
 impl Error {
@@ -178,6 +235,7 @@ impl Error {
             | Error::ConfigExtension { .. }
             | Error::NoConfig { .. }
             | Error::Config { .. } => Code::LakefileInvalid,
+            Error::UnsafePath { .. } => Code::UnsafePackagePath,
         }
     }
 
@@ -200,6 +258,10 @@ impl Error {
             Error::VersionNotFound { .. } => {
                 diagnostic.hint("Change the version range of the `require`")
             }
+            Error::UnsafePath { .. } => diagnostic.hint(
+                "Change the name or the path. zan refuses `..` that goes up, `\\` and drive \
+                 letters, also where Lake accepts them",
+            ),
             _ => diagnostic,
         }
     }
@@ -234,30 +296,7 @@ impl fmt::Display for Error {
                 scope,
                 name,
                 version,
-            } => {
-                let (lean, toml) = match version {
-                    InputVer::None => (String::new(), String::new()),
-                    InputVer::Git(rev) => (
-                        format!(" @ {}", lean_repr(rev)),
-                        format!("\n    rev = {}", lean_repr(rev)),
-                    ),
-                    InputVer::Ver(range) => {
-                        let text = lean_repr(&range.to_string());
-                        (format!(" @ {text}"), format!("\n    version = {text}"))
-                    }
-                };
-                write!(
-                    f,
-                    "{scope}/{name}: package not found on Reservoir.\n\n  \
-                     If the package is on GitHub, you can add a Git source. For example:\n\n    \
-                     require ...\n      \
-                     from git \"https://github.com/{scope}/{name}\"{lean}\n\n  \
-                     or, if using TOML:\n\n    \
-                     [[require]]\n    \
-                     git = \"https://github.com/{scope}/{name}\"{toml}\n    \
-                     ...\n"
-                )
-            }
+            } => not_indexed(f, scope, name, version),
             Error::ReservoirFailed { full_name, .. } => write!(
                 f,
                 "{full_name}: could not materialize package: this may be a transient error \
@@ -299,8 +338,52 @@ impl fmt::Display for Error {
             Error::Config { file, cause, .. } | Error::Read { file, cause } => {
                 write!(f, "{file}: {cause}")
             }
+            Error::UnsafePath {
+                name,
+                kind,
+                path,
+                dir,
+            } => {
+                write!(f, "{name}: {kind} `{path}` is not inside ")?;
+                if dir == "." {
+                    f.write_str("the workspace")
+                } else {
+                    write!(f, "`{dir}`")
+                }
+            }
         }
     }
+}
+
+/// Lake's text for a package that Reservoir does not have.
+fn not_indexed(
+    f: &mut fmt::Formatter<'_>,
+    scope: &str,
+    name: &str,
+    version: &InputVer,
+) -> fmt::Result {
+    let (lean, toml) = match version {
+        InputVer::None => (String::new(), String::new()),
+        InputVer::Git(rev) => (
+            format!(" @ {}", lean_repr(rev)),
+            format!("\n    rev = {}", lean_repr(rev)),
+        ),
+        InputVer::Ver(range) => {
+            let text = lean_repr(&range.to_string());
+            (format!(" @ {text}"), format!("\n    version = {text}"))
+        }
+    };
+    write!(
+        f,
+        "{scope}/{name}: package not found on Reservoir.\n\n  \
+         If the package is on GitHub, you can add a Git source. For example:\n\n    \
+         require ...\n      \
+         from git \"https://github.com/{scope}/{name}\"{lean}\n\n  \
+         or, if using TOML:\n\n    \
+         [[require]]\n    \
+         git = \"https://github.com/{scope}/{name}\"{toml}\n    \
+         ...\n"
+    )
 }
 
 impl std::error::Error for Error {

@@ -10,6 +10,23 @@
 //! [`UpdateEpoch`] names the behaviour to copy; [`UpdateEpoch::of_toolchain`]
 //! gives it for a toolchain.
 //!
+//! # Unsafe paths
+//!
+//! Lake builds paths from text that other people write: package names,
+//! Reservoir names, `subDir`, `configFile` and `manifestFile` of manifest
+//! entries, and the `packagesDir` of an old manifest. Lake does not check
+//! them. A name such as `«../../x»` makes Lake clone or copy outside the
+//! packages directory, and a copy first removes its target.
+//!
+//! The resolver refuses these paths with [`Error::UnsafePath`] (code
+//! `Z0410`), and Lake does not. This is a deliberate difference. A clone
+//! or a copy must be strictly inside the packages directory. `subDir`,
+//! `configFile` and `manifestFile` must stay inside the package
+//! directory. The old packages directory must be strictly inside the
+//! workspace. A name with `/` that stays inside, such as `«a/b»`, works
+//! as in Lake. See [`path::is_inside`] for the rules, and [`Step`] for
+//! the checks that the code that runs the steps must add.
+//!
 //! The crate translates parts of Lake (`src/lake/Lake/Load/Resolve.lean`,
 //! `Materialize.lean`, `Package.lean` and `Lake/Util/Git.lean`), from
 //! Lean 4 (Copyright (c) 2017 Microsoft Corporation, 2022 Mac Malone,
@@ -25,7 +42,7 @@ mod resolve;
 mod source;
 
 pub use epoch::UpdateEpoch;
-pub use error::Error;
+pub use error::{Error, PathKind};
 pub use event::{Candidate, Event, Level};
 pub use git::ExistingClone;
 pub use require::{InputVer, Require, RequireSource};
