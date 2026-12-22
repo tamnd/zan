@@ -13,6 +13,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan lock --check` tells if `lake-manifest.json` still matches the lakefiles. It uses no network and writes nothing. Each difference is an error Z0308 with the command that repairs it, and the exit code is 1. A branch that moved upstream is not a difference.
 - `zan lock` writes `lake-manifest.json` again so that it matches the lakefiles. It changes only the packages that `zan lock --check` names and what they newly need, and keeps every other pin. It checks out nothing and keeps `lean-toolchain`. If the new pins need another toolchain, it stops and names the `zan update` command.
 - `zan lock --normalize` writes `lake-manifest.json` again in the format of Lake. If the file has a field or a version that zan does not know, it stops and writes nothing.
+- `zan sync` makes the workspace match `lake-manifest.json`: it installs the toolchain, checks out the pin of each Git package, and gets the Mathlib cache. If the lakefiles changed, it writes the manifest as `zan lock` does; `--locked` stops with Z0308 instead. A clone with your changes or commits stays where it is, with a warning (Z0311). `--no-toolchain` and `--no-artifacts` skip those steps.
+- `zan sync --check` tells if this machine has all that `zan sync --offline` needs. It uses no network and writes nothing. Each missing part is an error Z0101, and the exit code is 1.
 
 ### Changed
 

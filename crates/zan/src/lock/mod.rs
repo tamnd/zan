@@ -39,6 +39,8 @@ use crate::update::{self, Prober, Snapshot, TOOLCHAIN_FILE, write_files};
 
 mod write;
 
+pub(crate) use write::sync_step;
+
 /// `zan lock`, `zan lock --check` or `zan lock --normalize`.
 pub(crate) fn run(args: &LockArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
     if args.normalize {
@@ -775,7 +777,10 @@ fn manifest_file(config: &PackageConfig) -> String {
 }
 
 /// Read the manifest `file` of `ws`. `None` if there is no file.
-fn read_manifest(ws: &Path, file: &str) -> Result<Option<(Vec<u8>, Manifest)>, Diagnostic> {
+pub(crate) fn read_manifest(
+    ws: &Path,
+    file: &str,
+) -> Result<Option<(Vec<u8>, Manifest)>, Diagnostic> {
     let bytes = match fs::read(ws.join(file)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -796,6 +801,24 @@ fn read_manifest(ws: &Path, file: &str) -> Result<Option<(Vec<u8>, Manifest)>, D
 fn check(global: &GlobalArgs, out: &Output) -> Result<ExitCode, Diagnostic> {
     let seen = inspect(global, out)?;
     Ok(show(&seen.report, seen.files(), seen.overrides, out))
+}
+
+/// The differences between the manifest and the lakefiles, each as a
+/// diagnostic, and the manifest of the root, relative to it. `zan sync
+/// --check` uses it. It uses no network and writes nothing.
+pub(crate) fn differences(
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(String, Vec<Diagnostic>), Diagnostic> {
+    let seen = inspect(global, out)?;
+    let files = seen.files();
+    let list = seen
+        .report
+        .drift
+        .iter()
+        .map(|d| d.to_diagnostic(files))
+        .collect();
+    Ok((seen.manifest, list))
 }
 
 /// What [`inspect`] found in the workspace.
