@@ -236,6 +236,30 @@ impl Repo<'_> {
         Ok(TreeEntry::find(&listed, path).is_some())
     }
 
+    /// Whether the store already has the commit `rev`. This does not
+    /// fetch, and it does not take the lock: git only reads.
+    ///
+    /// # Errors
+    ///
+    /// git cannot start.
+    pub fn has_commit(&self, rev: &Rev) -> Result<bool, Error> {
+        if !self.path.is_dir() {
+            return Ok(false);
+        }
+        let git = &self.store.git;
+        let mut cmd = git.local();
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .arg("--git-dir")
+            .arg(&self.path)
+            .args(["cat-file", "-e", &format!("{}^{{commit}}", rev.as_str())])
+            .stdin(std::process::Stdio::null());
+        let output = cmd.output().map_err(|source| Error::GitMissing {
+            program: git.program().to_path_buf(),
+            source,
+        })?;
+        Ok(output.status.success())
+    }
+
     /// The output of `git ls-tree` for one path. The caller holds the lock.
     ///
     /// `ls-tree` exits with 0 and prints nothing if the path is absent.

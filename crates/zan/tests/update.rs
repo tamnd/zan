@@ -51,6 +51,10 @@ impl Home {
     }
 
     fn zan(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.zan_with(cwd, args, &[])
+    }
+
+    fn zan_with(&self, cwd: &Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
         let mut command = Command::new(BIN);
         command
             .args(args)
@@ -68,6 +72,7 @@ impl Home {
             // No test may reach Reservoir.
             .env("RESERVOIR_API_URL", "http://127.0.0.1:9/api/v1");
         self.env(&mut command);
+        command.envs(vars.iter().copied());
         command.output().unwrap()
     }
 
@@ -306,4 +311,185 @@ fn a_bad_url_map_is_an_error() {
         "{}",
         text(&out.stderr)
     );
+}
+
+/// A new commit in the repository `dir`.
+fn bump(home: &Home, dir: &Path, name: &str) -> String {
+    fs::write(dir.join(format!("{name}.txt")), name).unwrap();
+    home.commit(dir, name)
+}
+
+/// The directories in `.lake/zan/kept`.
+fn kept(ws: &Path) -> Vec<PathBuf> {
+    match fs::read_dir(ws.join(".lake").join("zan").join("kept")) {
+        Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[test]
+fn commits_of_the_user_in_a_clone_are_kept() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (dep, url) = home.package("dep", V38);
+    let ws = home.workspace(V38, &url);
+    ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    let clone = ws.join(".lake").join("packages").join("dep");
+
+    // A commit on the detached `HEAD`.
+    let mine = bump(&home, &clone, "mine");
+    bump(&home, &dep, "up1");
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(stderr.contains("Z0311"), "{stderr}");
+    let found = kept(&ws);
+    assert_eq!(found.len(), 1);
+    assert_eq!(home.git(&found[0], &["rev-parse", "HEAD"]), mine);
+
+    // A commit on a branch that is not checked out.
+    let base = home.git(&clone, &["rev-parse", "HEAD"]);
+    home.git(&clone, &["switch", "-q", "-c", "work"]);
+    let work = bump(&home, &clone, "work");
+    home.git(&clone, &["checkout", "-q", "--detach", &base]);
+    assert_eq!(home.git(&clone, &["status", "--porcelain"]), "");
+    bump(&home, &dep, "up2");
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(stderr.contains("Z0311"), "{stderr}");
+    assert_eq!(kept(&ws).len(), 2);
+    assert!(kept(&ws).iter().any(|k| k.join(".git").exists()
+        && home.git(
+            k,
+            &["for-each-ref", "--format=%(objectname)", "refs/heads/work"]
+        ) == work));
+
+    // A stash.
+    fs::write(clone.join("lakefile.toml"), "name = \"dep\"\n# mine\n").unwrap();
+    home.git(&clone, &["stash", "push", "-q"]);
+    assert_eq!(home.git(&clone, &["status", "--porcelain"]), "");
+    bump(&home, &dep, "up3");
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(stderr.contains("Z0311"), "{stderr}");
+    assert_eq!(kept(&ws).len(), 3);
+}
+
+#[test]
+fn clean_clones_of_zan_and_lake_are_removed() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (dep, url) = home.package("dep", V38);
+    let ws = home.workspace(V38, &url);
+    ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    let packages = ws.join(".lake").join("packages");
+    let clone = packages.join("dep");
+
+    // A checkout of zan.
+    let c2 = bump(&home, &dep, "up1");
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(!stderr.contains("Z0311"), "{stderr}");
+    assert_eq!(home.git(&clone, &["rev-parse", "HEAD"]), c2);
+
+    // Lake from v4.35 makes a clone with `git init` and `git fetch`.
+    fs::remove_dir_all(&clone).unwrap();
+    fs::create_dir_all(&clone).unwrap();
+    home.git(&clone, &["init", "-q"]);
+    home.git(&clone, &["remote", "add", "origin", &url]);
+    home.git(&clone, &["fetch", "-q", "origin"]);
+    home.git(&clone, &["checkout", "-q", "--detach", &c2]);
+    let c3 = bump(&home, &dep, "up2");
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(!stderr.contains("Z0311"), "{stderr}");
+    assert_eq!(home.git(&clone, &["rev-parse", "HEAD"]), c3);
+
+    // Lake before v4.35 runs `git clone`, which makes a branch.
+    fs::remove_dir_all(&clone).unwrap();
+    home.git(&packages, &["clone", "-q", &url, "dep"]);
+    home.git(&clone, &["checkout", "-q", "--detach", &c3]);
+    let c4 = bump(&home, &dep, "up3");
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(!stderr.contains("Z0311"), "{stderr}");
+    assert_eq!(home.git(&clone, &["rev-parse", "HEAD"]), c4);
+    assert_eq!(kept(&ws), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_clone_that_a_kill_left_aside_is_not_lost() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, url) = home.package("dep", V38);
+    let ws = home.workspace(V38, &url);
+    ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    let packages = ws.join(".lake").join("packages");
+    let clone = packages.join("dep");
+
+    // A kill after zan moved the clone aside, and in a copy.
+    let aside = packages.join(".zan-aside-1-2-3-dep");
+    fs::rename(&clone, &aside).unwrap();
+    fs::create_dir_all(packages.join(".zan-copy-1-2-3")).unwrap();
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(!stderr.contains("Z0311"), "{stderr}");
+    assert!(clone.join("lakefile.toml").is_file());
+    assert!(!aside.exists());
+    assert!(!packages.join(".zan-copy-1-2-3").exists());
+
+    // A kill after the new clone: the old one goes to `kept`.
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("mine.txt"), "mine").unwrap();
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(stderr.contains("Z0311"), "{stderr}");
+    assert!(!aside.exists());
+    let found = kept(&ws);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].join("mine.txt").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_lean_toolchain_is_written_through_the_link() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, url) = home.package("dep", V38);
+    let ws = home.workspace("leanprover/lean4:v4.37.0", &url);
+    // The link goes out of the workspace, as in a test project.
+    let real = home.root.join("lean-toolchain");
+    fs::rename(ws.join("lean-toolchain"), &real).unwrap();
+    std::os::unix::fs::symlink("../lean-toolchain", ws.join("lean-toolchain")).unwrap();
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(stderr.contains("updating toolchain to"), "{stderr}");
+    let link = fs::symlink_metadata(ws.join("lean-toolchain")).unwrap();
+    assert!(link.file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&real).unwrap(), V38);
+    assert_eq!(manifest(&ws)["packages"][0]["name"], "dep");
+}
+
+#[test]
+fn a_held_lock_stops_the_update() {
+    let home = Home::new();
+    let ws = home.dir("ws");
+    fs::write(ws.join("lakefile.toml"), "name = \"app\"\n").unwrap();
+    fs::write(ws.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+    let dir = home.dir("ws/.lake/zan");
+    let _held = zan_fs::LockOptions::exclusive()
+        .lock(&dir.join("lock"), |_| {})
+        .unwrap();
+    let out = home.zan_with(
+        &ws,
+        &["update", "--lake-compat"],
+        &[("ZAN_LOCK_TIMEOUT", "0")],
+    );
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("Z0507"), "{}", text(&out.stderr));
+    assert!(!ws.join("lake-manifest.json").exists());
+    // A dry run writes nothing, so it does not need the lock.
+    ok(&home.zan_with(
+        &ws,
+        &["update", "--lake-compat", "--dry-run"],
+        &[("ZAN_LOCK_TIMEOUT", "0")],
+    ));
 }

@@ -114,3 +114,67 @@ fn clone_state_reads_head_and_origin_and_sees_changes() {
     let state = git.clone_state(&dir).unwrap().unwrap();
     assert_eq!(state.origin.as_deref(), Some("https://example.com/other"));
 }
+
+#[test]
+fn clone_local_tips_sees_commits_of_the_user() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let git = fx.zan_git();
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    let old = &fx.revs[1];
+
+    // A checkout of zan has only HEAD. Its tip is the old revision, and the
+    // store has it.
+    let zan = fx.path("work/zan");
+    fx.checkout(&repos, old, &zan);
+    let tips = git.clone_local_tips(&zan, &[]).unwrap();
+    assert!(tips.iter().all(|t| repo.has_commit(t).unwrap()), "{tips:?}");
+    assert_eq!(
+        git.clone_local_tips(&zan, std::slice::from_ref(old))
+            .unwrap(),
+        []
+    );
+
+    // A clone of Lake has its remote branches, so nothing is local.
+    let lake = fx.path("work/lake");
+    fx.lake_clone(old, &lake);
+    assert_eq!(git.clone_local_tips(&lake, &[]).unwrap(), []);
+
+    // A commit on a detached HEAD.
+    let detached = fx.path("work/detached");
+    fx.lake_clone(old, &detached);
+    fx.git(&detached, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    let tips = git
+        .clone_local_tips(&detached, std::slice::from_ref(old))
+        .unwrap();
+    assert_eq!(tips.len(), 1);
+    assert!(!repo.has_commit(&tips[0]).unwrap());
+
+    // A commit on a branch that is not checked out.
+    let branch = fx.path("work/branch");
+    fx.lake_clone(old, &branch);
+    fx.git(&branch, &["checkout", "-q", "-b", "work"]);
+    fx.git(&branch, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+    fx.git(&branch, &["checkout", "-q", "--detach", old.as_str()]);
+    assert_eq!(
+        git.clone_local_tips(&branch, std::slice::from_ref(old))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A stash.
+    let stash = fx.path("work/stash");
+    fx.lake_clone(old, &stash);
+    std::fs::write(stash.join("lakefile.toml"), "changed").unwrap();
+    fx.git(&stash, &["stash", "push", "-q"]);
+    assert!(!git.clone_changed(&stash).unwrap());
+    assert_eq!(
+        git.clone_local_tips(&stash, std::slice::from_ref(old))
+            .unwrap()
+            .len(),
+        1
+    );
+}

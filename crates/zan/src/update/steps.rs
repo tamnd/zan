@@ -5,8 +5,15 @@
 //! checks again before it changes anything: no part of the path under
 //! the base directory is a symbolic link, and the canonical parent of the
 //! target is inside the canonical base directory.
+//!
+//! zan never removes work of the user. Before it replaces a clone, it
+//! checks for changes in the files and for commits that no remote, tag,
+//! old manifest or Git store has. A clone with such work goes to
+//! `.lake/zan/kept`. A kill in the middle can leave a clone aside as
+//! `.zan-aside-*` in the packages directory: [`tidy`] puts it back or
+//! keeps it at the start of the next run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,6 +28,12 @@ use super::Error;
 use super::commit::{io_error, native};
 use super::source::{LazyGit, remote};
 
+/// The prefix of a clone that zan moved aside to replace it.
+const ASIDE: &str = ".zan-aside-";
+
+/// The prefix of a copy that is not complete.
+const COPY: &str = ".zan-copy-";
+
 /// Runs the steps of one resolution.
 pub(crate) struct Runner<'s, 'a> {
     /// The workspace directory.
@@ -30,6 +43,9 @@ pub(crate) struct Runner<'s, 'a> {
     git: &'s mut LazyGit<'a>,
     /// The URLs that the user wrote. They can be local paths.
     user_urls: &'s BTreeSet<String>,
+    /// The commit of each clone in the old manifest, by the directory of
+    /// its step. A clone at this commit has no commits of the user.
+    known: &'s BTreeMap<String, Rev>,
     /// The warnings for the user, for example about a package that zan
     /// moved aside.
     pub(crate) warnings: Vec<Diagnostic>,
@@ -42,12 +58,14 @@ impl<'s, 'a> Runner<'s, 'a> {
         packages_dir: &'s str,
         git: &'s mut LazyGit<'a>,
         user_urls: &'s BTreeSet<String>,
+        known: &'s BTreeMap<String, Rev>,
     ) -> Self {
         Runner {
             ws,
             packages_dir,
             git,
             user_urls,
+            known,
             warnings: Vec::new(),
         }
     }
@@ -80,8 +98,8 @@ impl<'s, 'a> Runner<'s, 'a> {
     /// A clone that is at the commit stays. zan sets its remote, as Lake
     /// does. In other cases zan moves the old directory aside, makes a new
     /// clone from the Git store, and moves the `.lake` directory of the
-    /// old clone into it. zan removes the old clone if it had no changes.
-    /// Else it keeps it in `.lake/zan/kept` and warns.
+    /// old clone into it. zan removes the old clone if it had no work of
+    /// the user. Else it keeps it in `.lake/zan/kept` and warns.
     fn checkout(&mut self, dir: &str, url: &str, commit: &str) -> Result<(), Error> {
         let target = self.checked(self.packages_dir, dir, true)?;
         let rev = Rev::parse(commit).map_err(Error::Git)?;
@@ -116,26 +134,33 @@ impl<'s, 'a> Runner<'s, 'a> {
             }
             return Ok(());
         }
-        self.replace(dir, &target, &rev, &remote, state.is_some())
+        let old = state.map(|s| s.origin);
+        self.replace(dir, &target, &rev, &remote, old.as_ref())
     }
 
     /// Move the old directory at `target` aside and make a new clone.
+    /// `old` is `Some` with the URL of its `origin` if the old directory
+    /// is a clone.
     fn replace(
         &mut self,
         dir: &str,
         target: &Path,
         rev: &Rev,
         remote: &RemoteUrl,
-        was_clone: bool,
+        old: Option<&Option<String>>,
     ) -> Result<(), Error> {
-        let changed = if was_clone {
-            let git = self.git.git().map_err(Error::Git)?;
+        let was_clone = old.is_some();
+        let changed = match old {
             // A clone that git cannot read is kept.
-            git.clone_changed(target).unwrap_or(true)
-        } else {
-            true
+            Some(origin) => self
+                .user_work(dir, target, remote, origin.as_deref())
+                .unwrap_or(true),
+            None => true,
         };
-        let aside = target.with_file_name(format!(".zan-aside-{}", unique()));
+        let name = target
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let aside = target.with_file_name(format!("{ASIDE}{}-{name}", unique()));
         fs::rename(target, &aside).map_err(io_error("rename", target))?;
         if let Err(e) = self.fresh(rev, target, remote) {
             let _ = fs::rename(&aside, target);
@@ -152,31 +177,49 @@ impl<'s, 'a> Runner<'s, 'a> {
         if !changed {
             return fs::remove_dir_all(&aside).map_err(io_error("remove", &aside));
         }
-        let kept = self.keep(dir, &aside);
-        self.warnings.push(
-            Diagnostic::new(
-                Code::PackageModified,
-                format!(
-                    "`{dir}` had changes that a new checkout would lose, so zan moved it to {}",
-                    kept.display()
-                ),
-            )
-            .hint("Copy the changes you need from there, then remove it"),
-        );
+        let kept = keep(self.ws, &name, &aside);
+        self.warnings.push(kept_warning(
+            &format!("`{dir}` had changes or commits that a new checkout would lose"),
+            &kept,
+        ));
         Ok(())
     }
 
-    /// Move a directory that has changes to `.lake/zan/kept`. If zan
-    /// cannot move it, it stays where it is.
-    fn keep(&self, dir: &str, aside: &Path) -> PathBuf {
-        let name = dir.rsplit('/').next().unwrap_or(dir);
-        let kept_dir = self.ws.join(".lake").join("zan").join("kept");
-        let kept = kept_dir.join(format!("{name}-{}", unique()));
-        if fs::create_dir_all(&kept_dir).is_ok() && fs::rename(aside, &kept).is_ok() {
-            kept
-        } else {
-            aside.to_path_buf()
+    /// Whether the clone at `target` has work of the user that a new
+    /// clone would lose: a change in the files, or a commit at `HEAD`, a
+    /// branch or the stash that these places do not have: a remote or a
+    /// tag of the clone, the commit of the old manifest, and the Git store
+    /// of `remote` or of the old `origin`.
+    fn user_work(
+        &mut self,
+        dir: &str,
+        target: &Path,
+        remote: &RemoteUrl,
+        origin: Option<&str>,
+    ) -> Result<bool, zan_git::Error> {
+        let known: Vec<Rev> = self.known.get(dir).cloned().into_iter().collect();
+        let origin =
+            origin.and_then(|url| super::source::remote(self.ws, url, self.user_urls).ok());
+        let repos = self.git.repos()?;
+        let git = repos.git();
+        if git.clone_changed(target)? {
+            return Ok(true);
         }
+        let mut tips = git.clone_local_tips(target, &known)?;
+        for url in std::iter::once(remote).chain(origin.as_ref()) {
+            if tips.is_empty() {
+                break;
+            }
+            let repo = repos.open(url)?;
+            let mut missing = Vec::new();
+            for tip in tips {
+                if !repo.has_commit(&tip)? {
+                    missing.push(tip);
+                }
+            }
+            tips = missing;
+        }
+        Ok(!tips.is_empty())
     }
 
     /// Make a new clone at `target`, which does not exist.
@@ -193,7 +236,12 @@ impl<'s, 'a> Runner<'s, 'a> {
     fn copy(&self, from: &str, to: &str) -> Result<(), Error> {
         let target = self.checked(self.packages_dir, to, true)?;
         let src = self.ws.join(from);
-        let tmp = target.with_file_name(format!(".zan-copy-{}", unique()));
+        let tmp = target.with_file_name(format!("{COPY}{}", unique()));
+        // `checked` makes only the packages directory. The target can be
+        // deeper.
+        if let Some(parent) = tmp.parent() {
+            fs::create_dir_all(parent).map_err(io_error("create", parent))?;
+        }
         fs::create_dir(&tmp).map_err(io_error("create", &tmp))?;
         let skip: Vec<PathBuf> = [&target, &tmp]
             .into_iter()
@@ -272,6 +320,74 @@ impl<'s, 'a> Runner<'s, 'a> {
         }
         Ok(native(&base_dir, &rest))
     }
+}
+
+/// Clean the packages directory `packages_dir` after a kill: remove each
+/// copy that is not complete, and put each clone that zan moved aside
+/// back. If its place has a new clone, zan moves the old one to
+/// `.lake/zan/kept`. Gives the warnings for the user.
+pub(crate) fn tidy(ws: &Path, packages_dir: &str) -> Result<Vec<Diagnostic>, Error> {
+    let dir = native(ws, &normalize(packages_dir));
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io_error("read", &dir)(e)),
+    };
+    let mut warnings = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io_error("read", &dir))?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if file_name.starts_with(COPY) && is_dir {
+            fs::remove_dir_all(&path).map_err(io_error("remove", &path))?;
+            continue;
+        }
+        let Some(rest) = file_name.strip_prefix(ASIDE) else {
+            continue;
+        };
+        // The rest is `PID-NANOS-COUNT-NAME`.
+        let name = rest
+            .splitn(4, '-')
+            .nth(3)
+            .filter(|n| !n.is_empty() && !n.starts_with('.'));
+        if let Some(name) = name {
+            let target = dir.join(name);
+            if fs::symlink_metadata(&target).is_err() {
+                fs::rename(&path, &target).map_err(io_error("rename", &path))?;
+                continue;
+            }
+        }
+        let name = name.unwrap_or("package");
+        let kept = keep(ws, name, &path);
+        warnings.push(kept_warning(
+            &format!("an earlier `zan update` stopped and left the old clone of `{name}` aside"),
+            &kept,
+        ));
+    }
+    Ok(warnings)
+}
+
+/// Move a directory with work of the user to `.lake/zan/kept`. If zan
+/// cannot move it, it stays where it is. Gives where it is.
+fn keep(ws: &Path, name: &str, aside: &Path) -> PathBuf {
+    let kept_dir = ws.join(".lake").join("zan").join("kept");
+    let kept = kept_dir.join(format!("{name}-{}", unique()));
+    if fs::create_dir_all(&kept_dir).is_ok() && fs::rename(aside, &kept).is_ok() {
+        kept
+    } else {
+        aside.to_path_buf()
+    }
+}
+
+/// The warning about a clone that zan keeps at `kept`. `what` is the
+/// start of the sentence.
+fn kept_warning(what: &str, kept: &Path) -> Diagnostic {
+    Diagnostic::new(
+        Code::PackageModified,
+        format!("{what}, so zan moved it to {}", kept.display()),
+    )
+    .hint("Copy the changes you need from there, then remove it")
 }
 
 /// The reason of a refusal, as a part of a sentence.
@@ -380,7 +496,8 @@ mod tests {
         let store = zan_store::Store::open(dir.path().join("store")).unwrap();
         let mut git = LazyGit::new(&store);
         let urls = BTreeSet::new();
-        let runner = Runner::new(&ws, ".lake/packages", &mut git, &urls);
+        let known = BTreeMap::new();
+        let runner = Runner::new(&ws, ".lake/packages", &mut git, &urls, &known);
         let err = runner
             .checked(".lake/packages", ".lake/packages/evil/x", true)
             .unwrap_err();
@@ -409,7 +526,8 @@ mod tests {
         let store = zan_store::Store::open(ws.join("store")).unwrap();
         let mut git = LazyGit::new(&store);
         let urls = BTreeSet::new();
-        let runner = Runner::new(&ws, "dep/pkgs", &mut git, &urls);
+        let known = BTreeMap::new();
+        let runner = Runner::new(&ws, "dep/pkgs", &mut git, &urls, &known);
         runner.copy("dep", "dep/pkgs/dep").unwrap();
         let copied = ws.join("dep/pkgs/dep");
         assert_eq!(fs::read_to_string(copied.join("a.txt")).unwrap(), "a");

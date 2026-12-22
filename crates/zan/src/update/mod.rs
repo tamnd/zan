@@ -12,6 +12,10 @@
 //! When Lake changes the toolchain, it writes `lean-toolchain` and runs
 //! again with the new toolchain. zan does the same rounds in one process:
 //! it keeps the new toolchain in memory until the last round is done.
+//!
+//! zan holds the lock of the workspace, [`lock_workspace`], for the whole
+//! run. zan does not run the `post_update` hooks of packages yet. It says
+//! so after an update that changed the manifest.
 
 mod commit;
 mod source;
@@ -25,6 +29,8 @@ use std::process::ExitCode;
 
 use zan_cli::args::{GlobalArgs, UpdateArgs};
 use zan_errors::{Code, Diagnostic, Exit};
+use zan_fs::{LockError, LockFile, LockOptions};
+use zan_git::Rev;
 use zan_imports::Name;
 use zan_output::Event as OutEvent;
 use zan_reservoir::Reservoir;
@@ -42,7 +48,7 @@ use zan_workspace::{
 use crate::Output;
 use crate::active::{self, Found as Active};
 use crate::toolchain::Context;
-use commit::{NewFile, native};
+use commit::{NewFile, Snapshot, native};
 use source::{LazyGit, Prober, RealSource};
 use steps::Runner;
 
@@ -56,6 +62,9 @@ const MAX_ROUNDS: usize = 4;
 
 /// The `lean-toolchain` file, relative to the workspace.
 const TOOLCHAIN_FILE: &str = "lean-toolchain";
+
+/// The lock of the workspace, relative to it.
+const LOCK: [&str; 3] = [".lake", "zan", "lock"];
 
 /// An error of `zan update` that is not an error of a crate below.
 #[derive(Debug)]
@@ -95,13 +104,21 @@ pub(crate) enum Error {
         /// The toolchain.
         toolchain: String,
     },
-    /// The plan of an earlier `zan update` is not valid.
+    /// The plan of an earlier `zan update` is not valid, or a file of the
+    /// plan changed after the earlier run stopped.
     Plan {
         /// The plan file.
         path: PathBuf,
         /// What is wrong.
         reason: String,
     },
+    /// A file that zan must write changed while zan ran.
+    Changed {
+        /// The file.
+        path: PathBuf,
+    },
+    /// zan cannot take the lock of the workspace.
+    Lock(LockError),
 }
 
 impl Error {
@@ -121,7 +138,15 @@ impl Error {
             Error::Unsafe { .. } => Code::UnsafePackagePath,
             Error::Git(e) => e.code(),
             Error::TooManyRestarts { .. } => Code::ToolchainConflict,
-            Error::Plan { .. } => Code::Invariant,
+            Error::Plan { .. } | Error::Changed { .. } => Code::Invariant,
+            Error::Lock(LockError::Io(e)) => match e.kind() {
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                    Code::PermissionDenied
+                }
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
+                _ => Code::Internal,
+            },
+            Error::Lock(_) => Code::LockTimeout,
         }
     }
 
@@ -143,6 +168,11 @@ impl Error {
                     path.display()
                 ))
             }
+            Error::Changed { .. } => Diagnostic::new(self.code(), self.to_string())
+                .hint("Run `zan update --lake-compat` again"),
+            Error::Lock(LockError::Io(_)) => Diagnostic::new(self.code(), self.to_string()),
+            Error::Lock(_) => Diagnostic::new(self.code(), self.to_string())
+                .hint("Wait for the other zan to stop, or set `ZAN_LOCK_TIMEOUT` to wait longer"),
             _ => Diagnostic::new(self.code(), self.to_string()),
         }
     }
@@ -171,6 +201,12 @@ impl fmt::Display for Error {
             Error::Plan { path, reason } => {
                 write!(f, "the plan {} is not valid: {reason}", path.display())
             }
+            Error::Changed { path } => write!(
+                f,
+                "{} changed while zan ran, so zan wrote no file",
+                path.display()
+            ),
+            Error::Lock(e) => write!(f, "cannot lock the workspace: {e}"),
         }
     }
 }
@@ -232,9 +268,14 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
     let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
         .map_err(|e| e.to_diagnostic())?;
     let ws = found.dir.clone();
-    if !args.dry_run {
+    // A dry run writes nothing, so it does not take the lock.
+    let _lock = if args.dry_run {
+        None
+    } else {
+        let lock = lock_workspace(&ws, out)?;
         recover(&ws, out)?;
-    }
+        Some(lock)
+    };
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let url_map = url_map()?;
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
@@ -245,51 +286,52 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
         &store,
     )
     .refresh(true);
+    let run = Run {
+        args,
+        global,
+        cx: &cx,
+        found: &found,
+        store: &store,
+        reservoir: &reservoir,
+        url_map: &url_map,
+        out,
+    };
     let mut git = LazyGit::new(&store);
     let mut active: Active = active::find(&cx, global.toolchain.as_deref(), &settings)?;
     let original = active.name.to_string();
     // The text of `lean-toolchain` after a change that zan did not write
     // yet.
     let mut toolchain_file: Option<String> = None;
-    for round in 0..MAX_ROUNDS {
-        let name = active.name.to_string();
-        let Some(epoch) = epoch_of(&name, out) else {
+    let mut start: Option<Start> = None;
+    for _ in 0..MAX_ROUNDS {
+        let Some(epoch) = epoch_of(&active.name.to_string(), out) else {
             return delegate(&ws, &original, args, global, out);
         };
-        let mut events = Vec::new();
-        let (input, user_urls, result) = {
-            // One prober for the round, so zan probes the root once.
-            let mut prober = Prober::new(&store, &ws, || {
-                crate::proxy::toolchain_dir(&cx, global, &active)
-            });
-            let config = read_root(&ws, &found, &name, &mut prober, round == 0, out)?;
-            let root = root_of(config, &found);
-            let user_urls = user_urls(&root.requires, &url_map);
-            let input = input_of(args, &ws, root, &url_map, epoch, &mut git)?;
-            let mut source = RealSource::new(
-                &ws,
-                &store,
-                &mut git,
-                &reservoir,
-                &mut prober,
-                &name,
-                user_urls.clone(),
-                toolchain_file.clone(),
-            );
-            let result = zan_resolver::resolve(&input, epoch, &mut source, &mut events);
-            (input, user_urls, result)
+        let round = run.round(
+            &active,
+            epoch,
+            toolchain_file.as_deref(),
+            &mut git,
+            &mut start,
+        )?;
+        let disk = Disk {
+            ws: &ws,
+            root: &round.input.root,
+            user_urls: &round.user_urls,
+            start: start.as_ref().ok_or_else(|| invariant("no first round"))?,
         };
-        for event in &events {
-            show_event(event, out);
-        }
-        match result.map_err(|e| e.to_diagnostic())? {
+        match round.outcome {
             Outcome::Done(resolution) => {
-                let files = Files {
-                    ws: &ws,
-                    root: &input.root,
-                    toolchain_file: toolchain_file.as_deref(),
-                };
-                finish(&files, &resolution, &mut git, &user_urls, args.dry_run, out)?;
+                let new = toolchain_file.as_deref();
+                finish(
+                    &disk,
+                    new,
+                    &resolution,
+                    &round.hooks,
+                    &mut git,
+                    args.dry_run,
+                    out,
+                )?;
                 return Ok(Ended::Done);
             }
             Outcome::Restart { toolchain, steps } => {
@@ -301,14 +343,7 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
                     ));
                     return Ok(Ended::Done);
                 }
-                run_steps(
-                    &ws,
-                    &input.root.packages_dir,
-                    &mut git,
-                    &user_urls,
-                    &steps,
-                    out,
-                )?;
+                run_steps(&disk, &mut git, &steps, out)?;
                 if matches!(Rules::of(&new), Rules::Unknown) {
                     // zan wrote no file yet, so the real Lake starts from
                     // the old toolchain.
@@ -326,6 +361,134 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
         toolchain: active.name.to_string(),
     }
     .into())
+}
+
+/// An internal error: a check in zan failed.
+fn invariant(what: &str) -> Diagnostic {
+    Diagnostic::new(Code::Invariant, format!("zan update: {what}"))
+}
+
+/// Take the lock of the workspace `ws`, `.lake/zan/lock`. Each command
+/// that writes the manifest or `lean-toolchain` holds it until it ends:
+/// `zan update`, `zan add` and `zan remove`. If another zan holds it, zan
+/// says so and waits, up to `ZAN_LOCK_TIMEOUT`.
+pub(crate) fn lock_workspace(ws: &Path, out: &Output) -> Result<LockFile, Diagnostic> {
+    let path = LOCK
+        .iter()
+        .fold(ws.to_path_buf(), |path, part| path.join(part));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(commit::io_error("create", dir))?;
+    }
+    LockOptions::exclusive()
+        .lock(&path, |holder| {
+            let who = holder.map_or_else(String::new, |pid| format!(" (process {pid})"));
+            out.note(&format!(
+                "another zan{who} changes this workspace; zan waits for it"
+            ));
+        })
+        .map_err(|e| Error::Lock(e).into())
+}
+
+/// What stays the same in each round.
+struct Run<'r, 'a> {
+    args: &'r UpdateArgs,
+    global: &'r GlobalArgs,
+    cx: &'r Context,
+    found: &'r zan_workspace::Found,
+    store: &'r Store,
+    reservoir: &'r Reservoir<'a>,
+    url_map: &'r BTreeMap<Name, String>,
+    out: &'r Output,
+}
+
+/// What one round gives.
+struct Round {
+    /// The input of the resolver.
+    input: Input,
+    /// The URLs that the user wrote.
+    user_urls: BTreeSet<String>,
+    /// The packages with `post_update` hooks.
+    hooks: BTreeSet<String>,
+    /// The result of the resolver.
+    outcome: Outcome,
+}
+
+/// What zan read at the start of the run, before it changed anything.
+struct Start {
+    /// The manifest of the root.
+    manifest: Snapshot,
+    /// `lean-toolchain`.
+    toolchain: Snapshot,
+}
+
+impl<'a> Run<'_, 'a> {
+    /// Read the root and run the resolver with the toolchain `active`.
+    /// The first round also reads the files at the start, and cleans the
+    /// packages directory after a kill.
+    fn round(
+        &self,
+        active: &Active,
+        epoch: UpdateEpoch,
+        toolchain_file: Option<&str>,
+        git: &mut LazyGit<'a>,
+        start: &mut Option<Start>,
+    ) -> Result<Round, Diagnostic> {
+        let ws = &self.found.dir;
+        let name = active.name.to_string();
+        // One prober for the round, so zan probes the root once.
+        let mut prober = Prober::new(self.store, ws, || {
+            crate::proxy::toolchain_dir(self.cx, self.global, active)
+        });
+        let first = start.is_none();
+        let config = read_root(ws, self.found, &name, &mut prober, first, self.out)?;
+        let root_hooks = config.post_update_hooks > 0;
+        let root = root_of(config, self.found);
+        if first {
+            *start = Some(self.start(&root)?);
+        }
+        let user_urls = user_urls(&root.requires, self.url_map);
+        let input = input_of(self.args, ws, root, self.url_map, epoch, git)?;
+        let mut events = Vec::new();
+        let mut source = RealSource::new(
+            ws,
+            self.store,
+            git,
+            self.reservoir,
+            &mut prober,
+            &name,
+            user_urls.clone(),
+            toolchain_file.map(str::to_owned),
+        );
+        let result = zan_resolver::resolve(&input, epoch, &mut source, &mut events);
+        let mut hooks = source.hooks;
+        if root_hooks {
+            hooks.insert(input.root.name.to_string_unescaped());
+        }
+        for event in &events {
+            show_event(event, self.out);
+        }
+        Ok(Round {
+            outcome: result.map_err(|e| e.to_diagnostic())?,
+            input,
+            user_urls,
+            hooks,
+        })
+    }
+
+    /// Read the files at the start of the run. Without `--dry-run`, also
+    /// clean the packages directory after a kill.
+    fn start(&self, root: &Root) -> Result<Start, Diagnostic> {
+        let ws = &self.found.dir;
+        if !self.args.dry_run {
+            for warning in steps::tidy(ws, &root.packages_dir)? {
+                self.out.warn_diagnostic(&warning);
+            }
+        }
+        Ok(Start {
+            manifest: Snapshot::take(ws, &root.manifest_file)?,
+            toolchain: Snapshot::take(ws, TOOLCHAIN_FILE)?,
+        })
+    }
 }
 
 /// The rules for the toolchain `name`. `None` if zan does not know them.
@@ -398,33 +561,30 @@ fn root_of(config: PackageConfig, found: &zan_workspace::Found) -> Root {
     }
 }
 
-/// Where the files of the last round go.
-struct Files<'a> {
+/// Where the steps and the files of a round go.
+struct Disk<'a> {
     ws: &'a Path,
     root: &'a Root,
-    /// The new `lean-toolchain`, if a round changed it.
-    toolchain_file: Option<&'a str>,
+    /// The URLs that the user wrote.
+    user_urls: &'a BTreeSet<String>,
+    start: &'a Start,
 }
 
 /// The last round: run the steps, then write the manifest and
-/// `lean-toolchain` together. A dry run only shows them.
+/// `lean-toolchain` together. `toolchain_file` is the new
+/// `lean-toolchain`, if a round changed it. A dry run only shows them.
 fn finish(
-    files: &Files<'_>,
+    disk: &Disk<'_>,
+    toolchain_file: Option<&str>,
     resolution: &zan_resolver::Resolution,
+    hooks: &BTreeSet<String>,
     git: &mut LazyGit<'_>,
-    user_urls: &BTreeSet<String>,
     dry_run: bool,
     out: &Output,
 ) -> Result<(), Diagnostic> {
-    let mut new = vec![NewFile {
-        rel: &files.root.manifest_file,
-        bytes: resolution.text.as_bytes(),
-    }];
-    if let Some(text) = files.toolchain_file {
-        new.push(NewFile {
-            rel: TOOLCHAIN_FILE,
-            bytes: text.as_bytes(),
-        });
+    let mut new: Vec<NewFile<'_>> = vec![disk.start.manifest.with(resolution.text.as_bytes())];
+    if let Some(text) = toolchain_file {
+        new.push(disk.start.toolchain.with(text.as_bytes()));
     }
     if dry_run {
         show_plan(&resolution.steps, out);
@@ -433,17 +593,62 @@ fn finish(
         }
         return Ok(());
     }
-    run_steps(
-        files.ws,
-        &files.root.packages_dir,
-        git,
-        user_urls,
-        &resolution.steps,
-        out,
-    )?;
-    let written = commit::write_files(files.ws, &new)?;
+    run_steps(disk, git, &resolution.steps, out)?;
+    let written = commit::write_files(disk.ws, &new)?;
     show_written(&written, out);
+    if written.contains(&disk.start.manifest.rel) {
+        let in_manifest: BTreeSet<String> = resolution
+            .manifest
+            .packages
+            .iter()
+            .map(|p| p.name.to_string_unescaped())
+            .chain([disk.root.name.to_string_unescaped()])
+            .collect();
+        let names: Vec<&str> = hooks
+            .intersection(&in_manifest)
+            .map(String::as_str)
+            .collect();
+        if let Some(line) = hooks_line(&names) {
+            out.warn(&line);
+        }
+    }
     Ok(())
+}
+
+/// The line about the `post_update` hooks that zan did not run, for the
+/// packages `names`. `None` if there are none.
+fn hooks_line(names: &[&str]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    let mut line = format!(
+        "zan did not run the `post_update` hooks of {}; `lake update` runs them",
+        list.join(", ")
+    );
+    if names.contains(&"mathlib") {
+        line.push_str("; the hook of `mathlib` only gets the build cache, so run `zan cache get`");
+    }
+    Some(line)
+}
+
+/// The commit of each Git package in the old manifest, by the directory of
+/// its clone in `packages_dir`.
+fn known_revs(manifest: Option<&[u8]>, packages_dir: &str) -> BTreeMap<String, Rev> {
+    let Some(manifest) = manifest.and_then(|bytes| zan_manifest::parse(bytes).ok()) else {
+        return BTreeMap::new();
+    };
+    manifest
+        .packages
+        .iter()
+        .filter_map(|entry| match &entry.source {
+            zan_manifest::Source::Git { rev, .. } => Some((
+                zan_resolver::path::join(packages_dir, &entry.name.to_string_unescaped()),
+                Rev::parse(rev).ok()?,
+            )),
+            zan_manifest::Source::Path { .. } => None,
+        })
+        .collect()
 }
 
 /// Read the lakefile of the root. With `show`, zan shows the warnings
@@ -577,14 +782,14 @@ fn url_map() -> Result<BTreeMap<Name, String>, Error> {
 
 /// Run the steps of a round.
 fn run_steps(
-    ws: &Path,
-    packages_dir: &str,
+    disk: &Disk<'_>,
     git: &mut LazyGit<'_>,
-    user_urls: &BTreeSet<String>,
     steps: &[Step],
     out: &Output,
 ) -> Result<(), Diagnostic> {
-    let mut runner = Runner::new(ws, packages_dir, git, user_urls);
+    let packages_dir = &disk.root.packages_dir;
+    let known = known_revs(disk.start.manifest.bytes.as_deref(), packages_dir);
+    let mut runner = Runner::new(disk.ws, packages_dir, git, disk.user_urls, &known);
     let result = steps.iter().try_for_each(|step| runner.run(step));
     for warning in &runner.warnings {
         out.warn_diagnostic(warning);
@@ -672,5 +877,38 @@ fn show_written(written: &[String], out: &Output) {
         out.summary("the manifest is up to date");
     } else {
         out.summary(&format!("wrote {}", written.join(" and ")));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hooks_line_names_the_packages() {
+        assert_eq!(hooks_line(&[]), None);
+        let line = hooks_line(&["app", "mathlib"]).unwrap();
+        assert!(line.contains("`app`, `mathlib`"), "{line}");
+        assert!(line.contains("zan cache get"), "{line}");
+        assert!(!hooks_line(&["app"]).unwrap().contains("zan cache get"));
+    }
+
+    #[test]
+    fn known_revs_come_from_the_old_manifest() {
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let text = format!(
+            r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "name": "app", "lakeDir": ".lake",
+                "packages": [
+                  {{"type": "git", "url": "https://example.invalid/a", "rev": "{rev}", "name": "«a.b»",
+                    "manifestFile": "lake-manifest.json", "inputRev": "main", "inherited": false,
+                    "configFile": "lakefile.toml", "scope": ""}},
+                  {{"type": "path", "dir": "sub", "name": "sub", "manifestFile": "lake-manifest.json",
+                    "inherited": false, "configFile": "lakefile.toml", "scope": ""}}]}}"#
+        );
+        let known = known_revs(Some(text.as_bytes()), ".lake/packages");
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[".lake/packages/a.b"].as_str(), rev);
+        assert!(known_revs(Some(b"not json"), ".lake/packages").is_empty());
+        assert!(known_revs(None, ".lake/packages").is_empty());
     }
 }

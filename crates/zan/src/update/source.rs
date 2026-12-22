@@ -126,6 +126,9 @@ pub(crate) struct RealSource<'s, 'a, 'p> {
     /// The directory for the `lakefile.lean` files of commits.
     scratch: PathBuf,
     next_idx: u32,
+    /// The names of the packages with `post_update` hooks, as the probe
+    /// gives them. zan does not run the hooks.
+    pub(crate) hooks: BTreeSet<String>,
 }
 
 impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
@@ -154,6 +157,7 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             toolchain_file,
             scratch: store.tmp().join("zan-update-lakefiles"),
             next_idx: 1,
+            hooks: BTreeSet::new(),
         }
     }
 
@@ -214,6 +218,9 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             .load(toolchain, &request)
             .map_err(|e| read_error(&ReadError::Probe(e)))?;
         let config = config_of(&loaded.output).map_err(|e| read_error(&e))?;
+        if config.post_update_hooks > 0 {
+            self.hooks.insert(config.name.to_string_unescaped());
+        }
         Ok(config.requires)
     }
 }

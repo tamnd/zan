@@ -76,6 +76,69 @@ impl Git {
         Ok(!output.stdout.is_empty())
     }
 
+    /// The tips of the clone in `dir` that hold commits of the user:
+    /// `HEAD`, each branch in `refs/heads` and `refs/stash`, if the tip
+    /// is not reachable from `refs/remotes/*`, `refs/tags/*` or a commit
+    /// of `known`. A commit of `known` that the clone does not have does
+    /// not count. Each tip is given once.
+    ///
+    /// The caller can then ask whether another place, such as the Git
+    /// store, has the tip. A stash is always a tip of the user, because
+    /// no remote has it.
+    ///
+    /// # Errors
+    ///
+    /// git cannot start, or it cannot read the clone.
+    pub fn clone_local_tips(&self, dir: &Path, known: &[Rev]) -> Result<Vec<Rev>, Error> {
+        let refs = self.in_clone(
+            dir,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/heads",
+                "refs/stash",
+            ],
+        )?;
+        if !refs.status.success() {
+            return Err(failed("for-each-ref", &refs));
+        }
+        let mut tips: Vec<String> = String::from_utf8_lossy(&refs.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let head = self.in_clone(dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+        if head.status.success() {
+            tips.push(String::from_utf8_lossy(&head.stdout).trim().to_owned());
+        }
+        tips.sort();
+        tips.dedup();
+        let mut present = Vec::new();
+        for rev in known {
+            let spec = format!("{}^{{commit}}", rev.as_str());
+            if self
+                .in_clone(dir, &["cat-file", "-e", &spec])?
+                .status
+                .success()
+            {
+                present.push(rev.as_str().to_owned());
+            }
+        }
+        let mut local = Vec::new();
+        for tip in tips {
+            let mut args = vec!["rev-list", "--max-count=1", tip.as_str(), "--not"];
+            args.extend(["--remotes", "--tags"]);
+            args.extend(present.iter().map(String::as_str));
+            let output = self.in_clone(dir, &args)?;
+            if !output.status.success() {
+                return Err(failed("rev-list", &output));
+            }
+            if !output.stdout.trim_ascii().is_empty() {
+                local.push(Rev::parse(&tip).map_err(|_| failed("rev-list", &output))?);
+            }
+        }
+        Ok(local)
+    }
+
     /// Sets the URL of the remote `origin` of the clone in `dir`.
     ///
     /// # Errors
