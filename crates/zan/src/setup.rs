@@ -11,8 +11,9 @@
 //!
 //! - the request: the arguments, the header and the environment variables
 //!   that Lake can read;
-//! - the inputs of `lake env`: the toolchain, the current directory and the
-//!   configuration files of the workspace;
+//! - the inputs of `lake env`: the toolchain, the current directory, the
+//!   configuration files of the workspace and the real path of each
+//!   package directory;
 //! - the real path of the file, or that it does not exist: Lake finds the
 //!   module of the file from it, also when the header is on stdin;
 //! - for each module that the file imports: the artifacts in the answer,
@@ -64,18 +65,40 @@
 //! The test `an_artifact_changed_in_place_is_not_seen` shows the behaviour
 //! of zan.
 //!
-//! The records are in `.lake/zan/setup-file-v2` in the workspace, one file
-//! for each request.
+//! The records are in `.lake/zan/setup-file-v3` in the workspace, one file
+//! for each request. A record is binary, with all numbers little-endian:
+//!
+//! - a header of 160 bytes: [`MAGIC`], [`VERSION`] as a `u32`, a `u32` of
+//!   zero, the length of the file as a `u64`, and the offset and the
+//!   length of each section as two `u64`;
+//! - the sections, in this order with no gap: the key, the slots of the
+//!   units, the hashes of the racy files, the offsets of the directory
+//!   paths, the names, the slots of the artifacts, the names of the
+//!   artifacts, and the answer of Lake.
+//!
+//! A slot has 80 bytes: the kind, whether a stat follows, two zero bytes,
+//! five `u32` (the directory, the start and the length of the name, the
+//! first artifact or hash, the count of artifacts), and the stat.
+//!
+//! A hit reads the header and the first five sections in one read. These
+//! are at the start of the file. zan reads the artifacts only when a
+//! directory changed, and the answer only when all checks passed. zan
+//! checks the header against the length of the file and each slot against
+//! its sections before it writes the first byte of the answer. A record
+//! that fails a check is a miss, and Lake runs. zan 0.0.6 to 0.0.8 read
+//! only `setup-file-v2`, so they never read a record of this form.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::ops::Range;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -86,10 +109,17 @@ use crate::proxy::{Prepared, exit, run_error, wait};
 
 /// The name of the directory of the records in `.lake/zan`. A record of an
 /// older version is in another directory, and zan does not read it.
-const RECORDS: &str = "setup-file-v2";
+const RECORDS: &str = "setup-file-v3";
 
-/// The first line of a record.
-const MAGIC: &[u8] = b"zan setup-file v2";
+/// The directories of the records of older versions of zan. zan removes
+/// them when it writes a record.
+const OLD_RECORDS: [&str; 2] = ["setup-file-v1", "setup-file-v2"];
+
+/// The first bytes of a record.
+const MAGIC: &[u8; 16] = b"zan setup-file\n\0";
+
+/// The version of the form of a record, after [`MAGIC`].
+const VERSION: u32 = 3;
 
 /// A file whose time is this near to the end of the run of Lake can have
 /// changed after Lake read it, with no change to its time.
@@ -288,16 +318,9 @@ fn record(
     run: &Range<SystemTime>,
 ) -> Result<(), Skip> {
     let (start, ended) = (run.start, run.end);
-    let configs = lake::inputs(lake, given);
-    let mut packages: Vec<&Path> = configs
-        .iter()
-        .filter(|config| {
-            config
-                .file_name()
-                .is_some_and(|name| name == "lakefile.lean" || name == "lakefile.toml")
-        })
-        .filter_map(|config| config.parent())
-        .collect();
+    let workspace = lake::packages(&lake.cwd);
+    let configs = lake::inputs(lake, given, &workspace);
+    let mut packages: Vec<&Path> = workspace.list.iter().map(PathBuf::as_path).collect();
     packages.sort();
     packages.dedup();
     let core = lake.dir.join("lib/lean");
@@ -343,6 +366,13 @@ fn record(
         }
     }
     let bytes = Record::to_bytes(key.as_bytes(), stdout, &entries).ok_or(Skip::Bytes)?;
+    // The records of an older zan stay on the disk until zan removes them.
+    // An older zan then runs Lake once and records the answer again.
+    if let Some(records) = file.parent().and_then(Path::parent) {
+        for old in OLD_RECORDS {
+            let _ = fs::remove_dir_all(records.join(old));
+        }
+    }
     lake::save(file, &bytes);
     Ok(())
 }
@@ -351,10 +381,17 @@ fn record(
 /// that it depends on changed. Keep the new stats of the directories that
 /// changed with no change to their artifacts. `None` if zan must run Lake.
 fn from_record(file: &Path, key: &str) -> Option<ExitCode> {
-    let bytes = fs::read(file).ok()?;
-    let record = Record::parse(&bytes).filter(|record| record.key == key.as_bytes())?;
+    let open = fs::File::open(file).ok()?;
+    let (head, len) = Record::head(&open)?;
+    let record = Record::new(&head, Rest::File(&open), len)?;
+    if record.key()? != key.as_bytes() {
+        return None;
+    }
     let refresh = record.check(SystemTime::now())?;
-    let code = lake::write_stdout(record.stdout);
+    // zan reads all of the answer before it writes the first byte. After
+    // that byte, zan cannot give the request to Lake.
+    let stdout = record.stdout()?;
+    let code = lake::write_stdout(&stdout);
     if !refresh.is_empty()
         && let Some(bytes) = record.refreshed(&refresh)
     {
@@ -611,9 +648,8 @@ struct Stat {
 }
 
 impl Stat {
-    /// The length of a stat in a record: a byte that tells if the file
-    /// exists, and seven numbers.
-    const LEN: usize = 1 + 7 * 8;
+    /// The length of a stat in a record: seven numbers of 8 bytes.
+    const LEN: usize = 7 * 8;
 
     /// The stat of `path`. `None` if the file does not exist or zan cannot
     /// read its metadata.
@@ -647,47 +683,31 @@ impl Stat {
         self.is_recent(at) || is_before_racy(self.ctime, self.ctime_nsec, at)
     }
 
-    /// Add the bytes of `stat` to `bytes`: [`Stat::LEN`] bytes, all zero for
-    /// a file that does not exist.
-    fn encode(stat: Option<Self>, bytes: &mut Vec<u8>) {
-        let Some(stat) = stat else {
-            bytes.extend_from_slice(&[0; Self::LEN]);
-            return;
-        };
-        bytes.push(1);
-        for number in [stat.size, stat.dev, stat.ino] {
+    /// Add the [`Stat::LEN`] bytes of the stat to `bytes`: the size, the
+    /// device, the inode, the mtime and the ctime, each in seconds and
+    /// nanoseconds.
+    fn put(self, bytes: &mut Vec<u8>) {
+        for number in [self.size, self.dev, self.ino] {
             bytes.extend_from_slice(&number.to_le_bytes());
         }
-        for number in [stat.mtime, stat.mtime_nsec, stat.ctime, stat.ctime_nsec] {
+        for number in [self.mtime, self.mtime_nsec, self.ctime, self.ctime_nsec] {
             bytes.extend_from_slice(&number.to_le_bytes());
         }
     }
 
-    /// The stat in `bytes`, which has [`Stat::LEN`] bytes. `Ok(None)` for a
-    /// file that did not exist.
-    fn decode(bytes: &[u8]) -> Result<Option<Self>, Damaged> {
-        let (&exists, numbers) = bytes.split_first().ok_or(Damaged)?;
-        let words: Vec<[u8; 8]> = numbers
-            .chunks(8)
-            .map(<[u8; 8]>::try_from)
-            .collect::<Result<_, _>>()
-            .map_err(|_| Damaged)?;
-        let &[size, dev, ino, mtime, mtime_nsec, ctime, ctime_nsec] = words.as_slice() else {
-            return Err(Damaged);
-        };
-        match exists {
-            0 if numbers.iter().all(|&byte| byte == 0) => Ok(None),
-            1 => Ok(Some(Self {
-                size: u64::from_le_bytes(size),
-                mtime: i64::from_le_bytes(mtime),
-                mtime_nsec: i64::from_le_bytes(mtime_nsec),
-                ctime: i64::from_le_bytes(ctime),
-                ctime_nsec: i64::from_le_bytes(ctime_nsec),
-                dev: u64::from_le_bytes(dev),
-                ino: u64::from_le_bytes(ino),
-            })),
-            _ => Err(Damaged),
-        }
+    /// The stat in `bytes`, which has [`Stat::LEN`] bytes.
+    fn get(bytes: &[u8]) -> Option<Self> {
+        let word = |n: usize| u64_at(bytes, 8 * n);
+        let signed = |n: usize| word(n).map(|word| i64::from_le_bytes(word.to_le_bytes()));
+        Some(Self {
+            size: word(0)?,
+            dev: word(1)?,
+            ino: word(2)?,
+            mtime: signed(3)?,
+            mtime_nsec: signed(4)?,
+            ctime: signed(5)?,
+            ctime_nsec: signed(6)?,
+        })
     }
 }
 
@@ -720,10 +740,6 @@ fn is_trace(file: &Path) -> bool {
     file.extension()
         .is_some_and(|extension| extension == "trace")
 }
-
-/// The bytes of a record are not a record.
-#[derive(Debug)]
-struct Damaged;
 
 /// What zan sees when it checks a unit of a record.
 #[derive(Debug, PartialEq, Eq)]
@@ -1060,26 +1076,26 @@ fn is_plain(meta: &fs::Metadata) -> bool {
     meta.is_file() && meta.nlink() == 1
 }
 
-/// Check the entries `unit`: a file, or a directory and its artifacts.
-/// zan can keep a new stat of the directory when the directory changed and
-/// its artifacts did not, and the change was [`RACY`] or more before `now`.
-fn check_unit(unit: &[Entry<&Path>], now: SystemTime) -> Seen {
-    let Some((first, artifacts)) = unit.split_first() else {
-        return Seen::Same;
-    };
-    if first.kind == kind::RACY_FILE {
-        return check_racy(first, now);
+/// Check the unit `slot` of a record, with the path `path`: a file, or a
+/// directory and its artifacts, which `artifacts` checks. zan can keep a
+/// new stat of the directory when the directory changed and its artifacts
+/// did not, and the change was [`RACY`] or more before `now`.
+fn check_unit(
+    slot: &Slot,
+    path: &Path,
+    hash: Option<&[u8; HASH_LEN]>,
+    artifacts: impl FnOnce() -> bool,
+    now: SystemTime,
+) -> Seen {
+    if slot.kind == kind::RACY_FILE {
+        return hash.map_or(Seen::Change, |hash| check_racy(path, slot.stat, hash, now));
     }
     // The stat of the directory comes first, as in the record.
-    let stat = Stat::of(first.path);
-    if stat == first.stat && first.kind != kind::RECENT_DIR {
+    let stat = Stat::of(path);
+    if stat == slot.stat && slot.kind != kind::RECENT_DIR {
         return Seen::Same;
     }
-    if first.kind == kind::FILE
-        || !artifacts
-            .iter()
-            .all(|artifact| Stat::of(artifact.path) == artifact.stat)
-    {
+    if slot.kind == kind::FILE || !artifacts() {
         return Seen::Change;
     }
     match stat {
@@ -1088,16 +1104,17 @@ fn check_unit(unit: &[Entry<&Path>], now: SystemTime) -> Seen {
     }
 }
 
-/// Check the racy file `entry`: the stat, and then the hash of its bytes,
-/// because a change in the same clock tick as the record can keep the
-/// stat. zan reads the file after the first stat, so a change between the
-/// two gives another hash or another stat.
-fn check_racy(entry: &Entry<&Path>, now: SystemTime) -> Seen {
-    if Stat::of(entry.path) != entry.stat {
+/// Check the racy file `path` with the stat `recorded` and the hash
+/// `hash` of its bytes: the stat, and then the hash, because a change in
+/// the same clock tick as the record can keep the stat. zan reads the file
+/// after the first stat, so a change between the two gives another hash or
+/// another stat.
+fn check_racy(path: &Path, recorded: Option<Stat>, hash: &[u8; HASH_LEN], now: SystemTime) -> Seen {
+    if Stat::of(path) != recorded {
         return Seen::Change;
     }
-    match hashed(entry.path) {
-        Some((stat, hash)) if Some(stat) == entry.stat && Some(hash) == entry.hash => {
+    match hashed(path) {
+        Some((stat, bytes)) if Some(stat) == recorded && bytes == *hash => {
             // A later change gives the file a ctime after now, which is
             // not its stat in the record.
             if stat.is_racy(now) {
@@ -1119,156 +1136,438 @@ enum Update {
     Settled,
 }
 
-/// A recorded answer. On disk, it is the line [`MAGIC`], a line with the
-/// key, a line with the size of the answer, a line with the number of
-/// entries, the answer, and the entries. An entry is its kind (one byte),
-/// its stat ([`Stat::LEN`] bytes), for a racy file the hash of its bytes
-/// ([`HASH_LEN`] bytes), the length of its path (4 bytes) and the path.
-#[derive(Debug, PartialEq, Eq)]
-struct Record<'a> {
-    key: &'a [u8],
-    stdout: &'a [u8],
-    entries: Vec<Entry<&'a Path>>,
+/// The sections of a record, in their order in the file.
+mod section {
+    /// The key of the record.
+    pub(super) const KEY: usize = 0;
+    /// The units: a [`Slot`](super::Slot) for each file that zan stats on
+    /// its own, and for each directory.
+    pub(super) const UNITS: usize = 1;
+    /// The hashes of the racy files.
+    pub(super) const HASHES: usize = 2;
+    /// The table of the directories: for each one, the start and the
+    /// length of its path in [`NAMES`], as two 4-byte numbers.
+    pub(super) const DIRS: usize = 3;
+    /// The paths of the directories and the names of the files.
+    pub(super) const NAMES: usize = 4;
+    /// A [`Slot`](super::Slot) for each artifact, after the directories.
+    pub(super) const ARTIFACTS: usize = 5;
+    /// The names of the artifacts.
+    pub(super) const ARTIFACT_NAMES: usize = 6;
+    /// The answer of Lake.
+    pub(super) const STDOUT: usize = 7;
+    /// The number of sections.
+    pub(super) const COUNT: usize = 8;
 }
 
-impl<'a> Record<'a> {
-    /// The record in `bytes`. `None` if it is not a whole record.
-    fn parse(bytes: &'a [u8]) -> Option<Self> {
-        let mut cursor = Cursor { rest: bytes };
-        if cursor.line()? != MAGIC {
+/// The length of the header of a record: [`MAGIC`], the version, 4 zero
+/// bytes, the length of the file, and the start and the length of each
+/// section. All numbers are little-endian.
+const HEADER: usize = MAGIC.len() + 4 + 4 + 8 + 16 * section::COUNT;
+
+/// The length of a [`Slot`] in a record.
+const SLOT: usize = 24 + Stat::LEN;
+
+/// An entry of a record as it is in the file. A unit is a file that zan
+/// stats on its own, or a directory with its artifacts. An artifact is in
+/// the directory of its unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Slot {
+    kind: u8,
+    stat: Option<Stat>,
+    /// The number of the directory in the table of directories.
+    dir: usize,
+    /// The name in [`NAMES`](section::NAMES), or for an artifact in
+    /// [`ARTIFACT_NAMES`](section::ARTIFACT_NAMES). The path is the
+    /// directory, a `/` and the name. A directory has no name.
+    name: Range<usize>,
+    /// For a directory, its first artifact. For a racy file, the number of
+    /// its hash.
+    first: usize,
+    /// For a directory, the number of its artifacts.
+    count: usize,
+}
+
+impl Slot {
+    /// Add the [`SLOT`] bytes of the slot to `bytes`: the kind, 1 if the
+    /// file exists, two zero bytes, five 4-byte numbers (the directory, the
+    /// start and the length of the name, `first` and `count`), and the
+    /// stat, all zero for a file that does not exist. `None` if a number
+    /// is too large.
+    fn put(&self, bytes: &mut Vec<u8>) -> Option<()> {
+        let before = bytes.len();
+        bytes.extend_from_slice(&[self.kind, u8::from(self.stat.is_some()), 0, 0]);
+        for number in [
+            self.dir,
+            self.name.start,
+            self.name.len(),
+            self.first,
+            self.count,
+        ] {
+            bytes.extend_from_slice(&u32::try_from(number).ok()?.to_le_bytes());
+        }
+        match self.stat {
+            Some(stat) => stat.put(bytes),
+            None => bytes.extend_from_slice(&[0; Stat::LEN]),
+        }
+        debug_assert_eq!(bytes.len(), before + SLOT);
+        Some(())
+    }
+
+    /// The slot in `bytes`, which has [`SLOT`] bytes. `None` if they are not
+    /// a slot.
+    fn get(bytes: &[u8]) -> Option<Self> {
+        let &[kind, exists, 0, 0] = bytes.get(..4)? else {
             return None;
-        }
-        let key = cursor.line()?;
-        let size: usize = std::str::from_utf8(cursor.line()?).ok()?.parse().ok()?;
-        let count: usize = std::str::from_utf8(cursor.line()?).ok()?.parse().ok()?;
-        let stdout = cursor.take(size)?;
-        let mut entries = Vec::new();
-        let mut in_dir = false;
-        while !cursor.rest.is_empty() {
-            let &[kind] = cursor.take(1)? else {
-                return None;
-            };
-            let stat = Stat::decode(cursor.take(Stat::LEN)?).ok()?;
-            let hash = match kind {
-                kind::RACY_FILE => Some(cursor.take(HASH_LEN)?.try_into().ok()?),
-                _ => None,
-            };
-            let len = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-            let path = Path::new(OsStr::from_bytes(cursor.take(usize::try_from(len).ok()?)?));
-            let valid = match kind {
-                kind::FILE => {
-                    in_dir = false;
-                    true
-                }
-                kind::RACY_FILE => {
-                    in_dir = false;
-                    stat.is_some()
-                }
-                kind::DIR => {
-                    in_dir = true;
-                    stat.is_some()
-                }
-                kind::RECENT_DIR => {
-                    in_dir = true;
-                    stat.is_none()
-                }
-                kind::ARTIFACT => in_dir,
-                _ => false,
-            };
-            if !valid || !path.is_absolute() {
-                return None;
-            }
-            entries.push(Entry {
-                kind,
-                stat,
-                hash,
-                path,
-            });
-        }
-        // A record that was cut after an entry has fewer entries.
-        if entries.len() != count {
-            return None;
-        }
+        };
+        let stat_bytes = bytes.get(24..SLOT)?;
+        let stat = match exists {
+            0 if stat_bytes.iter().all(|&byte| byte == 0) => None,
+            1 => Some(Stat::get(stat_bytes)?),
+            _ => return None,
+        };
+        let number = |n: usize| index_at(bytes, 4 + 4 * n);
+        let name_at = number(1)?;
         Some(Self {
-            key,
-            stdout,
-            entries,
+            kind,
+            stat,
+            dir: number(0)?,
+            name: name_at..name_at.checked_add(number(2)?)?,
+            first: number(3)?,
+            count: number(4)?,
         })
     }
 
-    /// The bytes of a record. `None` if the key has a newline, a path is
-    /// too long, or a racy file has no hash.
-    fn to_bytes<P: AsRef<Path>>(
-        key: &[u8],
-        stdout: &[u8],
-        entries: &[Entry<P>],
-    ) -> Option<Vec<u8>> {
-        if key.contains(&b'\n') {
+    /// `true` if a unit of this kind can have this stat. A racy file and a
+    /// directory exist, and a recent directory has no stat.
+    fn is_valid_unit(&self) -> bool {
+        match self.kind {
+            kind::FILE => self.first == 0 && self.count == 0,
+            kind::RACY_FILE => self.stat.is_some() && self.count == 0,
+            kind::DIR | kind::RECENT_DIR => {
+                self.stat.is_some() == (self.kind == kind::DIR)
+                    && self.name.is_empty()
+                    && self.count > 0
+            }
+            _ => false,
+        }
+    }
+
+    /// `true` for a directory or a recent directory.
+    fn is_dir(&self) -> bool {
+        self.kind == kind::DIR || self.kind == kind::RECENT_DIR
+    }
+}
+
+/// The 4-byte number at `at` in `bytes`.
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    let word = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(word))
+}
+
+/// The 4-byte number at `at` in `bytes`, as an index.
+fn index_at(bytes: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u32_at(bytes, at)?).ok()
+}
+
+/// The 8-byte number at `at` in `bytes`.
+fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    let word = bytes.get(at..at.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_le_bytes(word))
+}
+
+/// Make `path` the directory `dir`, and for a file a `/` and its `name`.
+fn join(path: &mut Vec<u8>, dir: &[u8], name: Option<&[u8]>) {
+    path.clear();
+    path.extend_from_slice(dir);
+    if let Some(name) = name {
+        path.push(b'/');
+        path.extend_from_slice(name);
+    }
+}
+
+/// The sections of a record whose [`HEADER`] is `header`, and whose file
+/// has `len` bytes. `None` if the header is not one of a record that zan
+/// writes: another magic or version, another length of the file, or
+/// sections that do not follow each other to the end of the file.
+fn sections(header: &[u8], len: u64) -> Option<[Range<usize>; section::COUNT]> {
+    if header.get(..MAGIC.len())? != MAGIC
+        || u32_at(header, MAGIC.len())? != VERSION
+        || u32_at(header, MAGIC.len() + 4)? != 0
+        || u64_at(header, MAGIC.len() + 8)? != len
+    {
+        return None;
+    }
+    let mut at = u64::try_from(HEADER).ok()?;
+    let mut sections: [Range<usize>; section::COUNT] = Default::default();
+    for (n, range) in sections.iter_mut().enumerate() {
+        let start = u64_at(header, MAGIC.len() + 16 + 16 * n)?;
+        let size = u64_at(header, MAGIC.len() + 24 + 16 * n)?;
+        if start != at {
             return None;
         }
-        let mut bytes = Vec::with_capacity(stdout.len() + 160 * entries.len() + 200);
-        let size = stdout.len().to_string();
-        let count = entries.len().to_string();
-        for line in [MAGIC, key, size.as_bytes(), count.as_bytes()] {
-            bytes.extend_from_slice(line);
-            bytes.push(b'\n');
-        }
-        bytes.extend_from_slice(stdout);
-        for entry in entries {
-            let path = entry.path.as_ref().as_os_str().as_bytes();
-            bytes.push(entry.kind);
-            Stat::encode(entry.stat, &mut bytes);
-            if entry.kind == kind::RACY_FILE {
-                bytes.extend_from_slice(&entry.hash?);
-            }
-            bytes.extend_from_slice(&u32::try_from(path.len()).ok()?.to_le_bytes());
-            bytes.extend_from_slice(path);
-        }
-        Some(bytes)
+        at = start.checked_add(size)?;
+        *range = usize::try_from(start).ok()?..usize::try_from(at).ok()?;
+    }
+    let sizes = [
+        (section::UNITS, SLOT),
+        (section::HASHES, HASH_LEN),
+        (section::DIRS, 8),
+        (section::ARTIFACTS, SLOT),
+    ];
+    (at == len
+        && sizes
+            .iter()
+            .all(|&(n, size)| sections[n].len().is_multiple_of(size)))
+    .then_some(sections)
+}
+
+/// Where zan reads the sections of a record that are not in its head.
+#[derive(Debug, Clone, Copy)]
+enum Rest<'a> {
+    /// All bytes of the record.
+    #[cfg(test)]
+    Bytes(&'a [u8]),
+    /// The file of the record.
+    File(&'a fs::File),
+}
+
+/// A recorded answer. On disk, it is a [`HEADER`] and the sections in
+/// [`section`]. For an answer from the record, zan reads only the head: the
+/// header and the sections before the artifacts. It reads the artifacts
+/// only when a directory changed, and the answer at the end.
+#[derive(Debug)]
+struct Record<'a> {
+    /// The bytes from the start of the file to the end of the names.
+    head: &'a [u8],
+    sections: [Range<usize>; section::COUNT],
+    rest: Rest<'a>,
+    /// The artifacts and their names, when zan has read them.
+    artifacts: OnceLock<Option<Cow<'a, [u8]>>>,
+}
+
+impl<'a> Record<'a> {
+    /// The record in all its `bytes`, as in a file. `None` if it is not a
+    /// whole record.
+    #[cfg(test)]
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        Self::new(bytes, Rest::Bytes(bytes), u64::try_from(bytes.len()).ok()?)
     }
 
-    /// The entries in units: each file on its own, and each directory with
-    /// its artifacts.
-    fn units(&self) -> Vec<Range<usize>> {
-        let mut units: Vec<Range<usize>> = Vec::new();
-        for (n, entry) in self.entries.iter().enumerate() {
-            match units.last_mut() {
-                Some(unit) if entry.kind == kind::ARTIFACT => unit.end = n + 1,
-                _ => units.push(n..n + 1),
-            }
-        }
-        units
+    /// Read the head of the record in `file`: the bytes up to the end of
+    /// the names. `None` if zan cannot read it or it is not the head of a
+    /// record.
+    fn head(file: &fs::File) -> Option<(Vec<u8>, u64)> {
+        let len = file.metadata().ok()?.len();
+        let mut header = [0; HEADER];
+        file.read_exact_at(&mut header, 0).ok()?;
+        let sections = sections(&header, len)?;
+        let mut head = vec![0; sections[section::NAMES].end];
+        file.read_exact_at(&mut head, 0).ok()?;
+        Some((head, len))
     }
 
-    /// Check all entries at the time `now`. `None` if a file changed. Else
-    /// the changes that zan can keep, each with the number of its entry.
+    /// The record with the head `head` and the other sections in `rest`, in
+    /// a file of `len` bytes. zan checks each number in the head here, so
+    /// that a damaged record is a miss: the header, each directory and each
+    /// unit.
+    fn new(head: &'a [u8], rest: Rest<'a>, len: u64) -> Option<Self> {
+        let sections = sections(head.get(..HEADER)?, len)?;
+        let head = head.get(..sections[section::NAMES].end)?;
+        let record = Self {
+            head,
+            sections,
+            rest,
+            artifacts: OnceLock::new(),
+        };
+        let names = record.section(section::NAMES)?.len();
+        for n in 0..record.dir_count() {
+            let dir = record.dir(n)?;
+            if !dir.is_empty() && !dir.starts_with(b"/") {
+                return None;
+            }
+        }
+        let hashes = record.section(section::HASHES)?.len() / HASH_LEN;
+        let artifacts = record.sections[section::ARTIFACTS].len() / SLOT;
+        for n in 0..record.unit_count() {
+            let slot = record.unit(n)?;
+            let valid = slot.is_valid_unit()
+                && slot.dir < record.dir_count()
+                && slot.name.end <= names
+                && match slot.kind {
+                    kind::RACY_FILE => slot.first < hashes,
+                    kind::FILE => true,
+                    _ => {
+                        !record.dir(slot.dir)?.is_empty()
+                            && slot.first.checked_add(slot.count)? <= artifacts
+                    }
+                };
+            if !valid {
+                return None;
+            }
+        }
+        Some(record)
+    }
+
+    /// The bytes of the section `n` in the head.
+    fn section(&self, n: usize) -> Option<&'a [u8]> {
+        self.head.get(self.sections[n].clone())
+    }
+
+    /// The key of the record.
+    fn key(&self) -> Option<&'a [u8]> {
+        self.section(section::KEY)
+    }
+
+    /// The number of units.
+    fn unit_count(&self) -> usize {
+        self.sections[section::UNITS].len() / SLOT
+    }
+
+    /// The unit `n`.
+    fn unit(&self, n: usize) -> Option<Slot> {
+        let units = self.section(section::UNITS)?;
+        Slot::get(units.get(n.checked_mul(SLOT)?..)?)
+    }
+
+    /// The number of directories.
+    fn dir_count(&self) -> usize {
+        self.sections[section::DIRS].len() / 8
+    }
+
+    /// The path of the directory `n`.
+    fn dir(&self, n: usize) -> Option<&'a [u8]> {
+        let dirs = self.section(section::DIRS)?;
+        let start = index_at(dirs, n.checked_mul(8)?)?;
+        let len = index_at(dirs, n.checked_mul(8)?.checked_add(4)?)?;
+        self.section(section::NAMES)?
+            .get(start..start.checked_add(len)?)
+    }
+
+    /// The hash `n` of a racy file.
+    fn hash(&self, n: usize) -> Option<&'a [u8; HASH_LEN]> {
+        let hashes = self.section(section::HASHES)?;
+        hashes
+            .get(n.checked_mul(HASH_LEN)?..)?
+            .first_chunk::<HASH_LEN>()
+    }
+
+    /// The path of the unit `slot`, in `path`.
+    fn unit_path(&self, slot: &Slot, path: &mut Vec<u8>) -> Option<()> {
+        let dir = self.dir(slot.dir)?;
+        if slot.is_dir() {
+            join(path, dir, None);
+        } else {
+            let name = self.section(section::NAMES)?.get(slot.name.clone())?;
+            join(path, dir, Some(name));
+        }
+        Some(())
+    }
+
+    /// The bytes `range` of the file.
+    fn read(&self, range: Range<usize>) -> Option<Cow<'a, [u8]>> {
+        match self.rest {
+            #[cfg(test)]
+            Rest::Bytes(bytes) => bytes.get(range).map(Cow::Borrowed),
+            Rest::File(file) => {
+                let mut bytes = vec![0; range.len()];
+                file.read_exact_at(&mut bytes, u64::try_from(range.start).ok()?)
+                    .ok()?;
+                Some(Cow::Owned(bytes))
+            }
+        }
+    }
+
+    /// The answer of Lake.
+    fn stdout(&self) -> Option<Cow<'a, [u8]>> {
+        self.read(self.sections[section::STDOUT].clone())
+    }
+
+    /// The artifacts of the directory `unit`, each with its path. zan reads
+    /// the artifacts of all directories the first time, from any thread.
+    /// `None` if they are damaged.
+    fn artifacts(&self, unit: &Slot) -> Option<Vec<(Slot, Vec<u8>)>> {
+        let bytes = self
+            .artifacts
+            .get_or_init(|| {
+                self.read(
+                    self.sections[section::ARTIFACTS].start
+                        ..self.sections[section::ARTIFACT_NAMES].end,
+                )
+            })
+            .as_deref()?;
+        let (slots, names) = bytes.split_at_checked(self.sections[section::ARTIFACTS].len())?;
+        let dir = self.dir(unit.dir)?;
+        let mut list = Vec::with_capacity(unit.count);
+        for n in unit.first..unit.first.checked_add(unit.count)? {
+            let slot = Slot::get(slots.get(n.checked_mul(SLOT)?..)?)?;
+            let name = names.get(slot.name.clone())?;
+            if slot.kind != kind::ARTIFACT
+                || slot.dir != unit.dir
+                || slot.first != 0
+                || slot.count != 0
+                || name.is_empty()
+            {
+                return None;
+            }
+            let mut path = Vec::new();
+            join(&mut path, dir, Some(name));
+            list.push((slot, path));
+        }
+        Some(list)
+    }
+
+    /// `true` if no artifact of the directory `unit` changed.
+    fn artifacts_are_same(&self, unit: &Slot) -> bool {
+        self.artifacts(unit).is_some_and(|artifacts| {
+            artifacts
+                .iter()
+                .all(|(slot, path)| Stat::of(Path::new(OsStr::from_bytes(path))) == slot.stat)
+        })
+    }
+
+    /// Check all units at the time `now`. `None` if a file changed. Else
+    /// the changes that zan can keep, each with the number of its unit.
     fn check(&self, now: SystemTime) -> Option<Vec<(usize, Update)>> {
-        let units = self.units();
-        let run = |units: &[Range<usize>]| {
+        let count = self.unit_count();
+        let run = |units: Range<usize>| {
             let mut refresh = Vec::new();
-            for unit in units {
-                match check_unit(&self.entries[unit.clone()], now) {
+            let mut path = Vec::new();
+            for n in units {
+                let slot = self.unit(n)?;
+                self.unit_path(&slot, &mut path)?;
+                let hash = (slot.kind == kind::RACY_FILE)
+                    .then(|| self.hash(slot.first))
+                    .flatten();
+                let seen = check_unit(
+                    &slot,
+                    Path::new(OsStr::from_bytes(&path)),
+                    hash,
+                    || self.artifacts_are_same(&slot),
+                    now,
+                );
+                match seen {
                     Seen::Change => return None,
                     Seen::Same => {}
-                    Seen::NewDir(stat) => refresh.push((unit.start, Update::Dir(stat))),
-                    Seen::Settled => refresh.push((unit.start, Update::Settled)),
+                    Seen::NewDir(stat) => refresh.push((n, Update::Dir(stat))),
+                    Seen::Settled => refresh.push((n, Update::Settled)),
                 }
             }
             Some(refresh)
         };
-        let threads = if units.len() < PARALLEL_FROM {
+        let threads = if count < PARALLEL_FROM {
             1
         } else {
             std::thread::available_parallelism().map_or(4, |n| n.get().min(THREADS))
         };
         if threads == 1 {
-            return run(&units);
+            return run(0..count);
         }
-        let size = units.len().div_ceil(threads);
+        let size = count.div_ceil(threads);
         std::thread::scope(|scope| {
-            let parts: Vec<_> = units
-                .chunks(size)
-                .map(|chunk| scope.spawn(move || run(chunk)))
+            let parts: Vec<_> = (0..count)
+                .step_by(size)
+                .map(|start| scope.spawn(move || run(start..count.min(start + size))))
                 .collect();
             let mut refresh = Vec::new();
             for part in parts {
@@ -1278,45 +1577,211 @@ impl<'a> Record<'a> {
         })
     }
 
-    /// The bytes of the record with the changes `refresh` from
-    /// [`Record::check`]. `None` if it cannot be written.
-    fn refreshed(&self, refresh: &[(usize, Update)]) -> Option<Vec<u8>> {
-        let mut entries = self.entries.clone();
-        for &(at, update) in refresh {
-            let entry = entries.get_mut(at)?;
-            match update {
-                Update::Dir(stat) => {
-                    entry.kind = kind::DIR;
-                    entry.stat = Some(stat);
+    /// The entries of the record, in the order of [`entries`]: each unit,
+    /// and after a directory its artifacts. The changes `refresh` from
+    /// [`Record::check`] are in the units.
+    fn entries(&self, refresh: &[(usize, Update)]) -> Option<Vec<Entry<PathBuf>>> {
+        let mut refresh = refresh.to_vec();
+        refresh.sort_by_key(|&(n, _)| n);
+        let mut updates = refresh.iter().peekable();
+        let mut list = Vec::new();
+        let mut path = Vec::new();
+        for n in 0..self.unit_count() {
+            let slot = self.unit(n)?;
+            self.unit_path(&slot, &mut path)?;
+            let mut entry = Entry {
+                kind: slot.kind,
+                stat: slot.stat,
+                hash: match slot.kind {
+                    kind::RACY_FILE => Some(*self.hash(slot.first)?),
+                    _ => None,
+                },
+                path: PathBuf::from(OsStr::from_bytes(&path)),
+            };
+            while let Some(&&(at, update)) = updates.peek()
+                && at == n
+            {
+                updates.next();
+                match update {
+                    Update::Dir(stat) => {
+                        entry.kind = kind::DIR;
+                        entry.stat = Some(stat);
+                    }
+                    Update::Settled => {
+                        entry.kind = kind::FILE;
+                        entry.hash = None;
+                    }
                 }
-                Update::Settled => {
-                    entry.kind = kind::FILE;
-                    entry.hash = None;
+            }
+            list.push(entry);
+            if slot.is_dir() {
+                for (artifact, path) in self.artifacts(&slot)? {
+                    list.push(Entry {
+                        kind: kind::ARTIFACT,
+                        stat: artifact.stat,
+                        hash: None,
+                        path: PathBuf::from(OsString::from_vec(path)),
+                    });
                 }
             }
         }
-        Self::to_bytes(self.key, self.stdout, &entries)
+        Some(list)
+    }
+
+    /// The bytes of the record with the changes `refresh` from
+    /// [`Record::check`]. `None` if it cannot be written.
+    fn refreshed(&self, refresh: &[(usize, Update)]) -> Option<Vec<u8>> {
+        let entries = self.entries(refresh)?;
+        Self::to_bytes(self.key()?, &self.stdout()?, &entries)
+    }
+
+    /// The bytes of a record with the key `key`, the answer `stdout` and
+    /// the entries `entries`, in the order of [`entries`]: an artifact
+    /// comes after its directory or after another artifact of it. `None`
+    /// if an entry cannot be written: a path that is not absolute, an
+    /// artifact that is not in the directory before it, a directory with no
+    /// artifacts, a stat that does not fit the kind, a racy file with no
+    /// hash, or a section of 4 GiB or more.
+    fn to_bytes<P: AsRef<Path>>(
+        key: &[u8],
+        stdout: &[u8],
+        entries: &[Entry<P>],
+    ) -> Option<Vec<u8>> {
+        let mut writer = Writer::default();
+        // The directory whose artifacts come now, and its path.
+        let mut open: Option<(Slot, &[u8])> = None;
+        for entry in entries {
+            let path = entry.path.as_ref().as_os_str().as_bytes();
+            if entry.kind == kind::ARTIFACT {
+                let (unit, dir) = open.as_mut()?;
+                let name = path.strip_prefix(*dir)?.strip_prefix(b"/")?;
+                if name.is_empty() {
+                    return None;
+                }
+                let start = writer.artifact_names.len();
+                writer.artifact_names.extend_from_slice(name);
+                let slot = Slot {
+                    kind: kind::ARTIFACT,
+                    stat: entry.stat,
+                    dir: unit.dir,
+                    name: start..start + name.len(),
+                    first: 0,
+                    count: 0,
+                };
+                slot.put(&mut writer.artifacts)?;
+                unit.count += 1;
+                continue;
+            }
+            if let Some((unit, _)) = open.take() {
+                writer.unit(&unit)?;
+            }
+            if !path.starts_with(b"/") {
+                return None;
+            }
+            let mut slot = Slot {
+                kind: entry.kind,
+                stat: entry.stat,
+                dir: 0,
+                name: 0..0,
+                first: 0,
+                count: 0,
+            };
+            if slot.is_dir() {
+                slot.dir = writer.dir(path)?;
+                slot.first = writer.artifacts.len() / SLOT;
+                open = Some((slot, path));
+                continue;
+            }
+            let at = path.iter().rposition(|&byte| byte == b'/')?;
+            slot.dir = writer.dir(&path[..at])?;
+            let start = writer.names.len();
+            writer.names.extend_from_slice(&path[at + 1..]);
+            slot.name = start..writer.names.len();
+            if slot.kind == kind::RACY_FILE {
+                slot.first = writer.hashes.len() / HASH_LEN;
+                writer.hashes.extend_from_slice(&entry.hash?);
+            }
+            writer.unit(&slot)?;
+        }
+        if let Some((unit, _)) = open {
+            writer.unit(&unit)?;
+        }
+        writer.bytes(key, stdout)
     }
 }
 
-/// A reader of the bytes of a record, which checks each length.
-#[derive(Debug)]
-struct Cursor<'a> {
-    rest: &'a [u8],
+/// The sections of a record while zan writes it.
+#[derive(Debug, Default)]
+struct Writer<'p> {
+    units: Vec<u8>,
+    hashes: Vec<u8>,
+    dirs: Vec<u8>,
+    names: Vec<u8>,
+    artifacts: Vec<u8>,
+    artifact_names: Vec<u8>,
+    /// The number of each directory in the table.
+    numbers: HashMap<&'p [u8], usize>,
 }
 
-impl<'a> Cursor<'a> {
-    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
-        let (head, tail) = self.rest.split_at_checked(len)?;
-        self.rest = tail;
-        Some(head)
+impl<'p> Writer<'p> {
+    /// The number of the directory `dir`, which zan adds to the table the
+    /// first time.
+    fn dir(&mut self, dir: &'p [u8]) -> Option<usize> {
+        if let Some(&n) = self.numbers.get(dir) {
+            return Some(n);
+        }
+        let n = self.numbers.len();
+        for number in [self.names.len(), dir.len()] {
+            self.dirs
+                .extend_from_slice(&u32::try_from(number).ok()?.to_le_bytes());
+        }
+        self.names.extend_from_slice(dir);
+        self.numbers.insert(dir, n);
+        Some(n)
     }
 
-    fn line(&mut self) -> Option<&'a [u8]> {
-        let end = self.rest.iter().position(|&byte| byte == b'\n')?;
-        let line = self.take(end)?;
-        self.take(1)?;
-        Some(line)
+    /// Add the unit `slot`. `None` if it is not a valid unit.
+    fn unit(&mut self, slot: &Slot) -> Option<()> {
+        slot.is_valid_unit().then_some(())?;
+        slot.put(&mut self.units)
+    }
+
+    /// The bytes of the record with the key `key` and the answer `stdout`.
+    fn bytes(&self, key: &[u8], stdout: &[u8]) -> Option<Vec<u8>> {
+        let parts: [&[u8]; section::COUNT] = [
+            key,
+            &self.units,
+            &self.hashes,
+            &self.dirs,
+            &self.names,
+            &self.artifacts,
+            &self.artifact_names,
+            stdout,
+        ];
+        let len = HEADER + parts.iter().map(|part| part.len()).sum::<usize>();
+        // The numbers in a slot have 4 bytes.
+        if parts[1..section::STDOUT]
+            .iter()
+            .any(|part| u32::try_from(part.len()).is_err())
+        {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(len);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&u64::try_from(len).ok()?.to_le_bytes());
+        let mut at = HEADER;
+        for part in parts {
+            for number in [at, part.len()] {
+                bytes.extend_from_slice(&u64::try_from(number).ok()?.to_le_bytes());
+            }
+            at += part.len();
+        }
+        for part in parts {
+            bytes.extend_from_slice(part);
+        }
+        Some(bytes)
     }
 }
 
@@ -1416,74 +1881,183 @@ mod tests {
         let stdout = b"{\"a\":1}\n\nx";
         let bytes = Record::to_bytes(b"k", stdout, &entries).unwrap();
         let record = Record::parse(&bytes).unwrap();
-        assert_eq!(record.key, b"k");
-        assert_eq!(record.stdout, stdout);
-        let read: Vec<Entry<PathBuf>> = record
-            .entries
-            .iter()
-            .map(|entry| Entry {
-                kind: entry.kind,
-                stat: entry.stat,
-                hash: entry.hash,
-                path: entry.path.to_owned(),
-            })
-            .collect();
-        assert_eq!(read, entries);
+        assert_eq!(record.key(), Some(&b"k"[..]));
+        assert_eq!(record.stdout().as_deref(), Some(&stdout[..]));
+        assert_eq!(record.entries(&[]).unwrap(), entries);
         assert_eq!(
-            record.units(),
-            [0..1, 1..2, 2..5, 5..7, 7..8, 8..9],
+            record.unit_count(),
+            6,
             "a directory and its artifacts are one unit"
         );
+        // The head ends with the names: the artifacts and the answer come
+        // after it.
+        let names = record.sections[section::NAMES].end;
+        assert_eq!(record.head.len(), names);
+        assert_eq!(record.sections[section::ARTIFACTS].start, names);
+        assert_eq!(record.sections[section::STDOUT].end, bytes.len());
+        // Each directory once in the table: `/a`, `/l`, `/m` and `` for
+        // `/x`.
+        assert_eq!(record.dir_count(), 4);
         let none = Record::to_bytes::<PathBuf>(b"k", b"", &[]).unwrap();
-        assert_eq!(Record::parse(&none).unwrap().entries, []);
-        assert_eq!(Record::to_bytes(b"k\n", b"", &entries), None);
+        assert_eq!(Record::parse(&none).unwrap().entries(&[]).unwrap(), []);
         let mut no_hash = entries.clone();
         no_hash[7].hash = None;
         assert_eq!(Record::to_bytes(b"k", b"", &no_hash), None);
+        // Entries that a record cannot have.
+        let cases: [(usize, u8, Option<Stat>, &str); 6] = [
+            (0, kind::FILE, None, "a/b.lean"),
+            (3, kind::ARTIFACT, None, "/m/b.olean"),
+            (3, kind::ARTIFACT, None, "/l"),
+            (2, kind::DIR, None, "/l"),
+            (5, kind::RECENT_DIR, entries[0].stat, "/m"),
+            (0, b'x', None, "/a/b.lean"),
+        ];
+        for (at, kind, stat, path) in cases {
+            let mut wrong = entries.clone();
+            wrong[at] = Entry {
+                kind,
+                stat,
+                hash: None,
+                path: PathBuf::from(path),
+            };
+            assert_eq!(Record::to_bytes(b"k", b"", &wrong), None, "{path}");
+        }
+        let mut lone = entries.clone();
+        lone.remove(6);
+        assert_eq!(
+            Record::to_bytes(b"k", b"", &lone),
+            None,
+            "a directory with no artifacts"
+        );
+    }
+
+    /// Set the length of the file in the header of the record `bytes` to
+    /// its length.
+    fn set_len(bytes: &mut [u8]) {
+        let len = u64::try_from(bytes.len()).unwrap().to_le_bytes();
+        bytes[MAGIC.len() + 8..MAGIC.len() + 16].copy_from_slice(&len);
+    }
+
+    /// Check the damaged record `damaged`. It must be a miss, or have the
+    /// entries `entries` of the record before the damage. Only the stat of
+    /// a directory can be other: zan then compared the artifacts.
+    fn check_damaged(damaged: &[u8], entries: &[Entry<PathBuf>], what: &str) {
+        let Some(record) = Record::parse(damaged) else {
+            return;
+        };
+        let Some(refresh) = record.check(SystemTime::now()) else {
+            return;
+        };
+        let without_dirs = |entries: &[Entry<PathBuf>]| -> Vec<Entry<PathBuf>> {
+            entries
+                .iter()
+                .map(|entry| {
+                    let mut entry = entry.clone();
+                    if entry.kind == kind::RECENT_DIR {
+                        entry.kind = kind::DIR;
+                    }
+                    if entry.kind == kind::DIR {
+                        entry.stat = None;
+                    }
+                    entry
+                })
+                .collect()
+        };
+        let damaged = record.entries(&refresh).unwrap();
+        assert_eq!(without_dirs(&damaged), without_dirs(entries), "{what}");
     }
 
     #[test]
     fn a_damaged_record_is_a_miss() {
-        let entries = some_entries();
-        let bytes = Record::to_bytes(b"k", b"{}\n", &entries).unwrap();
-        // Each cut record, also one that is cut after an entry.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let bytes = record_of(&root, &files);
+        assert_eq!(kinds(&bytes), b"hfdaa");
+        assert!(check_now(&bytes).is_some(), "a hit");
+        let record = Record::parse(&bytes).unwrap();
+        let entries = record.entries(&[]).unwrap();
+        let sections = record.sections.clone();
+
+        // Each cut record, and a longer one.
         for end in 0..bytes.len() {
-            assert_eq!(Record::parse(&bytes[..end]), None, "{end}");
+            assert!(Record::parse(&bytes[..end]).is_none(), "{end}");
         }
         let mut longer = bytes.clone();
-        longer.push(b'f');
-        assert_eq!(Record::parse(&longer), None);
-        // Each changed byte. Some changes give a record with other stats or
-        // paths, which do not match the files, but none can panic.
-        for at in 0..bytes.len() {
+        longer.push(0);
+        assert!(Record::parse(&longer).is_none());
+        // A record cut at the end of each section, also with the new length
+        // of the file in the header.
+        for range in &sections[..section::STDOUT] {
+            let mut cut = bytes[..range.end].to_vec();
+            assert!(Record::parse(&cut).is_none(), "{range:?}");
+            set_len(&mut cut);
+            assert!(Record::parse(&cut).is_none(), "{range:?}");
+        }
+        // The same in a file, which zan reads in two parts.
+        let file = root.join("record");
+        for end in sections.iter().map(|range| range.end).chain([HEADER - 1]) {
+            fs::write(&file, &bytes[..end]).unwrap();
+            let open = fs::File::open(&file).unwrap();
+            let read = Record::head(&open).and_then(|(head, len)| {
+                Record::new(&head, Rest::File(&open), len)
+                    .and_then(|record| Some(record.stdout()?.len()))
+            });
+            if end == bytes.len() {
+                assert_eq!(read, Some(3), "the whole record");
+            } else {
+                assert_eq!(read, None, "{end}");
+            }
+        }
+
+        // Each changed byte of the header.
+        for at in 0..HEADER {
             for change in [0x01, 0x80, 0xff] {
                 let mut damaged = bytes.clone();
                 damaged[at] ^= change;
-                let _ = Record::parse(&damaged).map(|record| record.check(SystemTime::now()));
+                assert!(Record::parse(&damaged).is_none(), "{at} {change}");
             }
         }
-        // A huge length, an artifact with no directory, a directory with no
-        // stat, and a relative path.
-        for (from, to) in [
-            (&b"\n3\n"[..], &b"\n99999999999999999999999\n"[..]),
-            (b"\n9\n", b"\n18446744073709551616\n"),
-            (b"\x02\x00\x00\x00/x", b"\xff\xff\xff\xff/x"),
-            (b"d\x01", b"a\x01"),
-            (b"r\x00", b"d\x00"),
-            (b"/m/c.olean", b"m/c.olean/"),
-        ] {
-            let at = bytes
-                .windows(from.len())
-                .position(|window| window == from)
-                .unwrap();
-            let mut damaged = bytes[..at].to_vec();
-            damaged.extend_from_slice(to);
-            damaged.extend_from_slice(&bytes[at + from.len()..]);
-            assert_eq!(Record::parse(&damaged), None, "{to:?}");
+        // Each changed byte of the table of directories: a miss, or the
+        // same directory in another place of the names.
+        for at in sections[section::DIRS].clone() {
+            for change in [0x01, 0x80, 0xff] {
+                let mut damaged = bytes.clone();
+                damaged[at] ^= change;
+                check_damaged(&damaged, &entries, &format!("{at} {change}"));
+            }
         }
-        // A record of zan 0.0.4.
+        // Each changed byte of the head: none can panic, and none gives
+        // other entries with a hit.
+        for at in HEADER..sections[section::ARTIFACTS].start {
+            for change in [0x01, 0x80, 0xff] {
+                let mut damaged = bytes.clone();
+                damaged[at] ^= change;
+                check_damaged(&damaged, &entries, &format!("{at} {change}"));
+            }
+        }
+        // zan reads the artifacts only when their directory changed. Then
+        // each changed byte of them is a miss. A change in the answer is
+        // not seen.
+        fs::write(lib.join("B.olean"), "b").unwrap();
+        backdate(&lib);
+        assert!(check_now(&bytes).is_some(), "the artifacts are the same");
+        for at in sections[section::ARTIFACTS].start..sections[section::STDOUT].start {
+            for change in [0x01, 0x80, 0xff] {
+                let mut damaged = bytes.clone();
+                damaged[at] ^= change;
+                let seen =
+                    Record::parse(&damaged).and_then(|record| record.check(SystemTime::now()));
+                assert!(seen.is_none(), "{at} {change}");
+            }
+        }
+
+        // The records of zan 0.0.4 and of zan 0.0.5 to 0.0.8.
         let old = b"zan setup-file v1\nk\ns\n3\n{}\n/a/b.olean\n";
-        assert_eq!(Record::parse(old), None);
+        assert!(Record::parse(old).is_none());
+        let v2 = b"zan setup-file v2\nk\n3\n0\n{}\n";
+        assert!(Record::parse(v2).is_none());
     }
 
     /// Give `path`, a file or a directory, a time of one hour ago.
@@ -1546,7 +2120,8 @@ mod tests {
 
     fn kinds(bytes: &[u8]) -> Vec<u8> {
         let record = Record::parse(bytes).unwrap();
-        record.entries.iter().map(|entry| entry.kind).collect()
+        let entries = record.entries(&[]).unwrap();
+        entries.iter().map(|entry| entry.kind).collect()
     }
 
     #[test]
@@ -1575,7 +2150,7 @@ mod tests {
         assert_eq!(kinds(&refreshed), b"hfdaa");
         assert_eq!(check_now(&refreshed).unwrap(), refreshed);
         let record = Record::parse(&refreshed).unwrap();
-        assert_eq!(record.entries[2].stat, Stat::of(&lib));
+        assert_eq!(record.entries(&[]).unwrap()[2].stat, Stat::of(&lib));
 
         // A removed or replaced artifact changes the directory, and zan
         // sees it.
@@ -1625,6 +2200,37 @@ mod tests {
         // The older record has the old stat of the directory, so zan stats
         // each artifact too.
         assert_eq!(check_now(&bytes), None);
+    }
+
+    /// A source or a trace that a program writes again in place with the
+    /// same size and the same mtime is a miss. This is also true when Lake
+    /// built another module in the same directory, so that zan reads the
+    /// artifacts of the record.
+    #[test]
+    fn same_size_edits_in_place_are_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        let other = lib.join("B.olean");
+        for file in [root.join("A.lean"), lib.join("A.trace")] {
+            for build_other in [false, true] {
+                fs::write(&file, "x").unwrap();
+                let _ = fs::remove_file(&other);
+                backdate(&lib);
+                let bytes = record_of(&root, &files);
+                assert!(check_now(&bytes).is_some(), "{}", file.display());
+                if build_other {
+                    fs::write(&other, "b").unwrap();
+                    backdate(&lib);
+                    assert!(check_now(&bytes).is_some(), "{}", file.display());
+                }
+                let modified = fs::metadata(&file).unwrap().modified().unwrap();
+                fs::write(&file, "y").unwrap();
+                set_mtime(&file, modified);
+                assert_eq!(fs::metadata(&file).unwrap().len(), 1);
+                assert_eq!(check_now(&bytes), None, "{} {build_other}", file.display());
+            }
+        }
     }
 
     #[test]
@@ -1876,7 +2482,7 @@ mod tests {
         files.extend(sources.iter().cloned());
         backdate(&lib);
         let bytes = record_of(&root, &files);
-        assert!(Record::parse(&bytes).unwrap().units().len() >= PARALLEL_FROM);
+        assert!(Record::parse(&bytes).unwrap().unit_count() >= PARALLEL_FROM);
         assert_eq!(check_now(&bytes).unwrap(), bytes);
         fs::write(lib.join("B.olean"), "b").unwrap();
         backdate(&lib);

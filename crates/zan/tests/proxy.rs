@@ -1119,7 +1119,7 @@ fn lake_setup_file_is_recorded() {
 
 /// The record of `lake setup-file` in `project`.
 fn setup_record(project: &Path) -> Vec<u8> {
-    let dir = project.join(".lake/zan/setup-file-v2");
+    let dir = project.join(".lake/zan/setup-file-v3");
     let mut records = fs::read_dir(dir).unwrap();
     let record = records.next().unwrap().unwrap().path();
     assert!(records.next().is_none());
@@ -1176,6 +1176,29 @@ fn lake_setup_file_with_an_old_build_directory() {
     assert_eq!(calls(&home), 3);
 }
 
+/// A record of an older zan is a miss once. zan removes the old
+/// directory when it records the answer, and the next run is a hit.
+#[test]
+fn lake_setup_file_replaces_the_records_of_an_older_zan() {
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    backdate(&project.join(".lake/build/lib/lean"));
+    let run = || ok(&setup_file(&home, &project, &lake, &answer, HEADER, &[]));
+    let zan = project.join(".lake/zan");
+    for old in ["setup-file-v1", "setup-file-v2"] {
+        let dir = zan.join(old);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("record"), "zan setup-file v2\nk\n").unwrap();
+    }
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 1);
+    assert!(!zan.join("setup-file-v1").exists());
+    assert!(!zan.join("setup-file-v2").exists());
+    setup_record(&project);
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 1);
+}
+
 #[test]
 fn lake_setup_file_sees_the_real_path_of_the_file() {
     // With the header on stdin, Lake does not read the file, but it finds
@@ -1230,6 +1253,39 @@ fn lake_setup_file_sees_the_real_path_of_the_file() {
     assert_eq!(calls(&home), 5);
     assert_eq!(run(&answer), format!("{answer}\n"));
     assert_eq!(calls(&home), 5);
+}
+
+#[test]
+fn lake_setup_file_sees_the_real_path_of_each_package() {
+    // Lake uses the real path of each package directory. A package
+    // directory can be a link into a store that keeps each version of a
+    // package in its own directory, with the files that did not change as
+    // hard links. Then a change of version changes no file that zan stats.
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    let old = home.file("store/dep-1/lakefile.toml", "name = \"dep\"\n");
+    let new = home.root.join("store/dep-2/lakefile.toml");
+    fs::create_dir_all(new.parent().unwrap()).unwrap();
+    fs::hard_link(&old, &new).unwrap();
+    backdate(&old);
+    let current = home.root.join("store/current");
+    std::os::unix::fs::symlink(old.parent().unwrap(), &current).unwrap();
+    fs::create_dir_all(project.join(".lake/packages")).unwrap();
+    std::os::unix::fs::symlink(&current, project.join(".lake/packages/dep")).unwrap();
+    wait_racy();
+    let run = || ok(&setup_file(&home, &project, &lake, &answer, HEADER, &[]));
+
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 1);
+
+    // The package goes to the next version.
+    fs::remove_file(&current).unwrap();
+    std::os::unix::fs::symlink(new.parent().unwrap(), &current).unwrap();
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 2);
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 2);
 }
 
 #[test]

@@ -27,8 +27,13 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const ZAN_DIR: &str = ".lake/zan";
 
 /// The records of the `setup-file` memo of the `lake` proxy: the
-/// directory of zan 0.0.5 and older, and the directory of the newer zan.
-const SETUP_RECORDS: [&str; 2] = [".lake/zan/setup-file-v1", ".lake/zan/setup-file-v2"];
+/// directories of zan 0.0.5 and older, of zan 0.0.6 to 0.0.8, and of the
+/// newer zan.
+const SETUP_RECORDS: [&str; 3] = [
+    ".lake/zan/setup-file-v1",
+    ".lake/zan/setup-file-v2",
+    ".lake/zan/setup-file-v3",
+];
 
 /// The record of `lake env` of the `lake` proxy.
 const ENV_RECORD: &str = ".lake/zan/env-v1.json";
@@ -748,7 +753,8 @@ mod tests {
                 zan,
                 vec![
                     project.join(".lake/zan/setup-file-v1"),
-                    project.join(".lake/zan/setup-file-v2")
+                    project.join(".lake/zan/setup-file-v2"),
+                    project.join(".lake/zan/setup-file-v3")
                 ]
             )
         );

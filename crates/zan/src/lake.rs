@@ -7,8 +7,9 @@
 //! answer and does not start Lake, while the inputs of Lake stay the same.
 //!
 //! The inputs of `lake env` are the toolchain, the current directory, the
-//! size, times and inode of the configuration files of the workspace, and
-//! the environment variables that Lake can read. `PATH`, `LEAN_PATH`,
+//! size, times and inode of the configuration files of the workspace, the
+//! real path of each package directory, and the environment variables that
+//! Lake can read. `PATH`, `LEAN_PATH`,
 //! `LEAN_SRC_PATH` and the search path for shared libraries are different:
 //! Lake only puts its directories before the value that it gets. So zan
 //! records these directories, and puts them before the value of each call.
@@ -472,9 +473,18 @@ pub(crate) fn key(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> Stri
     put(&mut hasher, lake.name.as_bytes());
     put(&mut hasher, lake.dir.as_os_str().as_bytes());
     put(&mut hasher, lake.cwd.as_os_str().as_bytes());
-    for file in inputs(lake, given) {
+    let packages = packages(&lake.cwd);
+    for file in inputs(lake, given, &packages) {
         put(&mut hasher, file.as_os_str().as_bytes());
         put(&mut hasher, stat(&file).as_bytes());
+    }
+    // Lake uses the real path of each package directory, in the paths of
+    // the answer and to find the package of a file. A package directory
+    // that is a symbolic link can point to another directory with the same
+    // configuration file (a hard link), so the stats above can stay the
+    // same.
+    for real in &packages.real {
+        put(&mut hasher, real.as_os_str().as_bytes());
     }
     for (name, value) in given {
         let bytes = name.as_bytes();
@@ -489,44 +499,89 @@ pub(crate) fn key(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> Stri
     hasher.finalize().to_hex().to_string()
 }
 
-/// The files that Lake reads to make the environment: the configuration
-/// of the workspace and of each package, the manifest, `lean-toolchain`,
-/// the configuration of Lake and Lake itself.
-pub(crate) fn inputs(lake: &Prepared, given: &BTreeMap<OsString, OsString>) -> Vec<PathBuf> {
-    let cwd = &lake.cwd;
-    let mut files = vec![lake.dir.join("bin/lake"), cwd.join("lean-toolchain")];
-    let configs = |dir: &Path| [dir.join("lakefile.lean"), dir.join("lakefile.toml")];
-    files.extend(configs(cwd));
-    let manifest = cwd.join("lake-manifest.json");
-    files.push(manifest.clone());
-    files.push(match given.get(OsStr::new("LAKE_CONFIG")) {
-        Some(config) => PathBuf::from(config),
-        None => given
-            .get(OsStr::new("HOME"))
-            .map_or_else(PathBuf::new, |home| {
-                Path::new(home).join(".lake/config.toml")
-            }),
-    });
+/// The packages of a workspace.
+pub(crate) struct Packages {
+    /// The directory of the packages, as in the manifest.
+    pub(crate) dir: PathBuf,
+    /// The directory of each package: the workspace, each directory in
+    /// `dir`, and each package of type `path` in the manifest.
+    pub(crate) list: Vec<PathBuf>,
+    /// The real path of each directory in `list`, or an empty path if it
+    /// has none. The workspace is the current directory, which is a real
+    /// path already.
+    pub(crate) real: Vec<PathBuf>,
+}
 
-    let manifest = fs::read(&manifest)
+/// The packages of the workspace in `cwd`, from its manifest.
+///
+/// zan finds the real path of the directory of the packages once. An entry
+/// in it that is not a symbolic link is then a real path too, so zan only
+/// asks the system for the real path of a link. With the 8 packages of
+/// Mathlib, a real path for each directory took 10 times as long as one.
+pub(crate) fn packages(cwd: &Path) -> Packages {
+    let manifest = fs::read(cwd.join("lake-manifest.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .unwrap_or_default();
-    let packages = cwd.join(manifest["packagesDir"].as_str().unwrap_or(".lake/packages"));
-    files.push(packages.clone());
-    if let Ok(entries) = fs::read_dir(&packages) {
-        let mut dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-        dirs.sort();
-        for dir in dirs {
-            files.extend(configs(&dir));
+    let dir = cwd.join(manifest["packagesDir"].as_str().unwrap_or(".lake/packages"));
+    let real_path = |path: &Path| fs::canonicalize(path).unwrap_or_default();
+    let mut found = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let real_dir = real_path(&dir);
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let real = match entry.file_type() {
+                Ok(kind) if !kind.is_symlink() => real_dir.join(entry.file_name()),
+                _ => real_path(&path),
+            };
+            found.push((path, real));
         }
+    }
+    found.sort();
+    let mut list = vec![cwd.to_owned()];
+    let mut real = vec![cwd.to_owned()];
+    for (path, real_dir) in found {
+        list.push(path);
+        real.push(real_dir);
     }
     for package in manifest["packages"].as_array().into_iter().flatten() {
         if package["type"] == "path"
-            && let Some(dir) = package["dir"].as_str()
+            && let Some(path) = package["dir"].as_str()
         {
-            files.extend(configs(&cwd.join(dir)));
+            let path = cwd.join(path);
+            real.push(real_path(&path));
+            list.push(path);
         }
+    }
+    Packages { dir, list, real }
+}
+
+/// The files that Lake reads to make the environment: the configuration
+/// of the workspace and of each package in `packages`, the manifest,
+/// `lean-toolchain`, the configuration of Lake and Lake itself.
+pub(crate) fn inputs(
+    lake: &Prepared,
+    given: &BTreeMap<OsString, OsString>,
+    packages: &Packages,
+) -> Vec<PathBuf> {
+    let cwd = &lake.cwd;
+    let mut files = vec![
+        lake.dir.join("bin/lake"),
+        cwd.join("lean-toolchain"),
+        cwd.join("lake-manifest.json"),
+        match given.get(OsStr::new("LAKE_CONFIG")) {
+            Some(config) => PathBuf::from(config),
+            None => given
+                .get(OsStr::new("HOME"))
+                .map_or_else(PathBuf::new, |home| {
+                    Path::new(home).join(".lake/config.toml")
+                }),
+        },
+        packages.dir.clone(),
+    ];
+    for dir in &packages.list {
+        files.push(dir.join("lakefile.lean"));
+        files.push(dir.join("lakefile.toml"));
     }
     files
 }
