@@ -1910,10 +1910,12 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
+ "toml_edit",
  "zan-catalogue",
  "zan-fetch",
  "zan-fs",
  "zan-http",
+ "zan-lakefile",
  "zan-manifest",
  "zan-store",
  "zan-toolchain",
@@ -1987,6 +1989,7 @@ name = "zan-lakefile"
 version = "0.0.5"
 dependencies = [
  "tempfile",
+ "toml_edit",
  "zan-errors",
 ]
 

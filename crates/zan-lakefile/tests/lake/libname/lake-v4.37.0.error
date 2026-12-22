@@ -1,0 +1,2 @@
+error: lakefile.toml:1:0: missing required key: name
+error: lakefile.toml:7:7: key name: expected string

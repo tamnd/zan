@@ -1,0 +1,6 @@
+name = "g"
+
+[[lean_lib]]
+name = "A"
+globs = ["A.-", "B.*", 3]
+roots = ["A", ""]

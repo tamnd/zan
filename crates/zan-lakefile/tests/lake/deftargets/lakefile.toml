@@ -1,0 +1,3 @@
+name = "d"
+defaultTargets = [1, "a"]
+testDriver = 3

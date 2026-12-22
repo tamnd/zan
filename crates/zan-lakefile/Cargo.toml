@@ -1,6 +1,6 @@
 [package]
 name = "zan-lakefile"
-description = "The files that Lake writes for a new package."
+description = "lakefile.toml as Lake reads it, and the files that Lake writes for a new package."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ readme = "../INTERNAL.md"
 exclude = ["tests/**"]
 
 [dependencies]
+toml_edit.workspace = true
 zan-errors.workspace = true
 
 [dev-dependencies]

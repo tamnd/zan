@@ -1,0 +1,13 @@
+name = "cache"
+
+[[cache_service]]
+name = "a"
+type = "s3"
+artifactEndpoint = "https://a/"
+
+[[cache_service]]
+name = "b"
+type = "ftp"
+
+[[cache_service]]
+kind = "reservoir"

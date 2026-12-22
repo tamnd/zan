@@ -1,4 +1,5 @@
-//! The error for a package name that cannot be used.
+//! The errors of this crate: a package name that cannot be used, and a
+//! `lakefile.toml` that Lake cannot load.
 
 use std::fmt;
 
@@ -73,6 +74,99 @@ impl fmt::Display for NameError {
 }
 
 impl std::error::Error for NameError {}
+
+/// A `lakefile.toml` that Lake cannot load.
+///
+/// `Display` gives one line for each error, as Lake writes them after
+/// `error: `: the file, the line (from 1), the column (from 0) and the
+/// message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LakefileError {
+    /// The text is not TOML. The message is the one of `toml_edit`, not
+    /// the one of Lake.
+    Syntax {
+        /// The name of the file.
+        file: String,
+        /// The line, from 1.
+        line: usize,
+        /// The column in characters, from 0.
+        column: usize,
+        /// The message.
+        message: String,
+    },
+    /// The text is TOML, but Lake cannot decode it. The errors are the
+    /// errors of Lake, in the order of Lake.
+    Decode {
+        /// The name of the file.
+        file: String,
+        /// The errors.
+        errors: Vec<DecodeError>,
+    },
+}
+
+/// An error of Lake in a `lakefile.toml`, such as
+/// `key srcDir: expected string`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeError {
+    /// The line, from 1.
+    pub line: usize,
+    /// The column in characters, from 0.
+    pub column: usize,
+    /// The message of Lake.
+    pub message: String,
+}
+
+impl LakefileError {
+    /// The zan error code for this error.
+    pub fn code(&self) -> Code {
+        Code::LakefileInvalid
+    }
+
+    /// Make a diagnostic for this error. Each error of Lake is a detail.
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let mut d = match self {
+            LakefileError::Syntax { file, .. } => {
+                Diagnostic::new(self.code(), format!("`{file}` is not valid TOML"))
+            }
+            LakefileError::Decode { file, errors } => {
+                let n = errors.len();
+                let what = if n == 1 { "error" } else { "errors" };
+                Diagnostic::new(
+                    self.code(),
+                    format!("Lake cannot load `{file}`: {n} {what}"),
+                )
+            }
+        };
+        for line in self.to_string().lines() {
+            d = d.detail(line);
+        }
+        d
+    }
+}
+
+impl fmt::Display for LakefileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LakefileError::Syntax {
+                file,
+                line,
+                column,
+                message,
+            } => write!(f, "{file}:{line}:{column}: {message}"),
+            LakefileError::Decode { file, errors } => {
+                for (i, e) in errors.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("\n")?;
+                    }
+                    write!(f, "{file}:{}:{}: {}", e.line, e.column, e.message)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for LakefileError {}
 
 #[cfg(test)]
 mod tests {

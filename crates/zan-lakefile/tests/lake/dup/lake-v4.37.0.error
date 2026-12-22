@@ -1,0 +1,2 @@
+error: lakefile.toml:6:0: my-pkg: target 'A' was already defined as a 'lean_lib', but then redefined as a 'lean_exe'
+error: lakefile.toml:13:0: my-pkg: executable 'c' has the same root module 'Main' as executable 'b'

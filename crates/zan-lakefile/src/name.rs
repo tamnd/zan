@@ -227,7 +227,7 @@ pub fn quote(s: &str) -> String {
 
 /// A part of a name before the checks: a string or a number.
 #[derive(Debug, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     Str(String),
     /// The digits of a number part.
     Num(String),
@@ -261,12 +261,12 @@ fn is_sub_script_alnum(c: char) -> bool {
 }
 
 /// `isIdFirst` of Lean.
-fn is_id_first(c: char) -> bool {
+pub(crate) fn is_id_first(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || is_letter_like(c)
 }
 
 /// `isIdRest` of Lean.
-fn is_id_rest(c: char) -> bool {
+pub(crate) fn is_id_rest(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(c, '_' | '\'' | '!' | '?')
         || is_letter_like(c)
@@ -275,7 +275,7 @@ fn is_id_rest(c: char) -> bool {
 
 /// `String.toName` of Lean: split a name literal at the dots. `None` is the
 /// anonymous name, for text that is not a name literal.
-fn split_name(text: &str) -> Option<Vec<Part>> {
+pub(crate) fn split_name(text: &str) -> Option<Vec<Part>> {
     let mut parts = Vec::new();
     let mut rest = text;
     loop {
@@ -311,7 +311,7 @@ fn split_name(text: &str) -> Option<Vec<Part>> {
 
 /// `escapePart` of Lean, with `force` false: the part as it is if it is an
 /// identifier, else the part in `«»`. `None` if it has `»`.
-fn escape_part(part: &str) -> Option<String> {
+pub(crate) fn escape_part(part: &str) -> Option<String> {
     let mut chars = part.chars();
     let plain = chars.next().is_some_and(is_id_first) && chars.all(is_id_rest);
     if plain {
