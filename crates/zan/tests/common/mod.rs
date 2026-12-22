@@ -1,4 +1,5 @@
-//! Helpers that the test files of zan share.
+//! Helpers that the test files of zan share: programs to run, and the record
+//! of projects.
 //!
 //! A test that writes a program and then runs it can fail on Linux with
 //! ETXTBSY, "Text file busy". The tests of one file run on threads of one
@@ -17,7 +18,7 @@
 #![allow(dead_code, reason = "each test file uses only some of the helpers")]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Put the program `from` at `to`, as a hard link if it can.
 pub(crate) fn place(from: &Path, to: &Path) {
@@ -71,4 +72,17 @@ pub(crate) fn write_program(path: &Path, text: &str) {
         .status()
         .unwrap();
     assert!(status.success(), "could not write {}", path.display());
+}
+
+/// The lines of the journal of projects in the `$ZAN_HOME` directory
+/// `data`, as the path of the project and its toolchain.
+pub(crate) fn recorded(data: &Path) -> Vec<(PathBuf, String)> {
+    let text = fs::read_to_string(data.join("projects.journal")).unwrap_or_default();
+    text.lines()
+        .map(|line| {
+            let used: serde_json::Value = serde_json::from_str(line).unwrap();
+            let field = |name: &str| used[name].as_str().unwrap().to_owned();
+            (PathBuf::from(field("path")), field("toolchain"))
+        })
+        .collect()
 }

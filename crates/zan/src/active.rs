@@ -372,6 +372,7 @@ pub(crate) fn pin(args: &PinArgs<'_>, global: &GlobalArgs, out: &Output) -> Resu
     let write = release(given, args.channel, &cx)?;
     install_if_missing(&write.resolved, &cx, global, out)?;
     let pinned = zan_toolchain::pin(&root, &write.text).map_err(|e| e.to_diagnostic())?;
+    crate::proxy::note_project(&cx, &root, &write.resolved.to_string());
     out.event(
         &Event::new("toolchain.pinned", out.elapsed_ms())
             .field("name", write.text.as_str())

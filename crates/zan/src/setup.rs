@@ -13,6 +13,8 @@
 //!   that Lake can read;
 //! - the inputs of `lake env`: the toolchain, the current directory and the
 //!   configuration files of the workspace;
+//! - the real path of the file, or that it does not exist: Lake finds the
+//!   module of the file from it, also when the header is on stdin;
 //! - for each module that the file imports: the artifacts in the answer,
 //!   the `.trace` and `.ilean` files, and the source file;
 //! - for each module that these modules import, also through other modules:
@@ -70,7 +72,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::ops::Range;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
@@ -183,7 +185,11 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     let given = lake::environment(&lake.command);
     let name = request_name(&lake, &given, &request, stdin.as_deref());
     let file = lake.cwd.join(".lake/zan").join(RECORDS).join(&name);
-    let key = full_key(&name, &lake::key(&lake, &given));
+    let key = full_key(
+        &name,
+        &lake::key(&lake, &given),
+        &real_path(&lake, &request),
+    );
 
     if let Some(code) = from_record(&file, &key) {
         debug("from the record");
@@ -312,7 +318,7 @@ fn record(
     let name = file
         .file_name()
         .map_or_else(Default::default, OsStr::to_string_lossy);
-    if full_key(&name, &lake::key(lake, given)) != key {
+    if full_key(&name, &lake::key(lake, given), &real_path(lake, request)) != key {
         return Err(Skip::Key);
     }
     let builds: Vec<PathBuf> = packages
@@ -393,12 +399,24 @@ fn request_name(
     hasher.finalize().to_hex().to_string()
 }
 
-/// The key of a record: the request and the inputs of `lake env`.
-fn full_key(name: &str, env: &str) -> String {
+/// The key of a record: the request, the inputs of `lake env` and the
+/// [`real_path`] of the file.
+fn full_key(name: &str, env: &str, real: &[u8]) -> String {
     let mut hasher = blake3::Hasher::new();
     lake::put(&mut hasher, name.as_bytes());
     lake::put(&mut hasher, env.as_bytes());
+    lake::put(&mut hasher, real);
     hasher.finalize().to_hex().to_string()
+}
+
+/// The real path of the file of `request`, with no symbolic links, or no
+/// bytes if the file does not exist. Lake finds the module of the file
+/// from this path, also when the header is not in the file. Without the
+/// file, or when its real path is not in a library, Lake gives the answer
+/// for a file outside the workspace.
+fn real_path(lake: &Prepared, request: &Request) -> Vec<u8> {
+    fs::canonicalize(lake.cwd.join(&request.file))
+        .map_or_else(|_| Vec::new(), |path| path.into_os_string().into_vec())
 }
 
 /// The files that the answer of Lake depends on, after the configuration.

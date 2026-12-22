@@ -49,11 +49,11 @@ use zan_manifest::{Manifest, PackageEntry, Source};
 use zan_probe::{SandboxAsk, Toolchain, Unsandboxed};
 use zan_workspace::lake_name;
 
-use super::{Ended, Job, Last, TOOLCHAIN_FILE};
+use super::{Ended, HookMode, Job, Last, TOOLCHAIN_FILE};
 use crate::Output;
 
 /// The name of Mathlib, whose hook only gets the build cache.
-const MATHLIB: &str = "mathlib";
+pub(super) const MATHLIB: &str = "mathlib";
 
 /// The packages of a new manifest that have `post_update` hooks.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -140,7 +140,8 @@ pub(crate) fn check(last: &Last<'_>, job: &Job, global: &GlobalArgs) -> Result<(
     let Some((package, _)) = hooks.others.first() else {
         return Ok(());
     };
-    if job.no_hooks || !changes_manifest(last) || lake_packages(last, job).is_none() {
+    if job.hooks == HookMode::Skip || !changes_manifest(last) || lake_packages(last, job).is_none()
+    {
         return Ok(());
     }
     sandbox_check(SandboxAsk::from_env(), package, last.disk.ws, || {
@@ -177,7 +178,7 @@ fn sandbox_check(
 /// Show what a run without `--dry-run` would do with the hooks.
 pub(crate) fn show_plan(last: &Last<'_>, job: &Job, out: &Output) {
     let hooks = Hooks::of_last(last);
-    if job.no_hooks || hooks.others.is_empty() || !changes_manifest(last) {
+    if job.hooks == HookMode::Skip || hooks.others.is_empty() || !changes_manifest(last) {
         return;
     }
     if lake_packages(last, job).is_none() {
@@ -211,7 +212,7 @@ pub(crate) fn run(
         return Ok(Ended::Done);
     }
     let hooks = Hooks::of_last(last);
-    if hooks.mathlib {
+    if hooks.mathlib && job.hooks != HookMode::CacheNext {
         out.warn(
             "zan did not run the `post_update` hook of `mathlib`; it only gets the build cache, so run `zan cache get`",
         );
@@ -219,7 +220,7 @@ pub(crate) fn run(
     if hooks.others.is_empty() {
         return Ok(Ended::Done);
     }
-    if job.no_hooks {
+    if job.hooks == HookMode::Skip {
         out.warn(&format!(
             "zan did not run the post_update hooks of {} because of `--no-hooks`; `lake update` runs them",
             hooks.list()
