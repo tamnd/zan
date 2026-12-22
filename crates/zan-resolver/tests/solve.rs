@@ -1111,7 +1111,7 @@ fn the_solver_agrees_with_brute_force() {
             }
         }
     }
-    println!("{solved} solved, {conflicts} conflicts, {fixed} with a hint that works");
+    println!("{solved} solved, {conflicts} conflicts, {fixed} with a hint that ends the conflict");
     println!(
         "{gone} with a commit that is gone, {reversed} that need a commit that only an indirect \
          dependency lists, {third} where a version that is not chosen lists another commit"
