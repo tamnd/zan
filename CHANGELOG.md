@@ -4,6 +4,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### For zan developers
+
+- `zan-lakefile` can now change the `[[require]]` entries of a `lakefile.toml`. `add_require`, `update_require`, `set_require_rev`, `set_require_version` and `remove_require` of `Lakefile` give the new file and the change, for example `rev "v4.36.0" → "v4.37.1"`. Only the bytes of the changed entry change. Comments, CRLF, a BOM, dotted keys and a missing newline at the end stay as they are. A new entry has the shape that the Lake release of the project reads: a git package gets `git = "<url>"` and `rev`, and a Reservoir package needs Lake v4.10 or later. After each change, zan reads the new text again with the same Lake release. If more than that `require` is different, zan refuses the change with Z0317. No command uses the methods yet.
+- `zan-dev lakefile-corpus DIR --edit OUT` adds a package from Reservoir, from git and from a path to each `lakefile.toml` under `DIR`, removes it again, removes the first `require`, and changes the `rev` of the first `require`. It writes each edited file to `OUT`. On the 534 files with Lake v4.37.0, each add and remove gives the original bytes. Lake v4.16.0 and v4.37.0 read each edited file as zan reads it, except the 2 files for which Lake writes TOML that it cannot read again.
+
 ## 0.0.6 - 2026-12-22
 
 This release makes the Lean server start with less work: when zan answers `lake setup-file` from its record, it reads the state of far fewer files. A project where you turned on the artifact cache of Lake (`LAKE_ARTIFACT_CACHE`) gains less, because zan still checks each file that comes from that cache. `zan self uninstall` now also works for a zan from cargo, Homebrew or Scoop, and `zan cache get` can use a Mathlib mirror on your own computer. From this release, zan has one license, Apache-2.0. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
