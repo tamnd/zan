@@ -925,16 +925,18 @@ fn a_package_that_a_dependency_pins_gets_a_warning_and_can_be_promoted() {
     );
 }
 
-/// Packages `c` and `d`, and packages `a` and `b` that require both and
-/// pin them at different commits. Then a workspace with `toolchain` that
-/// requires `a` and `b`. Gives the workspace and the commits of `c`.
-fn two_pins(home: &Home, a: &str, toolchain: &str) -> (PathBuf, String, String) {
+/// Packages `c` and `d`, and packages `a` and `b` that require both at
+/// `main` and pin them at different commits. The second commit of `c` has
+/// `c_toolchain`. Then a workspace with `toolchain` that requires `a` and
+/// `b`. Gives the workspace and the commits of `c`.
+fn two_pins(home: &Home, a: &str, toolchain: &str, c_toolchain: &str) -> (PathBuf, String, String) {
     let (c, c_url) = home.package("c", V38);
     let (d, d_url) = home.package("d", V38);
     let c1 = home.git(&c, &["rev-parse", "HEAD"]);
     let deps = [("c", c_url.as_str()), ("d", d_url.as_str())];
     let (a_dir, a_url) = package_with(home, a, &deps);
     pin(home, &a_dir);
+    fs::write(c.join("lean-toolchain"), format!("{c_toolchain}\n")).unwrap();
     let c2 = bump(home, &c, "two");
     bump(home, &d, "two");
     let (b_dir, b_url) = package_with(home, "b", &deps);
@@ -963,8 +965,14 @@ fn pins_that_differ_give_one_warning_for_each_pair_of_parents() {
         return;
     }
     let home = Home::new();
-    let (ws, c1, c2) = two_pins(&home, "a", V38);
+    let (ws, c1, c2) = two_pins(&home, "a", V38, V38);
+    // `b` needs `c` and `d` at `main`, and the commits of `a` are on
+    // `main` with the same toolchain. So the user has nothing to do, and
+    // only `-v` shows the conflict.
     let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(!stderr.contains("Z0408"), "{stderr}");
+    fs::remove_file(ws.join("lake-manifest.json")).unwrap();
+    let stderr = ok(&home.zan(&ws, &["update", "-v"]));
     assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
     let warning = line(&stderr, "warning[Z0408]").unwrap_or_else(|| panic!("{stderr}"));
     assert!(
@@ -987,6 +995,46 @@ fn pins_that_differ_give_one_warning_for_each_pair_of_parents() {
     fs::remove_file(ws.join("lake-manifest.json")).unwrap();
     let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
     assert!(!stderr.contains("Z0408"), "{stderr}");
+
+    // The user named `d`, and the pin of `a` blocks its update.
+    let stderr = ok(&home.zan(&ws, &["update", "d"]));
+    let warning = stderr
+        .lines()
+        .find(|l| l.contains("pinned differently"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        warning.starts_with("warning[Z0408]: d is pinned differently"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_pin_that_the_kept_commit_does_not_fit_gets_a_warning() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    // Lake keeps the pins of `b`, the later `require`. Its commit of `c`
+    // has an older toolchain than the commit that `a` needs. A branch
+    // moves forward, so this commit does not fit the pin of `a`.
+    let (ws, c1, c2) = two_pins(&home, "a", V38, "leanprover/lean4:v4.37.0");
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
+    assert_eq!(
+        line(&stderr, "warning[Z0408]"),
+        Some(
+            "warning[Z0408]: c is pinned differently by the manifest of b and the manifest of a; \
+             Lake uses the pin of the manifest of b"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&c1[..7]) && stderr.contains(&c2[..7]),
+        "{stderr}"
+    );
+    // `d` fits, so it is not in the warning.
+    assert!(!stderr.contains("  d: the manifest"), "{stderr}");
+    assert!(stderr.contains("`zan update c --promote`"), "{stderr}");
 }
 
 #[test]
@@ -995,8 +1043,8 @@ fn a_new_toolchain_does_not_show_a_conflict_two_times() {
         return;
     }
     let home = Home::new();
-    let (ws, _, _) = two_pins(&home, "a", "leanprover/lean4:v4.37.0");
-    let stderr = ok(&home.zan(&ws, &["update"]));
+    let (ws, _, _) = two_pins(&home, "a", "leanprover/lean4:v4.37.0", V38);
+    let stderr = ok(&home.zan(&ws, &["update", "-v"]));
     assert!(stderr.contains("so zan runs the update again"), "{stderr}");
     assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
     assert_eq!(
@@ -1011,10 +1059,12 @@ fn a_pin_of_mathlib_gets_a_note_about_the_cache() {
         return;
     }
     let home = Home::new();
-    let (ws, _, _) = two_pins(&home, "mathlib", V38);
+    let (ws, _, _) = two_pins(&home, "mathlib", V38, V38);
     // The later `require` wins, so Lake does not use the pins of Mathlib.
     let note = "so the Mathlib cache does not fit, \
                 and Lake builds Mathlib from source, which can take hours";
+    // The pins are on `main` with one toolchain, but the cache needs the
+    // pins of Mathlib, so zan shows them with no `-v`.
     let stderr = ok(&home.zan(&ws, &["update"]));
     assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
     assert!(stderr.contains(note), "{stderr}");

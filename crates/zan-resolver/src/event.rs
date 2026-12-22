@@ -38,6 +38,11 @@ pub struct PinOf {
     pub rev: String,
     /// The input revision, such as `main`.
     pub input_rev: Option<String>,
+    /// The URL of the repository.
+    pub url: String,
+    /// The directory of the package in the repository, if it is not the
+    /// top directory.
+    pub sub_dir: Option<String>,
 }
 
 /// A message of the resolver that is not an error.
@@ -139,9 +144,12 @@ pub enum Event {
         /// The package.
         package: Name,
         /// The pin that Lake uses.
-        kept: PinOf,
+        kept: Box<PinOf>,
         /// The pin of a manifest that Lake does not use.
-        ignored: PinOf,
+        ignored: Box<PinOf>,
+        /// The entry of the ignored pin has `inherited: false`: the
+        /// package that has the manifest needs the package itself.
+        needed: bool,
     },
 }
 
@@ -227,6 +235,7 @@ impl fmt::Display for Event {
                 package,
                 kept,
                 ignored,
+                ..
             } => {
                 let short = |rev: &str| rev.chars().take(7).collect::<String>();
                 write!(
