@@ -22,6 +22,15 @@
 //! The output is partial. Lake's TOML has no scripts, custom targets, facets
 //! or post-update hooks, so these fields are `null`. zan cannot see the
 //! syntax of a `require` in a `lakefile.lean`, so no `require` is static.
+//!
+//! TOML has one `rev` key for the revision of a Git source and for a `git`
+//! version, so one form of `require` comes back wrong. With
+//! `require qux @ git "main" from git "https://example.com/qux"`, the source
+//! has no revision, and Lake clones the default branch of the repository.
+//! Lake writes `rev = "main"`, reads it back as the revision of the source,
+//! and so zan clones `main`. The other forms give the same clone: a source
+//! revision with no version comes back with the version `git#<rev>` as well,
+//! and Lake and zan clone at the source revision.
 
 use std::ffi::OsStr;
 use std::fs;

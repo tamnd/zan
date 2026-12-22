@@ -34,8 +34,10 @@ def srcJson : Option DependencySrc → Json
     Json.mkObj [("type", "git"), ("url", url),
       ("rev", toJson rev), ("subDir", toJson (subDir.map (·.toString)))]
 
-/-- The names of the cache services of the package. -/
+/-- The names of the cache services of the package, without escapes.
+`cache_service «mathlib-lakecache»` gives `mathlib-lakecache`, as Lake writes
+it in `lakefile.toml`: the DSL makes the name from one string. -/
 def cacheServiceNames (pkg : Package) : Array Json :=
-  pkg.cacheServices.toList.toArray.map fun (n, _) => Json.str n.toString
+  pkg.cacheServices.toList.toArray.map fun (n, _) => Json.str (n.toString (escape := false))
 
 end ZanProbe

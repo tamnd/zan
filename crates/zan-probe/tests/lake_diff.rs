@@ -18,6 +18,10 @@
 //! `ZAN_PROBE_ONLY` takes a list of package directory names, separated by
 //! commas, and skips the other packages.
 //!
+//! `translate-config toml` cannot keep every `require` as it is (see
+//! `as_toml_gives_it`), so the test changes both sides in the same way and
+//! prints a line for each `require` that it changed.
+//!
 //! A package that neither the probe nor Lake can load counts as the same.
 //! A corpus for an old toolchain often has a few, for example a lakefile
 //! that needs a newer Lake.
@@ -44,24 +48,54 @@ const COMMON: [&str; 8] = [
 ];
 
 /// The common fields of one output. Lake cannot see the syntax of a
-/// `require`, so `static` and `pos` are left out.
-fn view(out: &ProbeOutput) -> Map<String, Value> {
+/// `require`, so `static` and `pos` are left out. Each `require` is changed
+/// as the TOML round trip of Lake changes it, and the second value says
+/// which `require`s changed.
+fn view(out: &ProbeOutput) -> (Map<String, Value>, Vec<String>) {
     let json = out.json();
-    COMMON
+    let mut changed = Vec::new();
+    let view = COMMON
         .iter()
         .map(|k| {
             let mut v = json.get(*k).cloned().unwrap_or(Value::Null);
             if *k == "requires"
                 && let Value::Array(reqs) = &mut v
             {
-                for r in reqs.iter_mut().filter_map(Value::as_object_mut) {
-                    r.remove("static");
-                    r.remove("pos");
+                for r in reqs.iter_mut() {
+                    if let Some(r) = r.as_object_mut() {
+                        r.remove("static");
+                        r.remove("pos");
+                    }
+                    changed.extend(as_toml_gives_it(r));
                 }
             }
             ((*k).to_owned(), v)
         })
-        .collect()
+        .collect();
+    (view, changed)
+}
+
+/// Change a `require` as Lake changes it when it writes the configuration
+/// to TOML and reads it back, and say what changed. TOML has one `rev` key
+/// for the revision of the Git source and for the version. So `require bar
+/// from git "url" @ "v1"` comes back with the version `git#v1`, and
+/// `require qux @ git "main" from git "url"` comes back with the source
+/// revision `main`. Only these two cases change: TOML holds all others.
+fn as_toml_gives_it(r: &mut Value) -> Option<String> {
+    if r["src"]["type"] != "git" {
+        return None;
+    }
+    let (rev, version) = (r["src"]["rev"].clone(), r["version"].clone());
+    let name = r["name"].as_str().unwrap_or_default().to_owned();
+    if rev.is_null() && version["kind"] == "git" {
+        r["src"]["rev"] = version["rev"].clone();
+        Some(format!("{name}: source revision set to {}", version["rev"]))
+    } else if rev.is_string() && version.is_null() {
+        r["version"] = serde_json::json!({"kind": "git", "rev": rev});
+        Some(format!("{name}: version set to git {rev}"))
+    } else {
+        None
+    }
 }
 
 fn config_file(pkg: &Path) -> Option<&'static str> {
@@ -127,7 +161,8 @@ fn same_as_lake(
         format!("{:.2?}", median(times))
     };
 
-    let (probe_view, lake_view) = (view(&loaded.output), view(&lake.output));
+    let ((probe_view, probe_changed), (lake_view, lake_changed)) =
+        (view(&loaded.output), view(&lake.output));
     let same = probe_view == lake_view;
     eprintln!(
         "{name} ({file}): {} | {} {cold:.2?} | lake {lake_time:.2?} | warm hit {warm} | {} requires",
@@ -139,6 +174,11 @@ fn same_as_lake(
         },
         loaded.output.requires().len(),
     );
+    for (side, changed) in [("probe", &probe_changed), ("lake", &lake_changed)] {
+        for c in changed {
+            eprintln!("  as TOML gives it, {side}: {c}");
+        }
+    }
     if !same {
         for k in COMMON {
             if probe_view.get(k) != lake_view.get(k) {
