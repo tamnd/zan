@@ -7,10 +7,13 @@
 //! files of a commit when zan checks it out or reads a file.
 //!
 //! A package in `.lake/packages/<name>` is a checkout with a small `.git`
-//! of its own ([`Repo::checkout`]). Its `objects/info/alternates` names the
-//! objects of the store repository, so no object is stored twice. `HEAD`
-//! and `remote.origin.url` match the manifest, so Lake finds the package up
-//! to date and does not clone it.
+//! of its own ([`Repo::checkout`]). Its pack holds the objects of the
+//! revision and the commits of its history. The pack is a hard link to the
+//! pack of the revision in the store, so on one file system no object is
+//! stored twice. The package does not need the store: a removal of the
+//! store or of zan leaves it valid for Lake and git. `HEAD` and
+//! `remote.origin.url` match the manifest, so Lake finds the package up to
+//! date and does not clone it.
 //!
 //! zan runs the `git` program ([`Git`]). It keeps the user's git config
 //! and sets only the allowed protocols and a few settings of the store. A
@@ -34,6 +37,7 @@
 mod config;
 mod error;
 mod git;
+mod pack;
 mod repo;
 mod rev;
 mod url;
@@ -41,7 +45,8 @@ mod verify;
 
 pub use error::Error;
 pub use git::{Git, GitVersion, MIN_VERSION};
+pub use pack::{PACK_THREADS, PACKS, RemovedPacks};
 pub use repo::{BUCKET, FILTER, GitStore, Repo};
 pub use rev::Rev;
 pub use url::{Origin, RemoteUrl, RepoId, Scheme, redact};
-pub use verify::Verdict;
+pub use verify::{Verdict, verify};

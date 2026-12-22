@@ -187,11 +187,22 @@ impl Git {
     /// with the end of the error output. `url` is removed from the output.
     pub(crate) fn run(
         &self,
-        mut cmd: Command,
+        cmd: Command,
         op: &'static str,
         url: Option<&RemoteUrl>,
     ) -> Result<Output, Error> {
-        cmd.stdin(Stdio::null());
+        self.run_with_stdin(cmd, op, url, Stdio::null())
+    }
+
+    /// Like [`Git::run`], and git reads `stdin`, for example a file.
+    pub(crate) fn run_with_stdin(
+        &self,
+        mut cmd: Command,
+        op: &'static str,
+        url: Option<&RemoteUrl>,
+        stdin: Stdio,
+    ) -> Result<Output, Error> {
+        cmd.stdin(stdin);
         let output = cmd.output().map_err(|source| Error::GitMissing {
             program: self.program.clone(),
             source,

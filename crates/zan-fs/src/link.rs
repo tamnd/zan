@@ -160,19 +160,9 @@ impl Linker {
         if let Some(mode) = self.committed() {
             return self.link_committed(mode, src, dst);
         }
-        let modes = LinkMode::ALL.into_iter().filter(|&m| m >= self.first);
-        let mut last = None;
-        for mode in modes {
-            match mode.link(src, dst) {
-                Ok(()) => {
-                    self.committed.store(mode.to_u8(), Ordering::Release);
-                    return Ok(mode);
-                }
-                Err(err) if is_caller_error(err.kind()) => return Err(err),
-                Err(err) => last = Some(err),
-            }
-        }
-        Err(last.expect("the probe tries one or more modes"))
+        let mode = link_or_copy(self.first, src, dst)?;
+        self.committed.store(mode.to_u8(), Ordering::Release);
+        Ok(mode)
     }
 
     fn link_committed(&self, mode: LinkMode, src: &Path, dst: &Path) -> Result<LinkMode> {
@@ -186,6 +176,28 @@ impl Linker {
             Err(err) => Err(err),
         }
     }
+}
+
+/// Puts `src` at `dst` with `first` or, if that fails, with the next mode
+/// in [`LinkMode::ALL`]. `dst` must not exist. Returns the mode that was
+/// used.
+///
+/// Each error that another mode can solve moves on to the next mode, for
+/// example `EXDEV` between two file systems, `EPERM` on a file system with
+/// no hard links, `EMLINK` when the file has too many links (1,024 on
+/// NTFS), or a network drive that refuses links. A missing `src` or an
+/// existing `dst` stops at once. With [`LinkMode::Copy`] last, only an
+/// error of the copy is an error.
+pub fn link_or_copy(first: LinkMode, src: &Path, dst: &Path) -> Result<LinkMode> {
+    let mut last = None;
+    for mode in LinkMode::ALL.into_iter().filter(|&m| m >= first) {
+        match mode.link(src, dst) {
+            Ok(()) => return Ok(mode),
+            Err(err) if is_caller_error(err.kind()) => return Err(err),
+            Err(err) => last = Some(err),
+        }
+    }
+    Err(last.expect("the loop tries one or more modes"))
 }
 
 /// Puts `src` at `dst` as a clone, or as a copy if the file system refuses

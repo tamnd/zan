@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::Fixture;
-use zan_git::{GitStore, Rev, Verdict};
+use zan_git::{GitStore, Rev, Verdict, verify};
 
 struct Lake {
     bin: PathBuf,
@@ -56,18 +56,35 @@ impl Lake {
     }
 }
 
-/// Copies a directory tree, without links.
+/// Copies a directory tree into new files, with no hard links. On Unix
+/// it keeps symbolic links as they are.
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
             copy_dir(&entry.path(), &target);
+        } else if kind.is_symlink() {
+            copy_link(&entry.path(), &target);
         } else {
             fs::copy(entry.path(), target).unwrap();
         }
     }
+}
+
+/// Makes a symbolic link at `to` with the target of the link `from`.
+#[cfg(unix)]
+fn copy_link(from: &Path, to: &Path) {
+    std::os::unix::fs::symlink(fs::read_link(from).unwrap(), to).unwrap();
+}
+
+/// Copies the file that the link `from` points to. Windows needs a
+/// privilege for symbolic links.
+#[cfg(not(unix))]
+fn copy_link(from: &Path, to: &Path) {
+    fs::copy(from, to).unwrap();
 }
 
 /// Makes the upstream a Lake package and a project that needs it.
@@ -130,27 +147,45 @@ fn lake_uses_a_zan_checkout() {
         assert!(!out.contains(word), "lake said {word:?}:\n{out}");
     }
     assert_eq!(fx.git(&pkg, &["status", "--porcelain"]), "");
-    assert_eq!(repos.verify(&pkg, &rev, &fx.url).unwrap(), Verdict::Ok);
+    assert_eq!(verify(&pkg, &rev, &fx.url).unwrap(), Verdict::Ok);
 
-    // The store is gone and the upstream cannot be reached.
+    // zan and its store are gone, as after an uninstall, and the upstream
+    // cannot be reached. Lake builds the project and finds no change.
     let offline = fx.path("offline");
     copy_dir(&project, &offline);
     let off_pkg = offline.join(".lake/packages/dep");
     fs::remove_dir_all(offline.join(".lake/build")).unwrap();
     let _ = fs::remove_dir_all(off_pkg.join(".lake"));
-    let repo_dir = repos.open(&fx.remote()).unwrap().path().to_path_buf();
-    let saved = fx.path("saved-repo");
-    fs::rename(&repo_dir, &saved).unwrap();
-    fs::rename(&fx.bare, fx.path("up.git.away")).unwrap();
-    assert!(matches!(
-        repos.verify(&off_pkg, &rev, &fx.url).unwrap(),
-        Verdict::StoreMissing { .. }
-    ));
+    zan_store::remove_tree(store.root()).unwrap();
+    fx.go_offline();
+    assert_eq!(verify(&off_pkg, &rev, &fx.url).unwrap(), Verdict::Ok);
     let (ok, out) = lake.run(&fx, &offline, &["build"]);
     assert!(ok, "{out}");
-    assert!(out.contains("has local changes"), "{out}");
-    fs::rename(fx.path("up.git.away"), &fx.bare).unwrap();
-    fs::rename(&saved, &repo_dir).unwrap();
+    for word in [
+        "cloning",
+        "fetching",
+        "checking out",
+        "URL",
+        "local changes",
+        "error",
+        "warning",
+    ] {
+        assert!(!out.contains(word), "lake said {word:?}:\n{out}");
+    }
+    assert_eq!(fx.git(&off_pkg, &["status", "--porcelain"]), "");
+    fx.git(&off_pkg, &["diff", "--exit-code", "HEAD"]);
+    fx.git(&off_pkg, &["fsck", "--no-progress"]);
+    // The same answers as in the clone by Lake.
+    let lake_pkg = reference.join(".lake/packages/dep");
+    for args in [
+        &["describe", "--tags"][..],
+        &["describe"],
+        &["log", "--format=%H %s"],
+        &["tag", "--merged", "HEAD"],
+    ] {
+        assert_eq!(fx.result(&off_pkg, args), fx.result(&lake_pkg, args));
+    }
+    fx.go_online();
 
     // The URL in the package is not the URL of the manifest, and the
     // upstream has a new commit.
@@ -169,15 +204,17 @@ fn lake_uses_a_zan_checkout() {
     assert!(ok, "{build}");
     let (ok, update) = lake.run(&fx, &project, &["update"]);
     assert!(ok, "{update}");
+    let new_rev: Rev = fx.git(&up, &["rev-parse", "HEAD"]).trim().parse().unwrap();
+    let verdict = verify(&pkg, &new_rev, &fx.url).unwrap();
     if lake.minor <= 34 {
         // Old Lake deletes the package and clones it again.
         assert!(update.contains("URL has changed; deleting"), "{update}");
-        assert!(!pkg.join(".git/objects/info/alternates").exists());
+        assert_eq!(verdict, Verdict::NotZan);
     } else {
         // New Lake sets the URL and keeps the checkout.
         assert!(build.contains("remote URL changed"), "{build}");
         assert!(!update.contains("deleting"), "{update}");
-        assert!(pkg.join(".git/objects/info/alternates").exists());
+        assert_eq!(verdict, Verdict::Ok);
     }
     assert_eq!(
         fx.git(&pkg, &["remote", "get-url", "origin"]).trim(),
