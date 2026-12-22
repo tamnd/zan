@@ -1177,6 +1177,62 @@ fn lake_setup_file_with_an_old_build_directory() {
 }
 
 #[test]
+fn lake_setup_file_sees_the_real_path_of_the_file() {
+    // With the header on stdin, Lake does not read the file, but it finds
+    // the module from the real path of the file. With no file, its answer
+    // is for a file outside the workspace. A replay of 400 requests on
+    // Batteries found this: zan gave this answer after the file came back.
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    let outside = answer.replace(r#""name":"B""#, r#""name":"_unknown""#);
+    let run = |answer: &str| ok(&setup_file(&home, &project, &lake, answer, HEADER, &[]));
+
+    // B.lean does not exist.
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 1);
+
+    // The file comes back: Lake runs, then the new answer is recorded.
+    let source = home.file("p/B.lean", "import A\n");
+    backdate(&source);
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(calls(&home), 2);
+
+    // An edit of the file does not change the request, because the header
+    // is on stdin.
+    fs::write(&source, "import A\ndef b := 1\n").unwrap();
+    backdate(&source);
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(calls(&home), 2);
+
+    // The file is removed again: the answer of the file outside the
+    // workspace is a new request for Lake, then it is recorded again.
+    fs::remove_file(&source).unwrap();
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 3);
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 3);
+
+    // B.lean is a symbolic link: its real path is another file, and Lake
+    // looks for the module of that path.
+    let elsewhere = home.file("q/B.lean", "import A\n");
+    std::os::unix::fs::symlink(&elsewhere, &source).unwrap();
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 4);
+    assert_eq!(run(&outside), format!("{outside}\n"));
+    assert_eq!(calls(&home), 4);
+    // The link now points at a file of the project.
+    let inside = home.file("p/Inside.lean", "import A\n");
+    fs::remove_file(&source).unwrap();
+    std::os::unix::fs::symlink(&inside, &source).unwrap();
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(calls(&home), 5);
+    assert_eq!(run(&answer), format!("{answer}\n"));
+    assert_eq!(calls(&home), 5);
+}
+
+#[test]
 fn lake_setup_file_records_only_safe_answers() {
     let home = Home::new();
     let (project, lake, answer) = setup_project(&home);

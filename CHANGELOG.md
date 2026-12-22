@@ -2,6 +2,12 @@
 
 All notable changes to zan are in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). zan uses [Semantic Versioning](https://semver.org/). Before 1.0, a minor release can contain breaking changes. We list each breaking change under "Breaking".
 
+## Unreleased
+
+### Fixed
+
+- The editor no longer loses the Lean options of a library after a file was missing for a short time. When the language server asked `lake setup-file` for a file that was not on disk, for example during a `git switch` to a branch without the file, Lake answered for a file outside the workspace, and zan recorded that answer. When the file came back, zan gave the recorded answer again. So the options of the library (`leanOptions` of a `lean_lib`, such as `autoImplicit = false`) were lost, and the editor could show no error where `lake build` fails. zan now gives a new answer when the file is added, removed or is a symbolic link that points to another file. Records of older versions give a new answer once. You do not have to do anything.
+
 ## 0.0.7 - 2026-12-23
 
 This release can change the dependencies of a project. `zan add` and `zan remove` edit `lakefile.toml` and get the packages, and `zan tree` and `zan why` show where each package comes from. `zan gc` now also frees the Mathlib files that no project uses. An old answer to `lake setup-file` is fixed: if you edit files while Lake runs, update. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
