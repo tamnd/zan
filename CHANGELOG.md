@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Fixed
+
+- An answer of `lake setup-file` from the record no longer misses a `.trace` file that changed in the same clock tick as the record with the same size, for example when it was written again in place and its mtime was put back. zan compares the size, the times and the inode of a file, and the file times of Linux move in steps of a few milliseconds. Now a `.trace` file whose mtime or ctime is less than 2 seconds before the end of Lake is racy, as in the index of Git: the record keeps a hash of its bytes, and zan reads the file and compares the hash on each answer until the file is old enough. Then zan keeps it in the record as a plain file and does not read it again. Lake writes a `.trace` file each time it builds a module, so after a build the next answers read a few small files. An artifact needs no hash, because Lake does not read it again either.
+
 ### For zan developers
 
 - `zan-git` repairs the pack of a revision when git cannot read it. zan checks only the ends of a pack before it uses it, so damage in the middle showed up as a failed checkout, and each later checkout of that revision failed the same way. Now, when git fails to read the files from the pack, zan removes the pack, makes it again from the store and tries once more. git reads from the pack with no network, so a network error cannot hide the damage.
