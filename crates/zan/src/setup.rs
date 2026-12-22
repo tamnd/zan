@@ -22,9 +22,16 @@
 //!
 //! zan compares files by size, times and inode, not by contents. A file
 //! that changed in the last seconds before Lake finished can change again
-//! with the same time, so zan does not record an answer that depends on
-//! one. zan also does not record an answer that loads shared libraries,
-//! because it does not know their sources.
+//! with the same size and times, so zan does not record an answer that
+//! depends on such a source or configuration file. A `.trace` file that
+//! changed in the [`RACY`] seconds before Lake finished (its mtime or its
+//! ctime) is racy, as in the index of Git: zan keeps a hash of its bytes in
+//! the record, and on the next answers it reads the file again and
+//! compares the hash. When the file is old enough and has the same bytes,
+//! zan keeps it as a plain file in the record. Lake writes a `.trace` file
+//! each time it builds a module, so this keeps the record of most answers
+//! that come after a build. zan also does not record an answer that loads
+//! shared libraries, because it does not know their sources.
 //!
 //! A file that imports Mathlib depends on about 6,700 such files, and a
 //! stat of each one took most of the time of an answer from the record.
@@ -272,8 +279,10 @@ fn from_record(file: &Path, key: &str) -> Option<ExitCode> {
     let record = Record::parse(&bytes).filter(|record| record.key == key.as_bytes())?;
     let refresh = record.check(SystemTime::now())?;
     let code = lake::write_stdout(record.stdout);
-    if !refresh.is_empty() {
-        lake::save(file, &Record::refreshed(&bytes, &refresh));
+    if !refresh.is_empty()
+        && let Some(bytes) = record.refreshed(&refresh)
+    {
+        lake::save(file, &bytes);
     }
     Some(code)
 }
@@ -547,10 +556,14 @@ impl Stat {
     /// `true` if the file changed less than [`RACY`] before `at`, or after
     /// it.
     fn is_recent(&self, at: SystemTime) -> bool {
-        let nanos = |duration: Duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX);
-        let at = at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, nanos);
-        let modified = i128::from(self.mtime) * 1_000_000_000 + i128::from(self.mtime_nsec);
-        modified.saturating_add(nanos(RACY)) > at
+        is_before_racy(self.mtime, self.mtime_nsec, at)
+    }
+
+    /// `true` if the file or its inode changed less than [`RACY`] before
+    /// `at`, or after it: its mtime or its ctime is recent. A program can
+    /// put back the mtime of a file, but not its ctime.
+    fn is_racy(&self, at: SystemTime) -> bool {
+        self.is_recent(at) || is_before_racy(self.ctime, self.ctime_nsec, at)
     }
 
     /// Add the bytes of `stat` to `bytes`: [`Stat::LEN`] bytes, all zero for
@@ -597,6 +610,36 @@ impl Stat {
     }
 }
 
+/// `true` if the time `secs` and `nsecs` is less than [`RACY`] before
+/// `at`, or after it.
+fn is_before_racy(secs: i64, nsecs: i64, at: SystemTime) -> bool {
+    let nanos = |duration: Duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX);
+    let at = at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, nanos);
+    let time = i128::from(secs) * 1_000_000_000 + i128::from(nsecs);
+    time.saturating_add(nanos(RACY)) > at
+}
+
+/// The length of the hash of a racy file in a record.
+const HASH_LEN: usize = 32;
+
+/// The stat and a hash of the bytes of `path`, both from one open file, so
+/// that the stat is of the file that zan read. A change after the stat
+/// changes the ctime or the bytes, and zan sees it. `None` if zan cannot
+/// read the file.
+fn hashed(path: &Path) -> Option<(Stat, [u8; HASH_LEN])> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let stat = Stat::from_meta(&file.metadata().ok()?);
+    Some((stat, *blake3::hash(&bytes).as_bytes()))
+}
+
+/// `true` if `file` is the `.trace` file of a module.
+fn is_trace(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|extension| extension == "trace")
+}
+
 /// The bytes of a record are not a record.
 #[derive(Debug)]
 struct Damaged;
@@ -610,6 +653,9 @@ enum Seen {
     Same,
     /// No file changed, and zan can keep this new stat of the directory.
     NewDir(Stat),
+    /// No file changed, and the racy file is now old enough to be a
+    /// [`FILE`](kind::FILE).
+    Settled,
 }
 
 /// The kinds of entries in a record.
@@ -625,13 +671,19 @@ mod kind {
     pub(super) const RECENT_DIR: u8 = b'r';
     /// An artifact in the directory before it.
     pub(super) const ARTIFACT: u8 = b'a';
+    /// A `.trace` file that changed less than [`RACY`](super::RACY) before
+    /// the record, with a hash of its bytes. zan stats it and compares the
+    /// hash each time, until the file is old enough to be a [`FILE`].
+    pub(super) const RACY_FILE: u8 = b'h';
 }
 
-/// An entry of a record: a kind, a stat and a path.
+/// An entry of a record: a kind, a stat, a hash of the bytes for a
+/// [`RACY_FILE`](kind::RACY_FILE), and a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry<P> {
     kind: u8,
     stat: Option<Stat>,
+    hash: Option<[u8; HASH_LEN]>,
     path: P,
 }
 
@@ -740,11 +792,7 @@ fn unit_entries(
     list: &mut Vec<Entry<PathBuf>>,
 ) {
     if artifacts.is_empty() {
-        list.push(Entry {
-            kind: kind::FILE,
-            stat: Stat::of(path),
-            path: path.to_owned(),
-        });
+        list.push(file_entry(path, ended));
         return;
     }
     // The stat of the directory comes before the stats of its artifacts, so
@@ -758,6 +806,7 @@ fn unit_entries(
             kind::RECENT_DIR
         },
         stat,
+        hash: None,
         path: path.to_owned(),
     }];
     for &artifact in artifacts {
@@ -768,25 +817,60 @@ fn unit_entries(
             Ok(meta) if is_plain(&meta) => group.push(Entry {
                 kind: kind::ARTIFACT,
                 stat: Some(Stat::from_meta(&meta)),
+                hash: None,
                 path: artifact.to_owned(),
             }),
             // A file with more than one link, for example from the artifact
             // cache of Lake, can change through another link, which changes
             // its ctime and not its directory. zan stats it on its own.
+            // A recent artifact needs no hash: Lake does not read it again,
+            // and a change in place that keeps its trace and its source
+            // does not change the answer of Lake either.
             Ok(meta) if meta.is_file() => list.push(Entry {
                 kind: kind::FILE,
                 stat: Some(Stat::from_meta(&meta)),
+                hash: None,
                 path: artifact.to_owned(),
             }),
             _ => list.push(Entry {
                 kind: kind::FILE,
                 stat: Stat::of(artifact),
+                hash: None,
                 path: artifact.to_owned(),
             }),
         }
     }
     if group.len() > 1 {
         list.extend(group);
+    }
+}
+
+/// The entry of the file `path`, with its stat now. A `.trace` file that
+/// changed less than [`RACY`] before `ended` is a
+/// [`RACY_FILE`](kind::RACY_FILE), with a hash of its bytes. If zan cannot
+/// read it, the entry has no stat, so the record is a miss while the file
+/// exists.
+fn file_entry(path: &Path, ended: SystemTime) -> Entry<PathBuf> {
+    let stat = Stat::of(path);
+    let racy = is_trace(path) && stat.is_some_and(|stat| stat.is_racy(ended));
+    if !racy {
+        return Entry {
+            kind: kind::FILE,
+            stat,
+            hash: None,
+            path: path.to_owned(),
+        };
+    }
+    let hashed = hashed(path);
+    Entry {
+        kind: if hashed.is_some() {
+            kind::RACY_FILE
+        } else {
+            kind::FILE
+        },
+        stat: hashed.map(|(stat, _)| stat),
+        hash: hashed.map(|(_, hash)| hash),
+        path: path.to_owned(),
     }
 }
 
@@ -902,6 +986,9 @@ fn check_unit(unit: &[Entry<&Path>], now: SystemTime) -> Seen {
     let Some((first, artifacts)) = unit.split_first() else {
         return Seen::Same;
     };
+    if first.kind == kind::RACY_FILE {
+        return check_racy(first, now);
+    }
     // The stat of the directory comes first, as in the record.
     let stat = Stat::of(first.path);
     if stat == first.stat && first.kind != kind::RECENT_DIR {
@@ -920,24 +1007,53 @@ fn check_unit(unit: &[Entry<&Path>], now: SystemTime) -> Seen {
     }
 }
 
+/// Check the racy file `entry`: the stat, and then the hash of its bytes,
+/// because a change in the same clock tick as the record can keep the
+/// stat. zan reads the file after the first stat, so a change between the
+/// two gives another hash or another stat.
+fn check_racy(entry: &Entry<&Path>, now: SystemTime) -> Seen {
+    if Stat::of(entry.path) != entry.stat {
+        return Seen::Change;
+    }
+    match hashed(entry.path) {
+        Some((stat, hash)) if Some(stat) == entry.stat && Some(hash) == entry.hash => {
+            // A later change gives the file a ctime after now, which is
+            // not its stat in the record.
+            if stat.is_racy(now) {
+                Seen::Same
+            } else {
+                Seen::Settled
+            }
+        }
+        _ => Seen::Change,
+    }
+}
+
+/// A change that zan keeps in a record after a hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Update {
+    /// The new stat of a directory.
+    Dir(Stat),
+    /// A racy file that is now a [`FILE`](kind::FILE).
+    Settled,
+}
+
 /// A recorded answer. On disk, it is the line [`MAGIC`], a line with the
 /// key, a line with the size of the answer, a line with the number of
 /// entries, the answer, and the entries. An entry is its kind (one byte),
-/// its stat ([`Stat::LEN`] bytes), the length of its path (4 bytes) and the
-/// path.
+/// its stat ([`Stat::LEN`] bytes), for a racy file the hash of its bytes
+/// ([`HASH_LEN`] bytes), the length of its path (4 bytes) and the path.
 #[derive(Debug, PartialEq, Eq)]
 struct Record<'a> {
     key: &'a [u8],
     stdout: &'a [u8],
     entries: Vec<Entry<&'a Path>>,
-    /// Where each entry starts in the record.
-    starts: Vec<usize>,
 }
 
 impl<'a> Record<'a> {
     /// The record in `bytes`. `None` if it is not a whole record.
     fn parse(bytes: &'a [u8]) -> Option<Self> {
-        let mut cursor = Cursor { rest: bytes, at: 0 };
+        let mut cursor = Cursor { rest: bytes };
         if cursor.line()? != MAGIC {
             return None;
         }
@@ -946,20 +1062,26 @@ impl<'a> Record<'a> {
         let count: usize = std::str::from_utf8(cursor.line()?).ok()?.parse().ok()?;
         let stdout = cursor.take(size)?;
         let mut entries = Vec::new();
-        let mut starts = Vec::new();
         let mut in_dir = false;
         while !cursor.rest.is_empty() {
-            starts.push(cursor.at);
             let &[kind] = cursor.take(1)? else {
                 return None;
             };
             let stat = Stat::decode(cursor.take(Stat::LEN)?).ok()?;
+            let hash = match kind {
+                kind::RACY_FILE => Some(cursor.take(HASH_LEN)?.try_into().ok()?),
+                _ => None,
+            };
             let len = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
             let path = Path::new(OsStr::from_bytes(cursor.take(usize::try_from(len).ok()?)?));
             let valid = match kind {
                 kind::FILE => {
                     in_dir = false;
                     true
+                }
+                kind::RACY_FILE => {
+                    in_dir = false;
+                    stat.is_some()
                 }
                 kind::DIR => {
                     in_dir = true;
@@ -975,7 +1097,12 @@ impl<'a> Record<'a> {
             if !valid || !path.is_absolute() {
                 return None;
             }
-            entries.push(Entry { kind, stat, path });
+            entries.push(Entry {
+                kind,
+                stat,
+                hash,
+                path,
+            });
         }
         // A record that was cut after an entry has fewer entries.
         if entries.len() != count {
@@ -985,12 +1112,11 @@ impl<'a> Record<'a> {
             key,
             stdout,
             entries,
-            starts,
         })
     }
 
-    /// The bytes of a record. `None` if the key has a newline or a path is
-    /// too long.
+    /// The bytes of a record. `None` if the key has a newline, a path is
+    /// too long, or a racy file has no hash.
     fn to_bytes<P: AsRef<Path>>(
         key: &[u8],
         stdout: &[u8],
@@ -1011,6 +1137,9 @@ impl<'a> Record<'a> {
             let path = entry.path.as_ref().as_os_str().as_bytes();
             bytes.push(entry.kind);
             Stat::encode(entry.stat, &mut bytes);
+            if entry.kind == kind::RACY_FILE {
+                bytes.extend_from_slice(&entry.hash?);
+            }
             bytes.extend_from_slice(&u32::try_from(path.len()).ok()?.to_le_bytes());
             bytes.extend_from_slice(path);
         }
@@ -1031,9 +1160,8 @@ impl<'a> Record<'a> {
     }
 
     /// Check all entries at the time `now`. `None` if a file changed. Else
-    /// the new stats of the directories that zan can keep, each with the
-    /// place of its entry in the record.
-    fn check(&self, now: SystemTime) -> Option<Vec<(usize, Stat)>> {
+    /// the changes that zan can keep, each with the number of its entry.
+    fn check(&self, now: SystemTime) -> Option<Vec<(usize, Update)>> {
         let units = self.units();
         let run = |units: &[Range<usize>]| {
             let mut refresh = Vec::new();
@@ -1041,7 +1169,8 @@ impl<'a> Record<'a> {
                 match check_unit(&self.entries[unit.clone()], now) {
                     Seen::Change => return None,
                     Seen::Same => {}
-                    Seen::NewDir(stat) => refresh.push((self.starts[unit.start], stat)),
+                    Seen::NewDir(stat) => refresh.push((unit.start, Update::Dir(stat))),
+                    Seen::Settled => refresh.push((unit.start, Update::Settled)),
                 }
             }
             Some(refresh)
@@ -1068,18 +1197,24 @@ impl<'a> Record<'a> {
         })
     }
 
-    /// `bytes` of a record, with the new stats `refresh` of directories
-    /// from [`Record::check`].
-    fn refreshed(bytes: &[u8], refresh: &[(usize, Stat)]) -> Vec<u8> {
-        let mut bytes = bytes.to_vec();
-        for &(at, stat) in refresh {
-            let mut patch = vec![kind::DIR];
-            Stat::encode(Some(stat), &mut patch);
-            if let Some(old) = bytes.get_mut(at..at + patch.len()) {
-                old.copy_from_slice(&patch);
+    /// The bytes of the record with the changes `refresh` from
+    /// [`Record::check`]. `None` if it cannot be written.
+    fn refreshed(&self, refresh: &[(usize, Update)]) -> Option<Vec<u8>> {
+        let mut entries = self.entries.clone();
+        for &(at, update) in refresh {
+            let entry = entries.get_mut(at)?;
+            match update {
+                Update::Dir(stat) => {
+                    entry.kind = kind::DIR;
+                    entry.stat = Some(stat);
+                }
+                Update::Settled => {
+                    entry.kind = kind::FILE;
+                    entry.hash = None;
+                }
             }
         }
-        bytes
+        Self::to_bytes(self.key, self.stdout, &entries)
     }
 }
 
@@ -1087,15 +1222,12 @@ impl<'a> Record<'a> {
 #[derive(Debug)]
 struct Cursor<'a> {
     rest: &'a [u8],
-    /// The place of `rest` in the record.
-    at: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, len: usize) -> Option<&'a [u8]> {
         let (head, tail) = self.rest.split_at_checked(len)?;
         self.rest = tail;
-        self.at += len;
         Some(head)
     }
 
@@ -1184,12 +1316,14 @@ mod tests {
             (kind::ARTIFACT, None, "/l/b.ilean"),
             (kind::RECENT_DIR, None, "/m"),
             (kind::ARTIFACT, Some(stat), "/m/c.olean"),
+            (kind::RACY_FILE, Some(stat), "/m/c.trace"),
             (kind::FILE, Some(stat), "/x"),
         ]
         .into_iter()
         .map(|(kind, stat, path)| Entry {
             kind,
             stat,
+            hash: (kind == kind::RACY_FILE).then_some([7; HASH_LEN]),
             path: PathBuf::from(path),
         })
         .collect()
@@ -1209,18 +1343,22 @@ mod tests {
             .map(|entry| Entry {
                 kind: entry.kind,
                 stat: entry.stat,
+                hash: entry.hash,
                 path: entry.path.to_owned(),
             })
             .collect();
         assert_eq!(read, entries);
         assert_eq!(
             record.units(),
-            [0..1, 1..2, 2..5, 5..7, 7..8],
+            [0..1, 1..2, 2..5, 5..7, 7..8, 8..9],
             "a directory and its artifacts are one unit"
         );
         let none = Record::to_bytes::<PathBuf>(b"k", b"", &[]).unwrap();
         assert_eq!(Record::parse(&none).unwrap().entries, []);
         assert_eq!(Record::to_bytes(b"k\n", b"", &entries), None);
+        let mut no_hash = entries.clone();
+        no_hash[7].hash = None;
+        assert_eq!(Record::to_bytes(b"k", b"", &no_hash), None);
     }
 
     #[test]
@@ -1247,7 +1385,7 @@ mod tests {
         // stat, and a relative path.
         for (from, to) in [
             (&b"\n3\n"[..], &b"\n99999999999999999999999\n"[..]),
-            (b"\n8\n", b"\n18446744073709551616\n"),
+            (b"\n9\n", b"\n18446744073709551616\n"),
             (b"\x02\x00\x00\x00/x", b"\xff\xff\xff\xff/x"),
             (b"d\x01", b"a\x01"),
             (b"r\x00", b"d\x00"),
@@ -1312,11 +1450,17 @@ mod tests {
         Record::to_bytes(b"k", b"{}\n", &entries).unwrap()
     }
 
-    /// Check the record `bytes` now. `None` for a miss, else the record
-    /// with the new stats of its directories.
+    /// Check the record `bytes` at the time `at`. `None` for a miss, else
+    /// the record with the changes that zan keeps.
+    fn check_at(bytes: &[u8], at: SystemTime) -> Option<Vec<u8>> {
+        let record = Record::parse(bytes).unwrap();
+        let refresh = record.check(at)?;
+        Some(record.refreshed(&refresh).unwrap())
+    }
+
+    /// Check the record `bytes` now.
     fn check_now(bytes: &[u8]) -> Option<Vec<u8>> {
-        let refresh = Record::parse(bytes).unwrap().check(SystemTime::now())?;
-        Some(Record::refreshed(bytes, &refresh))
+        check_at(bytes, SystemTime::now())
     }
 
     fn kinds(bytes: &[u8]) -> Vec<u8> {
@@ -1331,9 +1475,9 @@ mod tests {
         let (lib, files) = build(&root);
         backdate(&lib);
         let bytes = record_of(&root, &files);
-        // The trace and the source, then the directory with the ilean and
-        // the olean.
-        assert_eq!(kinds(&bytes), b"ffdaa");
+        // The trace, which is new, so it is racy, and the source, then the
+        // directory with the ilean and the olean.
+        assert_eq!(kinds(&bytes), b"hfdaa");
         assert_eq!(check_now(&bytes).unwrap(), bytes);
 
         // Lake builds the module B in the same directory. The directory
@@ -1347,7 +1491,7 @@ mod tests {
         backdate(&lib);
         let refreshed = check_now(&bytes).unwrap();
         assert_ne!(refreshed, bytes);
-        assert_eq!(kinds(&refreshed), b"ffdaa");
+        assert_eq!(kinds(&refreshed), b"hfdaa");
         assert_eq!(check_now(&refreshed).unwrap(), refreshed);
         let record = Record::parse(&refreshed).unwrap();
         assert_eq!(record.entries[2].stat, Stat::of(&lib));
@@ -1360,7 +1504,7 @@ mod tests {
         fs::rename(lib.join("A.ilean.old"), lib.join("A.ilean")).unwrap();
         backdate(&lib);
         let bytes = record_of(&root, &files);
-        assert_eq!(kinds(&bytes), b"ffdaa");
+        assert_eq!(kinds(&bytes), b"hfdaa");
         fs::write(lib.join("A.olean.tmp"), "x").unwrap();
         fs::rename(lib.join("A.olean.tmp"), lib.join("A.olean")).unwrap();
         backdate(&lib);
@@ -1394,7 +1538,7 @@ mod tests {
         let bytes = record_of(&root, &files);
         fs::write(lib.join("B.olean"), "b").unwrap();
         let recent = record_of(&root, &files);
-        assert_eq!(kinds(&recent), b"ffraa");
+        assert_eq!(kinds(&recent), b"hfraa");
         append(&lib.join("A.olean"));
         assert_eq!(check_now(&recent), None);
         // The older record has the old stat of the directory, so zan stats
@@ -1408,13 +1552,13 @@ mod tests {
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
         let bytes = record_of(&root, &files);
-        assert_eq!(kinds(&bytes), b"ffraa");
+        assert_eq!(kinds(&bytes), b"hfraa");
         // The directory is still recent: zan stats each artifact and does
         // not change the record.
         assert_eq!(check_now(&bytes).unwrap(), bytes);
         backdate(&lib);
         let refreshed = check_now(&bytes).unwrap();
-        assert_eq!(kinds(&refreshed), b"ffdaa");
+        assert_eq!(kinds(&refreshed), b"hfdaa");
         assert_eq!(check_now(&refreshed).unwrap(), refreshed);
         fs::remove_file(lib.join("A.olean")).unwrap();
         assert_eq!(check_now(&bytes), None);
@@ -1552,14 +1696,13 @@ mod tests {
         let want: Vec<Entry<PathBuf>> = entries
             .iter()
             .map(|entry| Entry {
-                kind: kind::FILE,
                 stat: Stat::of(&entry.path),
-                path: entry.path.clone(),
+                ..entry.clone()
             })
             .collect();
         let bytes = Record::to_bytes(b"k", b"{}\n", &entries).unwrap();
         assert_eq!(bytes, Record::to_bytes(b"k", b"{}\n", &want).unwrap());
-        assert_eq!(kinds(&bytes), b"ffff");
+        assert_eq!(kinds(&bytes), b"hfff");
         assert_eq!(check_now(&bytes).unwrap(), bytes);
 
         // A change in place through the link in the cache.
@@ -1568,12 +1711,74 @@ mod tests {
         let bytes = record_of(&root, &files);
         assert_eq!(check_now(&bytes).unwrap(), bytes);
         // The file times of Linux move in steps of a clock tick, so a
-        // change just after the stat can keep the same ctime.
+        // change just after the stat can keep the same ctime. zan does not
+        // read a linked artifact again, as Lake does not (see
+        // `unit_entries`), so this test waits for the next tick.
         std::thread::sleep(Duration::from_millis(50));
         let mut perms = fs::metadata(cache.join("A.ilean")).unwrap().permissions();
         perms.set_readonly(true);
         fs::set_permissions(cache.join("A.ilean"), perms).unwrap();
         assert_eq!(check_now(&bytes), None, "the ctime only");
+    }
+
+    /// Set the mtime of `file` to `time`.
+    fn set_mtime(file: &Path, time: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+
+    /// Lake writes a trace again in place with the same size, and its mtime
+    /// is put back, in the same clock tick as the record. The stat can be
+    /// the same, but the hash of the bytes is not. No sleep.
+    #[test]
+    fn a_trace_rewritten_with_the_same_stat_is_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let trace = lib.join("A.trace");
+        let bytes = record_of(&root, &files);
+        assert_eq!(kinds(&bytes), b"hfdaa");
+        assert_eq!(check_now(&bytes).unwrap(), bytes, "the same bytes");
+        let modified = fs::metadata(&trace).unwrap().modified().unwrap();
+        fs::write(&trace, "y").unwrap();
+        set_mtime(&trace, modified);
+        assert_eq!(check_now(&bytes), None);
+    }
+
+    #[test]
+    fn a_racy_trace_becomes_a_file_when_it_is_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let trace = lib.join("A.trace");
+        let builds = [root.join(".lake/build")];
+        let later = SystemTime::now() + RACY + Duration::from_secs(1);
+        // A trace that is old at the record is a plain file.
+        let entries = entries(&files, &builds, None, later).unwrap();
+        let old = Record::to_bytes(b"k", b"{}\n", &entries).unwrap();
+        assert_eq!(kinds(&old), b"ffdaa");
+
+        // A racy trace with the same bytes becomes a plain file when it is
+        // old, and then zan does not read it again.
+        let bytes = record_of(&root, &files);
+        assert_eq!(kinds(&bytes), b"hfdaa");
+        let settled = check_at(&bytes, later).unwrap();
+        assert_eq!(kinds(&settled), b"ffdaa");
+        assert_eq!(check_at(&settled, later).unwrap(), settled);
+        assert_eq!(settled, old);
+
+        // Other bytes with the same stat are a miss, also when the trace is
+        // old.
+        let modified = fs::metadata(&trace).unwrap().modified().unwrap();
+        fs::write(&trace, "y").unwrap();
+        set_mtime(&trace, modified);
+        assert_eq!(check_at(&bytes, later), None);
     }
 
     #[test]
