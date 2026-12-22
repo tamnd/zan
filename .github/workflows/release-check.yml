@@ -1,0 +1,59 @@
+name: Release check
+
+# Check a published release as a new user gets it, with the commands of the
+# install page of the docs. Start it by hand after a release. The Linux and
+# macOS hosts use installer/release-check.sh in the same way.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The release to check, for example 0.0.4
+        required: true
+      site-ref:
+        description: The branch or commit of tamnd/zan-site with the docs
+        required: false
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  SITE_REF: ${{ inputs.site-ref }}
+
+jobs:
+  windows:
+    name: Windows (${{ matrix.way }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [irm, irm-version, scoop]
+    env:
+      WAY: ${{ matrix.way }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the release
+        shell: pwsh
+        run: ./installer/release-check.ps1 -Version $env:VERSION -Way $env:WAY -SiteRef $env:SITE_REF
+
+  linux-arm64:
+    name: Linux arm64 (${{ matrix.way }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [docker, curl]
+    env:
+      WAY: ${{ matrix.way }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the release
+        run: sh installer/release-check.sh --site-ref "${SITE_REF}" "${VERSION}" "${WAY}"
