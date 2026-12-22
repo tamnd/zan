@@ -76,7 +76,7 @@ impl Installer {
                 Code::NoPlatformBuild,
                 "Lean has no release build for this platform",
             )
-            .hint("Build Lean from source and run `elan toolchain link` to use it")
+            .hint("Build Lean from source, then write the path of its directory, the one with `bin/lean`, in `lean-toolchain`")
         })?;
         Ok(Self {
             store,

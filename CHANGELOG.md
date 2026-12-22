@@ -4,9 +4,20 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `ZAN_LOCK_TIMEOUT` sets how long zan waits for a lock that another zan process holds. Give seconds, or a number with `s`, `m` or `h`, for example `ZAN_LOCK_TIMEOUT=30m`. `0` means no wait. The default stays at 10 minutes. The setting applies to every lock: the store, the toolchains, the projects and the self update. `zan doctor` warns when the value is not a time.
+- `zan doctor --network` now checks each host that zan downloads from: the Lean releases, the release list, the nightlies on GitHub, Reservoir and the Mathlib cache. It uses the proxy variables and the certificate settings (`--cert`, `ZAN_CA_BUNDLE`, `SSL_CERT_FILE`, `ZAN_NATIVE_TLS`) that a download uses. It checks all hosts at the same time, with a 3 second connect timeout and a 4 second read timeout, and makes one attempt. Each host gives one line, for example `releases.lean-lang.org answers (toolchains, 120 ms)`, or a problem with its error code. Before, the flag only made the release check, and the footer said that the run included network checks.
+
 ### Changed
 
 - `zan cache get` for Mathlib runs several `leantar` processes side by side, with at most 256 files each. It runs one for each two cores and at most 8, and on Linux at most one for each 64 MiB of free memory. Before, it ran one `leantar` at a time, and one `leantar` kept less than two cores busy, even with more threads. Now the unpack uses more of the cores.
+
+### Fixed
+
+- Some hints named a command or a setting that does not work. The hint for a lock timeout (Z0507) named `ZAN_LOCK_TIMEOUT`, which zan did not read. It reads it now. The hint for a toolchain that has no release for this platform (Z0502) said to run `elan toolchain link`, which the `elan` proxy of zan does not have. It now says to build Lean and write the path of its directory in `lean-toolchain`. The hints for a bad `.olean` file said to run `zan sync`, which is not available yet. They now say to build the module again or to run `zan cache get --force`. The hint for a TLS error (Z0103) now names `--cert`, `ZAN_CA_BUNDLE` and `SSL_CERT_FILE`. A test now reads the hints in the sources and fails when one names a zan command that is not available.
+- The release check of `zan doctor --network` could wait 30 seconds for each of three attempts. It now uses the short timeouts of the host checks.
+- `elan which` through the proxy did not read `ZAN_OFFLINE`, `ZAN_NATIVE_TLS` and `ZAN_CA_BUNDLE`. The other `elan` commands already read them.
 
 ### For zan developers
 

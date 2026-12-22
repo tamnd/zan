@@ -93,7 +93,7 @@ fn latest(d: &mut Doctor<'_>) {
         d.push(Check::warn(
             "install",
             "latest",
-            "--offline is set, so zan did not look for a new release",
+            "--offline is set, so zan made no network checks",
         ));
         return;
     }
@@ -103,8 +103,11 @@ fn latest(d: &mut Doctor<'_>) {
     let url = d.receipt.as_ref().and_then(|r| r.download_url.clone());
     let source = Source::from_lookup(env, url.as_deref());
     let current = Version::current();
-    let result = crate::net::client(d.global)
+    let result = crate::net::config(d.global)
         .map_err(|e| e.message().to_owned())
+        .and_then(|config| {
+            zan_http::Client::new(super::hosts::quick(config)).map_err(|e| e.to_string())
+        })
         .and_then(|client| {
             source
                 .latest(&client, target, &current)

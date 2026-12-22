@@ -22,6 +22,28 @@ const LOW_WATCHES: u64 = 65_536;
 /// works with it.
 const LOW_FILES: u64 = if cfg!(target_os = "macos") { 256 } else { 1024 };
 
+/// A value of `ZAN_LOCK_TIMEOUT` that zan cannot read. zan then waits for
+/// the default time.
+pub(super) fn lock_timeout(d: &mut Doctor<'_>) {
+    let Some(value) = env(zan_fs::TIMEOUT_VAR).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if zan_fs::parse_timeout(&value).is_none() {
+        d.push(
+            Check::warn(
+                "system",
+                "lock timeout",
+                format!(
+                    "{}={} is not a time, so zan waits 10 minutes for a lock",
+                    zan_fs::TIMEOUT_VAR,
+                    value.to_string_lossy()
+                ),
+            )
+            .fix("give seconds, or a number with s, m or h, for example `ZAN_LOCK_TIMEOUT=30m`"),
+        );
+    }
+}
+
 /// The CPUs, the memory, the file limit and the Linux kernel settings.
 pub(super) fn system(d: &mut Doctor<'_>) {
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);

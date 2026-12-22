@@ -124,7 +124,7 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             usage_error("`elan override` takes `list`, `set <toolchain>` or `unset`")
         }
         ["which", tool] if !tool.starts_with('-') => {
-            let global = GlobalArgs::default();
+            let global = GlobalArgs::from_env();
             let out = Output::new(&global);
             out.finish(active::which(tool, &global, &out))
         }

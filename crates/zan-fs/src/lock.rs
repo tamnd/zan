@@ -7,6 +7,7 @@
 //! as elan does. zan never deletes a lock file, because a delete can race
 //! with a new holder.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -15,8 +16,51 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Context, Error};
 
-/// The default time to wait for a lock: 10 minutes.
+/// The default time to wait for a lock: 10 minutes. `ZAN_LOCK_TIMEOUT`
+/// changes it.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// The environment variable that sets the time to wait for a lock.
+pub const TIMEOUT_VAR: &str = "ZAN_LOCK_TIMEOUT";
+
+/// The time to wait for a lock: the value of `ZAN_LOCK_TIMEOUT`, or
+/// [`DEFAULT_TIMEOUT`] if the variable is not set or not valid.
+/// [`LockOptions::exclusive`] and [`LockOptions::shared`] use it, so it
+/// applies to all locks of zan that wait.
+pub fn wait_time() -> Duration {
+    std::env::var_os(TIMEOUT_VAR)
+        .and_then(|value| parse_timeout(&value))
+        .unwrap_or(DEFAULT_TIMEOUT)
+}
+
+/// Reads a value of `ZAN_LOCK_TIMEOUT`: a number of seconds, or a number
+/// with `s`, `m` or `h`. `0` does not wait. The empty value and other text
+/// give `None`.
+///
+/// ```
+/// use std::ffi::OsStr;
+/// use std::time::Duration;
+/// use zan_fs::parse_timeout;
+///
+/// assert_eq!(parse_timeout(OsStr::new("90")), Some(Duration::from_secs(90)));
+/// assert_eq!(parse_timeout(OsStr::new("30m")), Some(Duration::from_secs(1800)));
+/// assert_eq!(parse_timeout(OsStr::new("soon")), None);
+/// ```
+pub fn parse_timeout(value: &OsStr) -> Option<Duration> {
+    let value = value.to_str()?.trim();
+    let (number, unit) = match value.find(|c: char| !c.is_ascii_digit()) {
+        Some(at) => value.split_at(at),
+        None => (value, "s"),
+    };
+    let seconds = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return None,
+    };
+    let number: u64 = number.parse().ok()?;
+    number.checked_mul(seconds).map(Duration::from_secs)
+}
 
 const FIRST_POLL: Duration = Duration::from_millis(5);
 const MAX_POLL: Duration = Duration::from_millis(200);
@@ -91,19 +135,19 @@ pub struct LockOptions {
 }
 
 impl LockOptions {
-    /// An exclusive lock that waits up to [`DEFAULT_TIMEOUT`].
+    /// An exclusive lock that waits up to [`wait_time`].
     pub fn exclusive() -> Self {
         Self {
             kind: LockKind::Exclusive,
-            timeout: Some(DEFAULT_TIMEOUT),
+            timeout: Some(wait_time()),
         }
     }
 
-    /// A shared lock that waits up to [`DEFAULT_TIMEOUT`].
+    /// A shared lock that waits up to [`wait_time`].
     pub fn shared() -> Self {
         Self {
             kind: LockKind::Shared,
-            timeout: Some(DEFAULT_TIMEOUT),
+            timeout: Some(wait_time()),
         }
     }
 
@@ -233,4 +277,22 @@ fn read_holder(file: &File) -> Option<u32> {
     reader.seek(SeekFrom::Start(0)).ok()?;
     reader.take(32).read_to_string(&mut text).ok()?;
     text.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts() {
+        let parse = |value: &str| parse_timeout(OsStr::new(value));
+        assert_eq!(parse("90"), Some(Duration::from_secs(90)));
+        assert_eq!(parse(" 90s "), Some(Duration::from_secs(90)));
+        assert_eq!(parse("10m"), Some(Duration::from_mins(10)));
+        assert_eq!(parse("2h"), Some(Duration::from_hours(2)));
+        assert_eq!(parse("0"), Some(Duration::ZERO));
+        for bad in ["", "m", "1.5m", "-1", "5 m", "10d", "ten"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
 }

@@ -243,7 +243,9 @@ impl Error {
             Error::NoProgram { dir, .. } => diagnostic
                 .hint(format!("See the programs in `{}`", dir.display())),
             Error::Lock(zan_fs::LockError::Timeout { .. }) => {
-                diagnostic.hint("Wait for the other zan process, or set `ZAN_LOCK_TIMEOUT`")
+                diagnostic.hint(
+                    "Wait for the other zan process to finish, or set a longer wait, for example `ZAN_LOCK_TIMEOUT=30m`",
+                )
             }
             _ => diagnostic,
         }

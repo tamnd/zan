@@ -348,3 +348,20 @@ fn network_checks_need_the_flag() {
     assert!(stdout.contains("  ! install: --offline is set"), "{stdout}");
     assert!(!stdout.contains("Network checks skipped"), "{stdout}");
 }
+
+#[test]
+fn a_bad_lock_timeout_is_a_warning() {
+    let home = Home::new();
+    let out = home.run(&[], &[("ZAN_LOCK_TIMEOUT", "soon")]);
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("  ! system: ZAN_LOCK_TIMEOUT=soon is not a time"),
+        "{stdout}"
+    );
+    let out = home.run(&[], &[("ZAN_LOCK_TIMEOUT", "30m")]);
+    assert!(
+        !text(&out.stdout).contains("ZAN_LOCK_TIMEOUT"),
+        "{}",
+        text(&out.stdout)
+    );
+}
