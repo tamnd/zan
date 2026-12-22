@@ -4,17 +4,18 @@
 //! package, the first revision that it meets wins, and a requirement that
 //! does not fit is ignored. [`solve`] searches for revisions that fit all
 //! the requirements, with the `PubGrub` algorithm. When there are none, the
-//! error names the packages whose requirements do not agree. A solution is
-//! the same `lake-manifest.json` that Lake writes, so `lake build` uses it
-//! as it is.
+//! error names the requirements that do not agree and the `require` that
+//! ends the conflict. It writes the same `lake-manifest.json`, so
+//! `lake build` uses the result as it is.
 //!
 //! # Rules
 //!
 //! 1. The `require`s of the root decide the package and the commit, as in
 //!    Lake. The requirements of other packages on the same name do not
 //!    count. A version range can take each Reservoir version in the range,
-//!    newest first by date. In `lake update NAME`, the other direct
-//!    entries of the manifest stay.
+//!    newest first by date. A version whose commit is gone does not count.
+//!    Lake stops if that is the newest one. In `lake update NAME`, the
+//!    other direct entries of the manifest stay.
 //! 2. Each direct dependency has a requirement for each package that it
 //!    needs itself. A tag, a commit or a version range admits only its
 //!    commits. A branch moves, so it also admits the other commits of the
@@ -65,10 +66,6 @@
 //! the packages compile together.
 
 mod conflict;
-#[expect(
-    dead_code,
-    reason = "the message of a conflict is to show the rest of the graph"
-)]
 mod graph;
 
 use std::cell::RefCell;
@@ -91,7 +88,7 @@ use crate::source::Source;
 use crate::{Input, UpdateEpoch};
 use graph::{Gather, Graph, index, short_commit};
 
-pub use conflict::Conflict;
+pub use conflict::{Conflict, Fix};
 
 /// How the solver differs from its default rules.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -290,7 +287,9 @@ pub fn solve(
     match attempt(input, None, epoch, options, source) {
         Ok(solution) => Ok(solution),
         Err(Failure::Read(e)) => Err(SolveError::Read(e)),
-        Err(Failure::NoSolution(graph, tree)) => Err(conflict::explain(&graph, &tree)),
+        Err(Failure::NoSolution(graph, tree)) => Err(conflict::explain(
+            input, epoch, options, source, &graph, &tree,
+        )),
     }
 }
 
