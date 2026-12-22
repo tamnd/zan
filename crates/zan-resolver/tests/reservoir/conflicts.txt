@@ -1,0 +1,53 @@
+== axiommath/primenumbertheoremand
+error[Z0401]: `mathlib` and `LeanArchitect` need different commits of `batteries`
+  `mathlib` needs `batteries` at `main` (commit ed9b316 or newer): see its `lake-manifest.json`
+  `LeanArchitect` needs `batteries` at `v4.32.0-rc1` (commit 954dbc9): see its `lake-manifest.json`
+  Your `lakefile.toml` requires `mathlib` at `v4.35.0-rc2` and `LeanArchitect` at `v4.32.0-rc1`
+hint: Change the `require` of `LeanArchitect` in `lakefile.toml` to:
+    [[require]]
+    name = "LeanArchitect"
+    git = "https://github.com/hanwenzhu/LeanArchitect.git"
+    rev = "v4.35.0-rc2"
+
+== paulbutcher/todomvc
+error[Z0401]: `authentication` and `LLMClient` need different commits of `leanaws`
+  `authentication` needs `leanaws` at `v0.4.1` (commit 04629dc): see its `lake-manifest.json`
+  `LLMClient` needs `leanaws` at `v0.3.2` (commit c5217bc): see its `lake-manifest.json`
+  Your `lakefile.toml` requires `authentication` at `v0.27.1` and `LLMClient` at `v0.13.0`
+hint: Add a `require` of `leanaws` to `lakefile.toml`, so that all packages use one commit:
+    [[require]]
+    name = "leanaws"
+    git = "https://github.com/paulbutcher/lean-aws"
+    rev = "v0.4.1"
+  Then: Add a `require` of `leancurl` to `lakefile.toml`, so that all packages use one commit:
+    [[require]]
+    name = "leancurl"
+    git = "https://github.com/paulbutcher/leancurl"
+    rev = "v0.4.0"
+
+== kim-em/hex
+error[Z0401]: `lean-bench` and `verso` need different commits of `Cli`
+  `lean-bench` needs `Cli` at `v4.33.0` (commit 6130a47): see its `lake-manifest.json`
+  `verso` needs `Cli` at `main` (commit 34f029c or newer): see its `lake-manifest.json`
+  Your `lakefile.toml` requires `lean-bench` at `master` and `verso` at `v4.37.0`
+hint: Add a `require` of `Cli` to `lakefile.toml`, so that all packages use one commit:
+    [[require]]
+    name = "Cli"
+    git = "https://github.com/leanprover/lean4-cli"
+    rev = "34f029c3662d55f9d83b8231c636030769aaa555"
+
+== naveenmaurya749/versioncontrol
+error[Z0403]: `mathlib` does not work with the Lean version of your project
+  `mathlib` needs Lean `v4.30.0-rc2` or newer: see its `lean-toolchain`
+  Your project has Lean `v4.28.0`: see `lean-toolchain`
+  Your `lakefile.toml` requires `mathlib` at `v4.30.0-rc2`
+hint: Write `leanprover/lean4:v4.30.0-rc2` in `lean-toolchain`
+
+== hargonix/leanwuzla
+error[Z0403]: `Cli` does not work with the Lean version of your project
+  `Cli` needs Lean `v4.30.0-rc2` or newer: see its `lean-toolchain`
+  Your project has Lean `nightly-2026-10-17`: see `lean-toolchain`
+  Lake cannot tell which of `nightly-2026-10-17` and `v4.30.0-rc2` is newer
+  Your `lakefile.toml` requires `Cli` at `v4.30.0-rc2`
+hint: Write `leanprover/lean4:v4.30.0-rc2` in `lean-toolchain`
+

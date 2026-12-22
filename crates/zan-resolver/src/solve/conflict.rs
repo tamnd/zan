@@ -4,7 +4,8 @@
 //! The solver gives a tree of requirements. The message names the package
 //! that they do not agree on, each requirement, who makes it and the file
 //! that it is in. Then [`Search`] tries changes of the root and
-//! solves again. The hint shows only a change that gives a solution.
+//! solves again. The hint shows only a change that ends the conflict. This
+//! does not say that the packages compile together.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
