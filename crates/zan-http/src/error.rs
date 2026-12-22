@@ -281,8 +281,14 @@ pub(crate) fn redact(url: &reqwest::Url) -> String {
 }
 
 /// The URL without its user name, password, query and fragment, so that it
-/// is safe to show in an error or a log. A text that is not a valid URL
-/// loses the same parts.
+/// is safe to show in an error or a log.
+///
+/// A password can hold a `/`, `?` or `#` that the user did not escape. Then
+/// the text is not a valid URL, or the parser takes a part of the password
+/// as the host and the path. So if an `@` comes after the host, or the text
+/// does not parse, the text from the `://` to the last `@` goes, and then
+/// the query and the fragment. This can remove more than the secret, which
+/// is better than showing it.
 ///
 /// ```
 /// use zan_http::redact_url;
@@ -291,21 +297,32 @@ pub(crate) fn redact(url: &reqwest::Url) -> String {
 ///     "http://mirror.example/a"
 /// );
 /// assert_eq!(redact_url("http://user:token@bad host/a#f"), "http://bad host/a");
+/// assert_eq!(redact_url("http://user:to/ken@host"), "http://host");
 /// ```
 pub fn redact_url(url: &str) -> String {
-    if let Ok(parsed) = reqwest::Url::parse(url) {
-        return redact(&parsed);
+    let scheme = url
+        .find("://")
+        .filter(|&i| {
+            i > 0
+                && url[..i]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        })
+        .map(|i| i + 3);
+    if let Some(start) = scheme {
+        let rest = &url[start..];
+        let host_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+        if !rest[host_end..].contains('@')
+            && let Ok(parsed) = reqwest::Url::parse(url)
+        {
+            return redact(&parsed);
+        }
     }
-    let url = &url[..url.find(['?', '#']).unwrap_or(url.len())];
-    let Some(at) = url.find("://") else {
-        return url.to_owned();
-    };
-    let rest = &url[at + 3..];
-    let end = rest.find('/').unwrap_or(rest.len());
-    match rest[..end].rfind('@') {
-        Some(user) => format!("{}{}", &url[..at + 3], &rest[user + 1..]),
-        None => url.to_owned(),
-    }
+    let start = scheme.unwrap_or(0);
+    let rest = &url[start..];
+    let rest = rest.rfind('@').map_or(rest, |at| &rest[at + 1..]);
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    format!("{}{rest}", &url[..start])
 }
 
 #[cfg(test)]
@@ -317,6 +334,22 @@ mod tests {
         let url =
             reqwest::Url::parse("https://user:pw@example.com/a/b?X-Amz-Signature=s#f").unwrap();
         assert_eq!(redact(&url), "https://example.com/a/b");
+    }
+
+    #[test]
+    fn redact_url_hides_a_password_with_odd_characters() {
+        for (url, shown) in [
+            ("http://user:to/ken@host", "http://host"),
+            ("http://user:pa?ss@host", "http://host"),
+            ("http://user:pa#ss@host/a", "http://host/a"),
+            ("http://user:12/ken@host/a?q=1", "http://host/a"),
+            ("https://u:pw@m.example/a?sig=s", "https://m.example/a"),
+            ("http://user:pw@bad host/a?sig=s", "http://bad host/a"),
+            ("user:pw@host/a", "host/a"),
+            ("https://mirror.example/a", "https://mirror.example/a"),
+        ] {
+            assert_eq!(redact_url(url), shown, "{url}");
+        }
     }
 
     #[test]
