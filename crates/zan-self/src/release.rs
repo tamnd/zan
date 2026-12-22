@@ -226,12 +226,14 @@ pub fn parse_releases(body: &[u8]) -> Result<Vec<(Version, Vec<String>)>, String
 /// Find the SHA-256 of `asset` in a checksum file.
 ///
 /// Each line is `<hex>  <file>`, the output of `sha256sum`. A `*` before the
-/// file name (binary mode) is accepted.
+/// file name (binary mode) is accepted. So is a directory before the name:
+/// the `sha256.sum` of zan 0.0.2 has `*dist/zan-x86_64-pc-windows-msvc.zip`.
 pub fn find_checksum(text: &str, asset: &str) -> Option<Sha256> {
     text.lines().find_map(|line| {
         let (hex, name) = line.trim().split_once(char::is_whitespace)?;
         let name = name.trim_start();
         let name = name.strip_prefix('*').unwrap_or(name);
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
         (name == asset).then(|| hex.parse().ok()).flatten()
     })
 }
@@ -244,9 +246,11 @@ mod tests {
     fn checksums() {
         let a = "a".repeat(64);
         let b = "b".repeat(64);
-        let text = format!("{a}  zan-x.tar.gz\n{b} *zan-w.zip\r\nnot a line\n");
+        let text =
+            format!("{a}  zan-x.tar.gz\n{b} *zan-w.zip\r\n{a} *dist/zan-d.zip\nnot a line\n");
         assert_eq!(find_checksum(&text, "zan-x.tar.gz").unwrap().to_string(), a);
         assert_eq!(find_checksum(&text, "zan-w.zip").unwrap().to_string(), b);
+        assert_eq!(find_checksum(&text, "zan-d.zip").unwrap().to_string(), a);
         assert!(find_checksum(&text, "zan-y.tar.gz").is_none());
         assert!(find_checksum("xyz  zan-x.tar.gz\n", "zan-x.tar.gz").is_none());
     }

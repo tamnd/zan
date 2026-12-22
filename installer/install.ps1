@@ -34,9 +34,6 @@ Do not change the Path of the user.
 .PARAMETER NoProxies
 Do not make the lean, lake and other proxies.
 
-.PARAMETER AsElan
-Also take over the elan name (zan self install --as-elan).
-
 .PARAMETER Yes
 Do not ask. Put zan before elan on the Path.
 
@@ -48,7 +45,6 @@ param(
     [string]$InstallDir = "",
     [switch]$NoModifyPath,
     [switch]$NoProxies,
-    [switch]$AsElan,
     [switch]$Yes,
     [switch]$Quiet
 )
@@ -126,6 +122,65 @@ function Move-Over([string]$From, [string]$To) {
     }
 }
 
+# Tell if two Path entries name the same directory. An entry can have %VAR%
+# parts and a \ at the end.
+function Test-SameDir([string]$Left, [string]$Right) {
+    $l = [Environment]::ExpandEnvironmentVariables($Left).TrimEnd('\')
+    $r = [Environment]::ExpandEnvironmentVariables($Right).TrimEnd('\')
+    return $l -ieq $r
+}
+
+# Open the environment of the user in the registry. The Path is read and
+# written there, and not with [Environment]::GetEnvironmentVariable, because
+# that expands an entry such as %USERPROFILE%\bin and would write it back
+# expanded.
+function Open-UserEnvironment {
+    return [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+}
+
+function Get-UserPath($Key) {
+    $raw = $Key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    if ($null -eq $raw) { return "" }
+    return [string]$raw
+}
+
+# Write the user Path. The value keeps its kind, which is REG_EXPAND_SZ
+# when it has %VAR% entries.
+function Set-UserPath($Key, [string]$Value) {
+    $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+    if ($Key.GetValueNames() -contains "Path") {
+        $old = $Key.GetValueKind("Path")
+        if ($old -eq [Microsoft.Win32.RegistryValueKind]::String) { $kind = $old }
+    }
+    $Key.SetValue("Path", $Value, $kind)
+    # .NET tells the other programs, such as Explorer, that the environment
+    # changed when it sets a variable. Removing a variable that does not
+    # exist changes nothing else.
+    [Environment]::SetEnvironmentVariable("ZAN_INSTALL_UNUSED", $null, "User")
+}
+
+# Tell if the receipt at $Path says that zan put $Dir on the user Path.
+function Test-ReceiptHasPath([string]$Path, [string]$Dir) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        $old = [IO.File]::ReadAllText($Path) | ConvertFrom-Json
+    } catch {
+        return $false
+    }
+    if ($null -eq $old) { return $false }
+    $list = $old.PSObject.Properties["path_edits"]
+    if ($null -eq $list) { return $false }
+    foreach ($edit in @($list.Value)) {
+        if ($null -eq $edit) { continue }
+        $kind = $edit.PSObject.Properties["kind"]
+        $editDir = $edit.PSObject.Properties["dir"]
+        if ($kind -and $editDir -and $kind.Value -eq "windows_user_path" -and (Test-SameDir ([string]$editDir.Value) $Dir)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Install-Zan {
     if ([Net.ServicePointManager]::SecurityProtocol -ne 0) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -175,7 +230,9 @@ function Install-Zan {
         $expected = $null
         foreach ($line in ($sums -split "`r?`n")) {
             $parts = $line.Trim() -split '\s+', 2
-            if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -eq $archive) {
+            # The name can have a directory before it. The file of zan 0.0.2
+            # has "*dist/zan-x86_64-pc-windows-msvc.zip".
+            if ($parts.Count -eq 2 -and ($parts[1].TrimStart('*') -split '[\\/]')[-1] -eq $archive) {
                 $expected = $parts[0].ToLowerInvariant()
                 break
             }
@@ -245,13 +302,12 @@ function Install-Zan {
         }
 
         # Find elan on the Path, and ask if zan goes before it.
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if ($null -eq $userPath) { $userPath = "" }
+        $envKey = Open-UserEnvironment
+        $userPath = Get-UserPath $envKey
         $entries = @($userPath -split ';' | Where-Object { $_ })
-        $same = { param($a, $b) $a.TrimEnd('\') -ieq $b.TrimEnd('\') }
         $elanBin = Join-Path $elanHome "bin"
         $elanFirst = $false
-        $elanOnPath = @(($env:Path -split ';') | Where-Object { $_ -and (& $same $_ $elanBin) }).Count -gt 0
+        $elanOnPath = @(($env:Path -split ';') | Where-Object { $_ -and (Test-SameDir $_ $elanBin) }).Count -gt 0
         if ($elanOnPath) {
             Say ""
             Say "elan is installed in $elanHome. zan does not change or remove it."
@@ -269,27 +325,40 @@ function Install-Zan {
             }
         }
 
-        $edits = @()
+        $zanHome = if ($env:ZAN_HOME) { $env:ZAN_HOME } else { Join-Path $env:APPDATA "zan\data" }
+        $receiptPath = Join-Path $zanHome "receipt.json"
+
+        # An entry that was on the user Path before zan stays the entry of the
+        # user, and `zan self uninstall` does not remove it. An entry that an
+        # earlier install of zan added stays ours.
+        $present = @($entries | Where-Object { Test-SameDir $_ $InstallDir }).Count -gt 0
+        $ours = $present -and (Test-ReceiptHasPath $receiptPath $InstallDir)
         if ($modifyPath) {
-            $present = @($entries | Where-Object { & $same $_ $InstallDir }).Count -gt 0
             $newEntries = $null
             if ($elanFirst) {
-                $rest = @($entries | Where-Object { -not (& $same $_ $InstallDir) })
+                $rest = @($entries | Where-Object { -not (Test-SameDir $_ $InstallDir) })
                 $newEntries = @($InstallDir) + $rest
             } elseif (-not $present) {
                 $newEntries = $entries + @($InstallDir)
             }
             if ($null -ne $newEntries) {
-                [Environment]::SetEnvironmentVariable("Path", ($newEntries -join ';'), "User")
+                Set-UserPath $envKey ($newEntries -join ';')
                 $env:Path = "$InstallDir;$env:Path"
                 if (-not $present) {
-                    $edits += [ordered]@{ kind = "windows_user_path"; dir = $InstallDir }
+                    $ours = $true
                     Say "Added $InstallDir to the Path of the user. Open a new terminal to use it."
                 }
             }
         }
+        $envKey.Close()
+        if ($present -and -not (@($env:Path -split ';' | Where-Object { $_ -and (Test-SameDir $_ $InstallDir) }).Count -gt 0)) {
+            Say "$InstallDir is on the Path of the user. Open a new terminal to use zan."
+        }
+        $edits = @()
+        if ($ours) {
+            $edits += [ordered]@{ kind = "windows_user_path"; dir = $InstallDir }
+        }
 
-        $zanHome = if ($env:ZAN_HOME) { $env:ZAN_HOME } else { Join-Path $env:APPDATA "zan\data" }
         New-Item -ItemType Directory -Force -Path $zanHome | Out-Null
         $receipt = [ordered]@{
             schema = 1
@@ -303,20 +372,12 @@ function Install-Zan {
         if ($env:ZAN_INSTALLER_DOWNLOAD_URL) { $receipt.download_url = $base }
         $receipt.path_edits = [object[]]$edits
         $json = ConvertTo-Json -InputObject $receipt -Depth 5
-        $receiptPath = Join-Path $zanHome "receipt.json"
         $receiptTemp = "$receiptPath.tmp-$PID"
         [IO.File]::WriteAllText($receiptTemp, $json + "`n", (New-Object Text.UTF8Encoding $false))
         Move-Item -LiteralPath $receiptTemp -Destination $receiptPath -Force
 
         Say ""
         Say "Installed zan $Version in $InstallDir"
-
-        if ($AsElan) {
-            & $zanExe self install --as-elan
-            if ($LASTEXITCODE -ne 0) {
-                Warn "``zan self install --as-elan`` did not work. zan is installed, and elan is not changed"
-            }
-        }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }

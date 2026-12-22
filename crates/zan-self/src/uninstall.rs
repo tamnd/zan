@@ -275,14 +275,33 @@ fn remove_line(file: &Path, line: &str) -> Result<bool, Error> {
 
 /// Remove `dir` from the `Path` of the Windows user. Gives `true` if the
 /// value changed.
+///
+/// The script reads the value from the registry as it is. The .NET call
+/// `[Environment]::GetEnvironmentVariable('Path', 'User')` expands an entry
+/// such as `%USERPROFILE%\bin`, and writing that back would break the entry
+/// when the variable changes. The value keeps its kind (`REG_EXPAND_SZ` or
+/// `REG_SZ`). Removing a variable that does not exist then makes .NET tell
+/// the other programs that the environment changed.
 #[cfg(windows)]
 fn remove_user_path(dir: &Path) -> Result<bool, String> {
-    const SCRIPT: &str = "$d = $env:ZAN_PATH_DIR.TrimEnd('\\'); \
-        $p = [Environment]::GetEnvironmentVariable('Path', 'User'); \
-        if (-not $p) { exit 1 }; \
-        $n = ($p -split ';' | Where-Object { $_ -and ($_.TrimEnd('\\') -ne $d) }) -join ';'; \
-        if ($n -eq $p) { exit 1 }; \
-        [Environment]::SetEnvironmentVariable('Path', $n, 'User')";
+    /// The exit code of the script when the `Path` does not have `dir`.
+    const UNCHANGED: i32 = 10;
+    const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+        $d = $env:ZAN_PATH_DIR.TrimEnd('\\'); \
+        $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); \
+        if ($null -eq $k) { exit 10 }; \
+        if (-not ($k.GetValueNames() -contains 'Path')) { exit 10 }; \
+        $p = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); \
+        $all = @($p -split ';'); \
+        $keep = @($all | Where-Object { $_.TrimEnd('\\') -ne $d }); \
+        if ($keep.Count -eq $all.Count) { exit 10 }; \
+        $kind = $k.GetValueKind('Path'); \
+        if ($kind -ne [Microsoft.Win32.RegistryValueKind]::String) { \
+            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }; \
+        $k.SetValue('Path', ($keep -join ';'), $kind); \
+        $k.Close(); \
+        [Environment]::SetEnvironmentVariable('ZAN_UNINSTALL_UNUSED', $null, 'User'); \
+        exit 0";
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("ZAN_PATH_DIR", dir)
@@ -291,7 +310,7 @@ fn remove_user_path(dir: &Path) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
     match output.status.code() {
         Some(0) => Ok(true),
-        Some(1) => Ok(false),
+        Some(UNCHANGED) => Ok(false),
         _ => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
     }
 }

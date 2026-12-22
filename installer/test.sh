@@ -1,0 +1,129 @@
+#!/bin/sh
+# Test install.sh with a real release, and remove the install with a zan
+# binary from this tree. CI runs it on Linux and macOS:
+#
+#   sh installer/test.sh 0.0.2 target/debug/zan
+#
+# The test uses a new HOME in a temporary directory, so it does not change
+# the profiles of the user that runs it. ZAN_INSTALLER_DOWNLOAD_URL can point
+# it at a mirror.
+
+set -eu
+
+[ $# = 2 ] || {
+    echo "usage: sh installer/test.sh <version> <zan binary>" >&2
+    exit 2
+}
+version="$1"
+pr_zan="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+installer="$(cd "$(dirname "$0")" && pwd)/install.sh"
+[ -x "$pr_zan" ] || {
+    echo "$pr_zan is not a program" >&2
+    exit 2
+}
+
+work="$(mktemp -d 2> /dev/null || mktemp -d -t zan-test)"
+trap 'rm -rf "$work"' EXIT
+unset ZAN_HOME ZAN_INSTALL_DIR ZAN_NO_MODIFY_PATH ZAN_UNMANAGED_INSTALL ZAN_VERSION \
+    XDG_DATA_HOME XDG_CONFIG_HOME XDG_BIN_HOME ZDOTDIR ELAN_HOME
+HOME="$work/home"
+export HOME
+mkdir -p "$HOME/.config/fish"
+printf 'alias ll="ls -l"\n' > "$HOME/.bashrc"
+bin="$HOME/.local/bin"
+receipt="$HOME/.local/share/zan/receipt.json"
+fish_file="$HOME/.config/fish/conf.d/zan.fish"
+proxies="zanx lean lake leanc leanmake leanchecker lean-beam lean-beam-mcp"
+plain_path="$PATH"
+
+step() {
+    printf '\n== %s\n' "$*" >&2
+}
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    if [ -f "$receipt" ]; then
+        cat "$receipt" >&2
+    fi
+    exit 1
+}
+
+inode() {
+    # shellcheck disable=SC2012
+    ls -id "$1" | awk '{print $1}'
+}
+
+edit_count() {
+    grep -c '"kind"' "$receipt" || true
+}
+
+check_install() {
+    [ -x "$bin/zan" ] || fail "no $bin/zan"
+    got="$("$bin/zan" --version)"
+    case "$got" in
+        "zan $version" | "zan $version "*) ;;
+        *) fail "zan --version says: $got" ;;
+    esac
+    for name in $proxies; do
+        [ "$(inode "$bin/$name")" = "$(inode "$bin/zan")" ] || fail "$name is not a hard link to zan"
+    done
+    [ -f "$receipt" ] || fail "no receipt"
+    for file in "$HOME/.profile" "$HOME/.bashrc"; do
+        grep -q "# zan\$" "$file" || fail "$file has no PATH line"
+        grep -Fq "$file" "$receipt" || fail "the receipt does not list $file"
+    done
+    grep -Fq "$fish_file" "$receipt" || fail "the receipt does not list $fish_file"
+}
+
+step "A cut download runs nothing"
+size="$(wc -c < "$installer")"
+for keep in 2000 $((size / 2)) $((size - 20)); do
+    head -c "$keep" "$installer" | PATH="$plain_path" sh -s -- --version "$version" > /dev/null 2>&1 || true
+    [ ! -e "$HOME/.local" ] || fail "the first $keep bytes of install.sh changed $HOME"
+done
+
+step "Install zan $version through a pipe"
+PATH="$plain_path" sh -s -- --version "$version" < "$installer"
+check_install
+edits="$(edit_count)"
+[ "$edits" -ge 3 ] || fail "the receipt has $edits path edits"
+
+step "Install again with $bin on PATH"
+PATH="$bin:$plain_path" sh "$installer" --version "$version"
+check_install
+[ "$(edit_count)" = "$edits" ] || fail "the receipt lost path edits: $(edit_count) of $edits"
+
+step "Install again in a shell without the new PATH"
+PATH="$plain_path" sh "$installer" --version "$version" 2> "$work/log"
+cat "$work/log" >&2
+grep -q "Open a new shell" "$work/log" || fail "install.sh does not say to open a new shell"
+if grep -q "is not on PATH" "$work/log"; then
+    fail "install.sh says that $bin is not on PATH"
+fi
+check_install
+[ "$(edit_count)" = "$edits" ] || fail "the receipt lost path edits: $(edit_count) of $edits"
+
+step "Put the zan of this tree in place of zan $version"
+# zan $version has no `self uninstall`. This does what `zan self update` does.
+cp "$pr_zan" "$bin/.zan-test"
+mv -f "$bin/.zan-test" "$bin/zan"
+for name in $proxies; do
+    ln -f "$bin/zan" "$bin/$name"
+done
+
+step "zan self uninstall"
+"$bin/zan" self uninstall
+[ ! -e "$bin/zan" ] || fail "zan is still there"
+for name in $proxies; do
+    [ ! -e "$bin/$name" ] || fail "$name is still there"
+done
+[ ! -e "$receipt" ] || fail "the receipt is still there"
+[ ! -e "$fish_file" ] || fail "$fish_file is still there"
+for file in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshenv"; do
+    if [ -f "$file" ] && grep -q "# zan\$" "$file"; then
+        fail "$file still has a PATH line: $(grep "# zan\$" "$file")"
+    fi
+done
+grep -Fxq 'alias ll="ls -l"' "$HOME/.bashrc" || fail "the line of the user in .bashrc is gone"
+
+printf '\nAll installer checks passed.\n' >&2
