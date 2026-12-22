@@ -322,9 +322,7 @@ pub(crate) fn which(tool: &str, global: &GlobalArgs, out: &Output) -> Result<(),
             ToolchainName::Remote(remote) => {
                 Installer::new(&cx, global)?.install(&cx, &remote.to_string(), out)?
             }
-            other => {
-                return Err(zan_toolchain::Error::NotRelease(other.to_string()).to_diagnostic());
-            }
+            other => return Err(zan_toolchain::not_found(&cx.dirs, other).to_diagnostic()),
         },
     };
     let bin = dir.join("bin");

@@ -639,20 +639,26 @@ pub enum CacheCommand {
     Unstage,
     /// Upload the staged artifacts.
     PutStaged,
-    /// Remove cached artifacts.
+    /// Remove all cached data from the store.
     Clean {
-        /// Remove the artifacts of these packages only.
+        /// Not supported yet: the store does not keep the data of each
+        /// package apart.
+        #[arg(hide = true)]
         packages: Vec<String>,
     },
-    /// Remove data that no project uses.
+    /// Remove the data that no installed toolchain uses.
     Prune {
-        /// Keep only the data that a CI cache needs.
+        /// Also remove the toolchains and the data that zan can download
+        /// again.
         #[arg(long)]
         ci: bool,
+        /// Show what zan would remove, and do not remove it.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Write the path of the store.
     Dir,
-    /// Show the disk use of the store and of each project.
+    /// Show the disk use of the store and of each bucket.
     Size,
     /// Show hit rates, bytes saved and the slowest downloads.
     Stats,
@@ -688,7 +694,8 @@ pub struct GcArgs {
     /// Show what zan would remove, and do not remove it.
     #[arg(long)]
     pub dry_run: bool,
-    /// Keep data that a project used in the last N days.
+    /// Keep a toolchain that zan used in the last N days. The default is
+    /// 30.
     #[arg(long, value_name = "N")]
     pub keep_days: Option<u32>,
 }

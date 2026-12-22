@@ -141,7 +141,7 @@ fn a_dry_run_counts_released_links() {
     fs::create_dir_all(staging.path().join("bin")).unwrap();
     fs::write(staging.path().join("bin/lean"), b"lean").unwrap();
     fs::write(staging.path().join("LICENSE"), b"license").unwrap();
-    let tree = store.adopt(staging.path()).unwrap().tree.id();
+    store.adopt(staging.path()).unwrap();
     let dest = store.root().join("toolchains-v1").join("x");
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
     store.publish(staging, &dest).unwrap();
@@ -151,10 +151,123 @@ fn a_dry_run_counts_released_links() {
     options.dry_run = true;
     let pruned = store.prune(&lock, &options).unwrap();
     assert_eq!((pruned.objects, pruned.linked), (0, 2));
-    options.released = vec![tree];
+    options.released = vec![dest.clone()];
     let pruned = store.prune(&lock, &options).unwrap();
     assert_eq!((pruned.objects, pruned.linked), (2, 0));
     assert!(dest.join("bin/lean").is_file());
+}
+
+/// Adopt the files into the store and publish them as the toolchain
+/// `toolchains-v1/<name>`. The files are hard links to their objects.
+fn toolchain(store: &Store, name: &str, files: &[(&str, &[u8])]) -> (TreeId, PathBuf) {
+    let staging = store.staging("install").unwrap();
+    for (path, bytes) in files {
+        let path = staging.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let tree = store.adopt(staging.path()).unwrap().tree.id();
+    let dest = store.root().join("toolchains-v1").join(name);
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    store.publish(staging, &dest).unwrap();
+    (tree, dest)
+}
+
+// The removal of a hard link sets the ctime of the object to now. Before
+// `release`, a removed toolchain made all its objects young, and a prune in
+// the same run freed almost nothing.
+#[cfg(unix)]
+#[test]
+fn a_released_toolchain_frees_what_the_dry_run_said() {
+    let (_dir, store) = store();
+    let shared = vec![1u8; 20_000];
+    let (lean, olean, young) = (vec![2u8; 30_000], vec![3u8; 40_000], vec![4u8; 50_000]);
+    let (kept, kept_dest) = toolchain(&store, "kept", &[("bin/lean", &shared)]);
+    let (_, dest) = toolchain(
+        &store,
+        "old",
+        &[
+            ("bin/lean", &lean),
+            ("lib/lean/a.olean", &olean),
+            ("lib/lean/b.olean", &young),
+            ("share/shared", &shared),
+        ],
+    );
+    thread::sleep(Duration::from_millis(100));
+    let between = SystemTime::now();
+    thread::sleep(Duration::from_millis(100));
+    // A writer uses one object after `between`, so that object is young
+    // and stays.
+    store.put_bytes(&young, false).unwrap();
+
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = PruneOptions::new(vec![kept]);
+    options.grace = Duration::ZERO;
+    options.now = between;
+    options.dry_run = true;
+    options.released = vec![dest.clone()];
+    let plan = store.prune(&lock, &options).unwrap();
+    assert_eq!(
+        (plan.objects, plan.trees, plan.young),
+        (2, 1, 1),
+        "{plan:?}"
+    );
+    assert!(dest.join("bin/lean").is_file());
+
+    let before = zan_store::disk_usage(store.root()).unwrap().bytes;
+    let now = store.release(&dest).unwrap().unwrap();
+    assert!(!dest.exists());
+    options.dry_run = false;
+    options.released = Vec::new();
+    let pruned = store.prune(&lock, &options).unwrap();
+    let after = zan_store::disk_usage(store.root()).unwrap().bytes;
+    assert_eq!((pruned.objects, pruned.trees), (plan.objects, plan.trees));
+    assert_eq!(pruned.removed, plan.removed);
+    assert_eq!(now + pruned.bytes(), plan.bytes());
+    assert_eq!(before - after, plan.bytes());
+    assert!(plan.bytes() >= 70_000, "{plan:?}");
+
+    // The trash is gone. The kept toolchain and the young object stay.
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
+    assert_eq!(fs::read(kept_dest.join("bin/lean")).unwrap(), shared);
+    assert!(store.has_object(&ObjectId::of(&shared), false));
+    assert!(store.has_object(&ObjectId::of(&young), false));
+    assert!(!store.has_object(&ObjectId::of(&lean), false));
+}
+
+#[test]
+fn release_deletes_copies_at_once() {
+    let (_dir, store) = store();
+    let dest = store.root().join("toolchains-v1").join("copied");
+    fs::create_dir_all(dest.join("bin")).unwrap();
+    fs::write(dest.join("bin/lean"), vec![5u8; 10_000]).unwrap();
+    let freed = store.release(&dest).unwrap().unwrap();
+    assert!(freed >= 10_000, "{freed}");
+    assert!(!dest.exists());
+    // No file has another link, so no trash is left.
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
+    assert_eq!(store.release(&dest).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn release_keeps_hard_links_for_the_prune() {
+    let (_dir, store) = store();
+    let (_, dest) = toolchain(&store, "x", &[("bin/lean", b"lean")]);
+    fs::write(dest.join("notes.txt"), b"a copy").unwrap();
+    store.release(&dest).unwrap().unwrap();
+    let trash = names(store.tmp());
+    assert_eq!(trash.len(), 1, "{trash:?}");
+    assert!(trash[0].starts_with("trash-"), "{trash:?}");
+    let entry = store.tmp().join(&trash[0]);
+    assert!(entry.join("bin/lean").is_file());
+    assert!(!entry.join("notes.txt").exists());
+
+    // The trash is not counted as a link, so the old object goes.
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.linked, pruned.tmp), (1, 0, 1));
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
 }
 
 #[test]

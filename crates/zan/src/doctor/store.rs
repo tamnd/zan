@@ -155,7 +155,7 @@ fn unused(d: &mut Doctor<'_>) {
         return;
     }
     let freed: u64 = match &d.store {
-        Some(store) => crate::maintain::freed_bytes(store, &plan).each.iter().sum(),
+        Some(store) => crate::maintain::estimate_freed(store, &plan),
         None => 0,
     };
     d.push(

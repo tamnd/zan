@@ -48,7 +48,7 @@ pub use error::Error;
 pub use id::{ObjectId, ParseIdError, TreeId};
 pub use maintain::{
     BUCKETS, Cleaned, GRACE, MARKERS, PruneOptions, Pruned, StoreLock, TMP_AGE, disk_bytes,
-    remove_tree,
+    own_bytes, remove_tree,
 };
 pub use store::{OBJECT_MTIME, Object, Staging, Store};
 pub use tree::{Entry, Node, Reason, Tree, TreeError};

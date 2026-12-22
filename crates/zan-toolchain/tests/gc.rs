@@ -291,20 +291,88 @@ fn remove_skips_a_busy_toolchain() {
                 .join(format!("{}.lock", zan_version::dir_name(OLD))),
         )
         .unwrap();
-    assert!(!remove(&store, &lock, &busy).unwrap());
+    assert_eq!(remove(&store, &lock, &busy).unwrap(), None);
     assert!(busy.is_dir());
-    assert!(remove(&store, &lock, &free).unwrap());
+    // The files are copies, so they go at once.
+    assert!(remove(&store, &lock, &free).unwrap().unwrap() > 0);
     assert!(!free.exists() && !stamp(&free).exists());
     // A second removal finds nothing.
-    assert!(!remove(&store, &lock, &free).unwrap());
+    assert_eq!(remove(&store, &lock, &free).unwrap(), None);
     // A path outside `toolchains-v1` is never removed.
     let outside = home.root.join("outside");
     fs::create_dir_all(&outside).unwrap();
-    assert!(!remove(&store, &lock, &outside).unwrap());
+    assert_eq!(remove(&store, &lock, &outside).unwrap(), None);
     assert!(outside.is_dir());
     drop(held);
-    assert!(remove(&store, &lock, &busy).unwrap());
+    assert!(remove(&store, &lock, &busy).unwrap().is_some());
     assert!(fs::read_dir(store.tmp()).unwrap().next().is_none());
+}
+
+#[test]
+fn an_elan_link_into_the_store_is_a_root() {
+    let home = Home::new();
+    let target = home.toolchain(OLD, 90);
+    let link = home.root.join("elan").join("toolchains").join("mybuild");
+    if !symlink_dir(&target, &link) {
+        return;
+    }
+    let plan = home.plan(&home.request(30));
+    let old = plan.toolchains.iter().find(|c| c.name == OLD).unwrap();
+    assert_eq!(
+        old.decision,
+        Decision::InUse(vec![RootKind::Link(link.clone())])
+    );
+    assert_eq!(
+        zan_toolchain::links_to(&home.dirs, &zan_version::dir_name(OLD)),
+        std::slice::from_ref(&link)
+    );
+
+    // An uninstall refuses to break the link.
+    let store = Store::open(&home.dirs.cache).unwrap();
+    let remote = zan_toolchain::canonical(OLD, &home.root, zan_catalogue::embedded()).unwrap();
+    let err = zan_toolchain::uninstall(&store, &home.dirs, &remote).unwrap_err();
+    assert_eq!(err.code(), zan_errors::Code::ToolchainLinked);
+    assert!(target.join("bin").join("lean").is_file());
+
+    // A link to a missing target gives an error that names the target.
+    let lock = store.lock(|_| {}).unwrap();
+    remove(&store, &lock, &target).unwrap().unwrap();
+    let name = zan_version::ToolchainName::Local("mybuild".to_owned());
+    let err = zan_toolchain::not_found(&home.dirs, &name);
+    assert_eq!(err.code(), zan_errors::Code::LinkTargetMissing);
+    let diagnostic = err.to_diagnostic();
+    assert!(
+        diagnostic.message().contains("does not exist"),
+        "{diagnostic:?}"
+    );
+    assert!(
+        diagnostic
+            .hints()
+            .iter()
+            .any(|h| h.contains(&format!("zan toolchain install {OLD}"))),
+        "{diagnostic:?}"
+    );
+    // A name without a link is not a release.
+    let other = zan_version::ToolchainName::Local("other".to_owned());
+    assert_eq!(
+        zan_toolchain::not_found(&home.dirs, &other).code(),
+        zan_errors::Code::UnknownToolchain
+    );
+}
+
+/// Make a directory symlink. Windows needs a privilege for it, so a test
+/// skips its checks if the link fails there.
+fn symlink_dir(target: &Path, link: &Path) -> bool {
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(target, link);
+    match made {
+        Ok(()) => true,
+        Err(_) if cfg!(windows) => false,
+        Err(e) => panic!("symlink: {e}"),
+    }
 }
 
 #[test]

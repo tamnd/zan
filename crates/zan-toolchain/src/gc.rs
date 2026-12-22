@@ -2,9 +2,10 @@
 //!
 //! A toolchain is in use if a root names it: the default of zan or elan, an
 //! override of zan or elan, `ZAN_TOOLCHAIN`, `ELAN_TOOLCHAIN`, the
-//! `--toolchain` argument, or the `lean-toolchain` file of a known project
-//! of elan. zan removes a toolchain only if it is not in use and nobody used
-//! it in the last `--keep-days` days.
+//! `--toolchain` argument, the `lean-toolchain` file of a known project of
+//! elan, or a linked toolchain of elan that points to it. zan removes a
+//! toolchain only if it is not in use and nobody used it in the last
+//! `--keep-days` days.
 //!
 //! zan records the last use of a toolchain in a stamp file next to it,
 //! `toolchains-v1/<dir>.used`. The proxy and the install change the time of
@@ -101,6 +102,9 @@ pub enum RootKind {
     },
     /// The `lean-toolchain` file of a known project of elan.
     Project(PathBuf),
+    /// A linked toolchain of elan whose target is in `toolchains-v1`. The
+    /// value is the link.
+    Link(PathBuf),
 }
 
 /// A name that keeps a toolchain.
@@ -194,8 +198,8 @@ impl Plan {
     }
 }
 
-/// Collect the roots: the settings, the environment and the known projects
-/// of elan.
+/// Collect the roots: the settings, the environment, the known projects
+/// of elan and the links of elan into `toolchains-v1`.
 ///
 /// A known project is a root only if its directory and its
 /// `lean-toolchain` file still exist. A name that zan cannot parse or
@@ -249,13 +253,23 @@ pub fn roots(
             texts.push((RootKind::Project(project.clone()), text, project));
         }
     }
-    texts
+    let mut roots: Vec<Root> = texts
         .into_iter()
         .map(|(kind, text, base)| {
             let dir = dir_name(&text, &base, catalogue);
             Root { kind, text, dir }
         })
-        .collect()
+        .collect();
+    for link in crate::elan_links(dirs) {
+        if let Some(dir) = crate::link::store_dir(dirs, &link) {
+            roots.push(Root {
+                kind: RootKind::Link(link.path),
+                text: link.name,
+                dir: Some(dir),
+            });
+        }
+    }
+    roots
 }
 
 /// The directory name of a release in `toolchains-v1`, or `None` if the
@@ -350,39 +364,33 @@ pub fn plan(
 ///
 /// zan takes the lock `toolchains-v1/<dir>.lock` without a wait. If another
 /// process holds it, for example an install or an uninstall, the toolchain
-/// stays and the result is `false`. Else zan renames the directory into
-/// `tmp/` with one rename, deletes it, and deletes its stamp. The objects
-/// stay until the store is pruned.
-pub fn remove(store: &Store, _lock: &StoreLock, path: &Path) -> Result<bool, Error> {
+/// stays and the result is `None`. Else zan releases the directory with
+/// [`Store::release`] and deletes its stamp. The result is the disk bytes
+/// that zan freed now. The objects and the rest of the files go with the
+/// next prune.
+pub fn remove(store: &Store, _lock: &StoreLock, path: &Path) -> Result<Option<u64>, Error> {
     let toolchains = store.root().join(TOOLCHAINS);
     let Some(dir) = path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(false);
+        return Ok(None);
     };
     if path.parent() != Some(toolchains.as_path()) {
-        return Ok(false);
+        return Ok(None);
     }
     let _entry = match LockOptions::exclusive().try_lock(&toolchains.join(format!("{dir}.lock"))) {
         Ok(lock) => lock,
-        Err(LockError::WouldBlock { .. } | LockError::Timeout { .. }) => return Ok(false),
+        Err(LockError::WouldBlock { .. } | LockError::Timeout { .. }) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let staging = store.staging("trash")?;
-    let trash = staging.path().join("toolchain");
-    match fs::rename(path, &trash) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(Error::io("rename", path)(e)),
-    }
-    zan_fs::sync_dir(&toolchains)?;
-    zan_store::remove_tree(&trash).map_err(Error::io("remove", &trash))?;
-    drop(staging);
+    let Some(freed) = store.release(path)? else {
+        return Ok(None);
+    };
     let stamp = toolchains.join(format!("{dir}{USED}"));
     match fs::remove_file(&stamp) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(Error::io("remove", &stamp)(e)),
     }
-    Ok(true)
+    Ok(Some(freed))
 }
 
 /// Remove the stamps of toolchains that are not installed. Gives the

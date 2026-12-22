@@ -14,7 +14,7 @@
 //!   into `toolchains-v1/<dir>` with one rename.
 //! - [`installed`] lists the toolchains of zan and of elan.
 //! - [`uninstall`] removes a toolchain that zan installed. The objects stay
-//!   in the store until garbage collection.
+//!   in the store until the next prune.
 //! - [`plan`] finds the toolchains that no root names and that nobody used
 //!   in the last days, and [`remove`] removes one of them. [`mark_used`]
 //!   records the last use of a toolchain.
@@ -38,6 +38,7 @@ pub mod elan;
 mod error;
 mod gc;
 mod install;
+mod link;
 mod list;
 mod pin;
 mod receipt;
@@ -53,6 +54,7 @@ pub use gc::{
     plan, remove, remove_stale_stamps, roots,
 };
 pub use install::{Event, Installed, Outcome, install};
+pub use link::{ElanLink, elan_links, links_to, not_found};
 pub use list::{InstalledToolchain, Source, installed};
 pub use pin::{Pinned, pin, project_root};
 pub use receipt::{RECEIPT, Receipt};

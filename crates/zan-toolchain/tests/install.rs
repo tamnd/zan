@@ -7,7 +7,7 @@ mod server;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use common::{Tar, zstd};
 use server::{Reply, Server};
@@ -15,7 +15,7 @@ use zan_catalogue::{Asset, Catalogue, Origin, Platform, Release, Unpacked};
 use zan_errors::Code;
 use zan_fetch::Sha256;
 use zan_http::{Client, Config};
-use zan_store::Store;
+use zan_store::{PruneOptions, Store};
 use zan_toolchain::{Dirs, Error, Event, Outcome, Source};
 use zan_version::Channel;
 
@@ -218,7 +218,11 @@ fn install_list_uninstall() {
     );
     assert_eq!(list[2].receipt.as_ref(), Some(&first.receipt));
 
-    // Uninstall.
+    // Uninstall. The prune after it sees the data from before `between` as
+    // old.
+    std::thread::sleep(Duration::from_millis(100));
+    let between = SystemTime::now();
+    std::thread::sleep(Duration::from_millis(100));
     let name = zan_toolchain::canonical("v4.0.0", cwd(), &catalogue).unwrap();
     let removed = zan_toolchain::uninstall(&s.store, &s.dirs, &name).unwrap();
     assert_eq!(removed.path, first.path);
@@ -255,6 +259,20 @@ fn install_list_uninstall() {
             "leanprover--lean4---v4.1.0.used",
         ]
     );
+
+    // A prune after the uninstall frees the objects that only v4.0.0 used,
+    // and the trash of the uninstall.
+    let lock = s.store.lock(|_| {}).unwrap();
+    let mut options = PruneOptions::new(vec![second.receipt.tree]);
+    options.grace = Duration::ZERO;
+    options.now = between;
+    let pruned = s.store.prune(&lock, &options).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (1, 1), "{pruned:?}");
+    assert!(
+        !s.store
+            .has_object(&zan_store::ObjectId::of(b"4.0.0"), false)
+    );
+    assert!(s.store.has_tree(&second.receipt.tree));
     assert_eq!(entries(s.store.tmp()), Vec::<String>::new());
 }
 
