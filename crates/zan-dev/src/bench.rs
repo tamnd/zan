@@ -22,8 +22,20 @@ use crate::replay::parse_header;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// The records of the `setup-file` memo of the `lake` proxy.
-const SETUP_RECORDS: &str = ".lake/zan/setup-file-v1";
+/// The directory of the records of zan in a project. A first run starts
+/// without it, as in a project that zan has never seen.
+const ZAN_DIR: &str = ".lake/zan";
+
+/// The records of the `setup-file` memo of the `lake` proxy: the
+/// directory of zan 0.0.5 and older, and the directory of the newer zan.
+const SETUP_RECORDS: [&str; 2] = [".lake/zan/setup-file-v1", ".lake/zan/setup-file-v2"];
+
+/// The record of `lake env` of the `lake` proxy.
+const ENV_RECORD: &str = ".lake/zan/env-v1.json";
+
+/// The record of the last `cache get` of the Mathlib cache that left
+/// nothing to do.
+const MATHLIB_CACHE_RECORD: &str = ".lake/zan/mathlib-cache-v1";
 
 const USAGE: &str = "usage: zan-dev bench --project DIR --zan DIR [--elan DIR] [--file FILE] [--runs N] [--warmup N] [--only ID]... [--out FILE]";
 
@@ -85,9 +97,12 @@ struct Side {
     program: PathBuf,
     args: Vec<String>,
     stdin: Option<Vec<u8>>,
-    /// A directory to remove before each run, so that each run is a first
-    /// run.
-    reset: Option<PathBuf>,
+    /// The paths to remove before each run, so that each run is a first
+    /// run: [`ZAN_DIR`] for zan, nothing for Lake.
+    reset: Vec<PathBuf>,
+    /// The records of the scenario. Each run after a reset must write one
+    /// of them again, else it was not a first run, and the scenario fails.
+    records: Vec<PathBuf>,
     /// `PATH` for the run.
     path: OsString,
 }
@@ -112,7 +127,7 @@ impl Side {
 #[derive(Debug)]
 struct Scenario {
     id: &'static str,
-    what: &'static str,
+    what: String,
     sides: Vec<Side>,
 }
 
@@ -166,7 +181,8 @@ impl Tools {
             program: self.zan.join(exe(program)),
             args: args.clone(),
             stdin: None,
-            reset: None,
+            reset: Vec::new(),
+            records: Vec::new(),
             path: self.path(Some(&self.zan)),
         }];
         if let Some(elan) = &self.elan {
@@ -175,7 +191,8 @@ impl Tools {
                 program: elan.join(exe(program)),
                 args,
                 stdin: None,
-                reset: None,
+                reset: Vec::new(),
+                records: Vec::new(),
                 path: self.path(Some(elan)),
             });
         }
@@ -226,18 +243,26 @@ fn scenarios(options: &Options, tools: &Tools) -> Result<Vec<Scenario>> {
             program: bin.join(exe("lean")),
             args: vec!["--version".to_owned()],
             stdin: None,
-            reset: None,
+            reset: Vec::new(),
+            records: Vec::new(),
             path: tools.path(None),
         });
     }
     list.push(Scenario {
         id: "lean-version",
-        what: "`lean --version` through the proxy (S1)",
+        what: "`lean --version` through the proxy (S1)".to_owned(),
         sides: lean,
+    });
+    let mut sides = tools.both("lake", &["env", "true"]);
+    first_run(&mut sides, &options.project, &[ENV_RECORD]);
+    list.push(Scenario {
+        id: "lake-env-first",
+        what: "`lake env true` in a project that zan has never seen".to_owned(),
+        sides,
     });
     list.push(Scenario {
         id: "lake-env",
-        what: "`lake env true` in the project (S2)",
+        what: "`lake env true` in the project (S2)".to_owned(),
         sides: tools.both("lake", &["env", "true"]),
     });
     if let Some(file) = setup_file(options) {
@@ -247,7 +272,7 @@ fn scenarios(options: &Options, tools: &Tools) -> Result<Vec<Scenario>> {
         for (id, what, reset) in [
             (
                 "setup-file-first",
-                "`lake setup-file` with no record (the first request)",
+                "`lake setup-file` in a project that zan has never seen",
                 true,
             ),
             (
@@ -259,22 +284,33 @@ fn scenarios(options: &Options, tools: &Tools) -> Result<Vec<Scenario>> {
             let mut sides = tools.both("lake", &["setup-file", &name, "-"]);
             for side in &mut sides {
                 side.stdin = Some(header.clone());
-                if reset && side.tool == "zan" {
-                    side.reset = Some(options.project.join(SETUP_RECORDS));
-                }
             }
-            list.push(Scenario { id, what, sides });
+            if reset {
+                first_run(&mut sides, &options.project, &SETUP_RECORDS);
+            }
+            list.push(Scenario {
+                id,
+                what: what.to_owned(),
+                sides,
+            });
         }
     }
     list.push(Scenario {
         id: "elan-show",
-        what: "`elan show` in the project",
+        what: "`elan show` in the project".to_owned(),
         sides: tools.both("elan", &["show"]),
     });
     if uses_mathlib(&options.project) {
+        let mut sides = tools.both("lake", &["exe", "cache", "get"]);
+        first_run(&mut sides, &options.project, &[MATHLIB_CACHE_RECORD]);
+        list.push(Scenario {
+            id: "cache-get-first",
+            what: cache_get_first_text(&options.project),
+            sides,
+        });
         list.push(Scenario {
             id: "cache-get",
-            what: "`lake exe cache get` with all files there (S6)",
+            what: "`lake exe cache get` with all files there (S6)".to_owned(),
             sides: tools.both("lake", &["exe", "cache", "get"]),
         });
     }
@@ -284,15 +320,95 @@ fn scenarios(options: &Options, tools: &Tools) -> Result<Vec<Scenario>> {
     Ok(list)
 }
 
+/// The text of `cache-get-first`. In a project that zan has never seen,
+/// zan runs Lake before the full check if the lakefile is newer than the
+/// manifest, as it often is in a git clone. If the times of the project
+/// are not so, the scenario has no run of Lake, and the text says so.
+fn cache_get_first_text(project: &Path) -> String {
+    let text = "`lake exe cache get` with all files there, in a project that zan has never seen (the full check)";
+    if lakefile_is_newer(project) {
+        format!("{text}; the lakefile is newer than the manifest, so zan runs Lake first")
+    } else {
+        format!(
+            "{text}; the lakefile is not newer than the manifest, so zan does not run Lake first, as it would in a git clone where the lakefile is newer"
+        )
+    }
+}
+
+/// The lakefile of `project` is newer than its manifest.
+fn lakefile_is_newer(project: &Path) -> bool {
+    let modified = |name: &str| {
+        fs::metadata(project.join(name))
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let lakefile = modified("lakefile.lean").or_else(|| modified("lakefile.toml"));
+    match (lakefile, modified("lake-manifest.json")) {
+        (Some(lakefile), Some(manifest)) => lakefile > manifest,
+        _ => false,
+    }
+}
+
+/// Make each run of zan in `sides` a first run: remove [`ZAN_DIR`] of
+/// `project` before each run, and check that the run writes one of the
+/// `records` again. Lake keeps all its files.
+fn first_run(sides: &mut [Side], project: &Path, records: &[&str]) {
+    for side in sides.iter_mut().filter(|side| side.tool == "zan") {
+        side.reset = vec![project.join(ZAN_DIR)];
+        side.records = records.iter().map(|record| project.join(record)).collect();
+    }
+}
+
+/// Remove the reset paths of `side`, and check that they and the records
+/// are gone.
 fn reset(side: &Side) -> Result<()> {
-    if let Some(dir) = &side.reset {
-        match fs::remove_dir_all(dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("cannot remove {}: {e}", dir.display()).into()),
+    for path in &side.reset {
+        let removed = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+            Ok(_) => fs::remove_file(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = removed {
+            return Err(format!("cannot remove {}: {e}", path.display()).into());
+        }
+    }
+    for path in side.reset.iter().chain(&side.records) {
+        if fs::symlink_metadata(path).is_ok() {
+            return Err(format!("{} is still there after the reset", path.display()).into());
         }
     }
     Ok(())
+}
+
+/// `path` is a record: a file, or a directory with at least one entry.
+fn is_record(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(path).is_ok_and(|mut dir| dir.next().is_some()),
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+/// After a run of `side` that started with no record, check that the run
+/// wrote one. A run that wrote none did not do the work of a first run,
+/// so its time must not count as one.
+fn check_first_run(scenario: &Scenario, side: &Side) -> Result<()> {
+    if side.records.is_empty() || side.records.iter().any(|path| is_record(path)) {
+        return Ok(());
+    }
+    let paths: Vec<String> = side
+        .records
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    Err(format!(
+        "{} {}: the run wrote no record ({}), so it was not a first run",
+        scenario.id,
+        side.tool,
+        paths.join(", ")
+    )
+    .into())
 }
 
 /// Run the scenario: the warm-up runs, then the measured runs, with the
@@ -307,6 +423,7 @@ fn measure_scenario(scenario: &Scenario, options: &Options) -> Result<Vec<Measur
                 side.stdin.as_deref(),
                 true,
             )?;
+            check_first_run(scenario, side)?;
             if run.code != Some(0) && result.failure.is_none() {
                 let text = String::from_utf8_lossy(&run.stderr);
                 let tail: Vec<&str> = text.lines().rev().take(5).collect();
@@ -325,6 +442,7 @@ fn measure_scenario(scenario: &Scenario, options: &Options) -> Result<Vec<Measur
                 side.stdin.as_deref(),
                 false,
             )?;
+            check_first_run(scenario, side)?;
             let result = &mut measured[i];
             result.wall.push(run.wall);
             result.cpu.extend(run.cpu);
@@ -360,9 +478,23 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         "scenario", "tool", "median", "95% interval", "cpu", "peak RSS", "x zan"
     );
     let mut results = Vec::new();
+    let mut failed = Vec::new();
     for scenario in &list {
         let before = measure::load();
-        let measured = measure_scenario(scenario, &options)?;
+        let measured = match measure_scenario(scenario, &options) {
+            Ok(measured) => measured,
+            Err(e) => {
+                println!("{:<18} failed: {e}", scenario.id);
+                results.push(json!({
+                    "id": scenario.id,
+                    "what": scenario.what,
+                    "error": e.to_string(),
+                    "results": [],
+                }));
+                failed.push(scenario.id);
+                continue;
+            }
+        };
         let after = measure::load();
         results.push(scenario_json(scenario, &measured, before, after));
         print_rows(scenario, &measured, before, after);
@@ -379,10 +511,17 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             "loaded_above": "a 1-minute load of 0.5 for each core",
         },
         "scenarios": results,
+        // A child that execve runs from zan-dev keeps the peak resident set of
+        // zan-dev as its start value on Linux, so no max_rss_bytes is below it.
+        "zan_dev_peak_rss_bytes": measure::own_peak(),
     });
     fs::write(&options.out, serde_json::to_string_pretty(&report)? + "\n")?;
     println!("wrote {}", options.out.display());
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("these scenarios failed: {}", failed.join(", ")).into())
+    }
 }
 
 fn versions(options: &Options, tools: &Tools) -> Value {
@@ -421,7 +560,7 @@ fn scenario_json(
             json!({
                 "tool": side.tool,
                 "command": side.text(),
-                "first_run": side.reset.is_some(),
+                "first_run": !side.reset.is_empty(),
                 "exit_codes": result.codes.iter().collect::<Vec<_>>(),
                 "failure": result.failure,
                 "wall_ms": Samples::new(result.wall.iter().copied()).to_json(),
@@ -536,5 +675,188 @@ mod tests {
         .unwrap();
         assert!(uses_mathlib(&dir));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn options(project: &Path) -> Options {
+        Options {
+            project: project.to_path_buf(),
+            zan: project.join("zan-bin"),
+            elan: Some(project.join("elan-bin")),
+            file: None,
+            runs: 2,
+            warmup: 1,
+            only: Vec::new(),
+            out: project.join("bench.json"),
+        }
+    }
+
+    #[test]
+    fn first_runs_remove_only_the_records_of_zan() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        fs::write(project.join("Main.lean"), "import Mathlib\n").unwrap();
+        fs::write(
+            project.join("lake-manifest.json"),
+            r#"{"packages":[{"name":"mathlib"}]}"#,
+        )
+        .unwrap();
+        let options = options(project);
+        let tools = Tools {
+            zan: options.zan.clone(),
+            elan: options.elan.clone(),
+            toolchain_bin: None,
+        };
+        let list = scenarios(&options, &tools).unwrap();
+        let ids: Vec<&str> = list.iter().map(|scenario| scenario.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "lean-version",
+                "lake-env-first",
+                "lake-env",
+                "setup-file-first",
+                "setup-file-repeat",
+                "elan-show",
+                "cache-get-first",
+                "cache-get",
+            ]
+        );
+        let sides = |id: &str, tool: &str| -> (Vec<PathBuf>, Vec<PathBuf>) {
+            let scenario = list.iter().find(|scenario| scenario.id == id).unwrap();
+            let side = scenario
+                .sides
+                .iter()
+                .find(|side| side.tool == tool)
+                .unwrap();
+            (side.reset.clone(), side.records.clone())
+        };
+        let zan = vec![project.join(".lake/zan")];
+        assert_eq!(
+            sides("lake-env-first", "zan"),
+            (zan.clone(), vec![project.join(".lake/zan/env-v1.json")])
+        );
+        assert_eq!(
+            sides("cache-get-first", "zan"),
+            (
+                zan.clone(),
+                vec![project.join(".lake/zan/mathlib-cache-v1")]
+            )
+        );
+        assert_eq!(
+            sides("setup-file-first", "zan"),
+            (
+                zan,
+                vec![
+                    project.join(".lake/zan/setup-file-v1"),
+                    project.join(".lake/zan/setup-file-v2")
+                ]
+            )
+        );
+        let nothing = (Vec::new(), Vec::new());
+        for scenario in &list {
+            assert_eq!(sides(scenario.id, "elan"), nothing, "{}", scenario.id);
+            if !scenario.id.ends_with("-first") {
+                assert_eq!(sides(scenario.id, "zan"), nothing, "{}", scenario.id);
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_says_if_the_times_hide_the_run_of_lake() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let set = |name: &str, seconds: u64| {
+            let path = project.join(name);
+            fs::write(&path, "").unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        set("lake-manifest.json", 1_000_000);
+        set("lakefile.lean", 2_000_000);
+        assert!(lakefile_is_newer(project));
+        assert!(cache_get_first_text(project).contains("so zan runs Lake first"));
+        set("lakefile.lean", 1_000_000);
+        assert!(!lakefile_is_newer(project));
+        assert!(cache_get_first_text(project).contains("does not run Lake first"));
+    }
+
+    #[test]
+    fn a_reset_removes_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let zan = dir.path().join(".lake/zan");
+        let file = zan.join("env-v1.json");
+        let records = zan.join("setup-file-v1");
+        fs::create_dir_all(&records).unwrap();
+        fs::write(&file, "{}").unwrap();
+        fs::write(records.join("a"), "").unwrap();
+        let side = Side {
+            tool: "zan",
+            program: PathBuf::from("true"),
+            args: Vec::new(),
+            stdin: None,
+            reset: vec![zan.clone(), dir.path().join("missing")],
+            records: vec![file.clone(), records.clone()],
+            path: OsString::new(),
+        };
+        let scenario = Scenario {
+            id: "x-first",
+            what: String::new(),
+            sides: Vec::new(),
+        };
+        check_first_run(&scenario, &side).unwrap();
+        reset(&side).unwrap();
+        assert!(!zan.exists());
+        let error = check_first_run(&scenario, &side).unwrap_err().to_string();
+        assert!(error.contains("not a first run"), "{error}");
+        // An empty directory is no record.
+        fs::create_dir_all(&records).unwrap();
+        assert!(check_first_run(&scenario, &side).is_err());
+        reset(&side).unwrap();
+        assert!(!zan.exists());
+    }
+
+    /// A first run that writes no record fails the scenario, and gives no
+    /// number.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_that_writes_no_record_is_not_a_first_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let record = project.join(".lake/zan/env-v1.json");
+        let side = |script: &str| Side {
+            tool: "zan",
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            stdin: None,
+            reset: vec![project.join(".lake/zan")],
+            records: vec![record.clone()],
+            path: std::env::var_os("PATH").unwrap_or_default(),
+        };
+        let options = options(project);
+        let writes = Scenario {
+            id: "lake-env-first",
+            what: String::new(),
+            sides: vec![side(
+                "mkdir -p .lake/zan && echo {} > .lake/zan/env-v1.json",
+            )],
+        };
+        let measured = measure_scenario(&writes, &options).unwrap();
+        assert_eq!(measured[0].wall.len(), 2);
+        assert!(record.exists());
+        // The record of the last run is there, but the reset removes it, so
+        // a program that writes nothing fails.
+        let reads = Scenario {
+            id: "lake-env-first",
+            what: String::new(),
+            sides: vec![side("cat .lake/zan/env-v1.json || true")],
+        };
+        let error = measure_scenario(&reads, &options).unwrap_err().to_string();
+        assert!(error.contains("not a first run"), "{error}");
+        assert!(!record.exists());
     }
 }
