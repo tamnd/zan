@@ -414,6 +414,37 @@ fn a_dry_run_removes_nothing() {
     assert!(!store.has_tree(&tree) && !has(&store, "a"));
 }
 
+// An install puts its tree before the syncs of the publish. When the syncs
+// take longer than the grace period, a prune sees an old tree that has no
+// root yet, and an object of a copied file that has no other link.
+#[test]
+fn a_slow_publish_puts_back_what_a_prune_deleted() {
+    let (_dir, store) = store();
+    let staging = store.staging("install").unwrap();
+    fs::create_dir_all(staging.path().join("bin")).unwrap();
+    fs::write(staging.path().join("bin/lean"), b"lean").unwrap();
+    let lean = store.put_bytes(b"lean", false).unwrap();
+    let tree = Tree::new(vec![
+        Entry::dir("bin"),
+        Entry::file("bin/lean", lean.id, false),
+    ])
+    .unwrap();
+    store.put_tree(&tree).unwrap();
+
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (1, 1));
+    assert!(!store.has_tree(&tree.id()));
+
+    let dest = store.root().join("toolchains-v1").join("x");
+    store.publish_tree(staging, &dest, &tree).unwrap();
+    assert!(store.has_tree(&tree.id()));
+    store.verify_object(&lean.id, false).unwrap();
+    assert_eq!(fs::read(dest.join("bin/lean")).unwrap(), b"lean");
+    let pruned = store.prune(&lock, &later(vec![tree.id()])).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (0, 0));
+}
+
 #[test]
 fn a_root_without_a_tree_file_is_skipped() {
     let (_dir, store) = store();

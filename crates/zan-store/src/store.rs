@@ -12,7 +12,7 @@ use zan_fs::{AtomicOptions, LockError, LockFile, LockOptions};
 
 use crate::error::Error;
 use crate::id::{ObjectId, TreeId};
-use crate::tree::Tree;
+use crate::tree::{Node, Tree};
 use crate::{OBJECTS, PRUNE_LOCK, TMP, TREES, VERSION};
 
 /// The modification time of an object that zan wrote from a stream, in
@@ -309,16 +309,21 @@ impl Store {
                 return Ok(id);
             }
         }
+        self.write_tree(tree, &path)?;
+        Ok(id)
+    }
+
+    fn write_tree(&self, tree: &Tree, path: &Path) -> Result<(), Error> {
         fs::create_dir_all(&self.trees).map_err(Error::io("create directory", &self.trees))?;
         let mut file = AtomicOptions::new()
             .mode(0o444)
             .staging(&self.tmp)
-            .create(&path)?;
+            .create(path)?;
         file.write_all(&tree.encode())
             .map_err(Error::io("write", file.temp_path()))?;
         file.commit()?;
-        new_name(&path);
-        Ok(id)
+        new_name(path);
+        Ok(())
     }
 
     /// Read a tree and check that its content has the BLAKE3 of its name.
@@ -373,16 +378,51 @@ impl Store {
     /// [`Error::Exists`] and the staging directory is deleted. `dest` must be
     /// on the same file system as the store.
     pub fn publish(&self, staging: Staging, dest: &Path) -> Result<(), Error> {
+        self.publish_with(staging, dest, None)
+    }
+
+    /// Make the staging directory appear at `dest` with one rename, and keep
+    /// `tree` and its objects in the store until then.
+    ///
+    /// The tree of the staging directory has no root until `dest` exists.
+    /// The syncs of [`Store::publish`] can take longer than the grace period
+    /// of a prune, and then a prune can delete the tree or an object that
+    /// has no other hard link. So after the syncs zan takes the prune lock
+    /// shared, makes the tree and each object of it young again, puts back
+    /// what a prune deleted from the files in the staging directory, and
+    /// renames the directory before it releases the lock.
+    pub fn publish_tree(&self, staging: Staging, dest: &Path, tree: &Tree) -> Result<(), Error> {
+        self.publish_with(staging, dest, Some(tree))
+    }
+
+    fn publish_with(
+        &self,
+        staging: Staging,
+        dest: &Path,
+        tree: Option<&Tree>,
+    ) -> Result<(), Error> {
         self.flush()?;
         let path = staging.path().to_path_buf();
         sync_tree(&path)?;
-        if fs::symlink_metadata(dest).is_ok() {
-            return Err(Error::Exists(dest.to_path_buf()));
-        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
         }
-        match fs::rename(&path, dest) {
+        let lock = match tree {
+            Some(tree) => {
+                let lock = self.keep_lock()?;
+                if self.renew(tree, &path)? {
+                    self.flush()?;
+                }
+                lock
+            }
+            None => None,
+        };
+        if fs::symlink_metadata(dest).is_ok() {
+            return Err(Error::Exists(dest.to_path_buf()));
+        }
+        let renamed = fs::rename(&path, dest);
+        drop(lock);
+        match renamed {
             Ok(()) => {
                 staging.keep();
                 if let Some(parent) = dest.parent() {
@@ -393,6 +433,34 @@ impl Store {
             Err(_) if fs::symlink_metadata(dest).is_ok() => Err(Error::Exists(dest.to_path_buf())),
             Err(e) => Err(Error::io("rename", path)(e)),
         }
+    }
+
+    /// Make `tree` and each of its objects young, and put back the tree or
+    /// an object that is not in the store. `dir` has the files of the tree.
+    /// The caller holds the prune lock shared. The result is `true` if an
+    /// object came back, so that the caller syncs its directory.
+    fn renew(&self, tree: &Tree, dir: &Path) -> Result<bool, Error> {
+        let mut added = false;
+        for entry in tree.entries() {
+            let Node::File { object, exec } = entry.node else {
+                continue;
+            };
+            let path = self.object_path(&object, exec);
+            if path.is_file() {
+                refresh(&path);
+                continue;
+            }
+            let source = crate::checkout::join(dir, &entry.path);
+            let file = File::open(&source).map_err(Error::io("open", &source))?;
+            added |= self.put_reader(file, exec, Some(object))?.added;
+        }
+        let path = self.tree_path(&tree.id());
+        if path.is_file() {
+            refresh(&path);
+        } else {
+            self.write_tree(tree, &path)?;
+        }
+        Ok(added)
     }
 
     fn part_file(&self) -> Result<(File, PathBuf), Error> {
