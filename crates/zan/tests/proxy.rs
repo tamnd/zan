@@ -777,6 +777,7 @@ if [ "$1" = --version ]; then echo "Lake version fake"; exit 0; fi
 if [ "$1" = setup-file ]; then
   if [ "$3" = - ]; then cat > "$LAKE_LOG.stdin"; fi
   if [ -n "$SETUP_EXIT" ]; then echo "out of date" >&2; exit "$SETUP_EXIT"; fi
+  if [ -n "$SETUP_RUN" ]; then eval "$SETUP_RUN"; fi
   printf '%s\n' "$SETUP_ANSWER"
   exit 0
 fi
@@ -960,6 +961,13 @@ fn set_time(file: &Path, time: SystemTime) {
     fs::File::open(file).unwrap().set_modified(time).unwrap();
 }
 
+/// Wait until the files that changed now are older than the 2 seconds in
+/// which zan does not record an answer that depends on a changed source or
+/// configuration file. A test cannot put back the ctime of a file.
+fn wait_racy() {
+    std::thread::sleep(Duration::from_millis(2100));
+}
+
 /// A project with the built module `A`, and the answer of Lake for a file
 /// that imports it.
 fn setup_project(home: &Home) -> (PathBuf, PathBuf, String) {
@@ -990,6 +998,7 @@ fn setup_project(home: &Home) -> (PathBuf, PathBuf, String) {
     ] {
         backdate(&file);
     }
+    wait_racy();
     let answer = format!(
         r#"{{"dynlibs":[],"importArts":{{"A":[["{}"]]}},"isModule":false,"name":"B","options":{{}},"package":"p","plugins":[]}}"#,
         olean.display()
@@ -1007,12 +1016,27 @@ fn setup_file(
     header: &str,
     extra: &[&str],
 ) -> Output {
+    setup_file_running(home, project, lake, answer, header, extra, "")
+}
+
+/// [`setup_file`], and Lake runs the shell commands `script` in `project`
+/// before it answers.
+fn setup_file_running(
+    home: &Home,
+    project: &Path,
+    lake: &Path,
+    answer: &str,
+    header: &str,
+    extra: &[&str],
+    script: &str,
+) -> Output {
     let mut child = home
         .command(lake, project, &[lake.parent().unwrap()])
         .args(["setup-file", "B.lean", "-"])
         .args(extra)
         .env("LAKE_LOG", home.root.join("lake.log"))
         .env("SETUP_ANSWER", answer)
+        .env("SETUP_RUN", script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1077,6 +1101,9 @@ fn lake_setup_file_is_recorded() {
         text.push(b' ');
         fs::write(&file, text).unwrap();
         backdate(&file);
+        if file.extension().is_some_and(|e| e == "lean" || e == "toml") {
+            wait_racy();
+        }
         run(HEADER, &[]);
         expected += 1;
         assert_eq!(calls(&home), expected, "{}", file.display());
@@ -1174,6 +1201,7 @@ fn lake_setup_file_records_only_safe_answers() {
     }
     assert_eq!(calls(&home), 4);
     backdate(&project.join("A.lean"));
+    wait_racy();
 
     // Shared libraries have sources that zan does not know.
     let libraries = answer.replace(r#""dynlibs":[]"#, r#""dynlibs":["/x.so"]"#);
@@ -1186,6 +1214,78 @@ fn lake_setup_file_records_only_safe_answers() {
         ok(&setup_file(&home, &project, &lake, &answer, HEADER, &[]));
     }
     assert_eq!(calls(&home), 7);
+}
+
+#[test]
+fn lake_setup_file_with_a_change_while_lake_runs() {
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    let lib = project.join(".lake/build/lib/lean");
+    let run = |script: &str| {
+        let out = setup_file_running(&home, &project, &lake, &answer, HEADER, &[], script);
+        assert_eq!(ok(&out), format!("{answer}\n"));
+    };
+    let records = project.join(".lake/zan");
+
+    // Lake builds A again: it writes the trace and the artifacts. The
+    // sources did not change, so zan records the answer.
+    run(&format!(
+        "printf '{{\"inputs\": [[\"{}\", \"0124\"]]}}' > {lib}/A.trace; printf olean2 > {lib}/A.olean",
+        project.join("A.lean").display(),
+        lib = lib.display(),
+    ));
+    run("");
+    assert_eq!(calls(&home), 1, "a build keeps the record");
+
+    // A source changes while Lake runs, more than 2 seconds before Lake
+    // ends. Its mtime is old at the end of Lake, but its ctime is not. The
+    // test removes the records before each change, so the change runs Lake
+    // and the next run shows if zan recorded the answer.
+    let changes = [
+        "printf ' ' >> A.lean; sleep 2.1",
+        // The mtime is put back, and only the ctime tells the change.
+        "touch -r A.lean A.time; printf ' ' >> C.lean; touch -r A.time C.lean; rm A.time",
+        // The source of C was not there when Lake started, and it appears
+        // with an old mtime.
+        "cp -p C.away C.lean; rm C.away",
+        "printf ' ' >> lakefile.toml; touch -r A.lean lakefile.toml",
+    ];
+    let mut expected = 1;
+    for script in changes {
+        wait_racy();
+        let _ = fs::remove_dir_all(&records);
+        if script.contains("C.away") {
+            fs::rename(project.join("C.lean"), project.join("C.away")).unwrap();
+        }
+        run(script);
+        run("");
+        expected += 2;
+        assert_eq!(calls(&home), expected, "{script}");
+    }
+
+    // The configuration changes just before Lake starts, and its mtime is
+    // put back.
+    wait_racy();
+    let _ = fs::remove_dir_all(&records);
+    let config = project.join("lakefile.toml");
+    let mut text = fs::read(&config).unwrap();
+    text.push(b' ');
+    fs::write(&config, text).unwrap();
+    backdate(&config);
+    run("");
+    run("");
+    expected += 2;
+    assert_eq!(calls(&home), expected);
+
+    // Lake writes the manifest on its first run. That answer is not
+    // recorded, and the next one is.
+    wait_racy();
+    let _ = fs::remove_dir_all(&records);
+    run(r#"printf '{"version": "1.1.0", "packages": []}' > lake-manifest.json"#);
+    wait_racy();
+    run("");
+    run("");
+    assert_eq!(calls(&home), expected + 2);
 }
 
 #[test]
