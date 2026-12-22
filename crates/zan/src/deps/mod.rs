@@ -838,6 +838,7 @@ fn pick(
 /// Show a choice of [`pick`] and its notes.
 fn show_choice(name: &str, shown: &str, choice: &Choice, out: &Output) {
     let how = match choice.rule {
+        Rule::SameMinor => "same minor version",
         Rule::Older => "older toolchain",
         Rule::Unchecked => "toolchain not checked",
         _ => "toolchain matches",

@@ -27,6 +27,8 @@ struct Repo {
     toolchains: BTreeMap<String, String>,
     /// The path of `lean-toolchain`.
     path: String,
+    /// The text of `lake-manifest.json` for each commit that has one.
+    manifests: BTreeMap<String, String>,
     /// The commits that `read` was called for.
     reads: Vec<String>,
 }
@@ -52,6 +54,31 @@ impl Repo {
         self.tip = Some("commit-main".to_owned());
         self.toolchains
             .insert("commit-main".to_owned(), toolchain.to_owned());
+        self
+    }
+
+    /// Give the commit of `tag` a manifest with these packages.
+    fn manifest(mut self, tag: &str, packages: &[&str]) -> Repo {
+        let entries: Vec<String> = packages
+            .iter()
+            .map(|name| {
+                format!(
+                    r#"{{"url": "https://example.com/{name}", "type": "git", "subDir": null,
+                    "scope": "", "rev": "{}", "name": "{name}",
+                    "manifestFile": "lake-manifest.json", "inputRev": null,
+                    "inherited": false, "configFile": "lakefile.toml"}}"#,
+                    "a".repeat(40)
+                )
+            })
+            .collect();
+        self.manifests.insert(
+            format!("commit-{tag}"),
+            format!(
+                r#"{{"version": "1.1.0", "packagesDir": ".lake/packages",
+                "packages": [{}], "name": "pkg", "lakeDir": ".lake"}}"#,
+                entries.join(", ")
+            ),
+        );
         self
     }
 
@@ -100,6 +127,9 @@ impl Source for Repo {
             panic!("read of the workspace: {at:?}");
         };
         assert_eq!(url, URL);
+        if path.ends_with("lake-manifest.json") {
+            return Ok(self.manifests.get(commit).map(|m| m.clone().into_bytes()));
+        }
         self.reads.push(commit.clone());
         if *path != self.path {
             return Ok(None);
@@ -330,6 +360,150 @@ fn strict_lists_the_nearest_tags() {
             "v1.2.0 needs leanprover/lean4:v4.38.0",
         ]
     );
+    assert_eq!(
+        diagnostic.hints(),
+        [
+            "Run `zan toolchain pin v4.36.0` to change the toolchain of the project, \
+             or give a revision with `--rev`"
+        ]
+    );
+
+    // With no older one, the hint names the nearest newer one.
+    let mut repo = Repo::new()
+        .tag("v1.2.0", &lean("v4.38.0"))
+        .tag("v1.3.0", &lean("v4.39.0"));
+    let err = run(&mut repo, "v4.37.1", ToolchainMatch::Strict).unwrap_err();
+    assert!(
+        err.to_diagnostic().hints()[0].starts_with("Run `zan toolchain pin v4.38.0`"),
+        "{:?}",
+        err.to_diagnostic()
+    );
+
+    // With no toolchain to name, only `--rev` is left.
+    let mut repo = Repo::new().tag("v1.0.0", "");
+    let err = run(&mut repo, "v4.37.1", ToolchainMatch::Strict).unwrap_err();
+    assert_eq!(
+        err.to_diagnostic().hints(),
+        ["Give a revision with `--rev`"]
+    );
+}
+
+#[test]
+fn the_default_takes_a_lower_patch_of_the_same_minor() {
+    let mut repo = Repo::new()
+        .tag("v4.36.0", &lean("v4.36.0"))
+        .tag("v4.37.0-rc1", &lean("v4.37.0-rc1"))
+        .tag("v4.37.0", &lean("v4.37.0"))
+        .tag("v4.38.0-rc1", &lean("v4.38.0-rc1"))
+        .manifest("v4.37.0", &["Qq"])
+        .tip(&lean("v4.38.0-rc1"));
+    let choice = run(&mut repo, "v4.37.1", ToolchainMatch::default()).unwrap();
+    assert_eq!(choice.rev, "v4.37.0");
+    assert_eq!(choice.commit, "commit-v4.37.0");
+    assert_eq!(choice.rule, Rule::SameMinor);
+    assert_eq!(choice.toolchain, Some(tc("v4.37.0")));
+    let notes: Vec<String> = choice.notices.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        notes,
+        [
+            "batteries has no revision for leanprover/lean4:v4.37.1; using v4.37.0, \
+             which was made for v4.37.0",
+            "batteries v4.38.0-rc1 is newer but needs leanprover/lean4:v4.38.0-rc1 \
+             (you have v4.37.1)",
+        ]
+    );
+    // They are notes, not warnings.
+    assert!(choice.notices.iter().all(|n| n.to_diagnostic().is_none()));
+
+    // An exact revision still comes first, and the highest patch is next.
+    let repo = || {
+        Repo::new()
+            .tag("v4.37.0", &lean("v4.37.0"))
+            .tag("v4.37.1", &lean("v4.37.1"))
+            .tag("v1.0.0", &lean("v4.37.2"))
+    };
+    let choice = run(&mut repo(), "v4.37.2", ToolchainMatch::default()).unwrap();
+    assert_eq!(
+        (choice.rev.as_str(), choice.rule),
+        ("v1.0.0", Rule::OtherTag)
+    );
+    let choice = run(&mut repo(), "v4.37.3", ToolchainMatch::default()).unwrap();
+    assert_eq!(
+        (choice.rev.as_str(), choice.rule),
+        ("v1.0.0", Rule::SameMinor)
+    );
+    assert_eq!(choice.toolchain, Some(tc("v4.37.2")));
+}
+
+#[test]
+fn the_release_tag_of_a_lower_patch_need_not_be_a_new_tag() {
+    let mut repo = Repo::new().tag("v4.30.0", &lean("v4.30.0"));
+    for i in 31..60 {
+        let tag = format!("v4.{i}.0");
+        repo = repo.tag(&tag, &lean(&tag));
+    }
+    let choice = run(&mut repo, "v4.30.1", ToolchainMatch::default()).unwrap();
+    assert_eq!(choice.rev, "v4.30.0");
+    // zan reads each commit once: the newest tags and the release tag.
+    assert_eq!(repo.reads.len(), TAGS_TO_CHECK + 1);
+}
+
+#[test]
+fn the_default_takes_a_reservoir_version_or_the_tip_of_a_lower_patch() {
+    let mut repo = Repo::new()
+        .commit("c-old", &lean("v4.37.0"))
+        .tip(&lean("v4.38.0"));
+    let versions = [version("c-old", None, "v4.37.0", "2026-12-01T00:00:00Z")];
+    let choice = select(
+        &batteries(&versions),
+        &tc("v4.37.1"),
+        ToolchainMatch::default(),
+        &mut repo,
+    )
+    .unwrap();
+    assert_eq!(
+        (choice.rev.as_str(), choice.commit.as_str()),
+        ("main", "c-old")
+    );
+    assert_eq!(choice.rule, Rule::SameMinor);
+
+    let mut repo = Repo::new().tip(&lean("v4.37.0"));
+    let choice = run(&mut repo, "v4.37.1", ToolchainMatch::default()).unwrap();
+    assert_eq!(choice.commit, "commit-main");
+    assert_eq!(choice.rule, Rule::SameMinor);
+}
+
+#[test]
+fn the_default_takes_no_other_toolchain() {
+    // Another minor version, a higher patch, a release candidate.
+    let repo = || {
+        Repo::new()
+            .tag("v4.36.0", &lean("v4.36.0"))
+            .tag("v4.37.0-rc1", &lean("v4.37.0-rc1"))
+            .tag("v4.37.2", &lean("v4.37.2"))
+            .tip("leanprover/lean4:nightly-2026-12-01")
+    };
+    for want in ["v4.37.1", "v4.37.0", "v4.37.2-rc1", "nightly-2026-12-02"] {
+        let err = run(&mut repo(), want, ToolchainMatch::default()).unwrap_err();
+        assert_eq!(err.code(), Code::VersionNotFound, "{want}");
+    }
+    // A project with a release candidate, also when a lower patch is there.
+    let mut lower = Repo::new().tag("v4.37.0", &lean("v4.37.0"));
+    let err = run(&mut lower, "v4.37.1-rc1", ToolchainMatch::default()).unwrap_err();
+    assert_eq!(err.code(), Code::VersionNotFound);
+}
+
+#[test]
+fn a_package_that_needs_mathlib_needs_the_exact_toolchain() {
+    let mut repo = Repo::new()
+        .tag("v4.37.0", &lean("v4.37.0"))
+        .manifest("v4.37.0", &["batteries", "mathlib"]);
+    let err = run(&mut repo, "v4.37.1", ToolchainMatch::default()).unwrap_err();
+    assert_eq!(err.code(), Code::VersionNotFound);
+    assert!(
+        err.to_diagnostic().hints()[0].contains("`zan toolchain pin v4.37.0`"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -365,8 +539,22 @@ fn mathlib_lists_the_toolchains_with_tags() {
         mathlib: true,
         ..batteries(&[])
     };
-    let err = select(&wanted, &tc("v4.37.1"), ToolchainMatch::Strict, &mut repo).unwrap_err();
+    // The default does not take v4.37.0: its cache does not fit v4.37.1.
+    let err = select(
+        &wanted,
+        &tc("v4.37.1"),
+        ToolchainMatch::default(),
+        &mut repo,
+    )
+    .unwrap_err();
     assert_eq!(err.code(), Code::NoMathlibTag);
+    assert_eq!(
+        err.to_diagnostic().hints(),
+        [
+            "Run `zan toolchain pin v4.37.0` to change the toolchain of the project, \
+             or give a revision with `--rev`"
+        ]
+    );
     assert_eq!(
         err,
         SelectError::NoMathlibTag {
