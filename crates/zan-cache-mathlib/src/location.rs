@@ -141,7 +141,7 @@ impl Settings {
         let url = |name: &'static str| match get(name) {
             Some(value) if is_remote_http(&value) => Err(Error::Setting {
                 name,
-                value: value.trim().to_owned(),
+                value: zan_http::redact_url(value.trim()),
                 expected: "an https:// URL. zan takes http:// only for this computer \
                     (localhost, 127.0.0.1 or ::1), because .ltar files have no hash that \
                     zan could check",
@@ -396,13 +396,21 @@ mod tests {
         let (s, _) = settings(&[("MATHLIB_CACHE_BASE_URL", "http://127.0.0.2")]);
         assert_eq!(s.base_url, "http://127.0.0.2");
         for name in ["MATHLIB_CACHE_GET_URL", "MATHLIB_CACHE_BASE_URL"] {
-            for url in ["http://mirror.example.org/", " Http://10.0.0.1 "] {
+            for (url, shown) in [
+                ("http://mirror.example.org/", "http://mirror.example.org/"),
+                (" Http://10.0.0.1 ", "http://10.0.0.1/"),
+                (
+                    "http://user:token@mirror.example.org/c?sig=s",
+                    "http://mirror.example.org/c",
+                ),
+            ] {
                 let error =
                     Settings::from_lookup(|n| (n == name).then(|| url.to_owned())).unwrap_err();
                 let text = error.to_string();
                 assert!(text.contains(name), "{text}");
                 assert!(text.contains("https://"), "{text}");
-                assert!(text.contains(url.trim()), "{text}");
+                assert!(text.contains(&format!("`{shown}`")), "{text}");
+                assert!(!text.contains("token") && !text.contains("sig="), "{text}");
             }
         }
     }

@@ -14,7 +14,9 @@
 //! zan uses `http://` only for this computer: `localhost`, `127.0.0.0/8`
 //! and `::1`. Plain HTTP over a network lets anyone on the way change the
 //! data, and some files, such as Mathlib's `.ltar` files, have no hash that
-//! zan could check.
+//! zan could check. A request to this computer never goes through a proxy
+//! (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), and it does not follow a
+//! redirect to another computer.
 
 mod body;
 mod config;
@@ -24,12 +26,12 @@ mod tls;
 
 pub use body::{Body, Progress};
 pub use config::Config;
-pub use error::{Error, ErrorKind};
+pub use error::{Error, ErrorKind, redact_url};
 pub use reqwest::header;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytes::Bytes;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -73,6 +75,8 @@ fn url_is_loopback(url: &Url) -> bool {
 #[derive(Debug)]
 pub struct Client {
     http: reqwest::Client,
+    /// The client for this computer, with no proxy. Made on first use.
+    direct: OnceLock<reqwest::Client>,
     runtime: tokio::runtime::Runtime,
     config: Config,
     global: Arc<Semaphore>,
@@ -93,37 +97,25 @@ impl Client {
             .enable_time()
             .build()
             .map_err(|e| setup(e.into()))?;
-        let allow_http = config.allow_http;
-        let policy = reqwest::redirect::Policy::custom(move |attempt| {
-            let scheme = attempt.url().scheme();
-            // The first URL in the list is the request, not a redirect.
-            if attempt.previous().len() > MAX_REDIRECTS {
-                attempt.error("too many redirects")
-            } else if scheme == "https" || (allow_http && scheme == "http") {
-                attempt.follow()
-            } else {
-                attempt.error("a redirect to a URL that is not HTTPS")
-            }
-        });
-        let builder = reqwest::Client::builder()
-            .user_agent(config.user_agent.clone())
-            .connect_timeout(config.connect_timeout)
-            .read_timeout(config.read_timeout)
-            .redirect(policy)
-            .referer(false)
-            .http2_adaptive_window(true)
-            .pool_max_idle_per_host(config.per_host)
-            .tcp_nodelay(true);
-        let http = tls::configure(builder, &config)?
-            .build()
-            .map_err(|e| setup(e.into()))?;
+        let http = build(&config, false)?;
         Ok(Self {
             http,
+            direct: OnceLock::new(),
             runtime,
             global: Arc::new(Semaphore::new(config.global.max(1))),
             hosts: Mutex::new(HashMap::new()),
             config,
         })
+    }
+
+    /// The client for `url`: the client with no proxy for this computer,
+    /// and the shared one for all others. [`Client::check`] makes the
+    /// client with no proxy before the first request to this computer.
+    pub(crate) fn http_for(&self, url: &Url) -> &reqwest::Client {
+        match self.direct.get() {
+            Some(direct) if url_is_loopback(url) => direct,
+            _ => &self.http,
+        }
     }
 
     /// The settings of this client.
@@ -161,15 +153,21 @@ impl Client {
     /// Parse and check a URL. Give the URL and the text to show for it.
     fn check(&self, url: &str) -> Result<(Url, String), Error> {
         let parsed = Url::parse(url)
-            .map_err(|e| Error::new(ErrorKind::BadUrl, url.to_owned()).with_source(e))?;
+            .map_err(|e| Error::new(ErrorKind::BadUrl, redact_url(url)).with_source(e))?;
         let shown = redact(&parsed);
         if self.config.offline {
             return Err(Error::new(ErrorKind::Offline, shown));
         }
+        let loopback = url_is_loopback(&parsed);
         match parsed.scheme() {
             "https" => {}
-            "http" if self.config.allow_http || url_is_loopback(&parsed) => {}
+            "http" if self.config.allow_http || loopback => {}
             _ => return Err(Error::new(ErrorKind::Insecure, shown)),
+        }
+        if loopback && self.direct.get().is_none() {
+            // Two threads can both get here. Then one of the clients is
+            // dropped, which does no harm.
+            let _ = self.direct.set(build(&self.config, true)?);
         }
         Ok((parsed, shown))
     }
@@ -194,6 +192,44 @@ impl Client {
             .expect("the semaphore is never closed");
         (host, global)
     }
+}
+
+/// Make a reqwest client. With `direct`, the client uses no proxy and
+/// follows redirects only to this computer.
+fn build(config: &Config, direct: bool) -> Result<reqwest::Client, Error> {
+    let setup = |e: Box<dyn std::error::Error + Send + Sync>| {
+        Error::new(ErrorKind::Setup, String::new()).with_source(e)
+    };
+    let allow_http = config.allow_http;
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        let scheme = attempt.url().scheme();
+        // The first URL in the list is the request, not a redirect.
+        if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if direct && !url_is_loopback(attempt.url()) {
+            // This client has no proxy, so it must not leave this computer.
+            attempt.error("a redirect from this computer to another computer")
+        } else if scheme == "https" || (allow_http && scheme == "http") {
+            attempt.follow()
+        } else {
+            attempt.error("a redirect to a URL that is not HTTPS")
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .user_agent(config.user_agent.clone())
+        .connect_timeout(config.connect_timeout)
+        .read_timeout(config.read_timeout)
+        .redirect(policy)
+        .referer(false)
+        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(config.per_host)
+        .tcp_nodelay(true);
+    if direct {
+        builder = builder.no_proxy();
+    }
+    tls::configure(builder, config)?
+        .build()
+        .map_err(|e| setup(e.into()))
 }
 
 /// A request that is not sent yet. [`Client::get`] and [`Client::post`]
