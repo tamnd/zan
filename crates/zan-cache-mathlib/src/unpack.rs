@@ -21,23 +21,38 @@ use crate::error::Error;
 const MAX_BATCH: usize = 256;
 
 /// The magic bytes at the start of each version of the `.ltar` format.
-pub const MAGICS: [&[u8; 4]; 3] = [b"LTAR", b"LTR2", b"LTR3"];
+pub const MAGICS: [&[u8; 4]; 4] = [b"LTAR", b"LTR2", b"LTR3", b"LTR4"];
 
 /// The bytes start with the magic of an `.ltar` file.
 pub fn is_ltar(start: &[u8]) -> bool {
     MAGICS.iter().any(|magic| start.starts_with(*magic))
 }
 
-/// The Lake trace hash in the header of an `.ltar` file: the 8 bytes after
-/// the magic, little endian.
+/// The Lake trace hash in the header of an `.ltar` file.
+///
+/// In `LTAR`, `LTR2` and `LTR3` the 8 bytes after the magic are the hash,
+/// little endian. In `LTR4` one flag byte comes first: 1 means the hash
+/// follows, 0 means the file has no hash (`leantar -s`). Such a file gives
+/// `None`, so zan always unpacks it, and `leantar` then says that it needs
+/// a hash.
 pub fn ltar_dep_hash(path: &Path) -> Option<u64> {
-    let mut header = [0u8; 12];
-    File::open(path).ok()?.read_exact(&mut header).ok()?;
+    let mut header = [0u8; 13];
+    let mut file = File::open(path).ok()?;
+    file.read_exact(&mut header[..12]).ok()?;
     if !is_ltar(&header) {
         return None;
     }
+    let start = if header.starts_with(b"LTR4") {
+        if header[4] != 1 {
+            return None;
+        }
+        file.read_exact(&mut header[12..]).ok()?;
+        5
+    } else {
+        4
+    };
     let mut hash = [0u8; 8];
-    hash.copy_from_slice(&header[4..]);
+    hash.copy_from_slice(&header[start..start + 8]);
     Some(u64::from_le_bytes(hash))
 }
 
@@ -150,10 +165,11 @@ impl Unpacker {
     /// one process with many threads.
     pub(crate) fn pipeline(
         &self,
+        first: Option<Item>,
         items: Receiver<Item>,
         done: &(dyn Fn(usize) + Sync),
     ) -> Result<(), Error> {
-        let items = Mutex::new(items);
+        let items = Mutex::new((first, items));
         let failure = Mutex::new(None);
         thread::scope(|scope| {
             for _ in 0..self.processes.max(1) {
@@ -180,10 +196,15 @@ impl Unpacker {
 }
 
 /// Wait for the next file, and take the files that wait after it, up to
-/// [`MAX_BATCH`]. This gives `None` when the channel is closed and empty.
-fn next_batch(items: &Mutex<Receiver<Item>>) -> Option<Vec<Item>> {
-    let items = lock(items);
-    let first = items.recv().ok()?;
+/// [`MAX_BATCH`]. A file that the caller took from the channel before
+/// comes first. This gives `None` when the channel is closed and empty.
+fn next_batch(items: &Mutex<(Option<Item>, Receiver<Item>)>) -> Option<Vec<Item>> {
+    let mut guard = lock(items);
+    let (taken, items) = &mut *guard;
+    let first = match taken.take() {
+        Some(item) => item,
+        None => items.recv().ok()?,
+    };
     let mut batch = vec![first];
     batch.extend(items.try_iter().take(MAX_BATCH - 1));
     Some(batch)
@@ -211,6 +232,38 @@ mod tests {
         std::fs::write(&path, b"<html>xxxxxxxxx").unwrap();
         assert_eq!(ltar_dep_hash(&path), None);
         assert!(!is_ltar(b"LT"));
+    }
+
+    #[test]
+    fn each_format_version_is_an_ltar_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ltar");
+        for magic in [b"LTAR", b"LTR2", b"LTR3"] {
+            let mut bytes = magic.to_vec();
+            bytes.extend_from_slice(&7u64.to_le_bytes());
+            assert!(is_ltar(&bytes), "{magic:?}");
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(ltar_dep_hash(&path), Some(7), "{magic:?}");
+        }
+        assert!(!is_ltar(b"LTR5\0\0\0\0\0\0\0\0"));
+    }
+
+    #[test]
+    fn version_4_has_a_flag_before_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ltar");
+        let mut bytes = b"LTR4\x01".to_vec();
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        bytes.extend_from_slice(b"./a.trace\0");
+        assert!(is_ltar(&bytes));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(ltar_dep_hash(&path), Some(7));
+        // `leantar -s` writes flag 0 and no hash; the path comes next.
+        std::fs::write(&path, b"LTR4\x00./.lake/build/lib/lean/A.trace\0").unwrap();
+        assert_eq!(ltar_dep_hash(&path), None);
+        // A flag 1 with the hash cut short.
+        std::fs::write(&path, b"LTR4\x01\x07\0\0\0\0\0\0").unwrap();
+        assert_eq!(ltar_dep_hash(&path), None);
     }
 
     #[test]
@@ -295,7 +348,7 @@ mod tests {
         };
         let batches = Mutex::new(Vec::new());
         unpacker
-            .pipeline(send(1000), &|files| lock(&batches).push(files))
+            .pipeline(None, send(1000), &|files| lock(&batches).push(files))
             .unwrap();
         let batches = batches.into_inner().unwrap();
         assert_eq!(batches.iter().sum::<usize>(), 1000);
@@ -336,7 +389,7 @@ mod tests {
         };
         let done = Mutex::new(0);
         let e = unpacker
-            .pipeline(send(600), &|files| *lock(&done) += files)
+            .pipeline(None, send(600), &|files| *lock(&done) += files)
             .unwrap_err();
         assert!(matches!(e, Error::Leantar { .. }), "{e:?}");
         assert_eq!(done.into_inner().unwrap(), 0);

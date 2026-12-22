@@ -4,9 +4,15 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Changed
+
+- `zan cache get` for Mathlib no longer waits for the toolchain install: it clones the packages, computes the hashes and downloads while the install runs, and only the unpack waits. A failed install stops the downloads at once. In a fresh clone, zan clones the packages from its Git store. Lake still clones them for a manifest older than 1.1.0, a path package, `.lake/package-overrides.json` or `LAKE_PKG_URL_MAP`.
+
 ### Fixed
 
 - An error of the resolver no longer says its reason two times. Before, the headline ended with the reason, and a `cause:` line said it again. For example, with `LAKE_SANDBOX=1` the Z0318 error printed "LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile" two times. Now zan adds a `cause:` line only when the headline does not already end with it.
+- Ctrl+C stops `zan cache get` again after zan ran Lake to clone the packages. zan ignores Ctrl+C while Lake runs, so that Lake gets it first, but it did not turn it back on after Lake stopped. So Ctrl+C had no effect on the download after it. When zan was started with Ctrl+C ignored, as with `nohup`, it stays ignored.
+- `zan cache get` for Mathlib now takes `.ltar` files in the version 4 format (magic `LTR4`). Before, it said that such a download was not an `.ltar` file. It reads the hash after the flag byte of this format. A file packed with `leantar -s` has no hash, and `leantar` 0.1.20 and 0.1.21 then stop with "an override hash must be supplied".
 
 ### For zan developers
 
