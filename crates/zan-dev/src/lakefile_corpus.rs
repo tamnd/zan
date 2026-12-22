@@ -26,6 +26,9 @@
 //! With `--edit OUT`, it edits the `[[require]]` entries of each file and
 //! writes the edited files under `OUT`. See the `edit` module.
 //!
+//! With `--lean`, it runs the guarded editor on each `lakefile.lean`. See
+//! the `lean` module.
+//!
 //! The corpus files are data. The command only reads and parses them.
 
 use std::collections::BTreeMap;
@@ -37,11 +40,12 @@ use std::path::{Path, PathBuf};
 use zan_lakefile::{Config, LakeVersion, Lakefile, LakefileError};
 
 mod edit;
+mod lean;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const USAGE: &str =
-    "usage: zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT]";
+    "usage: zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]";
 
 const LAKEFILE: &str = "lakefile.toml";
 
@@ -51,6 +55,7 @@ struct Options {
     lake: Option<LakeVersion>,
     expect: Option<PathBuf>,
     edit: Option<PathBuf>,
+    lean: bool,
 }
 
 fn parse_options(args: &[String]) -> Result<Options> {
@@ -58,6 +63,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
     let mut lake = None;
     let mut expect = None;
     let mut edit = None;
+    let mut lean = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -65,6 +71,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--lake" => lake = Some(lake_of(value()?)?),
             "--expect" => expect = Some(PathBuf::from(value()?)),
             "--edit" => edit = Some(PathBuf::from(value()?)),
+            "--lean" => lean = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option `{other}`\n{USAGE}").into());
             }
@@ -77,6 +84,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         lake,
         expect,
         edit,
+        lean,
     })
 }
 
@@ -90,9 +98,9 @@ fn lake_of(text: &str) -> Result<LakeVersion> {
     Ok(LakeVersion::new(minor))
 }
 
-/// The paths of the lakefiles under a directory, relative to it, with `/`
-/// between the parts, in order. Symbolic links are not followed.
-fn lakefiles(dir: &Path) -> Result<Vec<String>> {
+/// The paths of the files named `file` under a directory, relative to it,
+/// with `/` between the parts, in order. Symbolic links are not followed.
+fn lakefiles(dir: &Path, file: &str) -> Result<Vec<String>> {
     let mut found = Vec::new();
     let mut stack = vec![(dir.to_path_buf(), String::new())];
     while let Some((path, rel)) = stack.pop() {
@@ -109,7 +117,7 @@ fn lakefiles(dir: &Path) -> Result<Vec<String>> {
             };
             if kind.is_dir() {
                 stack.push((entry.path(), inner));
-            } else if kind.is_file() && name == LAKEFILE {
+            } else if kind.is_file() && name == file {
                 found.push(inner);
             }
         }
@@ -161,7 +169,11 @@ impl Summary {
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     let options = parse_options(args)?;
-    let files = lakefiles(&options.dir)?;
+    if options.lean {
+        lean::run(&options, &lakefiles(&options.dir, "lakefile.lean")?);
+        return Ok(());
+    }
+    let files = lakefiles(&options.dir, LAKEFILE)?;
     if let Some(expect) = &options.expect {
         return against_lake(&options, expect, &files);
     }
@@ -232,7 +244,8 @@ fn lake_for(options: &Options, rel: &str) -> Option<LakeVersion> {
     if let Some(lake) = options.lake {
         return Some(lake);
     }
-    let toolchain = rel.strip_suffix(LAKEFILE).unwrap_or("").to_owned() + "lean-toolchain";
+    let dir = rel.rfind('/').map_or("", |i| &rel[..=i]);
+    let toolchain = format!("{dir}lean-toolchain");
     match fs::read_to_string(options.dir.join(toolchain)) {
         Ok(text) => LakeVersion::of_toolchain(&text),
         Err(_) => Some(LakeVersion::NEWEST),
@@ -442,7 +455,7 @@ mod tests {
         fs::create_dir_all(root.join("a/b")).unwrap();
         fs::write(root.join("a/b").join(LAKEFILE), "name = \"x\"\n").unwrap();
         fs::write(root.join("a/lakefile.lean"), "").unwrap();
-        assert_eq!(lakefiles(root).unwrap(), ["a/b/lakefile.toml"]);
+        assert_eq!(lakefiles(root, LAKEFILE).unwrap(), ["a/b/lakefile.toml"]);
         let options =
             parse_options(&["x".to_owned(), "--lake".to_owned(), "24".to_owned()]).unwrap();
         assert_eq!(options.lake, Some(LakeVersion::new(24)));
