@@ -34,6 +34,7 @@ pub struct Store {
     trees: PathBuf,
     tmp: PathBuf,
     dirty: Mutex<BTreeSet<PathBuf>>,
+    sync: bool,
 }
 
 /// An object in the store.
@@ -72,7 +73,28 @@ impl Store {
             tmp: root.join(TMP),
             root,
             dirty: Mutex::new(BTreeSet::new()),
+            sync: true,
         })
+    }
+
+    /// Whether [`Store::adopt`], [`Store::put_tree`] and [`Store::publish`]
+    /// wait until the data is on the disk. The default is `true`.
+    ///
+    /// With `false`, zan does not sync the files, the directories or the
+    /// file system. The hash checks and the order of the renames do not
+    /// change, and readers see the same data, from the page cache. This is
+    /// only for a machine that nobody uses after the job, such as a CI
+    /// runner: after a power loss the store can have damaged files, and
+    /// `zan doctor --deep` finds them.
+    #[must_use]
+    pub fn sync(mut self, sync: bool) -> Self {
+        self.sync = sync;
+        self
+    }
+
+    /// Whether this store syncs. See [`Store::sync`].
+    pub(crate) fn syncs(&self) -> bool {
+        self.sync
     }
 
     /// The root directory.
@@ -364,6 +386,8 @@ impl Store {
         fs::create_dir_all(&self.trees).map_err(Error::io("create directory", &self.trees))?;
         let mut file = AtomicOptions::new()
             .mode(0o444)
+            .sync(self.sync)
+            .sync_dir(self.sync)
             .staging(&self.tmp)
             .create(path)?;
         file.write_all(&tree.encode())
@@ -435,9 +459,10 @@ impl Store {
     ///
     /// zan first makes the names of the new objects and the directories of
     /// the staging tree durable (see `Store::sync_names`), so that after
-    /// the rename the tree and all its objects are on disk. If `dest`
-    /// exists, the result is [`Error::Exists`] and the staging directory is
-    /// deleted. `dest` must be on the same file system as the store.
+    /// the rename the tree and all its objects are on disk (unless the store
+    /// does not sync, see [`Store::sync`]). If `dest` exists, the result is
+    /// [`Error::Exists`] and the staging directory is deleted. `dest` must be
+    /// on the same file system as the store.
     pub fn publish(&self, staging: Staging, dest: &Path) -> Result<(), Error> {
         self.publish_with(staging, dest, None)
     }
@@ -463,14 +488,16 @@ impl Store {
         tree: Option<&Tree>,
     ) -> Result<(), Error> {
         let path = staging.path().to_path_buf();
-        self.sync_names(&path)?;
+        if self.sync {
+            self.sync_names(&path)?;
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
         }
         let lock = match tree {
             Some(tree) => {
                 let lock = self.keep_lock()?;
-                if self.renew(tree, &path)? {
+                if self.renew(tree, &path)? && self.sync {
                     self.flush()?;
                 }
                 lock
@@ -485,7 +512,7 @@ impl Store {
         match renamed {
             Ok(()) => {
                 staging.keep();
-                if let Some(parent) = dest.parent() {
+                if let Some(parent) = dest.parent().filter(|_| self.sync) {
                     zan_fs::sync_dir(parent)?;
                 }
                 Ok(())
