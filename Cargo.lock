@@ -1934,6 +1934,7 @@ dependencies = [
  "tempfile",
  "unicode-normalization",
  "zan-errors",
+ "zan-fs",
  "zan-http",
  "zstd",
 ]

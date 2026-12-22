@@ -222,6 +222,30 @@ pub fn sync_filesystem(path: &Path) -> Result<bool> {
     }
 }
 
+/// Ask Linux to start to write the data of `file` from `offset` to the disk,
+/// and do not wait. `len` 0 means to the end of the file.
+///
+/// By default the kernel starts to write only when much data is waiting,
+/// and then it makes each writer wait for the disk. A call after each file
+/// lets the disk work while zan unpacks the next files. The call is only a
+/// hint: zan ignores its errors, and a later `syncfs` or `fsync` still makes
+/// the data safe. On other systems it does nothing.
+#[allow(unused_variables)]
+pub fn start_write(file: &File, offset: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let (Ok(offset), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
+            return;
+        };
+        // SAFETY: `file` keeps the descriptor open for the whole call.
+        #[allow(unsafe_code, reason = "rustix has no sync_file_range")]
+        unsafe {
+            libc::sync_file_range(file.as_raw_fd(), offset, len, libc::SYNC_FILE_RANGE_WRITE);
+        }
+    }
+}
+
 /// Returns `true` if `name` is the name of a temporary file from this module.
 #[allow(
     clippy::case_sensitive_file_extension_comparisons,

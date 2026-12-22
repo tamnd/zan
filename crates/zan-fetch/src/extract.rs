@@ -245,6 +245,7 @@ fn write_file<R: Read>(
         .map_err(io_error("create file", path))?;
     let mut data = reader.data();
     let mut left = size;
+    let mut started = 0u64;
     while left > 0 {
         let want = usize::try_from(left).map_or(buf.len(), |n| n.min(buf.len()));
         let n = match data.read(&mut buf[..want]) {
@@ -258,6 +259,19 @@ fn write_file<R: Read>(
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(io_error("write", path))?;
         left -= n as u64;
+        if let Mode2::Chunk(step) = start_mode() {
+            let done = size - left;
+            if done - started >= step {
+                zan_fs::start_write(&file, started, done - started);
+                started = done;
+            }
+        }
+    }
+    match start_mode() {
+        Mode2::Off => {}
+        Mode2::Min(min) if size < min => {}
+        Mode2::Chunk(_) => zan_fs::start_write(&file, started, 0),
+        Mode2::Min(_) => zan_fs::start_write(&file, 0, 0),
     }
     file.set_modified(mtime)
         .map_err(io_error("set the time of", path))?;
@@ -335,4 +349,22 @@ fn clamp_time(mtime: i64, min: SystemTime, max: SystemTime) -> SystemTime {
 fn io_error(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
     let path = path.to_path_buf();
     move |source| Error::Io { op, path, source }
+}
+
+// EXPERIMENT ONLY, not for merge: pick the form of `start_write` for an A/B.
+#[derive(Clone, Copy)]
+enum Mode2 {
+    Off,
+    Min(u64),
+    Chunk(u64),
+}
+
+fn start_mode() -> Mode2 {
+    static MODE: std::sync::OnceLock<Mode2> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("ZAN_START_WRITE").as_deref() {
+        Ok("each") => Mode2::Min(0),
+        Ok("big") => Mode2::Min(1 << 20),
+        Ok("chunk") => Mode2::Chunk(8 << 20),
+        _ => Mode2::Off,
+    })
 }
