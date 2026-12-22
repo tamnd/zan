@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -520,6 +521,77 @@ fn a_prune_killed_in_the_trash_leaves_no_entry_for_ever() {
     assert_eq!((pruned.objects, pruned.tmp), (3, 1), "{pruned:?}");
     assert_eq!(names(store.tmp()), Vec::<String>::new());
     assert!(!has(&store, "a") && !has(&store, "lean"));
+}
+
+// Two cleaners, for example a gc and an uninstall, can remove the same
+// trash entry at the same time. Each one must take an entry that the other
+// one removed first as done, also when read-only entries make it clear the
+// flags and try again.
+#[test]
+fn removers_of_one_tree_at_the_same_time_all_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..20 {
+        let root = dir.path().join(format!("trash-{round}"));
+        for d in 0..8 {
+            let sub = root.join(format!("d{d}/e"));
+            fs::create_dir_all(&sub).unwrap();
+            for f in 0..16 {
+                let file = sub.join(format!("f{f}"));
+                fs::write(&file, b"x").unwrap();
+                read_only(&file);
+            }
+            read_only(&sub);
+            read_only(sub.parent().unwrap());
+        }
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            let removers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        zan_store::remove_tree(&root)
+                    })
+                })
+                .collect();
+            for remover in removers {
+                remover.join().unwrap().unwrap();
+            }
+        });
+        assert!(!root.exists(), "round {round}");
+    }
+}
+
+// A real permission error must come back as such. zan makes the entries
+// under the path writable, but never the parent, so the delete fails with
+// "permission denied" and the directory stays. Root may write to a
+// read-only directory, so the test does nothing for root.
+#[cfg(unix)]
+#[test]
+fn remove_tree_gives_back_a_real_permission_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("parent");
+    let tree = parent.join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::write(tree.join("sub/file"), b"x").unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let root = fs::write(parent.join("probe"), b"").is_ok();
+    let result = zan_store::remove_tree(&tree);
+    let mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    if root {
+        return;
+    }
+    let e = result.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    assert!(tree.is_dir());
+    assert_eq!(mode, 0o555);
+}
+
+fn read_only(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).unwrap();
 }
 
 #[test]

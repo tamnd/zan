@@ -1011,7 +1011,9 @@ fn remove_read_only(path: &Path) -> Result<(), Error> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
             make_writable(path).map_err(Error::io("change the permissions of", path))?;
-            fs::remove_file(path).map_err(Error::io("remove", path))
+            missing(fs::remove_file(path))
+                .map(drop)
+                .map_err(Error::io("remove", path))
         }
         Err(e) => Err(Error::io("remove", path)(e)),
     }
@@ -1023,36 +1025,78 @@ fn remove_read_only(path: &Path) -> Result<(), Error> {
 /// If a directory is read-only, zan makes the directories writable and
 /// tries again. On Windows it also clears the read-only flag of the files.
 /// A missing path is not an error.
+///
+/// Another process can remove the same tree at the same time, for example
+/// two prunes that both remove a trash entry. An entry that the other
+/// process removed first is not an error.
+///
+/// If zan may not remove an entry even after it made the entries
+/// writable, for example because the parent of `path` is read-only, the
+/// result is the first "permission denied" error.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let first = if meta.is_dir() {
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    };
-    match first {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            make_writable(path)?;
-            if meta.is_dir() {
-                fs::remove_dir_all(path)
-            } else {
-                fs::remove_file(path)
+    match remove_shared(path, meta.is_dir()) {
+        Err(first) if first.kind() == io::ErrorKind::PermissionDenied => {
+            if make_writable(path).is_err() {
+                return Err(first);
+            }
+            match remove_shared(path, meta.is_dir()) {
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(first),
+                result => result,
             }
         }
+        result => result,
+    }
+}
+
+/// Remove `path` and all under it. Another process can remove the same
+/// entries at the same time. A delete then fails with "not found" for
+/// `path` or for an entry under it. If `path` is gone, the work is done.
+/// On Windows a `path` that the other process deleted but still has open
+/// counts as gone (see [`busy_in_trash`]). Else zan tries again, and each
+/// try removes more. After 100 tries the result is the last error. Other
+/// errors, for example "permission denied", come back at once.
+fn remove_shared(path: &Path, dir: bool) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        let result = if dir {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(path) {
+                Err(gone) if gone.kind() == io::ErrorKind::NotFound || zan_fs::is_busy(&gone) => {
+                    return Ok(());
+                }
+                _ if tries == 100 => return Err(e),
+                _ => tries += 1,
+            },
+            result => return result,
+        }
+    }
+}
+
+/// `None` for an error "not found": another process removed the entry.
+fn missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
 
 /// Make each directory under `path` writable, and on Windows each file too.
-/// Symlinks are not followed.
+/// Symlinks are not followed. An entry that another process removes in the
+/// meantime is skipped.
 fn make_writable(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+    let Some(meta) = missing(fs::symlink_metadata(path))? else {
+        return Ok(());
+    };
     if meta.file_type().is_symlink() {
         return Ok(());
     }
@@ -1066,11 +1110,19 @@ fn make_writable(path: &Path) -> io::Result<()> {
         #[cfg(not(unix))]
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
-        fs::set_permissions(path, permissions)?;
+        if missing(fs::set_permissions(path, permissions))?.is_none() {
+            return Ok(());
+        }
     }
     if meta.is_dir() {
-        for entry in fs::read_dir(path)? {
-            make_writable(&entry?.path())?;
+        let Some(entries) = missing(fs::read_dir(path))? else {
+            return Ok(());
+        };
+        for entry in entries {
+            let Some(entry) = missing(entry)? else {
+                continue;
+            };
+            make_writable(&entry.path())?;
         }
     }
     Ok(())
@@ -1079,6 +1131,13 @@ fn make_writable(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn make_writable_skips_a_removed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        make_writable(&dir.path().join("gone")).unwrap();
+        remove_tree(&dir.path().join("gone")).unwrap();
+    }
 
     #[test]
     fn old_buckets() {
