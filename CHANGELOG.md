@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Fixed
+
+- An error of the resolver no longer says its reason two times. Before, the headline ended with the reason, and a `cause:` line said it again. For example, with `LAKE_SANDBOX=1` the Z0318 error printed "LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile" two times. Now zan adds a `cause:` line only when the headline does not already end with it.
+
 ### For zan developers
 
 - A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners for each Lean version that you give it. Start it with `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. A package with no tag for a version is skipped.
