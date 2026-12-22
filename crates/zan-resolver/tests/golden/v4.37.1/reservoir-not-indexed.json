@@ -1,0 +1,142 @@
+{
+ "args": [],
+ "env": {},
+ "lake": "4.37.1",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.37.1/reservoir/c": {
+   "commits": {
+    "0e0d39f876f561a60202311c433f06f34c200798": {
+     ".gitignore": ".lake\n",
+     "NOTES": "c2\nc3\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.37.1\n"
+    },
+    "839aa9a0ad5e86025cfb1a4405191e831a0818ac": {
+     ".gitignore": ".lake\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.37.1\n"
+    },
+    "99af2bff2e0aa6a23d53556367411a500caec23d": {
+     ".gitignore": ".lake\n",
+     "NOTES": "c2\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.37.1\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/dev",
+     "oid": "99af2bff2e0aa6a23d53556367411a500caec23d",
+     "peeled": null
+    },
+    {
+     "name": "refs/heads/master",
+     "oid": "0e0d39f876f561a60202311c433f06f34c200798",
+     "peeled": null
+    },
+    {
+     "name": "refs/tags/v1",
+     "oid": "839aa9a0ad5e86025cfb1a4405191e831a0818ac",
+     "peeled": null
+    },
+    {
+     "name": "refs/tags/v2",
+     "oid": "99af2bff2e0aa6a23d53556367411a500caec23d",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": {
+  "o/c": {
+   "data": {
+    "fullName": "o/c",
+    "name": "c",
+    "sources": [
+     {
+      "defaultBranch": "dev",
+      "gitUrl": "file:///root/zan-resolver/g/v4.37.1/reservoir/c",
+      "host": "github",
+      "repoUrl": "https://github.com/o/c",
+      "type": "git"
+     }
+    ]
+   }
+  },
+  "o/c/versions": {
+   "data": [
+    {
+     "revision": "99af2bff2e0aa6a23d53556367411a500caec23d",
+     "tag": "v2",
+     "version": "2.0.0"
+    },
+    {
+     "revision": "839aa9a0ad5e86025cfb1a4405191e831a0818ac",
+     "tag": "v1",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "o/d": {
+   "data": {
+    "fullName": "o/d",
+    "name": "d",
+    "sources": [
+     {
+      "defaultBranch": "dev",
+      "gitUrl": "file:///root/zan-resolver/g/v4.37.1/reservoir/c",
+      "host": "github",
+      "repoUrl": "https://github.com/o/c",
+      "type": "git"
+     }
+    ]
+   }
+  },
+  "o/d/versions": {
+   "data": [
+    {
+     "revision": "99af2bff2e0aa6a23d53556367411a500caec23d",
+     "tag": "v2",
+     "version": "2.0.0"
+    },
+    {
+     "revision": "839aa9a0ad5e86025cfb1a4405191e831a0818ac",
+     "tag": "v1",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "o/e": {
+   "data": {
+    "fullName": "o/e",
+    "name": "e-dir",
+    "sources": [
+     {
+      "defaultBranch": "dev",
+      "gitUrl": "file:///root/zan-resolver/g/v4.37.1/reservoir/c",
+      "host": "github",
+      "repoUrl": "https://github.com/o/c",
+      "type": "git"
+     }
+    ]
+   }
+  }
+ },
+ "result": {
+  "clones": {},
+  "exit": 1,
+  "manifest": null,
+  "stderr": "info: root: no previous manifest, creating one from scratch\nerror: o/zz: package not found on Reservoir.\n\n  If the package is on GitHub, you can add a Git source. For example:\n\n    require ...\n      from git \"https://github.com/o/zz\"\n\n  or, if using TOML:\n\n    [[require]]\n    git = \"https://github.com/o/zz\"\n    ...\n\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.37.1\n"
+ },
+ "root": {
+  "clones": {},
+  "files": {
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"zz\"\nscope = \"o\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.37.1\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.37.1/reservoir"
+}

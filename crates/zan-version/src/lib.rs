@@ -2,8 +2,10 @@
 //!
 //! This crate does no I/O. [`LeanRelease`] parses and orders release tags.
 //! [`parse_name`] turns a toolchain name into its canonical form, as elan
-//! does.
+//! does. The [`lake`] module has the versions, ranges and toolchain order of
+//! Lake itself.
 
+pub mod lake;
 mod name;
 mod release;
 

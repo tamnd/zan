@@ -1,0 +1,961 @@
+//! The resolver of `lake update`.
+//!
+//! This is a translation of `Workspace.updateAndMaterializeCore`,
+//! `reuseManifest`, `addDependencyEntries`, `updateAndMaterializeDep`,
+//! `Workspace.resolveDepsCore`, `Workspace.updateToolchain` and
+//! `Workspace.writeManifest` in `src/lake/Lake/Load/Resolve.lean`, of
+//! `Dependency.materialize` and `PackageEntry.materialize` in
+//! `src/lake/Lake/Load/Materialize.lean`, and of `resolveConfigFile` in
+//! `src/lake/Lake/Load/Package.lean`, from Lean 4 (Copyright (c) 2017
+//! Microsoft Corporation, 2022 Mac Malone, Apache-2.0). The comments name
+//! the places where the Lake versions differ.
+
+use std::collections::BTreeMap;
+
+use zan_imports::Name;
+use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
+use zan_version::lake::{StdVer, ToolchainVer};
+
+use crate::error::Error;
+use crate::event::{Candidate, Event};
+use crate::git::{self, Checkout, ExistingClone};
+use crate::path::{extension, join, normalize, strip_dir};
+use crate::source::{ConfigLang, Location, Source, SourceError};
+use crate::{InputVer, Require, RequireSource, UpdateEpoch};
+
+/// The root package of the workspace, as its lakefile gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    /// The `name` of the root package.
+    pub name: Name,
+    /// The lakefile, relative to the workspace, for example
+    /// `lakefile.toml`.
+    pub config_file: String,
+    /// The manifest, relative to the workspace. Lake uses
+    /// `lake-manifest.json`.
+    pub manifest_file: String,
+    /// The `require`s, in the order of the lakefile.
+    pub requires: Vec<Require>,
+    /// The `lakeDir`, `.lake` by default.
+    pub lake_dir: String,
+    /// The `packagesDir`, `.lake/packages` by default.
+    pub packages_dir: String,
+    /// The `fixedToolchain` option.
+    pub fixed_toolchain: bool,
+}
+
+impl Root {
+    /// A root with the default directories and no `require`s.
+    pub fn new(name: Name) -> Root {
+        Root {
+            name,
+            config_file: "lakefile.toml".to_owned(),
+            manifest_file: DEFAULT_MANIFEST_FILE.to_owned(),
+            requires: Vec::new(),
+            lake_dir: zan_manifest::DEFAULT_LAKE_DIR.to_owned(),
+            packages_dir: ".lake/packages".to_owned(),
+            fixed_toolchain: false,
+        }
+    }
+}
+
+/// What `lake update` gets from the command line, the environment and the
+/// disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input {
+    /// The root package.
+    pub root: Root,
+    /// The packages to update. Empty means all.
+    pub to_update: Vec<Name>,
+    /// Update `lean-toolchain` from the dependencies. `--keep-toolchain`
+    /// makes this false.
+    pub update_toolchain: bool,
+    /// `LAKE_PKG_URL_MAP`: the URL to use for a package.
+    pub url_map: BTreeMap<Name, String>,
+    /// The Git clones that are already in the packages directory, by
+    /// directory relative to the workspace. Only Lake before Lean v4.35
+    /// looks at them.
+    pub clones: BTreeMap<String, ExistingClone>,
+}
+
+/// A change to the disk that `lake update` makes, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Rename the packages directory.
+    MovePackagesDir {
+        /// The old directory.
+        from: String,
+        /// The new directory.
+        to: String,
+    },
+    /// Check out a commit in a clone. The clone is made if it is not
+    /// there.
+    Checkout {
+        /// The directory of the clone.
+        dir: String,
+        /// The remote.
+        url: String,
+        /// The commit.
+        commit: String,
+    },
+    /// Copy a directory, after the removal of the target.
+    Copy {
+        /// The directory to copy.
+        from: String,
+        /// The new directory.
+        to: String,
+    },
+}
+
+/// The result of a resolution that ran to the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolution {
+    /// The new manifest.
+    pub manifest: Manifest,
+    /// The text of the new manifest, as Lake writes it.
+    pub text: String,
+    /// The changes to the disk.
+    pub steps: Vec<Step>,
+}
+
+/// How `lake update` ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Lake writes the manifest.
+    Done(Resolution),
+    /// Lake writes the new toolchain to `lean-toolchain` (with no line
+    /// feed), does not write the manifest, and must run again with the new
+    /// toolchain. Lake exits with code 4 when it cannot restart itself.
+    Restart {
+        /// The new toolchain.
+        toolchain: ToolchainVer,
+        /// The changes to the disk before the stop.
+        steps: Vec<Step>,
+    },
+}
+
+/// Choose the dependencies of a workspace as `lake update` of the given
+/// epoch does.
+///
+/// The resolver reads everything through `source` and pushes its messages
+/// to `events`, also when it fails.
+///
+/// # Errors
+///
+/// The errors are the errors of Lake. After an error, Lake does not write
+/// the manifest.
+pub fn resolve(
+    input: &Input,
+    epoch: UpdateEpoch,
+    source: &mut dyn Source,
+    events: &mut Vec<Event>,
+) -> Result<Outcome, Error> {
+    let root = Package {
+        name: input.root.name.clone(),
+        rel_dir: ".".to_owned(),
+        config_file: input.root.config_file.clone(),
+        manifest_file: input.root.manifest_file.clone(),
+        requires: input.root.requires.clone(),
+    };
+    let mut resolver = Resolver {
+        input,
+        epoch,
+        source,
+        events,
+        pkgs_dir: input.root.packages_dir.clone(),
+        locked: BTreeMap::new(),
+        packages: vec![root],
+        mounts: Vec::new(),
+        clones: input.clones.clone(),
+        steps: Vec::new(),
+    };
+    for (dir, clone) in &input.clones {
+        if let Some(commit) = &clone.commit {
+            resolver.mount(
+                dir,
+                Location::Git {
+                    url: clone.url.clone(),
+                    commit: commit.clone(),
+                    path: ".".to_owned(),
+                },
+            );
+        }
+    }
+    resolver.run()
+}
+
+/// A package of the workspace.
+#[derive(Debug, Clone)]
+struct Package {
+    name: Name,
+    rel_dir: String,
+    config_file: String,
+    manifest_file: String,
+    requires: Vec<Require>,
+}
+
+/// A dependency with its directory and entry (`MaterializedDep`).
+#[derive(Debug, Clone)]
+struct Materialized {
+    rel_pkg_dir: String,
+    entry: PackageEntry,
+    fixed_toolchain: bool,
+}
+
+impl Materialized {
+    fn pretty_name(&self) -> String {
+        self.entry.name.to_string_unescaped()
+    }
+
+    /// The real directory of the package.
+    fn pkg_dir(&self) -> String {
+        normalize(&self.rel_pkg_dir)
+    }
+
+    fn manifest_file(&self) -> String {
+        let rel = self
+            .entry
+            .manifest_file
+            .as_deref()
+            .unwrap_or(DEFAULT_MANIFEST_FILE);
+        join(&self.pkg_dir(), rel)
+    }
+}
+
+/// A Git dependency to check out.
+struct GitDep {
+    /// The name for messages.
+    name: String,
+    /// The directory of the clone.
+    dir: String,
+    /// The URL of the `require` or of Reservoir.
+    url: String,
+    input_rev: Option<String>,
+    sub_dir: Option<String>,
+}
+
+/// A manifest file, as `Manifest.load` reads it.
+enum Loaded {
+    Missing,
+    Bad(String),
+    Ok(Manifest),
+}
+
+struct Resolver<'a> {
+    input: &'a Input,
+    epoch: UpdateEpoch,
+    source: &'a mut dyn Source,
+    events: &'a mut Vec<Event>,
+    pkgs_dir: String,
+    /// The entries of the update (`UpdateT` state).
+    locked: BTreeMap<Name, PackageEntry>,
+    /// The packages of the workspace. The root is first.
+    packages: Vec<Package>,
+    /// The directories that hold a checkout or a copy, with what is in
+    /// them. Each directory is normal.
+    mounts: Vec<(String, Location)>,
+    clones: BTreeMap<String, ExistingClone>,
+    steps: Vec<Step>,
+}
+
+impl Resolver<'_> {
+    fn run(&mut self) -> Result<Outcome, Error> {
+        self.reuse_manifest()?;
+        if self.epoch.root_first() || self.input.update_toolchain {
+            // Lake from Lean v4.37 always does this. Older Lake does it
+            // only when it updates the toolchain.
+            let requires = self.input.root.requires.clone();
+            let mut deps = Vec::with_capacity(requires.len());
+            for dep in requires.iter().rev() {
+                deps.push(self.update_and_materialize(0, dep)?);
+            }
+            if self.input.update_toolchain
+                && let Some(toolchain) = self.update_toolchain(&deps)?
+            {
+                return Ok(Outcome::Restart {
+                    toolchain,
+                    steps: std::mem::take(&mut self.steps),
+                });
+            }
+            let start = self.packages.len();
+            for dep in deps {
+                self.add_dependency_entries(&dep);
+                self.add_package(&dep)?;
+            }
+            if start != self.packages.len() {
+                self.resolve_deps(start)?;
+            }
+        } else {
+            // Lake before Lean v4.37 with `--keep-toolchain`: the root is
+            // one more package, so its `require`s do not beat the entries
+            // of the manifests that come before them.
+            self.resolve_deps(0)?;
+        }
+        Ok(Outcome::Done(self.write_manifest()))
+    }
+
+    /// `Workspace.resolveDepsCore`: for each package from `start` on, the
+    /// `require`s from the last to the first.
+    fn resolve_deps(&mut self, start: usize) -> Result<(), Error> {
+        let mut i = start;
+        while i < self.packages.len() {
+            let requires = self.packages[i].requires.clone();
+            for dep in requires.iter().rev() {
+                if self.packages.iter().any(|p| p.name == dep.name) {
+                    continue;
+                }
+                let m = self.update_and_materialize(i, dep)?;
+                self.add_dependency_entries(&m);
+                self.add_package(&m)?;
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// `reuseManifest`.
+    fn reuse_manifest(&mut self) -> Result<(), Error> {
+        let root = self.input.root.name.to_string_unescaped();
+        let file = self.input.root.manifest_file.clone();
+        match self.load_manifest(&file) {
+            Loaded::Ok(manifest) => {
+                self.validate_names(&manifest.packages)?;
+                let to_update = &self.input.to_update;
+                if !to_update.is_empty() {
+                    for entry in manifest.packages {
+                        if !entry.inherited && !to_update.contains(&entry.name) {
+                            self.locked.insert(entry.name.clone(), entry);
+                        }
+                    }
+                }
+                if let Some(old) = manifest.packages_dir
+                    && old != self.pkgs_dir
+                    && self.dir_exists(&old)?
+                {
+                    let new = self.pkgs_dir.clone();
+                    self.events.push(Event::PackagesDirChanged {
+                        old: old.clone(),
+                        new: new.clone(),
+                    });
+                    self.move_dir(&old, &new);
+                }
+            }
+            Loaded::Missing => {
+                self.validate_names(&[])?;
+                self.events.push(Event::NoPreviousManifest { root });
+            }
+            Loaded::Bad(reason) => {
+                if !self.input.to_update.is_empty() {
+                    return Err(Error::ManifestUnreadable { file, reason });
+                }
+                self.events
+                    .push(Event::IgnoredManifest { root, file, reason });
+            }
+        }
+        Ok(())
+    }
+
+    /// The names of `lake update NAME...` must be known, from Lean v4.34.
+    fn validate_names(&self, entries: &[PackageEntry]) -> Result<(), Error> {
+        if !self.epoch.checks_names() {
+            return Ok(());
+        }
+        let root = &self.input.root;
+        for name in &self.input.to_update {
+            let known = root.requires.iter().any(|r| &r.name == name)
+                || entries.iter().any(|e| &e.name == name);
+            if !known {
+                return Err(Error::UnknownPackage {
+                    name: name.to_string_unescaped(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `updateAndMaterializeDep`: the locked entry if there is one, else
+    /// the `require`, whose entry is then locked.
+    fn update_and_materialize(
+        &mut self,
+        parent: usize,
+        dep: &Require,
+    ) -> Result<Materialized, Error> {
+        if let Some(entry) = self.locked.get(&dep.name).cloned() {
+            return self.materialize_entry(entry);
+        }
+        let inherited = parent != 0;
+        // `pkg.relDir / "."` is `pkg.relDir`, as Lake joins paths with
+        // `joinRelative`.
+        let parent_dir = self.packages[parent].rel_dir.clone();
+        let m = self.materialize_require(dep, inherited, &parent_dir)?;
+        self.locked.insert(m.entry.name.clone(), m.entry.clone());
+        Ok(m)
+    }
+
+    /// `Dependency.materialize`.
+    fn materialize_require(
+        &mut self,
+        dep: &Require,
+        inherited: bool,
+        parent_dir: &str,
+    ) -> Result<Materialized, Error> {
+        let pretty = dep.pretty_name();
+        let entry = |source| PackageEntry {
+            name: dep.name.clone(),
+            scope: dep.scope.clone(),
+            inherited,
+            config_file: DEFAULT_CONFIG_FILE.to_owned(),
+            manifest_file: None,
+            source,
+        };
+        match &dep.source {
+            Some(RequireSource::Path { dir, copy }) => {
+                let copy = *copy && self.epoch.copies_paths();
+                let rel_src = join(parent_dir, dir);
+                let rel_path = if copy {
+                    let dst = join(&self.pkgs_dir, &pretty);
+                    self.copy(&rel_src, &dst)?;
+                    dst
+                } else {
+                    rel_src.clone()
+                };
+                let source = zan_manifest::Source::Path { dir: rel_src, copy };
+                self.make_dep(&pretty, rel_path, entry(source))
+            }
+            Some(RequireSource::Git { url, rev, sub_dir }) => {
+                let git = GitDep {
+                    name: pretty.clone(),
+                    dir: join(&self.pkgs_dir, &pretty),
+                    url: url.clone(),
+                    input_rev: rev.clone(),
+                    sub_dir: sub_dir.clone(),
+                };
+                self.materialize_git(git, entry)
+            }
+            None => self.materialize_reservoir(dep, entry),
+        }
+    }
+
+    /// A `require` with no source: the package comes from Reservoir.
+    fn materialize_reservoir(
+        &mut self,
+        dep: &Require,
+        entry: impl FnOnce(zan_manifest::Source) -> PackageEntry,
+    ) -> Result<Materialized, Error> {
+        let pretty = dep.pretty_name();
+        let full_name = dep.full_name();
+        if dep.scope.is_empty() {
+            return Err(Error::MissingSource { name: pretty });
+        }
+        let pkg = match self.source.reservoir_package(&dep.scope, &pretty) {
+            Ok(Some(pkg)) => pkg,
+            Ok(None) => {
+                return Err(Error::NotIndexed {
+                    scope: dep.scope.clone(),
+                    name: pretty,
+                    version: dep.version.clone(),
+                });
+            }
+            Err(cause) => return Err(Error::ReservoirFailed { full_name, cause }),
+        };
+        let Some(source) = pkg.git else {
+            return Err(Error::NoGitSource {
+                full_name: pkg.full_name,
+            });
+        };
+        let input_rev = match &dep.version {
+            InputVer::None => source.default_branch,
+            InputVer::Git(rev) => Some(rev.clone()),
+            InputVer::Ver(range) => {
+                let versions = self
+                    .source
+                    .reservoir_versions(&dep.scope, &pretty)
+                    .map_err(|cause| Error::VersionsFailed {
+                        full_name: full_name.clone(),
+                        cause,
+                    })?;
+                let mut parsed = Vec::with_capacity(versions.len());
+                for v in versions {
+                    let ver = StdVer::parse(&v.version).map_err(|e| Error::VersionsFailed {
+                        full_name: full_name.clone(),
+                        cause: SourceError::new(
+                            zan_errors::Code::RequestFailed,
+                            format!("bad version `{}`: {e}", v.version),
+                        ),
+                    })?;
+                    parsed.push((ver, v.revision));
+                }
+                let Some((ver, revision)) = parsed.into_iter().find(|(ver, _)| range.test(ver))
+                else {
+                    return Err(Error::VersionNotFound {
+                        full_name,
+                        range: range.to_string(),
+                    });
+                };
+                self.events.push(Event::UsingVersion {
+                    full_name,
+                    version: ver.to_string(),
+                    revision: revision.clone(),
+                });
+                Some(revision)
+            }
+        };
+        // The directory has the name that Reservoir gives, but the entry
+        // has the name of the `require`.
+        let git = GitDep {
+            dir: join(&self.pkgs_dir, &pkg.name),
+            name: pkg.full_name,
+            url: source.url,
+            input_rev,
+            sub_dir: source.sub_dir,
+        };
+        self.materialize_git(git, entry)
+    }
+
+    /// `materializeGit` of `Dependency.materialize`. The URL of
+    /// `LAKE_PKG_URL_MAP` goes into the entry.
+    fn materialize_git(
+        &mut self,
+        git: GitDep,
+        entry: impl FnOnce(zan_manifest::Source) -> PackageEntry,
+    ) -> Result<Materialized, Error> {
+        let mut entry = entry(zan_manifest::Source::Path {
+            dir: String::new(),
+            copy: false,
+        });
+        let url = self
+            .input
+            .url_map
+            .get(&entry.name)
+            .cloned()
+            .unwrap_or(git.url);
+        let commit = self.checkout(&git.name, &git.dir, &url, git.input_rev.as_deref())?;
+        let rel_pkg_dir = match &git.sub_dir {
+            Some(sub) => join(&git.dir, sub),
+            None => git.dir,
+        };
+        entry.source = zan_manifest::Source::Git {
+            url,
+            rev: commit,
+            input_rev: git.input_rev,
+            sub_dir: git.sub_dir,
+        };
+        self.make_dep(&git.name, rel_pkg_dir, entry)
+    }
+
+    /// `mkDep` of `Dependency.materialize`.
+    fn make_dep(
+        &mut self,
+        name: &str,
+        rel_pkg_dir: String,
+        entry: PackageEntry,
+    ) -> Result<Materialized, Error> {
+        let pkg_dir = normalize(&rel_pkg_dir);
+        if !self.dir_exists(&pkg_dir)? {
+            return Err(Error::PackageDirNotFound {
+                name: name.to_owned(),
+                dir: rel_pkg_dir,
+            });
+        }
+        let fixed_toolchain = match self.load_manifest(&join(&pkg_dir, DEFAULT_MANIFEST_FILE)) {
+            Loaded::Ok(m) => m.fixed_toolchain,
+            _ => false,
+        };
+        Ok(Materialized {
+            rel_pkg_dir,
+            entry,
+            fixed_toolchain,
+        })
+    }
+
+    /// `PackageEntry.materialize`. The entry does not change. The URL of
+    /// `LAKE_PKG_URL_MAP` is only used to fetch.
+    fn materialize_entry(&mut self, entry: PackageEntry) -> Result<Materialized, Error> {
+        let pretty = entry.name.to_string_unescaped();
+        let rel_pkg_dir = match &entry.source {
+            zan_manifest::Source::Path { dir, copy } => {
+                if *copy && self.epoch.copies_paths() {
+                    let dst = join(&self.pkgs_dir, &pretty);
+                    if !self.dir_exists(&normalize(&dst))? {
+                        self.copy(dir, &dst)?;
+                    }
+                    dst
+                } else {
+                    dir.clone()
+                }
+            }
+            zan_manifest::Source::Git {
+                url, rev, sub_dir, ..
+            } => {
+                let git_dir = join(&self.pkgs_dir, &pretty);
+                let url = self.input.url_map.get(&entry.name).unwrap_or(url).clone();
+                self.checkout(&pretty, &git_dir, &url, Some(rev))?;
+                match sub_dir {
+                    Some(sub) => join(&git_dir, sub),
+                    None => git_dir,
+                }
+            }
+        };
+        let pkg_dir = normalize(&rel_pkg_dir);
+        if !self.dir_exists(&pkg_dir)? {
+            return Err(Error::PackageDirNotFound {
+                name: pretty,
+                dir: rel_pkg_dir,
+            });
+        }
+        let fixed_toolchain = match &entry.manifest_file {
+            Some(file) => match self.load_manifest(&join(&pkg_dir, file)) {
+                Loaded::Ok(m) => m.fixed_toolchain,
+                _ => false,
+            },
+            None => false,
+        };
+        Ok(Materialized {
+            rel_pkg_dir,
+            entry,
+            fixed_toolchain,
+        })
+    }
+
+    /// Check out a revision in a clone and give the commit.
+    fn checkout(
+        &mut self,
+        name: &str,
+        git_dir: &str,
+        url: &str,
+        rev: Option<&str>,
+    ) -> Result<String, Error> {
+        let dir = normalize(git_dir);
+        let c = Checkout {
+            name,
+            dir: &dir,
+            url,
+            rev,
+        };
+        let commit = if self.epoch.fetches_revisions() {
+            git::fetch_revision(self.source, &c)?
+        } else {
+            git::clone_revision(self.source, &c, &mut self.clones)?
+        };
+        self.mount(
+            &dir,
+            Location::Git {
+                url: url.to_owned(),
+                commit: commit.clone(),
+                path: ".".to_owned(),
+            },
+        );
+        self.steps.push(Step::Checkout {
+            dir,
+            url: url.to_owned(),
+            commit: commit.clone(),
+        });
+        Ok(commit)
+    }
+
+    /// `copyDirAll`, after the removal of the target.
+    fn copy(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        let src = normalize(from);
+        if !self.dir_exists(&src)? {
+            return Err(Error::NoSuchFile {
+                file: from.to_owned(),
+            });
+        }
+        let location = self.locate(&src);
+        let dst = normalize(to);
+        self.mount(&dst, location);
+        self.steps.push(Step::Copy { from: src, to: dst });
+        Ok(())
+    }
+
+    /// `addDependencyEntries`: lock the entries of the manifest of a
+    /// dependency that are not locked yet.
+    fn add_dependency_entries(&mut self, dep: &Materialized) {
+        let file = dep.manifest_file();
+        match self.load_manifest(&file) {
+            Loaded::Ok(manifest) => {
+                for mut entry in manifest.packages {
+                    if self.locked.contains_key(&entry.name) {
+                        continue;
+                    }
+                    entry.inherited = true;
+                    // `PackageEntry.inDirectory` matches only `copy =
+                    // false`: an entry with `copy = true` keeps its
+                    // directory, relative to the other workspace.
+                    if let zan_manifest::Source::Path { dir, copy: false } = &mut entry.source {
+                        *dir = join(&dep.rel_pkg_dir, dir);
+                    }
+                    self.locked.insert(entry.name.clone(), entry);
+                }
+            }
+            Loaded::Missing => self.events.push(Event::MissingManifest {
+                package: dep.pretty_name(),
+                file,
+            }),
+            Loaded::Bad(reason) => self.events.push(Event::BadManifest {
+                package: dep.pretty_name(),
+                file,
+                reason,
+            }),
+        }
+    }
+
+    /// `Workspace.addDepPackage'`: find the lakefile of the dependency
+    /// and read its `require`s.
+    fn add_package(&mut self, dep: &Materialized) -> Result<(), Error> {
+        let name = dep.pretty_name();
+        let pkg_dir = dep.pkg_dir();
+        let rel_config = dep.entry.config_file.clone();
+        let (config_file, lang) = if let Some(ext) = extension(&rel_config) {
+            let file = join(&pkg_dir, &rel_config);
+            if !self.exists(&file)? {
+                return Err(Error::ConfigNotFound { name, file });
+            }
+            let lang = match ext {
+                "lean" => ConfigLang::Lean,
+                "toml" => ConfigLang::Toml,
+                _ => return Err(Error::ConfigExtension { name, file }),
+            };
+            (rel_config, lang)
+        } else {
+            let lean = format!("{rel_config}.lean");
+            let toml = format!("{rel_config}.toml");
+            let lean_file = join(&pkg_dir, &lean);
+            let toml_file = join(&pkg_dir, &toml);
+            if self.exists(&lean_file)? {
+                if self.exists(&toml_file)? {
+                    self.events.push(Event::BothConfigs {
+                        package: name.clone(),
+                        lean: lean.clone(),
+                        toml,
+                    });
+                }
+                (lean, ConfigLang::Lean)
+            } else if self.exists(&toml_file)? {
+                (toml, ConfigLang::Toml)
+            } else {
+                return Err(Error::NoConfig {
+                    name,
+                    lean: lean_file,
+                    toml: toml_file,
+                });
+            }
+        };
+        let file = join(&pkg_dir, &config_file);
+        let location = self.locate(&normalize(&file));
+        let requires = self
+            .source
+            .requires(&location, lang)
+            .map_err(|cause| Error::Config { name, file, cause })?;
+        self.packages.push(Package {
+            name: dep.entry.name.clone(),
+            rel_dir: dep.rel_pkg_dir.clone(),
+            config_file,
+            manifest_file: dep
+                .entry
+                .manifest_file
+                .clone()
+                .unwrap_or_else(|| DEFAULT_MANIFEST_FILE.to_owned()),
+            requires,
+        });
+        Ok(())
+    }
+
+    /// `Workspace.updateToolchain`. Gives the new toolchain, if Lake
+    /// writes one.
+    fn update_toolchain(&mut self, deps: &[Materialized]) -> Result<Option<ToolchainVer>, Error> {
+        let root_tc = self.read_toolchain(".")?;
+        let mut src = self.input.root.name.clone();
+        let mut tc = root_tc.clone();
+        let mut fixed = self.input.root.fixed_toolchain;
+        let mut clashes = Vec::new();
+        for dep in deps {
+            let Some(dep_tc) = self.read_toolchain(&dep.pkg_dir())? else {
+                continue;
+            };
+            let clash = Candidate {
+                toolchain: dep_tc.clone(),
+                source: dep.entry.name.clone(),
+                fixed: dep.fixed_toolchain,
+            };
+            let replace = match &tc {
+                None => true,
+                Some(current) if dep.fixed_toolchain => {
+                    if fixed {
+                        if *current != dep_tc {
+                            clashes.push(clash);
+                        }
+                        false
+                    } else if current.le(&dep_tc) {
+                        true
+                    } else {
+                        clashes.push(clash);
+                        false
+                    }
+                }
+                Some(current) => {
+                    if dep_tc.le(current) {
+                        false
+                    } else if !fixed && current.lt(&dep_tc) {
+                        true
+                    } else {
+                        clashes.push(clash);
+                        false
+                    }
+                }
+            };
+            if replace {
+                src = dep.entry.name.clone();
+                tc = Some(dep_tc);
+                fixed = dep.fixed_toolchain;
+            }
+        }
+        if !clashes.is_empty() {
+            let mut candidates = Vec::with_capacity(clashes.len() + 1);
+            if let Some(toolchain) = tc {
+                candidates.push(Candidate {
+                    toolchain,
+                    source: src,
+                    fixed,
+                });
+            }
+            candidates.extend(clashes);
+            self.events.push(Event::ToolchainClash { candidates });
+            return Ok(None);
+        }
+        let Some(tc) = tc else {
+            self.events.push(Event::ToolchainNoInfo);
+            return Ok(None);
+        };
+        if root_tc.as_ref() == Some(&tc) {
+            self.events.push(Event::ToolchainUpToDate);
+            return Ok(None);
+        }
+        self.events.push(Event::ToolchainUpdate {
+            toolchain: tc.clone(),
+        });
+        Ok(Some(tc))
+    }
+
+    /// `ToolchainVer.ofDir?`.
+    fn read_toolchain(&mut self, dir: &str) -> Result<Option<ToolchainVer>, Error> {
+        let file = join(dir, "lean-toolchain");
+        let bytes = self.read(&file)?;
+        Ok(bytes.map(|b| ToolchainVer::from_file(&String::from_utf8_lossy(&b))))
+    }
+
+    /// `Workspace.writeManifest`.
+    fn write_manifest(&mut self) -> Resolution {
+        let mut packages = Vec::new();
+        for pkg in &self.packages {
+            if let Some(entry) = self.locked.get(&pkg.name) {
+                let mut entry = entry.clone();
+                entry.manifest_file = Some(pkg.manifest_file.clone());
+                entry.config_file.clone_from(&pkg.config_file);
+                packages.push(entry);
+            }
+        }
+        let root = &self.input.root;
+        let format = self.epoch.format();
+        let manifest = Manifest {
+            version: format.version(),
+            name: root.name.clone(),
+            lake_dir: root.lake_dir.clone(),
+            packages_dir: Some(root.packages_dir.clone()),
+            fixed_toolchain: root.fixed_toolchain,
+            packages,
+        };
+        let text = manifest.to_text(format);
+        Resolution {
+            manifest,
+            text,
+            steps: std::mem::take(&mut self.steps),
+        }
+    }
+
+    /// `Manifest.load`.
+    fn load_manifest(&mut self, file: &str) -> Loaded {
+        match self.source.read(&self.locate(&normalize(file))) {
+            Ok(None) => Loaded::Missing,
+            Ok(Some(bytes)) if bytes.is_empty() && self.epoch.empty_manifest_is_missing() => {
+                Loaded::Missing
+            }
+            Ok(Some(bytes)) => match zan_manifest::parse(&bytes) {
+                Ok(manifest) => Loaded::Ok(manifest),
+                Err(e) => Loaded::Bad(e.to_string()),
+            },
+            Err(e) => Loaded::Bad(e.message),
+        }
+    }
+
+    /// The location of a workspace path, through the checkouts and the
+    /// copies. `path` is normal.
+    fn locate(&self, path: &str) -> Location {
+        let mut best: Option<(usize, &Location, &str)> = None;
+        for (dir, location) in &self.mounts {
+            if let Some(rest) = strip_dir(path, dir)
+                && best.is_none_or(|(len, _, _)| dir.len() > len)
+            {
+                best = Some((dir.len(), location, rest));
+            }
+        }
+        match best {
+            Some((_, location, rest)) => location.child(rest),
+            None => Location::Workspace(path.to_owned()),
+        }
+    }
+
+    /// Put `location` at `dir`, in place of what was there.
+    fn mount(&mut self, dir: &str, location: Location) {
+        let dir = normalize(dir);
+        self.mounts.retain(|(d, _)| strip_dir(d, &dir).is_none());
+        self.mounts.push((dir, location));
+    }
+
+    /// Rename the packages directory.
+    fn move_dir(&mut self, old: &str, new: &str) {
+        let (old, new) = (normalize(old), normalize(new));
+        let rebase = |path: &str| strip_dir(path, &old).map(|rest| normalize(&join(&new, rest)));
+        for (dir, _) in &mut self.mounts {
+            if let Some(moved) = rebase(dir) {
+                *dir = moved;
+            }
+        }
+        self.clones = std::mem::take(&mut self.clones)
+            .into_iter()
+            .map(|(dir, clone)| (rebase(&dir).unwrap_or(dir), clone))
+            .collect();
+        self.steps
+            .push(Step::MovePackagesDir { from: old, to: new });
+    }
+
+    fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, Error> {
+        let path = normalize(path);
+        let location = self.locate(&path);
+        self.source
+            .read(&location)
+            .map_err(|cause| Error::Read { file: path, cause })
+    }
+
+    fn exists(&mut self, path: &str) -> Result<bool, Error> {
+        let path = normalize(path);
+        let location = self.locate(&path);
+        self.source
+            .exists(&location)
+            .map_err(|cause| Error::Read { file: path, cause })
+    }
+
+    /// Whether a directory exists, also when it only holds checkouts or
+    /// copies.
+    fn dir_exists(&mut self, path: &str) -> Result<bool, Error> {
+        let path = normalize(path);
+        if self
+            .mounts
+            .iter()
+            .any(|(dir, _)| strip_dir(dir, &path).is_some())
+        {
+            return Ok(true);
+        }
+        self.exists(&path)
+    }
+}

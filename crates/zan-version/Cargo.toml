@@ -1,6 +1,6 @@
 [package]
 name = "zan-version"
-description = "Lean release ordering and the elan toolchain name grammar."
+description = "Lean release ordering, the elan toolchain name grammar and the version ranges of Lake."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
