@@ -120,6 +120,103 @@ fn a_second_put_makes_an_object_young_again() {
 }
 
 #[test]
+fn a_store_without_the_prune_lock_works() {
+    let (_dir, store) = store();
+    let root = store.root().to_path_buf();
+    let prune_lock = root.join(".prune.lock");
+    tree_of(&store, &["old"]);
+    // A store of zan 0.0.3 has no prune lock, and an open does not add it.
+    fs::remove_file(&prune_lock).unwrap();
+    let store = Store::open(&root).unwrap();
+    assert!(!prune_lock.exists());
+
+    // The first reuse makes the file.
+    tree_of(&store, &["old"]);
+    assert!(prune_lock.is_file());
+
+    // So does the first prune.
+    fs::remove_file(&prune_lock).unwrap();
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (1, 1), "{pruned:?}");
+    assert!(prune_lock.is_file());
+
+    // Clean keeps it.
+    tree_of(&store, &["new"]);
+    store.clean(&lock).unwrap();
+    assert!(prune_lock.is_file());
+    assert!(!has(&store, "new"));
+}
+
+/// Set the creation time of a file. Prune reads it on Windows.
+#[cfg(windows)]
+fn set_created(path: &Path, time: SystemTime) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(path)
+        .unwrap();
+    file.set_times(fs::FileTimes::new().set_created(time))
+        .unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_reused_object_stays_on_windows() {
+    let (_dir, store) = store();
+    let old = SystemTime::now() - Duration::from_hours(2);
+    let tree = tree_of(&store, &["reused"]);
+    let object = store.object_path(&ObjectId::of(b"reused"), false);
+    let tree_path = store.tree_path(&tree);
+    set_created(&object, old);
+    set_created(&tree_path, old);
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = PruneOptions::new(Vec::new());
+    options.dry_run = true;
+    let plan = store.prune(&lock, &options).unwrap();
+    assert_eq!((plan.objects, plan.trees), (1, 1), "{plan:?}");
+
+    // A reuse sets a new creation time, so the prune keeps both.
+    tree_of(&store, &["reused"]);
+    options.dry_run = false;
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (0, 0), "{pruned:?}");
+    assert!(has(&store, "reused") && store.has_tree(&tree));
+
+    // The prune deletes the old object. NTFS can give the new copy the
+    // creation time of the deleted file, and zan sets a new one.
+    set_created(&object, old);
+    set_created(&tree_path, old);
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (1, 1), "{pruned:?}");
+    tree_of(&store, &["reused"]);
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (0, 0), "{pruned:?}");
+    assert!(has(&store, "reused") && store.has_tree(&tree));
+}
+
+#[cfg(windows)]
+#[test]
+fn an_adopted_link_makes_an_object_young_on_windows() {
+    let (_dir, store) = store();
+    store.put_bytes(b"olean", false).unwrap();
+    let object = store.object_path(&ObjectId::of(b"olean"), false);
+    set_created(&object, SystemTime::now() - Duration::from_hours(2));
+    let staging = store.staging("install").unwrap();
+    fs::write(staging.path().join("a.olean"), b"olean").unwrap();
+    let adopted = store.adopt(staging.path()).unwrap();
+    assert_eq!(adopted.shared, 1);
+
+    // Windows gives no link count, so only the new creation time keeps the
+    // object until the toolchain is a root.
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &PruneOptions::new(Vec::new())).unwrap();
+    assert_eq!(pruned.objects, 0, "{pruned:?}");
+    assert!(has(&store, "olean"));
+}
+
+#[test]
 fn a_writer_waits_while_a_prune_deletes() {
     let (_dir, store) = store();
     let tree = tree_of(&store, &["w"]);

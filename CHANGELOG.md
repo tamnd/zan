@@ -6,7 +6,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Fixed
 
-- A prune could delete an object or a tree that a running install or add had just found in the store. The install then failed with `failed to copy objects-v1/...`, or the installed toolchain lost its tree in `trees-v1`, so a later read of the toolchain failed. A writer now holds the new lock file `.prune.lock` shared while it checks and links an object or a tree, and a prune holds it exclusively from the stat of a file to its delete. A writer that links an object no longer deletes its own file first, so a failed link keeps the data. On Windows, a reused object now gets a new creation time, because prune reads that time there. Before, the grace period did not protect a reused object on Windows.
+- A prune could delete an object or a tree that a running install or add had just found in the store. The install then failed with `failed to copy objects-v1/...`, or the installed toolchain lost its tree in `trees-v1`, so a later read of the toolchain failed. A writer now holds the new lock file `.prune.lock` shared while it checks and links an object or a tree, and a prune holds it exclusively from the stat of a file to its delete. A writer that links an object no longer deletes its own file first, so a failed link keeps the data. On Windows, a reused object now gets a new creation time, because prune reads that time there. Before, the grace period did not protect a reused object on Windows. The fix works only when every zan that uses the store at the same time has it: a zan 0.0.3 that writes or prunes next to a newer zan can still hit the race.
 
 ## 0.0.3 - 2026-12-22
 
