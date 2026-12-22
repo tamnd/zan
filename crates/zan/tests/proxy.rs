@@ -1109,18 +1109,6 @@ fn lake_setup_file_with_an_old_build_directory() {
     assert_eq!(calls(&home), 1);
     let record = setup_record(&project);
 
-    // A change in place of an artifact, with no change to its directory,
-    // its trace or its source: Lake does not build again and gives the
-    // same answer, and zan gives the recorded answer.
-    let mut olean = fs::OpenOptions::new()
-        .append(true)
-        .open(lib.join("A.olean"))
-        .unwrap();
-    olean.write_all(b" ").unwrap();
-    drop(olean);
-    assert_eq!(run(), format!("{answer}\n"));
-    assert_eq!(calls(&home), 1);
-
     // Lake builds another module in the same directory. The artifacts of
     // A and C are the same, so zan gives the recorded answer, and keeps the
     // new time of the directory in the record.
@@ -1132,11 +1120,31 @@ fn lake_setup_file_with_an_old_build_directory() {
     assert_eq!(calls(&home), 1);
     assert_ne!(setup_record(&project), record);
 
+    // A change in place of an artifact, with no change to its directory,
+    // its trace or its source: Lake does not build again and gives the
+    // same answer, and zan gives the recorded answer.
+    let mut olean = fs::OpenOptions::new()
+        .append(true)
+        .open(lib.join("A.olean"))
+        .unwrap();
+    olean.write_all(b" ").unwrap();
+    drop(olean);
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 1);
+    // When the directory changes again, zan stats the artifacts and sees
+    // the change.
+    home.file("p/.lake/build/lib/lean/E.olean", "olean");
+    run();
+    assert_eq!(calls(&home), 2);
+
     // A removed artifact changes the directory, and Lake runs.
+    backdate(&lib);
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 2);
     fs::remove_file(lib.join("A.ilean")).unwrap();
     backdate(&lib);
     run();
-    assert_eq!(calls(&home), 2);
+    assert_eq!(calls(&home), 3);
 }
 
 #[test]
