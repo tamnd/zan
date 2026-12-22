@@ -41,6 +41,12 @@
 //! and parse the new text again to check that Lake reads the wanted
 //! change and nothing else.
 //!
+//! [`set_lean_require_rev`] changes the revision of one `require` in a
+//! `lakefile.lean`, for `zan upgrade`, when it can read that `require`
+//! completely. [`lean_requires`] lists the `require` commands of a
+//! `lakefile.lean`. [`lean_require_line`] gives the `require` line that
+//! `zan add` shows for a `lakefile.lean`.
+//!
 //! This crate does no I/O. Each file says which Lean file it comes from
 //! (Apache-2.0).
 
@@ -50,6 +56,7 @@ mod error;
 mod field;
 mod lake;
 mod lakefile;
+mod lean_edit;
 mod lean_name;
 mod model;
 mod name;
@@ -63,6 +70,10 @@ pub use edit::{Change, EditError, Edited, KeyChange, NewRequire, NewSource, Pin}
 pub use error::{DecodeError, LakefileError, NameError};
 pub use lake::LakeVersion;
 pub use lakefile::Lakefile;
+pub use lean_edit::{
+    LeanEditError, LeanEdited, LeanRefusal, LeanRequire, LeanRevPlace, lean_require_line,
+    lean_requires, set_lean_require_rev,
+};
 pub use lean_name::{LeanName, NamePart};
 pub use model::{
     CacheKind, CacheService, Config, FieldValue, Fields, Glob, LeanOption, OptionValue, Pattern,

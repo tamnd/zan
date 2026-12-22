@@ -222,6 +222,98 @@ pub fn sync_filesystem(path: &Path) -> Result<bool> {
     }
 }
 
+/// Ask the kernel to start to write the data of the file at `path` to the
+/// disk, and do not wait for it.
+///
+/// A program that writes many files and then syncs the file system, as a
+/// toolchain install does, otherwise waits for most of the data at the
+/// sync: the kernel starts the write-back late. On Linux one background
+/// thread calls `sync_file_range` with `SYNC_FILE_RANGE_WRITE` for each
+/// file. That call can block when the queue of the disk is full, so the
+/// caller does not make it. This is only a hint: it does not make the data
+/// durable, and errors are ignored. On other platforms it does nothing.
+///
+/// The caller must close its own descriptor of the file first. zan opens
+/// the file again read-only and gives that descriptor to the thread. While
+/// a writable descriptor of a file is open, Linux refuses to run the file
+/// ("Text file busy"), and the thread can be behind: a proxy that installs
+/// a toolchain and then runs `lean` at once must not see that error. Up to
+/// 256 descriptors wait for the thread. When the queue is full, or the
+/// file does not open, zan drops the request.
+pub fn start_write(path: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        use std::sync::mpsc::{SyncSender, sync_channel};
+        static QUEUE: OnceLock<Option<SyncSender<File>>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (tx, rx) = sync_channel::<File>(256);
+            std::thread::Builder::new()
+                .name("zan-start-write".into())
+                .spawn(move || {
+                    for file in rx {
+                        write_back(&file);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(queue) = queue
+            && let Ok(file) = File::open(path)
+        {
+            let _ = queue.try_send(file);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+/// Start the write-back of all of `file`.
+#[cfg(target_os = "linux")]
+fn write_back(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` keeps the descriptor open for the whole call, and the
+    // call reads no memory of this process.
+    #[allow(unsafe_code, reason = "rustix has no sync_file_range")]
+    unsafe {
+        libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+    }
+}
+
+/// Whether [`sync_filesystem`] reports a failed write-back. Linux does so
+/// from 5.8. Before 5.8, `syncfs` returned 0 also when the kernel could not
+/// write some data, and only an `fsync` of the file reported the error.
+/// Other platforms have no `syncfs`, so the result is `false`.
+pub fn syncfs_reports_errors() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        static REPORTS: OnceLock<bool> = OnceLock::new();
+        *REPORTS.get_or_init(|| {
+            let uname = rustix::system::uname();
+            kernel_at_least(&uname.release().to_string_lossy(), (5, 8))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Whether a Linux release such as `6.8.0-1017-azure` is at least `min`.
+/// A release that zan cannot read counts as older.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only Linux has syncfs")
+)]
+fn kernel_at_least(release: &str, min: (u32, u32)) -> bool {
+    let mut parts = release.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
+    match (major, minor) {
+        (Some(major), Some(minor)) => (major, minor) >= min,
+        _ => false,
+    }
+}
+
 /// Returns `true` if `name` is the name of a temporary file from this module.
 #[allow(
     clippy::case_sensitive_file_extension_comparisons,
@@ -254,4 +346,21 @@ fn set_mode(file: &File, mode: u32) -> io::Result<()> {
     let mut perms = file.metadata()?.permissions();
     perms.set_readonly(mode & 0o222 == 0);
     file.set_permissions(perms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kernel_at_least;
+
+    #[test]
+    fn kernel_releases() {
+        assert!(kernel_at_least("5.8.0", (5, 8)));
+        assert!(kernel_at_least("6.8.0-1017-azure", (5, 8)));
+        assert!(kernel_at_least("5.15.0-125-generic", (5, 8)));
+        assert!(kernel_at_least("7.0.0-1024-azure", (5, 8)));
+        assert!(!kernel_at_least("5.4.0-200-generic", (5, 8)));
+        assert!(!kernel_at_least("4.18.0-553.el8_10.x86_64", (5, 8)));
+        assert!(!kernel_at_least("", (5, 8)));
+        assert!(!kernel_at_least("six", (5, 8)));
+    }
 }

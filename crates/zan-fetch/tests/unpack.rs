@@ -121,6 +121,63 @@ fn unpack_writes_the_tree() {
 }
 
 #[test]
+fn start_write_makes_the_same_tree() {
+    let root = tempfile::tempdir().unwrap();
+    let archive = zstd(&sample());
+    let expected = Expected {
+        sha256: Some(Sha256::of(&archive)),
+        size: Some(archive.len() as u64),
+    };
+    let now = SystemTime::now();
+    let mut results = Vec::new();
+    for start_write in [false, true] {
+        let dest = root.path().join(format!("dest-{start_write}"));
+        let options = ExtractOptions {
+            now,
+            start_write,
+            ..options()
+        };
+        let unpacked = zan_fetch::unpack(&archive[..], &dest, &expected, &options).unwrap();
+        for (rel, digest) in &unpacked.summary.blake3 {
+            let bytes = fs::read(dest.join(rel)).unwrap();
+            assert_eq!(digest, blake3::hash(&bytes).as_bytes(), "{rel}");
+        }
+        results.push(unpacked.summary);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// Linux refuses to run a file while a writable descriptor of it is open
+/// ("Text file busy"). With `start_write`, a program must run directly
+/// after the unpack, also when the background thread is behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn start_write_leaves_programs_that_run() {
+    let mut tar = Tar::new().dir("t/").dir("t/bin/");
+    for i in 0..20 {
+        tar = tar.file(&format!("t/data/{i}"), &[7u8; 16 * 1024]);
+    }
+    let archive = zstd(&tar.exe("t/bin/run", b"#!/bin/sh\nexit 0\n").finish());
+    let expected = Expected {
+        sha256: Some(Sha256::of(&archive)),
+        size: Some(archive.len() as u64),
+    };
+    let options = ExtractOptions {
+        start_write: true,
+        ..options()
+    };
+    let root = tempfile::tempdir().unwrap();
+    for i in 0..300 {
+        let dest = root.path().join(i.to_string());
+        zan_fetch::unpack(&archive[..], &dest, &expected, &options).unwrap();
+        let status = std::process::Command::new(dest.join("bin/run"))
+            .status()
+            .unwrap_or_else(|e| panic!("run {i}: {e}"));
+        assert!(status.success(), "run {i}: {status}");
+    }
+}
+
+#[test]
 fn writable_when_asked() {
     let root = tempfile::tempdir().unwrap();
     let dest = root.path().join("dest");

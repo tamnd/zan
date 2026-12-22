@@ -140,8 +140,29 @@ fn current_dir() -> Result<PathBuf, Diagnostic> {
     })
 }
 
+/// The setting that turns off the syncs of a toolchain install.
+const NO_SYNC: &str = "ZAN_NO_SYNC";
+
+/// The store for installs. With `ZAN_NO_SYNC` set (see [`syncs`]), an
+/// install does not wait for the disk (see [`Store::sync`]). This is only
+/// for a machine that nobody uses after the job: after a power loss the
+/// store can have damaged files, and `zan doctor --deep` finds them.
 fn open_store(dirs: &Dirs) -> Result<Store, Diagnostic> {
-    Store::open(&dirs.cache).map_err(|e| e.to_diagnostic())
+    let sync = syncs(std::env::var_os(NO_SYNC).as_deref());
+    Store::open(&dirs.cache)
+        .map(|store| store.sync(sync))
+        .map_err(|e| e.to_diagnostic())
+}
+
+/// Whether an install syncs, for the value of `ZAN_NO_SYNC`. No value, an
+/// empty value, `0` and `false` (in any case) mean "sync", because they
+/// are the usual ways to say no. Any other value turns the syncs off.
+fn syncs(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.to_string_lossy();
+        let v = v.trim();
+        v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")
+    })
 }
 
 fn install_one(
@@ -358,4 +379,28 @@ fn available(catalogue: &Catalogue) -> Vec<(&'static str, &str)> {
             Some((label, release.tag.as_str()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::syncs;
+
+    #[test]
+    fn no_sync_values() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("FALSE"),
+            Some(" 0 "),
+        ] {
+            assert!(syncs(value.map(OsStr::new)), "{value:?}");
+        }
+        for value in ["1", "true", "yes", "on", "2"] {
+            assert!(!syncs(Some(OsStr::new(value))), "{value}");
+        }
+    }
 }
