@@ -9,13 +9,11 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-#[cfg(unix)]
-use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod common;
 
+#[cfg(unix)]
+use common::CacheServer;
 use common::recorded;
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
@@ -154,22 +152,10 @@ impl Home {
     /// does not know, so zan asks Lake.
     #[cfg(unix)]
     fn lean_mathlib_toolchain(&self, leantar: &str) {
-        let toolchain = self.installed("v4.36.0");
-        let lib = toolchain.join("lib/lean");
-        fs::create_dir_all(&lib).unwrap();
-        let mut header = [0u8; 88];
-        header[..5].copy_from_slice(b"olean");
-        header[5] = 2;
-        header[7..12].copy_from_slice(b"4.0.0");
-        header[40..80].copy_from_slice("1".repeat(40).as_bytes());
-        fs::write(lib.join("Init.olean"), header).unwrap();
-        common::write_program(&toolchain.join("bin/leantar"), leantar);
-        common::write_program(
-            &toolchain.join("bin/lake"),
-            &format!(
-                "#!/bin/sh\nfor out; do :; done\ncp '{}' \"$out\"\n",
-                self.root.join(MATHLIB_TOML).display()
-            ),
+        common::mathlib_toolchain(
+            &self.installed("v4.36.0"),
+            &self.root.join(MATHLIB_TOML),
+            leantar,
         );
     }
 }
@@ -651,54 +637,6 @@ fn no_build_line(dir: &Path) -> String {
         "Run `zan cache get` in {} before `lake build`. Without the build files of Mathlib, Lake builds Mathlib from source, and that takes hours",
         dir.display()
     )
-}
-
-/// A cache server of Mathlib on this computer. It sends the same `.ltar`
-/// file for each request.
-#[cfg(unix)]
-struct CacheServer {
-    url: String,
-    requests: Arc<AtomicUsize>,
-}
-
-#[cfg(unix)]
-impl CacheServer {
-    fn start() -> Self {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        // The magic of a `.ltar` file, a trace hash and a little more.
-        let mut body = b"LTR3".to_vec();
-        body.extend_from_slice(&7u64.to_le_bytes());
-        body.extend_from_slice(b"./.lake/build/lib/lean/Mathlib.trace\0");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&requests);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { continue };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
-                count.fetch_add(1, Ordering::SeqCst);
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
-            }
-        });
-        Self { url, requests }
-    }
-
-    fn requests(&self) -> usize {
-        self.requests.load(Ordering::SeqCst)
-    }
 }
 
 /// The variables for a `zan new` that gets the build files of Mathlib
