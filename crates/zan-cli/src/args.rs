@@ -313,6 +313,9 @@ pub struct InitArgs {
     /// The project template.
     #[arg(long, value_enum)]
     pub template: Option<Template>,
+    /// Add Mathlib as a dependency, at this revision if one is given.
+    #[arg(long, value_name = "REV", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+    pub mathlib: Option<String>,
     /// Write `lakefile.lean` and not `lakefile.toml`.
     #[arg(long)]
     pub lean: bool,

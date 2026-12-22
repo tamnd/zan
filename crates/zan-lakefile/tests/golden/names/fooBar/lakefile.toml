@@ -1,0 +1,6 @@
+name = "fooBar"
+version = "0.1.0"
+defaultTargets = ["FooBar"]
+
+[[lean_lib]]
+name = "FooBar"

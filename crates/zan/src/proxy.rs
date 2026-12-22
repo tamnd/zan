@@ -109,6 +109,53 @@ fn restart(
     Ok(exit(wait(again.command)?))
 }
 
+/// Run `lake` with `args` in `dir`, wait for it, and give its exit status.
+///
+/// `toolchain` selects the toolchain as `+toolchain` does. Without it, the
+/// toolchain is the active toolchain of `dir`. Lake writes its output to
+/// stderr, so stdout has only the output of zan. If Lake changes
+/// `lean-toolchain` and stops with exit code 4, zan runs it again with the
+/// new toolchain, as the proxy does.
+pub(crate) fn lake_in(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    global: &GlobalArgs,
+) -> Result<ExitStatus, Diagnostic> {
+    let global = GlobalArgs {
+        toolchain: toolchain.map(str::to_owned),
+        directory: Some(dir.to_path_buf()),
+        ..global.clone()
+    };
+    // `prepare` finds the proxies from `argv[0]`.
+    let line = [std::env::args_os().next().unwrap_or_default()];
+    let start = |prepared: Prepared| {
+        let mut command = prepared.command;
+        command
+            .args(args)
+            .current_dir(dir)
+            .stdout(std::process::Stdio::from(io::stderr()));
+        wait(command)
+    };
+    let first = prepare("lake", &line, &global)?;
+    let name = first.name.clone();
+    let status = start(first)?;
+    if status.code() != Some(LAKE_RESTART) {
+        return Ok(status);
+    }
+    let again = prepare("lake", &line, &global)?;
+    if again.name == name {
+        return Ok(status);
+    }
+    let note = painter().paint(Style::Hint, "note");
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{note}: Lake changed the toolchain from {name} to {}, so zan runs Lake again",
+        again.name
+    );
+    start(again)
+}
+
 /// A program of the active toolchain, ready to run.
 #[derive(Debug)]
 #[cfg_attr(

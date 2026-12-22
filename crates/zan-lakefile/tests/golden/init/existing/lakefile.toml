@@ -1,0 +1,10 @@
+name = "existing"
+version = "0.1.0"
+defaultTargets = ["existing"]
+
+[[lean_lib]]
+name = "Existing"
+
+[[lean_exe]]
+name = "existing"
+root = "Main"

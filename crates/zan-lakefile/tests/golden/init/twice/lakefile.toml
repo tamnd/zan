@@ -1,0 +1,10 @@
+name = "twice"
+version = "0.1.0"
+defaultTargets = ["twice"]
+
+[[lean_lib]]
+name = "Twice"
+
+[[lean_exe]]
+name = "twice"
+root = "Main"

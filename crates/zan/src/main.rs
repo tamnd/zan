@@ -15,6 +15,7 @@ mod elan;
 #[cfg(unix)]
 mod lake;
 mod maintain;
+mod project;
 mod proxy;
 mod selfcmd;
 #[cfg(unix)]
@@ -93,38 +94,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             }
             Err(err) => out.error(&err.to_string(), Exit::Usage),
         },
-        Command::Toolchain(ToolchainCommand::Install { toolchains }) => {
-            out.finish(toolchain::install(&toolchains, &cli.global, &out))
-        }
-        Command::Toolchain(ToolchainCommand::List) => {
-            out.finish(toolchain::list(&cli.global, &out))
-        }
-        Command::Toolchain(ToolchainCommand::Uninstall { toolchains }) => {
-            out.finish(toolchain::uninstall(&toolchains, &cli.global, &out))
-        }
-        Command::Toolchain(ToolchainCommand::Show) => out.finish(active::show(&cli.global, &out)),
-        Command::Toolchain(ToolchainCommand::Which { tool }) => {
-            out.finish(active::which(&tool, &cli.global, &out))
-        }
-        Command::Toolchain(ToolchainCommand::Default { toolchain }) => {
-            out.finish(active::default(&toolchain, &cli.global, &out))
-        }
-        Command::Toolchain(ToolchainCommand::Pin {
-            toolchain,
-            set_override,
-            path,
-            unset,
-            channel,
-        }) => {
-            let args = active::PinArgs {
-                toolchain: toolchain.as_deref(),
-                set_override,
-                path: path.as_deref(),
-                unset,
-                channel,
-            };
-            out.finish(active::pin(&args, &cli.global, &out))
-        }
+        Command::Toolchain(command) => toolchain_command(command, &cli.global, &out),
         Command::Cache(CacheCommand::Get(args)) => {
             out.finish(cache_get::get(&args, &cli.global, &out))
         }
@@ -146,14 +116,56 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Zan(SelfCommand::Uninstall { purge, yes }) => {
             selfcmd::uninstall(purge, yes, &cli.global, &out)
         }
-        command => out.error(
-            &format!(
-                "`zan {}` is not available in zan {VERSION}. See {PLAN_URL} for the plan",
-                command.path()
-            ),
-            Exit::Failure,
-        ),
+        Command::New(args) => project::new(&args, &cli.global, &out),
+        Command::Init(args) => project::init(&args, &cli.global, &out),
+        command => not_available(&command, &out),
     }
+}
+
+/// Run a `zan toolchain` command.
+fn toolchain_command(command: ToolchainCommand, global: &GlobalArgs, out: &Output) -> ExitCode {
+    match command {
+        ToolchainCommand::Install { toolchains } => {
+            out.finish(toolchain::install(&toolchains, global, out))
+        }
+        ToolchainCommand::List => out.finish(toolchain::list(global, out)),
+        ToolchainCommand::Uninstall { toolchains } => {
+            out.finish(toolchain::uninstall(&toolchains, global, out))
+        }
+        ToolchainCommand::Show => out.finish(active::show(global, out)),
+        ToolchainCommand::Which { tool } => out.finish(active::which(&tool, global, out)),
+        ToolchainCommand::Default { toolchain } => {
+            out.finish(active::default(&toolchain, global, out))
+        }
+        ToolchainCommand::Pin {
+            toolchain,
+            set_override,
+            path,
+            unset,
+            channel,
+        } => {
+            let args = active::PinArgs {
+                toolchain: toolchain.as_deref(),
+                set_override,
+                path: path.as_deref(),
+                unset,
+                channel,
+            };
+            out.finish(active::pin(&args, global, out))
+        }
+        command => not_available(&Command::Toolchain(command), out),
+    }
+}
+
+/// The error for a command that this version of zan does not have yet.
+fn not_available(command: &Command, out: &Output) -> ExitCode {
+    out.error(
+        &format!(
+            "`zan {}` is not available in zan {VERSION}. See {PLAN_URL} for the plan",
+            command.path()
+        ),
+        Exit::Failure,
+    )
 }
 
 /// Writes events, summaries and errors in the output mode of the command.
@@ -235,6 +247,15 @@ impl Output {
     /// Write a note to stderr, except in quiet, silent and JSON modes.
     fn note(&self, message: &str) {
         self.summary(&format!("note: {message}"));
+    }
+
+    /// Write a warning diagnostic. The command goes on.
+    fn warn_diagnostic(&self, diagnostic: &Diagnostic) {
+        let _ = self.printer.diagnostic(
+            diagnostic,
+            &mut io::stdout().lock(),
+            &mut io::stderr().lock(),
+        );
     }
 
     fn error(&self, message: &str, exit: Exit) -> ExitCode {

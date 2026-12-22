@@ -1,0 +1,7 @@
+name = "exe-in"
+version = "0.1.0"
+defaultTargets = ["exe-in"]
+
+[[lean_exe]]
+name = "exe-in"
+root = "Main"
