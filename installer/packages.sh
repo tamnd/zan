@@ -54,6 +54,7 @@ class Zan < Formula
     end
     on_intel do
       url "$base/zan-x86_64-apple-darwin.tar.gz"
+      version "$version"
       sha256 "$mac_intel"
     end
   end
@@ -65,6 +66,7 @@ class Zan < Formula
     end
     on_intel do
       url "$base/zan-x86_64-unknown-linux-musl.tar.gz"
+      version "$version"
       sha256 "$linux_intel"
     end
   end
