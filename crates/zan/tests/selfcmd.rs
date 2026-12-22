@@ -183,6 +183,25 @@ fn the_binary_has_the_marker() {
     assert_eq!(PROXIES, zan_self::DEFAULT_PROXIES);
 }
 
+/// `zan self update` writes the new binary as `.zan-new-<pid>` and runs it
+/// with `--version` before it replaces the old binary. zan 0.0.3 does this
+/// with the release that it installs, so this name must give the version.
+#[test]
+fn the_new_binary_of_an_update_gives_its_version() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let new = root.join(format!(".zan-new-4242{EXE}"));
+    if fs::hard_link(BIN, &new).is_err() {
+        fs::copy(BIN, &new).unwrap();
+    }
+    let out = run(&new, root, &["--version"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        format!("zan {}\n", env!("CARGO_PKG_VERSION"))
+    );
+}
+
 #[test]
 fn install_makes_the_proxies_once() {
     let root = tempfile::tempdir().unwrap();

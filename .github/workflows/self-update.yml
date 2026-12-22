@@ -1,0 +1,122 @@
+name: Self update
+
+# Install the release before a new release with its own installer, and let
+# that zan update itself to the new release. The release workflow calls this
+# after it publishes a release. Start it by hand to test two releases again.
+
+on:
+  workflow_call:
+    inputs:
+      to:
+        description: The new version, for example 0.0.4
+        required: true
+        type: string
+      from:
+        description: The old version. Empty gives the release before `to`.
+        required: false
+        default: ""
+        type: string
+  workflow_dispatch:
+    inputs:
+      to:
+        description: The new version, for example 0.0.4
+        required: true
+      from:
+        description: The old version. Empty gives the release before `to`.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  TO: ${{ inputs.to }}
+  FROM: ${{ inputs.from }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      from: ${{ steps.from.outputs.from }}
+      pin: ${{ steps.from.outputs.pin }}
+    steps:
+      - name: Find the release before the new one
+        id: from
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          to="${TO#v}"
+          from="${FROM#v}"
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | [(.tag_name | ltrimstr("v")), .prerelease] | @tsv' \
+            > releases.tsv
+          grep -q "^${to}	" releases.tsv || {
+            echo "::error::there is no release ${to}"
+            exit 1
+          }
+          if [ -z "${from}" ]; then
+            # The newest release before the new one. A pre-release counts
+            # only when the new release is a pre-release too.
+            if grep -qx "${to}	true" releases.tsv; then
+              cut -f1 releases.tsv > older.txt
+            else
+              awk -F '\t' '$2 == "false" { print $1 }' releases.tsv > older.txt
+            fi
+            from="$(grep -vxF "${to}" older.txt | { cat; echo "${to}"; } | sort -V \
+              | awk -v to="${to}" '$0 == to { print prev; exit } { prev = $0 }')"
+          fi
+          if [ -z "${from}" ]; then
+            echo "::error::there is no release before ${to}"
+            exit 1
+          fi
+          # Without a version, zan updates to the newest release that is not
+          # a pre-release. Give zan the version when that is not the new one.
+          latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name | ltrimstr("v")')"
+          pin=false
+          grep -qx "${from}	true" releases.tsv && pin=true
+          [ "${latest}" = "${to}" ] || pin=true
+          echo "Update from ${from} to ${to}. The newest release is ${latest}. Pin: ${pin}."
+          echo "from=${from}" >> "$GITHUB_OUTPUT"
+          echo "pin=${pin}" >> "$GITHUB_OUTPUT"
+
+  update:
+    name: Update (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    env:
+      OLD: ${{ needs.plan.outputs.from }}
+      PIN: ${{ needs.plan.outputs.pin }}
+      # The release list of the GitHub API has a low rate limit without a
+      # token. zan sends this token only to api.github.com.
+      ZAN_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test zan self update
+        if: runner.os != 'Windows'
+        run: |
+          set -eu
+          if [ "${PIN}" = true ]; then
+            sh installer/update-test.sh --pin "${OLD}" "${TO#v}"
+          else
+            sh installer/update-test.sh "${OLD}" "${TO#v}"
+          fi
+      - name: Test zan self update
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $to = $env:TO -replace '^v', ''
+          if ($env:PIN -eq 'true') {
+            ./installer/update-test.ps1 -From $env:OLD -To $to -Pin
+          } else {
+            ./installer/update-test.ps1 -From $env:OLD -To $to
+          }
