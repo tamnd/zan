@@ -1,6 +1,6 @@
-//! `zan update --lake-compat` on local Git repositories. The toolchains
-//! are names only: a workspace with `lakefile.toml` needs no Lean. No test
-//! uses the network.
+//! `zan update` and `zan update --lake-compat` on local Git repositories.
+//! The toolchains are names only: a workspace with `lakefile.toml` needs
+//! no Lean. No test uses the network.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_zan");
 struct Home {
     _tmp: tempfile::TempDir,
     root: PathBuf,
+    /// The URL of each package that a test made. zan fetches a `file://`
+    /// URL only if the user wrote it, so each run gets them in
+    /// `LAKE_PKG_URL_MAP`.
+    urls: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
 }
 
 impl Home {
@@ -26,7 +30,11 @@ impl Home {
                 .strip_prefix(r"\\?\")
                 .unwrap_or(root.to_str().unwrap()),
         );
-        let home = Self { _tmp: tmp, root };
+        let home = Self {
+            _tmp: tmp,
+            root,
+            urls: std::cell::RefCell::default(),
+        };
         fs::create_dir_all(home.root.join("home")).unwrap();
         fs::write(
             home.gitconfig(),
@@ -76,6 +84,10 @@ impl Home {
             .env("ELAN_HOME", self.root.join("elan"))
             // No test may reach Reservoir.
             .env("RESERVOIR_API_URL", "http://127.0.0.1:9/api/v1");
+        if !self.urls.borrow().is_empty() {
+            let map = serde_json::to_string(&*self.urls.borrow()).unwrap();
+            command.env("LAKE_PKG_URL_MAP", map);
+        }
         self.env(&mut command);
         command.envs(vars.iter().copied());
         command.output().unwrap()
@@ -104,7 +116,9 @@ impl Home {
         fs::write(dir.join("lakefile.toml"), format!("name = \"{name}\"\n")).unwrap();
         fs::write(dir.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
         self.commit(&dir, "first");
-        (dir.clone(), file_url(&dir))
+        let url = file_url(&dir);
+        self.urls.borrow_mut().insert(name.to_owned(), url.clone());
+        (dir.clone(), url)
     }
 
     fn commit(&self, dir: &Path, message: &str) -> String {
@@ -163,16 +177,6 @@ fn manifest(ws: &Path) -> serde_json::Value {
 }
 
 const V38: &str = "leanprover/lean4:v4.38.0";
-
-#[test]
-fn update_needs_lake_compat() {
-    let home = Home::new();
-    let ws = home.dir("ws");
-    fs::write(ws.join("lakefile.toml"), "name = \"app\"\n").unwrap();
-    let out = home.zan(&ws, &["update"]);
-    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
-    assert!(text(&out.stderr).contains("--lake-compat"));
-}
 
 #[test]
 fn update_writes_the_manifest_and_the_checkout() {
@@ -635,4 +639,452 @@ fn lake_sandbox_stops_the_lakefile_of_a_dependency() {
     );
     assert!(!toolchain.join("runs").exists());
     assert!(!ws.join("lake-manifest.json").exists());
+}
+
+/// A Git repository `name` whose `lakefile.toml` requires each of `deps`
+/// (name, URL) at `main`. Its `.lake` is not in Git.
+fn package_with(home: &Home, name: &str, deps: &[(&str, &str)]) -> (PathBuf, String) {
+    let dir = home.dir(&format!("up/{name}"));
+    home.git(&dir, &["init", "-q"]);
+    let requires: Vec<String> = deps
+        .iter()
+        .map(|(dep, url)| {
+            format!("\n[[require]]\nname = \"{dep}\"\ngit = \"{url}\"\nrev = \"main\"\n")
+        })
+        .collect();
+    let requires = requires.concat();
+    let lakefile = format!("name = \"{name}\"\n{requires}");
+    fs::write(dir.join("lakefile.toml"), lakefile).unwrap();
+    fs::write(dir.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+    fs::write(dir.join(".gitignore"), ".lake/\n").unwrap();
+    home.commit(&dir, "first");
+    let url = file_url(&dir);
+    home.urls.borrow_mut().insert(name.to_owned(), url.clone());
+    (dir.clone(), url)
+}
+
+/// Run `zan update` in the package `dir` and commit its manifest.
+fn pin(home: &Home, dir: &Path) -> String {
+    ok(&home.zan(dir, &["update"]));
+    home.commit(dir, "pin")
+}
+
+/// The commit of the package `name` in the manifest of `ws`.
+fn rev_of(ws: &Path, name: &str) -> String {
+    let m = manifest(ws);
+    let entry = m["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {m}"));
+    entry["rev"].as_str().unwrap().to_owned()
+}
+
+/// The first line of `stderr` that starts with `prefix`.
+fn line<'a>(stderr: &'a str, prefix: &str) -> Option<&'a str> {
+    stderr.lines().find(|l| l.starts_with(prefix))
+}
+
+#[test]
+fn plain_update_writes_what_lake_compat_writes() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (c, c_url) = home.package("c", V38);
+    let (a, a_url) = package_with(&home, "a", &[("c", &c_url)]);
+    pin(&home, &a);
+    bump(&home, &c, "two");
+    let (_, b_url) = package_with(&home, "b", &[("c", &c_url)]);
+    let ws = home.dir("ws");
+    fs::write(
+        ws.join("lakefile.toml"),
+        format!(
+            "name = \"app\"\n\n[[require]]\nname = \"a\"\ngit = \"{a_url}\"\nrev = \"main\"\n\
+             \n[[require]]\nname = \"b\"\ngit = \"{b_url}\"\nrev = \"main\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+
+    ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    let lake = fs::read(ws.join("lake-manifest.json")).unwrap();
+    fs::remove_file(ws.join("lake-manifest.json")).unwrap();
+    fs::remove_dir_all(ws.join(".lake")).unwrap();
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), lake);
+    assert!(line(&stderr, "Package").is_some(), "{stderr}");
+    assert!(stderr.contains("wrote lake-manifest.json"), "{stderr}");
+}
+
+#[test]
+fn a_second_update_is_already_up_to_date() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (dep, url) = home.package("dep", V38);
+    let ws = home.workspace(V38, &url);
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(
+        stderr.contains("new, required by app"),
+        "the table shows the new package: {stderr}"
+    );
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(
+        stderr.contains("Already up to date (1 package checked in "),
+        "{stderr}"
+    );
+    assert!(line(&stderr, "Package").is_none(), "{stderr}");
+
+    // The branch moved: the full run sees it.
+    let c2 = bump(&home, &dep, "two");
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(stderr.contains("inputRev \"main\" moved"), "{stderr}");
+    assert_eq!(rev_of(&ws, "dep"), c2);
+
+    // A clone that is not at its pin is checked out again.
+    let clone = ws.join(".lake").join("packages").join("dep");
+    home.git(&clone, &["checkout", "-q", "HEAD~1"]);
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(!stderr.contains("Already up to date"), "{stderr}");
+    assert!(stderr.contains("the manifest is up to date"), "{stderr}");
+    assert_eq!(home.git(&clone, &["rev-parse", "HEAD"]), c2);
+
+    // A new `rev` in the lakefile of the root.
+    let lakefile = fs::read_to_string(ws.join("lakefile.toml")).unwrap();
+    let first = home.git(&dep, &["rev-parse", "HEAD~1"]);
+    fs::write(
+        ws.join("lakefile.toml"),
+        lakefile.replace("rev = \"main\"", &format!("rev = \"{first}\"")),
+    )
+    .unwrap();
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(stderr.contains("inputRev is now"), "{stderr}");
+    assert_eq!(rev_of(&ws, "dep"), first);
+}
+
+#[test]
+fn a_dependency_with_no_manifest_follows_its_branch() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (sub, sub_url) = home.package("sub", V38);
+    let (_, url) = package_with(&home, "dep", &[("sub", &sub_url)]);
+    let ws = home.workspace(V38, &url);
+    ok(&home.zan(&ws, &["update"]));
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(
+        stderr.contains("Already up to date (2 packages"),
+        "{stderr}"
+    );
+    // `dep` has no manifest, so `sub` follows `main` of its `require`.
+    let c2 = bump(&home, &sub, "two");
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(!stderr.contains("Already up to date"), "{stderr}");
+    assert_eq!(rev_of(&ws, "sub"), c2);
+}
+
+#[test]
+fn a_path_dependency_with_a_new_require_is_read_again() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, url) = home.package("dep", V38);
+    let ws = home.dir("ws");
+    let lib = home.dir("ws/lib");
+    fs::write(lib.join("lakefile.toml"), "name = \"lib\"\n").unwrap();
+    fs::write(
+        ws.join("lakefile.toml"),
+        "name = \"app\"\n\n[[require]]\nname = \"lib\"\npath = \"lib\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+    ok(&home.zan(&ws, &["update"]));
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(stderr.contains("Already up to date (1 package"), "{stderr}");
+    fs::write(
+        lib.join("lakefile.toml"),
+        format!("name = \"lib\"\n\n[[require]]\nname = \"dep\"\ngit = \"{url}\"\nrev = \"main\"\n"),
+    )
+    .unwrap();
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(stderr.contains("new, required by lib"), "{stderr}");
+    assert_eq!(manifest(&ws)["packages"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn an_unknown_name_is_an_error_for_each_toolchain() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, url) = home.package("dep", "leanprover/lean4:v4.32.0");
+    let ws = home.workspace("leanprover/lean4:v4.32.0", &url);
+    let out = home.zan(&ws, &["update", "depp"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert_eq!(
+        line(&stderr, "error"),
+        Some("error[Z0303]: `depp` is not a dependency of this project"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Did you mean `dep`?"), "{stderr}");
+    assert!(!ws.join(".lake").join("packages").exists());
+    // Lake of v4.32 accepts the name with no message.
+    ok(&home.zan(&ws, &["update", "--lake-compat", "depp"]));
+}
+
+#[test]
+fn an_unknown_name_is_an_error_before_the_real_lake() {
+    let home = Home::new();
+    let ws = home.workspace(
+        "leanprover/lean4-pr-releases:pr-release-1234",
+        "file:///nowhere/dep",
+    );
+    let out = home.zan(&ws, &["update", "depp", "--dry-run"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(
+        line(&stderr, "error"),
+        Some("error[Z0303]: `depp` is not a dependency of this project"),
+        "{stderr}"
+    );
+    // zan does not run a `lakefile.lean` to read its `require`s, so it
+    // gives the name to Lake.
+    fs::remove_file(ws.join("lakefile.toml")).unwrap();
+    fs::write(ws.join("lakefile.lean"), "import Lake\nopen Lake DSL\n").unwrap();
+    let out = home.zan(&ws, &["update", "depp", "--dry-run"]);
+    let stderr = text(&out.stderr);
+    assert!(
+        line(&stderr, "error").is_some_and(|l| l.starts_with("error[Z0309]")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_package_that_a_dependency_pins_gets_a_warning_and_can_be_promoted() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (c, c_url) = home.package("c", V38);
+    let c1 = home.git(&c, &["rev-parse", "HEAD"]);
+    let (a, a_url) = package_with(&home, "a", &[("c", &c_url)]);
+    pin(&home, &a);
+    let ws = home.workspace(V38, &a_url);
+    fs::write(
+        ws.join("lakefile.toml"),
+        fs::read_to_string(ws.join("lakefile.toml"))
+            .unwrap()
+            .replace("name = \"dep\"", "name = \"a\""),
+    )
+    .unwrap();
+    ok(&home.zan(&ws, &["update"]));
+    let c2 = bump(&home, &c, "two");
+
+    let stderr = ok(&home.zan(&ws, &["update", "c"]));
+    assert_eq!(
+        line(&stderr, "warning["),
+        Some(
+            "warning[Z0408]: c is pinned by a, not by your lakefile; updating it alone has no effect"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("the manifest of a pins c at {}", &c1[..7])),
+        "{stderr}"
+    );
+    assert!(stderr.contains("`zan update c --promote`"), "{stderr}");
+    assert_eq!(rev_of(&ws, "c"), c1);
+
+    let stderr = ok(&home.zan(&ws, &["update", "c", "--promote"]));
+    let lakefile = fs::read_to_string(ws.join("lakefile.toml")).unwrap();
+    assert!(
+        lakefile.contains(&format!("git = \"{c_url}\"")),
+        "{lakefile}"
+    );
+    assert_eq!(rev_of(&ws, "c"), c2, "{stderr}");
+    let m = manifest(&ws);
+    let entry = m["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "c")
+        .unwrap();
+    assert_eq!(entry["inherited"], false);
+    // Now the root pins it, so a dependency cannot.
+    let stderr = ok(&home.zan(&ws, &["update", "c", "--promote"]));
+    assert!(
+        stderr.contains("c is a direct dependency already"),
+        "{stderr}"
+    );
+}
+
+/// Packages `c` and `d`, and packages `a` and `b` that require both and
+/// pin them at different commits. Then a workspace with `toolchain` that
+/// requires `a` and `b`. Gives the workspace and the commits of `c`.
+fn two_pins(home: &Home, a: &str, toolchain: &str) -> (PathBuf, String, String) {
+    let (c, c_url) = home.package("c", V38);
+    let (d, d_url) = home.package("d", V38);
+    let c1 = home.git(&c, &["rev-parse", "HEAD"]);
+    let deps = [("c", c_url.as_str()), ("d", d_url.as_str())];
+    let (a_dir, a_url) = package_with(home, a, &deps);
+    pin(home, &a_dir);
+    let c2 = bump(home, &c, "two");
+    bump(home, &d, "two");
+    let (b_dir, b_url) = package_with(home, "b", &deps);
+    pin(home, &b_dir);
+    let ws = home.dir("ws");
+    fs::write(
+        ws.join("lakefile.toml"),
+        format!(
+            "name = \"app\"\n\n[[require]]\nname = \"{a}\"\ngit = \"{a_url}\"\nrev = \"main\"\n\
+             \n[[require]]\nname = \"b\"\ngit = \"{b_url}\"\nrev = \"main\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    (ws, c1, c2)
+}
+
+/// The lines of `stderr` that start with `prefix`.
+fn count(stderr: &str, prefix: &str) -> usize {
+    stderr.lines().filter(|l| l.starts_with(prefix)).count()
+}
+
+#[test]
+fn pins_that_differ_give_one_warning_for_each_pair_of_parents() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (ws, c1, c2) = two_pins(&home, "a", V38);
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
+    let warning = line(&stderr, "warning[Z0408]").unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        warning.starts_with("warning[Z0408]: 2 packages are pinned differently by the manifest of"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&c1[..7]) && stderr.contains(&c2[..7]),
+        "{stderr}"
+    );
+    // The names come in the order of the manifest of the kept pins.
+    assert!(
+        stderr.contains("`zan update c d --promote`")
+            || stderr.contains("`zan update d c --promote`"),
+        "{stderr}"
+    );
+    // No Mathlib, so no note about its cache.
+    assert!(!stderr.contains("Mathlib"), "{stderr}");
+    // `--lake-compat` gives the messages of Lake only.
+    fs::remove_file(ws.join("lake-manifest.json")).unwrap();
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(!stderr.contains("Z0408"), "{stderr}");
+}
+
+#[test]
+fn a_new_toolchain_does_not_show_a_conflict_two_times() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (ws, _, _) = two_pins(&home, "a", "leanprover/lean4:v4.37.0");
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(stderr.contains("so zan runs the update again"), "{stderr}");
+    assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
+    assert_eq!(
+        fs::read_to_string(ws.join("lean-toolchain")).unwrap(),
+        format!("{V38}\n")
+    );
+}
+
+#[test]
+fn a_pin_of_mathlib_gets_a_note_about_the_cache() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (ws, _, _) = two_pins(&home, "mathlib", V38);
+    // The later `require` wins, so Lake does not use the pins of Mathlib.
+    let note = "so the Mathlib cache does not fit, \
+                and Lake builds Mathlib from source, which can take hours";
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
+    assert!(stderr.contains(note), "{stderr}");
+    assert!(
+        stderr.contains("Lake does not use the pins of Mathlib for c, d,")
+            || stderr.contains("Lake does not use the pins of Mathlib for d, c,"),
+        "{stderr}"
+    );
+
+    let stderr = ok(&home.zan(&ws, &["update", "c"]));
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.starts_with("warning[Z0408]: c is pinned by")
+                && l.ends_with("updating it alone has no effect")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Mathlib pins c too"), "{stderr}");
+
+    // A name two times adds one `require`.
+    let stderr = ok(&home.zan(&ws, &["update", "c", "c", "--promote"]));
+    assert!(stderr.contains("Mathlib pins c too"), "{stderr}");
+    let lakefile = fs::read_to_string(ws.join("lakefile.toml")).unwrap();
+    assert_eq!(lakefile.matches("name = \"c\"").count(), 1, "{lakefile}");
+}
+
+#[test]
+fn locked_is_an_error_before_the_network() {
+    let home = Home::new();
+    let ws = home.workspace(V38, "https://example.invalid/dep");
+    let out = home.zan(&ws, &["update", "--locked"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(
+        line(&stderr, "error").is_some_and(|l| l.starts_with("error[Z0308]")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_plain_dry_run_shows_the_table() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, url) = home.package("dep", V38);
+    let ws = home.workspace(V38, &url);
+    let stderr = ok(&home.zan(&ws, &["update", "--dry-run"]));
+    assert!(line(&stderr, "Package").is_some(), "{stderr}");
+    assert!(stderr.contains("new, required by app"), "{stderr}");
+    assert!(
+        stderr.contains("would write lake-manifest.json"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("would check out"), "{stderr}");
+    assert!(!ws.join("lake-manifest.json").exists());
+    ok(&home.zan(&ws, &["update"]));
+    let stderr = ok(&home.zan(&ws, &["update", "--dry-run"]));
+    assert!(stderr.contains("Already up to date"), "{stderr}");
+}
+
+#[test]
+fn plain_update_keeps_the_newline_of_lean_toolchain() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, url) = home.package("dep", V38);
+    let ws = home.workspace("leanprover/lean4:v4.37.0", &url);
+    ok(&home.zan(&ws, &["update"]));
+    assert_eq!(
+        fs::read_to_string(ws.join("lean-toolchain")).unwrap(),
+        format!("{V38}\n")
+    );
 }

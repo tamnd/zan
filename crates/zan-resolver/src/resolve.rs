@@ -10,15 +10,16 @@
 //! Microsoft Corporation, 2022 Mac Malone, Apache-2.0). The comments name
 //! the places where the Lake versions differ.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zan_imports::Name;
 use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
 use zan_version::lake::{StdVer, ToolchainVer, VerRange};
 
 use crate::error::{Error, PathKind};
-use crate::event::{Candidate, Event};
+use crate::event::{Candidate, Event, PinOf};
 use crate::git::{self, Checkout, ExistingClone};
+use crate::origin::Origin;
 use crate::path::{check_inside, check_target, extension, join, normalize, strip_dir};
 use crate::source::{ConfigLang, Location, Source, SourceError};
 use crate::{InputVer, Require, RequireSource, UpdateEpoch};
@@ -129,6 +130,14 @@ pub struct Resolution {
     pub text: String,
     /// The changes to the disk.
     pub steps: Vec<Step>,
+    /// Where the entry of each package came from: a `require` (of the root,
+    /// for an entry that the old manifest of the root kept) or the manifest
+    /// of a dependency.
+    pub origins: BTreeMap<Name, Origin>,
+    /// The dependencies whose manifest has an entry for each package. The
+    /// manifest of a package lists all the packages that it reaches, so
+    /// this also tells which dependencies reach a package.
+    pub pinned_by: BTreeMap<Name, BTreeSet<Name>>,
 }
 
 /// How `lake update` ends.
@@ -177,6 +186,8 @@ pub fn resolve(
         events,
         pkgs_dir: input.root.packages_dir.clone(),
         locked: BTreeMap::new(),
+        origins: BTreeMap::new(),
+        pinned_by: BTreeMap::new(),
         packages: vec![root],
         mounts: Vec::new(),
         clones: input.clones.clone(),
@@ -262,6 +273,10 @@ struct Resolver<'a> {
     pkgs_dir: String,
     /// The entries of the update (`UpdateT` state).
     locked: BTreeMap<Name, PackageEntry>,
+    /// Where each entry of `locked` came from.
+    origins: BTreeMap<Name, Origin>,
+    /// The dependencies whose manifest has an entry for each package.
+    pinned_by: BTreeMap<Name, BTreeSet<Name>>,
     /// The packages of the workspace. The root is first.
     packages: Vec<Package>,
     /// The directories that hold a checkout or a copy, with what is in
@@ -337,6 +352,9 @@ impl Resolver<'_> {
                 if !to_update.is_empty() {
                     for entry in manifest.packages {
                         if !entry.inherited && !to_update.contains(&entry.name) {
+                            let root = self.input.root.name.clone();
+                            self.origins
+                                .insert(entry.name.clone(), Origin::Require(root));
                             self.locked.insert(entry.name.clone(), entry);
                         }
                     }
@@ -402,6 +420,9 @@ impl Resolver<'_> {
         // `joinRelative`.
         let parent_dir = self.packages[parent].rel_dir.clone();
         let m = self.materialize_require(dep, inherited, &parent_dir)?;
+        let by = self.packages[parent].name.clone();
+        self.origins
+            .insert(m.entry.name.clone(), Origin::Require(by));
         self.locked.insert(m.entry.name.clone(), m.entry.clone());
         Ok(m)
     }
@@ -709,9 +730,16 @@ impl Resolver<'_> {
         match self.load_manifest(&file) {
             Loaded::Ok(manifest) => {
                 for mut entry in manifest.packages {
-                    if self.locked.contains_key(&entry.name) {
+                    self.pinned_by
+                        .entry(entry.name.clone())
+                        .or_default()
+                        .insert(dep.entry.name.clone());
+                    if let Some(kept) = self.locked.get(&entry.name).cloned() {
+                        self.pin_conflict(&kept, &entry, &dep.entry.name);
                         continue;
                     }
+                    self.origins
+                        .insert(entry.name.clone(), Origin::Manifest(dep.entry.name.clone()));
                     entry.inherited = true;
                     // `PackageEntry.inDirectory` matches only `copy =
                     // false`: an entry with `copy = true` keeps its
@@ -732,6 +760,43 @@ impl Resolver<'_> {
                 reason,
             }),
         }
+    }
+
+    /// Tell when the manifest of `by` pins the Git package of `entry` at
+    /// another commit than the entry that a dependency gave first. Lake
+    /// keeps the first entry with no message. A `require` of the root is
+    /// not a conflict: the user chose it.
+    fn pin_conflict(&mut self, kept: &PackageEntry, entry: &PackageEntry, by: &Name) {
+        let (
+            zan_manifest::Source::Git {
+                rev: kept_rev,
+                input_rev: kept_input,
+                ..
+            },
+            zan_manifest::Source::Git { rev, input_rev, .. },
+        ) = (&kept.source, &entry.source)
+        else {
+            return;
+        };
+        let Some(kept_by) = self.origins.get(&entry.name) else {
+            return;
+        };
+        if kept_rev == rev || *kept_by == Origin::Require(self.input.root.name.clone()) {
+            return;
+        }
+        self.events.push(Event::PinConflict {
+            package: entry.name.clone(),
+            kept: PinOf {
+                by: kept_by.clone(),
+                rev: kept_rev.clone(),
+                input_rev: kept_input.clone(),
+            },
+            ignored: PinOf {
+                by: Origin::Manifest(by.clone()),
+                rev: rev.clone(),
+                input_rev: input_rev.clone(),
+            },
+        });
     }
 
     /// `Workspace.addDepPackage'`: find the lakefile of the dependency
@@ -928,6 +993,8 @@ impl Resolver<'_> {
             manifest,
             text,
             steps: std::mem::take(&mut self.steps),
+            origins: std::mem::take(&mut self.origins),
+            pinned_by: std::mem::take(&mut self.pinned_by),
         }
     }
 

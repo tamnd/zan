@@ -55,7 +55,7 @@ mod source;
 
 pub use epoch::UpdateEpoch;
 pub use error::{Error, PathKind};
-pub use event::{Candidate, Event, Level};
+pub use event::{Candidate, Event, Level, PinOf, pin_source};
 pub use git::ExistingClone;
 pub use require::{InputVer, Require, RequireSource};
 pub use resolve::{Input, Outcome, Resolution, Root, Step, entry_dir, resolve};

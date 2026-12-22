@@ -9,10 +9,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan cache size` shows each project in the record of zan, with the bytes that only the project uses ("own"), the bytes that it shares with the store through hard links ("shared"), and the size of the Mathlib archives that it uses. A project whose directory is missing shows as "directory missing". The JSON event `cache.size` has the new field `projects`, with `path`, `exists`, `toolchain`, `own_bytes`, `shared_bytes`, `archives` and `archive_bytes` for each project. To measure a project, zan reads all of its files, so a large project adds time to the command. zan shows the store first, and on a terminal a line shows how many projects it measured.
 - `zan doctor` warns with Z0517 when zan cannot read `$ZAN_HOME/projects.json`, because `zan gc` then removes nothing.
 - `zan outdated` lists each package of the manifest with its revision, the newest revision that fits the toolchain of the project, and the newest tag with the toolchain that it needs. `none` means that no revision fits, and `?` means that the remote did not answer. zan asks up to 8 remotes at the same time and fetches no history.
-
-### Changed
-
-- `zan cache get` for Mathlib no longer waits for the toolchain install: it clones the packages, computes the hashes and downloads while the install runs, and only the unpack waits. A failed install stops the downloads at once. In a fresh clone, zan clones the packages from its Git store. Lake still clones them for a manifest older than 1.1.0, a path package, `.lake/package-overrides.json` or `LAKE_PKG_URL_MAP`.
+- `zan update` runs with no `--lake-compat` and writes the same files as `lake update`. A name that is not a dependency is an error (Z0303), and two dependencies that pin a package at different commits give a warning (Z0408). zan shows a table of the changes, or `Already up to date`. `zan update batteries --promote` adds a `require` for a package that only a dependency pins.
 
 ### Changed
 

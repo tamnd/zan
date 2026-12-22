@@ -15,6 +15,9 @@ use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError
 use zan_store::Store;
 use zan_workspace::{ReadError, config_of, config_of_toml};
 
+/// How many remotes [`RealSource::prefetch_refs`] asks at the same time.
+const PARALLEL_REFS: usize = 8;
+
 /// The probe and the toolchain that reads `lakefile.lean`. zan opens
 /// them only when a `lakefile.lean` must be read, because most workspaces
 /// have none, and the toolchain can be missing.
@@ -183,6 +186,48 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
         }
     }
 
+    /// Ask the remotes `urls` for their refs in parallel, and keep the
+    /// answers for [`Source::refs`]. A failure is not kept: the resolver
+    /// asks again and gives the error. So the result of the resolver is
+    /// the same with or without this call, only faster.
+    pub(crate) fn prefetch_refs(&mut self, urls: &[String]) {
+        let mut todo: Vec<(String, RemoteUrl)> = Vec::new();
+        for url in urls {
+            if self.refs.contains_key(url) || todo.iter().any(|(u, _)| u == url) {
+                continue;
+            }
+            if let Ok(remote) = remote_url(self.ws, url, &self.user_urls) {
+                todo.push((url.clone(), remote));
+            }
+        }
+        if todo.len() < 2 {
+            return;
+        }
+        let Ok(repos) = self.git.repos() else {
+            return;
+        };
+        let mut found = Vec::new();
+        for chunk in todo.chunks(PARALLEL_REFS) {
+            std::thread::scope(|scope| {
+                let asks: Vec<_> = chunk
+                    .iter()
+                    .map(|(url, remote)| {
+                        scope.spawn(move || {
+                            let refs = repos.open(remote).and_then(|repo| repo.ls_remote(remote));
+                            (url, refs)
+                        })
+                    })
+                    .collect();
+                for ask in asks {
+                    if let Ok((url, Ok(listed))) = ask.join() {
+                        found.push((url.clone(), refs_of(listed)));
+                    }
+                }
+            });
+        }
+        self.refs.extend(found);
+    }
+
     /// The path of a workspace location on the disk.
     fn disk(&self, path: &str) -> PathBuf {
         if path == "." {
@@ -251,18 +296,7 @@ impl Source for RealSource<'_, '_, '_> {
         }
         let (repo, remote) = self.repo(url)?;
         let listed = repo.ls_remote(&remote).map_err(|e| git_error(&e))?;
-        let refs = Refs {
-            head: listed.head,
-            refs: listed
-                .refs
-                .into_iter()
-                .map(|r| Ref {
-                    name: r.name,
-                    oid: r.oid,
-                    peeled: r.peeled,
-                })
-                .collect(),
-        };
+        let refs = refs_of(listed);
         self.refs.insert(url.to_owned(), refs.clone());
         Ok(refs)
     }
@@ -422,6 +456,22 @@ fn request_of(name: &Name, ws_dir: &Path, file: &str, idx: u32) -> Request {
     request.idx = idx;
     request.name = name.to_string();
     request
+}
+
+/// The refs of a remote as the resolver takes them.
+fn refs_of(listed: zan_git::RemoteRefs) -> Refs {
+    Refs {
+        head: listed.head,
+        refs: listed
+            .refs
+            .into_iter()
+            .map(|r| Ref {
+                name: r.name,
+                oid: r.oid,
+                peeled: r.peeled,
+            })
+            .collect(),
+    }
 }
 
 /// [`remote`] with the error as a [`SourceError`].
