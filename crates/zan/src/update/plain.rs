@@ -254,6 +254,14 @@ pub(crate) fn pin_conflicts(
             None => pairs.push((&kept.by, &ignored.by, vec![(package, &**kept, &**ignored)])),
         }
     }
+    // The packages whose Mathlib pin Lake does not use. Their own warning
+    // already says that the cache does not fit, so other pairs do not say
+    // it again.
+    let mathlib_ignored: BTreeSet<&Name> = pairs
+        .iter()
+        .filter(|(_, ignored, _)| **ignored == Origin::Manifest(mathlib()))
+        .flat_map(|(_, _, packages)| packages.iter().map(|(name, _, _)| *name))
+        .collect();
     let pin = |p: &PinOf| {
         format!(
             "{}{}",
@@ -302,7 +310,9 @@ pub(crate) fn pin_conflicts(
                 let cached: Vec<&str> = packages
                     .iter()
                     .zip(&names)
-                    .filter(|((package, _, _), _)| mathlib_reaches(package, resolution))
+                    .filter(|((package, _, _), _)| {
+                        !mathlib_ignored.contains(package) && mathlib_reaches(package, resolution)
+                    })
                     .map(|(_, name)| name.as_str())
                     .collect();
                 if !cached.is_empty() {

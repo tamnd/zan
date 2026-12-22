@@ -7,8 +7,8 @@ use zan_errors::Code;
 use zan_reservoir::{Package, Version};
 use zan_resolver::origin::Origin;
 use zan_resolver::select::{
-    Choice, Newest, Notice, Rule, SelectError, TAGS_TO_CHECK, ToolchainMatch, Wanted, newest,
-    select,
+    Choice, Newest, Notice, Rule, SelectError, TAGS_TO_CHECK, ToolchainMatch, Wanted, at_rev,
+    newest, newest_release, select,
 };
 use zan_resolver::{
     ConfigLang, Location, PinOf, Ref, Refs, Require, Source, SourceError, lasting_rev, pin_fits,
@@ -596,6 +596,46 @@ fn lean_toolchain_is_read_under_sub_dir() {
         let err = select(&wanted, &tc("v4.37.1"), ToolchainMatch::Strict, &mut repo).unwrap_err();
         assert_eq!(err.code(), Code::UnsafePackagePath, "{bad}");
     }
+}
+
+#[test]
+fn newest_release_skips_the_release_candidates() {
+    let mut repo = Repo::new()
+        .tag("v4.38.0", &lean("v4.38.0"))
+        .tag("v4.39.0-rc1", &lean("v4.39.0-rc1"))
+        .tip(&lean("v4.39.0"));
+    let found = newest_release(&batteries(&[]), &mut repo).unwrap();
+    assert_eq!((found.rev.as_str(), found.tag), ("v4.38.0", true));
+    assert_eq!(found.toolchain, Some(tc("v4.38.0")));
+    let found = newest(&batteries(&[]), &mut repo).unwrap();
+    assert_eq!(found.rev, "v4.39.0-rc1");
+
+    // With only release candidates, the newest tag wins.
+    let mut repo = Repo::new()
+        .tag("v4.39.0-rc1", &lean("v4.39.0-rc1"))
+        .tag("v4.39.0-rc2", &lean("v4.39.0-rc2"));
+    let found = newest_release(&batteries(&[]), &mut repo).unwrap();
+    assert_eq!(found.rev, "v4.39.0-rc2");
+}
+
+#[test]
+fn at_rev_reads_a_tag_a_branch_or_a_commit() {
+    let sha = "a".repeat(40);
+    let mut repo = Repo::new()
+        .tag("v4.38.0", &lean("v4.38.0"))
+        .tip(&lean("v4.39.0"))
+        .commit(&sha, &lean("v4.37.0"));
+    let found = at_rev(&batteries(&[]), "v4.38.0", &mut repo)
+        .unwrap()
+        .unwrap();
+    assert_eq!((found.commit.as_str(), found.tag), ("commit-v4.38.0", true));
+    assert_eq!(found.toolchain, Some(tc("v4.38.0")));
+    let found = at_rev(&batteries(&[]), "main", &mut repo).unwrap().unwrap();
+    assert_eq!((found.commit.as_str(), found.tag), ("commit-main", false));
+    let found = at_rev(&batteries(&[]), &sha, &mut repo).unwrap().unwrap();
+    assert_eq!(found.toolchain, Some(tc("v4.37.0")));
+    // The resolver says what is wrong with a name that is not there.
+    assert_eq!(at_rev(&batteries(&[]), "v9", &mut repo).unwrap(), None);
 }
 
 #[test]
