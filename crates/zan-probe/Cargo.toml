@@ -1,0 +1,25 @@
+[package]
+name = "zan-probe"
+description = "Read a lakefile.lean with the Lake of its toolchain, through a small Lean program, and cache the result."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../INTERNAL.md"
+exclude = ["tests/**"]
+
+[dependencies]
+blake3.workspace = true
+serde_json.workspace = true
+zan-errors.workspace = true
+zan-fs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+toml_edit.workspace = true
+
+[lints]
+workspace = true
