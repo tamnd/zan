@@ -38,12 +38,18 @@ pub(super) fn install(d: &mut Doctor<'_>) {
                 "method",
                 format!("installed by {}, which also updates it", manager.name()),
             ),
-            None => Check::warn(
+            // A container image or a downloaded binary has no receipt
+            // either. That is normal, so the check does not warn.
+            None if in_container() => Check::ok(
                 "install",
                 "method",
-                "no install receipt, so `zan self update` cannot update this zan",
-            )
-            .fix("install zan with the installer, or update it with the tool that installed it"),
+                "in a container image, which also updates it",
+            ),
+            None => Check::ok(
+                "install",
+                "method",
+                "no install receipt. Update zan with the tool that installed it",
+            ),
         },
     };
     d.push(check);
@@ -167,11 +173,17 @@ pub(super) fn path(d: &mut Doctor<'_>) {
                 format!("{} not on PATH", list_is(&missing)),
             )
             .fix(format!(
-                "install zan with the installer, which puts the proxies in {}",
+                "run `zan self install`, which puts the proxies in {}",
                 d.show(&bin)
             )),
         );
     }
+}
+
+/// Tell if zan runs in a Docker or Podman container.
+fn in_container() -> bool {
+    cfg!(target_os = "linux")
+        && (Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists())
 }
 
 /// `a is` or `a, b are`.

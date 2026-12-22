@@ -296,12 +296,16 @@ pub enum Manager {
 
 impl Manager {
     /// Guess the package manager from the path of the executable.
+    ///
+    /// `cargo install --root <dir>` and `cargo binstall` put the binary in
+    /// `<dir>/bin` and list it in `<dir>/.crates.toml`, so zan reads that
+    /// file too.
     pub fn detect(exe: &Path) -> Option<Self> {
         let path = exe.to_string_lossy().replace('\\', "/").to_lowercase();
         let has = |part: &str| path.contains(part);
         if has("/cellar/") || has("/homebrew/") || has("/linuxbrew/") {
             Some(Self::Homebrew)
-        } else if has("/.cargo/bin/") {
+        } else if has("/.cargo/bin/") || cargo_lists_zan(exe) {
             Some(Self::Cargo)
         } else if has("/pipx/") {
             Some(Self::Pipx)
@@ -314,6 +318,14 @@ impl Manager {
         } else {
             None
         }
+    }
+
+    /// Tell if the package manager owns the directory of the binary, so
+    /// that `zan self install` must not write in it. The packages of
+    /// Homebrew, Scoop and `WinGet` make the proxies. `cargo install` gives
+    /// only the binary, in a directory that the user owns.
+    pub fn owns_bin_dir(self) -> bool {
+        !matches!(self, Self::Cargo)
     }
 
     /// The name of the package manager.
@@ -351,6 +363,17 @@ impl Manager {
             Self::Winget => "winget uninstall tamnd.zan",
         }
     }
+}
+
+/// Tell if the install root of cargo above `exe` lists the package `zan`.
+/// The root is the parent of the directory of the binary.
+fn cargo_lists_zan(exe: &Path) -> bool {
+    let Some(root) = exe.parent().and_then(Path::parent) else {
+        return false;
+    };
+    [".crates.toml", ".crates2.json"]
+        .iter()
+        .any(|file| fs::read_to_string(root.join(file)).is_ok_and(|text| text.contains("\"zan ")))
 }
 
 #[cfg(test)]
@@ -469,5 +492,26 @@ mod tests {
         for (path, want) in cases {
             assert_eq!(Manager::detect(Path::new(path)), want, "{path}");
         }
+    }
+
+    #[test]
+    fn cargo_install_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("bin").join("zan");
+        assert_eq!(Manager::detect(&exe), None);
+        fs::write(
+            tmp.path().join(".crates.toml"),
+            "[v1]\n\"zan 0.0.3 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"zan\"]\n",
+        )
+        .unwrap();
+        assert_eq!(Manager::detect(&exe), Some(Manager::Cargo));
+        fs::write(
+            tmp.path().join(".crates.toml"),
+            "[v1]\n\"zanzibar 1.0.0\" = []\n",
+        )
+        .unwrap();
+        assert_eq!(Manager::detect(&exe), None);
+        assert!(!Manager::Cargo.owns_bin_dir());
+        assert!(Manager::Homebrew.owns_bin_dir());
     }
 }

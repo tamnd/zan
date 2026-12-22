@@ -58,12 +58,12 @@ pub struct Removed {
     pub warnings: Vec<String>,
 }
 
-fn is_inside(path: &Path, dir: &Path) -> bool {
+pub(crate) fn is_inside(path: &Path, dir: &Path) -> bool {
     path.starts_with(dir)
 }
 
 /// The home of elan: `ELAN_HOME`, or `.elan` in the home directory.
-fn elan_home(lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+pub(crate) fn elan_home(lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let var = |name: &str| lookup(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     var("ELAN_HOME").or_else(|| user_home(lookup).map(|home| home.join(".elan")))
 }
@@ -210,7 +210,7 @@ pub fn uninstall(plan: &Plan) -> Result<Removed, Error> {
 ///
 /// Windows does not delete a running executable. zan renames it and starts
 /// a `cmd` process that deletes it after zan exits.
-fn remove_file(path: &Path) -> Result<bool, Error> {
+pub(crate) fn remove_file(path: &Path) -> Result<bool, Error> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),

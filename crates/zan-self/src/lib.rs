@@ -1,4 +1,4 @@
-//! `zan self update` and `zan self uninstall`.
+//! `zan self update`, `zan self install` and `zan self uninstall`.
 //!
 //! The installers (`install.sh` and `install.ps1`) put the `zan` binary and
 //! its proxy links in one directory and write an install receipt. This crate
@@ -8,10 +8,12 @@
 //!
 //! zan never changes the files of elan. A zan that a package manager
 //! installed has no receipt, and then zan tells the user to use the package
-//! manager.
+//! manager. `cargo install` gives only the binary, so [`link_proxies`] makes
+//! the proxies next to it.
 
 mod archive;
 mod error;
+mod proxies;
 mod receipt;
 mod release;
 mod replace;
@@ -21,6 +23,7 @@ mod version;
 
 pub use archive::{MAX_BINARY, extract};
 pub use error::Error;
+pub use proxies::{Linked, find_proxies, is_zan_binary, link_proxies, proxy_path, remove_proxies};
 pub use receipt::{DEFAULT_PROXIES, Manager, PathEdit, RECEIPT, Receipt, SCHEMA, zan_home};
 pub use release::{
     DEFAULT_API, DEFAULT_DOWNLOAD, MAX_ARCHIVE, Release, Source, find_checksum, parse_releases,
@@ -114,6 +117,7 @@ pub(crate) fn load_receipt(
     let Some(receipt) = Receipt::load(&path)? else {
         return Err(Error::NoReceipt {
             path,
+            exe: exe.to_owned(),
             manager: Manager::detect(exe),
             uninstall,
         });

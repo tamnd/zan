@@ -17,6 +17,8 @@ pub enum Error {
     NoReceipt {
         /// The path of the receipt that zan looked for.
         path: PathBuf,
+        /// The running zan.
+        exe: PathBuf,
         /// The package manager that installed zan, if zan can tell.
         manager: Option<Manager>,
         /// The command was `zan self uninstall`, not `zan self update`.
@@ -146,6 +148,16 @@ impl Error {
                 "Set `{var}`, or set `ZAN_HOME` to the data directory of zan"
             )),
             Error::NoReceipt {
+                manager: Some(Manager::Cargo),
+                uninstall: false,
+                ..
+            } => diagnostic
+                .cause(format!("{} installed this zan", Manager::Cargo.name()))
+                .hint(format!(
+                    "Run `{}`, then `zan self install` to link the proxies to the new zan",
+                    Manager::Cargo.update_command()
+                )),
+            Error::NoReceipt {
                 manager: Some(manager),
                 uninstall,
                 ..
@@ -169,10 +181,14 @@ impl Error {
             Error::NoReceipt {
                 manager: None,
                 uninstall: true,
+                exe,
                 ..
             } => diagnostic
                 .cause("the installer of zan writes the receipt, and a package manager does not")
-                .hint("Remove zan with the tool that installed it"),
+                .hint(format!(
+                    "Remove `{}`, or remove zan with the tool that installed it",
+                    exe.display()
+                )),
             Error::Receipt { .. } => diagnostic
                 .hint("Install zan again with the installer from https://zan.tamnd.com"),
             Error::OtherInstall { receipt_dir, .. } => diagnostic
@@ -324,13 +340,33 @@ mod tests {
         };
         assert_eq!(e.code(), Code::VerifyFailed);
         assert_eq!(e.to_diagnostic().hints().len(), 1);
-        let e = Error::NoReceipt {
-            path: "/h/receipt.json".into(),
-            manager: Some(Manager::Homebrew),
-            uninstall: false,
+        let no_receipt = |manager, uninstall| {
+            Error::NoReceipt {
+                path: "/h/receipt.json".into(),
+                exe: "/h/bin/zan".into(),
+                manager,
+                uninstall,
+            }
+            .to_diagnostic()
         };
-        let d = e.to_diagnostic();
+        let d = no_receipt(Some(Manager::Homebrew), false);
         assert_eq!(d.code(), Code::SettingInvalid);
         assert_eq!(d.hints(), ["Run `brew upgrade zan`"]);
+        let d = no_receipt(Some(Manager::Scoop), false);
+        assert_eq!(d.hints(), ["Run `scoop update zan`"]);
+        let d = no_receipt(Some(Manager::Cargo), false);
+        assert_eq!(
+            d.hints(),
+            [
+                "Run `cargo install --locked zan`, then `zan self install` to link the proxies to the new zan"
+            ]
+        );
+        let d = no_receipt(Some(Manager::Cargo), true);
+        assert_eq!(d.hints(), ["Run `cargo uninstall zan`"]);
+        let d = no_receipt(None, true);
+        assert_eq!(
+            d.hints(),
+            ["Remove `/h/bin/zan`, or remove zan with the tool that installed it"]
+        );
     }
 }
