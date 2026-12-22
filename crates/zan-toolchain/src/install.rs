@@ -90,7 +90,12 @@ pub fn install(
         sha256: Some(Sha256(target.sha256)),
         size: Some(target.asset.size),
     };
-    let mut options = ExtractOptions::default();
+    // The store syncs the file system before it links the files, so the
+    // disk can write each file while the next ones unpack.
+    let mut options = ExtractOptions {
+        start_write: true,
+        ..ExtractOptions::default()
+    };
     if let Some(unpacked) = target.asset.unpacked {
         // The limit counts the top-level directory of the archive too.
         options.limits = Limits::exact(u64::from(unpacked.entries) + 1, unpacked.size);

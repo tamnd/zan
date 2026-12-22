@@ -73,6 +73,10 @@ pub struct ExtractOptions {
     pub read_only: bool,
     /// The current time, used to clamp file times.
     pub now: SystemTime,
+    /// Start the write-back of each file to the disk when it is complete,
+    /// and do not wait for it (see [`zan_fs::start_write`]). This helps a
+    /// caller that syncs the files later. The default is off.
+    pub start_write: bool,
 }
 
 impl Default for ExtractOptions {
@@ -82,6 +86,7 @@ impl Default for ExtractOptions {
             case_insensitive: cfg!(any(windows, target_os = "macos")),
             read_only: true,
             now: SystemTime::now(),
+            start_write: false,
         }
     }
 }
@@ -191,7 +196,7 @@ pub(crate) fn extract_into<R: Read>(
                     read_only: options.read_only,
                 };
                 let offset = reader.offset();
-                let digest = write_file(
+                let (digest, file) = write_file(
                     &mut reader,
                     header.size,
                     &path,
@@ -200,6 +205,10 @@ pub(crate) fn extract_into<R: Read>(
                     mode,
                     offset,
                 )?;
+                if options.start_write {
+                    zan_fs::start_write(&file);
+                }
+                drop(file);
                 summary.blake3.push((rel, digest));
                 summary.files += 1;
                 summary.unpacked_size += header.size;
@@ -236,7 +245,7 @@ fn write_file<R: Read>(
     mtime: SystemTime,
     mode: Mode,
     offset: u64,
-) -> Result<[u8; 32], Error> {
+) -> Result<([u8; 32], File), Error> {
     let mut hasher = blake3::Hasher::new();
     let mut file = File::options()
         .write(true)
@@ -262,7 +271,7 @@ fn write_file<R: Read>(
     file.set_modified(mtime)
         .map_err(io_error("set the time of", path))?;
     set_mode(&file, mode).map_err(io_error("set the permissions of", path))?;
-    Ok(*hasher.finalize().as_bytes())
+    Ok((*hasher.finalize().as_bytes(), file))
 }
 
 #[cfg(unix)]

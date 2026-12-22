@@ -222,6 +222,56 @@ pub fn sync_filesystem(path: &Path) -> Result<bool> {
     }
 }
 
+/// Ask the kernel to start to write the data of `file` to the disk, and do
+/// not wait for it.
+///
+/// A program that writes many files and then syncs the file system, as a
+/// toolchain install does, otherwise waits for most of the data at the
+/// sync: the kernel starts the write-back late. On Linux one background
+/// thread calls `sync_file_range` with `SYNC_FILE_RANGE_WRITE` for each
+/// file. That call can block when the queue of the disk is full, so the
+/// caller only gives a copy of the descriptor to the thread. When the
+/// thread is behind, zan drops the request. This is only a hint: it does
+/// not make the data durable, and errors are ignored. On other platforms
+/// it does nothing.
+pub fn start_write(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        use std::sync::mpsc::{SyncSender, sync_channel};
+        static QUEUE: OnceLock<Option<SyncSender<File>>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (tx, rx) = sync_channel::<File>(256);
+            std::thread::Builder::new()
+                .name("zan-start-write".into())
+                .spawn(move || {
+                    for file in rx {
+                        write_back(&file);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let (Some(queue), Ok(copy)) = (queue, file.try_clone()) {
+            let _ = queue.try_send(copy);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+/// Start the write-back of all of `file`.
+#[cfg(target_os = "linux")]
+fn write_back(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` keeps the descriptor open for the whole call, and the
+    // call reads no memory of this process.
+    #[allow(unsafe_code, reason = "rustix has no sync_file_range")]
+    unsafe {
+        libc::sync_file_range(file.as_raw_fd(), 0, 0, libc::SYNC_FILE_RANGE_WRITE);
+    }
+}
+
 /// Returns `true` if `name` is the name of a temporary file from this module.
 #[allow(
     clippy::case_sensitive_file_extension_comparisons,

@@ -121,6 +121,33 @@ fn unpack_writes_the_tree() {
 }
 
 #[test]
+fn start_write_makes_the_same_tree() {
+    let root = tempfile::tempdir().unwrap();
+    let archive = zstd(&sample());
+    let expected = Expected {
+        sha256: Some(Sha256::of(&archive)),
+        size: Some(archive.len() as u64),
+    };
+    let now = SystemTime::now();
+    let mut results = Vec::new();
+    for start_write in [false, true] {
+        let dest = root.path().join(format!("dest-{start_write}"));
+        let options = ExtractOptions {
+            now,
+            start_write,
+            ..options()
+        };
+        let unpacked = zan_fetch::unpack(&archive[..], &dest, &expected, &options).unwrap();
+        for (rel, digest) in &unpacked.summary.blake3 {
+            let bytes = fs::read(dest.join(rel)).unwrap();
+            assert_eq!(digest, blake3::hash(&bytes).as_bytes(), "{rel}");
+        }
+        results.push(unpacked.summary);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
 fn writable_when_asked() {
     let root = tempfile::tempdir().unwrap();
     let dest = root.path().join("dest");
