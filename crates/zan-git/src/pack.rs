@@ -79,8 +79,21 @@ impl Repo<'_> {
         )
     }
 
-    /// Makes the pack of `rev`: all objects of the commit, all commits of
-    /// its history, and the tags that point into these with their tag
+    /// The commits of the history of `rev`, one id on each line. The store
+    /// has all commits after a fetch, so git needs no network for this, and
+    /// zan can get the list while git reads the files of `rev`. For Mathlib
+    /// the list has 37 000 commits and takes about 1 second.
+    pub(crate) fn history(&self, rev: &Rev) -> Result<Vec<u8>, Error> {
+        let git = self.store().git();
+        let mut cmd = git.local();
+        cmd.arg("--git-dir")
+            .arg(self.path())
+            .args(["rev-list", rev.as_str()]);
+        Ok(git.run(cmd, "rev-list", None)?.stdout)
+    }
+
+    /// Makes the pack of `rev`: all objects of the commit, the commits in
+    /// `history`, and the tags that point into these with their tag
     /// objects. The store must have the objects of the commit, for example
     /// after a checkout of it. The caller holds the lock.
     ///
@@ -93,30 +106,55 @@ impl Repo<'_> {
     /// and renames them into place: the tags, the pack, then the index. A
     /// crash leaves no index or an index that does not match the pack, and
     /// [`Repo::rev_pack`] does not take that as a pack.
-    pub(crate) fn build_pack(&self, rev: &Rev) -> Result<RevPack, Error> {
+    pub(crate) fn build_pack(&self, rev: &Rev, history: &[u8]) -> Result<RevPack, Error> {
         let staging = self
             .store()
             .tmp_dir()
             .join(format!("git-{}-pack-{}", self.id(), unique()));
         fs::create_dir_all(&staging).map_err(Error::io("create directory", &staging))?;
-        let result = self.build_pack_in(rev, &staging);
+        let result = self.build_pack_in(rev, history, &staging);
         let _ = zan_store::remove_tree(&staging);
         result
     }
 
-    fn build_pack_in(&self, rev: &Rev, staging: &Path) -> Result<RevPack, Error> {
+    /// Removes the pack of `rev` from the store, if it is there. The index
+    /// goes first, so no part of the pack looks complete. The caller holds
+    /// the lock.
+    pub(crate) fn remove_rev_pack(&self, rev: &Rev) -> Result<(), Error> {
+        let (pack, idx, tags) = self.pack_paths(rev);
+        for old in [&idx, &pack, &tags] {
+            zan_store::remove_tree(old).map_err(Error::io("remove", old))?;
+        }
+        Ok(())
+    }
+
+    fn build_pack_in(&self, rev: &Rev, history: &[u8], staging: &Path) -> Result<RevPack, Error> {
         let git = self.store().git();
+        // The HEAD of the store names a branch that does not exist. With
+        // such a HEAD, git pack-objects looks for the name `HEAD` in all
+        // places for refs once for each object. For Mathlib that is 48 000
+        // objects and 600 000 failed file lookups: 1.5 seconds more on a
+        // quiet machine and 5 seconds on a busy one. A detached HEAD stops
+        // this. Nothing in the store reads HEAD.
+        let mut head = git.local();
+        head.arg("--git-dir").arg(self.path()).args([
+            "update-ref",
+            "--no-deref",
+            "HEAD",
+            rev.as_str(),
+        ]);
+        git.run(head, "update-ref", None)?;
         // The objects of the commit, with their paths, which help git find
         // deltas. Then all commits of the history, with no trees.
-        let mut list = Vec::new();
-        for args in [
-            &["rev-list", "--objects", "--no-walk", rev.as_str()][..],
-            &["rev-list", rev.as_str()][..],
-        ] {
-            let mut cmd = git.local();
-            cmd.arg("--git-dir").arg(self.path()).args(args);
-            list.extend(git.run(cmd, "rev-list", None)?.stdout);
-        }
+        let mut cmd = git.local();
+        cmd.arg("--git-dir").arg(self.path()).args([
+            "rev-list",
+            "--objects",
+            "--no-walk",
+            rev.as_str(),
+        ]);
+        let mut list = git.run(cmd, "rev-list", None)?.stdout;
+        list.extend_from_slice(history);
         let list_file = staging.join("objects");
         fs::write(&list_file, &list).map_err(Error::io("write", &list_file))?;
         let input = File::open(&list_file).map_err(Error::io("open", &list_file))?;
@@ -147,11 +185,7 @@ impl Repo<'_> {
         let (pack, idx, tag_file) = self.pack_paths(rev);
         let dir = self.path().join(PACKS);
         fs::create_dir_all(&dir).map_err(Error::io("create directory", &dir))?;
-        // The index goes first, so no old pack looks complete while zan
-        // replaces it.
-        for old in [&idx, &pack, &tag_file] {
-            zan_store::remove_tree(old).map_err(Error::io("remove", old))?;
-        }
+        self.remove_rev_pack(rev)?;
         for (from, to) in [(&new_tags, &tag_file), (&new_pack, &pack), (&new_idx, &idx)] {
             sync_read_only(from)?;
             fs::rename(from, to).map_err(Error::io("rename", from))?;

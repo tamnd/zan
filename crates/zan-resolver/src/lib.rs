@@ -57,5 +57,5 @@ pub use error::{Error, PathKind};
 pub use event::{Candidate, Event, Level};
 pub use git::ExistingClone;
 pub use require::{InputVer, Require, RequireSource};
-pub use resolve::{Input, Outcome, Resolution, Root, Step, resolve};
+pub use resolve::{Input, Outcome, Resolution, Root, Step, entry_dir, resolve};
 pub use source::{ConfigLang, Location, Ref, Refs, Source, SourceError};

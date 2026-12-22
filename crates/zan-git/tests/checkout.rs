@@ -700,6 +700,38 @@ fn a_broken_pack_is_made_again() {
     assert_works_alone(&fx, &fx.path("a/dep"), c2);
 }
 
+/// The cheap check reads only the ends of a pack. When git cannot read a
+/// pack that passes it, zan removes the pack, makes it again from the store
+/// and tries once more.
+#[test]
+fn a_pack_with_a_damaged_middle_is_made_again() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let c2 = &fx.revs[2];
+    fx.checkout(&repos, c2, &fx.path("a/dep"));
+    let pack = store_pack(&repos, &fx, c2);
+    let mut bad = fs::read(&pack).unwrap();
+    // The header and the checksum at the end stay as they are.
+    let end = bad.len() - 20;
+    for byte in &mut bad[end / 2..end] {
+        *byte ^= 0xff;
+    }
+    // The pack is read-only and the package of before links to it, so the
+    // damaged pack is a new file.
+    zan_store::remove_tree(&pack).unwrap();
+    fs::write(&pack, &bad).unwrap();
+    fx.go_offline();
+
+    fx.checkout(&repos, c2, &fx.path("b/dep"));
+    assert_ne!(fs::read(&pack).unwrap(), bad);
+    assert_works_alone(&fx, &fx.path("b/dep"), c2);
+    assert_works_alone(&fx, &fx.path("a/dep"), c2);
+    // The next checkout uses the new pack.
+    fx.checkout(&repos, c2, &fx.path("c/dep"));
+    assert_works_alone(&fx, &fx.path("c/dep"), c2);
+}
+
 /// With `LinkMode::Copy` the package gets its own copy of the pack.
 #[test]
 fn a_copy_of_the_pack_is_a_file_of_its_own() {

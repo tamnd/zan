@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zan_errors::Code;
@@ -15,6 +15,7 @@ use zan_store::Store;
 use crate::config;
 use crate::error::Error;
 use crate::git::Git;
+use crate::pack::RevPack;
 use crate::rev::Rev;
 use crate::url::{RemoteUrl, RepoId};
 
@@ -260,7 +261,8 @@ impl Repo<'_> {
     ///
     /// The first checkout of a revision makes its pack in the store, and
     /// later checkouts use it with no fetch. The tags in the pack are the
-    /// tags that the store had then.
+    /// tags that the store had then. When git cannot read the pack, zan
+    /// makes it again from the store and tries once more.
     ///
     /// zan makes the checkout in a temporary directory next to `dir` and
     /// renames it, so `dir` is complete or absent.
@@ -300,9 +302,35 @@ impl Repo<'_> {
         // Other checkouts of this name wait for the same lock.
         let prefix = format!(".{}.zan-", name.to_string_lossy());
         remove_dirs_with_prefix(parent, &prefix)?;
-        let tmp = parent.join(format!("{prefix}{}", unique()));
+        let pack = self.rev_pack(rev);
+        let had_pack = pack.is_some();
+        let done = self.checkout_once(rev, dir, &parent.join(&prefix), manifest_url, from, pack);
+        if had_pack && matches!(done, Err(Error::Git { .. })) {
+            // The cheap check of the pack reads only its ends, so damage in
+            // the middle shows up only now. git ran with no network, so the
+            // pack is the cause. zan makes it again from the store.
+            self.remove_rev_pack(rev)?;
+            return self.checkout_once(rev, dir, &parent.join(&prefix), manifest_url, from, None);
+        }
+        done
+    }
+
+    /// Checks out `rev` into a new temporary directory that starts with
+    /// `prefix`, and renames it to `dir`.
+    fn checkout_once(
+        &self,
+        rev: &Rev,
+        dir: &Path,
+        prefix: &Path,
+        manifest_url: &str,
+        from: &RemoteUrl,
+        pack: Option<RevPack>,
+    ) -> Result<(), Error> {
+        let mut tmp = prefix.as_os_str().to_owned();
+        tmp.push(unique());
+        let tmp = PathBuf::from(tmp);
         let done = self
-            .checkout_into(rev, &tmp, manifest_url, from)
+            .checkout_into(rev, &tmp, manifest_url, from, pack)
             .and_then(|()| fs::rename(&tmp, dir).map_err(Error::io("rename", &tmp)));
         if done.is_err() {
             let _ = fs::remove_dir_all(&tmp);
@@ -461,6 +489,7 @@ impl Repo<'_> {
         tmp: &Path,
         manifest_url: &str,
         from: &RemoteUrl,
+        pack: Option<RevPack>,
     ) -> Result<(), Error> {
         let git = &self.store.git;
         // `git init` finds the settings of the file system, for example
@@ -487,11 +516,13 @@ impl Repo<'_> {
             },
         )?;
         // With the pack of the revision, the package has all objects, and
-        // git reads them from it. Else git reads the files from the store,
-        // which fetches what it does not have, and then zan makes the pack.
-        let pack = self.rev_pack(rev);
-        let objects = if pack.is_some() { &git_dir } else { &self.path };
-        let mut cmd: Command = git.remote(from);
+        // git reads them from it with no network. Else git reads the files
+        // from the store, which fetches what it does not have, and then zan
+        // makes the pack.
+        let (mut cmd, objects) = match &pack {
+            Some(_) => (git.local(), &git_dir),
+            None => (git.remote(from), &self.path),
+        };
         for (key, value) in &probed {
             cmd.arg("-c").arg(format!("core.{key}={value}"));
         }
@@ -503,10 +534,19 @@ impl Repo<'_> {
             .args(["read-tree", "-u", "--reset", rev.as_str()]);
         if let Some(pack) = pack {
             self.place_pack(&pack, &git_dir)?;
-            git.run(cmd, "read-tree", Some(from))?;
+            git.run(cmd, "read-tree", None)?;
         } else {
-            git.run(cmd, "read-tree", Some(from))?;
-            let pack = self.build_pack(rev)?;
+            // The list of commits for the pack needs only the store, so zan
+            // gets it while read-tree waits for the network.
+            let history = thread::scope(|scope| {
+                let history = scope.spawn(|| self.history(rev));
+                let read = git.run(cmd, "read-tree", Some(from));
+                let history = history
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                read.and(history)
+            })?;
+            let pack = self.build_pack(rev, &history)?;
             self.place_pack(&pack, &git_dir)?;
         }
         Ok(())
