@@ -427,10 +427,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join(".profile");
         fs::write(&file, "a\r\nexport X # zan\nb\nexport X # zan").unwrap();
-        assert!(remove_line(&file, "export X # zan").unwrap());
+        assert!(remove_line(&file, "export X # zan", true).unwrap());
         assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nb\n");
-        assert!(!remove_line(&file, "export X # zan").unwrap());
-        assert!(!remove_line(&tmp.path().join("missing"), "x").unwrap());
+        assert!(!remove_line(&file, "export X # zan", true).unwrap());
+        assert!(!remove_line(&tmp.path().join("missing"), "x", true).unwrap());
     }
 
     #[cfg(unix)]
@@ -443,7 +443,7 @@ mod tests {
         fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
         let link = tmp.path().join(".profile");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(remove_line(&link, "line").unwrap());
+        assert!(remove_line(&link, "line", true).unwrap());
         assert!(
             fs::symlink_metadata(&link)
                 .unwrap()
