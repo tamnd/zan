@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `zan-dev stress` runs 64 processes on one store for a minute. They add files and check them out, read, install and uninstall toolchains, prune and run gc, while the driver kills a random process about every 200 ms. A local server serves three small toolchains and fails some requests on purpose. At the end the driver checks the whole store. The run prints its seed, and `--seed` runs the same schedule again. CI runs it for 45 seconds on Linux, macOS and Windows for each pull request, and a nightly workflow runs it for 30 minutes.
+
 ## 0.0.3 - 2026-12-22
 
 This release installs and runs Lean toolchains. It is the first release with installers and packages, and the first that is not a GitHub pre-release. Install it with `curl -LsSf https://zan.tamnd.com/install.sh | sh` on Linux and macOS, `irm https://zan.tamnd.com/install.ps1 | iex` on Windows, `brew install tamnd/tap/zan`, `scoop install tamnd/zan`, or `cargo install zan --locked && zan self install`. The image `ghcr.io/tamnd/zan` has zan, the proxies and git. The `toolchain`, `cache`, `gc`, `new`, `init`, `doctor` and `self` commands work, and the `lean` and `lake` proxies run the active toolchain. Build a project with `lake build` through the proxy. `zan build`, `zan add`, `zan update` and the other package commands are not available yet, and they exit with status 1.

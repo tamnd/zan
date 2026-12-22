@@ -218,10 +218,35 @@ jobs:
           persist-credentials: false
       - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
 
+  stress:
+    name: Stress (${{ matrix.os }})
+    # 64 processes on one store, with kills, and a check of the store at the
+    # end (section 18.5 of the spec). One run has a fixed seed and one run a
+    # new seed. A failed run prints its seed and the command that runs it
+    # again.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p zan-dev --locked
+      - name: Stress with seed 1
+        run: cargo run -p zan-dev --locked -- stress --seed 1 --seconds 45
+      - name: Stress with a new seed
+        run: cargo run -p zan-dev --locked -- stress --seconds 45
+
   ci-success:
     name: CI success
     if: always()
-    needs: [fmt, clippy, test, installer, musl, size, package, msrv, deny, typos, zizmor]
+    needs: [fmt, clippy, test, installer, stress, musl, size, package, msrv, deny, typos, zizmor]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
