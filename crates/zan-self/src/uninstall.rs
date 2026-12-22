@@ -352,24 +352,52 @@ fn remove_user_path(_dir: &Path) -> Result<bool, String> {
 
 /// The files that a size count has seen. The store links each file of a
 /// toolchain into its tree, so the same data has two or more names. On
-/// Windows each name counts.
+/// macOS the programs and libraries are clones, which share the data too.
+/// On Windows each name counts.
 #[derive(Debug, Default)]
 #[cfg_attr(not(unix), allow(dead_code))]
-struct Seen(std::collections::HashSet<(u64, u64)>);
+struct Seen(std::collections::HashSet<(bool, u64, u64)>);
 
 impl Seen {
-    /// Gives `true` the first time it sees the data of `meta`.
+    /// Gives `true` the first time it sees the data of `path`. A clone
+    /// group counts by its clone id, and other files by their inode.
     #[cfg(unix)]
-    fn first(&mut self, meta: &fs::Metadata) -> bool {
+    fn first(&mut self, path: &Path, meta: &fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
-        meta.nlink() < 2 || self.0.insert((meta.dev(), meta.ino()))
+        if may_be_clone(path, meta)
+            && let Some(group) = zan_fs::clone_group(path)
+        {
+            return self.0.insert((true, meta.dev(), group.id));
+        }
+        meta.nlink() < 2 || self.0.insert((false, meta.dev(), meta.ino()))
     }
 
     #[cfg(not(unix))]
     #[allow(clippy::unused_self)]
-    fn first(&mut self, _meta: &fs::Metadata) -> bool {
+    fn first(&mut self, _path: &Path, _meta: &fs::Metadata) -> bool {
         true
     }
+}
+
+/// Whether `path` can be a clone that zan made: on macOS, a program or a
+/// library, or a store object with one name.
+#[cfg(unix)]
+fn may_be_clone(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let object = meta.nlink() == 1
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == "objects-v1");
+    object
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| zan_fs::loaded_by_dyld(n, meta.mode() & 0o111 != 0))
 }
 
 /// The total size of the files in `path`. zan does not follow symlinks, and
@@ -379,7 +407,11 @@ fn dir_size(path: &Path, seen: &mut Seen) -> u64 {
         return 0;
     };
     if !meta.is_dir() {
-        return if seen.first(&meta) { meta.len() } else { 0 };
+        return if seen.first(path, &meta) {
+            meta.len()
+        } else {
+            0
+        };
     }
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
@@ -480,6 +512,21 @@ mod tests {
         assert_eq!(dir_size(tmp.path(), &mut seen), 10);
         // A second directory with the same file adds nothing.
         assert_eq!(dir_size(&tmp.path().join("tree"), &mut seen), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clone_counts_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let object = tmp.path().join("objects-v1/ab/ab12");
+        let lib = tmp.path().join("toolchains-v1/t/lib/libLake_shared.dylib");
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        fs::write(&object, [7; 10]).unwrap();
+        zan_fs::LinkMode::Clone.link(&object, &lib).unwrap();
+        let mut seen = Seen::default();
+        assert_eq!(dir_size(tmp.path(), &mut seen), 10);
+        assert_eq!(dir_size(&tmp.path().join("toolchains-v1"), &mut seen), 0);
     }
 
     #[test]

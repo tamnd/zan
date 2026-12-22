@@ -7,6 +7,7 @@
 mod atomic;
 mod busy;
 mod cachedir;
+mod clone;
 mod error;
 mod link;
 mod lock;
@@ -19,8 +20,9 @@ pub use cachedir::{
     CACHEDIR_TAG, CONTENT as CACHEDIR_CONTENT, SIGNATURE as CACHEDIR_SIGNATURE,
     ensure_cachedir_tag, is_cachedir,
 };
+pub use clone::{CloneGroup, clone_group, loaded_by_dyld};
 pub use error::{Error, Result};
-pub use link::{LinkMode, Linker, UnknownLinkMode};
+pub use link::{LinkMode, Linker, UnknownLinkMode, clone_or_copy};
 pub use lock::{
     DEFAULT_TIMEOUT, LockError, LockFile, LockKind, LockOptions, TIMEOUT_VAR, holder,
     parse_timeout, wait_time,

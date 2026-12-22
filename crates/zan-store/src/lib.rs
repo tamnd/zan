@@ -25,7 +25,8 @@
 //!
 //! [`Store::adopt`] makes objects from a directory that is already on the
 //! same file system, for example an extracted toolchain, with hard links
-//! and no second copy of the data. [`Store::publish`] then moves the
+//! (clones on macOS for the files that dyld loads) and no second copy of
+//! the data. [`Store::publish`] then moves the
 //! directory into its place with one rename. [`Store::checkout`] makes a
 //! tree appear at a path through a [`zan_fs::Linker`], which uses clones,
 //! hard links or copies.
@@ -42,6 +43,7 @@ mod checkout;
 mod error;
 mod id;
 mod maintain;
+mod share;
 mod store;
 mod tree;
 mod usage;

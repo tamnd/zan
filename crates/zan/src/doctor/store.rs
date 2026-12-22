@@ -57,6 +57,9 @@ pub(super) fn toolchains(d: &mut Doctor<'_>) {
                     .map(|e| e.to_diagnostic().message().to_owned())
             }
         };
+        if cfg!(target_os = "macos") {
+            checks.extend(hard_links(d, &toolchain.name, &toolchain.path));
+        }
         if let Some(problem) = problem {
             let name = &toolchain.name;
             checks.push(
@@ -84,6 +87,38 @@ pub(super) fn toolchains(d: &mut Doctor<'_>) {
     d.checks.extend(checks);
     active_toolchain(d);
     unused(d);
+}
+
+/// A warning for a toolchain whose programs or libraries are hard links
+/// of store objects, as an older zan installed them on macOS. dyld can
+/// then look for the libraries next to the object, and `lake` fails with
+/// `Library not loaded`.
+fn hard_links(d: &Doctor<'_>, name: &str, dir: &Path) -> Option<Check> {
+    let files = zan_toolchain::hard_linked(dir);
+    let first = files.first()?;
+    let lake = dir.join("bin").join("lake");
+    // The proxy repairs the toolchain when the program that it runs is a
+    // hard link.
+    let fix = if files.contains(&lake) {
+        format!("run `lake +{name} --version` one time, which replaces the hard links")
+    } else {
+        format!("`zan toolchain uninstall {name}`, then `zan toolchain install {name}`")
+    };
+    let what = match files.len() {
+        1 => format!("{} is a hard link of a store file", d.show(first)),
+        count => format!(
+            "{count} programs and libraries are hard links of store files, for example {}",
+            d.show(first)
+        ),
+    };
+    Some(
+        Check::warn(
+            "toolchains",
+            "links",
+            format!("{name}: {what}, so `lake` can fail with `Library not loaded`"),
+        )
+        .fix(fix),
+    )
 }
 
 /// The active toolchain and why.

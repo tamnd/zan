@@ -435,10 +435,20 @@ impl<'a> Getter<'a> {
     }
 
     /// Put a store object at its name in the Lake cache.
+    ///
+    /// On macOS a program or a library that dyld loads is a clone or a
+    /// copy, never a hard link, as in a toolchain (see
+    /// [`zan_store::Store::adopt`]).
     fn place(&self, descr: &ArtifactDescr, id: &ObjectId) -> Result<(), Error> {
         let src = self.store.object_path(id, descr.is_exec());
         let dst = self.cache.artifact_path(descr);
-        match self.linker.link(&src, &dst) {
+        let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let placed = if cfg!(target_os = "macos") && zan_fs::loaded_by_dyld(name, descr.is_exec()) {
+            zan_fs::clone_or_copy(&src, &dst)
+        } else {
+            self.linker.link(&src, &dst)
+        };
+        match placed {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 // Another process put the file there first.

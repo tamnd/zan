@@ -1939,6 +1939,7 @@ dependencies = [
 name = "zan-fs"
 version = "0.0.4"
 dependencies = [
+ "libc",
  "reflink-copy",
  "rustix",
  "tempfile",

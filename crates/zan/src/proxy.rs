@@ -255,7 +255,11 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
     let proxies = proxy_dir(argv0, &cx.cwd);
 
     let mut target = bin.join(&exe);
-    if !target.is_file() {
+    if let Ok(meta) = std::fs::metadata(&target)
+        && meta.is_file()
+    {
+        repair(&cx.dirs, &dir, &target, &meta);
+    } else {
         // As elan does: use the program on `PATH`, but not the proxy.
         let no_program = || {
             zan_toolchain::Error::NoProgram {
@@ -326,6 +330,24 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
         cwd: cx.cwd.clone(),
         proxies,
     })
+}
+
+/// On macOS, replace the hard links that an older zan made for the
+/// programs and libraries of the toolchain `dir`, before the proxy runs
+/// `target` (see [`zan_toolchain::repair_links`]). The repair starts only
+/// if `target` has more than one name, so the usual run costs no more
+/// system calls. The repair writes nothing to the terminal, and its errors
+/// do not stop the command.
+fn repair(dirs: &zan_toolchain::Dirs, dir: &Path, target: &Path, meta: &std::fs::Metadata) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.nlink() > 1 {
+            zan_toolchain::repair_links(dirs, dir, target);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (dirs, dir, target, meta);
 }
 
 /// elan's two notes for a toolchain from an override. Scripts look for

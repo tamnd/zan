@@ -1,0 +1,155 @@
+//! Clone groups: files that share their data through copy-on-write clones.
+//!
+//! On APFS a clone is a new inode that shares the data blocks of another
+//! file. The link count does not show it, so a size count that counts each
+//! inode would count the shared data two times. APFS gives each group of
+//! clones one clone id, and it counts the files in the group. zan reads
+//! these with `getattrlist`.
+
+use std::path::Path;
+
+/// The data that a file shares with its clones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CloneGroup {
+    /// The clone id. Files on one device with the same clone id share
+    /// their data.
+    pub id: u64,
+    /// The number of inodes that share the data, this file included.
+    pub files: u64,
+    /// The disk bytes that only this file uses. A delete of the file frees
+    /// these bytes.
+    pub private: u64,
+}
+
+/// Whether dyld on macOS can load the file `name`: a program (an execute
+/// bit is set) or a library (`.dylib` or `.so`). `name` is a file name or
+/// a relative path.
+///
+/// dyld finds the libraries of such a file relative to the path of the
+/// file (`@executable_path`, `@loader_path`). So on macOS zan never gives
+/// such a file a second name by a hard link: a store object of it is a
+/// clone or a copy. Other files keep their hard links.
+pub fn loaded_by_dyld(name: &str, exec: bool) -> bool {
+    exec || {
+        let ext = Path::new(name).extension().unwrap_or_default();
+        ext.eq_ignore_ascii_case("dylib") || ext.eq_ignore_ascii_case("so")
+    }
+}
+
+/// The clone group of the file at `path`. Symlinks are not followed.
+///
+/// The result is `None` if no other inode shares the data of the file, if
+/// the file does not exist, or if the file system does not tell. On
+/// systems other than macOS the result is always `None`.
+#[cfg(target_os = "macos")]
+pub fn clone_group(path: &Path) -> Option<CloneGroup> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// `ATTR_CMNEXT_CLONE_REFCNT` of `<sys/attr.h>`, which libc does not
+    /// have.
+    const CLONE_REFCNT: libc::attrgroup_t = 0x0000_1000;
+    let wanted = libc::ATTR_CMNEXT_PRIVATESIZE | libc::ATTR_CMNEXT_CLONEID | CLONE_REFCNT;
+
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut list = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: wanted,
+    };
+    let mut buf = [0u8; 64];
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for getattrlist")]
+    // SAFETY: `path` is a valid C string, `list` is a valid `attrlist`, and
+    // the kernel writes at most `buf.len()` bytes into `buf`.
+    let done = unsafe {
+        libc::getattrlist(
+            path.as_ptr(),
+            (&raw mut list).cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED,
+        )
+    };
+    if done != 0 {
+        return None;
+    }
+    // The buffer has the length (u32), the returned attributes
+    // (`attribute_set_t`, five u32), and then the values in the order of
+    // their bits: the private size (off_t), the clone id (u64) and the
+    // reference count (u32).
+    let returned = read_u32(&buf, 20)?;
+    if returned & wanted != wanted {
+        return None;
+    }
+    let private = read_u64(&buf, 24)?;
+    let id = read_u64(&buf, 32)?;
+    let files = u64::from(read_u32(&buf, 40)?);
+    (files > 1).then_some(CloneGroup { id, files, private })
+}
+
+/// The clone group of the file at `path`. This system has no clone ids.
+#[cfg(not(target_os = "macos"))]
+pub fn clone_group(_path: &Path) -> Option<CloneGroup> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_u32(buf: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(buf.get(at..at + 4)?.try_into().ok()?))
+}
+
+#[cfg(target_os = "macos")]
+fn read_u64(buf: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_ne_bytes(buf.get(at..at + 8)?.try_into().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_without_clones_has_no_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        std::fs::write(&path, vec![7u8; 100_000]).unwrap();
+        assert_eq!(clone_group(&path), None);
+        assert_eq!(clone_group(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn programs_and_libraries_are_loaded_by_dyld() {
+        assert!(loaded_by_dyld("bin/lake", true));
+        assert!(loaded_by_dyld("bin/leanmake", true));
+        assert!(loaded_by_dyld("lib/lean/libleanshared.dylib", false));
+        assert!(loaded_by_dyld("lib/libfoo.so", false));
+        assert!(loaded_by_dyld("lib/libfoo.DYLIB", false));
+        assert!(!loaded_by_dyld("lib/lean/Init.olean", false));
+        assert!(!loaded_by_dyld("lib/lean/libInit.a", false));
+        assert!(!loaded_by_dyld("include/lean/lean.h", false));
+        assert!(!loaded_by_dyld("lib/.so", false));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clones_share_one_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, vec![7u8; 100_000]).unwrap();
+        if crate::LinkMode::Clone.link(&a, &b).is_err() {
+            // Not APFS, so there are no clones to test.
+            return;
+        }
+        let ga = clone_group(&a).unwrap();
+        let gb = clone_group(&b).unwrap();
+        assert_eq!(ga.id, gb.id);
+        assert_eq!((ga.files, gb.files), (2, 2));
+        assert_eq!((ga.private, gb.private), (0, 0));
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(clone_group(&b), None);
+    }
+}

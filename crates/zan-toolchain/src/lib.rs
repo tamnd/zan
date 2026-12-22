@@ -18,6 +18,8 @@
 //! - [`plan`] finds the toolchains that no root names and that nobody used
 //!   in the last days, and [`remove`] removes one of them. [`mark_used`]
 //!   records the last use of a toolchain.
+//! - [`repair_links`] replaces the hard links that an older zan made for
+//!   the programs and libraries of a toolchain on macOS.
 //!
 //! - [`Settings`] reads the default toolchain and the directory overrides
 //!   of zan and elan, and [`set_default`] and [`set_override`] change the
@@ -42,6 +44,7 @@ mod link;
 mod list;
 mod pin;
 mod receipt;
+mod repair;
 mod resolve;
 mod settings;
 mod uninstall;
@@ -58,6 +61,7 @@ pub use link::{ElanLink, elan_links, links_to, not_found};
 pub use list::{InstalledToolchain, Source, installed};
 pub use pin::{Pinned, pin, project_root};
 pub use receipt::{RECEIPT, Receipt};
+pub use repair::{Repaired, hard_linked, repair_links};
 pub use resolve::{Target, canonical, parse, parse_in, resolve, resolve_channel};
 pub use settings::{OVERRIDES_TOML, Owner, Settings, ZAN_TOML, set_default, set_override};
 pub use uninstall::{Removed, uninstall};
