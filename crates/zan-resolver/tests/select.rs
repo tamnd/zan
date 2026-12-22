@@ -379,7 +379,16 @@ fn lean_toolchain_is_read_under_sub_dir() {
     let choice = select(&wanted, &tc("v4.37.1"), ToolchainMatch::Strict, &mut repo).unwrap();
     assert_eq!(choice.rev, "v1.0.0");
 
-    for bad in ["../x", "a/../../x", "a\\b", "C:/x", "/abs"] {
+    for bad in [
+        "../x",
+        "a/../../x",
+        "a\\b",
+        "C:/x",
+        "/abs",
+        "pkg.",
+        "con",
+        "a:b",
+    ] {
         let wanted = Wanted {
             sub_dir: Some(bad),
             ..batteries(&[])
