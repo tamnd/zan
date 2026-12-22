@@ -67,8 +67,14 @@ impl Root {
 pub struct Input {
     /// The root package.
     pub root: Root,
-    /// The packages to update. Empty means all.
+    /// The packages to update. Empty means all, unless `keep_pins` is
+    /// set.
     pub to_update: Vec<Name>,
+    /// Keep the entry of each non-inherited package that is not in
+    /// `to_update`, also when `to_update` is empty. `zan lock` sets it,
+    /// so that only the packages that differ from the lakefiles change.
+    /// With a name in `to_update`, `lake update` keeps the same entries.
+    pub keep_pins: bool,
     /// Update `lean-toolchain` from the dependencies. `--keep-toolchain`
     /// makes this false.
     pub update_toolchain: bool,
@@ -350,7 +356,7 @@ impl Resolver<'_> {
             Loaded::Ok(manifest) => {
                 self.validate_names(&manifest.packages)?;
                 let to_update = &self.input.to_update;
-                if !to_update.is_empty() {
+                if !to_update.is_empty() || self.input.keep_pins {
                     for entry in manifest.packages {
                         if !entry.inherited && !to_update.contains(&entry.name) {
                             let root = self.input.root.name.clone();

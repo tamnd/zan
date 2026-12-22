@@ -178,6 +178,7 @@ fn both(roots: &[&str], epoch: UpdateEpoch, update_toolchain: bool) -> (String, 
     let input = Input {
         root,
         to_update: Vec::new(),
+        keep_pins: false,
         update_toolchain,
         url_map: BTreeMap::new(),
         clones: BTreeMap::new(),
