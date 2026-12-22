@@ -535,9 +535,7 @@ impl Stat {
     /// it.
     fn is_recent(&self, at: SystemTime) -> bool {
         let nanos = |duration: Duration| i128::try_from(duration.as_nanos()).unwrap_or(i128::MAX);
-        let at = at
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, nanos);
+        let at = at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, nanos);
         let modified = i128::from(self.mtime) * 1_000_000_000 + i128::from(self.mtime_nsec);
         modified.saturating_add(nanos(RACY)) > at
     }
@@ -681,7 +679,9 @@ fn entries(
 /// `builds` and not in the artifact cache `cache`.
 fn is_grouped(file: &Path, builds: &[PathBuf], cache: Option<&Path>) -> bool {
     !is_source(file)
-        && file.extension().is_some_and(|extension| extension != "trace")
+        && file
+            .extension()
+            .is_some_and(|extension| extension != "trace")
         && builds.iter().any(|build| file.starts_with(build))
         && !cache.is_some_and(|cache| file.starts_with(cache))
         && fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file() && meta.nlink() == 1)
@@ -746,9 +746,7 @@ impl<'a> Record<'a> {
             };
             let stat = Stat::decode(cursor.take(Stat::LEN)?).ok()?;
             let len = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
-            let path = Path::new(OsStr::from_bytes(
-                cursor.take(usize::try_from(len).ok()?)?,
-            ));
+            let path = Path::new(OsStr::from_bytes(cursor.take(usize::try_from(len).ok()?)?));
             let valid = match kind {
                 kind::FILE => {
                     in_dir = false;
@@ -784,7 +782,11 @@ impl<'a> Record<'a> {
 
     /// The bytes of a record. `None` if the key has a newline or a path is
     /// too long.
-    fn to_bytes<P: AsRef<Path>>(key: &[u8], stdout: &[u8], entries: &[Entry<P>]) -> Option<Vec<u8>> {
+    fn to_bytes<P: AsRef<Path>>(
+        key: &[u8],
+        stdout: &[u8],
+        entries: &[Entry<P>],
+    ) -> Option<Vec<u8>> {
         if key.contains(&b'\n') {
             return None;
         }
