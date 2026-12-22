@@ -394,26 +394,34 @@ fn stall_stops_after_the_attempts() {
     assert_eq!(e.attempts(), 5);
 }
 
+// The first reply stops for much longer than the read timeout. On a busy
+// machine a later reply can also be slower than the timeout, and zan then
+// tries once more. So the test does not count the requests exactly. It
+// checks that zan did not wait for the end of the pause.
 #[test]
 fn read_timeout_is_retried() {
     let data = noise(50_000, 9);
     let file = data.clone();
+    let pause = Duration::from_secs(30);
     let server = Server::start(move |i, request| {
         let reply = Reply::file(&file, Some("\"t\""), request);
         if i == 0 {
-            reply.pause(1000, Duration::from_secs(3))
+            reply.pause(1000, pause)
         } else {
             reply
         }
     });
     let client = Client::new(Config {
-        read_timeout: Duration::from_millis(300),
+        read_timeout: Duration::from_secs(1),
         ..config()
     })
     .unwrap();
+    let start = Instant::now();
     let body = client.get(&server.url("/f")).bytes().unwrap();
     assert!(body == data);
-    assert_eq!(server.requests().len(), 2);
+    assert!(start.elapsed() < pause);
+    let requests = server.requests().len();
+    assert!(requests >= 2, "{requests} requests");
 }
 
 #[test]

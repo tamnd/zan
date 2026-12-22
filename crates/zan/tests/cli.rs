@@ -3,14 +3,36 @@ use std::process::{Command, Output, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
+/// Run zan at `bin`. A run of a new copy of zan can fail with "Text file
+/// busy" (see [`place_zan`]), so the run tries again for a short time.
 fn zan_at(bin: &Path, args: &[&str]) -> Output {
-    Command::new(bin)
-        .args(args)
-        .env_remove("ZAN_JSON")
-        .env_remove("ZAN_COLOR")
-        .env("NO_COLOR", "1")
-        .output()
-        .unwrap()
+    let mut tries = 0;
+    loop {
+        let result = Command::new(bin)
+            .args(args)
+            .env_remove("ZAN_JSON")
+            .env_remove("ZAN_COLOR")
+            .env("NO_COLOR", "1")
+            .output();
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
+/// Put a copy of zan at `dest`. A hard link writes no file, so no other
+/// test can hold it open. A copy is open for writing for a moment. If a
+/// test on another thread forks then, its child holds the file open until
+/// it runs its own program, and a run of the copy in that time fails with
+/// "Text file busy".
+fn place_zan(dest: &Path) {
+    if std::fs::hard_link(BIN, dest).is_err() {
+        std::fs::copy(BIN, dest).unwrap();
+    }
 }
 
 fn zan(args: &[&str]) -> Output {
@@ -122,12 +144,14 @@ fn completions() {
 
 #[test]
 fn proxy_names_select_the_proxy() {
-    let dir = tempfile::tempdir().unwrap();
+    // In the target directory, which is on the file system of zan, so a
+    // hard link works.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let name = format!("elan{}", std::env::consts::EXE_SUFFIX);
     let elan = dir.path().join(name);
-    std::fs::copy(BIN, &elan).unwrap();
+    place_zan(&elan);
     let out = zan_at(&elan, &["--version"]);
-    assert!(out.status.success());
+    assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).starts_with("elan 4.5.0 (zan "));
 }
 
