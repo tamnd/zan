@@ -23,7 +23,7 @@ pub use cachedir::{
 };
 pub use clone::{CloneGroup, clone_group, loaded_by_dyld};
 pub use error::{Error, Result};
-pub use link::{LinkMode, Linker, UnknownLinkMode, clone_or_copy, link_or_copy};
+pub use link::{LinkMode, Linker, UnknownLinkMode, clone_or_copy, hard_link, link_or_copy};
 pub use lock::{
     DEFAULT_TIMEOUT, LockError, LockFile, LockKind, LockOptions, TIMEOUT_VAR, holder,
     parse_timeout, wait_time,
