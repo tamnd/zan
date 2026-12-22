@@ -57,3 +57,20 @@ jobs:
           persist-credentials: false
       - name: Check the release
         run: sh installer/release-check.sh --site-ref "${SITE_REF}" "${VERSION}" "${WAY}"
+
+  macos:
+    name: macOS (${{ matrix.way }})
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [curl]
+    env:
+      WAY: ${{ matrix.way }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the release
+        run: sh installer/release-check.sh --site-ref "${SITE_REF}" "${VERSION}" "${WAY}"

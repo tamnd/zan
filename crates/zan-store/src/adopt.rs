@@ -30,12 +30,13 @@ pub struct Adopted {
     /// The sum of the sizes of the new objects.
     pub new_bytes: u64,
     /// The number of files that were in the store before. Each one is now a
-    /// hard link to the object, and the data is on disk one time only.
+    /// hard link to the object, or a clone of it (see [`Store::adopt`]), and
+    /// the data is on disk one time only.
     pub shared: u64,
     /// The sum of the sizes of the shared files.
     pub shared_bytes: u64,
     /// The number of files that zan copied, because the file system refused
-    /// a hard link.
+    /// a hard link or a clone.
     pub copies: u64,
 }
 
@@ -66,6 +67,12 @@ impl Store {
     /// - A file whose object is in the store is replaced with a hard link to
     ///   the object, so the data is on disk one time only.
     /// - If the file system refuses hard links, zan copies the data.
+    ///
+    /// On macOS a file that dyld loads ([`zan_fs::loaded_by_dyld`]) is a
+    /// clone of its object, not a hard link. A clone shares the data blocks
+    /// but is a separate inode, so the program has no second name in
+    /// `objects-v1`. If the file system refuses the clone, zan copies the
+    /// file. It never makes a hard link for such a file.
     ///
     /// Directories and symlinks stay as they are. On Unix a file is
     /// executable if any execute bit is set. On other platforms no file is
@@ -193,6 +200,7 @@ impl Store {
         prepared: Prepared,
     ) -> Result<(ObjectId, u64, Outcome), Error> {
         let (path, exec) = (job.path.as_path(), job.exec);
+        let clone = clones(&job.rel, exec);
         let Prepared {
             id,
             size,
@@ -201,7 +209,7 @@ impl Store {
         let target = self.object_path(&id, exec);
         for _ in 0..3 {
             if target.is_file()
-                && let Some(outcome) = self.link_existing(&target, path, exec)?
+                && let Some(outcome) = self.link_existing(&target, path, exec, clone)?
             {
                 return Ok((id, size, outcome));
             }
@@ -218,7 +226,7 @@ impl Store {
                 ready = true;
             }
             let shard = self.shard(&target)?;
-            match fs::hard_link(path, &target) {
+            match share(path, &target, clone) {
                 Ok(()) => {
                     self.mark_dirty(shard);
                     crate::store::new_name(&target);
@@ -234,21 +242,24 @@ impl Store {
     }
 
     /// Replace the file at `path` with a hard link to the object at
-    /// `target`. No handle to `path` can be open, because Windows keeps the
-    /// name of an open file after a delete.
+    /// `target`, or with a clone of it if `clone` is set. No handle to
+    /// `path` can be open, because Windows keeps the name of an open file
+    /// after a delete.
     ///
     /// zan links the object to a new name next to `path` and renames that
     /// name over `path`, so the data of `path` stays if the object is gone.
     /// The link holds the prune lock shared, so a prune cannot delete the
     /// object between the check and the link. The result is `None` if the
-    /// object is not in the store.
+    /// object is not in the store. With `clone`, a hard link of the object
+    /// at `path` is replaced too.
     fn link_existing(
         &self,
         target: &Path,
         path: &Path,
         exec: bool,
+        clone: bool,
     ) -> Result<Option<Outcome>, Error> {
-        if same_file(path, target) {
+        if !clone && same_file(path, target) {
             return Ok(Some(Outcome::Shared));
         }
         let temp = path.with_file_name(unique("link"));
@@ -257,15 +268,15 @@ impl Store {
             if !target.is_file() {
                 return Ok(None);
             }
-            if fs::hard_link(target, &temp).is_ok() {
+            if share(target, &temp, clone).is_ok() {
                 // A new link sets the status time on Unix. Windows needs a
-                // new creation time.
-                if cfg!(windows) {
+                // new creation time. A clone does not change the object.
+                if cfg!(windows) || clone {
                     refresh(target);
                 }
                 Outcome::Shared
             } else {
-                // The file system refuses hard links. The copy is not a link
+                // The file system refuses links. The copy is not a link
                 // of the object, so the object must be young.
                 fs::copy(target, &temp).map_err(Error::io("copy", target))?;
                 refresh(target);
@@ -294,6 +305,30 @@ impl Store {
             set_read_only_path(path, exec)?;
         }
         Ok(Some(outcome))
+    }
+}
+
+/// Whether zan clones the file `rel` instead of a hard link: on macOS, if
+/// dyld loads it.
+///
+/// dyld finds the libraries of a program relative to the path of the
+/// program (`@executable_path` and `@loader_path`). If a file of a
+/// toolchain and its object are one inode, macOS can give the object path
+/// for it. Then dyld looks for the libraries in `objects-v1`. A clone is a
+/// separate inode with one name.
+fn clones(rel: &str, exec: bool) -> bool {
+    cfg!(target_os = "macos") && zan_fs::loaded_by_dyld(rel, exec)
+}
+
+/// Give the new name `dst` the data of `src` without a copy: a clone if
+/// `clone` is set, else a hard link.
+fn share(src: &Path, dst: &Path, clone: bool) -> io::Result<()> {
+    if clone {
+        zan_fs::LinkMode::Clone
+            .link(src, dst)
+            .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+    } else {
+        fs::hard_link(src, dst)
     }
 }
 

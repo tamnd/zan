@@ -188,6 +188,20 @@ impl Linker {
     }
 }
 
+/// Puts `src` at `dst` as a clone, or as a copy if the file system refuses
+/// the clone. `dst` must not exist. Returns the mode that was used.
+///
+/// This never makes a hard link, so `dst` is a separate inode with one
+/// name. zan uses it on macOS for the files that dyld loads (see
+/// [`crate::loaded_by_dyld`]).
+pub fn clone_or_copy(src: &Path, dst: &Path) -> Result<LinkMode> {
+    match LinkMode::Clone.link(src, dst) {
+        Ok(()) => Ok(LinkMode::Clone),
+        Err(err) if is_caller_error(err.kind()) => Err(err),
+        Err(_) => copy_new(src, dst).map(|()| LinkMode::Copy),
+    }
+}
+
 /// Errors that are the same for each mode: the source is missing or the
 /// target exists. The probe stops on these and does not try the next mode.
 fn is_caller_error(kind: io::ErrorKind) -> bool {

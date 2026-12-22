@@ -582,6 +582,41 @@ fn executables_are_executable_store_objects() {
     assert_eq!(mode(&fx.cache().artifact_path(&lib)), 0o444);
 }
 
+#[cfg(unix)]
+#[test]
+fn macos_programs_and_libraries_are_not_hard_links() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let artifacts = Arc::new(Artifacts::new(4));
+    let server = {
+        let artifacts = Arc::clone(&artifacts);
+        Server::start(move |r| match artifacts.serve(&r.path) {
+            Some(bytes) => Reply::ok(&bytes),
+            None => Reply::status(404),
+        })
+    };
+    let fx = Fixture::new();
+    let hashes = artifacts.hashes();
+    let exe = ArtifactDescr::parse(&hashes[0].to_string()).unwrap();
+    let so = ArtifactDescr::parse(&format!("{}.so", hashes[1])).unwrap();
+    let dylib = ArtifactDescr::parse(&format!("{}.dylib", hashes[2])).unwrap();
+    let olean = ArtifactDescr::parse(&format!("{}.olean", hashes[3])).unwrap();
+    let all = [exe.clone(), so.clone(), dylib.clone(), olean.clone()];
+    fx.getter()
+        .download(&s3(&server), &Scope::None, &all)
+        .unwrap();
+    let links = |d: &ArtifactDescr| fs::metadata(fx.cache().artifact_path(d)).unwrap().nlink();
+    let loaded = if cfg!(target_os = "macos") { 1 } else { 2 };
+    assert_eq!(links(&exe), loaded);
+    assert_eq!(links(&so), loaded);
+    assert_eq!(links(&dylib), loaded);
+    assert_eq!(links(&olean), 2);
+    for (descr, hash) in all.iter().zip(&hashes) {
+        let bytes = &artifacts.files[hash];
+        assert_eq!(&fs::read(fx.cache().artifact_path(descr)).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn an_empty_list_sends_nothing() {
     let server = Server::start(|_| Reply::status(500));

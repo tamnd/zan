@@ -218,6 +218,27 @@ jobs:
           persist-credentials: false
       - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
 
+  macos-dyld:
+    name: Toolchain files (macos-26)
+    # zan 0.0.4 and older made the files of a toolchain hard links of the
+    # store, and `lake` failed at times with "Library not loaded" on macOS.
+    # The test installs a real toolchain, runs the steps of an install 50
+    # times with the real lake, and repairs a toolchain of zan 0.0.4.
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p zan --locked
+      - name: Test the programs and libraries of a toolchain
+        env:
+          ZAN_GITHUB_TOKEN: ${{ github.token }}
+        run: bash installer/dyld-test.sh target/debug/zan
+
   stress:
     name: Stress (${{ matrix.os }})
     # 64 processes on one store, with kills, and a check of the store at the
@@ -246,7 +267,7 @@ jobs:
   ci-success:
     name: CI success
     if: always()
-    needs: [fmt, clippy, test, installer, stress, musl, size, package, msrv, deny, typos, zizmor]
+    needs: [fmt, clippy, test, installer, macos-dyld, stress, musl, size, package, msrv, deny, typos, zizmor]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

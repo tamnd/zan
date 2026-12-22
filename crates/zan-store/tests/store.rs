@@ -314,10 +314,17 @@ fn second_adopt_shares_everything() {
         names(&second.path().join("lib/lean")),
         ["Copy.olean", "Init.olean"]
     );
+    // On macOS a program is a clone, a new inode, and other files are hard
+    // links.
     #[cfg(unix)]
     assert_eq!(
-        inode(&first.path().join("bin/lean")),
-        inode(&second.path().join("bin/lean"))
+        inode(&first.path().join("bin/lean")) == inode(&second.path().join("bin/lean")),
+        !cfg!(target_os = "macos")
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        inode(&first.path().join("LICENSE")),
+        inode(&second.path().join("LICENSE"))
     );
     let again = store.adopt(second.path()).unwrap();
     assert_eq!(again.tree.id(), one.tree.id());
@@ -416,7 +423,8 @@ fn checkout_links_the_tree() {
                 fs::read_link(dest.join("lib/lean-link")).unwrap(),
                 Path::new("../bin/lean")
             );
-            let same = inode(&dest.join("bin/lean")) == inode(&staging.path().join("bin/lean"));
+            let object = store.object_path(&ObjectId::of(b"lean binary"), true);
+            let same = inode(&dest.join("bin/lean")) == inode(&object);
             assert_eq!(same, mode == LinkMode::Hardlink);
         }
         let err = store.checkout(&tree, &dest, &linker).unwrap_err();
