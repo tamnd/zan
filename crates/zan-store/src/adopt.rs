@@ -371,7 +371,7 @@ fn share(src: &Path, dst: &Path, clone: bool) -> io::Result<()> {
             .link(src, dst)
             .map_err(|e| io::Error::new(e.kind(), e.to_string()))
     } else {
-        fs::hard_link(src, dst)
+        zan_fs::hard_link(src, dst)
     }
 }
 

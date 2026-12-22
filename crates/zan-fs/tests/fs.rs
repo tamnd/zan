@@ -229,6 +229,40 @@ fn hardlink_shares_the_inode_and_copy_does_not() {
     assert_eq!(copy.downgraded(), None);
 }
 
+/// Another process can put the same object into the store while zan links
+/// it. The name always has a file, so the link must work.
+#[cfg(unix)]
+#[test]
+fn hard_link_works_while_the_source_is_replaced() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("object");
+    fs::write(&src, "x").unwrap();
+    let stop = AtomicBool::new(false);
+    let failed = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let part = tmp.path().join("part");
+            while !stop.load(Ordering::Relaxed) {
+                fs::write(&part, "x").unwrap();
+                fs::rename(&part, &src).unwrap();
+            }
+        });
+        let dst = tmp.path().join("link");
+        let failed = (0..20_000).find_map(|_| {
+            let e = zan_fs::hard_link(&src, &dst).err();
+            let _ = fs::remove_file(&dst);
+            e
+        });
+        stop.store(true, Ordering::Relaxed);
+        failed
+    });
+    assert!(failed.is_none(), "{failed:?}");
+
+    let missing = zan_fs::hard_link(&tmp.path().join("no"), &tmp.path().join("link"));
+    assert_eq!(missing.unwrap_err().kind(), ErrorKind::NotFound);
+}
+
 #[test]
 fn link_or_copy_stops_on_caller_errors() {
     let dir = tempfile::tempdir().unwrap();
