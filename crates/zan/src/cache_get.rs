@@ -135,7 +135,7 @@ fn mathlib(
     let lookup = |name: &str| std::env::var(name).ok();
     let (settings, warnings) =
         MathlibSettings::from_lookup(lookup).map_err(|e| e.to_diagnostic())?;
-    let project = open_project(root, global, out)?;
+    let project = open_project(root, toolchain, global, out)?;
 
     // `MATHLIB_CACHE_DIR` is the directory of `lake exe cache`. zan uses
     // it if the user set it, so that both programs share the files.
@@ -222,19 +222,98 @@ fn mathlib(
 /// workspace as it does before each command, so it clones each package at
 /// the commit of the manifest. It builds nothing, and it does not move a
 /// package to a new commit.
-fn open_project(root: &Path, global: &GlobalArgs, out: &Output) -> Result<Project, Diagnostic> {
+fn open_project(
+    root: &Path,
+    toolchain: &Path,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Project, Diagnostic> {
     let missing = match Project::open(root) {
         Err(missing @ MathlibError::PackageMissing { .. }) => missing,
         result => return result.map_err(|e| e.to_diagnostic()),
     };
     out.note(&format!("{missing}, so Lake clones the packages first"));
+    let before = workspace_hash(root, toolchain);
     let status = crate::proxy::lake_quiet_in(root, global.toolchain.as_deref(), &["env"], global)?;
+    remember_workspace(root, toolchain, before.filter(|_| status.success()));
     if !status.success() {
         return Err(missing
             .to_diagnostic()
             .cause(format!("`lake env` failed ({status})")));
     }
     Project::open(root).map_err(|e| e.to_diagnostic())
+}
+
+/// The record of the last Lake run that loaded the workspace, exited with
+/// status 0 and did not change the files of [`WORKSPACE_FILES`].
+const WORKSPACE_RECORD: &str = ".lake/zan/lake-workspace-v1";
+
+/// The files that Lake reads when it loads a workspace and its packages
+/// from the manifest.
+const WORKSPACE_FILES: [&str; 5] = [
+    "lakefile.lean",
+    "lakefile.toml",
+    "lake-manifest.json",
+    "lean-toolchain",
+    ".lake/package-overrides.json",
+];
+
+/// A hash of the contents of the [`WORKSPACE_FILES`] in `root` and of the
+/// directory of the toolchain. A missing file counts as missing. `None`
+/// if zan cannot read a file.
+fn workspace_hash(root: &Path, toolchain: &Path) -> Option<String> {
+    fn put(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let mut hasher = blake3::Hasher::new();
+    put(&mut hasher, b"zan lake workspace v1");
+    put(&mut hasher, toolchain.as_os_str().as_encoded_bytes());
+    for name in WORKSPACE_FILES {
+        put(&mut hasher, name.as_bytes());
+        match fs::read(root.join(name)) {
+            Ok(bytes) => {
+                hasher.update(b"+");
+                put(&mut hasher, &bytes);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                hasher.update(b"-");
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// Write the record after a Lake run that loaded the workspace in `root`.
+/// `before` is the [`workspace_hash`] from before the run, or `None` if
+/// Lake failed. zan removes the record if Lake failed, or if Lake or
+/// another program changed a file during the run. Then the next
+/// `lake exe cache get` runs Lake again.
+fn remember_workspace(root: &Path, toolchain: &Path, before: Option<String>) {
+    let file = root.join(WORKSPACE_RECORD);
+    match before.filter(|before| workspace_hash(root, toolchain).as_ref() == Some(before)) {
+        Some(hash) => {
+            if let Some(dir) = file.parent() {
+                let _ = fs::create_dir_all(dir);
+            }
+            let _ = zan_fs::write_atomic(&file, hash.as_bytes());
+        }
+        None => {
+            let _ = fs::remove_file(&file);
+        }
+    }
+}
+
+/// Lake loaded the workspace in `root` with the toolchain `toolchain`
+/// before, exited with status 0, and the files that it read have the same
+/// contents now.
+#[cfg(unix)]
+fn workspace_known(root: &Path, toolchain: &Path) -> bool {
+    let Ok(record) = fs::read_to_string(root.join(WORKSPACE_RECORD)) else {
+        return false;
+    };
+    workspace_hash(root, toolchain).is_some_and(|hash| hash == record)
 }
 
 fn files(n: usize) -> String {
@@ -360,12 +439,12 @@ impl<'a> Display<'a> {
 
 /// `lake exe cache get`, `get!` and `get-` in the `lake` proxy.
 ///
-/// zan does the work itself when the workspace is ready: the manifest is
-/// newer than the lakefile, and each package is at the commit of the
-/// manifest. Then Lake has nothing to update and would only build and run
-/// the `cache` program of Mathlib. zan also does the work when a package
-/// is not on disk, as in a fresh clone: it lets Lake clone the packages
-/// first, but not build `cache`. Otherwise zan runs Lake.
+/// zan does the work itself when the workspace is ready: each package is
+/// at the commit of the manifest, and Lake would not change the manifest.
+/// Then Lake would only build and run the `cache` program of Mathlib. zan
+/// also does the work when a package is not on disk, as in a fresh clone:
+/// it lets Lake clone the packages first, but not build `cache`. Otherwise
+/// zan runs Lake.
 #[cfg(unix)]
 pub(crate) fn from_lake(
     lake: crate::proxy::Prepared,
@@ -374,10 +453,13 @@ pub(crate) fn from_lake(
     use crate::lake::Ran;
 
     let words: Option<Vec<&str>> = args.iter().skip(3).map(|a| a.to_str()).collect();
-    let (true, Some(words)) = (ready(&lake.cwd), words) else {
+    let (true, Some(words)) = (ready(&lake.cwd, &lake.dir), words) else {
+        let before = workspace_hash(&lake.cwd, &lake.dir);
         let mut command = lake.command;
         command.args(args.iter().skip(1));
-        return Ok(Ran::Lake(crate::proxy::wait(command)?));
+        let status = crate::proxy::wait(command)?;
+        remember_workspace(&lake.cwd, &lake.dir, before.filter(|_| status.success()));
+        return Ok(Ran::Lake(status));
     };
     let (command, items) = words
         .split_first()
@@ -397,22 +479,32 @@ pub(crate) fn from_lake(
 
 /// Lake would not change the workspace in `root` before it runs
 /// `cache get`, or a package is not on disk and zan lets Lake clone it.
+///
+/// With a manifest, `lake exe` never writes the manifest: it clones or
+/// checks out each package at the commit of the manifest, and it stops
+/// with an error if a `require` of the lakefile is not in the manifest.
+/// So zan needs each package at its commit, and a lakefile that Lake has
+/// read with this manifest. That is true if the manifest is newer than
+/// the lakefile, or if a Lake run with the same files and toolchain
+/// exited with status 0 (see [`workspace_known`]). In a git clone the
+/// lakefile is often newer, because git writes the files in order.
 #[cfg(unix)]
-fn ready(root: &Path) -> bool {
-    let project = Project::open(root);
-    if matches!(project, Err(MathlibError::PackageMissing { .. })) {
-        return true;
+fn ready(root: &Path, toolchain: &Path) -> bool {
+    let project = match Project::open(root) {
+        Err(MathlibError::PackageMissing { .. }) => return true,
+        Err(_) => return false,
+        Ok(project) => project,
+    };
+    if !project.checked_out() {
+        return false;
     }
     let modified = |name: &str| {
         fs::metadata(root.join(name))
             .and_then(|m| m.modified())
             .ok()
     };
-    let Some(manifest) = modified("lake-manifest.json") else {
-        return false;
-    };
-    let Some(lakefile) = modified("lakefile.lean").or_else(|| modified("lakefile.toml")) else {
-        return false;
-    };
-    lakefile <= manifest && project.is_ok_and(|project| project.checked_out())
+    let manifest = modified("lake-manifest.json");
+    let lakefile = modified("lakefile.lean").or_else(|| modified("lakefile.toml"));
+    let older = matches!((lakefile, manifest), (Some(l), Some(m)) if l <= m);
+    older || workspace_known(root, toolchain)
 }
