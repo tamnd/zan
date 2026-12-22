@@ -21,6 +21,7 @@ mod graph;
 mod lake;
 mod maintain;
 mod net;
+mod outdated;
 mod project;
 mod proxy;
 mod screen;
@@ -64,6 +65,7 @@ const AVAILABLE: &[&str] = &[
     "remove",
     "tree",
     "why",
+    "outdated",
     "self update",
     "self install",
     "self uninstall",
@@ -169,6 +171,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Remove(args) => deps::run_remove(&args, &cli.global, &out),
         Command::Tree(args) => graph::run_tree(&args, &cli.global, &out),
         Command::Why(args) => graph::run_why(&args, &cli.global, &out),
+        Command::Outdated => outdated::run(&cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }

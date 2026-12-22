@@ -8,6 +8,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - `zan cache size` shows each project in the record of zan, with the bytes that only the project uses ("own"), the bytes that it shares with the store through hard links ("shared"), and the size of the Mathlib archives that it uses. A project whose directory is missing shows as "directory missing". The JSON event `cache.size` has the new field `projects`, with `path`, `exists`, `toolchain`, `own_bytes`, `shared_bytes`, `archives` and `archive_bytes` for each project. To measure a project, zan reads all of its files, so a large project adds time to the command. zan shows the store first, and on a terminal a line shows how many projects it measured.
 - `zan doctor` warns with Z0517 when zan cannot read `$ZAN_HOME/projects.json`, because `zan gc` then removes nothing.
+- `zan outdated` lists each package of the manifest with its revision, the newest revision that fits the toolchain of the project, and the newest tag with the toolchain that it needs. `none` means that no revision fits, and `?` means that the remote did not answer. zan asks up to 8 remotes at the same time and fetches no history.
+
+### Changed
+
+- `zan cache get` for Mathlib no longer waits for the toolchain install: it clones the packages, computes the hashes and downloads while the install runs, and only the unpack waits. A failed install stops the downloads at once. In a fresh clone, zan clones the packages from its Git store. Lake still clones them for a manifest older than 1.1.0, a path package, `.lake/package-overrides.json` or `LAKE_PKG_URL_MAP`.
 
 ### Changed
 
@@ -26,6 +31,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - The test `an_old_git_is_a_clear_error` of `zan-git` no longer fails now and then with "Text file busy" on Linux. A child that another test thread started at the same moment could hold the write handle of the fake `git` script. Now a separate shell writes the script.
 - `cargo doc` with `-D warnings` no longer fails on links to private functions in the docs of `zan-self` and `zan-store`.
 - A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners for each Lean version that you give it. Start it with `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. A package with no tag for a version is skipped.
+- `zan_git::Peek` reads small files at a few commits of a remote with `--depth=1`, so it fetches no history. `zan_resolver::select::newest` gives the newest revision of a package in zan's order.
 
 ## 0.0.7 - 2026-12-23
 

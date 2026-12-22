@@ -76,11 +76,11 @@ fn help_flag_goes_to_stdout() {
 
 #[test]
 fn commands_that_are_not_ready_fail_with_exit_1() {
-    let out = zan(&["outdated"]);
+    let out = zan(&["publish"]);
     assert_eq!(out.status.code(), Some(1));
     let err = text(&out.stderr);
     assert!(
-        err.starts_with("error: `zan outdated` is not available"),
+        err.starts_with("error: `zan publish` is not available"),
         "{err}"
     );
 }

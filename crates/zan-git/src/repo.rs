@@ -200,23 +200,7 @@ impl Repo<'_> {
         let _lock = self.lock()?;
         self.prepare()?;
         self.fetch_locked(rev, from)?;
-        let listed = self.list(rev, path, from)?;
-        let Some(entry) = TreeEntry::find(&listed, path) else {
-            return Ok(None);
-        };
-        if !matches!(entry.mode, "100644" | "100755") || entry.kind != "blob" {
-            return Err(Error::NotAFile {
-                path: path.to_owned(),
-                rev: rev.to_string(),
-                kind: entry.describe(),
-            });
-        }
-        let git = &self.store.git;
-        let mut cat = git.remote(from);
-        cat.arg("--git-dir")
-            .arg(&self.path)
-            .args(["cat-file", "blob", entry.id]);
-        Ok(Some(git.run(cat, "cat-file", Some(from))?.stdout))
+        read_blob(&self.store.git, &self.path, rev, path, from)
     }
 
     /// Whether the commit `rev` has a file, a directory, a symbolic link
@@ -804,9 +788,47 @@ impl RemoteRefs {
     }
 }
 
+/// Reads the file `path` at the commit `rev` in the repository `git_dir`,
+/// which has the commit. git fetches the trees and the file from `from`
+/// if the repository does not have them. Gives `None` if the commit has
+/// nothing at `path`.
+pub(crate) fn read_blob(
+    git: &Git,
+    git_dir: &Path,
+    rev: &Rev,
+    path: &str,
+    from: &RemoteUrl,
+) -> Result<Option<Vec<u8>>, Error> {
+    // `ls-tree` exits with 0 and prints nothing if the path is absent.
+    // Each other failure, for example of the fetch of a tree, exits with
+    // another code. git reads the path as a pattern, so zan asks for a
+    // literal path, and keeps only the entry with this exact name.
+    let mut ls = git.remote(from);
+    ls.arg("--literal-pathspecs")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["ls-tree", "-z", "--full-tree", rev.as_str(), "--", path]);
+    let listed = git.run(ls, "ls-tree", Some(from))?.stdout;
+    let Some(entry) = TreeEntry::find(&listed, path) else {
+        return Ok(None);
+    };
+    if !matches!(entry.mode, "100644" | "100755") || entry.kind != "blob" {
+        return Err(Error::NotAFile {
+            path: path.to_owned(),
+            rev: rev.to_string(),
+            kind: entry.describe(),
+        });
+    }
+    let mut cat = git.remote(from);
+    cat.arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "blob", entry.id]);
+    Ok(Some(git.run(cat, "cat-file", Some(from))?.stdout))
+}
+
 /// Refuses a path that is empty, absolute, has an empty part, `..` or a
 /// control character.
-fn check_path(path: &str) -> Result<(), Error> {
+pub(crate) fn check_path(path: &str) -> Result<(), Error> {
     if path.is_empty()
         || path.starts_with('/')
         || path.chars().any(char::is_control)

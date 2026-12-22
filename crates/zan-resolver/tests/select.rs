@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use zan_errors::Code;
 use zan_reservoir::{Package, Version};
 use zan_resolver::select::{
-    Choice, Notice, Rule, SelectError, TAGS_TO_CHECK, ToolchainMatch, Wanted, select,
+    Choice, Newest, Notice, Rule, SelectError, TAGS_TO_CHECK, ToolchainMatch, Wanted, newest,
+    select,
 };
 use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError};
 use zan_version::lake::ToolchainVer;
@@ -401,4 +402,43 @@ fn lean_toolchain_is_read_under_sub_dir() {
         let err = select(&wanted, &tc("v4.37.1"), ToolchainMatch::Strict, &mut repo).unwrap_err();
         assert_eq!(err.code(), Code::UnsafePackagePath, "{bad}");
     }
+}
+
+#[test]
+fn newest_is_the_first_tag_in_zan_order_or_the_tip() {
+    // v4.40.0-rc10 is newer than v4.40.0-rc2 in zan's order, and a tag
+    // that is not a version comes after the versions.
+    let mut repo = Repo::new()
+        .tag("v4.40.0-rc2", &lean("v4.40.0-rc2"))
+        .tag("v4.40.0-rc10", &lean("v4.40.0-rc10"))
+        .tag("nightly", &lean("nightly-2026-01-01"))
+        .tip(&lean("v4.41.0"));
+    let found = newest(&batteries(&[]), &mut repo).unwrap();
+    assert_eq!(
+        found,
+        Newest {
+            rev: "v4.40.0-rc10".to_owned(),
+            commit: "commit-v4.40.0-rc10".to_owned(),
+            tag: true,
+            toolchain: Some(tc("v4.40.0-rc10")),
+        }
+    );
+    assert_eq!(repo.reads, ["commit-v4.40.0-rc10"]);
+
+    let mut repo = Repo::new().tip(&lean("v4.41.0"));
+    let found = newest(&batteries(&[]), &mut repo).unwrap();
+    assert_eq!((found.rev.as_str(), found.tag), ("main", false));
+    assert_eq!(found.toolchain, Some(tc("v4.41.0")));
+
+    // A tag with no lean-toolchain.
+    let mut repo = Repo::new().tag("v1.0.0", "");
+    repo.path = "other".to_owned();
+    let found = newest(&batteries(&[]), &mut repo).unwrap();
+    assert_eq!(found.toolchain, None);
+
+    let err = newest(&batteries(&[]), &mut Repo::new()).unwrap_err();
+    assert!(
+        matches!(err, SelectError::NoDefaultBranch { .. }),
+        "{err:?}"
+    );
 }

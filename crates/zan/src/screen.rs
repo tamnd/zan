@@ -72,21 +72,82 @@ impl Fit {
             return line.to_owned();
         }
         let indent = line.len() - line.trim_start_matches(' ').len();
-        let mark = self.mark.chars().count();
-        if indent + mark + 2 > width {
+        if indent + self.mark.chars().count() + 2 > width {
             return line.chars().take(width).collect();
         }
-        let room = width - indent - mark;
+        let mut out = line[..indent].to_owned();
+        out.push_str(&self.cut(&line[indent..], width - indent));
+        out
+    }
+
+    /// The rows as a table: the columns line up, with two spaces between
+    /// them. If the table is wider than the terminal, zan cuts the middle
+    /// of the cells of the widest column, and again, down to
+    /// [`MIN_COLUMN`] characters. Then [`Fit::line`] cuts what is still
+    /// too wide.
+    pub(crate) fn table(&self, rows: &[Vec<String>]) -> Vec<String> {
+        const GAP: usize = 2;
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let mut widths: Vec<usize> = (0..columns)
+            .map(|c| {
+                rows.iter()
+                    .filter_map(|row| row.get(c))
+                    .map(|cell| cell.chars().count())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .collect();
+        if let Some(width) = self.width {
+            let total = |w: &[usize]| w.iter().sum::<usize>() + GAP * w.len().saturating_sub(1);
+            while total(&widths) > width {
+                let widest = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &w)| w > MIN_COLUMN)
+                    .max_by_key(|&(c, &w)| (w, c));
+                let Some((c, _)) = widest else { break };
+                widths[c] -= 1;
+            }
+        }
+        rows.iter()
+            .map(|row| {
+                let mut line = String::new();
+                for (c, cell) in row.iter().enumerate() {
+                    let text = self.cut(cell, widths[c]);
+                    line.push_str(&text);
+                    if c + 1 < row.len() {
+                        let pad = widths[c] + GAP - text.chars().count();
+                        line.extend(std::iter::repeat_n(' ', pad));
+                    }
+                }
+                self.line(&line)
+            })
+            .collect()
+    }
+
+    /// The text, with its middle cut if it has more than `width`
+    /// characters.
+    fn cut(&self, text: &str, width: usize) -> String {
+        let count = text.chars().count();
+        if count <= width {
+            return text.to_owned();
+        }
+        let mark = self.mark.chars().count();
+        if mark + 2 > width {
+            return text.chars().take(width).collect();
+        }
+        let room = width - mark;
         let head = room.div_ceil(2);
         let tail = room - head;
-        let body: Vec<char> = line[indent..].chars().collect();
-        let mut out = line[..indent].to_owned();
-        out.extend(&body[..head]);
+        let mut out: String = text.chars().take(head).collect();
         out.push_str(self.mark);
-        out.extend(&body[body.len() - tail..]);
+        out.extend(text.chars().skip(count - tail));
         out
     }
 }
+
+/// The narrowest that [`Fit::table`] makes a column.
+const MIN_COLUMN: usize = 8;
 
 #[cfg(test)]
 mod tests {
@@ -107,5 +168,39 @@ mod tests {
         assert_eq!(Fit::new(None).line("abcdefghijklmnop"), "abcdefghijklmnop");
         // Deep indentation: the line is cut at the end.
         assert_eq!(Fit::new(Some(4)).line("      abc"), "    ");
+    }
+
+    #[test]
+    fn a_table_lines_up_and_cuts_its_widest_column() {
+        let rows: Vec<Vec<String>> = [
+            ["Package", "Current", "Latest needs"],
+            [
+                "batteries",
+                "208461c (mathlib)",
+                "leanprover/lean4:v4.38.0-rc2",
+            ],
+        ]
+        .iter()
+        .map(|r| r.iter().map(|c| (*c).to_owned()).collect())
+        .collect();
+        assert_eq!(
+            Fit::new(None).table(&rows),
+            [
+                "Package    Current            Latest needs",
+                "batteries  208461c (mathlib)  leanprover/lean4:v4.38.0-rc2",
+            ]
+        );
+        let lines = Fit::new(Some(50)).table(&rows);
+        assert_eq!(
+            lines,
+            [
+                "Package    Current            Latest needs",
+                "batteries  208461c (mathlib)  leanprover\u{2026}.38.0-rc2",
+            ]
+        );
+        // Too narrow even with each column at its least: the lines are cut.
+        for line in Fit::new(Some(20)).table(&rows) {
+            assert!(line.chars().count() <= 20, "{line}");
+        }
     }
 }
