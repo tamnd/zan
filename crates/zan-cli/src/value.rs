@@ -1,7 +1,10 @@
 //! Typed values for options.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::str::FromStr;
+
+use clap::builder::TypedValueParser;
 
 /// The value of `--mem`: a size in bytes or a percentage of the available memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,9 +87,56 @@ impl FromStr for Mirror {
     }
 }
 
+/// `true` if the value of an environment variable turns a flag on.
+///
+/// The empty value and `0`, `false`, `no` and `off` in any case turn the
+/// flag off. All other values turn it on, so `ZAN_OFFLINE=1`,
+/// `ZAN_OFFLINE=true` and `ZAN_OFFLINE=yes` are the same. The commands and
+/// the proxies use this one rule.
+pub fn is_on(value: &OsStr) -> bool {
+    !value.is_empty()
+        && !["0", "false", "no", "off"]
+            .iter()
+            .any(|off| value.eq_ignore_ascii_case(off))
+}
+
+/// `true` if the environment variable `name` is set to a value that
+/// [`is_on`] accepts.
+pub fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| is_on(&value))
+}
+
+/// The clap value parser of the flags that an environment variable can set,
+/// for example `--offline` and `ZAN_OFFLINE`. It uses [`is_on`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FlagParser;
+
+impl TypedValueParser for FlagParser {
+    type Value = bool;
+
+    fn parse_ref(
+        &self,
+        _cmd: &clap::Command,
+        _arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<bool, clap::Error> {
+        Ok(is_on(value))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_values() {
+        for on in ["1", "true", "TRUE", "yes", "on", "On", "2", "y", "anything"] {
+            assert!(is_on(OsStr::new(on)), "{on}");
+        }
+        for off in ["", "0", "false", "False", "no", "NO", "off", "OFF"] {
+            assert!(!is_on(OsStr::new(off)), "{off}");
+        }
+    }
 
     #[test]
     fn mem_sizes() {

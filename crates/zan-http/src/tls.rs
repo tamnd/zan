@@ -2,9 +2,9 @@
 //!
 //! macOS and Windows use the certificate store of the operating system
 //! through `rustls-platform-verifier`. Linux uses the bundled Mozilla roots,
-//! because many containers have no certificate store. `ZAN_NATIVE_TLS=1`
-//! makes Linux use the store of the system too. `SSL_CERT_FILE` adds the
-//! certificates in a PEM file in both cases.
+//! because many containers have no certificate store. `--native-tls` makes
+//! Linux use the store of the system too. `--cert` or `SSL_CERT_FILE` adds
+//! the certificates in a PEM file in both cases.
 
 use std::fs;
 
@@ -19,7 +19,7 @@ pub(crate) fn configure(builder: ClientBuilder, config: &Config) -> Result<Clien
         let setting = || {
             Error::new(
                 ErrorKind::Setting {
-                    name: "SSL_CERT_FILE",
+                    name: "--cert, ZAN_CA_BUNDLE or SSL_CERT_FILE",
                     value: path.display().to_string(),
                     want: "a readable PEM file with at least one certificate",
                 },

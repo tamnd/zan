@@ -146,10 +146,7 @@ fn mathlib(
         (dir, Some(store.tmp().to_path_buf()))
     };
 
-    let mut config = zan_http::Config::from_lookup(|name| std::env::var_os(name))
-        .map_err(|e| e.to_diagnostic())?;
-    config.offline = global.offline;
-    let client = zan_http::Client::new(config).map_err(|e| e.to_diagnostic())?;
+    let client = crate::net::client(global)?;
     let leantar = toolchain
         .join("bin")
         .join(format!("leantar{}", std::env::consts::EXE_SUFFIX));
@@ -366,10 +363,7 @@ pub(crate) fn from_lake(
         unpack: command != "get-",
         repo: None,
     };
-    let global = GlobalArgs {
-        offline: crate::proxy::flag("ZAN_OFFLINE"),
-        ..GlobalArgs::default()
-    };
+    let global = GlobalArgs::from_env();
     let out = Output::new(&global);
     let result = mathlib(&lake.cwd, &lake.dir, &lake.cache, &options, &global, &out);
     Ok(Ran::Done(out.finish(result)))

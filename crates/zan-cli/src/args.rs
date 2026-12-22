@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::value::{MemLimit, Mirror};
+use crate::value::{FlagParser, MemLimit, Mirror, env_flag};
 
 /// An extremely fast Lean toolchain and package manager.
 #[derive(Debug, Parser)]
@@ -73,27 +73,27 @@ pub struct GlobalArgs {
     pub color: Option<ColorArg>,
 
     /// Do not show progress bars.
-    #[arg(long, global = true, env = "ZAN_NO_PROGRESS")]
+    #[arg(long, global = true, env = "ZAN_NO_PROGRESS", value_parser = FlagParser)]
     pub no_progress: bool,
 
     /// Write one JSON event on each line of stdout.
-    #[arg(long, global = true, env = "ZAN_JSON")]
+    #[arg(long, global = true, env = "ZAN_JSON", value_parser = FlagParser)]
     pub json: bool,
 
     /// Do not use the network. Fail if the operation needs data that is not in the store.
-    #[arg(long, global = true, env = "ZAN_OFFLINE")]
+    #[arg(long, global = true, env = "ZAN_OFFLINE", value_parser = FlagParser)]
     pub offline: bool,
 
     /// Fail if the manifest or `lean-toolchain` must change.
-    #[arg(long, global = true, env = "ZAN_LOCKED")]
+    #[arg(long, global = true, env = "ZAN_LOCKED", value_parser = FlagParser)]
     pub locked: bool,
 
     /// Use the manifest as it is. Do not check if it is current.
-    #[arg(long, global = true, env = "ZAN_FROZEN")]
+    #[arg(long, global = true, env = "ZAN_FROZEN", value_parser = FlagParser)]
     pub frozen: bool,
 
     /// Get cached indexes and remote metadata again.
-    #[arg(long, global = true, env = "ZAN_REFRESH")]
+    #[arg(long, global = true, env = "ZAN_REFRESH", value_parser = FlagParser)]
     pub refresh: bool,
 
     /// Run as if zan started in this directory.
@@ -138,7 +138,7 @@ pub struct GlobalArgs {
     pub mirror: Vec<Mirror>,
 
     /// Use the TLS stack and the certificates of the operating system.
-    #[arg(long, global = true, env = "ZAN_NATIVE_TLS")]
+    #[arg(long, global = true, env = "ZAN_NATIVE_TLS", value_parser = FlagParser)]
     pub native_tls: bool,
 
     /// A file with more CA certificates, for example for a company proxy.
@@ -146,11 +146,11 @@ pub struct GlobalArgs {
     pub cert: Option<PathBuf>,
 
     /// Windows only: do not check if certificates are revoked.
-    #[arg(long, global = true, env = "ZAN_TLS_NO_REVOCATION")]
+    #[arg(long, global = true, env = "ZAN_TLS_NO_REVOCATION", value_parser = FlagParser)]
     pub no_revocation_check: bool,
 
     /// Turn on all preview features.
-    #[arg(long, global = true, env = "ZAN_PREVIEW")]
+    #[arg(long, global = true, env = "ZAN_PREVIEW", value_parser = FlagParser)]
     pub preview: bool,
 
     /// Turn on these preview features.
@@ -162,7 +162,7 @@ pub struct GlobalArgs {
     pub config_file: Option<PathBuf>,
 
     /// Ignore all `zan.toml` files.
-    #[arg(long, global = true, env = "ZAN_NO_CONFIG")]
+    #[arg(long, global = true, env = "ZAN_NO_CONFIG", value_parser = FlagParser)]
     pub no_config: bool,
 
     /// Evaluate `lakefile.lean` again, also when zan thinks that it is current.
@@ -172,6 +172,22 @@ pub struct GlobalArgs {
     /// Write the settings and the source of each value, then stop.
     #[arg(long, global = true)]
     pub show_settings: bool,
+}
+
+impl GlobalArgs {
+    /// The global options that the environment sets: `ZAN_OFFLINE`,
+    /// `ZAN_NATIVE_TLS` and `ZAN_CA_BUNDLE`. The proxies use this, because
+    /// they give all arguments to the tool and parse no options.
+    pub fn from_env() -> Self {
+        Self {
+            offline: env_flag("ZAN_OFFLINE"),
+            native_tls: env_flag("ZAN_NATIVE_TLS"),
+            cert: std::env::var_os("ZAN_CA_BUNDLE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            ..Self::default()
+        }
+    }
 }
 
 /// All commands.

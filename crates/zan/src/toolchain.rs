@@ -64,10 +64,7 @@ pub(crate) struct Installer {
 impl Installer {
     pub(crate) fn new(cx: &Context, global: &GlobalArgs) -> Result<Self, Diagnostic> {
         let store = open_store(&cx.dirs)?;
-        let mut config = zan_http::Config::from_lookup(|name| std::env::var_os(name))
-            .map_err(|e| e.to_diagnostic())?;
-        config.offline = global.offline;
-        let client = zan_http::Client::new(config).map_err(|e| e.to_diagnostic())?;
+        let client = crate::net::client(global)?;
         let platform = Platform::host().ok_or_else(|| {
             Diagnostic::new(
                 Code::NoPlatformBuild,

@@ -65,9 +65,7 @@ pub(crate) fn update(
         .flatten()
         .and_then(|receipt| receipt.download_url);
     let source = Source::from_lookup(env, receipt_url.as_deref());
-    let mut config = zan_http::Config::from_lookup(env).map_err(|e| e.to_diagnostic())?;
-    config.offline = global.offline;
-    let client = zan_http::Client::new(config).map_err(|e| e.to_diagnostic())?;
+    let client = crate::net::client(global)?;
     let current = Version::current();
     let options = UpdateOptions { version, dry_run };
     let result = zan_self::update(&client, &source, &home, &exe, &current, &options)

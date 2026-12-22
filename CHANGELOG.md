@@ -7,6 +7,9 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Fixed
 
 - The checksum file of the Windows archive named the file `*dist/zan-x86_64-pc-windows-msvc.zip`, so `sha256sum -c` could not find the archive. The checksum files now contain only the archive name.
+- The flags that an environment variable sets (`ZAN_OFFLINE`, `ZAN_JSON`, `ZAN_NO_PROGRESS`, `ZAN_NATIVE_TLS` and the others) accepted only `true` and `false` in zan commands, so `ZAN_OFFLINE=1 zan toolchain list` was a usage error. The commands and the proxies now use one rule: the empty value and `0`, `false`, `no` and `off` in any case turn a flag off, and all other values turn it on.
+- `zan generate-shell-completion bash | head -3` panicked when `head` closed the pipe. zan now stops without an error.
+- `--cert` and `ZAN_CA_BUNDLE` had no effect, and `--native-tls` worked only as `ZAN_NATIVE_TLS`. All commands that use the network now give them to the HTTP client, and the proxies read `ZAN_CA_BUNDLE` and `ZAN_NATIVE_TLS` when they install a toolchain. `--cert` and `ZAN_CA_BUNDLE` come before `SSL_CERT_FILE`.
 
 ### Added
 

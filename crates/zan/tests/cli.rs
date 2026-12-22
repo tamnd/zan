@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
@@ -133,16 +133,26 @@ fn proxy_names_select_the_proxy() {
 
 /// Run zan with an empty store and an empty elan home.
 fn zan_in(home: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    zan_env(home, args, &[])
+}
+
+/// Run zan as [`zan_in`] does, with more environment variables.
+fn zan_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(BIN);
+    command
         .args(args)
         .env_remove("ZAN_JSON")
         .env_remove("ZAN_COLOR")
         .env_remove("ZAN_OFFLINE")
+        .env_remove("ZAN_CA_BUNDLE")
+        .env_remove("SSL_CERT_FILE")
         .env("NO_COLOR", "1")
         .env("ZAN_CACHE_DIR", home.join("cache"))
-        .env("ELAN_HOME", home.join("elan"))
-        .output()
-        .unwrap()
+        .env("ELAN_HOME", home.join("elan"));
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output().unwrap()
 }
 
 #[test]
@@ -187,4 +197,111 @@ fn toolchain_install_offline_fails() {
         .filter(|n| Path::new(n).extension().is_none_or(|e| e != "lock"))
         .count();
     assert_eq!(left, 0);
+}
+
+#[test]
+fn a_closed_pipe_is_not_a_panic() {
+    let runs: [&[&str]; 7] = [
+        &["generate-shell-completion", "bash"],
+        &["generate-shell-completion", "elvish"],
+        &["generate-shell-completion", "fish"],
+        &["generate-shell-completion", "powershell"],
+        &["generate-shell-completion", "zsh"],
+        &["--help"],
+        &["help", "toolchain"],
+    ];
+    for args in runs {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(BIN)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = text(&out.stderr);
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {stderr}");
+    }
+}
+
+/// The names of the flags that an environment variable can set.
+fn env_flags() -> Vec<String> {
+    zan_cli::command()
+        .get_arguments()
+        .filter(|arg| !arg.get_action().takes_values())
+        .filter_map(|arg| arg.get_env())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn env_flags_take_the_values_of_the_proxies() {
+    let names = env_flags();
+    assert_eq!(names.len(), 10, "{names:?}");
+    let home = tempfile::tempdir().unwrap();
+    for name in &names {
+        for value in ["1", "yes", "TRUE", "0", "off", ""] {
+            let out = zan_env(home.path(), &["toolchain", "list"], &[(name, value)]);
+            assert!(
+                out.status.success(),
+                "{name}={value}: {}",
+                text(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn env_flags_mean_what_they_say() {
+    let home = tempfile::tempdir().unwrap();
+    for (value, json) in [("1", true), ("on", true), ("0", false), ("false", false)] {
+        let out = zan_env(home.path(), &["toolchain", "list"], &[("ZAN_JSON", value)]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let stdout = text(&out.stdout);
+        assert_eq!(
+            stdout.starts_with("{\"zan\":1,"),
+            json,
+            "ZAN_JSON={value}: {stdout}"
+        );
+    }
+    let out = zan_env(
+        home.path(),
+        &["toolchain", "install", "v4.37.1"],
+        &[("ZAN_OFFLINE", "1"), ("ZAN_NATIVE_TLS", "TRUE")],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("Z0101"), "{}", text(&out.stderr));
+}
+
+#[test]
+fn the_cert_file_reaches_the_client() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("missing.pem");
+    let missing = missing.to_str().unwrap();
+    let install = ["toolchain", "install", "v4.37.1"];
+    let flag = [&["--offline", "--cert", missing][..], &install].concat();
+    for out in [
+        zan_env(home.path(), &flag, &[]),
+        zan_env(
+            home.path(),
+            &install,
+            &[("ZAN_OFFLINE", "1"), ("ZAN_CA_BUNDLE", missing)],
+        ),
+        zan_env(
+            home.path(),
+            &install,
+            &[("ZAN_OFFLINE", "1"), ("SSL_CERT_FILE", missing)],
+        ),
+    ] {
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("missing.pem"), "{stderr}");
+        assert!(
+            stderr.contains("--cert, ZAN_CA_BUNDLE or SSL_CERT_FILE"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Z0101"), "{stderr}");
+    }
 }
