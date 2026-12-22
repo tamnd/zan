@@ -86,9 +86,8 @@ fn prune_keeps_young_data() {
     assert!(store.has_tree(&tree) && has(&store, "a") && has(&store, "loose"));
 }
 
-// The refresh changes the status time (ctime). Windows has no ctime in
-// std, so there zan relies on the grace period alone.
-#[cfg(unix)]
+// The refresh changes the status time (ctime) on Unix and the creation
+// time on Windows.
 #[test]
 fn a_second_put_makes_an_object_young_again() {
     let (_dir, store) = store();
@@ -118,6 +117,31 @@ fn a_second_put_makes_an_object_young_again() {
     let pruned = store.prune(&lock, &options).unwrap();
     assert_eq!((pruned.objects, pruned.trees), (1, 0), "{pruned:?}");
     assert!(store.has_tree(&tree) && has(&store, "t") && !has(&store, "again"));
+}
+
+#[test]
+fn a_writer_waits_while_a_prune_deletes() {
+    let (_dir, store) = store();
+    let tree = tree_of(&store, &["w"]);
+    // A prune holds this lock from the stat of an object to its delete.
+    let held = LockOptions::exclusive()
+        .try_lock(&store.root().join(".prune.lock"))
+        .unwrap();
+    // A new object needs no lock.
+    store.put_bytes(b"new", false).unwrap();
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            store.put_bytes(b"w", false).unwrap();
+            store.put_tree(&store.tree(&tree).unwrap()).unwrap();
+            done.store(true, Ordering::SeqCst);
+        });
+        thread::sleep(Duration::from_millis(300));
+        assert!(!done.load(Ordering::SeqCst), "the writer did not wait");
+        drop(held);
+        writer.join().unwrap();
+    });
+    assert!(done.load(Ordering::SeqCst));
 }
 
 #[cfg(unix)]
@@ -215,6 +239,13 @@ fn a_released_toolchain_frees_what_the_dry_run_said() {
     );
     assert!(dest.join("bin/lean").is_file());
 
+    // An earlier prune wrote its process id into the prune lock. The first
+    // write of the id fills one block, and that is not part of the plan.
+    drop(
+        LockOptions::exclusive()
+            .try_lock(&store.root().join(".prune.lock"))
+            .unwrap(),
+    );
     let before = zan_store::disk_usage(store.root()).unwrap().bytes;
     let now = store.release(&dest).unwrap().unwrap();
     assert!(!dest.exists());
@@ -397,6 +428,7 @@ fn clean_keeps_the_markers_the_locks_and_busy_entries() {
             ".git",
             ".gitignore",
             ".lock",
+            ".prune.lock",
             "CACHEDIR.TAG",
             "VERSION",
             "objects-v1",

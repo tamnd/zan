@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Fixed
+
+- A prune could delete an object or a tree that a running install or add had just found in the store. The install then failed with `failed to copy objects-v1/...`, or the installed toolchain lost its tree in `trees-v1`, so a later read of the toolchain failed. A writer now holds the new lock file `.prune.lock` shared while it checks and links an object or a tree, and a prune holds it exclusively from the stat of a file to its delete. A writer that links an object no longer deletes its own file first, so a failed link keeps the data. On Windows, a reused object now gets a new creation time, because prune reads that time there. Before, the grace period did not protect a reused object on Windows.
+
 ## 0.0.3 - 2026-12-22
 
 This release installs and runs Lean toolchains. It is the first release with installers and packages, and the first that is not a GitHub pre-release. Install it with `curl -LsSf https://zan.tamnd.com/install.sh | sh` on Linux and macOS, `irm https://zan.tamnd.com/install.ps1 | iex` on Windows, `brew install tamnd/tap/zan`, `scoop install tamnd/zan`, or `cargo install zan --locked && zan self install`. The image `ghcr.io/tamnd/zan` has zan, the proxies and git. The `toolchain`, `cache`, `gc`, `new`, `init`, `doctor` and `self` commands work, and the `lean` and `lake` proxies run the active toolchain. Build a project with `lake build` through the proxy. `zan build`, `zan add`, `zan update` and the other package commands are not available yet, and they exit with status 1.

@@ -31,7 +31,11 @@
 //! hard links or copies.
 //!
 //! [`Store::prune`] and [`Store::clean`] remove data under the exclusive
-//! store lock (`.lock`), and [`disk_usage`] measures the store.
+//! store lock (`.lock`), and [`disk_usage`] measures the store. A writer
+//! that uses an object or a tree again holds the prune lock
+//! (`.prune.lock`) shared for a short time, and prune holds it exclusively
+//! while it deletes. So a prune never deletes an object that a writer just
+//! found and linked.
 
 mod adopt;
 mod checkout;
@@ -65,3 +69,8 @@ pub const TREES: &str = "trees-v1";
 
 /// The staging directory.
 pub const TMP: &str = "tmp";
+
+/// The lock file that a prune holds exclusively while it deletes objects
+/// and trees. Writers hold it shared while they use an object or a tree
+/// that is in the store.
+pub(crate) const PRUNE_LOCK: &str = ".prune.lock";
