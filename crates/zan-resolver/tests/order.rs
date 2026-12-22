@@ -68,7 +68,12 @@ impl Source for Table {
         Ok(dir || Table::file(at).is_some())
     }
 
-    fn requires(&mut self, _at: &Location, _lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
+    fn requires(
+        &mut self,
+        _name: &Name,
+        _at: &Location,
+        _lang: ConfigLang,
+    ) -> Result<Vec<Require>, SourceError> {
         Ok(Vec::new())
     }
 

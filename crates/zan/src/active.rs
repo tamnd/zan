@@ -15,6 +15,7 @@ use crate::Output;
 use crate::toolchain::{Context, Installer, source_name};
 
 /// The active toolchain after channels are resolved.
+#[derive(Debug)]
 pub(crate) struct Found {
     pub(crate) resolution: Resolution,
     /// The name with the channel resolved.

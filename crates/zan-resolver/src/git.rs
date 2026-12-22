@@ -220,7 +220,12 @@ mod tests {
         fn exists(&mut self, _: &Location) -> Result<bool, SourceError> {
             Ok(false)
         }
-        fn requires(&mut self, _: &Location, _: ConfigLang) -> Result<Vec<Require>, SourceError> {
+        fn requires(
+            &mut self,
+            _: &zan_imports::Name,
+            _: &Location,
+            _: ConfigLang,
+        ) -> Result<Vec<Require>, SourceError> {
             Ok(Vec::new())
         }
         fn reservoir_package(

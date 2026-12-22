@@ -27,7 +27,9 @@ pub struct PackageConfig {
     pub fixed_toolchain: bool,
     /// The number of `post_update` hooks. Only a `lakefile.lean` can
     /// have them. `lake update` runs them after it writes the manifest.
-    pub post_update_hooks: u64,
+    /// `None` means that the reader could not count them: Lake's
+    /// `translate-config` gives no hooks, so its answer has `null` here.
+    pub post_update_hooks: Option<u64>,
 }
 
 impl PackageConfig {
@@ -39,7 +41,7 @@ impl PackageConfig {
             packages_dir: None,
             manifest_file: None,
             fixed_toolchain: false,
-            post_update_hooks: 0,
+            post_update_hooks: Some(0),
         }
     }
 }
@@ -369,7 +371,7 @@ pub fn config_of_toml(lakefile: &Lakefile) -> Result<PackageConfig, ReadError> {
             config.package.get("fixedToolchain"),
             Some(FieldValue::Bool(true) | FieldValue::OptBool(Some(true)))
         ),
-        post_update_hooks: 0,
+        post_update_hooks: Some(0),
     })
 }
 
@@ -457,11 +459,12 @@ pub fn config_of(output: &ProbeOutput) -> Result<PackageConfig, ReadError> {
             .get("fixedToolchain")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        // `null` (or anything that is not a count) means that the hooks
+        // are not known. An answer with no field has no hooks.
         post_update_hooks: output
             .json()
             .get("post_update_hooks")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
+            .map_or(Some(0), serde_json::Value::as_u64),
     })
 }
 
@@ -630,12 +633,16 @@ mod tests {
             config_of(&output(r#"{"name": "demo"}"#, ""))
                 .unwrap()
                 .post_update_hooks,
-            0
+            Some(0)
         );
         let json = r#"{"schema": "zan-probe/1", "probe": {"epoch": 1, "lean_githash": "abc"},
             "package": {"name": "mathlib"}, "requires": [], "lean_libs": [],
             "lean_exes": [], "input_files": [], "input_dirs": [], "post_update_hooks": 1}"#;
         let out = ProbeOutput::parse(json.as_bytes(), 1, "abc").unwrap();
-        assert_eq!(config_of(&out).unwrap().post_update_hooks, 1);
+        assert_eq!(config_of(&out).unwrap().post_update_hooks, Some(1));
+        // Lake's `translate-config` cannot count the hooks.
+        let unknown = json.replace(r#""post_update_hooks": 1"#, r#""post_update_hooks": null"#);
+        let out = ProbeOutput::parse(unknown.as_bytes(), 1, "abc").unwrap();
+        assert_eq!(config_of(&out).unwrap().post_update_hooks, None);
     }
 }

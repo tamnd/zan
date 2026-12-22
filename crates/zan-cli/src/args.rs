@@ -384,6 +384,9 @@ pub struct UpdateArgs {
     /// Give the same result as `lake update`.
     #[arg(long)]
     pub lake_compat: bool,
+    /// Do not run the `post_update` hooks of the packages.
+    #[arg(long)]
+    pub no_hooks: bool,
 }
 
 /// Arguments of `zan upgrade`.
