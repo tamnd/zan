@@ -238,8 +238,11 @@ fn a_writer_waits_while_a_prune_deletes() {
     let held = LockOptions::exclusive()
         .try_lock(&store.root().join(".prune.lock"))
         .unwrap();
-    // A new object needs no lock.
-    store.put_bytes(b"new", false).unwrap();
+    // A new object needs no lock. On Windows it waits too, because its new
+    // name can have an old creation time until zan sets a new one.
+    if !cfg!(windows) {
+        store.put_bytes(b"new", false).unwrap();
+    }
     let done = AtomicBool::new(false);
     thread::scope(|scope| {
         let writer = scope.spawn(|| {
