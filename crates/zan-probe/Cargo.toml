@@ -14,12 +14,20 @@ exclude = ["tests/**"]
 [dependencies]
 blake3.workspace = true
 serde_json.workspace = true
+toml_edit.workspace = true
 zan-errors.workspace = true
 zan-fs.workspace = true
+zan-imports.workspace = true
+zan-version.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile.workspace = true
-toml_edit.workspace = true
 zan-lakefile.workspace = true
 
 [lints]

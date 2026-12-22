@@ -14,8 +14,11 @@ pub(crate) const MAX_OUTPUT: usize = 16 * 1024;
 /// A limit that stopped the probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
-    /// The probe ran longer than this time.
-    Time(Duration),
+    /// The probe used more than this CPU time. The lakefile can loop.
+    Cpu(Duration),
+    /// The probe ran longer than this wall time. The lakefile can wait for
+    /// something that does not come.
+    Wall(Duration),
     /// The resident memory of the probe went above this many bytes.
     Memory(u64),
 }
@@ -23,7 +26,16 @@ pub enum Limit {
 impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Limit::Time(d) => write!(f, "`lakefile.probe-timeout` ({}s)", d.as_secs()),
+            Limit::Cpu(d) => write!(
+                f,
+                "the CPU time limit `lakefile.probe-timeout` ({}s)",
+                d.as_secs()
+            ),
+            Limit::Wall(d) => write!(
+                f,
+                "the wall time limit `lakefile.probe-wait` ({}s)",
+                d.as_secs()
+            ),
             Limit::Memory(bytes) => {
                 write!(f, "`lakefile.probe-memory` ({} MiB)", bytes / (1024 * 1024))
             }
@@ -35,11 +47,14 @@ impl fmt::Display for Limit {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// No probe epoch is known for this toolchain. The caller must use a
-    /// fallback (spec 8.6.6).
+    /// No probe epoch fits this toolchain: zan does not know the toolchain,
+    /// and no known toolchain is older. zan asks Lake in place of the probe
+    /// (spec 8.6.6).
     UnknownToolchain {
         /// The Git commit of the toolchain's Lean.
         githash: String,
+        /// The Lean release, if zan knows it.
+        release: Option<String>,
     },
     /// The probe cannot run on this operating system yet.
     Unsupported {
@@ -80,6 +95,17 @@ pub enum Error {
         status: Option<i32>,
         /// The end of the probe's standard error with Lean's messages, then
         /// the end of anything that the lakefile wrote to standard output.
+        stderr: String,
+    },
+    /// Lake's `translate-config` failed. zan runs it when the probe cannot
+    /// run.
+    Lake {
+        /// The configuration file.
+        file: PathBuf,
+        /// The exit code, if Lake exited.
+        status: Option<i32>,
+        /// The end of Lake's standard error, then the end of its standard
+        /// output.
         stderr: String,
     },
     /// The probe went above a limit and zan stopped it.
@@ -126,6 +152,7 @@ impl Error {
             Error::UnknownToolchain { .. }
             | Error::Unsupported { .. }
             | Error::Eval { .. }
+            | Error::Lake { .. }
             | Error::Limit { .. } => Code::LakefileEval,
             // These are not errors in the lakefile.
             Error::Compile { .. } => Code::NativeFailed,
@@ -144,9 +171,9 @@ impl Error {
             diagnostic = diagnostic.cause_chain(source);
         }
         match self {
-            Error::Compile { stderr, .. } | Error::Eval { stderr, .. } => {
-                details(diagnostic, stderr)
-            }
+            Error::Compile { stderr, .. }
+            | Error::Eval { stderr, .. }
+            | Error::Lake { stderr, .. } => details(diagnostic, stderr),
             Error::Start {
                 program, stderr, ..
             } => {
@@ -159,9 +186,21 @@ impl Error {
                     dir.display()
                 ))
             }
-            Error::Limit { .. } => diagnostic.hint(
-                "Set a higher limit in the `[lakefile]` table of zan.toml if the lakefile needs it",
-            ),
+            Error::Limit { limit, .. } => diagnostic.hint(match limit {
+                Limit::Cpu(_) => {
+                    "The lakefile can loop. Set a higher limit in the `[lakefile]` table of \
+                     zan.toml if the lakefile needs more CPU time"
+                }
+                Limit::Wall(_) => {
+                    "The probe used little CPU time, so the lakefile can wait for input or for \
+                     the network. Set a higher limit in the `[lakefile]` table of zan.toml if \
+                     the lakefile needs it"
+                }
+                Limit::Memory(_) => {
+                    "Set a higher limit in the `[lakefile]` table of zan.toml if the lakefile \
+                     needs it"
+                }
+            }),
             _ => diagnostic,
         }
     }
@@ -187,10 +226,16 @@ fn io_code(kind: io::ErrorKind) -> Code {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::UnknownToolchain { githash } => write!(
-                f,
-                "zan has no lakefile probe for the toolchain with Lean commit {githash}"
-            ),
+            Error::UnknownToolchain { githash, release } => match release {
+                Some(release) => write!(
+                    f,
+                    "zan has no lakefile probe for Lean {release} (commit {githash})"
+                ),
+                None => write!(
+                    f,
+                    "zan has no lakefile probe for the toolchain with Lean commit {githash}"
+                ),
+            },
             Error::Unsupported { os } => write!(f, "zan cannot run the lakefile probe on {os}"),
             Error::Toolchain { dir, message } => {
                 write!(
@@ -230,6 +275,18 @@ impl fmt::Display for Error {
                     file.display()
                 ),
                 None => write!(f, "{}: evaluation was stopped", file.display()),
+            },
+            Error::Lake { file, status, .. } => match status {
+                Some(code) => write!(
+                    f,
+                    "{}: Lake could not read the configuration (exit code {code})",
+                    file.display()
+                ),
+                None => write!(
+                    f,
+                    "{}: Lake could not read the configuration",
+                    file.display()
+                ),
             },
             Error::Limit { file, limit } => {
                 write!(
@@ -278,15 +335,28 @@ mod tests {
     fn evaluation_errors_are_z0306() {
         let e = Error::Limit {
             file: PathBuf::from("lakefile.lean"),
-            limit: Limit::Time(Duration::from_secs(60)),
+            limit: Limit::Cpu(Duration::from_secs(60)),
         };
         assert_eq!(e.code(), Code::LakefileEval);
         assert_eq!(
             e.to_string(),
-            "lakefile.lean: zan stopped the evaluation at `lakefile.probe-timeout` (60s)"
+            "lakefile.lean: zan stopped the evaluation at the CPU time limit \
+             `lakefile.probe-timeout` (60s)"
         );
         let d = e.to_diagnostic();
         assert_eq!(d.code(), Code::LakefileEval);
+        assert!(d.hints()[0].starts_with("The lakefile can loop"));
+        let e = Error::Limit {
+            file: PathBuf::from("lakefile.lean"),
+            limit: Limit::Wall(Duration::from_mins(30)),
+        };
+        assert_eq!(e.code(), Code::LakefileEval);
+        assert_eq!(
+            e.to_string(),
+            "lakefile.lean: zan stopped the evaluation at the wall time limit \
+             `lakefile.probe-wait` (1800s)"
+        );
+        assert!(e.to_diagnostic().hints()[0].contains("wait for input"));
     }
 
     #[test]
@@ -322,6 +392,29 @@ mod tests {
         // `join` gives `\` on Windows, so the expected text uses it too.
         let lib = PathBuf::from("/tools/probe/1/abc").join("lib");
         assert!(d.hints()[0].contains(&lib.display().to_string()));
+    }
+
+    #[test]
+    fn a_failed_lake_is_a_lakefile_error() {
+        let e = Error::Lake {
+            file: PathBuf::from("lakefile.lean"),
+            status: Some(1),
+            stderr: "error: lakefile.lean:3:0: unknown identifier 'x'\n".to_owned(),
+        };
+        assert_eq!(e.code(), Code::LakefileEval);
+        assert_eq!(
+            e.to_string(),
+            "lakefile.lean: Lake could not read the configuration (exit code 1)"
+        );
+        assert_eq!(e.to_diagnostic().details().len(), 1);
+        let e = Error::UnknownToolchain {
+            githash: "abc".to_owned(),
+            release: Some("v4.31.0".to_owned()),
+        };
+        assert_eq!(
+            e.to_string(),
+            "zan has no lakefile probe for Lean v4.31.0 (commit abc)"
+        );
     }
 
     #[test]

@@ -216,19 +216,26 @@ impl ConfigReader for ProbeReader<'_> {
         if at.lang != ConfigLang::Lean {
             return Err(ReadError::Unsupported { lang: at.lang });
         }
-        let mut request = Request::new(at.ws_dir, at.file);
-        request.rel_dir = PathBuf::from(at.rel_dir);
-        request.idx = at.idx;
-        request.name = at.name.map_or_else(String::new, Name::to_string_unescaped);
         let loaded = self
             .probe
-            .load(self.toolchain, &request)
+            .load(self.toolchain, &request_of(at))
             .map_err(ReadError::Probe)?;
         if !loaded.messages.is_empty() {
             self.messages.push((at.path(), loaded.messages));
         }
         config_of(&loaded.output)
     }
+}
+
+/// The request to the probe for the lakefile at `at`. The probe reads the
+/// name with Lean's `String.toName`, so the name has its escapes:
+/// `«Http.lean»` is one part, and `Http.lean` would be two.
+fn request_of(at: &ConfigAt<'_>) -> Request {
+    let mut request = Request::new(at.ws_dir, at.file);
+    request.rel_dir = PathBuf::from(at.rel_dir);
+    request.idx = at.idx;
+    request.name = at.name.map_or_else(String::new, Name::to_string);
+    request
 }
 
 /// The reader of both lakefile languages, as `zan` uses it.
@@ -510,6 +517,34 @@ mod tests {
             r#"{{"name": "{name}", "scope": "", "version": {version}, "src": {src},
                 "options": {{}}, "static": true, "pos": null}}"#
         )
+    }
+
+    fn at(name: &Name) -> ConfigAt<'_> {
+        ConfigAt {
+            ws_dir: Path::new("/ws"),
+            rel_dir: ".lake/packages/http",
+            file: "lakefile.lean",
+            lang: ConfigLang::Lean,
+            name: Some(name),
+            idx: 1,
+        }
+    }
+
+    #[test]
+    fn the_probe_gets_the_name_with_escapes() {
+        let http = Name::from_strs(["Http.lean"]);
+        assert_eq!(request_of(&at(&http)).name, "«Http.lean»");
+        let doc_gen = Name::from_strs(["doc-gen4"]);
+        assert_eq!(request_of(&at(&doc_gen)).name, "«doc-gen4»");
+        let two = Name::from_strs(["Http", "lean"]);
+        assert_eq!(request_of(&at(&two)).name, "Http.lean");
+        let root = ConfigAt {
+            name: None,
+            idx: 0,
+            rel_dir: ".",
+            ..at(&two)
+        };
+        assert_eq!(request_of(&root).name, "");
     }
 
     #[test]
