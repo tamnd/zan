@@ -44,8 +44,10 @@ use crate::ver::InputVer;
 /// ```
 #[derive(Debug, Clone)]
 pub struct Lakefile {
-    text: String,
-    config: Config,
+    pub(crate) file: String,
+    pub(crate) lake: LakeVersion,
+    pub(crate) text: String,
+    pub(crate) config: Config,
     unknown: Vec<UnknownKey>,
 }
 
@@ -92,6 +94,8 @@ impl Lakefile {
         }
         let unknown = unknown::find(&cx, &root, text);
         Ok(Lakefile {
+            file: file.to_owned(),
+            lake,
             text: text.to_owned(),
             config,
             unknown,
