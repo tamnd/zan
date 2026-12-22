@@ -246,6 +246,32 @@ pub fn start_write(file: &File, offset: u64, len: u64) {
     }
 }
 
+/// EXPERIMENT: asks a background thread to start the write-back of `file`.
+/// The caller never waits: if the thread is busy, the hint is dropped.
+pub fn start_write_later(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        use std::sync::mpsc::{SyncSender, sync_channel};
+        static TX: OnceLock<Option<SyncSender<File>>> = OnceLock::new();
+        let tx = TX.get_or_init(|| {
+            let (tx, rx) = sync_channel::<File>(256);
+            std::thread::Builder::new()
+                .name("zan-start-write".into())
+                .spawn(move || {
+                    for f in rx {
+                        start_write(&f, 0, 0);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let (Some(tx), Ok(f)) = (tx, file.try_clone()) {
+            let _ = tx.try_send(f);
+        }
+    }
+}
+
 /// Returns `true` if `name` is the name of a temporary file from this module.
 #[allow(
     clippy::case_sensitive_file_extension_comparisons,

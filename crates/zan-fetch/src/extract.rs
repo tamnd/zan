@@ -272,6 +272,8 @@ fn write_file<R: Read>(
         Mode2::Min(min) if size < min => {}
         Mode2::Chunk(_) => zan_fs::start_write(&file, started, 0),
         Mode2::Min(_) => zan_fs::start_write(&file, 0, 0),
+        Mode2::Later(min) if size < min => {}
+        Mode2::Later(_) => zan_fs::start_write_later(&file),
     }
     file.set_modified(mtime)
         .map_err(io_error("set the time of", path))?;
@@ -357,6 +359,7 @@ enum Mode2 {
     Off,
     Min(u64),
     Chunk(u64),
+    Later(u64),
 }
 
 fn start_mode() -> Mode2 {
@@ -365,6 +368,8 @@ fn start_mode() -> Mode2 {
         Ok("each") => Mode2::Min(0),
         Ok("big") => Mode2::Min(1 << 20),
         Ok("chunk") => Mode2::Chunk(8 << 20),
+        Ok("later") => Mode2::Later(0),
+        Ok("laterbig") => Mode2::Later(1 << 20),
         _ => Mode2::Off,
     })
 }
