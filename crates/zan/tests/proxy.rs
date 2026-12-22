@@ -1038,6 +1038,7 @@ fn setup_file_running(
         .env("LAKE_LOG", home.root.join("lake.log"))
         .env("SETUP_ANSWER", answer)
         .env("SETUP_RUN", script)
+        .env("ZAN_DEBUG_SETUP_FILE", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1222,20 +1223,30 @@ fn lake_setup_file_with_a_change_while_lake_runs() {
     let home = Home::new();
     let (project, lake, answer) = setup_project(&home);
     let lib = project.join(".lake/build/lib/lean");
+    // The answer is always the answer of Lake. The result is what zan
+    // did with it, from `ZAN_DEBUG_SETUP_FILE`.
     let run = |script: &str| {
         let out = setup_file_running(&home, &project, &lake, &answer, HEADER, &[], script);
         assert_eq!(ok(&out), format!("{answer}\n"));
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("zan: setup-file: "))
+            .collect();
+        assert_eq!(lines.len(), 1, "{stderr}");
+        lines[0].split(" (").next().unwrap().to_owned()
     };
     let records = project.join(".lake/zan");
 
     // Lake builds A again: it writes the trace and the artifacts. The
     // sources did not change, so zan records the answer.
-    run(&format!(
+    let build = format!(
         "printf '{{\"inputs\": [[\"{}\", \"0124\"]]}}' > {lib}/A.trace; printf olean2 > {lib}/A.olean",
         project.join("A.lean").display(),
         lib = lib.display(),
-    ));
-    run("");
+    );
+    assert_eq!(run(&build), "recorded");
+    assert_eq!(run(""), "from the record");
     assert_eq!(calls(&home), 1, "a build keeps the record");
 
     // A source changes while Lake runs, more than 2 seconds before Lake
@@ -1243,22 +1254,28 @@ fn lake_setup_file_with_a_change_while_lake_runs() {
     // test removes the records before each change, so the change runs Lake
     // and the next run shows if zan recorded the answer.
     let changes = [
-        "printf ' ' >> A.lean; sleep 2.1",
+        ("printf ' ' >> A.lean; sleep 2.1", "not recorded: source"),
         // The mtime is put back, and only the ctime tells the change.
-        "touch -r A.lean A.time; printf ' ' >> C.lean; touch -r A.time C.lean; rm A.time",
+        (
+            "touch -r A.lean A.time; printf ' ' >> C.lean; touch -r A.time C.lean; rm A.time",
+            "not recorded: source",
+        ),
         // The source of C was not there when Lake started, and it appears
         // with an old mtime.
-        "cp -p C.away C.lean; rm C.away",
-        "printf ' ' >> lakefile.toml; touch -r A.lean lakefile.toml",
+        ("cp -p C.away C.lean; rm C.away", "not recorded: source"),
+        (
+            "printf ' ' >> lakefile.toml; touch -r A.lean lakefile.toml",
+            "not recorded: config",
+        ),
     ];
     let mut expected = 1;
-    for script in changes {
+    for (script, outcome) in changes {
         wait_racy();
         let _ = fs::remove_dir_all(&records);
         if script.contains("C.away") {
             fs::rename(project.join("C.lean"), project.join("C.away")).unwrap();
         }
-        run(script);
+        assert_eq!(run(script), outcome, "{script}");
         run("");
         expected += 2;
         assert_eq!(calls(&home), expected, "{script}");
@@ -1273,7 +1290,7 @@ fn lake_setup_file_with_a_change_while_lake_runs() {
     text.push(b' ');
     fs::write(&config, text).unwrap();
     backdate(&config);
-    run("");
+    assert_eq!(run(""), "not recorded: config");
     run("");
     expected += 2;
     assert_eq!(calls(&home), expected);
@@ -1282,10 +1299,11 @@ fn lake_setup_file_with_a_change_while_lake_runs() {
     // recorded, and the next one is.
     wait_racy();
     let _ = fs::remove_dir_all(&records);
-    run(r#"printf '{"version": "1.1.0", "packages": []}' > lake-manifest.json"#);
+    let manifest = r#"printf '{"version": "1.1.0", "packages": []}' > lake-manifest.json"#;
+    assert_eq!(run(manifest), "not recorded: config");
     wait_racy();
-    run("");
-    run("");
+    assert_eq!(run(""), "recorded");
+    assert_eq!(run(""), "from the record");
     assert_eq!(calls(&home), expected + 2);
 }
 
