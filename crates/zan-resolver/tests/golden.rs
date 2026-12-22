@@ -435,10 +435,12 @@ fn lake_messages(golden: &Golden) -> Vec<String> {
 fn our_messages(events: &[Event], error: Option<&zan_resolver::Error>) -> Vec<String> {
     let mut out: Vec<String> = events
         .iter()
+        .filter(|e| e.from_lake())
         .map(|e| {
             let level = match e.level() {
                 Level::Info => "info",
                 Level::Warning => "warning",
+                Level::Note => "note",
             };
             format!("{level}: {e}").trim_end().to_owned()
         })

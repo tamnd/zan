@@ -1,0 +1,794 @@
+//! Choose a revision of a Git package for the toolchain of the project.
+//!
+//! [`resolve`](crate::resolve) does what `lake update` does with the
+//! `require`s that are there. When zan writes the `require` itself
+//! (`zan add` with no revision, `zan upgrade`, `zan update
+//! --toolchain-update`), [`select`] chooses the revision: one whose
+//! `lean-toolchain` is the toolchain of the project, so that the caches
+//! of the toolchain have its build.
+//!
+//! The candidates, best first:
+//!
+//! 1. The tag named after the release of the toolchain, for example
+//!    `v4.37.1` for `leanprover/lean4:v4.37.1`, if its `lean-toolchain`
+//!    is the toolchain.
+//! 2. The Reservoir versions whose toolchain is the toolchain, newest by
+//!    date. The resolver reads the `lean-toolchain` of the revision too,
+//!    because the answers of Reservoir are untrusted. A version with no
+//!    tag is written as the default branch, with the commit in the
+//!    manifest.
+//! 3. The other tags whose `lean-toolchain` is the toolchain. Only the
+//!    [`TAGS_TO_CHECK`] newest tags are read, newest first in zan's order
+//!    of versions ([`StdVer::zan_cmp`]).
+//! 4. The tip of the default branch, if its `lean-toolchain` is the
+//!    toolchain.
+//! 5. Only with [`ToolchainMatch::Prefer`]: the candidate with the newest
+//!    toolchain that is older than the toolchain and of the same kind,
+//!    with the warning Z0407. The warning names the newest revision and
+//!    the toolchain that it needs.
+//!
+//! With no match, the error is Z0404, or Z0406 for Mathlib.
+//! [`ToolchainMatch::Ignore`] takes the tip of the default branch and
+//! reads nothing.
+//!
+//! All the reads go through the [`Source`]: the refs of the remote, and
+//! `lean-toolchain` at a commit, under `subDir`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use zan_errors::{Code, Diagnostic};
+use zan_reservoir::Version;
+use zan_version::lake::{StdVer, ToolchainVer};
+
+use crate::path::{is_inside, join, normalize};
+use crate::source::{Location, Ref, Refs, Source, SourceError};
+
+/// The number of other tags that rule 3 reads.
+pub const TAGS_TO_CHECK: usize = 20;
+
+/// The number of tags or toolchains that an error lists.
+const NEAREST: usize = 3;
+
+/// How strictly the toolchain of a candidate must match
+/// (`toolchain-match` in `zan.toml`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ToolchainMatch {
+    /// Only a revision with the same toolchain.
+    #[default]
+    Strict,
+    /// The same toolchain if there is one, else an older toolchain of the
+    /// same kind, with a warning.
+    Prefer,
+    /// The tip of the default branch, with no check.
+    Ignore,
+}
+
+/// A Git package to choose a revision of.
+#[derive(Debug, Clone, Copy)]
+pub struct Wanted<'a> {
+    /// The name of the package, for messages.
+    pub name: &'a str,
+    /// The URL of the repository.
+    pub url: &'a str,
+    /// The directory of the package in the repository.
+    pub sub_dir: Option<&'a str>,
+    /// The Reservoir versions of the package, newest first. Empty if the
+    /// package is not on Reservoir.
+    pub versions: &'a [Version],
+    /// The package is Mathlib. Its error with no match is Z0406.
+    pub mathlib: bool,
+}
+
+/// Why a candidate was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rule {
+    /// Rule 1: the tag named after the release of the toolchain.
+    ReleaseTag,
+    /// Rule 2: a Reservoir version with the toolchain.
+    Reservoir,
+    /// Rule 3: another tag with the toolchain.
+    OtherTag,
+    /// Rule 4: the tip of the default branch, with the toolchain.
+    BranchTip,
+    /// Rule 5: a candidate with an older toolchain.
+    Older,
+    /// [`ToolchainMatch::Ignore`]: the tip of the default branch, not
+    /// checked.
+    Unchecked,
+}
+
+/// A message about a choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// A newer version needs another toolchain.
+    NewerNeedsToolchain {
+        /// The package.
+        name: String,
+        /// The tag of the newer version.
+        rev: String,
+        /// The toolchain that it needs.
+        toolchain: ToolchainVer,
+        /// The toolchain of the project.
+        have: ToolchainVer,
+    },
+    /// No candidate has the toolchain, so the choice has an older one
+    /// ([`Rule::Older`]).
+    OlderToolchain {
+        /// The package.
+        name: String,
+        /// The chosen revision.
+        rev: String,
+        /// Its toolchain.
+        toolchain: ToolchainVer,
+        /// The toolchain of the project.
+        have: ToolchainVer,
+        /// The newest revision (the newest tag, or the tip of the default
+        /// branch if there are no tags) and its toolchain, if it is not
+        /// the chosen revision and has a `lean-toolchain`.
+        newest: Option<(String, ToolchainVer)>,
+    },
+}
+
+impl Notice {
+    /// The diagnostic to show. The newer version is a note with no code.
+    /// The older toolchain is the warning Z0407.
+    pub fn to_diagnostic(&self) -> Option<Diagnostic> {
+        match self {
+            Notice::NewerNeedsToolchain { .. } => None,
+            Notice::OlderToolchain { .. } => Some(
+                Diagnostic::new(Code::NewerNeedsToolchain, self.to_string())
+                    .hint("Nothing is in the caches for this toolchain, so zan builds the package"),
+            ),
+        }
+    }
+}
+
+impl fmt::Display for Notice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Notice::NewerNeedsToolchain {
+                name,
+                rev,
+                toolchain,
+                have,
+            } => write!(
+                f,
+                "{name} {rev} is newer but needs {toolchain} (you have {})",
+                short(have)
+            ),
+            Notice::OlderToolchain {
+                name,
+                rev,
+                toolchain,
+                have,
+                newest,
+            } => {
+                write!(
+                    f,
+                    "{name} has no revision for {have}; using {rev}, which needs {}",
+                    short(toolchain)
+                )?;
+                match newest {
+                    Some((newest, tc)) => write!(f, "; the newest, {newest}, needs {}", short(tc)),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+}
+
+/// The revision that [`select`] chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    /// The `rev` to write in the `require`: a tag or a branch.
+    pub rev: String,
+    /// The commit, for the manifest.
+    pub commit: String,
+    /// The `lean-toolchain` of the commit. `None` with
+    /// [`ToolchainMatch::Ignore`], and when the commit has no
+    /// `lean-toolchain`.
+    pub toolchain: Option<ToolchainVer>,
+    /// Why the candidate was chosen.
+    pub rule: Rule,
+    /// The messages to show, in order.
+    pub notices: Vec<Notice>,
+}
+
+/// A tag and the toolchain at it, for an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagToolchain {
+    /// The tag.
+    pub tag: String,
+    /// The `lean-toolchain` at the tag, if it has one.
+    pub toolchain: Option<ToolchainVer>,
+}
+
+/// A failure of [`select`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectError {
+    /// No revision has the toolchain.
+    NoMatch {
+        /// The package.
+        name: String,
+        /// The toolchain of the project.
+        toolchain: ToolchainVer,
+        /// The tags with the nearest toolchains.
+        nearest: Vec<TagToolchain>,
+    },
+    /// Mathlib has no tag for the toolchain.
+    NoMathlibTag {
+        /// The toolchain of the project.
+        toolchain: ToolchainVer,
+        /// The nearest toolchains that have a tag.
+        nearest: Vec<String>,
+    },
+    /// The repository has no default branch.
+    NoDefaultBranch {
+        /// The package.
+        name: String,
+        /// The repository.
+        url: String,
+    },
+    /// The `subDir` leaves the repository.
+    UnsafeSubDir {
+        /// The package.
+        name: String,
+        /// The `subDir`.
+        sub_dir: String,
+    },
+    /// The source failed.
+    Source {
+        /// The package.
+        name: String,
+        /// The failure.
+        cause: SourceError,
+    },
+}
+
+impl SelectError {
+    /// The zan code of the error.
+    pub fn code(&self) -> Code {
+        match self {
+            SelectError::NoMatch { .. } | SelectError::NoDefaultBranch { .. } => {
+                Code::VersionNotFound
+            }
+            SelectError::NoMathlibTag { .. } => Code::NoMathlibTag,
+            SelectError::UnsafeSubDir { .. } => Code::UnsafePackagePath,
+            SelectError::Source { cause, .. } => cause.code,
+        }
+    }
+
+    /// Make a diagnostic for the error.
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let diagnostic = Diagnostic::new(self.code(), self.to_string());
+        match self {
+            SelectError::NoMatch { nearest, .. } => {
+                let mut diagnostic = diagnostic;
+                for t in nearest {
+                    diagnostic = diagnostic.detail(match &t.toolchain {
+                        Some(tc) => format!("{} needs {tc}", t.tag),
+                        None => format!("{} has no lean-toolchain", t.tag),
+                    });
+                }
+                diagnostic.hint(
+                    "Give a revision with `--rev`, or set `toolchain-match = \"prefer\"` \
+                     to accept an older toolchain",
+                )
+            }
+            SelectError::NoMathlibTag { nearest, .. } => {
+                let mut diagnostic = diagnostic;
+                for tag in nearest {
+                    diagnostic = diagnostic.detail(format!("Mathlib has a tag for {tag}"));
+                }
+                diagnostic.hint("Change the toolchain of the project to one of these")
+            }
+            SelectError::Source { cause, .. } => diagnostic.cause(cause.message.clone()),
+            _ => diagnostic,
+        }
+    }
+}
+
+impl fmt::Display for SelectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SelectError::NoMatch {
+                name, toolchain, ..
+            } => write!(f, "{name} has no revision for {toolchain}"),
+            SelectError::NoMathlibTag { toolchain, .. } => {
+                write!(f, "Mathlib has no tag for {toolchain}")
+            }
+            SelectError::NoDefaultBranch { name, url } => {
+                write!(f, "{name}: the repository {url} has no default branch")
+            }
+            SelectError::UnsafeSubDir { name, sub_dir } => {
+                write!(
+                    f,
+                    "{name}: `subDir` `{sub_dir}` is not inside the repository"
+                )
+            }
+            SelectError::Source { name, cause } => write!(f, "{name}: {cause}"),
+        }
+    }
+}
+
+impl std::error::Error for SelectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SelectError::Source { cause, .. } => Some(cause),
+            _ => None,
+        }
+    }
+}
+
+/// Choose a revision of `wanted` for the toolchain `toolchain`.
+///
+/// # Errors
+///
+/// [`SelectError::NoMatch`] or [`SelectError::NoMathlibTag`] when no
+/// candidate fits, and the failures of the source.
+pub fn select(
+    wanted: &Wanted<'_>,
+    toolchain: &ToolchainVer,
+    mode: ToolchainMatch,
+    source: &mut dyn Source,
+) -> Result<Choice, SelectError> {
+    let lean_toolchain = match wanted.sub_dir {
+        Some(sub) if !is_inside(&join("repo", sub), "repo", false) => {
+            return Err(SelectError::UnsafeSubDir {
+                name: wanted.name.to_owned(),
+                sub_dir: sub.to_owned(),
+            });
+        }
+        Some(sub) => normalize(&join(sub, "lean-toolchain")),
+        None => "lean-toolchain".to_owned(),
+    };
+    let refs = source
+        .refs(wanted.url)
+        .map_err(|cause| SelectError::Source {
+            name: wanted.name.to_owned(),
+            cause,
+        })?;
+    let mut selector = Selector {
+        wanted,
+        want: toolchain,
+        source,
+        lean_toolchain,
+        read: BTreeMap::new(),
+        seen: Vec::new(),
+    };
+    selector.run(&refs, mode)
+}
+
+/// A candidate that was read, for rule 5 and the errors.
+struct Seen {
+    rev: String,
+    commit: String,
+    toolchain: Option<ToolchainVer>,
+    /// The candidate is a tag.
+    tag: bool,
+}
+
+struct Selector<'w, 's> {
+    wanted: &'w Wanted<'w>,
+    want: &'w ToolchainVer,
+    source: &'s mut dyn Source,
+    /// The path of `lean-toolchain` in the repository.
+    lean_toolchain: String,
+    /// The toolchains of the commits that were read.
+    read: BTreeMap<String, Option<ToolchainVer>>,
+    seen: Vec<Seen>,
+}
+
+impl Selector<'_, '_> {
+    fn run(&mut self, refs: &Refs, mode: ToolchainMatch) -> Result<Choice, SelectError> {
+        let branch = default_branch(refs);
+        if mode == ToolchainMatch::Ignore {
+            let Some((name, tip)) = branch else {
+                return Err(self.no_branch());
+            };
+            return Ok(Choice {
+                rev: name.to_owned(),
+                commit: tip.commit().to_owned(),
+                toolchain: None,
+                rule: Rule::Unchecked,
+                notices: Vec::new(),
+            });
+        }
+        let tags = sorted_tags(refs);
+        let release_tag = match self.want {
+            ToolchainVer::Release(v) => Some(format!("v{v}")),
+            _ => None,
+        };
+
+        // Rule 1.
+        if let Some(tag) = &release_tag
+            && let Some(r) = tags.iter().find(|r| tag_name(r) == tag)
+            && let Some(choice) = self.try_rev(tag, r.commit(), true, Rule::ReleaseTag)?
+        {
+            return self.finish(choice, &tags);
+        }
+
+        // Rule 2.
+        let mut versions: Vec<&Version> = self
+            .wanted
+            .versions
+            .iter()
+            .filter(|v| {
+                v.toolchain
+                    .as_deref()
+                    .is_some_and(|tc| ToolchainVer::from_file(tc) == *self.want)
+            })
+            .collect();
+        // Newest by date. The sort is stable, so versions with the same
+        // date keep the order of Reservoir. ISO dates sort as text.
+        versions.sort_by(|a, b| b.date.cmp(&a.date));
+        for v in versions {
+            let found = match &v.tag {
+                Some(tag) => tags
+                    .iter()
+                    .find(|r| tag_name(r) == tag)
+                    .map(|r| (tag.clone(), r.commit().to_owned(), true)),
+                // A version with no tag is a commit of the default branch:
+                // Reservoir reads the history of the default branch. The
+                // resolver cannot see the history, so it only checks that
+                // the remote has the commit.
+                None => match branch {
+                    Some((name, _)) => self
+                        .commit(&v.revision)?
+                        .map(|commit| (name.to_owned(), commit, false)),
+                    None => None,
+                },
+            };
+            if let Some((rev, commit, tag)) = found
+                && let Some(choice) = self.try_rev(&rev, &commit, tag, Rule::Reservoir)?
+            {
+                return self.finish(choice, &tags);
+            }
+        }
+
+        // Rule 3.
+        for r in tags
+            .iter()
+            .filter(|r| Some(tag_name(r)) != release_tag.as_deref())
+            .take(TAGS_TO_CHECK)
+        {
+            if let Some(choice) = self.try_rev(tag_name(r), r.commit(), true, Rule::OtherTag)? {
+                return self.finish(choice, &tags);
+            }
+        }
+
+        // Rule 4.
+        if let Some((name, tip)) = branch
+            && let Some(choice) = self.try_rev(name, tip.commit(), false, Rule::BranchTip)?
+        {
+            return self.finish(choice, &tags);
+        }
+
+        // Rule 5.
+        if mode == ToolchainMatch::Prefer {
+            let newest = match tags.first() {
+                Some(r) => Some((tag_name(r), r.commit())),
+                None => branch.map(|(name, tip)| (name, tip.commit())),
+            };
+            if let Some(choice) = self.older(newest)? {
+                return Ok(choice);
+            }
+        }
+        Err(self.no_match(&tags))
+    }
+
+    /// The candidate, if its toolchain is the toolchain of the project.
+    fn try_rev(
+        &mut self,
+        rev: &str,
+        commit: &str,
+        tag: bool,
+        rule: Rule,
+    ) -> Result<Option<Choice>, SelectError> {
+        let toolchain = self.toolchain_at(commit)?;
+        self.seen.push(Seen {
+            rev: rev.to_owned(),
+            commit: commit.to_owned(),
+            toolchain: toolchain.clone(),
+            tag,
+        });
+        Ok((toolchain.as_ref() == Some(self.want)).then(|| Choice {
+            rev: rev.to_owned(),
+            commit: commit.to_owned(),
+            toolchain,
+            rule,
+            notices: Vec::new(),
+        }))
+    }
+
+    /// Rule 5: the candidate with the newest toolchain that is older than
+    /// the toolchain of the project, in zan's order. With two such
+    /// candidates, the one that was read first wins. The warning names
+    /// `newest`, the newest revision and its commit.
+    fn older(&mut self, newest: Option<(&str, &str)>) -> Result<Option<Choice>, SelectError> {
+        let mut best: Option<(&Seen, &ToolchainVer)> = None;
+        for seen in &self.seen {
+            let Some(tc) = &seen.toolchain else { continue };
+            if tc.zan_lt(self.want) && best.is_none_or(|(_, b)| b.zan_lt(tc)) {
+                best = Some((seen, tc));
+            }
+        }
+        let Some((seen, tc)) = best else {
+            return Ok(None);
+        };
+        let (rev, commit, tc) = (seen.rev.clone(), seen.commit.clone(), tc.clone());
+        let newest = match newest {
+            Some((newest, at)) if newest != rev => self
+                .toolchain_at(at)?
+                .map(|newest_tc| (newest.to_owned(), newest_tc)),
+            _ => None,
+        };
+        Ok(Some(Choice {
+            rev: rev.clone(),
+            commit,
+            toolchain: Some(tc.clone()),
+            rule: Rule::Older,
+            notices: vec![Notice::OlderToolchain {
+                name: self.wanted.name.to_owned(),
+                rev,
+                toolchain: tc,
+                have: self.want.clone(),
+                newest,
+            }],
+        }))
+    }
+
+    /// Add the note about a newer version: the newest tag, if it needs a
+    /// newer toolchain of the same kind.
+    fn finish(&mut self, mut choice: Choice, tags: &[&Ref]) -> Result<Choice, SelectError> {
+        if let Some(newest) = tags.first()
+            && tag_name(newest) != choice.rev
+            && let Some(tc) = self.toolchain_at(newest.commit())?
+            && self.want.zan_lt(&tc)
+        {
+            choice.notices.push(Notice::NewerNeedsToolchain {
+                name: self.wanted.name.to_owned(),
+                rev: tag_name(newest).to_owned(),
+                toolchain: tc,
+                have: self.want.clone(),
+            });
+        }
+        Ok(choice)
+    }
+
+    fn commit(&mut self, oid: &str) -> Result<Option<String>, SelectError> {
+        self.source
+            .commit(self.wanted.url, oid)
+            .map_err(|cause| SelectError::Source {
+                name: self.wanted.name.to_owned(),
+                cause,
+            })
+    }
+
+    fn toolchain_at(&mut self, commit: &str) -> Result<Option<ToolchainVer>, SelectError> {
+        if let Some(tc) = self.read.get(commit) {
+            return Ok(tc.clone());
+        }
+        let at = Location::Git {
+            url: self.wanted.url.to_owned(),
+            commit: commit.to_owned(),
+            path: self.lean_toolchain.clone(),
+        };
+        let bytes = self.source.read(&at).map_err(|cause| SelectError::Source {
+            name: self.wanted.name.to_owned(),
+            cause,
+        })?;
+        let tc = bytes.map(|b| ToolchainVer::from_file(&String::from_utf8_lossy(&b)));
+        self.read.insert(commit.to_owned(), tc.clone());
+        Ok(tc)
+    }
+
+    fn no_branch(&self) -> SelectError {
+        SelectError::NoDefaultBranch {
+            name: self.wanted.name.to_owned(),
+            url: self.wanted.url.to_owned(),
+        }
+    }
+
+    /// Z0404 with the tags whose toolchains are nearest, or Z0406 for
+    /// Mathlib with the nearest toolchains that have a tag.
+    fn no_match(&self, tags: &[&Ref]) -> SelectError {
+        if self.wanted.mathlib {
+            let toolchains: Vec<ToolchainVer> = tags
+                .iter()
+                .map(|r| ToolchainVer::parse(tag_name(r)))
+                .collect();
+            return SelectError::NoMathlibTag {
+                toolchain: self.want.clone(),
+                nearest: nearest(self.want, toolchains.iter().map(|tc| (tc, tc)))
+                    .into_iter()
+                    .map(short)
+                    .collect(),
+            };
+        }
+        let tagged = self.seen.iter().filter(|s| s.tag);
+        let mut found: Vec<TagToolchain> = nearest(
+            self.want,
+            tagged
+                .clone()
+                .filter_map(|s| Some((s, s.toolchain.as_ref()?))),
+        )
+        .into_iter()
+        .map(|s| TagToolchain {
+            tag: s.rev.clone(),
+            toolchain: s.toolchain.clone(),
+        })
+        .collect();
+        if found.is_empty() {
+            found = tagged
+                .take(NEAREST)
+                .map(|s| TagToolchain {
+                    tag: s.rev.clone(),
+                    toolchain: s.toolchain.clone(),
+                })
+                .collect();
+        }
+        SelectError::NoMatch {
+            name: self.wanted.name.to_owned(),
+            toolchain: self.want.clone(),
+            nearest: found,
+        }
+    }
+}
+
+/// The items whose toolchains are nearest to `want` in zan's order: up to
+/// [`NEAREST`] older ones and [`NEAREST`] newer ones, from the oldest to
+/// the newest. Toolchains of another kind are left out.
+fn nearest<'a, T: Copy>(
+    want: &ToolchainVer,
+    items: impl Iterator<Item = (T, &'a ToolchainVer)>,
+) -> Vec<T> {
+    let mut older: Vec<(T, &ToolchainVer)> = Vec::new();
+    let mut newer: Vec<(T, &ToolchainVer)> = Vec::new();
+    for (item, tc) in items {
+        if tc.zan_lt(want) {
+            older.push((item, tc));
+        } else if want.zan_lt(tc) {
+            newer.push((item, tc));
+        }
+    }
+    let zan = |a: &ToolchainVer, b: &ToolchainVer| {
+        if a.zan_lt(b) {
+            std::cmp::Ordering::Less
+        } else if b.zan_lt(a) {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    };
+    older.sort_by(|a, b| zan(b.1, a.1));
+    newer.sort_by(|a, b| zan(a.1, b.1));
+    older.dedup_by(|a, b| a.1 == b.1);
+    newer.dedup_by(|a, b| a.1 == b.1);
+    let mut out: Vec<T> = older.into_iter().take(NEAREST).map(|(i, _)| i).collect();
+    out.reverse();
+    out.extend(newer.into_iter().take(NEAREST).map(|(i, _)| i));
+    out
+}
+
+/// The default branch and its tip, from `HEAD` of the remote.
+fn default_branch(refs: &Refs) -> Option<(&str, &Ref)> {
+    let head = refs.head.as_deref()?;
+    let name = head.strip_prefix("refs/heads/")?;
+    Some((name, refs.get(head)?))
+}
+
+/// The name of a tag ref, with no `refs/tags/`.
+fn tag_name(r: &Ref) -> &str {
+    r.name.strip_prefix("refs/tags/").unwrap_or(&r.name)
+}
+
+/// The tags of the remote, newest first in zan's order: tags that are
+/// versions (with or without a `v`) by [`StdVer::zan_cmp`], then the other
+/// tags by name, last name first.
+fn sorted_tags(refs: &Refs) -> Vec<&Ref> {
+    let mut tags: Vec<(&Ref, Option<StdVer>)> = refs
+        .refs
+        .iter()
+        .filter(|r| r.name.starts_with("refs/tags/"))
+        .map(|r| {
+            let name = tag_name(r);
+            let ver = StdVer::parse(name.strip_prefix('v').unwrap_or(name)).ok();
+            (r, ver)
+        })
+        .collect();
+    tags.sort_by(|(a, va), (b, vb)| match (va, vb) {
+        (Some(va), Some(vb)) => vb.zan_cmp(va).then_with(|| b.name.cmp(&a.name)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.name.cmp(&a.name),
+    });
+    tags.into_iter().map(|(r, _)| r).collect()
+}
+
+/// The short name of a toolchain, for example `v4.37.1`.
+fn short(toolchain: &ToolchainVer) -> String {
+    let text = toolchain.to_string();
+    match text.split_once(':') {
+        Some((_, tag)) => tag.to_owned(),
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(name: &str) -> Ref {
+        Ref {
+            name: format!("refs/tags/{name}"),
+            oid: name.to_owned(),
+            peeled: None,
+        }
+    }
+
+    #[test]
+    fn tag_order() {
+        let refs = Refs {
+            head: None,
+            refs: [
+                "v4.40.0-rc2",
+                "nightly",
+                "v4.40.0-rc10",
+                "v4.9.0",
+                "4.39.0",
+                "alpha",
+            ]
+            .into_iter()
+            .map(tag)
+            .chain([Ref {
+                name: "refs/heads/main".to_owned(),
+                oid: "x".to_owned(),
+                peeled: None,
+            }])
+            .collect(),
+        };
+        let names: Vec<&str> = sorted_tags(&refs).into_iter().map(tag_name).collect();
+        assert_eq!(
+            names,
+            [
+                "v4.40.0-rc10",
+                "v4.40.0-rc2",
+                "4.39.0",
+                "v4.9.0",
+                "nightly",
+                "alpha"
+            ]
+        );
+    }
+
+    #[test]
+    fn nearest_toolchains() {
+        let t = |s: &str| ToolchainVer::parse(s);
+        let all: Vec<ToolchainVer> = [
+            "v4.30.0",
+            "v4.31.0",
+            "v4.32.0",
+            "v4.33.0",
+            "v4.35.0",
+            "v4.36.0",
+            "v4.37.0",
+            "v4.38.0",
+            "nightly-2026-01-01",
+        ]
+        .into_iter()
+        .map(t)
+        .collect();
+        let found: Vec<String> = nearest(&t("v4.34.0"), all.iter().map(|tc| (tc, tc)))
+            .into_iter()
+            .map(short)
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "v4.31.0", "v4.32.0", "v4.33.0", "v4.35.0", "v4.36.0", "v4.37.0"
+            ]
+        );
+    }
+}
