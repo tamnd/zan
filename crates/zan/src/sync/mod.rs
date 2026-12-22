@@ -176,7 +176,8 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
     Ok(())
 }
 
-/// Install the toolchain of the workspace if it is not installed. Gives
+/// Install the toolchain of the workspace if it is not installed, and
+/// record the project, so that `zan gc` keeps the toolchain. Gives
 /// its directory, or `None` if it is not installed and `--no-toolchain`
 /// does not allow the install.
 fn toolchain(
@@ -186,6 +187,7 @@ fn toolchain(
 ) -> Result<Option<PathBuf>, Diagnostic> {
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let found = active::find(cx, global.toolchain.as_deref(), &settings)?;
+    crate::proxy::note_project(cx, &cx.cwd, &found.name.to_string());
     if let Some((dir, _)) = found.location {
         return Ok(Some(dir));
     }

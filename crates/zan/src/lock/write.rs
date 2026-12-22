@@ -21,7 +21,7 @@ use zan_errors::{Code, Diagnostic};
 use zan_imports::Name;
 use zan_manifest::Manifest;
 
-use super::{Drift, Inspection, inspect, notes, verdict};
+use super::{Drift, Inspection, inspect, note_project, notes, verdict};
 use crate::Output;
 use crate::update::{self, Finish, HookMode, Job, Last, LazyGit, Rounds, Session, Style};
 
@@ -45,6 +45,7 @@ pub(super) fn write(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic>
                 "{}, so zan lock changes nothing",
                 verdict(&seen.report, seen.files())
             ));
+            note_project(session.cx, &ws);
             return Ok(());
         }
         let written = resolve(session, &seen, &mut |_, _| Ok(()), out)?;

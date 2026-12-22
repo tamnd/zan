@@ -10,7 +10,7 @@
 //! Microsoft Corporation, 2022 Mac Malone, Apache-2.0). The comments name
 //! the places where the Lake versions differ.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use zan_imports::Name;
 use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
@@ -141,10 +141,11 @@ pub struct Resolution {
     /// for an entry that the old manifest of the root kept) or the manifest
     /// of a dependency.
     pub origins: BTreeMap<Name, Origin>,
-    /// The dependencies whose manifest has an entry for each package. The
-    /// manifest of a package lists all the packages that it reaches, so
-    /// this also tells which dependencies reach a package.
-    pub pinned_by: BTreeMap<Name, BTreeSet<Name>>,
+    /// The dependencies whose manifest has an entry for each package, with
+    /// the source in that entry. The manifest of a package lists all the
+    /// packages that it reaches, so this also tells which dependencies
+    /// reach a package.
+    pub pinned_by: BTreeMap<Name, BTreeMap<Name, zan_manifest::Source>>,
 }
 
 /// How `lake update` ends.
@@ -282,8 +283,9 @@ struct Resolver<'a> {
     locked: BTreeMap<Name, PackageEntry>,
     /// Where each entry of `locked` came from.
     origins: BTreeMap<Name, Origin>,
-    /// The dependencies whose manifest has an entry for each package.
-    pinned_by: BTreeMap<Name, BTreeSet<Name>>,
+    /// The dependencies whose manifest has an entry for each package, with
+    /// the source in that entry.
+    pinned_by: BTreeMap<Name, BTreeMap<Name, zan_manifest::Source>>,
     /// The packages of the workspace. The root is first.
     packages: Vec<Package>,
     /// The directories that hold a checkout or a copy, with what is in
@@ -698,7 +700,7 @@ impl Resolver<'_> {
                     self.pinned_by
                         .entry(entry.name.clone())
                         .or_default()
-                        .insert(dep.entry.name.clone());
+                        .insert(dep.entry.name.clone(), entry.source.clone());
                     if let Some(kept) = self.locked.get(&entry.name).cloned() {
                         self.pin_conflict(&kept, &entry, &dep.entry.name);
                         continue;

@@ -63,7 +63,7 @@ pub use epoch::UpdateEpoch;
 pub use error::{Error, PathKind};
 pub use event::{Candidate, Event, Level, PinOf, pin_source};
 pub use git::ExistingClone;
-pub use pin::pin_fits;
+pub use pin::{lasting_rev, pin_fits, same_repo};
 pub use require::{InputVer, Require, RequireSource};
 pub use resolve::{Input, Outcome, Resolution, Root, Step, entry_dir, resolve};
 pub use source::{ConfigLang, Location, Ref, Refs, Source, SourceError};

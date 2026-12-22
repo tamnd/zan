@@ -117,8 +117,42 @@ fn mathlib_reaches(package: &Name, resolution: &zan_resolver::Resolution) -> boo
     resolution
         .pinned_by
         .get(package)
-        .is_some_and(|by| by.contains(&mathlib))
+        .is_some_and(|by| by.contains_key(&mathlib))
         || resolution.origins.get(package) == Some(&Origin::Manifest(mathlib))
+}
+
+/// The warning for `package` if its new pin is not the one in the manifest
+/// of Mathlib, or `None`.
+pub(crate) fn not_the_pin_of_mathlib(
+    package: &Name,
+    resolution: &zan_resolver::Resolution,
+) -> Option<Diagnostic> {
+    let Source::Git { rev: pin, .. } = resolution.pinned_by.get(package)?.get(&mathlib())? else {
+        return None;
+    };
+    let entry = resolution
+        .manifest
+        .packages
+        .iter()
+        .find(|e| e.name == *package)?;
+    let new = match &entry.source {
+        Source::Git { rev, .. } if rev == pin => return None,
+        Source::Git { rev, .. } => short(rev),
+        Source::Path { dir, .. } => dir,
+    };
+    Some(
+        Diagnostic::new(
+            Code::PinConflict,
+            format!(
+                "Your lakefile gives {} at {new}, but Mathlib pins it at {}",
+                package.to_string_unescaped(),
+                short(pin)
+            ),
+        )
+        .detail(
+            "With this pin, the Mathlib cache does not fit, and Lake builds Mathlib from source, which can take hours",
+        ),
+    )
 }
 
 /// The note for a package that Mathlib pins: another pin makes the
