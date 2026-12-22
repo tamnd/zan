@@ -13,8 +13,9 @@
 //!
 //! `skip` is a normal result, for example an uninstall of a toolchain that
 //! another worker removed first. `late` is a missing object in an
-//! operation that took longer than the grace period of prune: the store
-//! does not promise to keep the object then. `fail` is a problem.
+//! operation that took longer than the grace period of prune, or a missing
+//! file in `tmp/` in an operation that took longer than [`tmp_age`]: the
+//! store does not promise to keep them then. `fail` is a problem.
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -200,7 +201,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             Ok(Done::Ok) => format!("{} ok {ms}\n", op.name()),
             Ok(Done::Skip(why)) => format!("{} skip {ms} {why}\n", op.name()),
             Err(f) => {
-                let kind = if f.missing && elapsed > worker.grace {
+                let staged = f.message.contains(&*worker.store.tmp().to_string_lossy());
+                let kind = if (f.missing && elapsed > worker.grace)
+                    || (staged && elapsed > tmp_age(worker.grace))
+                {
                     "late"
                 } else {
                     "fail"
@@ -394,9 +398,10 @@ impl Worker {
 }
 
 /// The age of the `tmp/` entries that a prune of the workers removes. A
-/// running install must keep its staging directory.
+/// running install keeps its staging directory if it takes less time. On a
+/// busy machine an install can take most of a minute.
 pub(super) fn tmp_age(grace: Duration) -> Duration {
-    (grace * 20).max(Duration::from_secs(30))
+    (grace * 20).max(Duration::from_mins(1))
 }
 
 /// The trees of the installed toolchains: the roots of a prune.
