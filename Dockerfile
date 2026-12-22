@@ -15,10 +15,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && git config --system --add safe.directory '*'
 
+# Symlinks, because a hard link to a file of an earlier layer is a copy.
 COPY --chmod=755 dist/${TARGETARCH}/zan /usr/local/bin/zan
 RUN cd /usr/local/bin \
     && for name in zanx lean lake leanc leanmake leanchecker lean-beam lean-beam-mcp; do \
-        ln zan "$name"; \
+        ln -s zan "$name"; \
     done \
     && zan --version
 
