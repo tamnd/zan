@@ -27,7 +27,10 @@ pub(crate) struct Fixture {
     pub(crate) bare: PathBuf,
     /// The `file://` URL of `bare`.
     pub(crate) url: String,
-    /// The commits c0, c1 and c2, oldest first.
+    /// The commits c0, c1 and c2 of `main`, oldest first. The tags `v0`
+    /// (light, on c0), `v1` (on c1) and `v1-again` (on the tag `v1`) are in
+    /// their history. The tags `side` (on a commit of no branch) and `blob`
+    /// (on a file of no commit) are not.
     pub(crate) revs: Vec<Rev>,
 }
 
@@ -124,6 +127,19 @@ impl Fixture {
         let log = self.git(&up, &["log", "--format=%H", "--reverse"]);
         self.revs = log.lines().map(|l| l.parse().unwrap()).collect();
         assert_eq!(self.revs.len(), 3);
+        // Tags in the history of c2: a light tag, an annotated tag and a
+        // tag of that tag.
+        let [c0, c1] = [self.revs[0].as_str(), self.revs[1].as_str()];
+        self.git(&up, &["tag", "v0", c0]);
+        self.git(&up, &["tag", "-a", "-m", "v1", "v1", c1]);
+        self.git(&up, &["tag", "-a", "-m", "again", "v1-again", "v1"]);
+        // Tags of objects that no checkout of c2 has: a commit on another
+        // branch and a file that no commit has.
+        let side = self.git(&up, &["commit-tree", "-m", "side", "-p", c0, "HEAD^{tree}"]);
+        self.git(&up, &["tag", "-a", "-m", "side", "side", side.trim()]);
+        fs::write(&target, b"orphan\n").unwrap();
+        let orphan = self.git(&up, &["hash-object", "-w", &target.to_string_lossy()]);
+        self.git(&up, &["tag", "-a", "-m", "blob", "blob", orphan.trim()]);
         let bare = self.bare.to_string_lossy().into_owned();
         self.git(self.root.path(), &["clone", "-q", "--bare", "up", &bare]);
         // The upstream gives only the tip of `main` with protocol version
@@ -198,6 +214,26 @@ impl Fixture {
         let path = dir.to_string_lossy().into_owned();
         self.git(self.root.path(), &["clone", "-q", &self.url, &path]);
         self.git(dir, &["checkout", "-q", "--detach", rev.as_str()]);
+    }
+
+    /// Moves the upstream away, so each fetch fails.
+    pub(crate) fn go_offline(&self) {
+        fs::rename(&self.bare, self.path("up.git.away")).unwrap();
+    }
+
+    /// Brings the upstream back.
+    pub(crate) fn go_online(&self) {
+        fs::rename(self.path("up.git.away"), &self.bare).unwrap();
+    }
+
+    /// The exit status and the output of a git command, to compare two
+    /// repositories.
+    pub(crate) fn result(&self, dir: &Path, args: &[&str]) -> (bool, String) {
+        let out = self.git_output(dir, args);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
     }
 
     /// Checks out `rev` into `dir` with zan.

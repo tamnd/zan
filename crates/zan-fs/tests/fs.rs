@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use zan_fs::{
     AtomicFile, AtomicOptions, LinkMode, Linker, LockError, LockKind, LockOptions,
-    ensure_cachedir_tag, is_cachedir, is_temp_name, write_atomic,
+    ensure_cachedir_tag, is_cachedir, is_temp_name, link_or_copy, write_atomic,
 };
 
 fn names(dir: &Path) -> Vec<String> {
@@ -227,6 +227,42 @@ fn hardlink_shares_the_inode_and_copy_does_not() {
     );
     assert_ne!(ino(&src), ino(&dir.path().join("c")));
     assert_eq!(copy.downgraded(), None);
+}
+
+#[test]
+fn link_or_copy_stops_on_caller_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    let err = link_or_copy(LinkMode::Hardlink, &src, &dst).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    fs::write(&src, b"new").unwrap();
+    fs::write(&dst, b"old").unwrap();
+    let err = link_or_copy(LinkMode::Hardlink, &src, &dst).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(&dst).unwrap(), b"old");
+    let copy = dir.path().join("copy");
+    assert_eq!(
+        link_or_copy(LinkMode::Copy, &src, &copy).unwrap(),
+        LinkMode::Copy
+    );
+    assert_eq!(fs::read(&copy).unwrap(), b"new");
+}
+
+/// Linux refuses a hard link to a file of another user when
+/// `fs.protected_hardlinks` is on, and a hard link to another file system.
+/// A copy solves both.
+#[cfg(target_os = "linux")]
+#[test]
+fn link_or_copy_copies_when_the_link_is_refused() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = Path::new("/etc/passwd");
+    let dst = dir.path().join("passwd");
+    let mode = link_or_copy(LinkMode::Hardlink, src, &dst).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), fs::read(src).unwrap());
+    let same = fs::metadata(src).unwrap().ino() == fs::metadata(&dst).unwrap().ino();
+    assert_eq!(same, mode == LinkMode::Hardlink, "{mode}");
 }
 
 #[test]

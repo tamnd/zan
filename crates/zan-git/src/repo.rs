@@ -1,5 +1,5 @@
-//! The store repositories in `git-v1/` and the package checkouts that use
-//! them.
+//! The store repositories in `git-v1/` and the package checkouts that
+//! zan makes from them.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zan_fs::{LockFile, LockOptions};
+use zan_errors::Code;
+use zan_fs::{LinkMode, LockFile, LockOptions};
 use zan_store::Store;
 
 use crate::config;
@@ -33,6 +34,10 @@ pub const FILTER: &str = "tree:0";
 /// gives the URL to each git command. The config keeps the normalized URL
 /// as `zan.url`, and [`GitStore::open`] compares it.
 ///
+/// Each repository also keeps the pack of each revision that zan checked
+/// out, in `git-v1/<id>/zan-packs/<rev>.{pack,idx,tags}`. The checkouts
+/// get this pack as a hard link (see [`Repo::checkout`]).
+///
 /// A lock file `git-v1/<id>.lock` lets one zan process at a time change a
 /// repository. A fetch that a crash stopped leaves lock files and
 /// temporary packs of git. The next process that takes the lock removes
@@ -43,6 +48,7 @@ pub struct GitStore {
     dir: PathBuf,
     tmp: PathBuf,
     lock: LockOptions,
+    link: LinkMode,
 }
 
 impl GitStore {
@@ -53,7 +59,35 @@ impl GitStore {
             dir: store.root().join(BUCKET),
             tmp: store.tmp().to_path_buf(),
             lock: LockOptions::exclusive(),
+            link: LinkMode::Hardlink,
         }
+    }
+
+    /// Sets the first mode that a checkout tries for the pack of the
+    /// revision. The default is [`LinkMode::Hardlink`]. When a mode fails,
+    /// for example because the package is on another file system, the
+    /// checkout tries the next one, and [`LinkMode::Copy`] is last.
+    #[must_use]
+    pub fn with_link_mode(mut self, first: LinkMode) -> Self {
+        self.link = first;
+        self
+    }
+
+    /// The first mode that a checkout tries for the pack of the revision.
+    pub fn link_mode(&self) -> LinkMode {
+        self.link
+    }
+
+    /// The `tmp/` directory of the store.
+    pub(crate) fn tmp_dir(&self) -> &Path {
+        &self.tmp
+    }
+
+    /// Takes the lock of the repository `git-v1/<name>`.
+    pub(crate) fn lock_repo(&self, name: &str) -> Result<LockFile, Error> {
+        fs::create_dir_all(&self.dir).map_err(Error::io("create directory", &self.dir))?;
+        let path = self.dir.join(format!("{name}.lock"));
+        Ok(self.lock.lock(&path, |_| {})?)
     }
 
     /// Sets the time to wait for the lock of a repository. `None` waits
@@ -117,9 +151,8 @@ impl Repo<'_> {
         &self.url
     }
 
-    /// The `objects` directory, which the checkouts use as alternates.
-    pub fn objects(&self) -> PathBuf {
-        self.path.join("objects")
+    pub(crate) fn store(&self) -> &GitStore {
+        self.store
     }
 
     /// Whether the store has the commit `rev`: the ref `refs/zan/<rev>`
@@ -141,6 +174,10 @@ impl Repo<'_> {
     /// Fetches the commit `rev` from `from` into the store, with
     /// [`FILTER`]. `from` is the URL of the repository or of a mirror.
     /// Gives `false` if the store had the commit and zan did not fetch.
+    ///
+    /// The same fetch gets the tags of `from`, with the same filter, as
+    /// Lake does. If the tags make the fetch fail, zan fetches `rev` alone
+    /// and the store keeps the tags that it had.
     pub fn fetch(&self, rev: &Rev, from: &RemoteUrl) -> Result<bool, Error> {
         let _lock = self.lock()?;
         self.prepare()?;
@@ -210,11 +247,20 @@ impl Repo<'_> {
     /// The checkout is a small git repository of its own:
     /// - `HEAD` is `rev`, and `remote.origin.url` is `manifest_url`, so
     ///   Lake finds the package up to date;
-    /// - `objects/info/alternates` names the objects of the store, so git
-    ///   commands in the package can read the history;
-    /// - it is a partial clone of `origin`, so git fetches an object that
-    ///   the store does not have when a command needs it;
-    /// - its index matches the files, so `git status` is clean.
+    /// - its pack has all objects of `rev`, all commits of its history and
+    ///   the tags that point into them. It is a hard link to the pack of
+    ///   the revision in the store, or a copy when a link is not possible
+    ///   (see [`GitStore::with_link_mode`]). The package does not need the
+    ///   store, so a removal of the store or of zan leaves it valid;
+    /// - it is a partial clone of `origin`, as a clone by Lake of Lean
+    ///   v4.35 and newer, so git fetches the files of an older commit when
+    ///   a command needs them;
+    /// - its index matches the files, so `git status` is clean;
+    /// - `info/exclude` has `/.lake/`, the build directory of Lake.
+    ///
+    /// The first checkout of a revision makes its pack in the store, and
+    /// later checkouts use it with no fetch. The tags in the pack are the
+    /// tags that the store had then.
     ///
     /// zan makes the checkout in a temporary directory next to `dir` and
     /// renames it, so `dir` is complete or absent.
@@ -264,37 +310,13 @@ impl Repo<'_> {
         done
     }
 
-    /// Points the alternates of the checkout in `dir` at this repository,
-    /// for example after the store moved. Gives `false` if `dir` is not a
-    /// checkout of this repository or its alternates were right.
-    pub fn relink(&self, dir: &Path) -> Result<bool, Error> {
-        let git_dir = dir.join(".git");
-        let Ok(text) = fs::read_to_string(git_dir.join("config")) else {
-            return Ok(false);
-        };
-        let entries = config::parse(&text);
-        if config::get(&entries, "zan", "", "store") != Some(self.store_key()) {
-            return Ok(false);
-        }
-        let file = git_dir.join("objects/info/alternates");
-        let want = alternates_line(&self.objects())?;
-        if fs::read_to_string(&file).is_ok_and(|t| t == want) {
-            return Ok(false);
-        }
-        zan_fs::write_atomic(&file, want.as_bytes())?;
-        Ok(true)
-    }
-
     /// The value of `zan.store` in a checkout: `git-v1/<id>`.
     pub(crate) fn store_key(&self) -> String {
         format!("{BUCKET}/{}", self.id)
     }
 
     fn lock(&self) -> Result<LockFile, Error> {
-        let dir = &self.store.dir;
-        fs::create_dir_all(dir).map_err(Error::io("create directory", dir))?;
-        let path = dir.join(format!("{}.lock", self.id));
-        Ok(self.store.lock.lock(&path, |_| {})?)
+        self.store.lock_repo(self.id.as_str())
     }
 
     fn check_url(&self) -> Result<(), Error> {
@@ -345,9 +367,10 @@ impl Repo<'_> {
     /// Only zan writes to the store, and the caller holds the lock, so no
     /// git process uses them.
     fn remove_leftovers(&self) -> Result<(), Error> {
-        let rules: [(PathBuf, Leftover); 4] = [
+        let rules: [(PathBuf, Leftover); 5] = [
             (self.path.clone(), is_lock),
             (self.path.join("refs/zan"), is_lock),
+            (self.path.join("refs/tags"), is_lock),
             (self.path.join("objects/pack"), |name| {
                 name.starts_with("tmp_") || name.starts_with(".tmp-")
             }),
@@ -392,6 +415,32 @@ impl Repo<'_> {
             }
             _ => {}
         }
+        // The tags let `git describe` work in a package as in a clone, as
+        // Lake fetches them too. They are commits and tag objects only. One
+        // fetch gets the revision and the tags. If it fails for a cause
+        // other than the network or a password, for example a tag that
+        // conflicts with a local one, zan fetches the revision alone.
+        let rev_spec = format!("+{rev}:refs/zan/{rev}");
+        let both = [rev_spec.as_str(), "+refs/tags/*:refs/tags/*"];
+        if let Err(err) = self.fetch_refs(from, &both) {
+            if matches!(err.code(), Code::AuthRequired | Code::HostUnreachable) {
+                return Err(err);
+            }
+            if !self.has(rev) {
+                self.fetch_refs(from, &[rev_spec.as_str()])?;
+            }
+        }
+        if !self.has(rev) {
+            return Err(Error::NotFetched {
+                url: from.redacted(),
+                rev: rev.to_string(),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Fetches `refspecs` from `from` into the store, with commits only.
+    fn fetch_refs(&self, from: &RemoteUrl, refspecs: &[&str]) -> Result<(), Error> {
         let mut cmd = self.store.git.remote(from);
         cmd.arg("--git-dir").arg(&self.path).args([
             "fetch",
@@ -400,16 +449,10 @@ impl Repo<'_> {
             "--no-recurse-submodules",
             &format!("--filter={FILTER}"),
             "origin",
-            &format!("+{rev}:refs/zan/{rev}"),
         ]);
+        cmd.args(refspecs);
         self.store.git.run(cmd, "fetch", Some(from))?;
-        if !self.has(rev) {
-            return Err(Error::NotFetched {
-                url: from.redacted(),
-                rev: rev.to_string(),
-            });
-        }
-        Ok(true)
+        Ok(())
     }
 
     fn checkout_into(
@@ -440,21 +483,32 @@ impl Repo<'_> {
                 rev,
                 manifest_url,
                 store_key: &self.store_key(),
-                objects: &self.objects(),
                 core: &probed,
             },
         )?;
+        // With the pack of the revision, the package has all objects, and
+        // git reads them from it. Else git reads the files from the store,
+        // which fetches what it does not have, and then zan makes the pack.
+        let pack = self.rev_pack(rev);
+        let objects = if pack.is_some() { &git_dir } else { &self.path };
         let mut cmd: Command = git.remote(from);
         for (key, value) in &probed {
             cmd.arg("-c").arg(format!("core.{key}={value}"));
         }
         cmd.env("GIT_INDEX_FILE", git_dir.join("index"))
             .arg("--git-dir")
-            .arg(&self.path)
+            .arg(objects)
             .arg("--work-tree")
             .arg(tmp)
             .args(["read-tree", "-u", "--reset", rev.as_str()]);
-        git.run(cmd, "read-tree", Some(from))?;
+        if let Some(pack) = pack {
+            self.place_pack(&pack, &git_dir)?;
+            git.run(cmd, "read-tree", Some(from))?;
+        } else {
+            git.run(cmd, "read-tree", Some(from))?;
+            let pack = self.build_pack(rev)?;
+            self.place_pack(&pack, &git_dir)?;
+        }
         Ok(())
     }
 }
@@ -482,7 +536,6 @@ struct PackageGit<'a> {
     rev: &'a Rev,
     manifest_url: &'a str,
     store_key: &'a str,
-    objects: &'a Path,
     core: &'a [(String, String)],
 }
 
@@ -518,10 +571,6 @@ fn write_package_git(git_dir: &Path, p: &PackageGit<'_>) -> Result<(), Error> {
         let path = git_dir.join(sub);
         fs::create_dir_all(&path).map_err(Error::io("create directory", &path))?;
     }
-    write(
-        &git_dir.join("objects/info/alternates"),
-        &alternates_line(p.objects)?,
-    )?;
     // Lake builds a package in its `.lake/`.
     write(&git_dir.join("info/exclude"), "/.lake/\n")
 }
@@ -551,24 +600,6 @@ fn write_bare(dir: &Path, normalized: &str) -> Result<(), Error> {
             config::quote(normalized)
         ),
     )
-}
-
-/// The line of `objects/info/alternates` for `objects`: an absolute path,
-/// with `/` on Windows too.
-fn alternates_line(objects: &Path) -> Result<String, Error> {
-    let path = std::path::absolute(objects).map_err(Error::io("resolve", objects))?;
-    let text = path.to_string_lossy();
-    if text.contains('\n') || text.starts_with('"') {
-        return Err(Error::BadPath {
-            path: text.into_owned(),
-        });
-    }
-    let text = if cfg!(windows) {
-        text.replace('\\', "/")
-    } else {
-        text.into_owned()
-    };
-    Ok(format!("{text}\n"))
 }
 
 /// One entry of `git ls-tree -z`: `<mode> <type> <id>\t<path>`.
@@ -643,7 +674,7 @@ fn write(path: &Path, text: &str) -> Result<(), Error> {
 }
 
 /// A name part that no other process and no other call uses.
-fn unique() -> String {
+pub(crate) fn unique() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
