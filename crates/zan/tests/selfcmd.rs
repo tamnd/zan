@@ -111,7 +111,8 @@ fn uninstall_removes_the_installation() {
     assert!(root.join("cache/toolchains").is_dir());
     if cfg!(unix) {
         assert!(!zan.exists());
-        assert_eq!(fs::read_dir(root.join("bin")).unwrap().count(), 0);
+        // The install directory is empty, so it goes too.
+        assert!(!root.join("bin").exists());
     }
 }
 
