@@ -5,6 +5,8 @@ use std::fmt;
 use zan_imports::Name;
 use zan_version::lake::ToolchainVer;
 
+use crate::origin::Origin;
+
 /// How important an [`Event`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Level {
@@ -25,6 +27,17 @@ pub struct Candidate {
     pub source: Name,
     /// The manifest of the package has `fixedToolchain`.
     pub fixed: bool,
+}
+
+/// A pin of a Git package: who set it, and the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinOf {
+    /// The `require` or the manifest that set the pin.
+    pub by: Origin,
+    /// The commit.
+    pub rev: String,
+    /// The input revision, such as `main`.
+    pub input_rev: Option<String>,
 }
 
 /// A message of the resolver that is not an error.
@@ -119,6 +132,17 @@ pub enum Event {
         /// The version that Lake puts second.
         second: String,
     },
+    /// Two dependencies pin a package at different commits. Lake uses the
+    /// pin that it met first, with no message. Only zan gives this
+    /// message.
+    PinConflict {
+        /// The package.
+        package: Name,
+        /// The pin that Lake uses.
+        kept: PinOf,
+        /// The pin of a manifest that Lake does not use.
+        ignored: PinOf,
+    },
 }
 
 impl Event {
@@ -129,14 +153,14 @@ impl Event {
             | Event::MissingManifest { .. }
             | Event::BadManifest { .. }
             | Event::ToolchainClash { .. } => Level::Warning,
-            Event::LakeOrder { .. } => Level::Note,
+            Event::LakeOrder { .. } | Event::PinConflict { .. } => Level::Note,
             _ => Level::Info,
         }
     }
 
     /// Whether Lake prints the message too.
     pub fn from_lake(&self) -> bool {
-        !matches!(self, Event::LakeOrder { .. })
+        !matches!(self, Event::LakeOrder { .. } | Event::PinConflict { .. })
     }
 }
 
@@ -199,6 +223,31 @@ impl fmt::Display for Event {
             Event::LakeOrder { first, second } => {
                 write!(f, "Lake orders {first} before {second}; zan followed Lake")
             }
+            Event::PinConflict {
+                package,
+                kept,
+                ignored,
+            } => {
+                let short = |rev: &str| rev.chars().take(7).collect::<String>();
+                write!(
+                    f,
+                    "{} pins {} at {}, and {} pins it at {}; Lake uses the first pin",
+                    pin_source(&kept.by),
+                    package.to_string_unescaped(),
+                    short(&kept.rev),
+                    pin_source(&ignored.by),
+                    short(&ignored.rev)
+                )
+            }
         }
+    }
+}
+
+/// Who set a pin, for a message: `the manifest of mathlib` or `the
+/// lakefile of foo`.
+pub fn pin_source(by: &Origin) -> String {
+    match by {
+        Origin::Manifest(name) => format!("the manifest of {}", name.to_string_unescaped()),
+        Origin::Require(name) => format!("the lakefile of {}", name.to_string_unescaped()),
     }
 }

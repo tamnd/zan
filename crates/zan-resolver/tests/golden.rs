@@ -589,6 +589,112 @@ fn golden_runs_match_lake() {
     );
 }
 
+/// Run `lake update` a second time on the workspace that a golden run
+/// left, with the same arguments. The second run must write the same
+/// manifest and check out no new commit. `zan update` says "Already up to
+/// date" from a full run that changes nothing, so this is the check that
+/// a fast answer is the answer of a full run.
+fn rerun(golden: &Golden) -> Vec<String> {
+    let mut data = golden.data.clone();
+    let result = data["result"].clone();
+    data["root"]["files"]["lake-manifest.json"] = result["manifest"].clone();
+    data["root"]["clones"] = result["clones"].clone();
+    let again = Golden {
+        path: golden.path.clone(),
+        data,
+    };
+    let lake = again.str(&["lake"]).expect("lake");
+    let epoch = UpdateEpoch::of_toolchain(&ToolchainVer::parse(&format!("v{lake}")))
+        .expect("a Lake version that the resolver knows");
+    let input = input(&again);
+    let empty = serde_json::Map::new();
+    let mut source = Recorded {
+        repos: again.data["repos"].as_object().unwrap_or(&empty),
+        reservoir: again.data["reservoir"].as_object(),
+        files: again.data["root"]["files"].as_object().unwrap_or(&empty),
+        clone_dirs: input.clones.keys().cloned().collect(),
+    };
+    let mut events = Vec::new();
+    let mut problems = Vec::new();
+    match resolve(&input, epoch, &mut source, &mut events) {
+        Ok(Outcome::Done(resolution)) => {
+            let manifest = result["manifest"].as_str().unwrap_or_default();
+            if resolution.text != manifest {
+                problems.push(format!(
+                    "second run: manifest differs\n--- second\n{}--- first\n{manifest}",
+                    resolution.text
+                ));
+            }
+            if input.root.packages_dir == ".lake/packages" {
+                for step in &resolution.steps {
+                    let Step::Checkout { dir, commit, .. } = step else {
+                        continue;
+                    };
+                    let had = input.clones.get(dir).and_then(|c| c.commit.as_deref());
+                    if had != Some(commit.as_str()) {
+                        problems.push(format!(
+                            "second run: checks out {commit} in {dir}, which has {had:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Outcome::Restart { toolchain, .. }) => {
+            problems.push(format!("second run: restarts with {toolchain}"));
+        }
+        Err(e) => problems.push(format!("second run: error: {e}")),
+    }
+    problems
+}
+
+/// The goldens where a second `lake update` does change the result.
+/// Before v4.35, a fresh clone with no `rev` checks out the default
+/// branch of the remote, but the update of a clone uses `master` (spec
+/// 8.12.1 item 1). So the second run moves to `master`, or fails if the
+/// remote has no `master`.
+const SECOND_RUN_DIFFERS: [&str; 2] = [
+    "v4.32.0/defaultbranch-both.json",
+    "v4.32.0/defaultbranch-main-only.json",
+];
+
+#[test]
+fn second_runs_change_nothing() {
+    let mut report = String::new();
+    let mut failed = 0;
+    let mut runs = 0;
+    for golden in &goldens() {
+        if golden.data["result"]["exit"].as_i64() != Some(0) {
+            continue;
+        }
+        runs += 1;
+        let problems = rerun(golden);
+        if SECOND_RUN_DIFFERS
+            .iter()
+            .any(|known| golden.path.ends_with(known))
+        {
+            // Lake differs here too. Check that the list is still true.
+            assert!(
+                !problems.is_empty(),
+                "{} now gives the same second run",
+                golden.path.display()
+            );
+            continue;
+        }
+        if !problems.is_empty() {
+            failed += 1;
+            let _ = writeln!(report, "== {}", golden.path.display());
+            for p in problems {
+                let _ = writeln!(report, "{p}");
+            }
+        }
+    }
+    assert!(runs >= 60, "only {runs} golden runs end with no error");
+    assert!(
+        failed == 0,
+        "{failed} of {runs} second runs differ\n{report}"
+    );
+}
+
 #[test]
 fn toml_names() {
     assert_eq!(legal_or_simple_name("foo").to_string(), "foo");
