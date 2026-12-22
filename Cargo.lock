@@ -2015,6 +2015,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zan-probe"
+version = "0.0.5"
+dependencies = [
+ "blake3",
+ "serde_json",
+ "tempfile",
+ "toml_edit",
+ "zan-errors",
+ "zan-fs",
+]
+
+[[package]]
 name = "zan-reservoir"
 version = "0.0.5"
 dependencies = [
