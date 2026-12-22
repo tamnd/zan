@@ -445,6 +445,65 @@ fn a_slow_publish_puts_back_what_a_prune_deleted() {
     assert_eq!((pruned.objects, pruned.trees), (0, 0));
 }
 
+// `publish_tree` holds the prune lock shared, and `put_reader` in it takes
+// the lock shared a second time. A prune that waits for the exclusive lock
+// must not make that second lock wait. zan polls each lock without a wait,
+// so a waiting prune holds nothing, and a shared lock goes to each handle
+// while only shared locks are held.
+#[test]
+fn a_waiting_prune_does_not_stop_a_publish() {
+    let (_dir, store) = store();
+    let root = store.root().to_path_buf();
+    let staging = store.staging("install").unwrap();
+    fs::create_dir_all(staging.path().join("bin")).unwrap();
+    fs::write(staging.path().join("bin/lean"), b"lean").unwrap();
+    let lean = store.put_bytes(b"lean", false).unwrap();
+    let tree = Tree::new(vec![
+        Entry::dir("bin"),
+        Entry::file("bin/lean", lean.id, false),
+    ])
+    .unwrap();
+    store.put_tree(&tree).unwrap();
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.objects, pruned.trees), (1, 1));
+    drop(lock);
+
+    let path = root.join(".prune.lock");
+    let held = LockOptions::shared().lock(&path, |_| {}).unwrap();
+    let waiting = AtomicBool::new(false);
+    let published = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let prune = scope.spawn(|| {
+            LockOptions::exclusive()
+                .timeout(Some(Duration::from_mins(1)))
+                .lock(&path, |_| waiting.store(true, Ordering::SeqCst))
+                .unwrap()
+        });
+        while !waiting.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let publish = scope.spawn(|| {
+            let other = Store::open(&root).unwrap();
+            let dest = root.join("toolchains-v1").join("x");
+            other.publish_tree(staging, &dest, &tree).unwrap();
+            published.store(true, Ordering::SeqCst);
+        });
+        let start = std::time::Instant::now();
+        while !published.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Release the lock before the check, so that a failed check does
+        // not leave both threads waiting.
+        drop(held);
+        assert!(published.load(Ordering::SeqCst), "the publish waited");
+        publish.join().unwrap();
+        drop(prune.join().unwrap());
+    });
+    assert!(store.has_tree(&tree.id()));
+    store.verify_object(&lean.id, false).unwrap();
+}
+
 #[test]
 fn a_root_without_a_tree_file_is_skipped() {
     let (_dir, store) = store();
@@ -498,6 +557,35 @@ fn prune_removes_old_tmp_entries_and_trash() {
     assert_eq!(pruned.tmp, 2);
     assert!(pruned.tmp_bytes > 0);
     assert_eq!(names(&tmp), ["fresh.part"]);
+}
+
+// On Windows a file in the trash that another process has open does not
+// go. The prune leaves that trash entry for the next prune and does not
+// fail.
+#[cfg(windows)]
+#[test]
+fn prune_leaves_a_trash_entry_with_an_open_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let (_dir, store) = store();
+    let tmp = store.tmp().to_path_buf();
+    fs::create_dir_all(tmp.join("trash-1/lib")).unwrap();
+    fs::write(tmp.join("trash-1/lib/F.olean"), b"x").unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(tmp.join("trash-1/lib/F.olean"))
+        .unwrap();
+
+    let lock = store.lock(|_| {}).unwrap();
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!(pruned.tmp, 0);
+    assert!(tmp.join("trash-1").exists());
+
+    drop(file);
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!(pruned.tmp, 1);
+    assert!(!tmp.join("trash-1").exists());
 }
 
 #[test]

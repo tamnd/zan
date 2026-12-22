@@ -423,3 +423,70 @@ fn write_file(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
+
+/// Open a file and keep it open: no other process may delete it. A
+/// virus scanner or an editor holds a file this way.
+#[cfg(windows)]
+fn hold(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .unwrap()
+}
+
+#[cfg(windows)]
+#[test]
+fn a_busy_stamp_does_not_stop_gc() {
+    let home = Home::new();
+    let store = Store::open(&home.dirs.cache).unwrap();
+    let stale = home.dirs.toolchains().join(format!("gone{USED}"));
+    write_file(&stale, "");
+    let lock = store.lock(|_| {}).unwrap();
+
+    // Another process has the stamp open: it stays for the next gc.
+    let held = hold(&stale);
+    assert_eq!(remove_stale_stamps(&home.dirs, &lock).unwrap(), 0);
+    assert!(stale.exists());
+    drop(held);
+    assert_eq!(remove_stale_stamps(&home.dirs, &lock).unwrap(), 1);
+
+    // A delete of a file that another process has open with all sharing
+    // is pending until the handle closes. A second delete must not fail.
+    write_file(&stale, "");
+    let open = fs::File::open(&stale).unwrap();
+    fs::remove_file(&stale).unwrap();
+    assert_eq!(remove_stale_stamps(&home.dirs, &lock).unwrap(), 0);
+    drop(open);
+    assert!(!stale.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_toolchain_with_an_open_file_stays_whole() {
+    let home = Home::new();
+    let store = Store::open(&home.dirs.cache).unwrap();
+    let path = home.toolchain(OLD, 90);
+    write_file(&stamp(&path), "");
+    let lean = path.join("bin").join("lean");
+    let held = hold(&lean);
+
+    let remote = zan_toolchain::canonical(OLD, &home.root, zan_catalogue::embedded()).unwrap();
+    let err = zan_toolchain::uninstall(&store, &home.dirs, &remote).unwrap_err();
+    assert_eq!(err.code(), zan_errors::Code::DirInUse);
+    assert!(err.to_string().contains("another process uses a file in"));
+    let lock = store.lock(|_| {}).unwrap();
+    assert_eq!(remove(&store, &lock, &path).unwrap(), None);
+    drop(lock);
+
+    // Nothing is half removed.
+    assert_eq!(fs::read_to_string(&lean).unwrap(), "lean");
+    assert!(path.join(RECEIPT).is_file() && stamp(&path).is_file());
+    assert!(fs::read_dir(store.tmp()).unwrap().next().is_none());
+
+    drop(held);
+    zan_toolchain::uninstall(&store, &home.dirs, &remote).unwrap();
+    assert!(!path.exists() && !stamp(&path).exists());
+}

@@ -30,7 +30,7 @@ use zan_catalogue::{Catalogue, Platform};
 use zan_fs::{LinkMode, Linker};
 use zan_http::{Client, Config};
 use zan_store::{Entry, Node, ObjectId, PruneOptions, Store, StoreLock, Tree, TreeId};
-use zan_toolchain::{Dirs, Outcome};
+use zan_toolchain::{Dirs, InstalledToolchain, Outcome};
 
 use super::{Result, Rng, server};
 
@@ -99,7 +99,7 @@ impl From<zan_store::Error> for Failure {
         Failure {
             code: e.code().as_str(),
             missing: matches!(e, zan_store::Error::MissingObject { .. }),
-            message: e.to_string(),
+            message: chain(&e),
         }
     }
 }
@@ -110,7 +110,7 @@ impl From<zan_toolchain::Error> for Failure {
             zan_toolchain::Error::Store(e) => e.into(),
             e => Failure {
                 code: e.code().as_str(),
-                message: e.to_string(),
+                message: chain(&e),
                 missing: false,
             },
         }
@@ -121,6 +121,19 @@ impl From<zan_store::TreeError> for Failure {
     fn from(e: zan_store::TreeError) -> Self {
         zan_store::Error::from(e).into()
     }
+}
+
+/// The message of an error and of each of its causes, for example the
+/// error of the system after "failed to remove `path`".
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut message = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
 }
 
 /// A problem that the worker found itself, for example a file with the
@@ -326,9 +339,19 @@ impl Worker {
             return Ok(Done::Skip("none-installed"));
         }
         let i = usize::try_from(self.rng.below(list.len() as u64)).unwrap_or(0);
-        let toolchain = &list[i];
+        self.verify(&list[i])
+    }
+
+    /// Read each file of the toolchain and compare it with its tree. A
+    /// toolchain that goes away during the read is not a problem.
+    fn verify(&self, toolchain: &InstalledToolchain) -> std::result::Result<Done, Failure> {
         let gone = || fs::symlink_metadata(&toolchain.path).is_err();
-        let receipt = toolchain.receipt.as_ref().expect("filtered above");
+        let Some(receipt) = toolchain.receipt.as_ref() else {
+            return Err(problem(format!(
+                "{} has no receipt",
+                toolchain.path.display()
+            )));
+        };
         let tree = match self.store.tree(&receipt.tree) {
             Ok(tree) => tree,
             Err(_) if gone() => return Ok(Done::Skip("removed")),
@@ -375,6 +398,19 @@ impl Worker {
         match zan_toolchain::uninstall(&self.store, &self.dirs, &name) {
             Ok(_) => Ok(Done::Ok),
             Err(zan_toolchain::Error::NotInstalled { .. }) => Ok(Done::Skip("not-installed")),
+            // On Windows a reader can hold a file of the toolchain open.
+            // Then the uninstall must leave the whole toolchain in place.
+            Err(zan_toolchain::Error::Store(zan_store::Error::InUse { .. })) => {
+                let dir = name.dir_name();
+                let toolchain = zan_toolchain::installed(&self.dirs)?
+                    .into_iter()
+                    .find(|t| t.path.file_name().is_some_and(|n| *n == *dir));
+                match toolchain.map(|t| self.verify(&t)).transpose()? {
+                    Some(Done::Ok) => Ok(Done::Skip("in-use")),
+                    Some(skip @ Done::Skip(_)) => Ok(skip),
+                    None => Ok(Done::Skip("removed")),
+                }
+            }
             Err(e) => Err(e.into()),
         }
     }

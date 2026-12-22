@@ -68,6 +68,14 @@ pub enum Error {
     NotAStore(PathBuf),
     /// The store lock or the lock of an entry was not free.
     Lock(zan_fs::LockError),
+    /// On Windows, zan could not move a directory out of the way, because
+    /// another process has a file in it open. Nothing changed.
+    InUse {
+        /// The directory.
+        path: PathBuf,
+        /// The last error of the rename.
+        source: io::Error,
+    },
 }
 
 impl Error {
@@ -82,6 +90,7 @@ impl Error {
             Error::Io { source, .. } => io_code(source.kind()),
             Error::Fs(e) | Error::Lock(zan_fs::LockError::Io(e)) => io_code(e.kind()),
             Error::Lock(_) => Code::LockTimeout,
+            Error::InUse { .. } => Code::DirInUse,
             Error::NotAStore(_) => Code::SettingInvalid,
             Error::TooNew { .. } => Code::StoreTooNew,
             Error::Mismatch { .. } => Code::VerifyFailed,
@@ -113,6 +122,9 @@ impl Error {
                 .hint("Set `ZAN_CACHE_DIR` or `--cache-dir` to the directory of the store"),
             Error::Lock(_) => diagnostic.hint(
                 "Wait for the other zan process to finish, then run the command again",
+            ),
+            Error::InUse { .. } => diagnostic.hint(
+                "Close the editors, Lean servers and other programs that use files in it, then run the command again",
             ),
             _ => diagnostic,
         }
@@ -169,6 +181,11 @@ impl fmt::Display for Error {
                 path.display()
             ),
             Error::Lock(e) => e.fmt(f),
+            Error::InUse { path, .. } => write!(
+                f,
+                "another process uses a file in `{}`, so zan left it in place",
+                path.display()
+            ),
         }
     }
 }
@@ -176,7 +193,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io { source, .. } => Some(source),
+            Error::Io { source, .. } | Error::InUse { source, .. } => Some(source),
             Error::Fs(e) => Some(e.io()),
             Error::Lock(e) => e.source(),
             _ => None,
