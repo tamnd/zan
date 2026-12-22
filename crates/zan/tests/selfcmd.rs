@@ -94,6 +94,7 @@ fn install(root: &Path) -> std::path::PathBuf {
         path_edits: vec![zan_self::PathEdit::Line {
             file: profile,
             line: line.into(),
+            created: false,
         }],
     };
     receipt

@@ -52,6 +52,7 @@ fn open_makes_the_layout() {
             ".git",
             ".gitignore",
             ".lock",
+            ".prune.lock",
             "CACHEDIR.TAG",
             "VERSION",
             "objects-v1",
@@ -308,6 +309,11 @@ fn second_adopt_shares_everything() {
     assert_eq!(one.tree.id(), two.tree.id());
     assert_eq!((two.new_objects, two.shared, two.copies), (0, 4, 0));
     assert_eq!(two.shared_bytes, two.bytes);
+    // Each link replaced its file, and no temporary name stays.
+    assert_eq!(
+        names(&second.path().join("lib/lean")),
+        ["Copy.olean", "Init.olean"]
+    );
     #[cfg(unix)]
     assert_eq!(
         inode(&first.path().join("bin/lean")),

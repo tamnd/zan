@@ -1289,3 +1289,90 @@ fn lake_serve_with_server_args_runs_lake() {
     assert_eq!(line(&text(&out.stdout), "LAKE="), real_lake(&home));
     assert_eq!(calls(&home), 2);
 }
+
+/// A Lake that makes a small Mathlib on `lake env`, as the real Lake
+/// clones a package of the manifest that is not on disk. It writes its
+/// arguments to `$LAKE_LOG`, and other commands fail.
+const CLONING_LAKE: &str = r#"
+printf '%s\n' "$*" >> "$LAKE_LOG"
+if [ "$*" != env ]; then exit 7; fi
+m=.lake/packages/mathlib
+mkdir -p "$m"
+printf 'v4.37.1\n' > "$m/lean-toolchain"
+echo '-- Mathlib' > "$m/lakefile.lean"
+printf '{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "mathlib", "lakeDir": ".lake"}' > "$m/lake-manifest.json"
+: > "$m/Mathlib.lean"
+echo "LAKE=on-stdout"
+"#;
+
+const MATHLIB_MANIFEST: &str = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"url": "https://github.com/leanprover-community/mathlib4", "type": "git", "subDir": null, "scope": "leanprover-community", "rev": "1111111111111111111111111111111111111111", "name": "mathlib", "manifestFile": "lake-manifest.json", "inputRev": "master", "inherited": false, "configFile": "lakefile.lean"}], "name": "p", "lakeDir": ".lake"}"#;
+
+#[test]
+fn cache_get_in_a_fresh_clone_lets_lake_clone_the_packages() {
+    for through_lake in [false, true] {
+        let home = Home::new();
+        let project = home.dir("p");
+        home.file("p/lean-toolchain", "v4.37.1\n");
+        home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+        // A lakefile newer than the manifest, as `git clone` writes them.
+        home.file("p/lakefile.toml", "name = \"p\"\n");
+        home.program("v4.37.1", "lake", CLONING_LAKE);
+        home.program("v4.37.1", "leantar", "exit 0\n");
+        let log = home.root.join("lake.log");
+        let lake = home.proxy("bin", "lake");
+        let bin = lake.parent().unwrap();
+        let mut command = if through_lake {
+            let mut command = home.command(&lake, &project, &[bin]);
+            command.args(["exe", "cache", "get"]);
+            command
+        } else {
+            let mut command = home.command(Path::new(BIN), &project, &[bin]);
+            command.args(["cache", "get"]);
+            command
+        };
+        let out = command
+            .env("LAKE_LOG", &log)
+            .env("ZAN_OFFLINE", "1")
+            .output()
+            .unwrap();
+        let stderr = text(&out.stderr);
+        // Lake ran once, for `lake env`, and did not build `cache`.
+        assert_eq!(fs::read_to_string(&log).unwrap(), "env\n", "{stderr}");
+        assert!(
+            stderr.contains(
+                "note: the package `mathlib` is not in `.lake/packages/mathlib`, so Lake clones the packages first"
+            ),
+            "{stderr}"
+        );
+        // Then zan hashed Mathlib. It is offline, so the file is missing.
+        assert!(stderr.contains("Z0101"), "{stderr}");
+        assert!(!stderr.contains("Z0303"), "{stderr}");
+        assert!(!text(&out.stdout).contains("on-stdout"));
+        assert_eq!(
+            fs::read_to_string(project.join("lake-manifest.json")).unwrap(),
+            MATHLIB_MANIFEST
+        );
+    }
+}
+
+#[test]
+fn cache_get_reports_a_failed_clone() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.program("v4.37.1", "lake", "echo 'error: no network' >&2\nexit 1\n");
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    let out = home
+        .command(Path::new(BIN), &project, &[bin])
+        .args(["cache", "get"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("error: no network"), "{stderr}");
+    assert!(stderr.contains("Z0303"), "{stderr}");
+    assert!(stderr.contains("`lake env` failed"), "{stderr}");
+}

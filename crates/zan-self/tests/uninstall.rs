@@ -34,6 +34,7 @@ fn setup() -> Install {
     install.add_edit(PathEdit::Line {
         file: profile,
         line: "export PATH=\"/x:$PATH\" # zan".into(),
+        created: false,
     });
     let fish = install.path(".config/fish/conf.d/zan.fish");
     fs::create_dir_all(fish.parent().unwrap()).unwrap();
@@ -134,6 +135,8 @@ fn purge_leaves_no_file_of_zan() {
     let mut install = Install::new("0.1.0");
     let root = install.root.path().to_owned();
     fs::write(install.path(".bashrc"), "alias ll='ls -l'\n").unwrap();
+    // An empty profile of the user stays, also after zan removes its line.
+    fs::write(install.path(".zshenv"), "").unwrap();
     // The base directories are there, as in most homes. zan keeps them.
     fs::create_dir_all(install.path(".cache")).unwrap();
     fs::create_dir_all(install.path(".config/fish")).unwrap();
@@ -145,11 +148,12 @@ fn purge_leaves_no_file_of_zan() {
     let mut before = files(&root);
     before.retain(|(path, _)| !path.starts_with(&install.bin) && !path.starts_with(&install.home));
 
-    // What the installer adds: a new `~/.profile`, a line in `.bashrc`, and
-    // the fish file with its `conf.d` directory.
+    // What the installer adds: a new `~/.profile`, a line in `.bashrc` and
+    // `.zshenv`, and the fish file with its `conf.d` directory.
     let line = "export PATH=\"/x:$PATH\" # zan";
-    for name in [".profile", ".bashrc"] {
+    for name in [".profile", ".bashrc", ".zshenv"] {
         let file = install.path(name);
+        let created = !file.exists();
         let mut text = fs::read_to_string(&file).unwrap_or_default();
         text.push_str(line);
         text.push('\n');
@@ -157,6 +161,7 @@ fn purge_leaves_no_file_of_zan() {
         install.add_edit(PathEdit::Line {
             file,
             line: line.into(),
+            created,
         });
     }
     let fish = install.path(".config/fish/conf.d/zan.fish");

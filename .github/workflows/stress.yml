@@ -1,0 +1,56 @@
+name: Stress
+
+# The long form of the stress test of the store: 64 processes on one store
+# for 30 minutes, with a new seed each night. Start it by hand to run a
+# seed again or for another time.
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: The run time in seconds
+        default: "1800"
+      seed:
+        description: The seed. Empty gives a new seed.
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  stress:
+    name: Stress (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build -p zan-dev --locked
+      - name: Stress
+        shell: bash
+        env:
+          STRESS_SECONDS: ${{ inputs.seconds || '1800' }}
+          STRESS_SEED: ${{ inputs.seed }}
+        run: |
+          args=(--seconds "${STRESS_SECONDS}")
+          if [ -n "${STRESS_SEED}" ]; then
+            args+=(--seed "${STRESS_SEED}")
+          fi
+          cargo run -p zan-dev --locked -- stress "${args[@]}"

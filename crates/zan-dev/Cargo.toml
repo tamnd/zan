@@ -1,6 +1,6 @@
 [package]
 name = "zan-dev"
-description = "Development tasks for zan, such as the generator of the toolchain catalogue."
+description = "Development tasks for zan, such as the generator of the toolchain catalogue and the stress test of the store."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,11 +10,19 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
 zan-catalogue.workspace = true
 zan-fetch.workspace = true
+zan-fs.workspace = true
 zan-http.workspace = true
 zan-store.workspace = true
+zan-toolchain.workspace = true
 zan-version.workspace = true
+zstd.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true

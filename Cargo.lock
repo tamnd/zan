@@ -1905,11 +1905,17 @@ dependencies = [
 name = "zan-dev"
 version = "0.0.3"
 dependencies = [
+ "libc",
+ "serde_json",
+ "tempfile",
  "zan-catalogue",
  "zan-fetch",
+ "zan-fs",
  "zan-http",
  "zan-store",
+ "zan-toolchain",
  "zan-version",
+ "zstd",
 ]
 
 [[package]]

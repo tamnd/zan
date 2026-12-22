@@ -1,0 +1,421 @@
+//! A worker process of the stress test.
+//!
+//! A worker runs store operations in a loop until the file `stop` appears
+//! in the root. It writes one line for each finished operation to
+//! `log/<slot>-<gen>.txt`:
+//!
+//! ```text
+//! <op> ok <ms>
+//! <op> skip <ms> <reason>
+//! <op> late <ms> <code> <message>
+//! <op> fail <ms> <code> <message>
+//! ```
+//!
+//! `skip` is a normal result, for example an uninstall of a toolchain that
+//! another worker removed first. `late` is a missing object in an
+//! operation that took longer than the grace period of prune, or a missing
+//! file in `tmp/` in an operation that took longer than [`tmp_age`]: the
+//! store does not promise to keep them then. `fail` is a problem.
+
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use zan_catalogue::{Catalogue, Platform};
+use zan_fs::{LinkMode, Linker};
+use zan_http::{Client, Config};
+use zan_store::{Entry, Node, ObjectId, PruneOptions, Store, StoreLock, Tree, TreeId};
+use zan_toolchain::{Dirs, Outcome};
+
+use super::{Result, Rng, server};
+
+/// The number of different files that `add` chooses from. The adds share
+/// them, so most adds find objects that are in the store.
+const POOL: u64 = 400;
+
+/// The number of projects that a worker keeps. It deletes the oldest.
+const KEEP_PROJECTS: usize = 3;
+
+/// The operations and their weights.
+const OPS: [(Op, u64); 6] = [
+    (Op::Add, 30),
+    (Op::Read, 20),
+    (Op::Install, 15),
+    (Op::Uninstall, 10),
+    (Op::Prune, 15),
+    (Op::Gc, 10),
+];
+
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    /// Put files, write a tree and check it out into a project.
+    Add,
+    /// Read the files of an installed toolchain and check their hashes.
+    Read,
+    /// Install a toolchain.
+    Install,
+    /// Uninstall a toolchain.
+    Uninstall,
+    /// `zan cache prune`.
+    Prune,
+    /// `zan gc`: remove a toolchain, then prune.
+    Gc,
+}
+
+impl Op {
+    fn name(self) -> &'static str {
+        match self {
+            Op::Add => "add",
+            Op::Read => "read",
+            Op::Install => "install",
+            Op::Uninstall => "uninstall",
+            Op::Prune => "prune",
+            Op::Gc => "gc",
+        }
+    }
+}
+
+/// The result of an operation that did not fail.
+enum Done {
+    Ok,
+    Skip(&'static str),
+}
+
+/// An operation that failed.
+struct Failure {
+    code: &'static str,
+    message: String,
+    /// The store had no object that the operation needed.
+    missing: bool,
+}
+
+impl From<zan_store::Error> for Failure {
+    fn from(e: zan_store::Error) -> Self {
+        Failure {
+            code: e.code().as_str(),
+            missing: matches!(e, zan_store::Error::MissingObject { .. }),
+            message: e.to_string(),
+        }
+    }
+}
+
+impl From<zan_toolchain::Error> for Failure {
+    fn from(e: zan_toolchain::Error) -> Self {
+        match e {
+            zan_toolchain::Error::Store(e) => e.into(),
+            e => Failure {
+                code: e.code().as_str(),
+                message: e.to_string(),
+                missing: false,
+            },
+        }
+    }
+}
+
+impl From<zan_store::TreeError> for Failure {
+    fn from(e: zan_store::TreeError) -> Self {
+        zan_store::Error::from(e).into()
+    }
+}
+
+/// A problem that the worker found itself, for example a file with the
+/// wrong content.
+fn problem(message: String) -> Failure {
+    Failure {
+        code: "-",
+        message,
+        missing: false,
+    }
+}
+
+fn io_failure(what: &str, path: &Path, e: &std::io::Error) -> Failure {
+    problem(format!("{what} {}: {e}", path.display()))
+}
+
+struct Worker {
+    root: PathBuf,
+    store: Store,
+    dirs: Dirs,
+    client: Client,
+    catalogue: Catalogue,
+    rng: Rng,
+    slot: u64,
+    generation: u64,
+    grace: Duration,
+    projects: VecDeque<String>,
+    count: u64,
+}
+
+/// The entry point of `zan-dev stress worker`.
+pub(super) fn run(args: &[String]) -> Result<()> {
+    let mut root = None;
+    let (mut port, mut seed, mut slot, mut generation, mut grace_ms) = (0, 0, 0, 0, 0);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("`{arg}` needs a value"));
+        match arg.as_str() {
+            "--root" => root = Some(PathBuf::from(value()?)),
+            "--port" => port = value()?.parse()?,
+            "--seed" => seed = value()?.parse()?,
+            "--slot" => slot = value()?.parse()?,
+            "--gen" => generation = value()?.parse()?,
+            "--grace-ms" => grace_ms = value()?.parse()?,
+            other => return Err(format!("unknown option `{other}`").into()),
+        }
+    }
+    let root = root.ok_or("--root is missing")?;
+    let store_root = root.join("store");
+    let mut worker = Worker {
+        store: Store::open(&store_root)?,
+        dirs: Dirs {
+            cache: store_root,
+            config: root.join("config"),
+            elan_home: None,
+        },
+        client: client()?,
+        catalogue: server::catalogue(port),
+        rng: Rng::new(seed).fork(slot, generation),
+        slot,
+        generation,
+        grace: Duration::from_millis(grace_ms),
+        projects: VecDeque::new(),
+        count: 0,
+        root,
+    };
+    let mut log = OpenOptions::new().create(true).append(true).open(
+        worker
+            .root
+            .join("log")
+            .join(format!("{slot}-{generation}.txt")),
+    )?;
+    let stop = worker.root.join("stop");
+    while !stop.exists() {
+        let op = worker.pick();
+        let start = Instant::now();
+        let result = worker.run_op(op);
+        let elapsed = start.elapsed();
+        let ms = elapsed.as_millis();
+        let line = match result {
+            Ok(Done::Ok) => format!("{} ok {ms}\n", op.name()),
+            Ok(Done::Skip(why)) => format!("{} skip {ms} {why}\n", op.name()),
+            Err(f) => {
+                let staged = f.message.contains(&*worker.store.tmp().to_string_lossy());
+                let kind = if (f.missing && elapsed > worker.grace)
+                    || (staged && elapsed > tmp_age(worker.grace))
+                {
+                    "late"
+                } else {
+                    "fail"
+                };
+                let message = f.message.replace('\n', " ");
+                format!("{} {kind} {ms} {} {message}\n", op.name(), f.code)
+            }
+        };
+        log.write_all(line.as_bytes())?;
+        worker.count += 1;
+    }
+    Ok(())
+}
+
+/// The HTTP client of the workers: short waits between the retries.
+pub(super) fn client() -> Result<Client> {
+    Ok(Client::new(Config {
+        allow_http: true,
+        backoff_base: Duration::from_millis(5),
+        backoff_max: Duration::from_millis(50),
+        ..Config::default()
+    })?)
+}
+
+/// The content of file `index` of the pool, and whether it is executable.
+fn pool_file(index: u64) -> (Vec<u8>, bool) {
+    let line = format!("pool file {index}\n");
+    let repeat = usize::try_from(1 + (index * 53) % 300).unwrap_or(1);
+    (line.repeat(repeat).into_bytes(), index.is_multiple_of(7))
+}
+
+impl Worker {
+    fn pick(&mut self) -> Op {
+        let total: u64 = OPS.iter().map(|(_, w)| w).sum();
+        let mut roll = self.rng.below(total);
+        for (op, weight) in OPS {
+            if roll < weight {
+                return op;
+            }
+            roll -= weight;
+        }
+        Op::Add
+    }
+
+    fn run_op(&mut self, op: Op) -> std::result::Result<Done, Failure> {
+        match op {
+            Op::Add => self.add(),
+            Op::Read => self.read(),
+            Op::Install => self.install(),
+            Op::Uninstall => self.uninstall(),
+            Op::Prune => {
+                let lock = self.store.lock(|_| {})?;
+                self.prune(&lock)
+            }
+            Op::Gc => self.gc(),
+        }
+    }
+
+    fn version(&mut self) -> &'static str {
+        let i = usize::try_from(self.rng.below(server::VERSIONS.len() as u64)).unwrap_or(0);
+        server::VERSIONS[i]
+    }
+
+    /// Put some files of the pool and one new file, write their tree and
+    /// check it out into `projects/<slot>-<gen>-<n>`. A file
+    /// `projects/<slot>-<gen>-<n>.tree` with the tree marks a finished
+    /// project for the check at the end.
+    fn add(&mut self) -> std::result::Result<Done, Failure> {
+        let files = 3 + self.rng.below(18);
+        let mut entries = vec![Entry::dir("src")];
+        for i in 0..files {
+            let (bytes, exec) = pool_file(self.rng.below(POOL));
+            let object = self.store.put_bytes(&bytes, exec)?;
+            entries.push(Entry::file(format!("src/f{i}"), object.id, exec));
+        }
+        let own = format!(
+            "slot {} generation {} file {}\n",
+            self.slot, self.generation, self.count
+        );
+        let object = self.store.put_bytes(own.as_bytes(), false)?;
+        entries.push(Entry::file("own", object.id, false));
+        let tree = Tree::new(entries)?;
+        self.store.flush()?;
+        self.store.put_tree(&tree)?;
+
+        let projects = self.root.join("projects");
+        let name = format!("{}-{}-{}", self.slot, self.generation, self.count);
+        let dest = projects.join(&name);
+        self.store
+            .checkout(&tree, &dest, &Linker::new(LinkMode::Hardlink))?;
+        let part = projects.join(format!(".{name}.tree.part"));
+        let done = projects.join(format!("{name}.tree"));
+        fs::write(&part, tree.encode()).map_err(|e| io_failure("write", &part, &e))?;
+        fs::rename(&part, &done).map_err(|e| io_failure("rename", &part, &e))?;
+        self.projects.push_back(name);
+        if self.projects.len() > KEEP_PROJECTS
+            && let Some(old) = self.projects.pop_front()
+        {
+            let tree = projects.join(format!("{old}.tree"));
+            fs::remove_file(&tree).map_err(|e| io_failure("remove", &tree, &e))?;
+            let dir = projects.join(&old);
+            zan_store::remove_tree(&dir).map_err(|e| io_failure("remove", &dir, &e))?;
+        }
+        Ok(Done::Ok)
+    }
+
+    /// Read each file of a random toolchain and compare it with its tree.
+    /// A toolchain that goes away during the read is not a problem.
+    fn read(&mut self) -> std::result::Result<Done, Failure> {
+        let list: Vec<_> = zan_toolchain::installed(&self.dirs)?
+            .into_iter()
+            .filter(|t| t.receipt.is_some())
+            .collect();
+        if list.is_empty() {
+            return Ok(Done::Skip("none-installed"));
+        }
+        let i = usize::try_from(self.rng.below(list.len() as u64)).unwrap_or(0);
+        let toolchain = &list[i];
+        let gone = || fs::symlink_metadata(&toolchain.path).is_err();
+        let receipt = toolchain.receipt.as_ref().expect("filtered above");
+        let tree = match self.store.tree(&receipt.tree) {
+            Ok(tree) => tree,
+            Err(_) if gone() => return Ok(Done::Skip("removed")),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in tree.entries() {
+            let Node::File { object, exec } = entry.node else {
+                continue;
+            };
+            let path = join(&toolchain.path, &entry.path);
+            match fs::read(&path) {
+                Ok(bytes) if ObjectId::of(&bytes) == object => {}
+                Ok(_) => {
+                    return Err(problem(format!(
+                        "{} does not have the content of its tree",
+                        path.display()
+                    )));
+                }
+                Err(_) if gone() => return Ok(Done::Skip("removed")),
+                Err(e) => return Err(io_failure("read", &path, &e)),
+            }
+            if !self.store.has_object(&object, exec) && !gone() {
+                return Err(problem(format!(
+                    "the store has no object {object} of the installed {}",
+                    toolchain.name
+                )));
+            }
+        }
+        Ok(Done::Ok)
+    }
+
+    fn install(&mut self) -> std::result::Result<Done, Failure> {
+        let version = self.version();
+        let target = zan_toolchain::resolve(version, &self.root, &self.catalogue, Platform::Linux)?;
+        match zan_toolchain::install(&self.store, &self.client, &target, &mut |_| {})? {
+            Outcome::Installed(_) => Ok(Done::Ok),
+            Outcome::Present(_) => Ok(Done::Skip("present")),
+        }
+    }
+
+    fn uninstall(&mut self) -> std::result::Result<Done, Failure> {
+        let version = self.version();
+        let name = zan_toolchain::canonical(version, &self.root, &self.catalogue)?;
+        match zan_toolchain::uninstall(&self.store, &self.dirs, &name) {
+            Ok(_) => Ok(Done::Ok),
+            Err(zan_toolchain::Error::NotInstalled { .. }) => Ok(Done::Skip("not-installed")),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Prune as `zan cache prune` does, with the grace period of the run.
+    fn prune(&mut self, lock: &StoreLock) -> std::result::Result<Done, Failure> {
+        zan_toolchain::remove_stale_stamps(&self.dirs, lock)?;
+        let mut options = PruneOptions::new(installed_trees(&self.dirs)?);
+        options.grace = self.grace;
+        options.tmp_age = tmp_age(self.grace);
+        self.store.prune(lock, &options)?;
+        Ok(Done::Ok)
+    }
+
+    /// Remove a random toolchain and prune, as `zan gc` does.
+    fn gc(&mut self) -> std::result::Result<Done, Failure> {
+        let lock = self.store.lock(|_| {})?;
+        let list = zan_toolchain::installed(&self.dirs)?;
+        if !list.is_empty() {
+            let i = usize::try_from(self.rng.below(list.len() as u64)).unwrap_or(0);
+            zan_toolchain::remove(&self.store, &lock, &list[i].path)?;
+        }
+        self.prune(&lock)
+    }
+}
+
+/// The age of the `tmp/` entries that a prune of the workers removes. A
+/// running install keeps its staging directory if it takes less time. On a
+/// busy machine an install can take most of a minute.
+pub(super) fn tmp_age(grace: Duration) -> Duration {
+    (grace * 20).max(Duration::from_mins(1))
+}
+
+/// The trees of the installed toolchains: the roots of a prune.
+pub(super) fn installed_trees(
+    dirs: &Dirs,
+) -> std::result::Result<Vec<TreeId>, zan_toolchain::Error> {
+    Ok(zan_toolchain::installed(dirs)?
+        .into_iter()
+        .filter_map(|t| t.receipt.map(|r| r.tree))
+        .collect())
+}
+
+/// The path of a tree entry under `dir`.
+pub(super) fn join(dir: &Path, path: &str) -> PathBuf {
+    path.split('/')
+        .fold(dir.to_path_buf(), |p, part| p.join(part))
+}

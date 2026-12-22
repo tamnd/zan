@@ -8,7 +8,9 @@
 //! The installer can make files and directories that hold only zan: a
 //! `~/.profile` with only the PATH line, the install directory and the
 //! `conf.d` directory of fish. zan removes a profile that is empty after it
-//! removes its line, and these directories when they are empty.
+//! removes its line if the receipt says that the installer made it. A
+//! profile that was there before the install stays, also when it is empty.
+//! zan removes the directories when they are empty.
 
 use std::ffi::OsString;
 use std::fs;
@@ -159,8 +161,12 @@ pub fn uninstall(plan: &Plan) -> Result<Removed, Error> {
     let mut removed = Removed::default();
     for edit in &plan.receipt.path_edits {
         match edit {
-            PathEdit::Line { file, line } => {
-                if remove_line(file, line)? {
+            PathEdit::Line {
+                file,
+                line,
+                created,
+            } => {
+                if remove_line(file, line, *created)? {
                     removed.path_edits.push(file.clone());
                 }
             }
@@ -249,10 +255,10 @@ fn remove_later(path: &Path) -> Result<(), Error> {
 
 /// Remove each line that is exactly `line` from the file. Gives `true` if
 /// the file changed. zan follows a symlink, so a profile that a dotfile
-/// manager links stays a link. A file that is not a link and is empty after
-/// the change is removed: the installer makes `~/.profile` if it does not
-/// exist.
-fn remove_line(file: &Path, line: &str) -> Result<bool, Error> {
+/// manager links stays a link. If `created`, the installer made the file,
+/// and zan removes it when it is empty after the change and is not a link.
+/// The user can have an empty profile, so zan keeps every other file.
+fn remove_line(file: &Path, line: &str, created: bool) -> Result<bool, Error> {
     let target = match fs::canonicalize(file) {
         Ok(target) => target,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -274,7 +280,7 @@ fn remove_line(file: &Path, line: &str) -> Result<bool, Error> {
         return Ok(false);
     }
     let is_link = fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink());
-    if out.is_empty() && !is_link {
+    if out.is_empty() && created && !is_link {
         fs::remove_file(file).map_err(Error::io("remove", file))?;
         return Ok(true);
     }
@@ -421,10 +427,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join(".profile");
         fs::write(&file, "a\r\nexport X # zan\nb\nexport X # zan").unwrap();
-        assert!(remove_line(&file, "export X # zan").unwrap());
+        assert!(remove_line(&file, "export X # zan", true).unwrap());
         assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nb\n");
-        assert!(!remove_line(&file, "export X # zan").unwrap());
-        assert!(!remove_line(&tmp.path().join("missing"), "x").unwrap());
+        assert!(!remove_line(&file, "export X # zan", true).unwrap());
+        assert!(!remove_line(&tmp.path().join("missing"), "x", true).unwrap());
     }
 
     #[cfg(unix)]
@@ -437,7 +443,7 @@ mod tests {
         fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
         let link = tmp.path().join(".profile");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(remove_line(&link, "line").unwrap());
+        assert!(remove_line(&link, "line", true).unwrap());
         assert!(
             fs::symlink_metadata(&link)
                 .unwrap()
@@ -477,11 +483,20 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_profile_is_removed() {
+    fn an_empty_profile_is_removed_if_the_installer_made_it() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join(".profile");
         fs::write(&file, "export X # zan\n").unwrap();
-        assert!(remove_line(&file, "export X # zan").unwrap());
+        assert!(remove_line(&file, "export X # zan", true).unwrap());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn an_empty_profile_of_the_user_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(".bashrc");
+        fs::write(&file, "export X # zan\n").unwrap();
+        assert!(remove_line(&file, "export X # zan", false).unwrap());
+        assert_eq!(fs::read(&file).unwrap(), b"");
     }
 }

@@ -30,6 +30,8 @@ HOME="$work/home"
 export HOME
 mkdir -p "$HOME/.config/fish"
 printf 'alias ll="ls -l"\n' > "$HOME/.bashrc"
+# An empty profile of the user. zan self uninstall must keep it.
+: > "$HOME/.zshenv"
 bin="$HOME/.local/bin"
 receipt="$HOME/.local/share/zan/receipt.json"
 fish_file="$HOME/.config/fish/conf.d/zan.fish"
@@ -68,10 +70,16 @@ check_install() {
         [ "$(inode "$bin/$name")" = "$(inode "$bin/zan")" ] || fail "$name is not a hard link to zan"
     done
     [ -f "$receipt" ] || fail "no receipt"
-    for file in "$HOME/.profile" "$HOME/.bashrc"; do
+    for file in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshenv"; do
         grep -q "# zan\$" "$file" || fail "$file has no PATH line"
         grep -Fq "$file" "$receipt" || fail "the receipt does not list $file"
     done
+    # install.sh made .profile, and the other profiles were there before.
+    grep -F "\"$HOME/.profile\"" "$receipt" | grep -Fq '"created": true' ||
+        fail "the receipt does not say that install.sh made .profile"
+    if grep -F "\"$HOME/.zshenv\"" "$receipt" | grep -Fq '"created"'; then
+        fail "the receipt says that install.sh made .zshenv"
+    fi
     grep -Fq "$fish_file" "$receipt" || fail "the receipt does not list $fish_file"
 }
 
@@ -125,5 +133,8 @@ for file in "$HOME/.profile" "$HOME/.bashrc" "$HOME/.zshenv"; do
     fi
 done
 grep -Fxq 'alias ll="ls -l"' "$HOME/.bashrc" || fail "the line of the user in .bashrc is gone"
+[ ! -e "$HOME/.profile" ] || fail "the .profile that install.sh made is still there"
+[ -f "$HOME/.zshenv" ] || fail "the empty .zshenv of the user is gone"
+[ ! -s "$HOME/.zshenv" ] || fail ".zshenv is not empty: $(cat "$HOME/.zshenv")"
 
 printf '\nAll installer checks passed.\n' >&2

@@ -8,12 +8,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zan_fs::AtomicOptions;
+use zan_fs::{AtomicOptions, LockError, LockFile, LockOptions};
 
 use crate::error::Error;
 use crate::id::{ObjectId, TreeId};
 use crate::tree::Tree;
-use crate::{OBJECTS, TMP, TREES, VERSION};
+use crate::{OBJECTS, PRUNE_LOCK, TMP, TREES, VERSION};
 
 /// The modification time of an object that zan wrote from a stream, in
 /// seconds after the Unix epoch: 2000-01-01T00:00:00Z. No tool can take a
@@ -54,10 +54,10 @@ impl Store {
     /// Open the store at `root`. If there is no store, make one.
     ///
     /// A new store gets `CACHEDIR.TAG`, a `.gitignore` with `*`, an empty
-    /// `.git` file that stops directory walkers, a `.lock` file, the
-    /// `tmp/`, `objects-v1/` and `trees-v1/` directories and, last, the
-    /// `VERSION` file. If a store has a higher version, the result is
-    /// [`Error::TooNew`].
+    /// `.git` file that stops directory walkers, the lock files `.lock` and
+    /// `.prune.lock`, the `tmp/`, `objects-v1/` and `trees-v1/` directories
+    /// and, last, the `VERSION` file. If a store has a higher version, the
+    /// result is [`Error::TooNew`].
     pub fn open(root: impl Into<PathBuf>) -> Result<Self, Error> {
         let root = root.into();
         let version = root.join("VERSION");
@@ -117,8 +117,7 @@ impl Store {
     /// Add the bytes as an object.
     pub fn put_bytes(&self, bytes: &[u8], exec: bool) -> Result<Object, Error> {
         let id = ObjectId::of(bytes);
-        if self.has_object(&id, exec) {
-            self.refresh(&id, exec);
+        if self.reuse_object(&id, exec)? {
             return Ok(Object {
                 id,
                 exec,
@@ -170,9 +169,8 @@ impl Store {
                 actual: id,
             });
         }
-        if self.has_object(&id, exec) {
+        if self.reuse_object(&id, exec)? {
             drop(file);
-            self.refresh(&id, exec);
             return Ok(Object {
                 id,
                 exec,
@@ -187,6 +185,9 @@ impl Store {
         drop(file);
         let added = self.commit_object(&part, &id, exec)?;
         guard.0 = None;
+        if added {
+            new_name(&self.object_path(&id, exec));
+        }
         Ok(Object {
             id,
             exec,
@@ -195,13 +196,43 @@ impl Store {
         })
     }
 
-    /// Change the status time (ctime) of an object that a caller uses
-    /// again, with a `chmod` to the same mode. A prune keeps each object
-    /// whose status changed in its grace period, so the object stays while
-    /// the caller links it into a new tree. An error is not important: the
-    /// object is there.
-    fn refresh(&self, id: &ObjectId, exec: bool) {
-        refresh(&self.object_path(id, exec));
+    /// If the store has the object, make it young (see [`refresh`]) and
+    /// return `true`. A prune keeps each object whose status changed in its
+    /// grace period, so the object stays while the caller links it into a
+    /// new tree. The check and the refresh hold the prune lock shared, so a
+    /// prune cannot delete the object between them. A new object needs no
+    /// lock.
+    fn reuse_object(&self, id: &ObjectId, exec: bool) -> Result<bool, Error> {
+        if !self.has_object(id, exec) {
+            return Ok(false);
+        }
+        let _lock = self.keep_lock()?;
+        if self.has_object(id, exec) {
+            refresh(&self.object_path(id, exec));
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Take the prune lock shared. While a writer holds it, no prune deletes
+    /// an object or a tree. Hold it only for a check and a refresh or a
+    /// link, because a prune waits for it.
+    ///
+    /// The result is `None` if the user cannot write the store. Then no
+    /// prune of this user can delete from it either.
+    pub(crate) fn keep_lock(&self) -> Result<Option<LockFile>, Error> {
+        match LockOptions::shared().lock(&self.root.join(PRUNE_LOCK), |_| {}) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(LockError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Move a finished file to its object path. The file must have the
@@ -271,8 +302,12 @@ impl Store {
         let id = tree.id();
         let path = self.tree_path(&id);
         if path.is_file() {
-            refresh(&path);
-            return Ok(id);
+            // Check again under the lock: a prune can delete an old tree.
+            let _lock = self.keep_lock()?;
+            if path.is_file() {
+                refresh(&path);
+                return Ok(id);
+            }
         }
         fs::create_dir_all(&self.trees).map_err(Error::io("create directory", &self.trees))?;
         let mut file = AtomicOptions::new()
@@ -282,6 +317,7 @@ impl Store {
         file.write_all(&tree.encode())
             .map_err(Error::io("write", file.temp_path()))?;
         file.commit()?;
+        new_name(&path);
         Ok(id)
     }
 
@@ -426,6 +462,7 @@ fn init(root: &Path) -> Result<(), Error> {
     create_file(&root.join(".gitignore"), b"*\n")?;
     create_file(&root.join(".git"), b"")?;
     create_file(&root.join(".lock"), b"")?;
+    create_file(&root.join(PRUNE_LOCK), b"")?;
     for name in [TMP, OBJECTS, TREES] {
         let dir = root.join(name);
         match fs::create_dir(&dir) {
@@ -554,10 +591,48 @@ pub(crate) fn sync_tree(root: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Change the status time (ctime) of a file with a `chmod` to the same
-/// mode. Errors are ignored.
-fn refresh(path: &Path) {
+/// Make a file young for prune: set the time that prune reads to now.
+/// Errors are ignored, because the file is there.
+///
+/// On Unix prune reads the status time (ctime), and a `chmod` to the same
+/// mode sets it.
+#[cfg(unix)]
+pub(crate) fn refresh(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let _ = fs::set_permissions(path, meta.permissions());
+    }
+}
+
+/// Make a file young for prune: set the time that prune reads to now.
+/// Errors are ignored, because the file is there.
+///
+/// On Windows prune reads the creation time, so zan sets it. The read-only
+/// attribute does not stop a change of the times.
+#[cfg(windows)]
+pub(crate) fn refresh(path: &Path) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    let Ok(file) = OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(path)
+    else {
+        return;
+    };
+    let _ = file.set_times(fs::FileTimes::new().set_created(SystemTime::now()));
+}
+
+/// Make a file young for prune. This system has no time that zan can set.
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn refresh(_path: &Path) {}
+
+/// Make a new name in the store young on Windows.
+///
+/// NTFS gives a new name the creation time of a file that had the same name
+/// in the last seconds ("tunneling"). After a prune deleted an object, a new
+/// copy of it could then look old, and the next prune could delete it while
+/// a writer links it. A new name on Unix has a new status time.
+pub(crate) fn new_name(path: &Path) {
+    if cfg!(windows) {
+        refresh(path);
     }
 }

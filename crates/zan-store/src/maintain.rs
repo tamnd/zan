@@ -12,6 +12,17 @@
 //! frees their objects. [`Store::release`] moves the directory into a trash
 //! entry of `tmp/`, and the prune counts the hard links in the trash as
 //! gone. Only a writer can then make an object young.
+//!
+//! A writer that finds an object or a tree in the store makes it young or
+//! links it while it holds the prune lock (`.prune.lock`) shared. Prune
+//! holds that lock exclusively from the last stat of an object or a tree to
+//! its delete. So a prune never deletes an object or a tree that a writer
+//! just found: the writer either sees it gone and writes it again, or makes
+//! it young before the stat of the prune.
+//!
+//! One limit stays: the delete of a trash entry sets the ctime of each
+//! object that a kept toolchain shares with the removed one. If the kept
+//! toolchain goes in the next hour, its shared objects go one hour later.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,27 +36,36 @@ use crate::error::Error;
 use crate::id::{ObjectId, TreeId};
 use crate::store::Store;
 use crate::tree::Node;
-use crate::{OBJECTS, TMP, TREES};
+use crate::{LAKE, LAKE_PROXY, MATHLIB, OBJECTS, PRUNE_LOCK, TMP, TOOLCHAINS, TREES};
 
-/// The buckets of the current layout. Each name ends with the version of
-/// the format of the bucket.
-pub const BUCKETS: [&str; 12] = [
+/// The buckets of the current layout: each directory that zan can make at
+/// the top level of the store. Each name ends with the version of the
+/// format of the bucket. `zan doctor` reports other names as unknown.
+pub const BUCKETS: [&str; 13] = [
     "builds-v1",
     "catalogue-v1",
     "git-v1",
     "index-v1",
-    "lake-v1",
-    "mathlib-v1",
+    LAKE_PROXY,
+    LAKE,
+    MATHLIB,
     OBJECTS,
     "sources-v1",
     TMP,
-    "toolchains-v1",
+    TOOLCHAINS,
     "tools-v1",
     TREES,
 ];
 
 /// The files at the top level of a store. Clean keeps them.
-pub const MARKERS: [&str; 5] = [".git", ".gitignore", ".lock", "CACHEDIR.TAG", "VERSION"];
+pub const MARKERS: [&str; 6] = [
+    ".git",
+    ".gitignore",
+    ".lock",
+    ".prune.lock",
+    "CACHEDIR.TAG",
+    "VERSION",
+];
 
 /// The default grace period: prune keeps objects and trees that are newer.
 pub const GRACE: Duration = Duration::from_hours(1);
@@ -183,6 +203,16 @@ impl Store {
         Ok(StoreLock { _file: file })
     }
 
+    /// Take the prune lock exclusively before a delete, see the module
+    /// documentation. A dry run deletes nothing and needs no lock.
+    fn delete_lock(&self, options: &PruneOptions) -> Result<Option<LockFile>, Error> {
+        if options.dry_run {
+            return Ok(None);
+        }
+        let file = LockOptions::exclusive().lock(&self.root().join(PRUNE_LOCK), |_| {})?;
+        Ok(Some(file))
+    }
+
     /// Remove the data that no root uses.
     ///
     /// - An object stays if a root tree uses it, if a young tree uses it,
@@ -236,7 +266,7 @@ impl Store {
                 }
                 continue;
             }
-            dead_trees.push((path, disk_bytes(&meta)));
+            dead_trees.push(path);
         }
 
         // The hard links that go away with this prune.
@@ -252,6 +282,7 @@ impl Store {
 
         // Objects.
         for (shard, _) in dirs(&self.root().join(OBJECTS))? {
+            let mut old = Vec::new();
             for (path, name) in files(&shard)? {
                 let (hex, exec) = match name.strip_suffix(".x") {
                     Some(hex) => (hex, true),
@@ -264,15 +295,19 @@ impl Store {
                     continue;
                 }
                 let Some(meta) = stat(&path)? else { continue };
-                if !meta.is_file() {
-                    continue;
+                if !keep(&meta, &released, cutoff, &mut pruned) {
+                    old.push((path, (id, exec)));
                 }
-                if links(&meta).saturating_sub(released.links(&meta)) > 1 {
-                    pruned.linked += 1;
-                    continue;
-                }
-                if changed(&meta) > cutoff {
-                    pruned.young += 1;
+            }
+            if old.is_empty() {
+                continue;
+            }
+            // A writer can use an old object again after the stat above.
+            // A second stat under the lock sees its new link or refresh.
+            let _lock = self.delete_lock(options)?;
+            for (path, key) in old {
+                let Some(meta) = stat(&path)? else { continue };
+                if keep(&meta, &released, cutoff, &mut pruned) {
                     continue;
                 }
                 if !options.dry_run {
@@ -280,17 +315,11 @@ impl Store {
                 }
                 pruned.objects += 1;
                 pruned.object_bytes += disk_bytes(&meta);
-                pruned.removed.insert((id, exec), disk_bytes(&meta));
+                pruned.removed.insert(key, disk_bytes(&meta));
             }
         }
 
-        for (path, bytes) in dead_trees {
-            if !options.dry_run {
-                remove_read_only(&path)?;
-            }
-            pruned.trees += 1;
-            pruned.tree_bytes += bytes;
-        }
+        self.prune_trees(dead_trees, cutoff, options, &mut pruned)?;
 
         pruned.released_bytes = released.bytes();
         for path in &trash {
@@ -303,6 +332,37 @@ impl Store {
         self.prune_buckets(options, &mut pruned)?;
         pruned.buckets.sort();
         Ok(pruned)
+    }
+
+    /// Remove the trees that were old in the scan of [`Store::prune`].
+    ///
+    /// A writer can use an old tree again after the scan, so each tree gets
+    /// a second stat under the lock. The objects of such a tree are young or
+    /// linked, because the writer put or linked them before the tree.
+    fn prune_trees(
+        &self,
+        dead: Vec<PathBuf>,
+        cutoff: SystemTime,
+        options: &PruneOptions,
+        pruned: &mut Pruned,
+    ) -> Result<(), Error> {
+        if dead.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.delete_lock(options)?;
+        for path in dead {
+            let Some(meta) = stat(&path)? else { continue };
+            if changed(&meta) > cutoff {
+                pruned.young += 1;
+                continue;
+            }
+            if !options.dry_run {
+                remove_read_only(&path)?;
+            }
+            pruned.trees += 1;
+            pruned.tree_bytes += disk_bytes(&meta);
+        }
+        Ok(())
     }
 
     /// Remove the old entries of `tmp/` that are not trash.
@@ -563,6 +623,24 @@ fn inode(_meta: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
+/// Whether prune keeps an object that no kept tree uses: if it is not a
+/// file, if it has a hard link that does not go with this prune, or if its
+/// status changed after `cutoff`. Each kept file counts in `pruned`.
+fn keep(meta: &fs::Metadata, released: &Released, cutoff: SystemTime, pruned: &mut Pruned) -> bool {
+    if !meta.is_file() {
+        return true;
+    }
+    if links(meta).saturating_sub(released.links(meta)) > 1 {
+        pruned.linked += 1;
+        return true;
+    }
+    if changed(meta) > cutoff {
+        pruned.young += 1;
+        return true;
+    }
+    false
+}
+
 /// Add the file objects of a tree to the set.
 fn mark(tree: &crate::Tree, marked: &mut HashSet<(ObjectId, bool)>) {
     for entry in tree.entries() {
@@ -771,6 +849,8 @@ mod tests {
     fn old_buckets() {
         assert!(is_old_bucket("objects-v0"));
         assert!(is_old_bucket("toolchains-v0"));
+        assert!(is_old_bucket("lake-proxy-v0"));
+        assert!(!is_old_bucket("lake-proxy-v1"));
         assert!(!is_old_bucket("objects-v1"));
         assert!(!is_old_bucket("objects-v2"));
         assert!(!is_old_bucket("photos-v0"));

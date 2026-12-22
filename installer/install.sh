@@ -200,8 +200,15 @@ is_zan_link() {
         [ "$(ls -id "$1" | awk '{print $1}')" = "$(ls -id "$install_dir/zan" | awk '{print $1}')" ]
 }
 
+# line_edit FILE LINE: the receipt edit of a PATH line. It says "created"
+# if the installer made FILE, in this run or in an earlier one, so that
+# `zan self uninstall` can remove FILE when it is empty without the line.
 line_edit() {
-    printf '{ "kind": "line", "file": %s, "line": %s }' "$(json_string "$1")" "$(json_string "$2")"
+    case "$nl$created_files$nl" in
+        *"$nl$1$nl"*) created_json=', "created": true' ;;
+        *) created_json="" ;;
+    esac
+    printf '{ "kind": "line", "file": %s, "line": %s%s }' "$(json_string "$1")" "$(json_string "$2")" "$created_json"
 }
 
 file_edit() {
@@ -210,6 +217,16 @@ file_edit() {
 
 nl='
 '
+tab="$(printf '\t')"
+
+# add_created FILE: put FILE on the list of profiles that the installer made.
+add_created() {
+    case "$nl$created_files$nl" in
+        *"$nl$1$nl"*) return 0 ;;
+    esac
+    created_files="$created_files${created_files:+$nl}$1"
+}
+
 # add_edit JSON: add one edit to the receipt. An edit that is already in
 # the list is not added again.
 add_edit() {
@@ -220,9 +237,13 @@ add_edit() {
 }
 
 # add_line FILE: append the PATH line if the file does not have it yet.
+# A file that is not there yet goes on the list of created files.
 add_line() {
     if [ -f "$1" ] && grep -Fxq -e "$sh_line" "$1"; then
         return 0
+    fi
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        add_created "$1"
     fi
     if [ -s "$1" ] && [ -n "$(tail -c 1 "$1")" ]; then
         printf '\n' >> "$1"
@@ -248,10 +269,11 @@ record_lines() {
     fi
 }
 
-# Print the path edits of a receipt, one on each line: the kind, the file
-# and the line, with a tab between them. The receipt is JSON, and its
-# strings can have any character, so this reads it token by token. An edit
-# with an escape other than \" \\ and \/ is left out.
+# Print the path edits of a receipt, one on each line: the kind, the file,
+# `true` if the installer created the file, else `false`, and the line,
+# with a tab between them. The receipt is JSON, and its strings can have
+# any character, so this reads it token by token. An edit with an escape
+# other than \" \\ and \/ is left out.
 receipt_edits() {
     awk '
         function token(t, v, ok) {
@@ -259,12 +281,12 @@ receipt_edits() {
                 depth++
                 type[depth] = t
                 if (t == "[" && depth == 2 && type[1] == "{" && key[1] == "path_edits") edits = 1
-                if (t == "{" && edits && depth == 3) { kind = ""; file = ""; line = ""; good = 1 }
+                if (t == "{" && edits && depth == 3) { kind = ""; file = ""; line = ""; created = "false"; good = 1 }
                 want_key = (t == "{")
                 return
             }
             if (t == "}" || t == "]") {
-                if (t == "}" && edits && depth == 3 && good && kind != "" && file != "") print kind "\t" file "\t" line
+                if (t == "}" && edits && depth == 3 && good && kind != "" && file != "") print kind "\t" file "\t" created "\t" line
                 if (t == "]" && depth == 2) edits = 0
                 depth--
                 want_key = 0
@@ -278,6 +300,7 @@ receipt_edits() {
                 if (key[3] == "kind") kind = v
                 else if (key[3] == "file") file = v
                 else if (key[3] == "line") line = v
+                else if (key[3] == "created" && v == "true") created = "true"
             }
         }
         { text = text $0 "\n" }
@@ -565,6 +588,18 @@ main() {
     fish_dir="${XDG_CONFIG_HOME:-$HOME/.config}/fish"
     fish_file="$fish_dir/conf.d/zan.fish"
     changed=""
+    # The edits of the earlier receipt, if there is one. A profile that an
+    # earlier run made stays on the list of created files.
+    created_files=""
+    : > "$tmp/old-edits"
+    if [ -f "$zan_home/receipt.json" ]; then
+        receipt_edits < "$zan_home/receipt.json" > "$tmp/old-edits" || : > "$tmp/old-edits"
+    fi
+    while IFS="$tab" read -r kind file created line; do
+        if [ "$kind" = line ] && [ "$created" = true ]; then
+            add_created "$file"
+        fi
+    done < "$tmp/old-edits"
     if [ "$modify_path" = 1 ] && { [ "$on_path" = 0 ] || [ "$elan_first" = 1 ]; }; then
         add_line "$HOME/.profile"
         for rc in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.bashrc"; do
@@ -599,24 +634,20 @@ main() {
     # The edits of the earlier receipt also stay, if the files still have
     # them. They can be in a file that this run does not look at, such as
     # the .zshenv of another ZDOTDIR.
-    if [ -f "$zan_home/receipt.json" ]; then
-        tab="$(printf '\t')"
-        receipt_edits < "$zan_home/receipt.json" > "$tmp/old-edits" || : > "$tmp/old-edits"
-        while IFS="$tab" read -r kind file line; do
-            case "$kind" in
-                line)
-                    if [ -f "$file" ] && grep -Fxq -e "$line" "$file"; then
-                        add_edit "$(line_edit "$file" "$line")"
-                    fi
-                    ;;
-                file)
-                    if [ -f "$file" ]; then
-                        add_edit "$(file_edit "$file")"
-                    fi
-                    ;;
-            esac
-        done < "$tmp/old-edits"
-    fi
+    while IFS="$tab" read -r kind file _ line; do
+        case "$kind" in
+            line)
+                if [ -f "$file" ] && grep -Fxq -e "$line" "$file"; then
+                    add_edit "$(line_edit "$file" "$line")"
+                fi
+                ;;
+            file)
+                if [ -f "$file" ]; then
+                    add_edit "$(file_edit "$file")"
+                fi
+                ;;
+        esac
+    done < "$tmp/old-edits"
 
     # Write the receipt.
     mkdir -p "$zan_home"

@@ -10,7 +10,7 @@ use std::thread;
 
 use crate::error::Error;
 use crate::id::ObjectId;
-use crate::store::{Store, hash_reader, remove_file};
+use crate::store::{Store, hash_reader, refresh, remove_file, unique};
 use crate::tree::{Entry, Tree};
 
 /// The largest number of threads that hash files.
@@ -183,41 +183,127 @@ impl Store {
     }
 
     /// Step 3 of [`Store::adopt_files`].
+    ///
+    /// A prune can delete the object between the check and the link. Then
+    /// zan links the file as a new object. If another writer was faster, zan
+    /// tries again, up to 3 times, and then copies the file.
     fn link_file(
         &self,
         job: &FileJob,
         prepared: Prepared,
     ) -> Result<(ObjectId, u64, Outcome), Error> {
         let (path, exec) = (job.path.as_path(), job.exec);
-        let Prepared { id, size, ready } = prepared;
+        let Prepared {
+            id,
+            size,
+            mut ready,
+        } = prepared;
         let target = self.object_path(&id, exec);
-        if target.is_file() {
-            return Ok((id, size, link_existing(&target, path, exec)?));
+        for _ in 0..3 {
+            if target.is_file()
+                && let Some(outcome) = self.link_existing(&target, path, exec)?
+            {
+                return Ok((id, size, outcome));
+            }
+            if !ready {
+                // The object was in the store in step 1, and now it is not,
+                // for example because `gc` removed it. Prepare the file the
+                // slow way.
+                set_read_only_path(path, exec)?;
+                if cfg!(unix) {
+                    File::open(path)
+                        .and_then(|f| f.sync_all())
+                        .map_err(Error::io("sync", path))?;
+                }
+                ready = true;
+            }
+            let shard = self.shard(&target)?;
+            match fs::hard_link(path, &target) {
+                Ok(()) => {
+                    self.mark_dirty(shard);
+                    crate::store::new_name(&target);
+                    return Ok((id, size, Outcome::Added));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(_) => break,
+            }
         }
-        if !ready {
-            // The object was in the store in step 1, and now it is not, for
-            // example because `gc` removed it. Prepare the file the slow way.
+        let file = File::open(path).map_err(Error::io("open", path))?;
+        self.put_reader(file, exec, Some(id))?;
+        Ok((id, size, Outcome::Copied))
+    }
+
+    /// Replace the file at `path` with a hard link to the object at
+    /// `target`. No handle to `path` can be open, because Windows keeps the
+    /// name of an open file after a delete.
+    ///
+    /// zan links the object to a new name next to `path` and renames that
+    /// name over `path`, so the data of `path` stays if the object is gone.
+    /// The link holds the prune lock shared, so a prune cannot delete the
+    /// object between the check and the link. The result is `None` if the
+    /// object is not in the store.
+    fn link_existing(
+        &self,
+        target: &Path,
+        path: &Path,
+        exec: bool,
+    ) -> Result<Option<Outcome>, Error> {
+        if same_file(path, target) {
+            return Ok(Some(Outcome::Shared));
+        }
+        let temp = path.with_file_name(unique("link"));
+        let outcome = {
+            let _lock = self.keep_lock()?;
+            if !target.is_file() {
+                return Ok(None);
+            }
+            if fs::hard_link(target, &temp).is_ok() {
+                // A new link sets the status time on Unix. Windows needs a
+                // new creation time.
+                if cfg!(windows) {
+                    refresh(target);
+                }
+                Outcome::Shared
+            } else {
+                // The file system refuses hard links. The copy is not a link
+                // of the object, so the object must be young.
+                fs::copy(target, &temp).map_err(Error::io("copy", target))?;
+                refresh(target);
+                Outcome::Copied
+            }
+        };
+        let mut guard = RemoveTemp(Some(temp.clone()));
+        #[cfg(windows)]
+        {
+            // Windows does not replace a read-only file. This file is not an
+            // object, so its attribute can change.
+            let mut permissions = fs::metadata(path)
+                .map_err(Error::io("read the metadata of", path))?
+                .permissions();
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "the file is about to be replaced"
+            )]
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)
+                .map_err(Error::io("set the permissions of", path))?;
+        }
+        fs::rename(&temp, path).map_err(Error::io("rename", &temp))?;
+        guard.0 = None;
+        if outcome == Outcome::Copied {
             set_read_only_path(path, exec)?;
-            if cfg!(unix) {
-                File::open(path)
-                    .and_then(|f| f.sync_all())
-                    .map_err(Error::io("sync", path))?;
-            }
         }
-        let shard = self.shard(&target)?;
-        match fs::hard_link(path, &target) {
-            Ok(()) => {
-                self.mark_dirty(shard);
-                Ok((id, size, Outcome::Added))
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                Ok((id, size, link_existing(&target, path, exec)?))
-            }
-            Err(_) => {
-                let file = File::open(path).map_err(Error::io("open", path))?;
-                self.put_reader(file, exec, Some(id))?;
-                Ok((id, size, Outcome::Copied))
-            }
+        Ok(Some(outcome))
+    }
+}
+
+/// Deletes a temporary file on drop, unless the path was taken.
+struct RemoveTemp(Option<PathBuf>);
+
+impl Drop for RemoveTemp {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = remove_file(&path);
         }
     }
 }
@@ -278,37 +364,6 @@ fn parallel<T: Sync, U: Send>(
         .into_iter()
         .map(|r| r.expect("each item has a result"))
         .collect())
-}
-
-/// Replace the file at `path` with a hard link to the object at `target`.
-/// No handle to `path` can be open, because Windows keeps the name of an
-/// open file after a delete.
-fn link_existing(target: &Path, path: &Path, exec: bool) -> Result<Outcome, Error> {
-    if same_file(path, target) {
-        return Ok(Outcome::Shared);
-    }
-    #[cfg(windows)]
-    {
-        // Windows does not delete a read-only file. This file is not an
-        // object, so its attribute can change.
-        let mut permissions = fs::metadata(path)
-            .map_err(Error::io("read the metadata of", path))?
-            .permissions();
-        #[expect(
-            clippy::permissions_set_readonly_false,
-            reason = "the file is about to be deleted"
-        )]
-        permissions.set_readonly(false);
-        fs::set_permissions(path, permissions)
-            .map_err(Error::io("set the permissions of", path))?;
-    }
-    remove_file(path)?;
-    if fs::hard_link(target, path).is_ok() {
-        return Ok(Outcome::Shared);
-    }
-    fs::copy(target, path).map_err(Error::io("copy", target))?;
-    set_read_only_path(path, exec)?;
-    Ok(Outcome::Copied)
 }
 
 #[cfg(unix)]
