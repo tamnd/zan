@@ -477,12 +477,10 @@ fn require_of(r: zan_probe::Require) -> Result<Require, ReadError> {
 /// A Lean name from the text that the probe gives.
 ///
 /// The text is the name with escapes, as Lean writes it, for example
-/// `«doc-gen4»` or `«Http.lean»`. A probe of today writes names without
-/// escapes. For such text, a name that is not a plain identifier, such
-/// as `doc-gen4`, becomes one part. But the text `Http.lean` then gives
-/// the parts `Http` and `lean`, also for `package «Http.lean»`. 15 of
-/// the 1018 packages of Reservoir have a dot in the name. The probe will
-/// write the escapes, and this gap then goes away.
+/// `«doc-gen4»` or `«Http.lean»`. The probe writes the escapes, as Lake
+/// does in `lake-manifest.json`. Text that is not a name, such as
+/// `doc-gen4` with no escapes, becomes one part. The user can type such
+/// text on the command line.
 pub fn lake_name(text: &str) -> Name {
     let parsed = Name::parse(text);
     if parsed.is_anonymous() {
