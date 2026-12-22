@@ -2,9 +2,10 @@
 //! zan makes from them.
 
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +15,7 @@ use zan_store::Store;
 
 use crate::config;
 use crate::error::Error;
-use crate::git::Git;
+use crate::git::{Git, GitVersion};
 use crate::pack::RevPack;
 use crate::rev::Rev;
 use crate::url::{RemoteUrl, RepoId};
@@ -26,6 +27,18 @@ pub const BUCKET: &str = "git-v1";
 /// the trees and the files of a revision when zan checks it out or reads
 /// a file of it, in one request each.
 pub const FILTER: &str = "tree:0";
+
+/// The first git whose `fetch` reads the objects to fetch from its input
+/// (`--stdin`), with `--no-write-fetch-head` and the `noop` negotiation.
+const FETCH_STDIN: GitVersion = GitVersion {
+    major: 2,
+    minor: 29,
+    patch: 0,
+};
+
+/// The most fetches of [`Repo::make_pack`] for the trees and files of one
+/// revision. It needs two: the trees, then the files.
+const MISSING_ROUNDS: usize = 4;
 
 /// The git repositories of a store, one for each remote, in
 /// `git-v1/<16 hex digits>/`.
@@ -469,6 +482,91 @@ impl Repo<'_> {
             return self.checkout_once(rev, dir, &parent.join(&prefix), manifest_url, from, None);
         }
         done
+    }
+
+    /// Makes the pack of `rev` in the store, as the first
+    /// [`Repo::checkout`] of `rev` does, with no checkout. Fetches the
+    /// commit, its trees and its files if the store does not have them. A
+    /// later checkout of `rev` then uses no network. Gives `false` if the
+    /// pack was there.
+    ///
+    /// git before 2.29 cannot read a list of objects to fetch, so with it
+    /// this fetches only the commit and gives `false`.
+    pub fn make_pack(&self, rev: &Rev, from: &RemoteUrl) -> Result<bool, Error> {
+        let _lock = self.lock()?;
+        self.prepare()?;
+        self.fetch_locked(rev, from)?;
+        if self.rev_pack(rev).is_some() || self.store.git.version() < FETCH_STDIN {
+            return Ok(false);
+        }
+        self.fetch_objects(rev, from)?;
+        let history = self.history(rev)?;
+        self.build_pack(rev, &history)?;
+        Ok(true)
+    }
+
+    /// Fetches the trees and files of `rev` that the store does not have.
+    /// Each fetch asks for all missing objects that git knows of. A tree
+    /// comes with all trees under it, but with no files, so the next round
+    /// asks for the files. git does the same before `read-tree -u` writes
+    /// the files. The caller holds the lock.
+    fn fetch_objects(&self, rev: &Rev, from: &RemoteUrl) -> Result<(), Error> {
+        let git = &self.store.git;
+        for _ in 0..MISSING_ROUNDS {
+            let mut list = git.local();
+            list.env("GIT_NO_LAZY_FETCH", "1")
+                .arg("--git-dir")
+                .arg(&self.path)
+                .args(["rev-list", "--objects", "--missing=print", "--no-walk"])
+                .arg(rev.as_str());
+            let listed = git.run(list, "rev-list", None)?.stdout;
+            let mut missing = Vec::new();
+            for line in listed.split(|&b| b == b'\n') {
+                if let Some(id) = line.strip_prefix(b"?") {
+                    missing.extend_from_slice(id);
+                    missing.push(b'\n');
+                }
+            }
+            if missing.is_empty() {
+                return Ok(());
+            }
+            let file = self
+                .store
+                .tmp
+                .join(format!("git-{}-want-{}", self.id, unique()));
+            fs::write(&file, &missing).map_err(Error::io("write", &file))?;
+            let fetched = File::open(&file)
+                .map_err(Error::io("open", &file))
+                .and_then(|input| {
+                    // The same fetch as git's own fetch of missing
+                    // objects. With the default negotiation, zan tells the
+                    // server the commits of the tags that it has, and the
+                    // server then leaves out each object of their trees,
+                    // although the store does not have them.
+                    let mut fetch = git.remote(from);
+                    fetch
+                        .args(["-c", "fetch.negotiationAlgorithm=noop"])
+                        .arg("--git-dir")
+                        .arg(&self.path)
+                        .args([
+                            "fetch",
+                            "--quiet",
+                            "--no-tags",
+                            "--no-write-fetch-head",
+                            "--no-recurse-submodules",
+                            "--filter=blob:none",
+                            "--stdin",
+                            "origin",
+                        ]);
+                    git.run_with_stdin(fetch, "fetch", Some(from), Stdio::from(input))
+                });
+            let _ = fs::remove_file(&file);
+            fetched?;
+        }
+        Err(Error::NotFetched {
+            url: from.redacted(),
+            rev: rev.to_string(),
+        })
     }
 
     /// Checks out `rev` into a new temporary directory that starts with

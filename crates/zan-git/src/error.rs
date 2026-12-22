@@ -99,6 +99,14 @@ pub enum Error {
         /// The revision.
         rev: String,
     },
+    /// zan killed a git command of [`Git::unattended`], or did not start
+    /// it, because its work was no longer needed.
+    ///
+    /// [`Git::unattended`]: crate::Git::unattended
+    Stopped {
+        /// What zan did, for example `fetch`.
+        op: &'static str,
+    },
     /// The target directory of a checkout exists.
     Exists {
         /// The directory.
@@ -138,7 +146,7 @@ impl Error {
             Error::UrlMismatch { .. } => Code::Invariant,
             Error::Git { stderr, .. } => git_code(stderr),
             Error::NotFetched { .. } | Error::NotAFile { .. } => Code::GitNotFound,
-            Error::Exists { .. } => Code::Internal,
+            Error::Exists { .. } | Error::Stopped { .. } => Code::Internal,
             Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => io_code(e.kind()),
             Error::Lock(_) => Code::LockTimeout,
             Error::Io { source, .. } => io_code(source.kind()),
@@ -316,6 +324,7 @@ impl fmt::Display for Error {
             Error::NotFetched { url, rev } => {
                 write!(f, "git fetch from {url} did not give the commit {rev}")
             }
+            Error::Stopped { op } => write!(f, "zan stopped git {op}"),
             Error::Exists { path } => write!(f, "`{}` exists", path.display()),
             Error::Lock(e) => e.fmt(f),
             Error::Fs(e) => e.fmt(f),

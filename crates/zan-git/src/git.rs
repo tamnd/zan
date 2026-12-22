@@ -3,8 +3,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use crate::error::Error;
 use crate::url::{RemoteUrl, Scheme};
@@ -84,6 +89,8 @@ pub struct Git {
     program: PathBuf,
     version: GitVersion,
     env: Vec<(OsString, OsString)>,
+    /// Set for [`Git::unattended`]: git stops when this is `true`.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Git {
@@ -104,6 +111,7 @@ impl Git {
             program,
             version: MIN_VERSION,
             env,
+            stop: None,
         };
         let output = git
             .base()
@@ -131,6 +139,18 @@ impl Git {
         Ok(git)
     }
 
+    /// This git for work that nobody waits for, such as a fetch before
+    /// the resolver asks for it. git asks for no password: it uses no
+    /// credential helper and no `askpass` program, so a remote that wants
+    /// one fails at once. When `stop` becomes `true`, zan kills the git
+    /// that runs and starts no new one, and the command gives
+    /// [`Error::Stopped`].
+    #[must_use]
+    pub fn unattended(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
     /// The path or name of the program.
     pub fn program(&self) -> &Path {
         &self.program
@@ -155,6 +175,14 @@ impl Git {
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         cmd.envs(self.env.iter().map(|(k, v)| (k, v)));
         cmd.env("LC_ALL", "C").env_remove("LANGUAGE");
+        if self.stop.is_some() {
+            // git skips an empty `askpass` program. The Git Credential
+            // Manager reads `GCM_INTERACTIVE`.
+            cmd.args(["-c", "credential.helper=", "-c", "core.askPass="])
+                .env("GIT_ASKPASS", "")
+                .env("SSH_ASKPASS", "")
+                .env("GCM_INTERACTIVE", "never");
+        }
         cmd
     }
 
@@ -203,10 +231,13 @@ impl Git {
         stdin: Stdio,
     ) -> Result<Output, Error> {
         cmd.stdin(stdin);
-        let output = cmd.output().map_err(|source| Error::GitMissing {
-            program: self.program.clone(),
-            source,
-        })?;
+        let output = match &self.stop {
+            Some(stop) => self.output_until(cmd, op, stop)?,
+            None => cmd.output().map_err(|source| Error::GitMissing {
+                program: self.program.clone(),
+                source,
+            })?,
+        };
         if output.status.success() {
             return Ok(output);
         }
@@ -217,6 +248,64 @@ impl Git {
             stderr: clean_stderr(&output.stderr, url),
         })
     }
+}
+
+impl Git {
+    /// Runs `cmd` and gives its output, or kills it when `stop` becomes
+    /// `true`. Threads read the output, so that git does not wait for a
+    /// full pipe. zan does not wait for them after a kill: a child of git,
+    /// such as `git-remote-https`, can hold the pipes open for a moment.
+    fn output_until(
+        &self,
+        mut cmd: Command,
+        op: &'static str,
+        stop: &AtomicBool,
+    ) -> Result<Output, Error> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Stopped { op });
+        }
+        let missing = |source| Error::GitMissing {
+            program: self.program.clone(),
+            source,
+        };
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(missing)?;
+        let stdout = child.stdout.take().map(read_all);
+        let stderr = child.stderr.take().map(read_all);
+        let mut pause = Duration::from_millis(1);
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(missing)? {
+                break status;
+            }
+            if stop.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Stopped { op });
+            }
+            thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(20));
+        };
+        let joined = |reader: Option<thread::JoinHandle<Vec<u8>>>| {
+            reader.and_then(|r| r.join().ok()).unwrap_or_default()
+        };
+        Ok(Output {
+            status,
+            stdout: joined(stdout),
+            stderr: joined(stderr),
+        })
+    }
+}
+
+/// Reads all of `pipe` on a new thread.
+fn read_all(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        bytes
+    })
 }
 
 /// Sets the allowed protocols: https and ssh, and `extra`. All other
@@ -314,7 +403,21 @@ mod tests {
             program: "git".into(),
             version: MIN_VERSION,
             env: Vec::new(),
+            stop: None,
         }
+    }
+
+    #[test]
+    fn an_unattended_git_asks_for_no_password() {
+        let cmd = git().unattended(Arc::new(AtomicBool::new(false))).local();
+        let given = args(&cmd);
+        assert!(given.windows(2).any(|w| w == ["-c", "credential.helper="]));
+        assert!(given.windows(2).any(|w| w == ["-c", "core.askPass="]));
+        assert_eq!(env(&cmd, "GIT_ASKPASS").as_deref(), Some(""));
+        assert_eq!(env(&cmd, "GIT_TERMINAL_PROMPT").as_deref(), Some("0"));
+        assert_eq!(env(&cmd, "GCM_INTERACTIVE").as_deref(), Some("never"));
+        let plain = args(&git().local());
+        assert!(!plain.iter().any(|a| a.starts_with("credential.helper")));
     }
 
     #[test]

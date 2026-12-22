@@ -78,6 +78,7 @@ mod commit;
 pub(crate) mod hooks;
 pub(crate) mod journal;
 mod plain;
+mod prefetch;
 mod source;
 mod steps;
 
@@ -482,6 +483,9 @@ pub(crate) fn update_in(
 /// The `bool` is `true` when zan ran the `lake update` of the toolchain,
 /// because it does not know that Lake. That run has the hook of Mathlib,
 /// which gets the build files.
+///
+/// While the resolver waits for the toolchain or the probe, zan fetches
+/// the packages that the manifest of Mathlib names (see [`prefetch`]).
 pub(crate) fn new_project(
     dir: &Path,
     tag: Option<&str>,
@@ -499,31 +503,66 @@ pub(crate) fn new_project(
     };
     let mut cx = Context::new(global)?;
     cx.cwd = dir.to_path_buf();
-    open_session(&cx, global, Some(dir), false, installing, |session| {
-        let ws = session.ws().to_owned();
-        let _lock = lock_workspace(&ws, out)?;
-        if let Some(tag) = tag
-            && let Some(commit) = session.tag_from_store(MATHLIB_SCOPE, MATHLIB, tag)
-        {
-            show_stored_tag(MATHLIB, tag, &commit, out);
-        }
-        let mut hooks = Ended::Done;
-        let mut last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
-            hooks = finish(last, git, &job, global, out)?;
-            Ok(())
-        };
-        match session.rounds(&job, None, &mut last, out)? {
-            Rounds::Done => Ok((hooks, false)),
-            Rounds::Unknown { toolchain } => {
-                // Lake installs no toolchain that zan installs now.
-                if let Some(installing) = installing {
-                    let _ = (installing.wait)();
-                }
-                delegate(&ws, &toolchain, &[], !update_toolchain, global, out)
-                    .map(|ended| (ended, true))
-            }
-        }
+    let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
+    let prefetch = prefetch::Prefetch::new(&store);
+    // With `LAKE_PKG_URL_MAP`, the resolver fetches from other URLs than
+    // the manifest names, so a prefetch would be wasted.
+    let use_prefetch = !global.offline && url_map()?.is_empty();
+    std::thread::scope(|scope| {
+        let start = |url: &str, commit: &str| prefetch.start(scope, url, commit);
+        let start: prefetch::Start<'_> = use_prefetch.then_some(&start);
+        let result = new_project_in(&cx, dir, tag, &job, installing, start, global, out);
+        prefetch.stop();
+        result
     })
+}
+
+/// [`new_project`] with the start of the prefetch.
+#[allow(clippy::too_many_arguments)]
+fn new_project_in(
+    cx: &Context,
+    dir: &Path,
+    tag: Option<&str>,
+    job: &Job,
+    installing: Option<&Installing<'_>>,
+    prefetch: prefetch::Start<'_>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(Ended, bool), Diagnostic> {
+    let update_toolchain = job.update_toolchain;
+    open_session(
+        cx,
+        global,
+        Some(dir),
+        false,
+        installing,
+        prefetch,
+        |session| {
+            let ws = session.ws().to_owned();
+            let _lock = lock_workspace(&ws, out)?;
+            if let Some(tag) = tag
+                && let Some(commit) = session.tag_from_store(MATHLIB_SCOPE, MATHLIB, tag)
+            {
+                show_stored_tag(MATHLIB, tag, &commit, out);
+            }
+            let mut hooks = Ended::Done;
+            let mut last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
+                hooks = finish(last, git, job, global, out)?;
+                Ok(())
+            };
+            match session.rounds(job, None, &mut last, out)? {
+                Rounds::Done => Ok((hooks, false)),
+                Rounds::Unknown { toolchain } => {
+                    // Lake installs no toolchain that zan installs now.
+                    if let Some(installing) = installing {
+                        let _ = (installing.wait)();
+                    }
+                    delegate(&ws, &toolchain, &[], !update_toolchain, global, out)
+                        .map(|ended| (ended, true))
+                }
+            }
+        },
+    )
 }
 
 /// Say that zan took the tag `tag` of `name` from the store, and its
@@ -565,6 +604,9 @@ pub(crate) struct Session<'a> {
     known_refs: BTreeMap<String, Refs>,
     /// The toolchain that another thread installs, if any.
     installing: Option<&'a Installing<'a>>,
+    /// Starts a prefetch of a Git package that the resolver reads. See
+    /// [`prefetch`].
+    prefetch: prefetch::Start<'a>,
 }
 
 impl fmt::Debug for Session<'_> {
@@ -581,19 +623,21 @@ pub(crate) fn with_session<T>(
     f: impl FnOnce(&mut Session<'_>) -> Result<T, Diagnostic>,
 ) -> Result<T, Diagnostic> {
     let cx = Context::new(global)?;
-    open_session(&cx, global, global.project.as_deref(), true, None, f)
+    open_session(&cx, global, global.project.as_deref(), true, None, None, f)
 }
 
 /// [`with_session`] for the workspace at `cx.cwd` or `project`. With
 /// `refresh`, zan asks Reservoir each time. Without it, zan uses a saved
 /// answer of any age, and asks only when it has none. `installing` is a
-/// toolchain that another thread installs.
+/// toolchain that another thread installs. `prefetch` starts the prefetch
+/// of a Git package.
 fn open_session<T>(
     cx: &Context,
     global: &GlobalArgs,
     project: Option<&Path>,
     refresh: bool,
     installing: Option<&Installing<'_>>,
+    prefetch: prefetch::Start<'_>,
     f: impl FnOnce(&mut Session<'_>) -> Result<T, Diagnostic>,
 ) -> Result<T, Diagnostic> {
     let found = zan_workspace::find_root(&cx.cwd, project).map_err(|e| e.to_diagnostic())?;
@@ -621,6 +665,7 @@ fn open_session<T>(
         git: LazyGit::new(&store),
         known_refs: BTreeMap::new(),
         installing,
+        prefetch,
     };
     f(&mut session)
 }
@@ -1106,6 +1151,9 @@ impl<'a> Session<'a> {
             for (url, refs) in &self.known_refs {
                 source.know_refs(url, refs.clone());
             }
+        }
+        if let Some(prefetch) = self.prefetch {
+            source.prefetch_packages(prefetch);
         }
         source.prefetch_refs(&refs_wanted(&input));
         let result = zan_resolver::resolve(&input, wanted.epoch, &mut source, &mut events);
