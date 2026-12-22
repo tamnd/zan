@@ -1,0 +1,471 @@
+//! `zan sync` and `zan sync --check` on a workspace whose root `app`
+//! requires `a` from a Git repository on the disk. `LAKE_PKG_URL_MAP` has
+//! its `file://` URL. The toolchain is not installed, so each run has
+//! `--no-toolchain`. No test uses Lean or the network.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_zan");
+
+const V38: &str = "leanprover/lean4:v4.38.0";
+
+struct Repos {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    /// `LAKE_PKG_URL_MAP`.
+    urls: BTreeMap<String, String>,
+}
+
+impl Repos {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        // Git on Windows does not read a `\\?\` path.
+        let root = PathBuf::from(
+            root.to_str()
+                .unwrap()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(root.to_str().unwrap()),
+        );
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::write(
+            root.join("home/.gitconfig"),
+            "[user]\n\tname = zan test\n\temail = test@example.invalid\n\
+             [init]\n\tdefaultBranch = main\n\
+             [advice]\n\tdetachedHead = false\n\
+             [protocol \"file\"]\n\tallow = always\n\
+             [core]\n\tautocrlf = false\n",
+        )
+        .unwrap();
+        Repos {
+            _tmp: tmp,
+            root,
+            urls: BTreeMap::new(),
+        }
+    }
+
+    fn env(&self, command: &mut Command) {
+        command
+            .env("HOME", self.root.join("home"))
+            .env("USERPROFILE", self.root.join("home"))
+            .env("GIT_CONFIG_GLOBAL", self.root.join("home/.gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C");
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(dir).args(args);
+        self.env(&mut command);
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// A Git repository `name` with a `lakefile.toml`, and its `file://`
+    /// URL. The map gets the URL.
+    fn repo(&mut self, name: &str) -> String {
+        let dir = self.up(name);
+        fs::create_dir_all(&dir).unwrap();
+        self.git(&dir, &["init", "-q"]);
+        fs::write(dir.join("lakefile.toml"), format!("name = \"{name}\"\n")).unwrap();
+        fs::write(dir.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+        fs::write(dir.join("README"), "first\n").unwrap();
+        self.git(&dir, &["add", "-A"]);
+        self.git(&dir, &["commit", "-q", "-m", "first"]);
+        let url = file_url(&dir);
+        self.urls.insert(name.to_owned(), url.clone());
+        url
+    }
+
+    fn up(&self, name: &str) -> PathBuf {
+        self.root.join("up").join(name)
+    }
+
+    /// The workspace `app` that requires `name` from `url` at `main`.
+    fn workspace(&self, name: &str, url: &str) -> PathBuf {
+        let ws = self.root.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("lakefile.toml"),
+            format!(
+                "name = \"app\"\n\n[[require]]\nname = \"{name}\"\ngit = \"{url}\"\nrev = \"main\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(ws.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+        ws
+    }
+
+    fn zan(&self, ws: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new(BIN);
+        command
+            .args(args)
+            .current_dir(ws)
+            .env_remove("ZAN_JSON")
+            .env_remove("ZAN_COLOR")
+            .env_remove("ZAN_OFFLINE")
+            .env_remove("ZAN_TOOLCHAIN")
+            .env_remove("ELAN_TOOLCHAIN")
+            .env_remove("MATHLIB_CACHE_DIR")
+            .env_remove("LAKE_SANDBOX")
+            .env_remove("LAKE_INADVISABLY_NO_SANDBOX")
+            .env("NO_COLOR", "1")
+            .env("ZAN_CACHE_DIR", self.root.join("cache"))
+            .env("ZAN_CONFIG_DIR", self.root.join("config"))
+            .env("ZAN_HOME", self.root.join("zan-home"))
+            .env("ELAN_HOME", self.root.join("elan"))
+            .env("RESERVOIR_API_URL", "http://127.0.0.1:9/api/v1")
+            .env(
+                "LAKE_PKG_URL_MAP",
+                serde_json::to_string(&self.urls).unwrap(),
+            );
+        self.env(&mut command);
+        command.output().unwrap()
+    }
+
+    /// Run zan, which must succeed, and give its stderr.
+    fn ok(&self, ws: &Path, args: &[&str]) -> String {
+        let out = self.zan(ws, args);
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "zan {args:?}: {text}");
+        text
+    }
+
+    /// Add a commit to the branch `main` of the repository `name`, and
+    /// give it.
+    fn advance(&self, name: &str, text: &str) -> String {
+        let dir = self.up(name);
+        fs::write(dir.join("README"), text).unwrap();
+        self.git(&dir, &["add", "-A"]);
+        self.git(&dir, &["commit", "-q", "-m", text]);
+        self.git(&dir, &["rev-parse", "HEAD"])
+    }
+
+    /// The `HEAD` of the clone of `name` in `ws`.
+    fn head(&self, ws: &Path, name: &str) -> String {
+        self.git(&clone(ws, name), &["rev-parse", "HEAD"])
+    }
+}
+
+fn clone(ws: &Path, name: &str) -> PathBuf {
+    ws.join(".lake").join("packages").join(name)
+}
+
+/// The pin of `name` in the manifest of `ws`.
+fn pin(ws: &Path, name: &str) -> String {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(ws.join("lake-manifest.json")).unwrap()).unwrap();
+    manifest["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == name)
+        .and_then(|e| e["rev"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+/// Set the pin of `name` in the manifest of `ws`, as a `git pull` of the
+/// workspace does when another person ran `zan update`.
+fn set_pin(ws: &Path, name: &str, rev: &str) {
+    let path = ws.join("lake-manifest.json");
+    let old = pin(ws, name);
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.replace(&old, rev)).unwrap();
+}
+
+/// The last line of `text`.
+fn last(text: &str) -> &str {
+    text.lines().last().unwrap_or_default()
+}
+
+/// The `file://` URL of a local path, also on Windows.
+fn file_url(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if text.starts_with('/') {
+        format!("file://{text}")
+    } else {
+        format!("file:///{text}")
+    }
+}
+
+fn git_works() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// A workspace that requires `a`, after `zan update`.
+fn updated() -> (Repos, PathBuf) {
+    let mut r = Repos::new();
+    let a = r.repo("a");
+    let ws = r.workspace("a", &a);
+    r.ok(&ws, &["update"]);
+    (r, ws)
+}
+
+#[test]
+fn sync_checks_out_a_new_pin_after_a_pull() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let new = r.advance("a", "second\n");
+    set_pin(&ws, "a", &new);
+    let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+    let text = r.ok(&ws, &["sync", "--no-toolchain"]);
+    assert_eq!(r.head(&ws, "a"), new, "{text}");
+    assert_eq!(
+        last(&text),
+        "Synced 1 package with lake-manifest.json: checked out 1 package",
+        "{text}"
+    );
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
+    let text = r.ok(&ws, &["sync", "--no-toolchain"]);
+    assert_eq!(
+        last(&text),
+        "Synced 1 package with lake-manifest.json: it was in place already",
+        "{text}"
+    );
+}
+
+#[test]
+fn sync_after_a_kill_before_the_write_goes_back_to_the_manifest() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let old = pin(&ws, "a");
+    let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+    // `zan update` checks out the new pin, and a kill stops it before it
+    // writes the manifest.
+    let new = r.advance("a", "second\n");
+    r.ok(&ws, &["update"]);
+    assert_eq!(r.head(&ws, "a"), new);
+    fs::write(ws.join("lake-manifest.json"), &manifest).unwrap();
+    // Then the branch moves upstream. The manifest pins a commit, so sync
+    // does not follow the branch.
+    r.advance("a", "third\n");
+    let text = r.ok(&ws, &["sync", "--no-toolchain"]);
+    assert_eq!(r.head(&ws, "a"), old, "{text}");
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
+    assert!(!text.contains("Z0311"), "{text}");
+    assert!(!ws.join(".lake/zan/kept").exists());
+}
+
+#[test]
+fn sync_writes_the_manifest_for_a_new_require_and_checks_it_out() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let a = r.repo("a");
+    let ws = r.workspace("a", &a);
+    let text = r.ok(&ws, &["sync", "--no-toolchain"]);
+    let head = r.git(&r.up("a"), &["rev-parse", "HEAD"]);
+    assert_eq!(pin(&ws, "a"), head, "{text}");
+    assert_eq!(r.head(&ws, "a"), head, "{text}");
+    assert_eq!(
+        last(&text),
+        "Synced 1 package with lake-manifest.json: wrote lake-manifest.json, checked out 1 package",
+        "{text}"
+    );
+}
+
+#[test]
+fn a_changed_file_stays_in_place() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let old = pin(&ws, "a");
+    let new = r.advance("a", "second\n");
+    set_pin(&ws, "a", &new);
+    fs::write(clone(&ws, "a").join("README"), "mine\n").unwrap();
+    let text = r.ok(&ws, &["sync", "--no-toolchain"]);
+    assert_eq!(r.head(&ws, "a"), old, "{text}");
+    assert_eq!(
+        fs::read_to_string(clone(&ws, "a").join("README")).unwrap(),
+        "mine\n"
+    );
+    assert!(text.contains("Z0311"), "{text}");
+    assert_eq!(
+        last(&text),
+        "Synced 0 of 1 package with lake-manifest.json. zan left a as it is, with changes that lake-manifest.json does not have",
+        "{text}"
+    );
+    assert!(!ws.join(".lake/zan/kept").exists());
+}
+
+#[test]
+fn a_local_commit_stays_in_place() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let new = r.advance("a", "second\n");
+    set_pin(&ws, "a", &new);
+    let dir = clone(&ws, "a");
+    fs::write(dir.join("README"), "mine\n").unwrap();
+    r.git(&dir, &["commit", "-q", "-a", "-m", "mine"]);
+    let mine = r.head(&ws, "a");
+    let text = r.ok(&ws, &["sync", "--no-toolchain"]);
+    assert_eq!(r.head(&ws, "a"), mine, "{text}");
+    assert!(text.contains("Z0311"), "{text}");
+    assert!(last(&text).contains("zan left a as it is"), "{text}");
+    assert!(!ws.join(".lake/zan/kept").exists());
+}
+
+#[test]
+fn locked_with_a_difference_fails_before_the_network() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let a = r.repo("a");
+    let ws = r.workspace("a", &a);
+    let out = r.zan(&ws, &["sync", "--locked", "--no-toolchain"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("Z0308"), "{text}");
+    assert!(
+        text.contains("--locked does not allow zan sync to change it"),
+        "{text}"
+    );
+    assert!(text.contains("Run `zan sync` without --locked"), "{text}");
+    assert!(!ws.join("lake-manifest.json").exists());
+    assert!(!ws.join(".lake/packages").exists());
+    assert!(!r.root.join("cache/git-v1").exists());
+}
+
+#[test]
+fn offline_sync_needs_the_pins_in_the_store() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let old = pin(&ws, "a");
+    let new = r.advance("a", "second\n");
+    set_pin(&ws, "a", &new);
+    let out = r.zan(&ws, &["sync", "--offline", "--no-toolchain"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("Z0101"), "{text}");
+    assert!(
+        text.contains("the Git store does not have the pin of a"),
+        "{text}"
+    );
+    assert_eq!(r.head(&ws, "a"), old);
+    // The store has the old pin, so an offline sync goes back to it.
+    set_pin(&ws, "a", &old);
+    r.ok(&ws, &["sync", "--no-toolchain"]);
+    set_pin(&ws, "a", &new);
+    r.ok(&ws, &["sync", "--no-toolchain"]);
+    set_pin(&ws, "a", &old);
+    let text = r.ok(&ws, &["sync", "--offline", "--no-toolchain"]);
+    assert_eq!(r.head(&ws, "a"), old, "{text}");
+}
+
+#[test]
+fn check_passes_when_the_machine_has_all() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let text = r.ok(&ws, &["sync", "--offline", "--check", "--no-toolchain"]);
+    assert_eq!(
+        last(&text),
+        "This machine has what zan sync --offline needs: 1 pinned commit",
+        "{text}"
+    );
+    assert!(
+        text.contains("zan did not check the build of app and a"),
+        "{text}"
+    );
+}
+
+#[test]
+fn check_names_each_missing_part_and_writes_nothing() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    // The toolchain is not installed.
+    let out = r.zan(&ws, &["sync", "--offline", "--check"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("Z0101") && text.contains(&format!("the toolchain {V38} is not installed")),
+        "{text}"
+    );
+    // The clone has its pin, so the check needs no store.
+    fs::remove_dir_all(r.root.join("cache")).unwrap();
+    r.ok(&ws, &["sync", "--offline", "--check", "--no-toolchain"]);
+    assert!(!r.root.join("cache").exists());
+    // A new pin is neither in the clone nor in the store.
+    let new = r.advance("a", "second\n");
+    set_pin(&ws, "a", &new);
+    let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+    let out = r.zan(&ws, &["sync", "--offline", "--check", "--no-toolchain"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(&format!(
+            "the Git store and the clones do not have a at {new}"
+        )),
+        "{text}"
+    );
+    assert_eq!(
+        last(&text),
+        "zan sync --offline cannot finish: 1 part is missing on this machine",
+        "{text}"
+    );
+    assert!(!r.root.join("cache").exists());
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
+    assert_ne!(r.head(&ws, "a"), new);
+}
+
+#[test]
+fn check_needs_no_new_pins() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let a = r.repo("a");
+    let ws = r.workspace("a", &a);
+    let out = r.zan(&ws, &["sync", "--check", "--no-toolchain"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("needs new pins") && text.contains("Z0308"),
+        "{text}"
+    );
+    assert!(!ws.join("lake-manifest.json").exists());
+    assert!(!ws.join(".lake").exists());
+}
+
+#[test]
+fn mathlib_with_no_toolchain_gets_no_cache() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let url = r.repo("mathlib");
+    let ws = r.workspace("mathlib", &url);
+    let text = r.ok(&ws, &["sync", "--no-toolchain"]);
+    assert!(
+        text.contains("zan did not get the Mathlib cache: the toolchain is not installed"),
+        "{text}"
+    );
+    let text = r.ok(&ws, &["sync", "--no-toolchain", "--no-artifacts"]);
+    assert!(!text.contains("Mathlib cache"), "{text}");
+}

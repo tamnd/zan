@@ -64,7 +64,7 @@ impl Backend {
 
 /// The manifest has a package with the name `mathlib`, or the project is
 /// Mathlib.
-fn depends_on_mathlib(root: &Path) -> bool {
+pub(crate) fn depends_on_mathlib(root: &Path) -> bool {
     if root.join("Mathlib.lean").is_file() {
         return true;
     }
@@ -241,7 +241,7 @@ impl Toolchain<'_, '_> {
 }
 
 /// The path of `leantar` in the toolchain directory `dir`.
-fn leantar_in(dir: &Path) -> PathBuf {
+pub(crate) fn leantar_in(dir: &Path) -> PathBuf {
     dir.join("bin")
         .join(format!("leantar{}", std::env::consts::EXE_SUFFIX))
 }
