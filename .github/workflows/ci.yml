@@ -114,6 +114,39 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked --target x86_64-unknown-linux-musl
 
+  size:
+    name: Binary size
+    # The release build of x86_64 Linux, as the release workflow makes it,
+    # must stay below 25 MB (exit criterion 1.11 of v0.1.0).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      LIMIT: 25000000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add "${TARGET}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked --target "${TARGET}" -p zan
+      - name: Check the size
+        run: |
+          bin="target/${TARGET}/release/zan"
+          file "${bin}"
+          if ! file "${bin}" | grep -q ', stripped'; then
+            echo "::error::${bin} is not stripped"
+            exit 1
+          fi
+          size="$(wc -c < "${bin}")"
+          echo "zan is ${size} bytes, and the limit is ${LIMIT} bytes." | tee -a "${GITHUB_STEP_SUMMARY}"
+          if [ "${size}" -gt "${LIMIT}" ]; then
+            echo "::error::zan is ${size} bytes, more than the limit of ${LIMIT} bytes"
+            exit 1
+          fi
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
@@ -173,7 +206,7 @@ jobs:
   ci-success:
     name: CI success
     if: always()
-    needs: [fmt, clippy, test, installer, musl, msrv, deny, typos, zizmor]
+    needs: [fmt, clippy, test, installer, musl, size, msrv, deny, typos, zizmor]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

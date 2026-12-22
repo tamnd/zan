@@ -108,6 +108,88 @@ fn purge_removes_data_and_keeps_elan() {
     assert!(install.path(".elan/toolchains").is_dir());
 }
 
+/// The paths below `dir`, with the bytes of each file.
+fn files(dir: &std::path::Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut list = Vec::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                todo.push(path.clone());
+                list.push((path, None));
+            } else {
+                let data = fs::read(&path).ok();
+                list.push((path, data));
+            }
+        }
+    }
+    list.sort();
+    list
+}
+
+#[test]
+fn purge_leaves_no_file_of_zan() {
+    let mut install = Install::new("0.1.0");
+    let root = install.root.path().to_owned();
+    fs::write(install.path(".bashrc"), "alias ll='ls -l'\n").unwrap();
+    // The base directories are there, as in most homes. zan keeps them.
+    fs::create_dir_all(install.path(".cache")).unwrap();
+    fs::create_dir_all(install.path(".config/fish")).unwrap();
+    fs::create_dir_all(install.path(".elan/toolchains")).unwrap();
+    fs::write(install.path(".elan/settings.toml"), "elan\n").unwrap();
+    fs::create_dir_all(install.path("other/tc/bin")).unwrap();
+    fs::write(install.path("other/tc/bin/lean"), "lean").unwrap();
+    // The install directory, `$ZAN_HOME` and the receipt are there already.
+    let mut before = files(&root);
+    before.retain(|(path, _)| !path.starts_with(&install.bin) && !path.starts_with(&install.home));
+
+    // What the installer adds: a new `~/.profile`, a line in `.bashrc`, and
+    // the fish file with its `conf.d` directory.
+    let line = "export PATH=\"/x:$PATH\" # zan";
+    for name in [".profile", ".bashrc"] {
+        let file = install.path(name);
+        let mut text = fs::read_to_string(&file).unwrap_or_default();
+        text.push_str(line);
+        text.push('\n');
+        fs::write(&file, text).unwrap();
+        install.add_edit(PathEdit::Line {
+            file,
+            line: line.into(),
+        });
+    }
+    let fish = install.path(".config/fish/conf.d/zan.fish");
+    fs::create_dir_all(fish.parent().unwrap()).unwrap();
+    fs::write(&fish, "fish_add_path /x\n").unwrap();
+    install.add_edit(PathEdit::File(fish));
+    // What zan adds: a store with a hard link, a link to a toolchain outside
+    // the store, and settings.
+    let store = install.path(".cache/zan");
+    fs::create_dir_all(store.join("objects")).unwrap();
+    fs::create_dir_all(store.join("toolchains")).unwrap();
+    fs::write(store.join("objects/a"), [7; 100]).unwrap();
+    fs::hard_link(store.join("objects/a"), store.join("toolchains/a")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(install.path("other/tc"), store.join("toolchains/linked")).unwrap();
+    fs::create_dir_all(install.path(".config/zan")).unwrap();
+    fs::write(install.path(".config/zan/zan.toml"), "x = 1\n").unwrap();
+
+    let purge = [
+        install.path(".cache/zan"),
+        install.path(".config/zan"),
+        install.home.clone(),
+    ];
+    let plan = plan_uninstall(&install.home, &install.exe(), &purge, lookup(&install)).unwrap();
+    // The two names of the object count once.
+    if cfg!(unix) {
+        let target = u64::try_from(install.path("other/tc").as_os_str().len()).unwrap();
+        assert_eq!(plan.purge[0].1, 100 + target);
+    }
+    uninstall(&plan).unwrap();
+    assert_eq!(files(&root), before);
+}
+
 #[test]
 fn refuses_unsafe_purges() {
     let install = setup();

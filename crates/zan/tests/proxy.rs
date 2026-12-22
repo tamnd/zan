@@ -465,6 +465,122 @@ fn lake_uses_the_cache_of_zan_and_no_elan() {
     assert_eq!(out.status.signal(), Some(15), "{:?}", out.status);
 }
 
+/// A Lake that finds its cache as `Lake/Config/Env.lean` does, and writes
+/// an artifact there. `LAKE_CACHE_DIR` comes first, and an empty value turns
+/// the cache off. Then, under elan, the cache is in the toolchain directory.
+/// Then it is in `~/.cache/lake`. If `$NEXT` is not the toolchain of the
+/// project, it writes `$NEXT` to `lean-toolchain` and stops with exit code
+/// 4, as `lake update` does.
+const CACHE_LAKE: &str = r#"
+if [ -n "${LAKE_CACHE_DIR+set}" ]; then
+  cache="$LAKE_CACHE_DIR"
+elif [ -n "${ELAN_HOME+set}" ] && [ -n "${ELAN-elan}" ] && [ -n "$ELAN_TOOLCHAIN" ]; then
+  dir="$(printf '%s' "$ELAN_TOOLCHAIN" | sed 's|/|--|g; s|:|---|g')"
+  cache="$ELAN_HOME/toolchains/$dir/lake/cache"
+else
+  cache="${XDG_CACHE_HOME:-$HOME/.cache}/lake"
+fi
+if [ -n "$cache" ]; then
+  mkdir -p "$cache/artifacts"
+  echo "$ELAN_TOOLCHAIN" > "$cache/artifacts/$(printf '%s' "$ELAN_TOOLCHAIN" | cksum | cut -d ' ' -f 1).olean"
+fi
+if [ -n "$NEXT" ] && [ "$(cat lean-toolchain)" != "$NEXT" ]; then
+  echo "$NEXT" > lean-toolchain
+  exit 4
+fi
+"#;
+
+/// The `lake/cache` directories below `dir`.
+fn lake_caches(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() && !path.is_symlink() {
+            if path.ends_with("lake/cache") {
+                found.push(path.clone());
+            }
+            found.extend(lake_caches(&path));
+        }
+    }
+    found
+}
+
+#[test]
+fn lake_makes_no_cache_in_a_toolchain() {
+    let home = Home::new();
+    // A toolchain of zan, and a toolchain of elan with the same Lake.
+    home.program("v4.37.1", "lake", CACHE_LAKE);
+    let elan_dir = home.dir("elan/toolchains/leanprover--lean4---v4.36.0/bin");
+    for (program, body) in [("lean", ""), ("lake", CACHE_LAKE)] {
+        let path = elan_dir.join(program);
+        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    let toolchains = [
+        home.root.join("cache/toolchains-v1"),
+        home.root.join("elan/toolchains"),
+    ];
+
+    // Without zan, as elan runs it, the fake Lake makes a cache in the
+    // toolchain of elan.
+    let project = home.dir("p");
+    let out = home
+        .command(&elan_dir.join("lake"), &project, &[])
+        .env("ELAN_TOOLCHAIN", "leanprover/lean4:v4.36.0")
+        .output()
+        .unwrap();
+    ok(&out);
+    let cache = home
+        .root
+        .join("elan/toolchains/leanprover--lean4---v4.36.0/lake/cache");
+    assert_eq!(lake_caches(&toolchains[1]), std::slice::from_ref(&cache));
+    fs::remove_dir_all(cache.parent().unwrap()).unwrap();
+
+    // Through zan, Lake of elan changes the toolchain to the one of zan, and
+    // zan runs it again. Both runs use the cache of zan.
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    let out = home
+        .command(&lake, &project, &[bin])
+        .arg("update")
+        .env("NEXT", "v4.37.1")
+        .output()
+        .unwrap();
+    ok(&out);
+    assert!(text(&out.stderr).contains("so zan runs Lake again"));
+    for dir in &toolchains {
+        assert_eq!(lake_caches(dir), Vec::<PathBuf>::new());
+    }
+    assert!(!home.root.join("home/.cache/lake").exists());
+    let artifacts = fs::read_dir(home.root.join("cache/lake-v1/artifacts"))
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        artifacts,
+        ["leanprover/lean4:v4.36.0\n", "leanprover/lean4:v4.37.1\n"]
+            .map(str::to_owned)
+            .into()
+    );
+
+    // An empty `LAKE_CACHE_DIR` turns the cache off, so no cache is made.
+    fs::remove_dir_all(home.root.join("cache/lake-v1")).unwrap();
+    let out = home
+        .command(&lake, &project, &[bin])
+        .arg("build")
+        .env("LAKE_CACHE_DIR", "")
+        .output()
+        .unwrap();
+    ok(&out);
+    assert_eq!(lake_caches(&home.root), Vec::<PathBuf>::new());
+    assert!(!home.root.join("cache/lake-v1").exists());
+    assert!(!home.root.join("home/.cache/lake").exists());
+}
+
 #[test]
 fn lake_runs_again_when_it_changes_the_toolchain() {
     let home = Home::new();
