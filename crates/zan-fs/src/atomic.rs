@@ -285,17 +285,37 @@ fn write_back(file: &File) {
 /// write some data, and only an `fsync` of the file reported the error.
 /// Other platforms have no `syncfs`, so the result is `false`.
 pub fn syncfs_reports_errors() -> bool {
+    linux_at_least((5, 8))
+}
+
+/// Whether an `fsync` reports a failed write-back of the file that happened
+/// before the file was opened, if no other descriptor saw the error. Linux
+/// does so from 4.17. A `syncfs` does not mark the error as seen, so an
+/// `fsync` of each file after a [`sync_filesystem`] finds the errors that
+/// `syncfs` before 5.8 does not report. The result is `false` off Linux.
+pub fn fsync_reports_earlier_errors() -> bool {
+    linux_at_least((4, 17))
+}
+
+/// Whether this is Linux, at least version `min`.
+fn linux_at_least(min: (u32, u32)) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::sync::OnceLock;
-        static REPORTS: OnceLock<bool> = OnceLock::new();
-        *REPORTS.get_or_init(|| {
-            let uname = rustix::system::uname();
-            kernel_at_least(&uname.release().to_string_lossy(), (5, 8))
-        })
+        static RELEASE: OnceLock<String> = OnceLock::new();
+        let release = RELEASE.get_or_init(|| {
+            rustix::system::uname()
+                .release()
+                .to_string_lossy()
+                .into_owned()
+        });
+        kernel_at_least(release, min)
     }
     #[cfg(not(target_os = "linux"))]
-    false
+    {
+        let _ = min;
+        false
+    }
 }
 
 /// Whether a Linux release such as `6.8.0-1017-azure` is at least `min`.
@@ -362,5 +382,9 @@ mod tests {
         assert!(!kernel_at_least("4.18.0-553.el8_10.x86_64", (5, 8)));
         assert!(!kernel_at_least("", (5, 8)));
         assert!(!kernel_at_least("six", (5, 8)));
+        assert!(kernel_at_least("4.18.0-553.el8_10.x86_64", (4, 17)));
+        assert!(kernel_at_least("5.4.0-200-generic", (4, 17)));
+        assert!(!kernel_at_least("4.15.0-213-generic", (4, 17)));
+        assert!(!kernel_at_least("3.10.0-1160.el7.x86_64", (4, 17)));
     }
 }
