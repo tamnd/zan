@@ -1,0 +1,146 @@
+{
+ "args": [],
+ "env": {},
+ "lake": "4.32.0",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.32.0/reservoir/c": {
+   "commits": {
+    "6f40e76821586771b8e1e427ca129e45424c2dc1": {
+     ".gitignore": ".lake\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.32.0\n"
+    },
+    "a04090a5b3c43f8c46192d49a37a332deae56bd5": {
+     ".gitignore": ".lake\n",
+     "NOTES": "c2\nc3\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.32.0\n"
+    },
+    "fec3c873aa1a3f75620cd0ba1ee623f6b0b703f3": {
+     ".gitignore": ".lake\n",
+     "NOTES": "c2\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.32.0\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/dev",
+     "oid": "fec3c873aa1a3f75620cd0ba1ee623f6b0b703f3",
+     "peeled": null
+    },
+    {
+     "name": "refs/heads/master",
+     "oid": "a04090a5b3c43f8c46192d49a37a332deae56bd5",
+     "peeled": null
+    },
+    {
+     "name": "refs/tags/v1",
+     "oid": "6f40e76821586771b8e1e427ca129e45424c2dc1",
+     "peeled": null
+    },
+    {
+     "name": "refs/tags/v2",
+     "oid": "fec3c873aa1a3f75620cd0ba1ee623f6b0b703f3",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": {
+  "o/c": {
+   "data": {
+    "fullName": "o/c",
+    "name": "c",
+    "sources": [
+     {
+      "defaultBranch": "dev",
+      "gitUrl": "file:///root/zan-resolver/g/v4.32.0/reservoir/c",
+      "host": "github",
+      "repoUrl": "https://github.com/o/c",
+      "type": "git"
+     }
+    ]
+   }
+  },
+  "o/c/versions": {
+   "data": [
+    {
+     "revision": "fec3c873aa1a3f75620cd0ba1ee623f6b0b703f3",
+     "tag": "v2",
+     "version": "2.0.0"
+    },
+    {
+     "revision": "6f40e76821586771b8e1e427ca129e45424c2dc1",
+     "tag": "v1",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "o/d": {
+   "data": {
+    "fullName": "o/d",
+    "name": "d",
+    "sources": [
+     {
+      "defaultBranch": "dev",
+      "gitUrl": "file:///root/zan-resolver/g/v4.32.0/reservoir/c",
+      "host": "github",
+      "repoUrl": "https://github.com/o/c",
+      "type": "git"
+     }
+    ]
+   }
+  },
+  "o/d/versions": {
+   "data": [
+    {
+     "revision": "fec3c873aa1a3f75620cd0ba1ee623f6b0b703f3",
+     "tag": "v2",
+     "version": "2.0.0"
+    },
+    {
+     "revision": "6f40e76821586771b8e1e427ca129e45424c2dc1",
+     "tag": "v1",
+     "version": "1.0.0"
+    }
+   ]
+  },
+  "o/e": {
+   "data": {
+    "fullName": "o/e",
+    "name": "e-dir",
+    "sources": [
+     {
+      "defaultBranch": "dev",
+      "gitUrl": "file:///root/zan-resolver/g/v4.32.0/reservoir/c",
+      "host": "github",
+      "repoUrl": "https://github.com/o/c",
+      "type": "git"
+     }
+    ]
+   }
+  }
+ },
+ "result": {
+  "clones": {
+   "c": "fec3c873aa1a3f75620cd0ba1ee623f6b0b703f3",
+   "d": "6f40e76821586771b8e1e427ca129e45424c2dc1",
+   "e-dir": "6f40e76821586771b8e1e427ca129e45424c2dc1"
+  },
+  "exit": 0,
+  "manifest": "{\"version\": \"1.2.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"url\": \"file:///root/zan-resolver/g/v4.32.0/reservoir/c\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"o\",\n   \"rev\": \"6f40e76821586771b8e1e427ca129e45424c2dc1\",\n   \"name\": \"e\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": \"v1\",\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"},\n  {\"url\": \"file:///root/zan-resolver/g/v4.32.0/reservoir/c\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"o\",\n   \"rev\": \"6f40e76821586771b8e1e427ca129e45424c2dc1\",\n   \"name\": \"d\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": \"6f40e76821586771b8e1e427ca129e45424c2dc1\",\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"},\n  {\"url\": \"file:///root/zan-resolver/g/v4.32.0/reservoir/c\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"o\",\n   \"rev\": \"fec3c873aa1a3f75620cd0ba1ee623f6b0b703f3\",\n   \"name\": \"c\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": \"dev\",\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"root\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+  "stderr": "info: root: no previous manifest, creating one from scratch\ninfo: o/e: cloning file:///root/zan-resolver/g/v4.32.0/reservoir/c\ninfo: o/e: checking out revision '6f40e76821586771b8e1e427ca129e45424c2dc1'\ninfo: o/d: using version `1.0.0` at revision `6f40e76821586771b8e1e427ca129e45424c2dc1`\ninfo: o/d: cloning file:///root/zan-resolver/g/v4.32.0/reservoir/c\ninfo: o/d: checking out revision '6f40e76821586771b8e1e427ca129e45424c2dc1'\ninfo: o/c: cloning file:///root/zan-resolver/g/v4.32.0/reservoir/c\ninfo: o/c: checking out revision 'fec3c873aa1a3f75620cd0ba1ee623f6b0b703f3'\ninfo: toolchain not updated; already up-to-date\nwarning: e: ignoring missing manifest:\n  /root/zan-resolver/g/v4.32.0/reservoir/root/.lake/packages/e-dir/lake-manifest.json\nwarning: d: ignoring missing manifest:\n  /root/zan-resolver/g/v4.32.0/reservoir/root/.lake/packages/d/lake-manifest.json\nwarning: c: ignoring missing manifest:\n  /root/zan-resolver/g/v4.32.0/reservoir/root/.lake/packages/c/lake-manifest.json\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.32.0\n"
+ },
+ "root": {
+  "clones": {},
+  "files": {
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"c\"\nscope = \"o\"\n\n[[require]]\nname = \"d\"\nscope = \"o\"\nversion = \"^1.0\"\n\n[[require]]\nname = \"e\"\nscope = \"o\"\nrev = \"v1\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.32.0\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.32.0/reservoir"
+}

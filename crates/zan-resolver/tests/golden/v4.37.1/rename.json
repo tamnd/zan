@@ -1,0 +1,61 @@
+{
+ "args": [],
+ "env": {},
+ "lake": "4.37.1",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.37.1/rename/bar": {
+   "commits": {
+    "ca748aa38eda3602ba49b13ba1af109bf4ffb9d3": {
+     ".gitignore": ".lake\n",
+     "lakefile.toml": "name = \"bar\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.37.1\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "ca748aa38eda3602ba49b13ba1af109bf4ffb9d3",
+     "peeled": null
+    }
+   ]
+  },
+  "file:///root/zan-resolver/g/v4.37.1/rename/dash": {
+   "commits": {
+    "053f3e548f94200b04797737beebf0391ac77977": {
+     ".gitignore": ".lake\n",
+     "lakefile.toml": "name = \"my-pkg\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.37.1\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "053f3e548f94200b04797737beebf0391ac77977",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": null,
+ "result": {
+  "clones": {
+   "foo": "ca748aa38eda3602ba49b13ba1af109bf4ffb9d3",
+   "my-pkg": "053f3e548f94200b04797737beebf0391ac77977"
+  },
+  "exit": 0,
+  "manifest": "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"url\": \"file:///root/zan-resolver/g/v4.37.1/rename/dash\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"053f3e548f94200b04797737beebf0391ac77977\",\n   \"name\": \"\u00abmy-pkg\u00bb\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"},\n  {\"url\": \"file:///root/zan-resolver/g/v4.37.1/rename/bar\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"ca748aa38eda3602ba49b13ba1af109bf4ffb9d3\",\n   \"name\": \"foo\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"root\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+  "stderr": "info: root: no previous manifest, creating one from scratch\ninfo: my-pkg: materializing new dependency\ninfo: my-pkg: fetching revision 'master' from file:///root/zan-resolver/g/v4.37.1/rename/dash\ninfo: my-pkg: checking out revision '053f3e548f94200b04797737beebf0391ac77977'\ninfo: foo: materializing new dependency\ninfo: foo: fetching revision 'master' from file:///root/zan-resolver/g/v4.37.1/rename/bar\ninfo: foo: checking out revision 'ca748aa38eda3602ba49b13ba1af109bf4ffb9d3'\ninfo: toolchain not updated; already up-to-date\nwarning: my-pkg: ignoring missing manifest:\n  /root/zan-resolver/g/v4.37.1/rename/root/.lake/packages/my-pkg/lake-manifest.json\nwarning: foo: ignoring missing manifest:\n  /root/zan-resolver/g/v4.37.1/rename/root/.lake/packages/foo/lake-manifest.json\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.37.1\n"
+ },
+ "root": {
+  "clones": {},
+  "files": {
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"foo\"\ngit = \"file:///root/zan-resolver/g/v4.37.1/rename/bar\"\n\n[[require]]\nname = \"my-pkg\"\ngit = \"file:///root/zan-resolver/g/v4.37.1/rename/dash\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.37.1\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.37.1/rename"
+}

@@ -1,0 +1,74 @@
+{
+ "args": [
+  "c"
+ ],
+ "env": {},
+ "lake": "4.38.0-rc2",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.38.0-rc2/inherited/a": {
+   "commits": {
+    "d3f9a97331c8bc4c0b56e98b253d97238d9fbd73": {
+     ".gitignore": ".lake\n",
+     "lake-manifest.json": "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"url\": \"file:///root/zan-resolver/g/v4.38.0-rc2/inherited/c\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"4d760cf9aa08f6d8d9300e7958f7804c1f2fb372\",\n   \"name\": \"c\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"a\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+     "lakefile.toml": "name = \"a\"\n\n[[require]]\nname = \"c\"\ngit = \"file:///root/zan-resolver/g/v4.38.0-rc2/inherited/c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "d3f9a97331c8bc4c0b56e98b253d97238d9fbd73",
+     "peeled": null
+    }
+   ]
+  },
+  "file:///root/zan-resolver/g/v4.38.0-rc2/inherited/c": {
+   "commits": {
+    "4d760cf9aa08f6d8d9300e7958f7804c1f2fb372": {
+     ".gitignore": ".lake\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+    },
+    "ad6800c8cff98695f87e6e937c26ab3062a6666c": {
+     ".gitignore": ".lake\n",
+     "NOTES": "c2\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "ad6800c8cff98695f87e6e937c26ab3062a6666c",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": null,
+ "result": {
+  "clones": {
+   "a": "d3f9a97331c8bc4c0b56e98b253d97238d9fbd73",
+   "c": "4d760cf9aa08f6d8d9300e7958f7804c1f2fb372"
+  },
+  "exit": 0,
+  "manifest": "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"url\": \"file:///root/zan-resolver/g/v4.38.0-rc2/inherited/a\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"d3f9a97331c8bc4c0b56e98b253d97238d9fbd73\",\n   \"name\": \"a\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"},\n  {\"url\": \"file:///root/zan-resolver/g/v4.38.0-rc2/inherited/c\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"4d760cf9aa08f6d8d9300e7958f7804c1f2fb372\",\n   \"name\": \"c\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": true,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"root\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+  "stderr": "info: toolchain not updated; already up-to-date\nwarning: c: ignoring missing manifest:\n  /root/zan-resolver/g/v4.38.0-rc2/inherited/root/.lake/packages/c/lake-manifest.json\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+ },
+ "root": {
+  "clones": {
+   "a": "d3f9a97331c8bc4c0b56e98b253d97238d9fbd73",
+   "c": "4d760cf9aa08f6d8d9300e7958f7804c1f2fb372"
+  },
+  "files": {
+   "lake-manifest.json": "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"url\": \"file:///root/zan-resolver/g/v4.38.0-rc2/inherited/a\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"d3f9a97331c8bc4c0b56e98b253d97238d9fbd73\",\n   \"name\": \"a\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"},\n  {\"url\": \"file:///root/zan-resolver/g/v4.38.0-rc2/inherited/c\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"4d760cf9aa08f6d8d9300e7958f7804c1f2fb372\",\n   \"name\": \"c\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": true,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"root\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"a\"\ngit = \"file:///root/zan-resolver/g/v4.38.0-rc2/inherited/a\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.38.0-rc2/inherited"
+}
