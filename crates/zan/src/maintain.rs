@@ -8,9 +8,11 @@
 //! during the run.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
@@ -47,32 +49,25 @@ pub(crate) fn dir(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-/// `zan cache size`: the disk use of the store and of each bucket.
+/// `zan cache size`: the disk use of the store, of each bucket and of each
+/// project in the record of zan. The text shows the store before zan
+/// measures the projects, because a large project can take seconds.
 pub(crate) fn size(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
-    let usage = zan_store::disk_usage(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
-    if out.mode() == Mode::Json {
-        let buckets: Vec<Value> = usage
-            .buckets
+    let recorded = recorded_projects(&cx, out);
+    let paths: Vec<PathBuf> = recorded.iter().map(|p| p.path.clone()).collect();
+    let store = zan_store::store_usage(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
+    let sizes = |dirs: Vec<zan_store::DirUsage>| -> Vec<ProjectSize> {
+        recorded
             .iter()
-            .map(|b| {
-                json!({
-                    "name": b.name,
-                    "bytes": b.bytes,
-                    "shared": b.shared,
-                    "files": b.files,
-                    "dirs": b.dirs,
-                })
-            })
-            .collect();
-        out.event(
-            &Event::new("cache.size", out.elapsed_ms())
-                .field("path", usage.root.display().to_string())
-                .field("exists", usage.exists)
-                .field("bytes", usage.bytes)
-                .field("shared", usage.shared)
-                .field("buckets", buckets),
-        );
+            .zip(dirs)
+            .map(|(project, dir)| ProjectSize::new(&cx.dirs.cache, project, dir))
+            .collect()
+    };
+    let usage = &store.usage;
+    if out.mode() == Mode::Json {
+        let projects = sizes(store.measure(&paths, &|_| {}));
+        size_event(out, usage, &projects);
         return Ok(());
     }
     let rows: Vec<(String, String, u64)> = usage
@@ -99,9 +94,11 @@ pub(crate) fn size(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
     } else {
         format!("{} on disk", format::bytes(usage.bytes))
     };
+    let shown: Vec<String> = paths.iter().map(|path| show(&cx, path)).collect();
     let width = rows
         .iter()
         .map(|(label, _, _)| label.len() + 2)
+        .chain(shown.iter().map(|path| path.len() + 2))
         .chain([head.len()])
         .max()
         .unwrap_or(0);
@@ -119,7 +116,159 @@ pub(crate) fn size(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
             let _ = writeln!(stdout, "{label:width$}  {bytes:>9}");
         }
     }
+    let _ = stdout.flush();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let projects = sizes(measure_projects(out, &store, &paths));
+    let _ = writeln!(stdout, "Projects ({})", projects.len());
+    for (path, project) in shown.iter().zip(&projects) {
+        let path = format!("  {path}");
+        let _ = writeln!(stdout, "{path:width$}  {}", project.text());
+    }
     Ok(())
+}
+
+/// The `cache.size` event of `zan cache size --json`.
+fn size_event(out: &Output, usage: &zan_store::Usage, projects: &[ProjectSize]) {
+    let buckets: Vec<Value> = usage
+        .buckets
+        .iter()
+        .map(|b| {
+            json!({
+                "name": b.name,
+                "bytes": b.bytes,
+                "shared": b.shared,
+                "files": b.files,
+                "dirs": b.dirs,
+            })
+        })
+        .collect();
+    let projects: Vec<Value> = projects.iter().map(ProjectSize::json).collect();
+    out.event(
+        &Event::new("cache.size", out.elapsed_ms())
+            .field("path", usage.root.display().to_string())
+            .field("exists", usage.exists)
+            .field("bytes", usage.bytes)
+            .field("shared", usage.shared)
+            .field("buckets", buckets)
+            .field("projects", projects),
+    );
+}
+
+/// Measure the projects in text mode. On a terminal, a line on stderr
+/// shows how many projects are done, and goes away at the end.
+fn measure_projects(
+    out: &Output,
+    store: &zan_store::StoreUsage,
+    paths: &[PathBuf],
+) -> Vec<zan_store::DirUsage> {
+    let progress = out.progress;
+    let total = paths.len();
+    // Two threads can report out of order. The check and the write are in
+    // one lock, so the number on the line never goes back.
+    let drawn = Mutex::new(None::<usize>);
+    let draw = |done: usize| {
+        let mut drawn = drawn.lock().unwrap_or_else(PoisonError::into_inner);
+        if progress && drawn.is_none_or(|last| done > last) {
+            *drawn = Some(done);
+            let _ = write!(
+                io::stderr().lock(),
+                "\r\x1b[2KMeasuring the projects: {done} / {total}"
+            );
+        }
+    };
+    draw(0);
+    let dirs = store.measure(paths, &draw);
+    if progress {
+        let _ = write!(io::stderr().lock(), "\r\x1b[2K");
+    }
+    dirs
+}
+
+/// The projects in the record of zan. When zan cannot read the record,
+/// this warns and gives no projects.
+fn recorded_projects(cx: &Context, out: &Output) -> Vec<projects::Project> {
+    let Some(home) = &cx.home else {
+        return Vec::new();
+    };
+    let keep = GcRequest::days(zan_toolchain::KEEP_DAYS);
+    projects::load(home, keep, SystemTime::now()).unwrap_or_else(|e| {
+        let diagnostic = e.to_diagnostic();
+        out.warn(&format!(
+            "{} ({}), so zan shows no projects",
+            diagnostic.message(),
+            diagnostic.code().as_str()
+        ));
+        Vec::new()
+    })
+}
+
+/// The disk use of one project in the record, for `zan cache size`.
+#[derive(Debug)]
+struct ProjectSize {
+    /// The files of the project.
+    dir: zan_store::DirUsage,
+    /// The toolchain of the last use.
+    toolchain: String,
+    /// The Mathlib archives in the store that the list of the project
+    /// names.
+    archives: u64,
+    /// Their disk bytes.
+    archive_bytes: u64,
+}
+
+impl ProjectSize {
+    fn new(store: &Path, project: &projects::Project, dir: zan_store::DirUsage) -> Self {
+        let bucket = store.join(zan_store::MATHLIB);
+        let mut size = Self {
+            dir,
+            toolchain: project.toolchain.clone(),
+            archives: 0,
+            archive_bytes: 0,
+        };
+        for name in zan_cache_mathlib::archives::read(&project.path) {
+            if let Ok(meta) = fs::metadata(bucket.join(name)) {
+                size.archives += 1;
+                size.archive_bytes += zan_store::disk_bytes(&meta);
+            }
+        }
+        size
+    }
+
+    /// The line of the project, for example
+    /// `6.9 GiB own · 2.1 MiB shared · 5 Mathlib archives (412 MiB)`.
+    fn text(&self) -> String {
+        if !self.dir.exists {
+            return "directory missing".to_owned();
+        }
+        let mut text = format!(
+            "{} own · {} shared",
+            format::bytes(self.dir.own),
+            format::bytes(self.dir.shared)
+        );
+        if self.archives > 0 {
+            let _ = write!(
+                text,
+                " · {} ({})",
+                format::count(self.archives, "Mathlib archive", "Mathlib archives"),
+                format::bytes(self.archive_bytes)
+            );
+        }
+        text
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "path": self.dir.path.display().to_string(),
+            "exists": self.dir.exists,
+            "toolchain": self.toolchain,
+            "own_bytes": self.dir.own,
+            "shared_bytes": self.dir.shared,
+            "archives": self.archives,
+            "archive_bytes": self.archive_bytes,
+        })
+    }
 }
 
 /// The label of a bucket in `zan cache size`.

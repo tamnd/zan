@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use crate::{Error, Receipt, Version};
 
-/// The result of [`install_binary`].
+/// The proxies after a new binary replaced the old one in
+/// [`update`](crate::update). [`Update`](crate::Update) gives the same
+/// two lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Replaced {
     /// The proxies that now link to the new binary.

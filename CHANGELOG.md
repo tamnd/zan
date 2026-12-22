@@ -4,12 +4,21 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `zan cache size` shows each project in the record of zan, with the bytes that only the project uses ("own"), the bytes that it shares with the store through hard links ("shared"), and the size of the Mathlib archives that it uses. A project whose directory is missing shows as "directory missing". The JSON event `cache.size` has the new field `projects`, with `path`, `exists`, `toolchain`, `own_bytes`, `shared_bytes`, `archives` and `archive_bytes` for each project. To measure a project, zan reads all of its files, so a large project adds time to the command. zan shows the store first, and on a terminal a line shows how many projects it measured.
+- `zan doctor` warns with Z0517 when zan cannot read `$ZAN_HOME/projects.json`, because `zan gc` then removes nothing.
+
 ### Fixed
 
+- An update of the record of projects no longer loses the lines of `projects.journal` when an earlier update stopped after it renamed the journal to `projects.journal.fold`. Before, the next update renamed the new journal over the old file. Now it first reads both files, and renames the journal on the next update.
 - An error of the resolver no longer says its reason two times. Before, the headline ended with the reason, and a `cause:` line said it again. For example, with `LAKE_SANDBOX=1` the Z0318 error printed "LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile" two times. Now zan adds a `cause:` line only when the headline does not already end with it.
 
 ### For zan developers
 
+- `zan_store::store_usage` measures the store, and `StoreUsage::measure` then measures a list of directories against it. For each directory it gives the bytes that only the directory uses and the bytes of files that it shares with the store.
+- The test `an_old_git_is_a_clear_error` of `zan-git` no longer fails now and then with "Text file busy" on Linux. A child that another test thread started at the same moment could hold the write handle of the fake `git` script. Now a separate shell writes the script.
+- `cargo doc` with `-D warnings` no longer fails on links to private functions in the docs of `zan-self` and `zan-store`.
 - A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners for each Lean version that you give it. Start it with `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. A package with no tag for a version is skipped.
 
 ## 0.0.7 - 2026-12-23
