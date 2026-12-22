@@ -22,6 +22,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Fixed
 
+- zan repairs a damaged repository in its Git store. Before, a repository with no `config` file stopped each command that needed the package, with an internal error, until you removed the directory. This could happen when zan was killed and `zan cache clean` ran while its `git` was still at work.
 - An update of the record of projects no longer loses the lines of `projects.journal` when an earlier update stopped after it renamed the journal to `projects.journal.fold`. Before, the next update renamed the new journal over the old file. Now it first reads both files, and renames the journal on the next update.
 - An error of the resolver no longer says its reason two times. Before, the headline ended with the reason, and a `cause:` line said it again. For example, with `LAKE_SANDBOX=1` the Z0318 error printed "LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile" two times. Now zan adds a `cause:` line only when the headline does not already end with it.
 - Ctrl+C stops `zan cache get` again after zan ran Lake to clone the packages. zan ignores Ctrl+C while Lake runs, so that Lake gets it first, but it did not turn it back on after Lake stopped. So Ctrl+C had no effect on the download after it. When zan was started with Ctrl+C ignored, as with `nohup`, it stays ignored.

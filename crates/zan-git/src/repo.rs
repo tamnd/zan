@@ -110,8 +110,9 @@ impl GitStore {
     }
 
     /// The repository for `url`. It does not have to exist: the first
-    /// fetch makes it. If it exists and its `zan.url` is not the
-    /// normalized form of `url`, this is [`Error::UrlMismatch`].
+    /// fetch makes it, and makes a damaged one again. If it exists and
+    /// its `zan.url` is another URL than the normalized form of `url`,
+    /// this is [`Error::UrlMismatch`].
     pub fn open(&self, url: &RemoteUrl) -> Result<Repo<'_>, Error> {
         let id = url.id();
         let repo = Repo {
@@ -120,9 +121,7 @@ impl GitStore {
             url: url.clone(),
             id,
         };
-        if repo.path.exists() {
-            repo.check_url()?;
-        }
+        repo.check_url()?;
         Ok(repo)
     }
 }
@@ -504,37 +503,56 @@ impl Repo<'_> {
         self.store.lock_repo(self.id.as_str())
     }
 
-    fn check_url(&self) -> Result<(), Error> {
-        let stored = fs::read_to_string(self.path.join("config"))
-            .ok()
-            .and_then(|text| config::get(&config::parse(&text), "zan", "", "url"))
-            .unwrap_or_default();
-        if stored == self.url.normalized() {
-            Ok(())
-        } else {
-            Err(Error::UrlMismatch {
+    /// Checks that `zan.url` of the repository is the URL of this
+    /// repository. Gives `false` if there is no repository, or one with
+    /// no `zan.url`: that one is damaged.
+    fn check_url(&self) -> Result<bool, Error> {
+        let stored = match fs::read_to_string(self.path.join("config")) {
+            Ok(text) => config::get(&config::parse(&text), "zan", "", "url"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
+            Err(e) => return Err(Error::io("read", &self.path.join("config"))(e)),
+        };
+        match stored {
+            None => Ok(false),
+            Some(stored) if stored == self.url.normalized() => Ok(true),
+            Some(stored) => Err(Error::UrlMismatch {
                 path: self.path.clone(),
                 stored,
                 wanted: self.url.normalized().to_owned(),
-            })
+            }),
         }
     }
 
-    /// Makes the repository if it is missing, or checks its URL, and
-    /// removes what a stopped git left. The caller holds the lock.
+    /// Makes the repository if it is missing or damaged, and removes what
+    /// a stopped git left. The caller holds the lock.
+    ///
+    /// A git that outlives its zan can write into a repository that
+    /// `zan cache clean` just removed. It makes the directories again,
+    /// but not `config`. A power loss can leave `config` empty. The
+    /// packages do not use the store, so zan can remove such a repository.
     fn prepare(&self) -> Result<(), Error> {
         self.remove_old_staging()?;
-        if self.path.exists() {
-            self.check_url()?;
-            self.remove_leftovers()
-        } else {
-            self.create()
+        if self.check_url()? {
+            return self.remove_leftovers();
         }
+        if self.path.exists() {
+            let old = self.staging();
+            fs::rename(&self.path, &old).map_err(Error::io("rename", &self.path))?;
+            // The next call removes what stays.
+            let _ = fs::remove_dir_all(&old);
+        }
+        self.create()
+    }
+
+    /// A new name in `tmp/` for this repository.
+    fn staging(&self) -> PathBuf {
+        self.store.tmp.join(format!("git-{}-{}", self.id, unique()))
     }
 
     /// Makes the repository in `tmp/` and renames it into place.
     fn create(&self) -> Result<(), Error> {
-        let staging = self.store.tmp.join(format!("git-{}-{}", self.id, unique()));
+        let staging = self.staging();
         let result = write_bare(&staging, self.url.normalized())
             .and_then(|()| fs::rename(&staging, &self.path).map_err(Error::io("rename", &staging)));
         if result.is_err() {
