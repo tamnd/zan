@@ -148,10 +148,23 @@ fn mathlib(
         (dir, Some(store.tmp().to_path_buf()))
     };
 
-    let client = crate::net::client(global)?;
     let leantar = toolchain
         .join("bin")
         .join(format!("leantar{}", std::env::consts::EXE_SUFFIX));
+
+    let display = Display::new(out);
+    for warning in &warnings {
+        display.warning(warning);
+    }
+    let started = Instant::now();
+    // The record of the last `get` says if anything changed. If nothing
+    // did, zan needs no HTTP client and reads no file of the cache.
+    if let Some(summary) = zan_cache_mathlib::fresh(&project, options, &cache_dir, &leantar) {
+        report(out, &display, &summary, started.elapsed());
+        return Ok(());
+    }
+
+    let client = crate::net::client(global)?;
     let cx = MathlibContext {
         client: &client,
         cache_dir,
@@ -160,16 +173,20 @@ fn mathlib(
         settings,
     };
 
-    let display = Display::new(out);
-    for warning in warnings {
-        display.warning(&warning);
-    }
-    let started = Instant::now();
     let result = zan_cache_mathlib::get(&project, options, &cx, &|event| display.event(event));
     display.clear();
     let summary = result.map_err(|e| e.to_diagnostic())?;
+    report(out, &display, &summary, started.elapsed());
+    Ok(())
+}
 
-    let elapsed = started.elapsed();
+/// Print what a `get` did.
+fn report(
+    out: &Output,
+    display: &Display<'_>,
+    summary: &zan_cache_mathlib::Summary,
+    elapsed: Duration,
+) {
     out.event(
         &Event::new("cache.got", out.elapsed_ms())
             .field("backend", "mathlib")
@@ -212,7 +229,6 @@ fn mathlib(
             files(summary.missing)
         ));
     }
-    Ok(())
 }
 
 /// Open the project in `root`.

@@ -11,6 +11,11 @@
 //! before it started. A file that is unpacked already, because its trace
 //! has the hash in the `.ltar` header, is not unpacked again.
 //!
+//! After a `get` that leaves every file in place, zan writes a record of
+//! the stamps of the files that the result depends on. [`fresh`] checks
+//! this record, which takes a few stats per module instead of reading
+//! each file.
+//!
 //! The steps are public, so that other tools can use them:
 //! [`hash::hash_modules`] gives the hashes, [`location::Settings`] gives
 //! the URLs, and [`get`] does all of it.
@@ -18,6 +23,8 @@
 mod download;
 mod error;
 mod parallel;
+mod stamp;
+mod state;
 mod unpack;
 
 pub mod hash;
@@ -25,12 +32,14 @@ pub mod location;
 pub mod project;
 pub mod roots;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::SystemTime;
 
 use zan_imports::{Name, Part};
 
@@ -40,9 +49,11 @@ pub use project::Project;
 pub use unpack::{MAGICS, is_ltar, ltar_dep_hash, trace_dep_hash};
 
 use crate::download::{Downloader, Fetched};
-use crate::hash::{Module, ltar_name, module_path};
+use crate::hash::{CACHE_ROOTS, Hashes, Module, ltar_name, module_path};
 use crate::location::{CANONICAL_REPO, Location, Settings};
-use crate::project::LIB_DIR;
+use crate::project::{LIB_DIR, MANIFEST, TOOLCHAIN};
+use crate::stamp::Stamp;
+use crate::state::Entry;
 use crate::unpack::{Item, Unpacker};
 
 /// What the user asks for.
@@ -134,6 +145,57 @@ pub struct Summary {
     pub up_to_date: usize,
 }
 
+/// The number of threads for hashing and for stats.
+fn threads() -> usize {
+    thread::available_parallelism().map_or(4, std::num::NonZero::get)
+}
+
+/// Check the record that the last [`get`] in `project` wrote. If the
+/// options are the same and no file that the record names changed, there
+/// is nothing to do, and this gives the summary of a `get` that finds
+/// every file up to date.
+///
+/// This reads no source and no trace. It only stats the files that the
+/// record names. A `get` with `items`, or with `force_download`,
+/// `force_unpack` or without `unpack`, has no record, so it gives `None`.
+///
+/// `cache_dir` and `leantar` are the paths of [`Context`].
+pub fn fresh(
+    project: &Project,
+    options: &Options,
+    cache_dir: &Path,
+    leantar: &Path,
+) -> Option<Summary> {
+    if !keeps_record(options) {
+        return None;
+    }
+    let key = record_key(project, cache_dir, leantar);
+    let modules = usize::try_from(state::check(project.root(), &key, threads())?).ok()?;
+    Some(Summary {
+        modules,
+        cached: modules,
+        up_to_date: modules,
+        ..Summary::default()
+    })
+}
+
+/// A `get` with these options writes a record when it ends with every
+/// file in place.
+fn keeps_record(options: &Options) -> bool {
+    options.items.is_empty() && options.unpack && !options.force_download && !options.force_unpack
+}
+
+/// The key of the record: the version of zan and the paths that the
+/// result depends on.
+fn record_key(project: &Project, cache_dir: &Path, leantar: &Path) -> Vec<u8> {
+    state::key(&[
+        project.root().as_os_str().as_encoded_bytes(),
+        project.mathlib_dir().as_os_str().as_encoded_bytes(),
+        cache_dir.as_os_str().as_encoded_bytes(),
+        leantar.as_os_str().as_encoded_bytes(),
+    ])
+}
+
 /// Get the cache for `project`: compute the hashes, download what is
 /// missing, and unpack.
 ///
@@ -141,14 +203,22 @@ pub struct Summary {
 ///
 /// If some downloads fail, zan still unpacks the files that it has, and
 /// then gives [`Error::Download`].
+///
+/// This always does the full work. Call [`fresh`] first to skip it when
+/// nothing changed.
 pub fn get(
     project: &Project,
     options: &Options,
     cx: &Context<'_>,
     report: &(dyn Fn(Event) + Sync),
 ) -> Result<Summary, Error> {
+    // The stamps of the inputs come from before zan reads them, so that a
+    // change while zan works shows in the next check.
+    state::forget(project.root());
+    let started = SystemTime::now();
+    let inputs = input_stamps(project);
     project.check()?;
-    let threads = thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let threads = threads();
     let roots = roots::resolve(project, &options.items)?;
     let hashes = hash::hash_modules(project, &roots, threads)?;
     for path in &hashes.missing_sources {
@@ -213,7 +283,7 @@ pub fn get(
         });
     }
     unpacked?;
-    Ok(Summary {
+    let summary = Summary {
         modules: hashes.modules.len(),
         cached: cached.len(),
         downloaded: counts.downloaded.into_inner(),
@@ -221,7 +291,107 @@ pub fn get(
         missing: counts.missing.into_inner(),
         unpacked: counts.unpacked.into_inner(),
         up_to_date: counts.up_to_date.into_inner(),
+    };
+    let complete =
+        summary.missing == 0 && hashes.missing_sources.is_empty() && hashes.uncovered.is_empty();
+    if complete && keeps_record(options) {
+        let (sources, builds) = module_dirs(project, &hashes);
+        let mut entries = inputs;
+        entries.extend(stamps(project.root(), sources));
+        for entry in &mut entries {
+            entry.1 = entry.1.trusted(started);
+        }
+        if summary.unpacked > 0 {
+            // Let the times of the files that `leantar` wrote become older
+            // than the racy limit, so that the record can trust them.
+            thread::sleep(stamp::RACY);
+        }
+        let now = SystemTime::now();
+        // The directory of the `.ltar` files is not in the project, so its
+        // path is absolute. `Path::join` keeps an absolute path as it is.
+        let outputs = builds.into_iter().chain([cx.cache_dir.clone()]);
+        entries.extend(
+            stamps(project.root(), outputs).map(|(path, stamp)| (path, stamp.trusted(now))),
+        );
+        let key = record_key(project, &cx.cache_dir, &cx.leantar);
+        state::save(project.root(), &key, summary.modules as u64, entries);
+    }
+    Ok(summary)
+}
+
+/// The stamps of the files other than sources that the hashes depend on:
+/// the toolchain and manifest files of the project and of Mathlib,
+/// Mathlib's `lakefile.lean`, and the paths that decide where the sources
+/// of each library are.
+fn input_stamps(project: &Project) -> Vec<Entry> {
+    let mathlib = project.mathlib_dir();
+    let mut paths = vec![
+        PathBuf::from(TOOLCHAIN),
+        PathBuf::from(MANIFEST),
+        mathlib.join("lakefile.lean"),
+        mathlib.join(TOOLCHAIN),
+        mathlib.join(MANIFEST),
+    ];
+    for dir in project.search_path() {
+        if dir.as_os_str() == "." {
+            // The project directory changes for many reasons, such as an
+            // editor's swap file, so zan stats only the paths that count.
+            for root in CACHE_ROOTS {
+                paths.push(PathBuf::from(root));
+                paths.push(PathBuf::from(format!("{root}.lean")));
+            }
+        } else {
+            // A package directory changes when a file or directory is added
+            // at its top, which covers each library root in it.
+            paths.push(dir.clone());
+        }
+    }
+    stamps(project.root(), paths).collect()
+}
+
+/// The stamp of each path, relative to `root`.
+fn stamps(root: &Path, paths: impl IntoIterator<Item = PathBuf>) -> impl Iterator<Item = Entry> {
+    paths.into_iter().map(move |path| {
+        let stamp = Stamp::of(&root.join(&path));
+        (path, stamp)
     })
+}
+
+/// The directories that the record stamps for the modules of `hashes`:
+/// first the directories of the sources, then the directories of the
+/// traces.
+///
+/// For a module `A.B.C` in the package at `src`, these are `src/A/B` and
+/// `src/.lake/build/lib/lean/A/B`. The package directory `src` itself is
+/// an input already.
+///
+/// zan stamps directories, not files. A file that is added, removed or
+/// renamed changes the stamp of its directory, and a directory that is
+/// removed has no stamp. Lean, `leantar` and `git` write each file to a
+/// new name and then rename it, so each of them changes the directory.
+/// Lake writes a trace in place, but only after Lean wrote the `.olean`
+/// next to it.
+///
+/// The full `get`, as Mathlib's, decides from the trace alone whether the
+/// files of a module are in place. So the directories in `ir`, and the
+/// other files next to a trace, do not change what it does.
+fn module_dirs(project: &Project, hashes: &Hashes) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let mut sources = BTreeSet::new();
+    let mut builds = BTreeSet::new();
+    for module in &hashes.modules {
+        let Some(src) = project.source_dir(&module.name) else {
+            continue;
+        };
+        let file = module_path(&module.name, "lean");
+        let Some(dir) = file.parent() else {
+            continue;
+        };
+        if !dir.as_os_str().is_empty() {
+            sources.insert(src.join(dir));
+        }
+        builds.insert(src.join(LIB_DIR).join(dir));
+    }
+    (sources, builds)
 }
 
 /// The counts that the threads of [`get`] add to.
