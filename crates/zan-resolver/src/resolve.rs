@@ -736,9 +736,15 @@ impl Resolver<'_> {
             zan_manifest::Source::Git {
                 rev: kept_rev,
                 input_rev: kept_input,
-                ..
+                url: kept_url,
+                sub_dir: kept_sub_dir,
             },
-            zan_manifest::Source::Git { rev, input_rev, .. },
+            zan_manifest::Source::Git {
+                rev,
+                input_rev,
+                url,
+                sub_dir,
+            },
         ) = (&kept.source, &entry.source)
         else {
             return;
@@ -751,16 +757,21 @@ impl Resolver<'_> {
         }
         self.events.push(Event::PinConflict {
             package: entry.name.clone(),
-            kept: PinOf {
+            kept: Box::new(PinOf {
                 by: kept_by.clone(),
                 rev: kept_rev.clone(),
                 input_rev: kept_input.clone(),
-            },
-            ignored: PinOf {
+                url: kept_url.clone(),
+                sub_dir: kept_sub_dir.clone(),
+            }),
+            ignored: Box::new(PinOf {
                 by: Origin::Manifest(by.clone()),
                 rev: rev.clone(),
                 input_rev: input_rev.clone(),
-            },
+                url: url.clone(),
+                sub_dir: sub_dir.clone(),
+            }),
+            needed: !entry.inherited,
         });
     }
 

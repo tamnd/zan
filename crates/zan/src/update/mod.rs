@@ -1064,15 +1064,25 @@ impl<'a> Session<'a> {
         }
         source.prefetch_refs(&refs_wanted(&input));
         let result = zan_resolver::resolve(&input, wanted.epoch, &mut source, &mut events);
+        // zan shows the conflicts of pins of the last round only: each
+        // round can meet them again.
+        let (mut conflicts, events): (Vec<_>, Vec<_>) = events
+            .into_iter()
+            .partition(|e| matches!(e, zan_resolver::Event::PinConflict { .. }));
+        if matches!(result, Ok(Outcome::Done(_))) && wanted.job.plain() && global.verbose == 0 {
+            conflicts.retain(|conflict| {
+                plain::pin_matters(
+                    conflict,
+                    &wanted.job.to_update,
+                    &input.root.requires,
+                    &mut source,
+                )
+            });
+        }
         let mut hooks = source.hooks;
         if root_hooks != Some(0) {
             hooks.insert(input.root.name.to_string_unescaped(), root_hooks);
         }
-        // zan shows the conflicts of pins of the last round only: each
-        // round can meet them again.
-        let (conflicts, events): (Vec<_>, Vec<_>) = events
-            .into_iter()
-            .partition(|e| matches!(e, zan_resolver::Event::PinConflict { .. }));
         for event in &events {
             show_event(event, wanted.job.plain(), out);
         }
@@ -1133,7 +1143,8 @@ struct Round {
     hooks: BTreeMap<String, Option<u64>>,
     /// The result of the resolver.
     outcome: Outcome,
-    /// The conflicts of pins that the resolver met.
+    /// The conflicts of pins that the resolver met. In a plain run with
+    /// no `-v`, only the ones that need the user.
     conflicts: Vec<zan_resolver::Event>,
 }
 
