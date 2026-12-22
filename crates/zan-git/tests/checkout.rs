@@ -4,6 +4,8 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use common::{Fixture, files, names_with_prefix};
 use zan_fs::LinkMode;
@@ -767,4 +769,57 @@ fn a_copy_of_the_pack_is_a_file_of_its_own() {
     assert_eq!(repos.remove_unused_packs().unwrap().packs, 1);
     fx.go_offline();
     assert_works_alone(&fx, &pkg, c2);
+}
+
+/// `make_pack` fetches all that a checkout needs, so the checkout after
+/// it needs no upstream and gives the same package as a clone.
+#[test]
+fn a_made_pack_needs_no_upstream() {
+    let fx = Fixture::new();
+    let git = fx.zan_git();
+    let fetch_stdin = GitVersion {
+        major: 2,
+        minor: 29,
+        patch: 0,
+    };
+    if git.version() < fetch_stdin {
+        return;
+    }
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, git);
+    let remote = fx.remote();
+    let c2 = &fx.revs[2];
+    let repo = repos.open(&remote).unwrap();
+    assert!(repo.make_pack(c2, &remote).unwrap());
+    assert!(!repo.make_pack(c2, &remote).unwrap());
+
+    // The pack is the one that a checkout makes.
+    let other = fx.store("other");
+    let others = GitStore::new(&other, fx.zan_git());
+    fx.checkout(&others, c2, &fx.path("q/dep"));
+    assert_eq!(
+        fs::read(store_pack(&repos, &fx, c2)).unwrap(),
+        fs::read(store_pack(&others, &fx, c2)).unwrap()
+    );
+
+    let clone = fx.path("clone");
+    fx.lake_clone(c2, &clone);
+    fs::rename(&fx.bare, fx.path("up.git.away")).unwrap();
+    let pkg = fx.path("p/dep");
+    repo.checkout(c2, &pkg, &fx.url, &remote).unwrap();
+    assert_eq!(files(&pkg), files(&clone));
+    assert_eq!(fx.git(&pkg, &["status", "--porcelain"]), "");
+}
+
+/// A git that must stop runs nothing.
+#[test]
+fn a_stopped_git_runs_nothing() {
+    let fx = Fixture::new();
+    let stop = Arc::new(AtomicBool::new(true));
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git().unattended(stop));
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    let err = repo.make_pack(&fx.revs[2], &remote).unwrap_err();
+    assert!(matches!(err, Error::Stopped { .. }), "{err:?}");
 }

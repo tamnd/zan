@@ -25,6 +25,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan cache get` for Mathlib now checks each file that it unpacks against the hash in the trace of its module. zan removes the files of a module that fails and downloads it again; a second failure is error Z0106. If zan stops before the check, the next `zan cache get` checks these modules first. A trace from Lake v4.24.0 or older has no hashes, so zan does not check it.
 - `zan add` with no revision now works when a package has no revision for the exact toolchain. In a project with a stable release, it takes the newest revision for a lower patch release of the same minor version, and says so. For example, `zan add batteries` with v4.37.1 takes the tag `v4.37.0`. Mathlib and packages that need Mathlib still need the exact toolchain.
 - `zan add` with no revision keeps the revision of a package that `lake-manifest.json` already has through another package, and says so. Before, `zan add batteries` in a project with Mathlib could replace the pin of Mathlib, and Lake then built Mathlib from source. If you give another revision than the pin of Mathlib, zan warns with Z0408.
+- `zan new --mathlib` and `zan init --mathlib` fetch the packages of Mathlib while they wait for the toolchain install and for the probe of Mathlib's `lakefile.lean`. The manifest of the Mathlib commit names the packages, and zan fetches up to 8 at the same time over https, with no password prompt. The resolver still reads the lakefiles and decides, so the result is the same. The prefetch does nothing with `--offline` or when `LAKE_PKG_URL_MAP` is set.
 
 ### Fixed
 
@@ -48,6 +49,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan_git::Peek` reads small files at a few commits of a remote with `--depth=1`, so it fetches no history. `zan_resolver::select::newest` gives the newest revision of a package in zan's order.
 - `zan-resolver` has a `solve` module, a second way to choose dependencies with the PubGrub algorithm (crate `pubgrub`, MPL-2.0). It searches for revisions that fit what each direct dependency requires and its toolchain, where `lake update` takes the first revision that it meets. When there is no solution, the error (Z0401, Z0403 or Z0405) names the requirements that do not agree and their files, and gives a change that ends the conflict if zan finds one. No command uses the module yet: `resolve`, which does what Lake does, stays the default.
 - `Repo::local_tag` in `zan-git` reads a tag of a store repository with no network, in the form that `Repo::ls_remote` gives.
+- `Repo::make_pack` in `zan-git` fetches the trees and files of a revision and makes its pack in the store, with no checkout. A later `Repo::checkout` of the revision then uses no network. `Git::unattended` gives a git that asks for no password and that zan kills when a flag is set.
 
 ## 0.0.8 - 2026-12-23
 
