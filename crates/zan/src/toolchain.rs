@@ -140,8 +140,19 @@ fn current_dir() -> Result<PathBuf, Diagnostic> {
     })
 }
 
+/// The setting that turns off the syncs of a toolchain install.
+const NO_SYNC: &str = "ZAN_NO_SYNC";
+
+/// The store for installs. With `ZAN_NO_SYNC` set to a value that is not
+/// empty, an install does not wait for the disk (see [`Store::sync`]).
+/// This is only for a machine that nobody uses after the job: after a
+/// power loss the store can have damaged files, and `zan doctor --deep`
+/// finds them.
 fn open_store(dirs: &Dirs) -> Result<Store, Diagnostic> {
-    Store::open(&dirs.cache).map_err(|e| e.to_diagnostic())
+    let sync = std::env::var_os(NO_SYNC).is_none_or(|v| v.is_empty());
+    Store::open(&dirs.cache)
+        .map(|store| store.sync(sync))
+        .map_err(|e| e.to_diagnostic())
 }
 
 fn install_one(

@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `ZAN_NO_SYNC=1` makes `zan toolchain install` (and the install that a proxy starts) return without a wait for the disk. zan does not sync the files, the directories or the file system. The hash checks and the order of the renames do not change. Use it only on a machine that nobody uses after the job, such as a GitHub-hosted runner: after a power loss the store can have damaged files, and `zan doctor --deep` finds them. On a GitHub runner, a toolchain install and a cold `zan cache get` after it took 3.2 s less, of about 41 s (median of 6 runs). The install alone returns about 9 s earlier, but its data must still go to the disk, and the next step waits for a part of it.
+
 ## 0.0.6 - 2026-12-22
 
 This release makes the Lean server start with less work: when zan answers `lake setup-file` from its record, it reads the state of far fewer files. A project where you turned on the artifact cache of Lake (`LAKE_ARTIFACT_CACHE`) gains less, because zan still checks each file that comes from that cache. `zan self uninstall` now also works for a zan from cargo, Homebrew or Scoop, and `zan cache get` can use a Mathlib mirror on your own computer. From this release, zan has one license, Apache-2.0. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.

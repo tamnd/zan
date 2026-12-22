@@ -142,15 +142,16 @@ impl Store {
     ///    object that is there.
     ///
     /// So the data of each object is on the disk before its name is in
-    /// `objects-v1`.
+    /// `objects-v1`. A store without sync (see [`Store::sync`]) skips the
+    /// syncs of steps 1 and 2, and keeps the order.
     fn adopt_files(
         &self,
         dir: &Path,
         jobs: &[FileJob],
     ) -> Result<Vec<(ObjectId, u64, Outcome)>, Error> {
-        let each = !cfg!(target_os = "linux");
+        let each = self.syncs() && !cfg!(target_os = "linux");
         let prepared = parallel(jobs, |job| self.prepare_file(job, each))?;
-        if !each && prepared.iter().any(|p| p.ready) {
+        if self.syncs() && !each && prepared.iter().any(|p| p.ready) {
             zan_fs::sync_filesystem(dir)?;
         }
         let work: Vec<(&FileJob, Prepared)> = jobs.iter().zip(prepared).collect();
@@ -220,7 +221,7 @@ impl Store {
                 // for example because `gc` removed it. Prepare the file the
                 // slow way.
                 set_read_only_path(path, exec)?;
-                if cfg!(unix) {
+                if self.syncs() && cfg!(unix) {
                     File::open(path)
                         .and_then(|f| f.sync_all())
                         .map_err(Error::io("sync", path))?;
