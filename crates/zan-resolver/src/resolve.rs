@@ -461,6 +461,13 @@ impl Resolver<'_> {
         if dep.scope.is_empty() {
             return Err(Error::MissingSource { name: pretty });
         }
+        // Lake before v4.32.0 checks the text before it asks Reservoir.
+        if let InputVer::Unsupported(text) = &dep.version {
+            return Err(Error::UnsupportedVersion {
+                name: dep.name.to_string(),
+                version: text.clone(),
+            });
+        }
         let pkg = match self.source.reservoir_package(&dep.scope, &pretty) {
             Ok(Some(pkg)) => pkg,
             Ok(None) => {
@@ -478,7 +485,7 @@ impl Resolver<'_> {
             });
         };
         let input_rev = match &dep.version {
-            InputVer::None => source.default_branch,
+            InputVer::None | InputVer::Unsupported(_) => source.default_branch,
             InputVer::Git(rev) => Some(rev.clone()),
             InputVer::Ver(range) => {
                 let versions = self

@@ -1,10 +1,11 @@
 //! What the workspace takes from a lakefile, and the readers of lakefiles.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
+use std::{fmt, fs, io};
 
 use zan_errors::{Code, Diagnostic};
-use zan_imports::Name;
+use zan_imports::{Name, Part};
+use zan_lakefile::{FieldValue, LakeVersion, Lakefile, LakefileError, LeanName, NamePart};
 use zan_probe::{Probe, ProbeOutput, Request, Toolchain};
 use zan_resolver::{ConfigLang, InputVer, Require, RequireSource};
 use zan_version::lake::VerRange;
@@ -16,8 +17,8 @@ pub struct PackageConfig {
     pub name: Name,
     /// The `require`s, in the order of the lakefile.
     pub requires: Vec<Require>,
-    /// The `packagesDir`, if the lakefile gives one. Lake uses
-    /// `.lake/packages` when it does not.
+    /// The `packagesDir`. `None` means the default of Lake,
+    /// `.lake/packages`.
     pub packages_dir: Option<String>,
     /// The `manifestFile`, if the lakefile gives one. Lake uses
     /// `lake-manifest.json` when it does not.
@@ -97,6 +98,17 @@ pub trait ConfigReader {
 pub enum ReadError {
     /// The probe could not read the `lakefile.lean`.
     Probe(zan_probe::Error),
+    /// Lake cannot load the `lakefile.toml`. The error has the path of the
+    /// file.
+    Lakefile(LakefileError),
+    /// The lakefile cannot be read from the disk.
+    Io(io::Error),
+    /// The Lake of the toolchain does not read `lakefile.toml`. Lake reads
+    /// it from v4.8.0.
+    OldLake {
+        /// The toolchain, as in `lean-toolchain`.
+        toolchain: String,
+    },
     /// The reader cannot read lakefiles of this language.
     Unsupported {
         /// The language.
@@ -114,8 +126,10 @@ impl ReadError {
     pub fn code(&self) -> Code {
         match self {
             ReadError::Probe(e) => e.code(),
+            ReadError::Lakefile(e) => e.code(),
+            ReadError::Io(e) => crate::error::io_code(e.kind()),
             ReadError::Unsupported { .. } => Code::Internal,
-            ReadError::Invalid { .. } => Code::LakefileInvalid,
+            ReadError::Invalid { .. } | ReadError::OldLake { .. } => Code::LakefileInvalid,
         }
     }
 
@@ -123,6 +137,10 @@ impl ReadError {
     pub fn to_diagnostic(&self) -> Diagnostic {
         match self {
             ReadError::Probe(e) => e.to_diagnostic(),
+            ReadError::Lakefile(e) => e.to_diagnostic(),
+            ReadError::Io(e) => Diagnostic::new(self.code(), self.to_string()).cause(e.to_string()),
+            ReadError::OldLake { .. } => Diagnostic::new(self.code(), self.to_string())
+                .hint("Use Lean v4.8.0 or later, or write a lakefile.lean"),
             _ => Diagnostic::new(self.code(), self.to_string()),
         }
     }
@@ -132,6 +150,12 @@ impl fmt::Display for ReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ReadError::Probe(e) => e.fmt(f),
+            ReadError::Lakefile(e) => e.fmt(f),
+            ReadError::Io(_) => f.write_str("could not read the lakefile"),
+            ReadError::OldLake { toolchain } => write!(
+                f,
+                "the Lake of {toolchain} is older than v4.8.0 and does not read lakefile.toml"
+            ),
             ReadError::Unsupported { lang } => {
                 write!(f, "this reader cannot read a {}", file_name(*lang))
             }
@@ -144,6 +168,8 @@ impl std::error::Error for ReadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ReadError::Probe(e) => Some(e),
+            ReadError::Lakefile(e) => Some(e),
+            ReadError::Io(e) => Some(e),
             _ => None,
         }
     }
@@ -203,6 +229,194 @@ impl ConfigReader for ProbeReader<'_> {
         }
         config_of(&loaded.output)
     }
+}
+
+/// The reader of both lakefile languages, as `zan` uses it.
+///
+/// It reads a `lakefile.toml` with `zan-lakefile`, with the rules of the
+/// Lake of the workspace toolchain, and a `lakefile.lean` with
+/// `zan-probe`. Lake reads the lakefiles of all packages with the Lake of
+/// the root, so one reader serves the whole workspace. With no probe, a
+/// `lakefile.lean` gives [`ReadError::Unsupported`].
+///
+/// ```
+/// use std::fs;
+/// use zan_workspace::{ConfigReader, Lakefiles, Workspace, find_root};
+///
+/// let dir = tempfile::tempdir()?;
+/// fs::write(dir.path().join("lakefile.toml"), "name = \"demo\"\nnmae = 1\n")?;
+/// let found = find_root(dir.path(), None)?;
+/// let mut reader = Lakefiles::new(Some("leanprover/lean4:v4.36.0\n"));
+/// let ws = Workspace::load(&found, &mut reader)?;
+/// assert_eq!(ws.config.name.to_string(), "demo");
+/// assert_eq!(reader.warnings().len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug)]
+pub struct Lakefiles<'a> {
+    toolchain: Option<String>,
+    lake: Option<LakeVersion>,
+    probe: Option<ProbeReader<'a>>,
+    warnings: Vec<Diagnostic>,
+}
+
+impl<'a> Lakefiles<'a> {
+    /// A reader for a workspace with this `lean-toolchain` text. The
+    /// white space at the start and at the end does not count, as in
+    /// [`Workspace::load`](crate::Workspace::load). With no toolchain,
+    /// or with one that zan does not know, such as a nightly, it uses the
+    /// newest rules of Lake that zan knows.
+    pub fn new(toolchain: Option<&str>) -> Self {
+        let toolchain = toolchain.map(str::trim_ascii);
+        Lakefiles {
+            toolchain: toolchain.map(str::to_owned),
+            lake: toolchain.map_or(Some(LakeVersion::NEWEST), LakeVersion::of_toolchain),
+            probe: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Read each `lakefile.lean` with `probe` and `toolchain`.
+    #[must_use]
+    pub fn with_probe(mut self, probe: &'a Probe, toolchain: &'a Toolchain) -> Self {
+        self.probe = Some(ProbeReader::new(probe, toolchain));
+        self
+    }
+
+    /// The warnings about the lakefiles that the reader read: a key in a
+    /// `lakefile.toml` that Lake does not read (Z0314).
+    pub fn warnings(&self) -> &[Diagnostic] {
+        &self.warnings
+    }
+
+    /// The messages of Lean about each `lakefile.lean`, as
+    /// [`ProbeReader::messages`] gives them.
+    pub fn messages(&self) -> &[(PathBuf, String)] {
+        self.probe.as_ref().map_or(&[], ProbeReader::messages)
+    }
+}
+
+impl ConfigReader for Lakefiles<'_> {
+    fn read(&mut self, at: &ConfigAt<'_>) -> Result<PackageConfig, ReadError> {
+        match at.lang {
+            ConfigLang::Lean => match &mut self.probe {
+                Some(probe) => probe.read(at),
+                None => Err(ReadError::Unsupported { lang: at.lang }),
+            },
+            ConfigLang::Toml => {
+                let Some(lake) = self.lake else {
+                    return Err(ReadError::OldLake {
+                        toolchain: self.toolchain.clone().unwrap_or_default(),
+                    });
+                };
+                let path = at.path();
+                let text = fs::read_to_string(&path).map_err(ReadError::Io)?;
+                let file = path.display().to_string();
+                let lakefile = Lakefile::parse(&file, &text, lake).map_err(ReadError::Lakefile)?;
+                self.warnings.extend(
+                    lakefile
+                        .unknown_keys()
+                        .iter()
+                        .map(|key| key.to_diagnostic(&file)),
+                );
+                config_of_toml(&lakefile)
+            }
+        }
+    }
+}
+
+/// The configuration of a `lakefile.toml`.
+///
+/// Lake before v4.32.0 keeps the `version` of a `require` as text. For a
+/// `require` with a source it has no effect. For one from Reservoir,
+/// `git#REV` is a revision, and other text is
+/// [`InputVer::Unsupported`]: the resolver fails when it must fetch the
+/// package, as Lake does.
+///
+/// # Errors
+///
+/// A version range of Lake v4.32.0 or later that `zan-version` does not
+/// read. `zan-lakefile` checks the range first, so this does not
+/// happen.
+pub fn config_of_toml(lakefile: &Lakefile) -> Result<PackageConfig, ReadError> {
+    let config = lakefile.config();
+    let text = |key: &str| match config.package.get(key) {
+        Some(FieldValue::String(s) | FieldValue::OptString(Some(s))) => Some(s.clone()),
+        _ => None,
+    };
+    let requires = config
+        .requires
+        .iter()
+        .map(toml_require)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(PackageConfig {
+        name: name_of(&config.name),
+        requires,
+        packages_dir: text("packagesDir"),
+        manifest_file: text("manifestFile"),
+        fixed_toolchain: matches!(
+            config.package.get("fixedToolchain"),
+            Some(FieldValue::Bool(true) | FieldValue::OptBool(Some(true)))
+        ),
+    })
+}
+
+/// A `[[require]]` of a `lakefile.toml` as the resolver takes it.
+fn toml_require(r: &zan_lakefile::Require) -> Result<Require, ReadError> {
+    let name = name_of(&r.name);
+    let invalid = |e: &dyn fmt::Display| ReadError::Invalid {
+        message: format!(
+            "the `require` of `{}`: invalid dependency version constraint: {e}",
+            name.to_string_unescaped()
+        ),
+    };
+    let version = match &r.version {
+        zan_lakefile::RequireVersion::None
+        | zan_lakefile::RequireVersion::Input(zan_lakefile::InputVer::None) => InputVer::None,
+        // Lake before v4.32.0 uses the text only for a package from
+        // Reservoir, and supports only `git#REV` there.
+        zan_lakefile::RequireVersion::Text(_) if r.source.is_some() => InputVer::None,
+        zan_lakefile::RequireVersion::Text(text) => match text.strip_prefix("git#") {
+            Some(rev) => InputVer::Git(rev.to_owned()),
+            None => InputVer::Unsupported(text.clone()),
+        },
+        zan_lakefile::RequireVersion::Input(zan_lakefile::InputVer::Git(rev)) => {
+            InputVer::Git(rev.clone())
+        }
+        zan_lakefile::RequireVersion::Input(zan_lakefile::InputVer::Range(range)) => {
+            InputVer::Ver(VerRange::parse(&range.to_string()).map_err(|e| invalid(&e))?)
+        }
+    };
+    let source = r.source.as_ref().map(|source| match source {
+        zan_lakefile::Source::Path { dir, copy } => RequireSource::Path {
+            dir: dir.clone(),
+            copy: *copy,
+        },
+        zan_lakefile::Source::Git { url, rev, sub_dir } => RequireSource::Git {
+            url: url.clone(),
+            rev: rev.clone(),
+            sub_dir: sub_dir.clone(),
+        },
+    });
+    Ok(Require {
+        name,
+        scope: r.scope.clone(),
+        version,
+        source,
+    })
+}
+
+/// The same name with the types of `zan-imports`.
+fn name_of(name: &LeanName) -> Name {
+    Name::from_parts(
+        name.parts()
+            .iter()
+            .map(|part| match part {
+                NamePart::Str(s) => Part::Str(s.clone()),
+                NamePart::Num(digits) => Part::Num(digits.clone()),
+            })
+            .collect(),
+    )
 }
 
 /// The configuration in the output of the probe.

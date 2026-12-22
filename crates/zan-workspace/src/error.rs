@@ -88,6 +88,11 @@ impl Error {
                 Diagnostic::new(self.code(), self.to_string()).cause(source.to_string())
             }
             Error::Manifest { file, source } => source.to_diagnostic(&file.display().to_string()),
+            // The error of `zan-lakefile` has the path of the file.
+            Error::Config {
+                source: source @ ReadError::Lakefile(_),
+                ..
+            } => source.to_diagnostic(),
             Error::Config { file, source } => {
                 let inner = source.to_diagnostic();
                 let mut diagnostic = Diagnostic::new(
@@ -136,6 +141,10 @@ impl fmt::Display for Error {
                 write!(f, "could not {action} {}", path.display())
             }
             Error::Manifest { file, source } => write!(f, "{}: {source}", file.display()),
+            Error::Config {
+                source: source @ ReadError::Lakefile(_),
+                ..
+            } => source.fmt(f),
             Error::Config { file, source } => write!(f, "{}: {source}", file.display()),
             Error::UnsafePath(e) => e.fmt(f),
         }
