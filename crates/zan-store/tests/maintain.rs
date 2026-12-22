@@ -159,6 +159,7 @@ fn a_dry_run_counts_released_links() {
 
 /// Adopt the files into the store and publish them as the toolchain
 /// `toolchains-v1/<name>`. The files are hard links to their objects.
+#[cfg(unix)]
 fn toolchain(store: &Store, name: &str, files: &[(&str, &[u8])]) -> (TreeId, PathBuf) {
     let staging = store.staging("install").unwrap();
     for (path, bytes) in files {
