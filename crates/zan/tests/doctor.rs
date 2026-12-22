@@ -365,3 +365,28 @@ fn a_bad_lock_timeout_is_a_warning() {
         text(&out.stdout)
     );
 }
+
+#[test]
+fn a_damaged_record_of_projects_is_z0517() {
+    let home = Home::new();
+    home.file("data/projects.json", "{\"projects\": [");
+    let out = home.run(&[], &[("ZAN_JSON", "1")]);
+    let stdout = text(&out.stdout);
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    let data = result["data"].as_array().unwrap();
+    let record: Vec<_> = data.iter().filter(|c| c["check"] == "projects").collect();
+    assert_eq!(record.len(), 1, "{stdout}");
+    assert_eq!(record[0]["status"], "warn");
+    assert_eq!(record[0]["code"], "Z0517");
+    let detail = record[0]["detail"].as_str().unwrap();
+    assert!(detail.contains("projects.json"), "{detail}");
+    assert!(detail.contains("`zan gc` removes nothing"), "{detail}");
+    assert!(
+        record[0]["fix"]
+            .as_str()
+            .unwrap()
+            .starts_with("correct the file")
+    );
+    // A warning is not a problem.
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+}

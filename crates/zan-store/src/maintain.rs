@@ -1090,7 +1090,7 @@ fn remove_read_only(path: &Path) -> Result<(), Error> {
 ///
 /// On Windows the other process can still have an entry open while it
 /// deletes it. Until it closes the entry, each stat, open or delete of it
-/// fails (see [`busy_in_trash`]). zan then tries again for about
+/// fails with "access denied". zan then tries again for about
 /// [`zan_fs::BUSY_WAIT`].
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     let mut wait = Duration::from_millis(10);

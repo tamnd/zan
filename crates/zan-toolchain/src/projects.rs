@@ -201,21 +201,28 @@ pub fn update(
         .map_err(Error::Lock)?;
     let mut projects = read(home)?;
     let folding = home.join(FOLDING);
+    let journal = home.join(JOURNAL);
     // A fold that stopped before its end left this file. Fold it again:
     // the newest time of each project wins, so a second fold changes
-    // nothing.
-    fold(&mut projects, &folding)?;
-    let journal = home.join(JOURNAL);
-    let renamed = {
-        let _lock = LockOptions::exclusive()
-            .lock(&home.join(JOURNAL_LOCK), |_| {})
-            .map_err(Error::Lock)?;
-        fs::rename(&journal, &folding)
-    };
-    match renamed {
-        Ok(()) => fold(&mut projects, &folding)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(Error::io("rename", &journal)(e)),
+    // nothing. A rename of the journal now would replace the file before
+    // its lines are in the record. So zan only reads the journal this
+    // time, and the next update renames it.
+    if fold(&mut projects, &folding)? {
+        fold(&mut projects, &journal)?;
+    } else {
+        let renamed = {
+            let _lock = LockOptions::exclusive()
+                .lock(&home.join(JOURNAL_LOCK), |_| {})
+                .map_err(Error::Lock)?;
+            fs::rename(&journal, &folding)
+        };
+        match renamed {
+            Ok(()) => {
+                fold(&mut projects, &folding)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io("rename", &journal)(e)),
+        }
     }
     if let Some(used) = used {
         let path = fs::canonicalize(used.project)
@@ -326,11 +333,11 @@ fn encode(projects: &[Project]) -> Vec<u8> {
 
 /// Add the lines of a journal file to `projects`. A line that is not
 /// valid, for example the end of a line that a crash cut, is skipped. A
-/// missing file adds nothing.
-fn fold(projects: &mut BTreeMap<PathBuf, Project>, path: &Path) -> Result<(), Error> {
+/// missing file adds nothing. Gives whether the file exists.
+fn fold(projects: &mut BTreeMap<PathBuf, Project>, path: &Path) -> Result<bool, Error> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => {
             return Err(Error::Projects {
                 path: path.to_path_buf(),
@@ -351,7 +358,7 @@ fn fold(projects: &mut BTreeMap<PathBuf, Project>, path: &Path) -> Result<(), Er
         };
         merge(projects, PathBuf::from(path), toolchain, time(at));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Add a use to `projects`. The newest use gives the toolchain.
@@ -463,6 +470,44 @@ mod tests {
         assert!(!home.join(JOURNAL).exists());
         assert!(!home.join(FOLDING).exists());
         assert_eq!(load(&home, DAY * 30, at(1)).unwrap(), loaded);
+    }
+
+    #[test]
+    fn a_left_over_fold_keeps_the_journal_until_the_record_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let a = project(tmp.path(), "a");
+        let b = project(tmp.path(), "b");
+        let line = |dir: &Path| {
+            let mut line = serde_json::to_vec(&json!({
+                "path": dir.to_str().unwrap(),
+                "toolchain": "leanprover/lean4:v4.37.1",
+                "time": seconds(at(0)),
+            }))
+            .unwrap();
+            line.push(b'\n');
+            line
+        };
+        // A crash stopped a fold after the rename: the old journal is the
+        // fold file, and a proxy then wrote a new journal.
+        fs::write(home.join(FOLDING), line(&a)).unwrap();
+        fs::write(home.join(JOURNAL), line(&b)).unwrap();
+
+        let both = [a.as_path(), b.as_path()];
+        let updated = update(&home, DAY * 30, at(1), None).unwrap();
+        let paths: Vec<&Path> = updated.iter().map(|p| p.path.as_path()).collect();
+        assert_eq!(paths, both);
+        // The record has both lines, and the journal stays in place.
+        assert!(!home.join(FOLDING).exists());
+        assert_eq!(fs::read(home.join(JOURNAL)).unwrap(), line(&b));
+        let back = read(&home).unwrap();
+        assert_eq!(back.keys().map(PathBuf::as_path).collect::<Vec<_>>(), both);
+
+        // The next update folds the journal as usual.
+        assert_eq!(update(&home, DAY * 30, at(1), None).unwrap(), updated);
+        assert!(!home.join(JOURNAL).exists());
+        assert!(!home.join(FOLDING).exists());
     }
 
     #[test]

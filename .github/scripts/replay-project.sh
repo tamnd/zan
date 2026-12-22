@@ -28,9 +28,11 @@ mathlib)
   parent=$(dirname "$dir")
   (cd "$parent" && zan new "$(basename "$dir")" --mathlib="$LEAN")
   cd "$dir"
+  # Since August 2026 this module of Mathlib only imports
+  # Mathlib.Basic.Real.Basic, which does not bring `norm_num`.
   put Bench/Real.lean <<'EOF'
 import Mathlib.Data.Real.Basic
-example : (2 : ℝ) + 2 = 4 := by norm_num
+example : (2 : ℝ) + 2 = 2 + 2 := rfl
 EOF
   put Bench/Group.lean <<'EOF'
 import Mathlib.Algebra.Group.Basic
