@@ -67,6 +67,14 @@ pub enum Error {
         /// The package.
         name: String,
     },
+    /// A `require` from Reservoir has a `version` that Lake before v4.32.0
+    /// does not support.
+    UnsupportedVersion {
+        /// The package, as Lean writes the name.
+        name: String,
+        /// The text of the version.
+        version: String,
+    },
     /// Reservoir does not have the package.
     NotIndexed {
         /// The scope.
@@ -240,6 +248,7 @@ impl Error {
             | Error::PackageDirNotFound { .. }
             | Error::NoSuchFile { .. }
             | Error::MissingSource { .. }
+            | Error::UnsupportedVersion { .. }
             | Error::ConfigNotFound { .. }
             | Error::ConfigExtension { .. }
             | Error::NoConfig { .. }
@@ -300,6 +309,10 @@ impl fmt::Display for Error {
                 f,
                 "{name}: ill-formed dependency: dependency is missing a source and is missing \
                  a scope for Reservoir"
+            ),
+            Error::UnsupportedVersion { name, version } => write!(
+                f,
+                "{name}: unsupported dependency version format '{version}' (should be \"git#<rev>\")"
             ),
             Error::NotIndexed {
                 scope,
@@ -388,8 +401,8 @@ fn not_indexed(
             format!(" @ {}", lean_repr(rev)),
             format!("\n    rev = {}", lean_repr(rev)),
         ),
-        InputVer::Ver(range) => {
-            let text = lean_repr(&range.to_string());
+        InputVer::Ver(_) | InputVer::Unsupported(_) => {
+            let text = lean_repr(&version.to_string());
             (format!(" @ {text}"), format!("\n    version = {text}"))
         }
     };

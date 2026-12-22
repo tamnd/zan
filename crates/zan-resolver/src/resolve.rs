@@ -461,6 +461,13 @@ impl Resolver<'_> {
         if dep.scope.is_empty() {
             return Err(Error::MissingSource { name: pretty });
         }
+        // Lake before v4.32.0 checks the text before it asks Reservoir.
+        if let InputVer::Unsupported(text) = &dep.version {
+            return Err(Error::UnsupportedVersion {
+                name: dep.name.to_string(),
+                version: text.clone(),
+            });
+        }
         let pkg = match self.source.reservoir_package(&dep.scope, &pretty) {
             Ok(Some(pkg)) => pkg,
             Ok(None) => {
@@ -478,7 +485,7 @@ impl Resolver<'_> {
             });
         };
         let input_rev = match &dep.version {
-            InputVer::None => source.default_branch,
+            InputVer::None | InputVer::Unsupported(_) => source.default_branch,
             InputVer::Git(rev) => Some(rev.clone()),
             InputVer::Ver(range) => {
                 let versions = self
@@ -1009,6 +1016,81 @@ impl Resolver<'_> {
         }
         self.exists(&path)
     }
+}
+
+/// The directory of the package of a manifest entry, relative to the
+/// workspace and normal, as `PackageEntry.materialize` gives it.
+///
+/// A Git entry is in the packages directory: `packages_dir/NAME`, or
+/// `subDir` in it. A path entry is its directory, or, with `copy = true`,
+/// its copy `packages_dir/NAME`. `copies_paths` says whether the Lake of
+/// the workspace knows `copy` (see [`UpdateEpoch::copies_paths`]).
+///
+/// The function checks the paths as the resolver does: the clone or the
+/// copy, `subDir`, `configFile` and `manifestFile`.
+///
+/// ```
+/// use zan_manifest::{PackageEntry, Source};
+///
+/// let entry = PackageEntry {
+///     name: zan_imports::Name::parse("batteries"),
+///     scope: String::new(),
+///     inherited: false,
+///     config_file: "lakefile.toml".to_owned(),
+///     manifest_file: None,
+///     source: Source::Git {
+///         url: "https://github.com/leanprover-community/batteries".to_owned(),
+///         rev: "8d2a2b4".to_owned(),
+///         input_rev: None,
+///         sub_dir: Some("./lib".to_owned()),
+///     },
+/// };
+/// let dir = zan_resolver::entry_dir(&entry, ".lake/packages", true).unwrap();
+/// assert_eq!(dir, ".lake/packages/batteries/lib");
+/// ```
+///
+/// # Errors
+///
+/// [`Error::UnsafePath`] if a path leaves its directory or has a part
+/// that zan refuses.
+pub fn entry_dir(
+    entry: &PackageEntry,
+    packages_dir: &str,
+    copies_paths: bool,
+) -> Result<String, Error> {
+    let pretty = entry.name.to_string_unescaped();
+    let rel_pkg_dir = match &entry.source {
+        zan_manifest::Source::Path { dir, copy } => {
+            if *copy && copies_paths {
+                let dst = join(packages_dir, &pretty);
+                guard(&pretty, PathKind::Copy, &dst, packages_dir)?;
+                dst
+            } else {
+                dir.clone()
+            }
+        }
+        zan_manifest::Source::Git { sub_dir, .. } => {
+            let git_dir = join(packages_dir, &pretty);
+            guard(&pretty, PathKind::Clone, &git_dir, packages_dir)?;
+            package_dir(&pretty, &git_dir, sub_dir.as_deref())?
+        }
+    };
+    let pkg_dir = normalize(&rel_pkg_dir);
+    guard(
+        &pretty,
+        PathKind::ConfigFile,
+        &join(&pkg_dir, &entry.config_file),
+        &pkg_dir,
+    )?;
+    if let Some(file) = &entry.manifest_file {
+        guard(
+            &pretty,
+            PathKind::ManifestFile,
+            &join(&pkg_dir, file),
+            &pkg_dir,
+        )?;
+    }
+    Ok(pkg_dir)
 }
 
 /// Refuse a path that leaves `dir`, before a step uses it.

@@ -4,7 +4,7 @@
 //! zan-dev catalogue [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]
 //! zan-dev catalogue --check [--data DIR]
 //! zan-dev bench --project DIR --zan DIR [--elan DIR] [--file FILE] [--runs N] [--warmup N] [--only ID]... [--out FILE]
-//! zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR]
+//! zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT]
 //! zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]
 //! zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--toolchain NAME] [--file FILE]... [--out FILE]
 //! zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N]
@@ -24,7 +24,8 @@
 //!
 //! `bench` times the commands of zan against elan and Lake (spec 13.9).
 //! `lakefile-corpus` reads each `lakefile.toml` of a corpus and compares
-//! the result with real Lake (spec 08.2.6).
+//! the result with real Lake (spec 08.2.6). With `--edit`, it edits the
+//! `[[require]]` entries of each file and checks the edits.
 //! `manifest-corpus` writes each `lake-manifest.json` of a corpus again and
 //! compares the bytes with the file (spec 08.3.8).
 //! `replay-setup-file` compares the `setup-file` memo of the `lake` proxy
@@ -54,7 +55,7 @@ fn main() -> ExitCode {
         Some("replay-setup-file") => replay::run(&args[1..]),
         Some("stress") => stress::run(&args[1..]),
         _ => Err(
-            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
+            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
                 .into(),
         ),
     };
