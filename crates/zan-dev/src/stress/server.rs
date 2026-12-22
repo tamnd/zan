@@ -143,6 +143,22 @@ fn serve(
     if fault.is_some() {
         counts.faults.fetch_add(1, Ordering::Relaxed);
     }
+    // A request with `Range` gets the rest of the archive, also when the
+    // body stops in the middle. A `200` would tell the client that the file
+    // changed.
+    let (status, part, content_range) = match range {
+        Some(start) if start < body.len() => (
+            "206 Partial Content",
+            &body[start..],
+            Some(format!("bytes {start}-{}/{}", body.len() - 1, body.len())),
+        ),
+        _ => ("200 OK", &body[..], None),
+    };
+    let len = part.len().to_string();
+    let mut headers = vec![("Content-Length", len.as_str()), ("ETag", etag.as_str())];
+    if let Some(content_range) = &content_range {
+        headers.push(("Content-Range", content_range));
+    }
     match fault {
         Some(0) => reply(&mut stream, "503 Service Unavailable", &[], b"busy\n"),
         Some(1) => reply(
@@ -154,31 +170,13 @@ fn serve(
         Some(2) => Ok(()),
         Some(_) => {
             // Send the full length, then only half of the body.
-            let len = body.len().to_string();
-            write_head(
-                &mut stream,
-                "200 OK",
-                &[("Content-Length", &len), ("ETag", etag)],
-            )?;
-            stream.write_all(&body[..body.len() / 2])
+            write_head(&mut stream, status, &headers)?;
+            stream.write_all(&part[..part.len() / 2])
         }
-        None => match range {
-            Some(start) if start < body.len() => {
-                let len = (body.len() - start).to_string();
-                let content_range = format!("bytes {start}-{}/{}", body.len() - 1, body.len());
-                write_head(
-                    &mut stream,
-                    "206 Partial Content",
-                    &[
-                        ("Content-Length", &len),
-                        ("Content-Range", &content_range),
-                        ("ETag", etag),
-                    ],
-                )?;
-                stream.write_all(&body[start..])
-            }
-            _ => reply(&mut stream, "200 OK", &[("ETag", etag)], body),
-        },
+        None => {
+            write_head(&mut stream, status, &headers)?;
+            stream.write_all(part)
+        }
     }
 }
 
