@@ -148,8 +148,14 @@ pub struct Pruned {
     /// example in a project. Prune keeps them.
     pub linked: u64,
     /// Objects and trees that no root uses, but that are newer than the
-    /// grace period. Prune keeps them.
+    /// grace period, and the objects of such trees. Prune keeps them.
     pub young: u64,
+    /// The disk bytes of the young objects and trees.
+    pub young_bytes: u64,
+    /// The time when the last young object or tree gets older than the
+    /// grace period. After that time a prune removes them, if nothing uses
+    /// them again. `None` if nothing is young.
+    pub young_until: Option<SystemTime>,
     /// The disk bytes of the trash entries and of the released directories
     /// that are not objects: the directories, and the files that no object
     /// shares.
@@ -249,9 +255,25 @@ impl Store {
             }
         }
         let mut pruned = Pruned::default();
+        let mut young = Young {
+            cutoff,
+            files: Vec::new(),
+        };
+
+        // The hard links that go away with this prune.
+        let mut released = Released::default();
+        let trash: Vec<PathBuf> = entries(self.tmp())?
+            .into_iter()
+            .filter(|(_, name)| name.starts_with(TRASH))
+            .map(|(path, _)| path)
+            .collect();
+        for path in trash.iter().chain(&options.released) {
+            released.scan(path)?;
+        }
 
         // Trees. A young tree is in use by a running command, so its objects
         // stay too.
+        let mut in_young = HashSet::new();
         let mut dead_trees = Vec::new();
         for (path, name) in files(&self.root().join(TREES))? {
             let Some(id) = name
@@ -265,24 +287,13 @@ impl Store {
             }
             let Some(meta) = stat(&path)? else { continue };
             if changed(&meta) > cutoff {
-                pruned.young += 1;
+                young.add(&path, None, &mut pruned);
                 if let Ok(tree) = self.tree(&id) {
-                    mark(&tree, &mut marked);
+                    mark(&tree, &mut in_young);
                 }
                 continue;
             }
             dead_trees.push(path);
-        }
-
-        // The hard links that go away with this prune.
-        let mut released = Released::default();
-        let trash: Vec<PathBuf> = entries(self.tmp())?
-            .into_iter()
-            .filter(|(_, name)| name.starts_with(TRASH))
-            .map(|(path, _)| path)
-            .collect();
-        for path in trash.iter().chain(&options.released) {
-            released.scan(path)?;
         }
 
         // Objects.
@@ -300,7 +311,8 @@ impl Store {
                     continue;
                 }
                 let Some(meta) = stat(&path)? else { continue };
-                if !keep(&meta, &released, cutoff, &mut pruned) {
+                let used = in_young.contains(&(id, exec));
+                if !keep(&path, &meta, used, &released, &mut young, &mut pruned) {
                     old.push((path, (id, exec)));
                 }
             }
@@ -312,7 +324,7 @@ impl Store {
             let _lock = self.delete_lock(options)?;
             for (path, key) in old {
                 let Some(meta) = stat(&path)? else { continue };
-                if keep(&meta, &released, cutoff, &mut pruned) {
+                if keep(&path, &meta, false, &released, &mut young, &mut pruned) {
                     continue;
                 }
                 if !options.dry_run {
@@ -324,7 +336,7 @@ impl Store {
             }
         }
 
-        self.prune_trees(dead_trees, cutoff, options, &mut pruned)?;
+        self.prune_trees(dead_trees, options, &mut young, &mut pruned)?;
 
         pruned.released_bytes = released.bytes();
         for path in &trash {
@@ -341,6 +353,7 @@ impl Store {
         self.prune_tmp(options, &mut pruned)?;
         self.prune_buckets(options, &mut pruned)?;
         pruned.buckets.sort();
+        young.measure(options, &mut pruned)?;
         Ok(pruned)
     }
 
@@ -352,8 +365,8 @@ impl Store {
     fn prune_trees(
         &self,
         dead: Vec<PathBuf>,
-        cutoff: SystemTime,
         options: &PruneOptions,
+        young: &mut Young,
         pruned: &mut Pruned,
     ) -> Result<(), Error> {
         if dead.is_empty() {
@@ -362,8 +375,8 @@ impl Store {
         let _lock = self.delete_lock(options)?;
         for path in dead {
             let Some(meta) = stat(&path)? else { continue };
-            if changed(&meta) > cutoff {
-                pruned.young += 1;
+            if changed(&meta) > young.cutoff {
+                young.add(&path, None, pruned);
                 continue;
             }
             if !options.dry_run {
@@ -637,10 +650,18 @@ fn inode(_meta: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-/// Whether prune keeps an object that no kept tree uses: if it is not a
-/// file, if it has a hard link that does not go with this prune, or if its
-/// status changed after `cutoff`. Each kept file counts in `pruned`.
-fn keep(meta: &fs::Metadata, released: &Released, cutoff: SystemTime, pruned: &mut Pruned) -> bool {
+/// Whether prune keeps an object that no root uses: if it is not a file,
+/// if it has a hard link that does not go with this prune, if a young tree
+/// uses it (`used`), or if its status changed after the cutoff. Each kept
+/// file counts in `pruned`, and each young one goes into `young`.
+fn keep(
+    path: &Path,
+    meta: &fs::Metadata,
+    used: bool,
+    released: &Released,
+    young: &mut Young,
+    pruned: &mut Pruned,
+) -> bool {
     if !meta.is_file() {
         return true;
     }
@@ -648,11 +669,55 @@ fn keep(meta: &fs::Metadata, released: &Released, cutoff: SystemTime, pruned: &m
         pruned.linked += 1;
         return true;
     }
-    if changed(meta) > cutoff {
-        pruned.young += 1;
+    if used || changed(meta) > young.cutoff {
+        let link = if released.links(meta) > 0 {
+            inode(meta)
+        } else {
+            None
+        };
+        young.add(path, link, pruned);
         return true;
     }
     false
+}
+
+/// The objects and trees that prune keeps because they are young.
+#[derive(Debug)]
+struct Young {
+    /// A file whose status changed after this time is young.
+    cutoff: SystemTime,
+    /// The young files. A file with a hard link in the trash or in the
+    /// released directories has its inode here.
+    files: Vec<(PathBuf, Option<(u64, u64)>)>,
+}
+
+impl Young {
+    /// Keep a young file.
+    fn add(&mut self, path: &Path, link: Option<(u64, u64)>, pruned: &mut Pruned) {
+        pruned.young += 1;
+        self.files.push((path.to_path_buf(), link));
+    }
+
+    /// Count the disk bytes of the young files and find the time when the
+    /// last one gets old.
+    ///
+    /// Call this after the last delete of the prune. The delete of a hard
+    /// link sets the status time of the file to now, so the file is young
+    /// again. A dry run deletes nothing, so for a file with a hard link in
+    /// the trash it uses `now`: a real prune deletes that link.
+    fn measure(&self, options: &PruneOptions, pruned: &mut Pruned) -> Result<(), Error> {
+        for (path, link) in &self.files {
+            let Some(meta) = stat(path)? else { continue };
+            pruned.young_bytes += disk_bytes(&meta);
+            let mut since = changed(&meta);
+            if options.dry_run && link.is_some() {
+                since = since.max(options.now);
+            }
+            let until = since.checked_add(options.grace).unwrap_or(since);
+            pruned.young_until = Some(pruned.young_until.map_or(until, |t| t.max(until)));
+        }
+        Ok(())
+    }
 }
 
 /// Add the file objects of a tree to the set.

@@ -80,10 +80,23 @@ fn prune_keeps_young_data() {
     let lock = store.lock(|_| {}).unwrap();
     let pruned = store.prune(&lock, &PruneOptions::new(Vec::new())).unwrap();
     assert_eq!((pruned.objects, pruned.trees), (0, 0));
-    // The young tree, and the loose object. The object of the young tree is
-    // marked, so it does not count.
-    assert_eq!(pruned.young, 2);
+    // The young tree, its object and the loose object.
+    assert_eq!(pruned.young, 3);
+    assert!(pruned.young_bytes > 0);
+    // The data is new, so it gets old one grace period from now.
+    let until = pruned.young_until.unwrap();
+    let after = SystemTime::now() + zan_store::GRACE;
+    assert!(until <= after, "{until:?} {after:?}");
+    assert!(
+        until + Duration::from_mins(1) > after,
+        "{until:?} {after:?}"
+    );
     assert!(store.has_tree(&tree) && has(&store, "a") && has(&store, "loose"));
+
+    // Without young data the time is not set.
+    let pruned = store.prune(&lock, &later(Vec::new())).unwrap();
+    assert_eq!((pruned.young, pruned.young_bytes), (0, 0));
+    assert_eq!(pruned.young_until, None);
 }
 
 // The refresh changes the status time (ctime) on Unix and the creation
@@ -362,6 +375,56 @@ fn a_released_toolchain_frees_what_the_dry_run_said() {
     assert!(store.has_object(&ObjectId::of(&shared), false));
     assert!(store.has_object(&ObjectId::of(&young), false));
     assert!(!store.has_object(&ObjectId::of(&lean), false));
+}
+
+/// The status time (ctime) of a file.
+#[cfg(unix)]
+fn ctime(path: &Path) -> SystemTime {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).unwrap();
+    let nanos = u32::try_from(meta.ctime_nsec()).unwrap();
+    SystemTime::UNIX_EPOCH + Duration::new(u64::try_from(meta.ctime()).unwrap(), nanos)
+}
+
+/// The latest status time of the objects in the store.
+#[cfg(unix)]
+fn newest_object(store: &Store) -> SystemTime {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    for shard in fs::read_dir(store.root().join("objects-v1")).unwrap() {
+        for object in fs::read_dir(shard.unwrap().path()).unwrap() {
+            newest = newest.max(ctime(&object.unwrap().path()));
+        }
+    }
+    newest
+}
+
+// The time when young data gets old must hold for the prune that reports
+// it. The delete of a hard link in the trash sets the ctime of the object
+// to now, so the time comes from after the delete.
+#[cfg(unix)]
+#[test]
+fn the_young_time_comes_after_the_deletes_of_the_prune() {
+    let (_dir, store) = store();
+    let (_, dest) = toolchain(&store, "x", &[("bin/lean", b"lean"), ("lib/a", b"a")]);
+    let installed = newest_object(&store);
+    thread::sleep(Duration::from_millis(200));
+
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = PruneOptions::new(Vec::new());
+    options.dry_run = true;
+    options.released = vec![dest.clone()];
+    let plan = store.prune(&lock, &options).unwrap();
+    assert_eq!((plan.objects, plan.young), (0, 3), "{plan:?}");
+    assert!(plan.young_until.unwrap() >= options.now + options.grace);
+
+    store.release(&dest).unwrap().unwrap();
+    let pruned = store.prune(&lock, &PruneOptions::new(Vec::new())).unwrap();
+    let until = pruned.young_until.unwrap();
+    assert!(until >= newest_object(&store) + zan_store::GRACE);
+    assert!(
+        until > installed + zan_store::GRACE + Duration::from_millis(150),
+        "{until:?} {installed:?}"
+    );
 }
 
 #[test]

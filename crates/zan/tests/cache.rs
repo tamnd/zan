@@ -402,3 +402,88 @@ fn events_of(out: &Output) -> Vec<serde_json::Value> {
     assert!(out.status.success(), "{}", stderr(out));
     json_events(out)
 }
+
+/// The time of the last status change of a file, which prune reads: the
+/// ctime on Unix and the creation time on other systems.
+fn status_time(path: &Path) -> SystemTime {
+    let meta = fs::symlink_metadata(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let nanos = u32::try_from(meta.ctime_nsec()).unwrap();
+        SystemTime::UNIX_EPOCH + Duration::new(u64::try_from(meta.ctime()).unwrap(), nanos)
+    }
+    #[cfg(not(unix))]
+    meta.created().unwrap()
+}
+
+/// The time in milliseconds after the Unix epoch when the newest object or
+/// tree of the store gets older than the grace period.
+fn young_until_ms(store: &Store) -> u64 {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    for shard in fs::read_dir(store.root().join("objects-v1")).unwrap() {
+        for object in fs::read_dir(shard.unwrap().path()).unwrap() {
+            newest = newest.max(status_time(&object.unwrap().path()));
+        }
+    }
+    for tree in fs::read_dir(store.root().join("trees-v1")).unwrap() {
+        newest = newest.max(status_time(&tree.unwrap().path()));
+    }
+    let until = newest + zan_store::GRACE;
+    let ms = until
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    u64::try_from(ms).unwrap()
+}
+
+// A toolchain that goes less than an hour after its install leaves young
+// data in the store. A running install can own such data, so gc keeps it.
+// gc then says how much it kept and when it can remove it. The time holds
+// after the deletes of the gc itself.
+#[test]
+fn gc_says_when_it_can_remove_young_data() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    install(&store, OLD, 0);
+    let out = home.run(&["toolchain", "uninstall", OLD]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = home.run(&["--json", "gc"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["type"], "gc.done");
+    assert_eq!(done["objects"], 0);
+    assert!(done["young"].as_u64().unwrap() >= 2, "{done}");
+    assert!(done["young_bytes"].as_u64().unwrap() > 0, "{done}");
+    assert_eq!(done["young_until_ms"], young_until_ms(&store), "{done}");
+
+    let out = home.run(&["gc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stderr(&out);
+    assert!(text.contains("Nothing to remove"), "{text}");
+    assert!(
+        text.contains(" of data that is less than 1 hour old."),
+        "{text}"
+    );
+    assert!(text.contains("Run `zan gc` again after "), "{text}");
+    assert!(!text.contains("Young objects"), "{text}");
+
+    let out = home.run(&["-v", "gc", "--keep-days", "0", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("No other store data to remove."), "{text}");
+    assert!(text.contains("\nWould keep "), "{text}");
+    assert!(text.contains("Run `zan gc` after "), "{text}");
+    assert!(text.contains("Young objects and trees: "), "{text}");
+
+    let out = home.run(&["--json", "cache", "prune", "--dry-run"]);
+    let pruned = events_of(&out).pop().unwrap();
+    assert_eq!(pruned["young_until_ms"], young_until_ms(&store), "{pruned}");
+
+    // Without young data the time is null.
+    let empty = Home::new();
+    Store::open(empty.cache()).unwrap();
+    let out = empty.run(&["--json", "gc"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["young_until_ms"], serde_json::Value::Null, "{done}");
+}
