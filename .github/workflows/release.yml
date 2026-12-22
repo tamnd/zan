@@ -84,9 +84,26 @@ jobs:
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
 
+  licenses:
+    name: Licenses of the crates
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.tag }}
+      - run: python3 installer/third-party-licenses.py THIRD_PARTY_LICENSES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licenses
+          path: THIRD_PARTY_LICENSES.txt
+          if-no-files-found: error
+
   build:
     name: Build (${{ matrix.target }})
-    needs: plan
+    needs: [plan, licenses]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -122,6 +139,9 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --release --locked --target "${TARGET}" -p zan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
       - name: Package
         id: package
         shell: bash
@@ -130,7 +150,7 @@ jobs:
         run: |
           name="zan-${TARGET}"
           mkdir -p "dist/${name}"
-          cp README.md LICENSE CHANGELOG.md "dist/${name}/"
+          cp README.md LICENSE THIRD_PARTY_LICENSES.txt CHANGELOG.md "dist/${name}/"
           if [[ "${TARGET}" == *windows* ]]; then
             cp "target/${TARGET}/release/zan.exe" "dist/${name}/"
             (cd dist && 7z a -tzip "${name}.zip" "${name}" > /dev/null)
@@ -274,7 +294,7 @@ jobs:
             name="zan-${pair#*:}-unknown-linux-musl"
             tar -xzf "archives/${name}.tar.gz"
             mkdir -p "dist/${pair%%:*}"
-            mv "${name}/zan" "dist/${pair%%:*}/zan"
+            mv "${name}/zan" "${name}/LICENSE" "${name}/THIRD_PARTY_LICENSES.txt" "dist/${pair%%:*}/"
           done
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
