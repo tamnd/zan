@@ -12,6 +12,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - `zan cache get` for Mathlib runs several `leantar` processes side by side, with at most 256 files each. It runs one for each two cores and at most 8, and on Linux at most one for each 64 MiB of free memory. Before, it ran one `leantar` at a time, and one `leantar` kept less than two cores busy, even with more threads. Now the unpack uses more of the cores.
+- The hint of Z0516 now also says to check the permissions of the directory. On Windows a missing permission gives the same "access denied" error as a file that another process has open, so zan cannot tell the two apart. The hint is "Close the editors and Lean servers and run the command again. If it still fails, check that you may change `<dir>`".
 
 ### Fixed
 
