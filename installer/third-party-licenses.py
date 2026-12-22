@@ -27,7 +27,7 @@ TARGETS = [
     "x86_64-pc-windows-msvc",
 ]
 
-FILE_NAME = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense)", re.I)
+FILE_NAME = re.compile(r"^(licen[cs]e|copying|copyright|notice|unlicense|mpl-)", re.I)
 
 # Directories of a crate whose files are not part of the program.
 SKIP = {"tests", "test", "benches", "examples", "fuzz", "target", ".git"}
@@ -35,6 +35,10 @@ SKIP = {"tests", "test", "benches", "examples", "fuzz", "target", ".git"}
 # The C library zstd lets you choose between BSD and GPL-2.0. zan uses it with
 # the BSD license, so the GPL text does not apply to the program.
 NOT_CHOSEN = {("zstd-sys", "zstd/COPYING")}
+
+# The license that zan uses for a crate that lets you choose, when the other
+# choice has more conditions for the program.
+CHOSEN = {"priority-queue": "MPL-2.0"}
 
 
 def metadata(target):
@@ -92,6 +96,8 @@ def main():
         source = package["repository"] or f"https://crates.io/crates/{package['name']}"
         license = package["license"] or "see the text below"
         lines.append(f"{name}\n    License: {license}\n    Source: {source}")
+        if package["name"] in CHOSEN:
+            lines.append(f"    zan uses {name} under {CHOSEN[package['name']]}.")
         root = Path(package["manifest_path"]).parent
         files = [
             path

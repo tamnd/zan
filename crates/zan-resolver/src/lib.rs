@@ -13,6 +13,10 @@
 //! When zan writes a `require` itself, [`select::select`] chooses the
 //! revision whose `lean-toolchain` is the toolchain of the project.
 //!
+//! [`solve::solve`] is another way to choose: it searches for revisions
+//! that fit all the requirements, and explains a conflict. No command
+//! uses it yet, and `resolve` does not change.
+//!
 //! # Unsafe paths
 //!
 //! Lake builds paths from text that other people write: package names,
@@ -51,6 +55,7 @@ pub mod path;
 mod require;
 mod resolve;
 pub mod select;
+pub mod solve;
 mod source;
 
 pub use epoch::UpdateEpoch;

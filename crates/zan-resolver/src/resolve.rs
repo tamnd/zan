@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zan_imports::Name;
 use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
+use zan_reservoir::{GitSource, Version};
 use zan_version::lake::{StdVer, ToolchainVer, VerRange};
 
 use crate::error::{Error, PathKind};
@@ -477,62 +478,20 @@ impl Resolver<'_> {
         dep: &Require,
         entry: impl FnOnce(zan_manifest::Source) -> PackageEntry,
     ) -> Result<Materialized, Error> {
-        let pretty = dep.pretty_name();
         let full_name = dep.full_name();
-        if dep.scope.is_empty() {
-            return Err(Error::MissingSource { name: pretty });
-        }
-        // Lake before v4.32.0 checks the text before it asks Reservoir.
-        if let InputVer::Unsupported(text) = &dep.version {
-            return Err(Error::UnsupportedVersion {
-                name: dep.name.to_string(),
-                version: text.clone(),
-            });
-        }
-        let pkg = match self.source.reservoir_package(&dep.scope, &pretty) {
-            Ok(Some(pkg)) => pkg,
-            Ok(None) => {
-                return Err(Error::NotIndexed {
-                    scope: dep.scope.clone(),
-                    name: pretty,
-                    version: dep.version.clone(),
-                });
-            }
-            Err(cause) => return Err(Error::ReservoirFailed { full_name, cause }),
-        };
-        let Some(source) = pkg.git else {
-            return Err(Error::NoGitSource {
-                full_name: pkg.full_name,
-            });
-        };
+        let (pkg, source) = reservoir_source(self.source, dep)?;
         let input_rev = match &dep.version {
             InputVer::None | InputVer::Unsupported(_) => source.default_branch,
             InputVer::Git(rev) => Some(rev.clone()),
             InputVer::Ver(range) => {
-                let versions = self
-                    .source
-                    .reservoir_versions(&dep.scope, &pretty)
-                    .map_err(|cause| Error::VersionsFailed {
-                        full_name: full_name.clone(),
-                        cause,
-                    })?;
-                let mut parsed = Vec::with_capacity(versions.len());
-                for v in versions {
-                    let ver = StdVer::parse(&v.version).map_err(|e| Error::VersionsFailed {
-                        full_name: full_name.clone(),
-                        cause: SourceError::new(
-                            zan_errors::Code::RequestFailed,
-                            format!("bad version `{}`: {e}", v.version),
-                        ),
-                    })?;
-                    parsed.push((ver, v.revision));
-                }
+                let mut parsed = reservoir_versions(self.source, dep)?;
                 let lake = parsed.iter().position(|(ver, _)| range.test(ver));
                 let zan = parsed.iter().position(|(ver, _)| range.test_zan(ver));
                 if lake != zan {
                     self.order_note(range, lake.into_iter().chain(zan).map(|i| &parsed[i].0));
                 }
-                let Some((ver, revision)) = lake.map(|i| parsed.swap_remove(i)) else {
+                let Some((ver, Version { revision, .. })) = lake.map(|i| parsed.swap_remove(i))
+                else {
                     return Err(Error::VersionNotFound {
                         full_name,
                         range: range.to_string(),
@@ -900,33 +859,11 @@ impl Resolver<'_> {
                 source: dep.entry.name.clone(),
                 fixed: dep.fixed_toolchain,
             };
-            let replace = match &tc {
-                None => true,
-                Some(current) if dep.fixed_toolchain => {
-                    if fixed {
-                        if *current != dep_tc {
-                            clashes.push(clash);
-                        }
-                        false
-                    } else if lake_le(current, &dep_tc, &mut order) {
-                        true
-                    } else {
-                        clashes.push(clash);
-                        false
-                    }
-                }
-                Some(current) => {
-                    if lake_le(&dep_tc, current, &mut order) {
-                        false
-                    } else if !fixed && lake_lt(current, &dep_tc, &mut order) {
-                        true
-                    } else {
-                        clashes.push(clash);
-                        false
-                    }
-                }
-            };
-            if replace {
+            let step = toolchain_step(tc.as_ref(), fixed, &dep_tc, dep.fixed_toolchain, &mut order);
+            if step == ToolchainStep::Clash {
+                clashes.push(clash);
+            }
+            if step == ToolchainStep::Replace {
                 src = dep.entry.name.clone();
                 tc = Some(dep_tc);
                 fixed = dep.fixed_toolchain;
@@ -1161,7 +1098,7 @@ pub fn entry_dir(
 }
 
 /// Refuse a path that leaves `dir`, before a step uses it.
-fn guard(name: &str, kind: PathKind, path: &str, dir: &str) -> Result<(), Error> {
+pub(crate) fn guard(name: &str, kind: PathKind, path: &str, dir: &str) -> Result<(), Error> {
     let checked = if kind.target() {
         check_target(path, dir)
     } else {
@@ -1177,7 +1114,7 @@ fn guard(name: &str, kind: PathKind, path: &str, dir: &str) -> Result<(), Error>
 }
 
 /// The directory of a Git package: the clone, or `subDir` in the clone.
-fn package_dir(name: &str, git_dir: &str, sub: Option<&str>) -> Result<String, Error> {
+pub(crate) fn package_dir(name: &str, git_dir: &str, sub: Option<&str>) -> Result<String, Error> {
     match sub {
         Some(sub) => {
             let dir = join(git_dir, sub);
@@ -1186,6 +1123,116 @@ fn package_dir(name: &str, git_dir: &str, sub: Option<&str>) -> Result<String, E
         }
         None => Ok(git_dir.to_owned()),
     }
+}
+
+/// What a dependency does to the toolchain in `Workspace.updateToolchain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolchainStep {
+    /// The toolchain stays, and is good for the dependency.
+    Keep,
+    /// The toolchain becomes the toolchain of the dependency.
+    Replace,
+    /// The two toolchains do not agree.
+    Clash,
+}
+
+/// One step of `Workspace.updateToolchain`: the toolchain `tc` up to here
+/// against the toolchain `dep` of a dependency. The `fixed` flags are the
+/// `fixedToolchain` of the package that `tc` comes from and of the
+/// dependency.
+pub(crate) fn toolchain_step(
+    tc: Option<&ToolchainVer>,
+    fixed: bool,
+    dep: &ToolchainVer,
+    dep_fixed: bool,
+    notes: &mut Vec<Event>,
+) -> ToolchainStep {
+    let Some(tc) = tc else {
+        return ToolchainStep::Replace;
+    };
+    if dep_fixed {
+        if fixed {
+            if tc == dep {
+                ToolchainStep::Keep
+            } else {
+                ToolchainStep::Clash
+            }
+        } else if lake_le(tc, dep, notes) {
+            ToolchainStep::Replace
+        } else {
+            ToolchainStep::Clash
+        }
+    } else if lake_le(dep, tc, notes) {
+        ToolchainStep::Keep
+    } else if !fixed && lake_lt(tc, dep, notes) {
+        ToolchainStep::Replace
+    } else {
+        ToolchainStep::Clash
+    }
+}
+
+/// The Reservoir package of a `require` with no source, and its Git source.
+pub(crate) fn reservoir_source(
+    source: &mut dyn Source,
+    dep: &Require,
+) -> Result<(zan_reservoir::Package, GitSource), Error> {
+    let pretty = dep.pretty_name();
+    if dep.scope.is_empty() {
+        return Err(Error::MissingSource { name: pretty });
+    }
+    // Lake before v4.32.0 checks the text before it asks Reservoir.
+    if let InputVer::Unsupported(text) = &dep.version {
+        return Err(Error::UnsupportedVersion {
+            name: dep.name.to_string(),
+            version: text.clone(),
+        });
+    }
+    let mut pkg = match source.reservoir_package(&dep.scope, &pretty) {
+        Ok(Some(pkg)) => pkg,
+        Ok(None) => {
+            return Err(Error::NotIndexed {
+                scope: dep.scope.clone(),
+                name: pretty,
+                version: dep.version.clone(),
+            });
+        }
+        Err(cause) => {
+            return Err(Error::ReservoirFailed {
+                full_name: dep.full_name(),
+                cause,
+            });
+        }
+    };
+    match pkg.git.take() {
+        Some(git) => Ok((pkg, git)),
+        None => Err(Error::NoGitSource {
+            full_name: pkg.full_name,
+        }),
+    }
+}
+
+/// The Reservoir versions for a `require` with no source, in the order of
+/// Reservoir.
+pub(crate) fn reservoir_versions(
+    source: &mut dyn Source,
+    dep: &Require,
+) -> Result<Vec<(StdVer, Version)>, Error> {
+    let failed = |cause| Error::VersionsFailed {
+        full_name: dep.full_name(),
+        cause,
+    };
+    source
+        .reservoir_versions(&dep.scope, &dep.pretty_name())
+        .map_err(failed)?
+        .into_iter()
+        .map(|v| match StdVer::parse(&v.version) {
+            Ok(ver) => Ok((ver, v)),
+            Err(e) => Err(failed(SourceError::new(
+                zan_errors::Code::RequestFailed,
+                format!("bad version `{}`: {e}", v.version),
+            ))),
+        })
+        .collect()
 }
 
 /// `a <= b` in Lake's order of toolchains. When zan's order gives
