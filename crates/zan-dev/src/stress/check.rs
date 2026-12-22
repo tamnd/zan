@@ -5,10 +5,13 @@
 //! 3. Each toolchain has a receipt, its tree is in the store, each file
 //!    matches the tree and each object of the tree is in the store.
 //! 4. Each finished project still has the files of its tree.
-//! 5. A prune with no grace period empties `tmp/` and keeps each object of
-//!    the toolchains. Steps 2 and 3 run again after it.
-//! 6. An install of each toolchain in the store gives the same tree as an
-//!    install in a new store.
+//! 5. An install of each toolchain into the store, as the kills left it,
+//!    works and gives the same tree as an install in a new store. Each file
+//!    of the toolchain matches the tree. The workers often remove all
+//!    toolchains at the end, so this step gives step 6 toolchains to check.
+//! 6. A prune with no grace period empties `tmp/` and keeps each object of
+//!    the toolchains. Steps 2 and 3 run again after it, and each toolchain
+//!    of step 5 must still be there.
 
 use std::fs;
 use std::io;
@@ -56,6 +59,8 @@ pub(super) fn run(root: &Path, port: u16) -> Result<Report> {
     report.projects = projects(&root.join("projects"), &mut report.problems)?;
     report.tmp = names(store.tmp())?.len() as u64;
 
+    reinstall(root, &store, port, &mut report.problems)?;
+
     let lock = store.lock(|_| {})?;
     zan_toolchain::remove_stale_stamps(&dirs, &lock)?;
     let mut options = PruneOptions::new(installed_trees(&dirs)?);
@@ -70,9 +75,13 @@ pub(super) fn run(root: &Path, port: u16) -> Result<Report> {
     }
     objects(&store_root, &mut report.problems)?;
     trees(&store_root, &mut report.problems)?;
-    toolchains(&store, &mut report.problems)?;
-
-    reinstall(root, &store, port, &mut report.problems)?;
+    let left = toolchains(&store, &mut report.problems)?;
+    if left < server::VERSIONS.len() as u64 {
+        report.problems.push(format!(
+            "{left} toolchains are left after the prune, and step 5 installed {}",
+            server::VERSIONS.len()
+        ));
+    }
     Ok(report)
 }
 
@@ -257,8 +266,8 @@ fn projects(dir: &Path, problems: &mut Vec<String>) -> Result<u64> {
     Ok(count)
 }
 
-/// Install each toolchain in the store and in a new store, and compare the
-/// trees.
+/// Install each toolchain in the store and in a new store, compare the
+/// trees, and check the files in the store. A failed install is a problem.
 fn reinstall(root: &Path, store: &Store, port: u16, problems: &mut Vec<String>) -> Result<()> {
     let catalogue = server::catalogue(port);
     let client = client()?;
