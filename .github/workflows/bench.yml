@@ -125,13 +125,15 @@ jobs:
           {
             echo "## Fairness"
             echo
-            echo "- elan proxy: \`$(readlink -f ~/.elan/bin/lake)\`, $(~/.elan/bin/elan --version)"
+            echo "- elan proxy: \`$(readlink -f ~/.elan/bin/lake)\`, $(stat -c '%h links, inode %i' ~/.elan/bin/lake), $(~/.elan/bin/elan --version)"
             echo "- zan proxy: \`$(readlink -f "$ZAN_BIN/lake")\`, $("$ZAN_BIN/zan" --version)"
             echo "- toolchain of elan: \`$elan_root\`"
             echo "- toolchain of zan: \`$zan_root\`"
           } >> "$GITHUB_STEP_SUMMARY"
           cmp -s ~/.elan/bin/elan "$ZAN_BIN/zan" && fail "the elan proxy is zan"
-          [ "$(readlink -f ~/.elan/bin/lake)" = "$(readlink -f ~/.elan/bin/elan)" ] || fail "the lake proxy of elan is not elan"
+          # elan makes its proxies as hard links, so compare the files and not the paths.
+          [ ~/.elan/bin/lake -ef ~/.elan/bin/elan ] || cmp -s ~/.elan/bin/lake ~/.elan/bin/elan \
+            || fail "the lake proxy of elan is not elan"
           zan_lake=$("$ZAN_BIN/lake" --version)
           elan_lake=$(PATH="$HOME/.elan/bin:$PATH" ~/.elan/bin/lake --version)
           [ "$zan_lake" = "$elan_lake" ] || fail "different Lake versions: $zan_lake, $elan_lake"
@@ -160,6 +162,19 @@ jobs:
           zan_root=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lean)
           find -L "$PROJECT" "${zan_root%/bin/lean}" ~/.elan "$ZAN_BIN" -type f -print0 2>/dev/null \
             | xargs -0 cat > /dev/null
+          cat /proc/loadavg
+
+      # The build and the cache leave a high load average behind. Wait until
+      # it falls below 0.25 for each core, for at most 5 minutes, so that the
+      # first scenarios are not measured as loaded.
+      - name: Wait until the load falls
+        run: |
+          limit=$(awk -v cores="$(nproc)" 'BEGIN { print cores / 4 }')
+          for _ in $(seq 60); do
+            read -r load _ < /proc/loadavg
+            awk -v load="$load" -v limit="$limit" 'BEGIN { exit !(load < limit) }' && break
+            sleep 5
+          done
           cat /proc/loadavg
 
       - name: Bench
