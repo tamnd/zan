@@ -328,10 +328,15 @@ impl Store {
 
         pruned.released_bytes = released.bytes();
         for path in &trash {
-            pruned.tmp += 1;
             if !options.dry_run {
-                remove_tree(path).map_err(Error::io("remove", path))?;
+                match remove_tree(path) {
+                    Ok(()) => {}
+                    // The next prune removes the rest.
+                    Err(e) if busy_in_trash(&e) => continue,
+                    Err(e) => return Err(Error::io("remove", path)(e)),
+                }
             }
+            pruned.tmp += 1;
         }
         self.prune_tmp(options, &mut pruned)?;
         self.prune_buckets(options, &mut pruned)?;
@@ -412,6 +417,8 @@ impl Store {
     /// On Windows a directory does not move while another process has a
     /// file in it open. zan tries again for about [`zan_fs::BUSY_WAIT`] and
     /// then returns [`Error::InUse`]. The directory then stays as it was.
+    /// After the move, a file in the trash that another process still has
+    /// open stays there for the next prune.
     pub fn release(&self, path: &Path) -> Result<Option<u64>, Error> {
         fs::create_dir_all(self.tmp()).map_err(Error::io("create directory", self.tmp()))?;
         let trash = self.tmp().join(crate::store::unique(TRASH));
@@ -433,28 +440,13 @@ impl Store {
             zan_fs::sync_dir(parent)?;
         }
         let mut freed = 0;
-        let mut dir_bytes = 0;
-        let mut kept = false;
-        let mut stack = vec![trash.clone()];
-        while let Some(path) = stack.pop() {
-            let Some(meta) = stat(&path)? else { continue };
-            if meta.is_dir() {
-                dir_bytes += disk_bytes(&meta);
-                stack.extend(entries(&path)?.into_iter().map(|(p, _)| p));
-            } else if links(&meta) <= 1 {
-                remove_read_only(&path)?;
-                freed += disk_bytes(&meta);
-            } else {
-                kept = true;
-            }
+        match empty_trash(&trash, &mut freed) {
+            Ok(()) => Ok(Some(freed)),
+            // The directory is gone from its place, so the release is done.
+            // The next prune removes the rest of the trash.
+            Err(Error::Io { source, .. }) if busy_in_trash(&source) => Ok(Some(freed)),
+            Err(e) => Err(e),
         }
-        // With no hard links left, the prune has nothing to count, and the
-        // empty directories go now.
-        if !kept {
-            remove_tree(&trash).map_err(Error::io("remove", &trash))?;
-            freed += dir_bytes;
-        }
-        Ok(Some(freed))
     }
 
     /// Remove the old versions of the known buckets, for example `objects-v0`.
@@ -580,14 +572,18 @@ struct Released {
 }
 
 impl Released {
-    /// Count the entries under `path`. Symlinks are not followed.
+    /// Count the entries under `path`. Symlinks are not followed. On
+    /// Windows an entry that another process deleted but still has open
+    /// counts as gone (see [`busy_in_trash`]).
     fn scan(&mut self, path: &Path) -> Result<(), Error> {
         let mut stack = vec![path.to_path_buf()];
         while let Some(path) = stack.pop() {
-            let Some(meta) = stat(&path)? else { continue };
+            let Some(meta) = trash_stat(&path)? else {
+                continue;
+            };
             if meta.is_dir() {
                 self.own_bytes += disk_bytes(&meta);
-                stack.extend(entries(&path)?.into_iter().map(|(p, _)| p));
+                stack.extend(trash_entries(&path)?.into_iter().map(|(p, _)| p));
                 continue;
             }
             match inode(&meta) {
@@ -724,6 +720,64 @@ fn stat(path: &Path) -> Result<Option<fs::Metadata>, Error> {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::io("read the metadata of", path)(e)),
+    }
+}
+
+/// Delete the files of a trash entry that have no other hard link, and
+/// the entry itself if no file has one. `freed` counts the disk bytes of
+/// the deleted files.
+fn empty_trash(trash: &Path, freed: &mut u64) -> Result<(), Error> {
+    let mut dir_bytes = 0;
+    let mut kept = false;
+    let mut stack = vec![trash.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Some(meta) = trash_stat(&path)? else {
+            continue;
+        };
+        if meta.is_dir() {
+            dir_bytes += disk_bytes(&meta);
+            stack.extend(trash_entries(&path)?.into_iter().map(|(p, _)| p));
+        } else if links(&meta) <= 1 {
+            remove_read_only(&path)?;
+            *freed += disk_bytes(&meta);
+        } else {
+            kept = true;
+        }
+    }
+    // With no hard links left, the prune has nothing to count, and the
+    // empty directories go now.
+    if !kept {
+        remove_tree(trash).map_err(Error::io("remove", trash))?;
+        *freed += dir_bytes;
+    }
+    Ok(())
+}
+
+/// Whether an error in the trash comes from a file that another process
+/// still has open on Windows. Windows deletes such a file only when the
+/// last handle closes. Until then each stat, open or delete of it fails
+/// with "access denied", and its directory is not empty. Only zan writes
+/// the trash, so zan leaves such an entry for the next prune.
+fn busy_in_trash(e: &io::Error) -> bool {
+    zan_fs::is_busy(e) || (cfg!(windows) && e.kind() == io::ErrorKind::DirectoryNotEmpty)
+}
+
+/// Like [`stat`], for an entry of the trash: an entry that another process
+/// still has open on Windows counts as gone (see [`busy_in_trash`]).
+fn trash_stat(path: &Path) -> Result<Option<fs::Metadata>, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound || busy_in_trash(&e) => Ok(None),
+        Err(e) => Err(Error::io("read the metadata of", path)(e)),
+    }
+}
+
+/// Like [`entries`], for a directory of the trash: a directory that is
+/// about to go on Windows has no entries (see [`busy_in_trash`]).
+fn trash_entries(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
+    match entries(dir) {
+        Err(Error::Io { source, .. }) if busy_in_trash(&source) => Ok(Vec::new()),
+        result => result,
     }
 }
 

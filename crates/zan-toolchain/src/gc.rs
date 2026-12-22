@@ -411,10 +411,8 @@ pub fn remove_stale_stamps(dirs: &Dirs, _lock: &StoreLock) -> Result<u64, Error>
         let Some(dir) = name.strip_suffix(USED) else {
             continue;
         };
-        if fs::symlink_metadata(toolchains.join(dir)).is_err() {
-            if remove_stamp(&entry.path())? {
-                removed += 1;
-            }
+        if fs::symlink_metadata(toolchains.join(dir)).is_err() && remove_stamp(&entry.path())? {
+            removed += 1;
         }
     }
     Ok(removed)

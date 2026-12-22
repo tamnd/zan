@@ -347,7 +347,10 @@ impl Worker {
     fn verify(&self, toolchain: &InstalledToolchain) -> std::result::Result<Done, Failure> {
         let gone = || fs::symlink_metadata(&toolchain.path).is_err();
         let Some(receipt) = toolchain.receipt.as_ref() else {
-            return Err(problem(format!("{} has no receipt", toolchain.path.display())));
+            return Err(problem(format!(
+                "{} has no receipt",
+                toolchain.path.display()
+            )));
         };
         let tree = match self.store.tree(&receipt.tree) {
             Ok(tree) => tree,
