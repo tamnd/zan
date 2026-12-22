@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[cfg(unix)]
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
 struct Home {
@@ -65,6 +68,8 @@ impl Home {
             .env_remove("ZAN_TOOLCHAIN")
             .env_remove("ELAN_TOOLCHAIN")
             .env_remove("LAKE_PKG_URL_MAP")
+            .env_remove("LAKE_SANDBOX")
+            .env_remove("LAKE_INADVISABLY_NO_SANDBOX")
             .env("NO_COLOR", "1")
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
@@ -517,4 +522,114 @@ fn a_held_lock_stops_the_update() {
         &["update", "--lake-compat", "--dry-run"],
         &[("ZAN_LOCK_TIMEOUT", "0")],
     ));
+}
+
+/// A toolchain `name` in the toolchains directory of elan. Its `lean` and
+/// `lake` write their arguments and the two sandbox variables to
+/// `<toolchain>/runs`. `lib/lean/Init.olean` has the header that zan
+/// reads, with the Lean `version`, for example `4.38.0`.
+#[cfg(unix)]
+fn fake_toolchain(home: &Home, name: &str, version: &str) -> PathBuf {
+    let rel = format!(
+        "elan/toolchains/{}",
+        name.replace('/', "--").replace(':', "---")
+    );
+    let dir = home.dir(&rel);
+    let bin = home.dir(&format!("{rel}/bin"));
+    let script = format!(
+        "#!/bin/sh\nprintf '%s %s|%s|%s\\n' \"$(basename \"$0\")\" \"$*\" \
+         \"${{LAKE_SANDBOX-unset}}\" \"${{LAKE_INADVISABLY_NO_SANDBOX-unset}}\" >> '{}'\n",
+        dir.join("runs").display()
+    );
+    for program in ["lean", "lake"] {
+        common::write_program(&bin.join(program), &script);
+    }
+    let lib = home.dir(&format!("{rel}/lib/lean"));
+    let mut header = [0u8; 88];
+    header[..5].copy_from_slice(b"olean");
+    header[5] = 2;
+    header[7..7 + version.len()].copy_from_slice(version.as_bytes());
+    header[40..80].copy_from_slice("1".repeat(40).as_bytes());
+    fs::write(lib.join("Init.olean"), header).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn the_real_lake_gets_both_sandbox_variables() {
+    let home = Home::new();
+    let name = "leanprover/lean4-pr-releases:pr-release-1234";
+    let toolchain = fake_toolchain(&home, name, "4.39.0-pr-1234");
+    let ws = home.dir("ws");
+    fs::write(ws.join("lakefile.lean"), "import Lake\nopen Lake DSL\n").unwrap();
+    fs::write(ws.join("lean-toolchain"), format!("{name}\n")).unwrap();
+    let runs = toolchain.join("runs");
+    for (vars, want) in [
+        (
+            &[("LAKE_SANDBOX", "1"), ("LAKE_INADVISABLY_NO_SANDBOX", "1")][..],
+            "lake update|1|1",
+        ),
+        (&[("LAKE_SANDBOX", "1")][..], "lake update|1|unset"),
+        (&[("LAKE_SANDBOX", "true")][..], "lake update|true|unset"),
+    ] {
+        let _ = fs::remove_file(&runs);
+        ok(&home.zan_with(&ws, &["update", "--lake-compat"], vars));
+        assert_eq!(fs::read_to_string(&runs).unwrap(), format!("{want}\n"));
+    }
+}
+
+/// With `LAKE_SANDBOX=1`, zan does not run the `lakefile.lean` of a
+/// dependency. The error gives the Lake command for `zan update`.
+#[cfg(unix)]
+#[test]
+fn lake_sandbox_stops_the_lakefile_of_a_dependency() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let toolchain = fake_toolchain(&home, V38, "4.38.0");
+    let dep = home.dir("up/dep");
+    home.git(&dep, &["init", "-q"]);
+    fs::write(
+        dep.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\npackage dep\n",
+    )
+    .unwrap();
+    fs::write(dep.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+    home.commit(&dep, "first");
+    let ws = home.workspace(V38, &file_url(&dep));
+
+    let out = home.zan_with(&ws, &["update", "--lake-compat"], &[("LAKE_SANDBOX", "1")]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert_eq!(
+        stderr.lines().next(),
+        Some(
+            "error[Z0318]: .lake/packages/dep/lakefile.lean: LAKE_SANDBOX is set, and zan has \
+             no sandbox for the code of this lakefile"
+        ),
+        "{stderr}"
+    );
+    // This toolchain has no `Lake.CLI.Sandbox`, so no `lake --sandbox`.
+    assert!(
+        stderr.contains("has no sandbox. Lake has one from v4.38"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("--sandbox"), "{stderr}");
+    assert!(
+        stderr.contains("If you trust this lakefile, set LAKE_INADVISABLY_NO_SANDBOX=1"),
+        "{stderr}"
+    );
+
+    let cli = toolchain.join("lib/lean/Lake/CLI");
+    fs::create_dir_all(&cli).unwrap();
+    fs::write(cli.join("Sandbox.olean"), b"").unwrap();
+    let out = home.zan_with(&ws, &["update", "--lake-compat"], &[("LAKE_SANDBOX", "1")]);
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains(&format!("run `lake --sandbox update` in {}", ws.display())),
+        "{stderr}"
+    );
+    assert!(!toolchain.join("runs").exists());
+    assert!(!ws.join("lake-manifest.json").exists());
 }

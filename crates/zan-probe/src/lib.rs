@@ -29,6 +29,9 @@
 //! for example on Windows, zan asks the toolchain's own Lake with
 //! `lake translate-config toml` (spec 8.6.6). That answer is partial: it has
 //! no scripts, custom targets, facets or hooks.
+//!
+//! With `LAKE_SANDBOX=1`, zan does not run the code of a `lakefile.lean`
+//! at all: it has no sandbox. See [`check_unsandboxed`].
 
 mod cache;
 mod compile;
@@ -38,10 +41,11 @@ mod key;
 mod lake;
 mod output;
 mod run;
+mod sandbox;
 mod toolchain;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,6 +54,10 @@ pub use epoch::{EPOCHS, Epoch, KNOWN, Known, for_githash, nearest_older};
 pub use error::{Error, Limit};
 pub use output::{ProbeOutput, Require, Source, Version};
 pub use run::Limits;
+pub use sandbox::{
+    LAKE_INADVISABLY_NO_SANDBOX, LAKE_SANDBOX, SandboxAsk, Unsandboxed, check_unsandboxed,
+    lake_has_sandbox,
+};
 pub use toolchain::{Toolchain, platform};
 
 use cache::Cache;
@@ -206,6 +214,8 @@ pub struct Probe {
     cache: Cache,
     limits: Limits,
     reconfigure: bool,
+    sandbox: SandboxAsk,
+    command: Option<(String, PathBuf)>,
 }
 
 impl Probe {
@@ -220,6 +230,8 @@ impl Probe {
             cache: Cache::new(cache),
             limits: Limits::default(),
             reconfigure: false,
+            sandbox: SandboxAsk::from_env(),
+            command: None,
         }
     }
 
@@ -234,6 +246,24 @@ impl Probe {
     #[must_use]
     pub fn reconfigure(mut self, reconfigure: bool) -> Self {
         self.reconfigure = reconfigure;
+        self
+    }
+
+    /// Use this answer to `LAKE_SANDBOX` in place of the environment of
+    /// this process. [`Probe::new`] reads the environment.
+    #[must_use]
+    pub fn sandbox(mut self, sandbox: SandboxAsk) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// The Lake command that does the work of the zan command, for example
+    /// `update` for `zan update`, and the workspace where the user runs
+    /// it. With `LAKE_SANDBOX=1`, the error tells the user to run
+    /// `lake --sandbox update` there.
+    #[must_use]
+    pub fn command(mut self, command: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
+        self.command = Some((command.into(), dir.into()));
         self
     }
 
@@ -297,6 +327,7 @@ impl Probe {
     ///
     /// zan uses it to compare the probe with Lake.
     pub fn ask_lake(&self, toolchain: &Toolchain, req: &Request) -> Result<Loaded, Error> {
+        self.check_sandbox(toolchain, req)?;
         self.run_lake(toolchain, &req.resolved()?, &mut |_| {})
     }
 
@@ -375,6 +406,7 @@ impl Probe {
         req: &Request,
         progress: &mut dyn FnMut(Step<'_>),
     ) -> Result<Loaded, Error> {
+        self.check_sandbox(toolchain, req)?;
         let why = match self.plan(toolchain) {
             Plan::Probe { epoch, nearest } => {
                 match self.run_probe(epoch, nearest, toolchain, req, progress) {
@@ -389,6 +421,35 @@ impl Probe {
             why: &why,
         });
         self.run_lake(toolchain, req, progress)
+    }
+
+    /// Stop if the user asks for a sandbox and the configuration is a
+    /// `lakefile.lean`. The probe and Lake both run its code. A
+    /// `lakefile.toml` has no code.
+    fn check_sandbox(&self, toolchain: &Toolchain, req: &Request) -> Result<(), Error> {
+        if req.file.extension() == Some(OsStr::new("toml")) {
+            return Ok(());
+        }
+        // The path in the package: for a dependency, `ws_dir` can be a
+        // directory that zan made for the read.
+        let package = if req.rel_dir == Path::new(".") {
+            req.file.display().to_string()
+        } else {
+            req.rel_dir.join(&req.file).display().to_string()
+        };
+        let (command, dir) = match &self.command {
+            Some((command, dir)) => (command.as_str(), dir.as_path()),
+            None => ("", req.ws_dir.as_path()),
+        };
+        check_unsandboxed(
+            self.sandbox,
+            toolchain,
+            &Unsandboxed {
+                package: &package,
+                dir,
+                command,
+            },
+        )
     }
 
     /// Ask Lake, and cache its answer if zan can see each input.

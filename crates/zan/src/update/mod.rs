@@ -568,6 +568,10 @@ impl Session<'_> {
         let mut prober = Prober::new(self.store, &ws, || {
             crate::proxy::toolchain_dir(cx, global, active)
         });
+        // `zan add` and `zan remove` give the root.
+        if wanted.root.is_none() {
+            prober = prober.for_update();
+        }
         let first = start.is_none();
         let config = match wanted.root {
             Some(root) => root(&name)?,

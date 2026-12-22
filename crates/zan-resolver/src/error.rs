@@ -242,6 +242,8 @@ impl Error {
             | Error::ReservoirFailed { cause, .. }
             | Error::VersionsFailed { cause, .. }
             | Error::Read { cause, .. } => cause.code,
+            // The user set `LAKE_SANDBOX`, and the lakefile is valid.
+            Error::Config { cause, .. } if cause.code == Code::LakefileSandbox => cause.code,
             Error::VersionNotFound { .. } => Code::VersionNotFound,
             Error::NoHead { .. }
             | Error::NoGitSource { .. }
@@ -266,7 +268,10 @@ impl Error {
             | Error::ReservoirFailed { cause: c, .. }
             | Error::VersionsFailed { cause: c, .. }
             | Error::Config { cause: c, .. }
-            | Error::Read { cause: c, .. } => diagnostic.cause(c.message.clone()),
+            | Error::Read { cause: c, .. } => {
+                let diagnostic = diagnostic.cause(c.message.clone());
+                c.hints.iter().fold(diagnostic, |d, h| d.hint(h.clone()))
+            }
             Error::UnknownPackage { .. } => {
                 diagnostic.hint("Give the name of a `require` of the root or of a manifest entry")
             }

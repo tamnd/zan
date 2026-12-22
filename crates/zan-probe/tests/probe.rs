@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zan_errors::Code;
-use zan_probe::{Epoch, Error, Limit, Limits, Probe, Request, Step, Toolchain, for_githash};
+use zan_probe::{
+    Epoch, Error, Limit, Limits, Probe, Request, SandboxAsk, Step, Toolchain, for_githash,
+};
 
 const GITHASH: &str = "f0762daa887268d43a6198ba4c4eed7f8e3ad59b";
 
@@ -184,8 +186,10 @@ impl Fixture {
         }
     }
 
+    /// The probe, with no sandbox asked for, whatever the environment of
+    /// the test says.
     fn probe(&self) -> Probe {
-        Probe::new(&self.tools, &self.cache)
+        Probe::new(&self.tools, &self.cache).sandbox(SandboxAsk::Off)
     }
 
     fn request(&self) -> Request {
@@ -517,6 +521,69 @@ fn a_toolchain_older_than_each_known_one_asks_lake() {
         assert!(f.probe().load(&old, &f.request()).unwrap().fresh);
     }
     assert_eq!(count(&lake_runs), 3);
+}
+
+#[test]
+fn with_lake_sandbox_zan_runs_no_lakefile_code() {
+    let f = Fixture::new();
+    let first = f.probe().load(&f.toolchain, &f.request()).unwrap();
+    let on = f.probe().sandbox(SandboxAsk::On).command("update", &f.ws);
+
+    // An output from the cache runs nothing.
+    let hit = on.load(&f.toolchain, &f.request()).unwrap();
+    assert!(!hit.fresh);
+    assert_eq!(hit.key, first.key);
+
+    // The fake toolchain has no `Lake.CLI.Sandbox`, as before v4.38.
+    let e = on
+        .clone()
+        .reconfigure(true)
+        .load(&f.toolchain, &f.request())
+        .unwrap_err();
+    assert!(matches!(e, Error::Sandbox { .. }), "{e:?}");
+    assert_eq!(e.code(), Code::LakefileSandbox);
+    assert_eq!(
+        e.to_string(),
+        "lakefile.lean: LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile"
+    );
+    let hints = e.to_diagnostic().hints().to_vec();
+    assert_eq!(
+        hints,
+        [
+            "The Lake of this toolchain has no sandbox. Lake has one from v4.38",
+            "If you trust this lakefile, set LAKE_INADVISABLY_NO_SANDBOX=1",
+        ]
+    );
+
+    let sandbox = f.toolchain.dir().join("lib/lean/Lake/CLI/Sandbox.olean");
+    fs::create_dir_all(sandbox.parent().unwrap()).unwrap();
+    fs::write(&sandbox, b"").unwrap();
+    f.write_lakefile("import Lake\nopen Lake DSL\n-- an edit\n");
+    let e = on.load(&f.toolchain, &f.request()).unwrap_err();
+    assert_eq!(
+        e.to_diagnostic().hints()[0],
+        format!(
+            "Lake can run the lakefile in a sandbox: run `lake --sandbox update` in {}",
+            f.ws.display()
+        )
+    );
+    assert_eq!(f.runs(), 1);
+
+    // The Lake fallback runs the lakefile too.
+    let old = f.unknown_toolchain("4.31.0");
+    let e = on.load(&old, &f.request()).unwrap_err();
+    assert_eq!(e.code(), Code::LakefileSandbox);
+    let e = on.ask_lake(&old, &f.request()).unwrap_err();
+    assert_eq!(e.code(), Code::LakefileSandbox);
+    assert_eq!(count(&old.dir().join("lake-runs")), 0);
+
+    // A `lakefile.toml` has no code.
+    fs::write(f.ws.join("lakefile.toml"), "name = \"fake\"\n").unwrap();
+    let toml = on
+        .load(&f.toolchain, &Request::new(&f.ws, "lakefile.toml"))
+        .unwrap();
+    assert!(toml.fresh);
+    assert_eq!(f.runs(), 2);
 }
 
 #[test]
