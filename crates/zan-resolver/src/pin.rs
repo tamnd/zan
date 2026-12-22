@@ -1,4 +1,4 @@
-//! Whether a pin that Lake ignores matters.
+//! Whether a pin that Lake ignores matters, and how to keep a pin.
 
 use std::collections::BTreeSet;
 
@@ -49,10 +49,30 @@ fn is_branch(source: &mut dyn Source, pin: &PinOf) -> bool {
     }
 }
 
+/// The `rev` for a `require` that must stay at the commit `rev` of the
+/// repository at `url`. This is `input_rev` if it is a tag of that commit.
+/// Else it is the commit: a branch moves, and the next `lake update` would
+/// take another commit. If the source cannot give the refs, the answer is
+/// also the commit.
+pub fn lasting_rev(
+    source: &mut dyn Source,
+    url: &str,
+    rev: &str,
+    input_rev: Option<&str>,
+) -> String {
+    let tag = input_rev.filter(|input| {
+        source.refs(url).is_ok_and(|refs| {
+            find_ref(&refs, input)
+                .is_some_and(|r| r.name.starts_with("refs/tags/") && r.commit() == rev)
+        })
+    });
+    tag.unwrap_or(rev).to_owned()
+}
+
 /// Whether two URLs name the same repository. The check ignores a `/`
 /// or `.git` at the end, and the case. A repository that moved, such as
 /// `mhuisi/lean4-cli`, has two URLs with the same refs.
-fn same_repo(source: &mut dyn Source, a: &str, b: &str) -> bool {
+pub fn same_repo(source: &mut dyn Source, a: &str, b: &str) -> bool {
     let trim = |url: &str| {
         let url = url.trim_end_matches('/');
         url.strip_suffix(".git").unwrap_or(url).to_owned()

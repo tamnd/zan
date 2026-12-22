@@ -1108,6 +1108,18 @@ fn e_to_diagnostic(file: &str, e: &zan_manifest::json::SyntaxError) -> Diagnosti
         .cause(e.to_string())
 }
 
+/// Record the project in the workspace `ws`, so that `zan gc` keeps its
+/// toolchain. The resolver does this too, so it is for the runs of
+/// `zan lock` with no resolver. It uses no network, so a channel in
+/// `lean-toolchain` stays a channel.
+fn note_project(cx: &Context, ws: &Path) {
+    let name =
+        read_toolchain(ws).and_then(|text| zan_toolchain::parse_in(&text, ws, &cx.dirs).ok());
+    if let Some(name) = name {
+        crate::proxy::note_project(cx, ws, &name.to_string());
+    }
+}
+
 /// `zan lock --normalize`: write the manifest again in the format of Lake.
 /// It does not resolve, and changes no value.
 fn normalize(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
@@ -1142,9 +1154,11 @@ fn normalize(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let new = normalized(&file, bytes)?;
     if new.as_bytes() == bytes {
         out.summary(&format!("{file} is already in the format of Lake"));
+        note_project(&cx, ws);
         return Ok(());
     }
     write_files(ws, &[start.with(new.as_bytes())])?;
+    note_project(&cx, ws);
     out.summary(&format!("Wrote {file} in the format of Lake"));
     Ok(())
 }

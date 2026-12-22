@@ -23,6 +23,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - When the store already has the Mathlib release tag, for example from an earlier project, `zan new --mathlib` takes it from the store and prints its commit. With the packages in the store too, it uses no network to get them.
 - `zan cache get` for Mathlib now checks each file that it unpacks against the hash in the trace of its module. zan removes the files of a module that fails and downloads it again; a second failure is error Z0106. If zan stops before the check, the next `zan cache get` checks these modules first. A trace from Lake v4.24.0 or older has no hashes, so zan does not check it.
 - `zan add` with no revision now works when a package has no revision for the exact toolchain. In a project with a stable release, it takes the newest revision for a lower patch release of the same minor version, and says so. For example, `zan add batteries` with v4.37.1 takes the tag `v4.37.0`. Mathlib and packages that need Mathlib still need the exact toolchain.
+- `zan add` with no revision keeps the revision of a package that `lake-manifest.json` already has through another package, and says so. Before, `zan add batteries` in a project with Mathlib could replace the pin of Mathlib, and Lake then built Mathlib from source. If you give another revision than the pin of Mathlib, zan warns with Z0408.
 
 ### Fixed
 

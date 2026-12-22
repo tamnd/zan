@@ -654,6 +654,157 @@ fn lake_sandbox_stops_add_before_the_lakefile_of_the_package() {
     assert!(!toolchain.join("runs").exists());
 }
 
+/// A repository `c` with two commits, and a repository `mathlib` that
+/// requires `c` at `main` and has its first commit in the manifest. The
+/// workspace `app` requires `mathlib`.
+struct Inherited {
+    home: Home,
+    ws: PathBuf,
+    /// The URL of `c`.
+    url: String,
+    /// The commit of `c` that Mathlib pins.
+    pinned: String,
+    /// The newest commit of `c`.
+    newest: String,
+}
+
+impl Inherited {
+    /// `rev` is the `rev` of `c` in the lakefile of `mathlib`. It is also a
+    /// tag of the first commit of `c`, if it is not `main`.
+    fn new(rev: &str) -> Self {
+        let home = Home::new();
+        let (url, pinned) = home.package("c", V38);
+        let c = home.dir("up/c");
+        if rev != "main" {
+            home.git(&c, &["tag", rev]);
+        }
+        let (mathlib_url, _) = home.package_with(
+            "mathlib",
+            V38,
+            &format!("\n[[require]]\nname = \"c\"\ngit = \"{url}\"\nrev = \"{rev}\"\n"),
+        );
+        let mathlib = home.dir("up/mathlib");
+        ok(&home.zan(&mathlib, &["update"]));
+        home.git(&mathlib, &["add", "lake-manifest.json"]);
+        home.git(&mathlib, &["commit", "-q", "-m", "pin"]);
+
+        fs::write(c.join("README"), "two\n").unwrap();
+        home.git(&c, &["add", "-A"]);
+        home.git(&c, &["commit", "-q", "-m", "two"]);
+        let newest = home.git(&c, &["rev-parse", "HEAD"]);
+        let ws = home.workspace(APP);
+        let app = Self {
+            home,
+            ws,
+            url,
+            pinned,
+            newest,
+        };
+        app.run(&["add", "mathlib", "--git", &mathlib_url, "--rev", "main"]);
+        assert_eq!(app.rev(), app.pinned);
+        app
+    }
+
+    /// Run zan, which must succeed, and give its stderr. zan fetches a file
+    /// URL of a dependency only when the user gives it.
+    fn run(&self, args: &[&str]) -> String {
+        let map = format!("{{\"c\": \"{}\"}}", self.url);
+        ok(&self
+            .home
+            .zan_env(&self.ws, args, &[("LAKE_PKG_URL_MAP", &map)]))
+    }
+
+    /// The commit of `c` in the manifest of the workspace.
+    fn rev(&self) -> String {
+        let manifest = manifest(&self.ws);
+        let entry = manifest["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "c")
+            .unwrap();
+        entry["rev"].as_str().unwrap().to_owned()
+    }
+
+    fn lakefile(&self) -> String {
+        fs::read_to_string(self.ws.join("lakefile.toml")).unwrap()
+    }
+}
+
+/// Another commit than the pin of Mathlib makes the Mathlib cache useless.
+#[test]
+fn add_keeps_the_revision_of_an_inherited_package() {
+    if !git_works() {
+        return;
+    }
+    let app = Inherited::new("main");
+    let stderr = app.run(&["add", "c", "--git", &app.url]);
+    assert_eq!(app.rev(), app.pinned, "{stderr}");
+    let short = &app.pinned[..7];
+    assert!(
+        stderr.contains(&format!(
+            "Resolved c → {}@{short} (rev {short}, already in the manifest)",
+            app.url
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "the project already has c through another package, so zan keeps that revision"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Z0408"), "{stderr}");
+    // The branch `main` moves, so the lakefile has the commit.
+    let lakefile = app.lakefile();
+    assert!(
+        lakefile.contains(&format!("rev = \"{}\"", app.pinned)),
+        "{lakefile}"
+    );
+
+    // A tag stays at its commit, so the lakefile has the tag.
+    let app = Inherited::new("v1");
+    let stderr = app.run(&["add", "c", "--git", &app.url]);
+    assert_eq!(app.rev(), app.pinned, "{stderr}");
+    let lakefile = app.lakefile();
+    assert!(lakefile.contains("rev = \"v1\""), "{lakefile}");
+}
+
+#[test]
+fn add_warns_when_the_revision_is_not_the_pin_of_mathlib() {
+    if !git_works() {
+        return;
+    }
+    let app = Inherited::new("main");
+    let stderr = app.run(&["add", "c", "--git", &app.url, "--rev", "main"]);
+    assert_eq!(app.rev(), app.newest, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "warning[Z0408]: Your lakefile gives c at {}, but Mathlib pins it at {}",
+            &app.newest[..7],
+            &app.pinned[..7]
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the Mathlib cache does not fit"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`zan remove c` to use the revision of Mathlib again"),
+        "{stderr}"
+    );
+
+    // The hint is right.
+    let stderr = app.run(&["remove", "c"]);
+    assert_eq!(app.rev(), app.pinned, "{stderr}");
+
+    // The pin of Mathlib gives no warning.
+    let stderr = app.run(&["add", "c", "--git", &app.url, "--rev", &app.pinned]);
+    assert_eq!(app.rev(), app.pinned, "{stderr}");
+    assert!(!stderr.contains("Z0408"), "{stderr}");
+}
+
 // `zan gc` keeps the toolchain of a recorded project. zan writes one line a
 // day for a project, so each command runs with an empty record.
 #[test]

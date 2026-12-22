@@ -11,7 +11,7 @@ use zan_resolver::select::{
     select,
 };
 use zan_resolver::{
-    ConfigLang, Location, PinOf, Ref, Refs, Require, Source, SourceError, pin_fits,
+    ConfigLang, Location, PinOf, Ref, Refs, Require, Source, SourceError, lasting_rev, pin_fits,
 };
 use zan_version::lake::ToolchainVer;
 
@@ -676,4 +676,18 @@ fn a_branch_pin_admits_commits_that_are_not_older() {
     let mut other = pin_at("same", None);
     other.url = "https://example.com/other".to_owned();
     assert!(!pin_fits(&mut repo, &other, &main));
+}
+
+#[test]
+fn a_rev_that_lasts_is_a_tag_of_the_commit_or_the_commit() {
+    let mut repo = Repo::new()
+        .tag("v1", &lean("v4.38.0"))
+        .tip(&lean("v4.39.0"));
+    let mut rev = |rev: &str, input: Option<&str>| lasting_rev(&mut repo, URL, rev, input);
+    assert_eq!(rev("commit-v1", Some("v1")), "v1");
+    // The tag moved after the manifest was written.
+    assert_eq!(rev("old", Some("v1")), "old");
+    // A branch moves.
+    assert_eq!(rev("commit-main", Some("main")), "commit-main");
+    assert_eq!(rev("commit-v1", None), "commit-v1");
 }

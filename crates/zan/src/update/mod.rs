@@ -110,7 +110,9 @@ use crate::toolchain::Context;
 use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, write_files};
 use hooks::MATHLIB;
-pub(crate) use plain::{cache_note, changes, check_names, mathlib_clone_pins, show_changes};
+pub(crate) use plain::{
+    cache_note, changes, check_names, mathlib_clone_pins, not_the_pin_of_mathlib, show_changes,
+};
 pub(crate) use source::LazyGit;
 pub(crate) use source::Prober;
 use source::RealSource;

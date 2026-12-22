@@ -10,6 +10,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
+use common::recorded;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
 const M: &str = "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -553,6 +557,40 @@ fn normalize_writes_the_format_of_lake() {
         text.contains("lake-manifest.json is already in the format of Lake"),
         "{text}"
     );
+}
+
+// `zan gc` keeps the toolchain of a recorded project. zan writes one line a
+// day for a project, so each command runs with an empty record. `zan lock`
+// that writes the manifest runs the resolver, which records the project.
+#[test]
+fn lock_with_no_change_and_normalize_record_the_project() {
+    let ws = Ws::new();
+    // A name with no origin is a release of leanprover/lean4.
+    ws.write("lean-toolchain", "v4.38.0\n");
+    let dir = ws.dir.to_str().unwrap();
+    let dir = PathBuf::from(dir.strip_prefix(r"\\?\").unwrap_or(dir));
+    let expected = [(dir, "leanprover/lean4:v4.38.0".to_owned())];
+    let compact = good_manifest().replace('\n', "");
+    for (args, before) in [
+        (&["lock"][..], good_manifest()),
+        (&["lock", "--normalize"], good_manifest()),
+        (&["lock", "--normalize"], compact),
+    ] {
+        ws.write("lake-manifest.json", &before);
+        let data = ws.dir.parent().unwrap().join("data");
+        let _ = fs::remove_dir_all(&data);
+        let vars = [("ZAN_HOME", data.to_str().unwrap())];
+
+        // `--check` writes nothing.
+        ws.zan_env(&["lock", "--check"], &vars);
+        assert_eq!(recorded(&data), [], "{args:?}");
+
+        let out = ws.zan_env(args, &vars);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {text}");
+        assert_eq!(ws.read("lake-manifest.json"), good_manifest());
+        assert_eq!(recorded(&data), expected, "{args:?}");
+    }
 }
 
 #[test]
