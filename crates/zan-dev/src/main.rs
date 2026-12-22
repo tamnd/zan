@@ -5,6 +5,8 @@
 //! zan-dev catalogue --check [--data DIR]
 //! zan-dev bench --project DIR --zan DIR [--elan DIR] [--file FILE] [--runs N] [--warmup N] [--only ID]... [--out FILE]
 //! zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--toolchain NAME] [--file FILE]... [--out FILE]
+//! zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N]
+//!                [--no-faults] [--dir DIR] [--keep]
 //! ```
 //!
 //! `catalogue` makes the toolchain catalogue again from
@@ -21,6 +23,8 @@
 //! `bench` times the commands of zan against elan and Lake (spec 13.9).
 //! `replay-setup-file` compares the `setup-file` memo of the `lake` proxy
 //! with Lake over many editor requests (spec 18.3).
+//! `stress` runs many processes on one store, kills some of them, and
+//! checks the store at the end. See the `stress` module.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -28,6 +32,7 @@ mod bench;
 mod catalogue;
 mod measure;
 mod replay;
+mod stress;
 
 use std::process::ExitCode;
 
@@ -37,8 +42,9 @@ fn main() -> ExitCode {
         Some("catalogue") => catalogue::run(&args[1..]),
         Some("bench") => bench::run(&args[1..]),
         Some("replay-setup-file") => replay::run(&args[1..]),
+        Some("stress") => stress::run(&args[1..]),
         _ => Err(
-            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]"
+            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
                 .into(),
         ),
     };

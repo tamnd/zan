@@ -12,6 +12,10 @@
 //! frees their objects. [`Store::release`] moves the directory into a trash
 //! entry of `tmp/`, and the prune counts the hard links in the trash as
 //! gone. Only a writer can then make an object young.
+//!
+//! One limit stays: the delete of a trash entry sets the ctime of each
+//! object that a kept toolchain shares with the removed one. If the kept
+//! toolchain goes in the next hour, its shared objects go one hour later.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
