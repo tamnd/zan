@@ -209,6 +209,16 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: python3 installer/publish-crates.py
 
+  self-update:
+    name: Self update
+    needs: [plan, publish]
+    permissions:
+      contents: read
+    # actionlint does not know the new `$/` form for this repository yet.
+    uses: ./.github/workflows/self-update.yml # zizmor: ignore[self-repository]
+    with:
+      to: ${{ needs.plan.outputs.version }}
+
   image:
     name: Publish the container image
     needs: [plan, publish]

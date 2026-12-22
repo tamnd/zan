@@ -28,6 +28,11 @@ impl Personality {
     /// The file stem is used, so `lean.exe` and `/usr/bin/lean` are both
     /// `lean`. A stem that starts with `zan` (for example `zan-dev`) is the
     /// zan CLI, so that a renamed development build still works.
+    ///
+    /// A stem that starts with `.zan-new-` is the zan CLI too. `zan self
+    /// update` writes the new binary as `.zan-new-<pid>` and runs it with
+    /// `--version` before it replaces the old binary. zan 0.0.3 does this,
+    /// so the release that it installs must answer to that name.
     pub fn from_argv0(argv0: &OsStr) -> Self {
         let Some(stem) = Path::new(argv0).file_stem().and_then(OsStr::to_str) else {
             return Self::Zan;
@@ -42,7 +47,7 @@ impl Personality {
             "lake" => Self::Lake,
             "elan" => Self::Elan,
             "" => Self::Zan,
-            s if s.starts_with("zan") => Self::Zan,
+            s if s.starts_with("zan") || s.starts_with(".zan-new-") => Self::Zan,
             _ => Self::Proxy(stem),
         }
     }
@@ -122,6 +127,14 @@ mod tests {
             Personality::Proxy("leanchecker".into())
         );
         assert_eq!(p(""), Personality::Zan);
+    }
+
+    #[test]
+    fn the_new_binary_of_an_update_is_zan() {
+        assert_eq!(p("/home/a/.local/bin/.zan-new-4242"), Personality::Zan);
+        assert_eq!(p(".zan-new-4242.exe"), Personality::Zan);
+        assert_eq!(p(".lean"), Personality::Proxy(".lean".into()));
+        assert_eq!(p(".zan-old-1"), Personality::Proxy(".zan-old-1".into()));
     }
 
     #[test]
