@@ -222,6 +222,40 @@ pub fn sync_filesystem(path: &Path) -> Result<bool> {
     }
 }
 
+/// Whether [`sync_filesystem`] reports a failed write-back. Linux does so
+/// from 5.8. Before 5.8, `syncfs` returned 0 also when the kernel could not
+/// write some data, and only an `fsync` of the file reported the error.
+/// Other platforms have no `syncfs`, so the result is `false`.
+pub fn syncfs_reports_errors() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        static REPORTS: OnceLock<bool> = OnceLock::new();
+        *REPORTS.get_or_init(|| {
+            let uname = rustix::system::uname();
+            kernel_at_least(&uname.release().to_string_lossy(), (5, 8))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Whether a Linux release such as `6.8.0-1017-azure` is at least `min`.
+/// A release that zan cannot read counts as older.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    expect(dead_code, reason = "only Linux has syncfs")
+)]
+fn kernel_at_least(release: &str, min: (u32, u32)) -> bool {
+    let mut parts = release.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
+    match (major, minor) {
+        (Some(major), Some(minor)) => (major, minor) >= min,
+        _ => false,
+    }
+}
+
 /// Returns `true` if `name` is the name of a temporary file from this module.
 #[allow(
     clippy::case_sensitive_file_extension_comparisons,
@@ -254,4 +288,21 @@ fn set_mode(file: &File, mode: u32) -> io::Result<()> {
     let mut perms = file.metadata()?.permissions();
     perms.set_readonly(mode & 0o222 == 0);
     file.set_permissions(perms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kernel_at_least;
+
+    #[test]
+    fn kernel_releases() {
+        assert!(kernel_at_least("5.8.0", (5, 8)));
+        assert!(kernel_at_least("6.8.0-1017-azure", (5, 8)));
+        assert!(kernel_at_least("5.15.0-125-generic", (5, 8)));
+        assert!(kernel_at_least("7.0.0-1024-azure", (5, 8)));
+        assert!(!kernel_at_least("5.4.0-200-generic", (5, 8)));
+        assert!(!kernel_at_least("4.18.0-553.el8_10.x86_64", (5, 8)));
+        assert!(!kernel_at_least("", (5, 8)));
+        assert!(!kernel_at_least("six", (5, 8)));
+    }
 }

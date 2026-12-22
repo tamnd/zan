@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Changed
+
+- On Linux 5.8 and later, `zan toolchain install` makes the names of a new toolchain durable with one `syncfs` in place of an `fsync` for each of its about 920 directories. On a busy disk this step went from a median of 36.5 s to 3.9 s. On older kernels, where `syncfs` does not report a failed write, on macOS and on Windows, zan still syncs each directory, and it does so too when `syncfs` fails.
+
 ### For zan developers
 
 - `zan-git` repairs the pack of a revision when git cannot read it. zan checks only the ends of a pack before it uses it, so damage in the middle showed up as a failed checkout, and each later checkout of that revision failed the same way. Now, when git fails to read the files from the pack, zan removes the pack, makes it again from the store and tries once more. git reads from the pack with no network, so a network error cannot hide the damage.
