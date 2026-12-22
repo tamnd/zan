@@ -1,49 +1,28 @@
 name: Bench
 
-# Time zan against elan and Lake on a Mathlib project (spec 13). Both tools
-# use the same project and the same Lean release. The job writes the table to
-# the job summary and uploads the JSON of `zan-dev bench`.
-#
-# The `repeat` job sends `lake setup-file` requests with Mathlib imports to the
-# proxy many times, `import Mathlib.Data.Real.Basic` and `import Mathlib`,
-# with `/bin/true` in the same loop as the floor. Set
-# `runs` to 0 to run only this job, and `repeats` to 0 to skip it.
+# A one-off measurement on a branch that is not merged: `zan cache get` in a
+# fresh clone of a Mathlib project, with no toolchain installed, for two
+# commits of zan. Each run starts with empty zan folders (no toolchain, no
+# Git store, no `.ltar` files) and an empty page cache. The two commits take
+# turns, and the first of each pair changes: B A, A B, B A, ...
 
 on:
   workflow_dispatch:
     inputs:
-      zan-version:
-        description: "A released zan version, such as 0.0.3. Empty: build zan from the ref."
-        required: false
-        default: ""
+      before:
+        description: "The commit of zan before the change."
+        required: true
+      after:
+        description: "The commit of zan after the change."
+        required: true
       lean:
         description: "The Lean release and the Mathlib tag."
         required: false
         default: "v4.37.1"
       runs:
-        description: "Measured runs for each scenario. 0: no bench job."
-        required: false
-        default: "20"
-      repeats:
-        description: "Repeats of each setup-file request in the repeat job. 0: no repeat job."
-        required: false
-        default: "200"
-      warmup:
-        description: "Warm-up runs for each scenario."
-        required: false
-        default: "3"
-      cold-runs:
-        description: "Runs of a cold `zan cache get` and of `lake exe cache get` from the cache server (S7), each. 0: no cold runs."
+        description: "Runs for each commit."
         required: false
         default: "5"
-      mirror-runs:
-        description: "Runs of a cold `zan cache get` from a mirror on the runner, after the cold runs."
-        required: false
-        default: "1"
-      dirty-background-mb:
-        description: "An experiment: each zan run also runs once with vm.dirty_background_bytes set to this many MB, in turns with the default. Empty: no such runs."
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -56,355 +35,116 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
-  ELAN_VERSION: "4.5.0"
 
 jobs:
-  bench:
-    name: Bench
-    if: ${{ inputs.runs != '0' }}
+  cold:
+    name: Cold get of a fresh clone
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Check the inputs
         env:
-          ZAN_VERSION: ${{ inputs.zan-version }}
+          BEFORE: ${{ inputs.before }}
+          AFTER: ${{ inputs.after }}
           LEAN: ${{ inputs.lean }}
           RUNS: ${{ inputs.runs }}
-          WARMUP: ${{ inputs.warmup }}
-          COLD_RUNS: ${{ inputs.cold-runs }}
-          MIRROR_RUNS: ${{ inputs.mirror-runs }}
-          DIRTY_BACKGROUND_MB: ${{ inputs.dirty-background-mb }}
         run: |
-          [[ -z "$ZAN_VERSION" || "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
+          [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$AFTER" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
           [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
-          [[ "$RUNS" =~ ^[0-9]+$ && "$WARMUP" =~ ^[0-9]+$ ]] || { echo "bad runs or warmup"; exit 1; }
-          [[ "$COLD_RUNS" =~ ^[0-9]+$ && "$MIRROR_RUNS" =~ ^[0-9]+$ ]] || { echo "bad cold-runs or mirror-runs"; exit 1; }
-          [[ -z "$DIRTY_BACKGROUND_MB" || "$DIRTY_BACKGROUND_MB" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "bad dirty-background-mb"; exit 1; }
-          {
-            echo "ZAN_BIN=$RUNNER_TEMP/zan-bin"
-            echo "PROJECT=$RUNNER_TEMP/bench"
-            echo "MATHLIB_CACHE_DIR=$RUNNER_TEMP/mathlib-cache"
-            echo "TOOLCHAIN=leanprover/lean4:$LEAN"
-          } >> "$GITHUB_ENV"
+          [[ "$RUNS" =~ ^[1-9][0-9]?$ ]] || { echo "bad runs"; exit 1; }
 
       - name: Free disk space
         run: |
-          df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
 
-      - name: Build zan-dev, and zan if no version is given
+      - name: Build the two commits
         env:
-          ZAN_VERSION: ${{ inputs.zan-version }}
+          BEFORE: ${{ inputs.before }}
+          AFTER: ${{ inputs.after }}
         run: |
-          mkdir -p "$ZAN_BIN"
-          if [ -z "$ZAN_VERSION" ]; then
-            cargo build --release --locked -p zan -p zan-dev
-            cp target/release/zan "$ZAN_BIN/zan"
-          else
-            cargo build --release --locked -p zan-dev
-            ZAN_UNMANAGED_INSTALL="$RUNNER_TEMP/zan-install" sh installer/install.sh --version "$ZAN_VERSION" --no-proxies -y
-            cp "$RUNNER_TEMP/zan-install/zan" "$ZAN_BIN/zan"
-          fi
-          cp target/release/zan-dev "$RUNNER_TEMP/zan-dev"
-          for proxy in lean lake elan; do ln -s zan "$ZAN_BIN/$proxy"; done
-          rm -rf target
-          "$ZAN_BIN/zan" --version
+          for side in before after; do
+            commit=$BEFORE; [ "$side" = after ] && commit=$AFTER
+            git worktree add --detach "$RUNNER_TEMP/src-$side" "$commit"
+            (cd "$RUNNER_TEMP/src-$side" && cargo build --release --locked -p zan)
+            mkdir -p "$RUNNER_TEMP/bin-$side"
+            cp "$RUNNER_TEMP/src-$side/target/release/zan" "$RUNNER_TEMP/bin-$side/zan"
+            rm -rf "$RUNNER_TEMP/src-$side/target"
+            "$RUNNER_TEMP/bin-$side/zan" --version
+          done
 
-      - name: Install elan and the toolchain for elan
-        run: |
-          curl -sSfL -o "$RUNNER_TEMP/elan.tar.gz" \
-            "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
-          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
-          ~/.elan/bin/elan toolchain install "$TOOLCHAIN"
-          ~/.elan/bin/elan --version
-
-      - name: Make the Mathlib project with zan and get the cache
+      - name: Make the Mathlib project
         env:
           LEAN: ${{ inputs.lean }}
         run: |
+          setup=$RUNNER_TEMP/setup
+          export ZAN_HOME=$setup/home ZAN_CACHE_DIR=$setup/cache ZAN_CONFIG_DIR=$setup/config
+          zan=$RUNNER_TEMP/bin-after/zan
+          mkdir -p "$setup/bin"
+          for proxy in lean lake; do ln -sf "$zan" "$setup/bin/$proxy"; done
           cd "$RUNNER_TEMP"
-          "$ZAN_BIN/zan" toolchain install "$TOOLCHAIN"
-          PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" new bench --mathlib="$LEAN"
-          cd "$PROJECT"
-          cat lean-toolchain
-          printf 'import Mathlib.Data.Real.Basic\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/Real.lean
-          PATH="$ZAN_BIN:$PATH" lake exe cache get
-          # Lake of elan builds the `cache` program of Mathlib here, and not
-          # in the measured runs.
-          PATH="$HOME/.elan/bin:$PATH" lake exe cache get
+          "$zan" toolchain install "leanprover/lean4:$LEAN"
+          PATH="$setup/bin:$PATH" "$zan" new bench --mathlib="$LEAN"
+          cd bench
           git add -A && git -c user.name=bench -c user.email=bench@localhost commit -qm "Bench project"
-          du -sh "$PROJECT" "$MATHLIB_CACHE_DIR"
+          cat lean-toolchain
+          rm -rf "$setup" "$RUNNER_TEMP/bench/.lake"
           df -h /
 
-      - name: Check that the two sides are fair
-        run: |
-          status=ok
-          fail() { echo "::error::$1"; status=failed; }
-          cd "$PROJECT"
-          zan_root=$("$ZAN_BIN/zan" toolchain which lean); zan_root=${zan_root%/bin/lean}
-          elan_root=$(~/.elan/bin/elan which lean); elan_root=${elan_root%/bin/lean}
-          {
-            echo "## Fairness"
-            echo
-            echo "- elan proxy: \`$(readlink -f ~/.elan/bin/lake)\`, $(stat -c '%h links, inode %i' ~/.elan/bin/lake), $(~/.elan/bin/elan --version)"
-            echo "- zan proxy: \`$(readlink -f "$ZAN_BIN/lake")\`, $("$ZAN_BIN/zan" --version)"
-            echo "- toolchain of elan: \`$elan_root\`"
-            echo "- toolchain of zan: \`$zan_root\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-          cmp -s ~/.elan/bin/elan "$ZAN_BIN/zan" && fail "the elan proxy is zan"
-          # elan makes its proxies as hard links, so compare the files and not the paths.
-          [ ~/.elan/bin/lake -ef ~/.elan/bin/elan ] || cmp -s ~/.elan/bin/lake ~/.elan/bin/elan \
-            || fail "the lake proxy of elan is not elan"
-          zan_lake=$("$ZAN_BIN/lake" --version)
-          elan_lake=$(PATH="$HOME/.elan/bin:$PATH" ~/.elan/bin/lake --version)
-          [ "$zan_lake" = "$elan_lake" ] || fail "different Lake versions: $zan_lake, $elan_lake"
-          norm() { sed -e "s#$zan_root#<toolchain>#g" -e "s#$elan_root#<toolchain>#g"; }
-          # `lake env` without the variables that name the tool or PATH.
-          env_of() { "$1" env | grep -vE '^(PATH|ELAN[A-Z_]*|LAKE_CACHE_DIR|MATHLIB_CACHE_DIR)=' | sort | norm; }
-          rm -rf .lake/zan
-          env_of "$ZAN_BIN/lake" > "$RUNNER_TEMP/env-zan"
-          PATH="$HOME/.elan/bin:$PATH" env_of ~/.elan/bin/lake > "$RUNNER_TEMP/env-elan"
-          diff "$RUNNER_TEMP/env-elan" "$RUNNER_TEMP/env-zan" || fail "lake env differs"
-          "$ZAN_BIN/lake" setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-zan-first"
-          "$ZAN_BIN/lake" setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-zan-repeat"
-          PATH="$HOME/.elan/bin:$PATH" ~/.elan/bin/lake setup-file Bench/Real.lean | norm > "$RUNNER_TEMP/setup-elan"
-          ls .lake/zan/setup-file-v*/* > /dev/null 2>&1 || fail "zan did not record the answer"
-          cmp "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-first" || fail "setup-file differs on the first request"
-          cmp "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-repeat" || fail "setup-file differs on a repeat"
-          {
-            echo "- \`lake env\`: $(cmp -s "$RUNNER_TEMP/env-elan" "$RUNNER_TEMP/env-zan" && echo same || echo different) ($(wc -l < "$RUNNER_TEMP/env-zan") variables compared)"
-            echo "- \`lake setup-file Bench/Real.lean\`: first $(cmp -s "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-first" && echo same || echo different), repeat $(cmp -s "$RUNNER_TEMP/setup-elan" "$RUNNER_TEMP/setup-zan-repeat" && echo same || echo different) ($(wc -c < "$RUNNER_TEMP/setup-elan") bytes)"
-            echo
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "FAIR=$status" >> "$GITHUB_ENV"
-
-      - name: Warm the page cache
-        run: |
-          zan_root=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lean)
-          find -L "$PROJECT" "${zan_root%/bin/lean}" ~/.elan "$ZAN_BIN" -type f -print0 2>/dev/null \
-            | xargs -0 cat > /dev/null
-          cat /proc/loadavg
-
-      # The build and the cache leave a high load average behind. Wait until
-      # it falls below 0.25 for each core, for at most 5 minutes, so that the
-      # first scenarios are not measured as loaded.
-      - name: Wait until the load falls
-        run: |
-          limit=$(awk -v cores="$(nproc)" 'BEGIN { print cores / 4 }')
-          for _ in $(seq 60); do
-            read -r now _ < /proc/loadavg
-            # gawk has a builtin `load`, so the variable has another name.
-            # awk exits 1 when the load is too high, and 2 on an error.
-            rc=0
-            awk -v now="$now" -v limit="$limit" 'BEGIN { exit !(now < limit) }' || rc=$?
-            [ "$rc" -eq 0 ] && break
-            [ "$rc" -eq 1 ] || { echo "::error::awk failed"; exit 1; }
-            sleep 5
-          done
-          cat /proc/loadavg
-
-      - name: Bench
+      - name: Cold runs
         env:
           RUNS: ${{ inputs.runs }}
-          WARMUP: ${{ inputs.warmup }}
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/zan-dev" bench --project "$PROJECT" --zan "$ZAN_BIN" --elan ~/.elan/bin \
-            --file Bench/Real.lean --runs "$RUNS" --warmup "$WARMUP" --out "$RUNNER_TEMP/bench.json" \
-            | tee "$RUNNER_TEMP/bench.txt"
-
-      - name: Write the job summary
-        env:
-          SHA: ${{ github.sha }}
-          REF: ${{ github.ref_name }}
-        run: |
-          python3 - "$RUNNER_TEMP/bench.json" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
-          import json, os, sys
-          d = json.load(open(sys.argv[1]))
-          m, v, p = d["machine"], d["versions"], d["project"]
-          print("## Bench")
-          print()
-          print(f"- machine: {m.get('cpu')}, {m.get('cores')} cores, {round((m.get('memory_bytes') or 0) / 2**30)} GiB, {m.get('os')} {m.get('kernel')}")
-          print(f"- zan: {v.get('zan')}, commit {os.environ['SHA']} ({os.environ['REF']})")
-          print(f"- elan: {v.get('elan')}; lean: {v.get('lean')}; lake: {v.get('lake')}")
-          print(f"- project: {p.get('toolchain')}, Mathlib, {d['method']['warmup']} warm-up and {d['method']['runs']} measured runs, tools in alternating order")
-          print()
-          print("| scenario | tool | median | 95% interval | CPU | peak RSS | load before, after | loaded |")
-          print("|---|---|---|---|---|---|---|---|")
-          def ms(x):
-              return "-" if x is None else (f"{x / 1000:.2f} s" if x >= 1000 else f"{x:.3g} ms")
-          for s in d["scenarios"]:
-              for r in s["results"]:
-                  w, c = r["wall_ms"], r["cpu_ms"] or {}
-                  rss = r["max_rss_bytes"]
-                  codes = "" if r["exit_codes"] == [0] else f" (exit {r['exit_codes']})"
-                  print(f"| {s['id']} | {r['tool']}{codes} | {ms(w.get('median'))} | {ms(w.get('p2.5'))} to {ms(w.get('p97.5'))} | {ms(c.get('median'))} | "
-                        f"{'-' if rss is None else f'{rss / 1e6:.0f} MB'} | {s['load_before']['1m']:.2f}, {s['load_after']['1m']:.2f} | {'yes' if s['loaded'] else 'no'} |")
-          print()
-          print("The command of each side:")
-          print()
-          for s in d["scenarios"]:
-              for r in s["results"]:
-                  print(f"- {s['id']} {r['tool']}: `{r['command']}`")
-          EOF
-          cat "$RUNNER_TEMP/bench.txt"
-
-      - name: Check the commands of the measured runs
-        run: |
-          python3 - "$RUNNER_TEMP/bench.json" <<'EOF'
-          import json, os, sys
-          d = json.load(open(sys.argv[1]))
-          elan = os.path.expanduser("~/.elan/bin/")
-          zan = os.environ["ZAN_BIN"] + "/"
-          bad = []
-          for s in d["scenarios"]:
-              for r in s["results"]:
-                  if r["tool"] == "elan" and not r["command"].startswith(elan):
-                      bad.append(f"{s['id']}: elan side runs {r['command']}")
-                  if r["tool"] == "zan" and not r["command"].startswith(zan):
-                      bad.append(f"{s['id']}: zan side runs {r['command']}")
-                  if r["exit_codes"] != [0]:
-                      bad.append(f"{s['id']} {r['tool']}: exit codes {r['exit_codes']}")
-                  # Lake loads the Lean runtime, which is more than 64 MB.
-                  if s["id"].startswith(("setup-file", "lake-env", "cache-get")) and r["tool"] == "elan" and (r["max_rss_bytes"] or 0) < 64 << 20:
-                      bad.append(f"{s['id']}: the elan side used only {r['max_rss_bytes']} bytes, so Lake did not run")
-          for line in bad:
-              print(f"::error::{line}")
-          sys.exit(1 if bad else 0)
-          EOF
-
-      # A cold `cache get` (S7): each run copies the project without the
-      # build folders and starts with an empty folder for the `.ltar` files
-      # and an empty page cache. zan and `lake exe cache get` of elan take
-      # turns, with the same number of runs. The mirror runs of zan get the
-      # same files from a web server on the runner, so that the network and
-      # the unpack can be told apart. The script removes its copies after
-      # each run.
-      - name: Cold cache get
-        if: ${{ !cancelled() && (inputs.cold-runs != '0' || inputs.mirror-runs != '0') }}
-        env:
-          COLD_RUNS: ${{ inputs.cold-runs }}
-          MIRROR_RUNS: ${{ inputs.mirror-runs }}
-          DIRTY_BACKGROUND_MB: ${{ inputs.dirty-background-mb }}
-        run: |
-          set -o pipefail
-          df -h /
-          python3 -I .github/scripts/cold-get.py --zan "$ZAN_BIN/zan" --elan-bin ~/.elan/bin \
-            --project "$PROJECT" --ltars "$MATHLIB_CACHE_DIR" --runs "$COLD_RUNS" --mirror-runs "$MIRROR_RUNS" \
-            ${DIRTY_BACKGROUND_MB:+--dirty-background-mb "$DIRTY_BACKGROUND_MB"} \
-            --drop-caches --out "$RUNNER_TEMP/cold.json" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: bench
-          path: |
-            ${{ runner.temp }}/bench.json
-            ${{ runner.temp }}/cold.json
-            ${{ runner.temp }}/bench.txt
-            ${{ runner.temp }}/env-*
-            ${{ runner.temp }}/setup-*
-
-      - name: Fail if the two sides were not fair
-        run: |
-          [ "$FAIR" = ok ]
-
-  repeat:
-    name: Repeat setup-file requests
-    if: ${{ inputs.repeats != '0' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Check the inputs
-        env:
-          ZAN_VERSION: ${{ inputs.zan-version }}
-          LEAN: ${{ inputs.lean }}
-          REPEATS: ${{ inputs.repeats }}
-        run: |
-          [[ -z "$ZAN_VERSION" || "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
-          [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
-          [[ "$REPEATS" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "bad repeats"; exit 1; }
-          {
-            echo "ZAN_BIN=$RUNNER_TEMP/zan-bin"
-            echo "PROJECT=$RUNNER_TEMP/bench"
-            echo "TOOLCHAIN=leanprover/lean4:$LEAN"
-          } >> "$GITHUB_ENV"
-
-      - name: Get zan, released or built from the ref
-        env:
-          ZAN_VERSION: ${{ inputs.zan-version }}
-        run: |
-          mkdir -p "$ZAN_BIN"
-          if [ -z "$ZAN_VERSION" ]; then
-            cargo build --release --locked -p zan
-            cp target/release/zan "$ZAN_BIN/zan"
-            rm -rf target
-          else
-            ZAN_UNMANAGED_INSTALL="$RUNNER_TEMP/zan-install" sh installer/install.sh --version "$ZAN_VERSION" --no-proxies -y
-            cp "$RUNNER_TEMP/zan-install/zan" "$ZAN_BIN/zan"
-          fi
-          for proxy in lean lake elan; do ln -s zan "$ZAN_BIN/$proxy"; done
-          "$ZAN_BIN/zan" --version
-
-      - name: Make the Mathlib project and get the cache with zan
-        env:
-          LEAN: ${{ inputs.lean }}
-        run: |
-          cd "$RUNNER_TEMP"
-          "$ZAN_BIN/zan" toolchain install "$TOOLCHAIN"
-          PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" new bench --mathlib="$LEAN"
-          cd "$PROJECT"
-          printf 'import Mathlib.Data.Real.Basic\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/Real.lean
-          printf 'import Mathlib\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/All.lean
-          PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" cache get
-          du -sh "$PROJECT"
-
-      - name: Warm the page cache
-        run: |
-          zan_root=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lean)
-          find -L "$PROJECT" "${zan_root%/bin/lean}" "$ZAN_BIN" -type f -print0 2>/dev/null \
-            | xargs -0 cat > /dev/null
-          cat /proc/loadavg
-
-      - name: Wait until the load falls
-        run: |
-          limit=$(awk -v cores="$(nproc)" 'BEGIN { print cores / 4 }')
-          for _ in $(seq 60); do
-            read -r now _ < /proc/loadavg
-            # gawk has a builtin `load`, so the variable has another name.
-            # awk exits 1 when the load is too high, and 2 on an error.
-            rc=0
-            awk -v now="$now" -v limit="$limit" 'BEGIN { exit !(now < limit) }' || rc=$?
-            [ "$rc" -eq 0 ] && break
-            [ "$rc" -eq 1 ] || { echo "::error::awk failed"; exit 1; }
-            sleep 5
+          results=$RUNNER_TEMP/results.tsv
+          : > "$results"
+          one() {
+            side=$1; run=$2
+            dir=$RUNNER_TEMP/run
+            rm -rf "$dir"
+            git clone -q "$RUNNER_TEMP/bench" "$dir/p"
+            mkdir -p "$dir/home" "$dir/cache" "$dir/config"
+            sync
+            echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            read -r load _ < /proc/loadavg
+            start=$(date +%s.%N)
+            (cd "$dir/p" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$dir/home" ZAN_CACHE_DIR="$dir/cache" \
+              ZAN_CONFIG_DIR="$dir/config" /usr/bin/time -f '%U %S' -o "$dir/cpu" \
+              "$RUNNER_TEMP/bin-$side/zan" cache get) > "$dir/out" 2>&1
+            status=$?
+            end=$(date +%s.%N)
+            wall=$(echo "$end - $start" | bc)
+            files=$(find "$dir/p/.lake/packages/mathlib/.lake/build" -type f 2>/dev/null | wc -l)
+            read -r user sys < "$dir/cpu" || true
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$side" "$run" "$status" "$wall" "$user" "$sys" "$load" "$files" >> "$results"
+            echo "::group::$side run $run: exit $status, $wall s"
+            tail -5 "$dir/out"
+            echo "::endgroup::"
+            rm -rf "$dir"
+          }
+          for run in $(seq "$RUNS"); do
+            if [ $((run % 2)) = 1 ]; then
+              one before "$run"; one after "$run"
+            else
+              one after "$run"; one before "$run"
+            fi
           done
-          cat /proc/loadavg
-
-      - name: Repeat the requests
-        env:
-          REPEATS: ${{ inputs.repeats }}
-        run: |
-          set -o pipefail
-          real_lake=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lake)
-          PATH="$ZAN_BIN:$PATH" python3 -I .github/scripts/repeat-setup-file.py --zan "$ZAN_BIN/zan" \
-            --lake "$ZAN_BIN/lake" --real-lake "$real_lake" --project "$PROJECT" \
-            --request Bench/Real.lean=Mathlib.Data.Real.Basic --request Bench/All.lean=Mathlib \
-            --repeats "$REPEATS" --out "$RUNNER_TEMP/repeat.json" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: repeat
-          path: ${{ runner.temp }}/repeat.json
+          {
+            echo "## Cold \`zan cache get\` in a fresh clone, no toolchain"
+            echo
+            echo "| zan | run | exit | wall s | user s | sys s | load before | Mathlib build files |"
+            echo "|---|---|---|---|---|---|---|---|"
+            awk -F'\t' '{ printf "| %s | %s | %s | %.1f | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6, $7, $8 }' "$results"
+            echo
+            for side in before after; do
+              median=$(awk -F'\t' -v s="$side" '$1 == s { print $4 }' "$results" | sort -n \
+                | awk '{ a[NR] = $1 } END { if (NR % 2) print a[(NR + 1) / 2]; else print (a[NR / 2] + a[NR / 2 + 1]) / 2 }')
+              echo "- $side: median wall $median s over $(awk -F'\t' -v s="$side" '$1 == s' "$results" | wc -l) runs, $(nproc) cores"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          ! awk -F'\t' '$3 != 0' "$results" | grep -q .
