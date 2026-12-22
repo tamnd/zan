@@ -248,7 +248,7 @@ fn owner_text(graph: &Graph, name: &Name, owner: Option<&Origin>) -> (Option<Nam
                 .unwrap_or_else(|| DEFAULT_MANIFEST_FILE.to_owned());
             (
                 Some(o.clone()),
-                format!("pinned by {}'s {}", shown(o), clean(&file)),
+                format!("pinned by {} of {}", clean(&file), shown(o)),
             )
         }
         Some(Origin::Require(o)) => {
@@ -256,9 +256,9 @@ fn owner_text(graph: &Graph, name: &Name, owner: Option<&Origin>) -> (Option<Nam
             (
                 Some(o.clone()),
                 format!(
-                    "pinned by {}'s {}",
-                    shown(o),
-                    place(&file_of(graph, o), line)
+                    "pinned by {} of {}",
+                    place(&file_of(graph, o), line),
+                    shown(o)
                 ),
             )
         }
@@ -284,8 +284,10 @@ fn why_lines(graph: &Graph, name: &Name, owner: Option<&Origin>, found: &Found) 
         let last = chain.last().map(|(parent, _)| parent);
         let mark = match (&winner, last) {
             (Some(winner), Some(last)) if winner != last => match owner {
-                Some(Origin::Manifest(_)) => format!("   (not used: {}'s pin wins)", shown(winner)),
-                _ => format!("   (not used: {}'s require wins)", shown(winner)),
+                Some(Origin::Manifest(_)) => {
+                    format!("   (not used: the pin of {} wins)", shown(winner))
+                }
+                _ => format!("   (not used: the require of {} wins)", shown(winner)),
             },
             _ => String::new(),
         };

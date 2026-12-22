@@ -31,6 +31,9 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - An error of the resolver no longer says its reason two times. Before, the headline ended with the reason, and a `cause:` line said it again. For example, with `LAKE_SANDBOX=1` the Z0318 error printed "LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile" two times. Now zan adds a `cause:` line only when the headline does not already end with it.
 - Ctrl+C stops `zan cache get` again after zan ran Lake to clone the packages. zan ignores Ctrl+C while Lake runs, so that Lake gets it first, but it did not turn it back on after Lake stopped. So Ctrl+C had no effect on the download after it. When zan was started with Ctrl+C ignored, as with `nohup`, it stays ignored.
 - `zan cache get` for Mathlib now takes `.ltar` files in the version 4 format (magic `LTR4`). Before, it said that such a download was not an `.ltar` file. It reads the hash after the flag byte of this format. A file packed with `leantar -s` has no hash, and `leantar` 0.1.20 and 0.1.21 then stop with "an override hash must be supplied".
+- `zan update --dry-run` shows only what the real run then does, also with `--lake-compat`. Before, `--lake-compat --dry-run` named each package and `lake-manifest.json`, also when the project was up to date. A plain dry run said nothing about a clone that is missing or at another commit.
+- `ZAN_NO_SYNC=no` and `ZAN_NO_SYNC=off` keep the syncs on, as for the other flag variables of zan. Before, only `0`, `false` and an empty value did.
+- `zan why` names the file and the package in one order in all places, for example "pinned by lakefile.toml:5 of proofs". Before, it wrote "pinned by proofs's lakefile.toml:5".
 
 ### For zan developers
 
