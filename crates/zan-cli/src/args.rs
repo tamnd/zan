@@ -266,7 +266,8 @@ pub enum Command {
     /// Download, upload and manage build artifacts.
     #[command(subcommand)]
     Cache(CacheCommand),
-    /// Remove toolchains and store objects that no project uses.
+    /// Remove toolchains, Mathlib archives and other store data that no
+    /// project uses.
     Gc(GcArgs),
 
     // Tools and fleets
@@ -694,8 +695,9 @@ pub struct GcArgs {
     /// Show what zan would remove, and do not remove it.
     #[arg(long)]
     pub dry_run: bool,
-    /// Keep a toolchain that zan used in the last N days. The default is
-    /// 30.
+    /// Keep a toolchain that zan used in the last N days, and the projects
+    /// in the record of zan that somebody used in this time. The default
+    /// is 30.
     #[arg(long, value_name = "N")]
     pub keep_days: Option<u32>,
 }

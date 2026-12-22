@@ -19,10 +19,12 @@ use zan_errors::{Code, Diagnostic};
 use zan_output::path::display_path;
 use zan_output::{Event, Mode, format};
 use zan_store::{ObjectId, PruneOptions, Pruned, Store, StoreLock, Tree, TreeId};
-use zan_toolchain::{Candidate, Decision, Dirs, GcRequest, Owner, Plan, RootKind, Settings};
+use zan_toolchain::{
+    Candidate, Decision, Dirs, GcRequest, Owner, Plan, RootKind, Settings, projects,
+};
 
-use crate::Output;
 use crate::toolchain::Context;
+use crate::{Output, gc_data};
 
 /// The buckets that `zan cache prune --ci` clears, because zan can download
 /// or make their data again.
@@ -313,11 +315,15 @@ fn bucket_size(store: &Store, bucket: &str) -> Result<(u64, u64), Diagnostic> {
 }
 
 /// `zan gc`: remove the toolchains that no root names and that nobody used
-/// in the last days, then the data that no toolchain uses.
+/// in the last days, then the data that no toolchain uses, then the
+/// Mathlib archives and the git packs that no project uses.
 ///
 /// zan first releases the toolchains into the trash and then prunes, so the
 /// prune frees their objects in the same run. A dry run counts the same
 /// objects, so it shows the bytes that a real run frees.
+///
+/// zan reads the record of projects first. If it cannot read it, gc
+/// removes nothing.
 pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
     let Some((store, lock)) = open_and_lock(&cx, out)? else {
@@ -325,6 +331,9 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
     };
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let keep_days = args.keep_days.unwrap_or(zan_toolchain::KEEP_DAYS);
+    let keep = GcRequest::days(keep_days);
+    let now = SystemTime::now();
+    let recorded = read_projects(&cx, args.dry_run, keep, now)?;
     let zan_toolchain = std::env::var("ZAN_TOOLCHAIN").ok();
     let elan_toolchain = std::env::var("ELAN_TOOLCHAIN").ok();
     let request = GcRequest {
@@ -332,8 +341,9 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
         zan_toolchain: zan_toolchain.as_deref(),
         elan_toolchain: elan_toolchain.as_deref(),
         cwd: &cx.cwd,
-        keep: GcRequest::days(keep_days),
-        now: SystemTime::now(),
+        keep,
+        now,
+        projects: &recorded,
     };
     let plan = zan_toolchain::plan(&cx.dirs, &settings, cx.catalogue(), &request)
         .map_err(|e| e.to_diagnostic())?;
@@ -357,6 +367,7 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             .prune(&lock, &options)
             .map_err(|e| e.to_diagnostic())?;
         let freed = freed_bytes(&trees, &pruned, &own);
+        let data = ProjectData::collect(&store, &cx, &recorded, keep, now, true)?;
         report_plan(
             &cx,
             out,
@@ -364,14 +375,15 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             &freed,
             keep_days,
             &pruned,
+            &data,
             global.verbose > 0,
         );
         return Ok(());
     }
 
-    let mut now = Vec::new();
+    let mut released = Vec::new();
     for candidate in plan.removals() {
-        now.push(
+        released.push(
             zan_toolchain::remove(&store, &lock, &candidate.path).map_err(|e| e.to_diagnostic())?,
         );
     }
@@ -382,13 +394,14 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
         .map_err(|e| e.to_diagnostic())?;
     let own: Vec<u64> = own
         .iter()
-        .zip(&now)
+        .zip(&released)
         .map(|(own, done)| if done.is_some() { *own } else { 0 })
         .collect();
     let freed = freed_bytes(&trees, &pruned, &own);
+    let data = ProjectData::collect(&store, &cx, &recorded, keep, now, false)?;
 
     let mut removed = 0;
-    for ((candidate, done), bytes) in plan.removals().zip(&now).zip(&freed.each) {
+    for ((candidate, done), bytes) in plan.removals().zip(&released).zip(&freed.each) {
         out.event(
             &toolchain_event(&cx, out, candidate, keep_days, Some(*bytes))
                 .field("action", if done.is_some() { "removed" } else { "busy" }),
@@ -403,25 +416,176 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             ));
         }
     }
-    let bytes = pruned.bytes() + now.iter().flatten().sum::<u64>();
+    let bytes = pruned.bytes() + released.iter().flatten().sum::<u64>() + data.bytes();
     out.event(
-        &pruned_event("gc.done", out, &pruned)
-            .field("toolchains", removed)
-            .field("bytes", bytes),
+        &data.fields(
+            pruned_event("gc.done", out, &pruned)
+                .field("toolchains", removed)
+                .field("bytes", bytes),
+        ),
     );
-    report_done(out, removed, &pruned, bytes);
+    report_done(out, removed, &pruned, &data, bytes);
     report_kept(out, global, &pruned, "zan gc", false);
+    for line in data.lines(keep_days, false, global.verbose > 0) {
+        out.summary(&line);
+    }
     Ok(())
+}
+
+/// Read the record of projects, and fold the journal into it if this is
+/// not a dry run. With no `$ZAN_HOME`, the record is empty.
+fn read_projects(
+    cx: &Context,
+    dry_run: bool,
+    keep: Duration,
+    now: SystemTime,
+) -> Result<Vec<projects::Project>, Diagnostic> {
+    match &cx.home {
+        Some(home) if dry_run => projects::load(home, keep, now),
+        Some(home) => projects::update(home, keep, now, None),
+        None => Ok(Vec::new()),
+    }
+    .map_err(|e| e.to_diagnostic())
+}
+
+/// What `zan gc` found in the data of projects, after the toolchains.
+#[derive(Debug)]
+struct ProjectData {
+    /// The Mathlib archives that gc removed, or would remove.
+    archives: gc_data::Swept,
+    /// The git packs that gc removed, or would remove.
+    packs: zan_git::RemovedPacks,
+    /// The size of the Lake cache, which gc keeps.
+    lake: gc_data::LakeCache,
+    /// The projects in the record.
+    recorded: u64,
+    /// The recorded projects whose directory is missing.
+    missing: u64,
+}
+
+impl ProjectData {
+    /// Sweep the archives and the packs, or count them in a dry run, and
+    /// measure the Lake cache.
+    fn collect(
+        store: &Store,
+        cx: &Context,
+        recorded: &[projects::Project],
+        keep: Duration,
+        now: SystemTime,
+        dry_run: bool,
+    ) -> Result<Self, Diagnostic> {
+        // The sweep reads the record again after it takes its lock, so
+        // that it sees each `get` that ended before.
+        let users = || {
+            let elan = zan_toolchain::known_projects(&cx.dirs);
+            gc_data::read_users(cx.home.as_deref(), &elan, keep, now)
+        };
+        Ok(Self {
+            archives: gc_data::sweep_archives(store, users, keep, now, dry_run)?,
+            packs: gc_data::sweep_packs(store, dry_run)?,
+            lake: gc_data::lake_cache(store, keep, now),
+            recorded: recorded.len() as u64,
+            missing: recorded.iter().filter(|p| !p.present()).count() as u64,
+        })
+    }
+
+    /// The bytes of the archives and the packs that gc removed, or would
+    /// remove.
+    fn bytes(&self) -> u64 {
+        self.archives.bytes + self.packs.bytes
+    }
+
+    /// Add the fields of the data to an event.
+    fn fields(&self, event: Event) -> Event {
+        event
+            .field("archives", self.archives.removed)
+            .field("archive_bytes", self.archives.bytes)
+            .field("archives_kept_unknown", self.archives.unlisted)
+            .field("archives_kept_unknown_bytes", self.archives.unlisted_bytes)
+            .field("archives_busy", self.archives.busy)
+            .field("packs", self.packs.packs)
+            .field("pack_bytes", self.packs.bytes)
+            .field("lake_bytes", self.lake.bytes)
+            .field("lake_old_bytes", self.lake.old_bytes)
+            .field("projects", self.recorded)
+            .field("projects_missing", self.missing)
+    }
+
+    /// The parts of a summary line, for example `3 Mathlib archives`.
+    fn parts(&self) -> Vec<String> {
+        let mut parts = Vec::new();
+        if self.archives.removed > 0 {
+            parts.push(format::count(
+                self.archives.removed,
+                "Mathlib archive",
+                "Mathlib archives",
+            ));
+        }
+        if self.packs.packs > 0 {
+            parts.push(format::count(self.packs.packs, "git pack", "git packs"));
+        }
+        parts
+    }
+
+    /// The lines about the data that gc keeps. With `verbose`, also the
+    /// projects in the record.
+    fn lines(&self, keep_days: u32, dry_run: bool, verbose: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        let would = if dry_run { "Would keep" } else { "Kept" };
+        if self.archives.busy {
+            lines.push(format!(
+                "{would} the Mathlib archives, because `zan cache get` is running. Run `zan gc` again after it ends."
+            ));
+        }
+        if self.archives.unlisted > 0 {
+            lines.push(format!(
+                "{would} {} ({}) that no project lists, because they are newer than {}. `zan gc --keep-days 0` removes them.",
+                format::count(self.archives.unlisted, "Mathlib archive", "Mathlib archives"),
+                format::bytes(self.archives.unlisted_bytes),
+                format::count(u64::from(keep_days), "day", "days"),
+            ));
+        }
+        if self.lake.bytes > 0 {
+            let old = if self.lake.old_bytes > 0 {
+                format!(
+                    ", and {} of it did not change in {}",
+                    format::bytes(self.lake.old_bytes),
+                    format::count(u64::from(keep_days), "day", "days")
+                )
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "The Lake cache uses {}{old}. zan gc does not remove it, because zan cannot tell which project uses it.",
+                format::bytes(self.lake.bytes)
+            ));
+        }
+        if !verbose {
+            return lines;
+        }
+        lines.push(format!(
+            "Projects in the record of zan: {}, {} of them with a missing directory.",
+            self.recorded, self.missing
+        ));
+        if self.archives.young > 0 {
+            lines.push(format!(
+                "{would} {} that are less than 1 hour old.",
+                format::count(self.archives.young, "Mathlib archive", "Mathlib archives")
+            ));
+        }
+        lines
+    }
 }
 
 /// The last line of a real `zan gc`: what it removed and the bytes it
 /// freed, or that it found nothing to remove.
-fn report_done(out: &Output, removed: u64, pruned: &Pruned, bytes: u64) {
+fn report_done(out: &Output, removed: u64, pruned: &Pruned, data: &ProjectData, bytes: u64) {
     let mut parts = Vec::new();
     if removed > 0 {
         parts.push(format::count(removed, "toolchain", "toolchains"));
     }
     parts.extend(pruned_parts(pruned));
+    parts.extend(data.parts());
     if parts.is_empty() {
         out.summary(&format!("Nothing to remove ({})", elapsed(out)));
     } else {
@@ -499,6 +663,10 @@ fn freed_bytes(trees: &[Option<Tree>], pruned: &Pruned, own: &[u64]) -> Freed {
 }
 
 /// Write the plan of `zan gc --dry-run` to stdout, or as JSON events.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one part of the plan"
+)]
 fn report_plan(
     cx: &Context,
     out: &Output,
@@ -506,6 +674,7 @@ fn report_plan(
     freed: &Freed,
     keep_days: u32,
     pruned: &Pruned,
+    data: &ProjectData,
     verbose: bool,
 ) {
     let removals: Vec<(&Candidate, u64)> = plan.removals().zip(freed.each.clone()).collect();
@@ -533,9 +702,11 @@ fn report_plan(
             );
         }
         out.event(
-            &pruned_event("gc.plan", out, pruned)
-                .field("toolchains", removals.len() as u64)
-                .field("toolchain_bytes", toolchain_bytes),
+            &data.fields(
+                pruned_event("gc.plan", out, pruned)
+                    .field("toolchains", removals.len() as u64)
+                    .field("toolchain_bytes", toolchain_bytes),
+            ),
         );
         return;
     }
@@ -582,28 +753,20 @@ fn report_plan(
             names.join(", ")
         ));
     }
-    let mut parts = Vec::new();
-    if other_objects > 0 {
-        parts.push(format::count(other_objects, "object", "objects"));
-    }
-    let rest = Pruned {
-        objects: 0,
-        ..pruned.clone()
-    };
-    parts.extend(pruned_parts(&rest));
-    if parts.is_empty() {
-        lines.push("No other store data to remove.".to_owned());
-    } else {
+    lines.push(other_data_line(pruned, other_objects, other_bytes));
+    let parts = data.parts();
+    if !parts.is_empty() {
         lines.push(format!(
-            "Would also remove {} that no toolchain uses ({})",
+            "Would also remove {} that no project uses ({})",
             join(&parts),
-            format::bytes(other_bytes)
+            format::bytes(data.bytes())
         ));
     }
     lines.extend(young_line(pruned, "zan gc", true));
     if verbose {
         lines.extend(kept_counts(pruned));
     }
+    lines.extend(data.lines(keep_days, true, verbose));
     let mut stdout = io::stdout().lock();
     for line in lines {
         let _ = writeln!(stdout, "{line}");
@@ -627,6 +790,30 @@ fn reason(cx: &Context, candidate: &Candidate, keep_days: u32) -> String {
     }
 }
 
+/// The line of a dry run about the store data that no toolchain uses:
+/// `other_objects` objects of `other_bytes` bytes, and the rest of
+/// `pruned`.
+fn other_data_line(pruned: &Pruned, other_objects: u64, other_bytes: u64) -> String {
+    let mut parts = Vec::new();
+    if other_objects > 0 {
+        parts.push(format::count(other_objects, "object", "objects"));
+    }
+    let rest = Pruned {
+        objects: 0,
+        ..pruned.clone()
+    };
+    parts.extend(pruned_parts(&rest));
+    if parts.is_empty() {
+        "No other store data to remove.".to_owned()
+    } else {
+        format!(
+            "Would also remove {} that no toolchain uses ({})",
+            join(&parts),
+            format::bytes(other_bytes)
+        )
+    }
+}
+
 /// A root, for a person.
 fn user(cx: &Context, kind: &RootKind) -> String {
     match kind {
@@ -643,6 +830,7 @@ fn user(cx: &Context, kind: &RootKind) -> String {
             owner: Owner::Elan,
         } => format!("the elan override for {}", show(cx, dir)),
         RootKind::Project(dir) => show(cx, dir),
+        RootKind::MissingProject(dir) => format!("{} (directory missing)", show(cx, dir)),
         RootKind::Link(link) => format!("the elan link {}", show(cx, link)),
     }
 }

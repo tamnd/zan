@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use zan_cache_mathlib::location::Settings as MathlibSettings;
 use zan_cache_mathlib::{
@@ -18,9 +18,10 @@ use zan_cache_mathlib::{
 };
 use zan_cli::args::{CacheGetArgs, GlobalArgs};
 use zan_errors::{Code, Diagnostic};
+use zan_fs::LockOptions;
 use zan_output::{Event, Mode, Style, format};
 use zan_store::Store;
-use zan_toolchain::Settings;
+use zan_toolchain::{GcRequest, Settings, projects};
 
 use crate::Output;
 use crate::active;
@@ -98,7 +99,7 @@ pub(crate) fn get(
                 )
                 .hint("Set MATHLIB_CACHE_GET_URL to use another cache server"));
             }
-            let toolchain = toolchain_dir(&cx, global)?;
+            let (toolchain, name) = toolchain_dir(&cx, global)?;
             let options = Options {
                 items: args.items.clone(),
                 force_download: args.force,
@@ -106,27 +107,47 @@ pub(crate) fn get(
                 unpack: true,
                 repo: None,
             };
-            mathlib(&cx.cwd, &toolchain, &cx.dirs.cache, &options, global, out)
+            let used = Toolchain {
+                dir: &toolchain,
+                name: &name,
+            };
+            mathlib(&cx.cwd, used, &cx.dirs.cache, &options, global, out)
         }
         Backend::Lake => crate::cache::get(args, global, out),
     }
 }
 
-/// The directory of the active toolchain. zan installs it if it is a
-/// release that is not installed.
-fn toolchain_dir(cx: &Context, global: &GlobalArgs) -> Result<PathBuf, Diagnostic> {
+/// The directory and the name of the active toolchain. zan installs it if
+/// it is a release that is not installed.
+fn toolchain_dir(cx: &Context, global: &GlobalArgs) -> Result<(PathBuf, String), Diagnostic> {
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let found = active::find(cx, global.toolchain.as_deref(), &settings)?;
-    match &found.location {
-        Some((dir, _)) => Ok(dir.clone()),
-        None => crate::proxy::install(cx, global, &found),
-    }
+    let dir = match &found.location {
+        Some((dir, _)) => dir.clone(),
+        None => crate::proxy::install(cx, global, &found)?,
+    };
+    Ok((dir, found.name.to_string()))
 }
+
+/// The toolchain of a `get`.
+#[derive(Debug, Clone, Copy)]
+struct Toolchain<'a> {
+    /// The directory.
+    dir: &'a Path,
+    /// The canonical name.
+    name: &'a str,
+}
+
+/// The lock file in the directory of the `.ltar` files of the store. A
+/// `get` holds it shared, and `zan gc` takes it exclusively before it
+/// removes files. So gc never removes a file that a running `get` found
+/// in the cache and has not unpacked yet.
+pub(crate) const USE_LOCK: &str = "use.lock";
 
 /// Get the Mathlib cache for the project in `root`.
 fn mathlib(
     root: &Path,
-    toolchain: &Path,
+    used: Toolchain<'_>,
     store_root: &Path,
     options: &Options,
     global: &GlobalArgs,
@@ -135,6 +156,7 @@ fn mathlib(
     let lookup = |name: &str| std::env::var(name).ok();
     let (settings, warnings) =
         MathlibSettings::from_lookup(lookup).map_err(|e| e.to_diagnostic())?;
+    let toolchain = used.dir;
     let project = open_project(root, toolchain, global, out)?;
 
     // `MATHLIB_CACHE_DIR` is the directory of `lake exe cache`. zan uses
@@ -159,7 +181,17 @@ fn mathlib(
     let started = Instant::now();
     // The record of the last `get` says if anything changed. If nothing
     // did, zan needs no HTTP client and reads no file of the cache.
+    let home = zan_self::zan_home(|name| std::env::var_os(name)).ok();
+    let now = SystemTime::now();
+    let record = projects::Use {
+        project: project.root(),
+        toolchain: used.name,
+        now,
+    };
     if let Some(summary) = zan_cache_mathlib::fresh(&project, options, &cache_dir, &leantar) {
+        if let Some(home) = &home {
+            projects::note_use(home, record);
+        }
         report(out, &display, &summary, started.elapsed());
         return Ok(());
     }
@@ -173,9 +205,34 @@ fn mathlib(
         settings,
     };
 
+    // Only the store has a lock file, because only gc removes files.
+    let _use_lock = if cx.staging.is_some() {
+        // If zan cannot make the directory, the lock gives the error.
+        let _ = fs::create_dir_all(&cx.cache_dir);
+        let lock = LockOptions::shared()
+            .lock(&cx.cache_dir.join(USE_LOCK), |pid| {
+                let who =
+                    pid.map_or_else(|| "another process".to_owned(), |p| format!("process {p}"));
+                out.summary(&format!(
+                    "Waiting for {who} to finish with the Mathlib archives"
+                ));
+            })
+            .map_err(|e| zan_toolchain::Error::Lock(e).to_diagnostic())?;
+        Some(lock)
+    } else {
+        None
+    };
     let result = zan_cache_mathlib::get(&project, options, &cx, &|event| display.event(event));
     display.clear();
     let summary = result.map_err(|e| e.to_diagnostic())?;
+    if let Some(home) = &home {
+        // The record of projects tells `zan gc` that this project uses the
+        // `.ltar` files of its list.
+        let keep = GcRequest::days(zan_toolchain::KEEP_DAYS);
+        if let Err(e) = projects::update(home, keep, now, Some(record)) {
+            display.warning(&e.to_string());
+        }
+    }
     report(out, &display, &summary, started.elapsed());
     Ok(())
 }
@@ -489,7 +546,11 @@ pub(crate) fn from_lake(
     };
     let global = GlobalArgs::from_env();
     let out = Output::new(&global);
-    let result = mathlib(&lake.cwd, &lake.dir, &lake.cache, &options, &global, &out);
+    let used = Toolchain {
+        dir: &lake.dir,
+        name: &lake.name,
+    };
+    let result = mathlib(&lake.cwd, used, &lake.cache, &options, &global, &out);
     Ok(Ran::Done(out.finish(result)))
 }
 

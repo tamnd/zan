@@ -41,6 +41,7 @@ impl Home {
             .env_remove("ZAN_TOOLCHAIN")
             .env_remove("ELAN_TOOLCHAIN")
             .env("NO_COLOR", "1")
+            .env("ZAN_HOME", self.root.join("data"))
             .env("ZAN_CACHE_DIR", self.cache())
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ELAN_HOME", self.root.join("elan"))
@@ -541,4 +542,153 @@ fn gc_says_when_it_can_remove_young_data() {
     let out = empty.run(&["--json", "gc"]);
     let done = events_of(&out).pop().unwrap();
     assert_eq!(done["young_until_ms"], serde_json::Value::Null, "{done}");
+}
+
+/// Write the record of projects in `$ZAN_HOME` with one project.
+fn record(home: &Home, project: &Path, toolchain: &str, days: u64) {
+    let used = SystemTime::now() - Duration::from_hours(24 * days);
+    let secs = used
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let text = serde_json::json!({
+        "version": 1,
+        "projects": [{
+            "path": project.display().to_string(),
+            "toolchain": toolchain,
+            "last_used": secs,
+        }],
+    });
+    fs::create_dir_all(home.root.join("data")).unwrap();
+    fs::write(home.root.join("data/projects.json"), text.to_string()).unwrap();
+}
+
+// gc keeps the last toolchain of a recorded project whose directory is
+// missing, for example on a disk that is not mounted. When nobody used
+// the project in the keep period, gc drops it from the record and removes
+// the toolchain.
+#[test]
+fn gc_keeps_the_toolchain_of_a_missing_project_for_the_keep_period() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    let old = install(&store, OLD, 90);
+    let gone = home.root.join("gone");
+    record(&home, &gone, OLD, 2);
+
+    let out = home.run(&["gc", "--dry-run"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("gone (directory missing)"), "{text}");
+    let out = home.run(&["--json", "gc"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["toolchains"], 0, "{done}");
+    assert_eq!(done["projects"], 1, "{done}");
+    assert_eq!(done["projects_missing"], 1, "{done}");
+    assert!(old.is_dir());
+
+    record(&home, &gone, OLD, 40);
+    let out = home.run(&["--json", "gc"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["toolchains"], 1, "{done}");
+    assert_eq!(done["projects"], 0, "{done}");
+    assert!(!old.exists());
+    let text = fs::read_to_string(home.root.join("data/projects.json")).unwrap();
+    assert!(!text.contains("gone"), "{text}");
+}
+
+// A record that zan cannot read means that zan cannot tell which projects
+// use the store. Then gc removes nothing and says why.
+#[test]
+fn gc_removes_nothing_when_the_record_of_projects_is_damaged() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    let old = install(&store, OLD, 90);
+    let file = home.root.join("data/projects.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{\"version\": 1, \"projects\": [").unwrap();
+
+    for args in [&["gc", "--dry-run"][..], &["gc"]] {
+        let out = home.run(args);
+        assert!(!out.status.success());
+        let text = stderr(&out);
+        assert!(text.starts_with("error[Z0517]: "), "{text}");
+        assert!(text.contains("projects.json"), "{text}");
+        assert!(old.is_dir());
+    }
+
+    fs::remove_file(&file).unwrap();
+    let out = home.run(&["gc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!old.exists());
+}
+
+// gc removes the packs of the git repositories that no package links. A
+// package links the pack of its revision with a hard link.
+#[cfg(unix)]
+#[test]
+fn gc_removes_the_git_packs_that_no_package_links() {
+    let home = Home::new();
+    Store::open(home.cache()).unwrap();
+    let packs = home.cache().join("git-v1/0123456789abcdef/zan-packs");
+    fs::create_dir_all(&packs).unwrap();
+    for stem in ["unused", "linked"] {
+        for ext in ["pack", "idx", "tags"] {
+            fs::write(packs.join(format!("{stem}.{ext}")), "pack data").unwrap();
+        }
+    }
+    let package = home.root.join("package.pack");
+    fs::hard_link(packs.join("linked.pack"), &package).unwrap();
+
+    let out = home.run(&["--json", "gc", "--dry-run"]);
+    let plan = events_of(&out).pop().unwrap();
+    assert_eq!(plan["packs"], 1, "{plan}");
+    assert!(plan["pack_bytes"].as_u64().unwrap() > 0, "{plan}");
+    assert!(packs.join("unused.pack").is_file());
+
+    let out = home.run(&["gc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("1 git pack"), "{}", stderr(&out));
+    assert!(!packs.join("unused.pack").exists());
+    assert!(!packs.join("unused.idx").exists());
+    assert!(packs.join("linked.pack").is_file());
+    assert!(packs.join("linked.idx").is_file());
+}
+
+// gc keeps the Lake cache, and says how much of it is old.
+#[test]
+fn gc_reports_the_lake_cache_and_keeps_it() {
+    let home = Home::new();
+    Store::open(home.cache()).unwrap();
+    let file = home.cache().join("lake-v1/artifacts/a.olean");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "olean").unwrap();
+    set_age(&file, Duration::from_hours(24 * 90));
+
+    let out = home.run(&["--json", "gc"]);
+    let done = events_of(&out).pop().unwrap();
+    assert!(done["lake_bytes"].as_u64().unwrap() > 0, "{done}");
+    assert_eq!(done["lake_old_bytes"], done["lake_bytes"], "{done}");
+    let out = home.run(&["gc"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stderr(&out);
+    assert!(text.contains("The Lake cache uses "), "{text}");
+    assert!(text.contains("did not change in 30 days"), "{text}");
+    assert!(file.is_file());
+}
+
+// A Mathlib archive less than an hour old can belong to a `zan cache get`
+// that runs now, so gc keeps it even if no project names it.
+#[test]
+fn gc_keeps_young_mathlib_archives() {
+    let home = Home::new();
+    Store::open(home.cache()).unwrap();
+    let archive = home.cache().join("mathlib-v1/0123.ltar");
+    fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    fs::write(&archive, "ltar").unwrap();
+    set_age(&archive, Duration::from_hours(24 * 90));
+
+    let out = home.run(&["--json", "gc"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["archives"], 0, "{done}");
+    assert!(archive.is_file());
 }

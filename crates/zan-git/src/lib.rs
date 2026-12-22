@@ -47,7 +47,7 @@ mod verify;
 pub use clone::CloneState;
 pub use error::Error;
 pub use git::{Git, GitVersion, MIN_VERSION};
-pub use pack::{PACK_THREADS, PACKS, RemovedPacks};
+pub use pack::{PACK_THREADS, PACKS, RemovedPacks, remove_unused_packs};
 pub use repo::{BUCKET, FILTER, GitStore, RemoteRef, RemoteRefs, Repo};
 pub use rev::Rev;
 pub use url::{Origin, RemoteUrl, RepoId, Scheme, redact};

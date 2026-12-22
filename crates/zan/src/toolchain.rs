@@ -31,6 +31,8 @@ pub(crate) struct Context {
     pub(crate) cwd: PathBuf,
     /// True if zan must not use the network: `--offline` or `ZAN_OFFLINE`.
     pub(crate) offline: bool,
+    /// The data directory of zan (`$ZAN_HOME`), if zan can find it.
+    pub(crate) home: Option<PathBuf>,
 }
 
 impl Context {
@@ -42,10 +44,12 @@ impl Context {
             Some(dir) => cwd.join(dir),
             None => cwd,
         };
+        let home = zan_self::zan_home(|name| std::env::var_os(name)).ok();
         Ok(Self {
             dirs,
             cwd,
             offline: global.offline,
+            home,
         })
     }
 

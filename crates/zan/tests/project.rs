@@ -39,6 +39,7 @@ impl Home {
             .env_remove("ZAN_TOOLCHAIN")
             .env_remove("ELAN_TOOLCHAIN")
             .env("NO_COLOR", "1")
+            .env("ZAN_HOME", self.root.join("data"))
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ELAN_HOME", self.root.join("elan"))

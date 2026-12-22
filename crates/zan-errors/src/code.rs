@@ -248,6 +248,9 @@ codes! {
     /// On Windows, another process has a file of the directory open, so zan
     /// cannot move the directory.
     DirInUse = ("0516", Error, "Another process uses a file in the directory"),
+    /// zan cannot read its record of projects in `$ZAN_HOME`, so `zan gc`
+    /// removes nothing.
+    ProjectsUnreadable = ("0517", Error, "zan cannot read its record of projects"),
 
     /// `setup-file`: imports need a build, and the editor asked for no builds.
     SetupNeedsBuild = ("0601", Error, "The imports need a build, and the editor asked for no builds"),
