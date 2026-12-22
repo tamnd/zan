@@ -1826,6 +1826,7 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
  "zan-cache-lake",
+ "zan-cache-mathlib",
  "zan-catalogue",
  "zan-cli",
  "zan-errors",
@@ -1852,6 +1853,20 @@ dependencies = [
  "zan-http",
  "zan-manifest",
  "zan-store",
+]
+
+[[package]]
+name = "zan-cache-mathlib"
+version = "0.0.2"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zan-errors",
+ "zan-fs",
+ "zan-hash",
+ "zan-http",
+ "zan-imports",
+ "zan-manifest",
 ]
 
 [[package]]

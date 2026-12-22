@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 mod active;
 mod cache;
+mod cache_get;
 mod elan;
 #[cfg(unix)]
 mod lake;
@@ -124,10 +125,8 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             };
             out.finish(active::pin(&args, &cli.global, &out))
         }
-        // The Lake protocol only. The Mathlib protocol and the choice
-        // between the two come in a later change.
-        Command::Cache(CacheCommand::Get(args)) if args.lake => {
-            out.finish(cache::get(&args, &cli.global, &out))
+        Command::Cache(CacheCommand::Get(args)) => {
+            out.finish(cache_get::get(&args, &cli.global, &out))
         }
         Command::Cache(CacheCommand::Dir) => out.finish(maintain::dir(&cli.global, &out)),
         Command::Cache(CacheCommand::Size) => out.finish(maintain::size(&cli.global, &out)),

@@ -186,6 +186,11 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
             if std::env::var_os("LAKE_CACHE_DIR").is_none() {
                 command.env("LAKE_CACHE_DIR", cx.dirs.cache.join("lake-v1"));
             }
+            // `lake exe cache` and `zan cache get` share the Mathlib cache.
+            if std::env::var_os("MATHLIB_CACHE_DIR").is_none() {
+                let dir = cx.dirs.cache.join(crate::cache_get::MATHLIB_DIR);
+                command.env("MATHLIB_CACHE_DIR", dir);
+            }
             // Without elan, Lake stops with exit code 4 when it changes
             // `lean-toolchain`, and zan runs it again.
             command.env("ELAN", "");
@@ -248,7 +253,11 @@ fn override_notice(found: &Found) {
 }
 
 /// Install the active toolchain. Only a release can be installed.
-fn install(cx: &Context, global: &GlobalArgs, found: &Found) -> Result<PathBuf, Diagnostic> {
+pub(crate) fn install(
+    cx: &Context,
+    global: &GlobalArgs,
+    found: &Found,
+) -> Result<PathBuf, Diagnostic> {
     let ToolchainName::Remote(remote) = &found.name else {
         return Err(zan_toolchain::Error::NotRelease(found.name.to_string()).to_diagnostic());
     };
@@ -313,7 +322,7 @@ fn recursion_count() -> u32 {
 }
 
 /// `true` if the variable `name` is set to a value that means yes.
-fn flag(name: &str) -> bool {
+pub(crate) fn flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| {
         !matches!(
             value.to_str().map(str::to_ascii_lowercase).as_deref(),

@@ -1,0 +1,24 @@
+[package]
+name = "zan-cache-mathlib"
+description = "Get the Mathlib build cache as `lake exe cache get` does."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+zan-errors.workspace = true
+zan-fs.workspace = true
+zan-hash.workspace = true
+zan-http.workspace = true
+zan-imports.workspace = true
+zan-manifest.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
