@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Changed
+
+- An answer of `lake setup-file` from the record needs fewer file stats. zan still stats each source and each `.trace` file. For the other artifacts in the build directory of a package (`.lake/build`), zan first stats their directory, and stats the artifacts only when the directory changed. When Lake built another module in the same directory and the artifacts of the answer are the same, zan still gives the recorded answer, and keeps the new stat of the directory. zan stats each artifact on its own when it is in the artifact cache of Lake, when it is a symbolic link or has more than one link, and when its directory changed in the 2 seconds before the record. An artifact that a program changes in place, with no change to its directory, its trace or its source, is not seen. Lake does not see it either and gives the same answer. The records are now in `.lake/zan/setup-file-v2`, in a binary form. zan does not read the records of 0.0.5 and older, and a damaged record only makes zan run Lake.
+
 ## 0.0.5 - 2026-12-22
 
 This release is for macOS users above all. With zan 0.0.4 and older, `lake build` and other `lake` commands failed at times with "Library not loaded" after a toolchain install. The release also adds `ZAN_LOCK_TIMEOUT`, checks each download host with `zan doctor --network`, and unpacks the Mathlib cache on more cores. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
@@ -22,7 +26,6 @@ This release is for macOS users above all. With zan 0.0.4 and older, `lake build
 
 ### Changed
 
-- An answer of `lake setup-file` from the record needs fewer file stats. zan still stats each source and each `.trace` file. For the other artifacts in the build directory of a package (`.lake/build`), zan first stats their directory, and stats the artifacts only when the directory changed. When Lake built another module in the same directory and the artifacts of the answer are the same, zan still gives the recorded answer, and keeps the new stat of the directory. zan stats each artifact on its own when it is in the artifact cache of Lake, when it is a symbolic link or has more than one link, and when its directory changed in the 2 seconds before the record. An artifact that a program changes in place, with no change to its directory, its trace or its source, is not seen. Lake does not see it either and gives the same answer. The records are now in `.lake/zan/setup-file-v2`, in a binary form. zan does not read the records of 0.0.4, and a damaged record only makes zan run Lake.
 - `zan cache get` for Mathlib runs several `leantar` processes side by side, with at most 256 files each. It runs one for each two cores and at most 8, and on Linux at most one for each 64 MiB of free memory. Before, it ran one `leantar` at a time, and one `leantar` kept less than two cores busy, even with more threads. Now the unpack uses more of the cores.
 - The hint of Z0516 now also says to check the permissions of the directory. On Windows a missing permission gives the same "access denied" error as a file that another process has open, so zan cannot tell the two apart. The hint is "Close the editors and Lean servers and run the command again. If it still fails, check that you may change `<dir>`".
 
