@@ -673,7 +673,11 @@ mod tests {
         );
         let reset = |id: &str, tool: &str| -> Vec<PathBuf> {
             let scenario = list.iter().find(|scenario| scenario.id == id).unwrap();
-            let side = scenario.sides.iter().find(|side| side.tool == tool).unwrap();
+            let side = scenario
+                .sides
+                .iter()
+                .find(|side| side.tool == tool)
+                .unwrap();
             side.reset.clone()
         };
         assert_eq!(
@@ -753,7 +757,9 @@ mod tests {
         let writes = Scenario {
             id: "lake-env-first",
             what: "",
-            sides: vec![side("mkdir -p .lake/zan && echo {} > .lake/zan/env-v1.json")],
+            sides: vec![side(
+                "mkdir -p .lake/zan && echo {} > .lake/zan/env-v1.json",
+            )],
         };
         let measured = measure_scenario(&writes, &options).unwrap();
         assert_eq!(measured[0].wall.len(), 2);
