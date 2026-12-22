@@ -73,12 +73,20 @@ jobs:
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os, re, sys
           shards = []
+          seen = set()
           for text in os.environ["SHARDS"].split():
               m = re.fullmatch(r"(mathlib|batteries|multi):([0-9]{1,19}):([1-9][0-9]{0,5})(?::([0-9]{1,4}))?", text)
               if not m:
                   sys.exit(f"bad shard {text}")
               corpus, seed, requests, during = m.groups()
-              shards.append({"corpus": corpus, "seed": seed, "requests": requests, "during": during or "0"})
+              # Normal forms, so that "1" and "01" are the same shard. The
+              # artifact name has corpus, seed and during, so each key must
+              # come once.
+              seed, during = str(int(seed)), str(int(during or "0"))
+              if (corpus, seed, during) in seen:
+                  sys.exit(f"shard {corpus}:{seed} with edit-during {during} is given two times")
+              seen.add((corpus, seed, during))
+              shards.append({"corpus": corpus, "seed": seed, "requests": requests, "during": during})
           if not shards or len(shards) > 64:
               sys.exit("give 1 to 64 shards")
           print("matrix=" + json.dumps({"include": shards}))
@@ -155,7 +163,7 @@ jobs:
         run: |
           set -o pipefail
           mapfile -t options < "$RUNNER_TEMP/bench.options"
-          name="$CORPUS-$SEED"
+          name="$CORPUS-$SEED-during$DURING"
           echo "NAME=$name" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/zan-dev-bin/zan-dev" replay-setup-file --project "$RUNNER_TEMP/bench" \
             --lake "$RUNNER_TEMP/zan-bin/lake" --requests "$REQUESTS" --seed "$SEED" \
@@ -185,7 +193,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: replay-${{ matrix.corpus }}-${{ matrix.seed }}
+          name: replay-${{ matrix.corpus }}-${{ matrix.seed }}-during${{ matrix.during }}
           path: |
             ${{ runner.temp }}/replay-*.json
             ${{ runner.temp }}/replay-*.log
