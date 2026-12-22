@@ -25,21 +25,23 @@ use crate::error::Error;
 use crate::id::{ObjectId, TreeId};
 use crate::store::Store;
 use crate::tree::Node;
-use crate::{OBJECTS, TMP, TREES};
+use crate::{LAKE, LAKE_PROXY, MATHLIB, OBJECTS, TMP, TOOLCHAINS, TREES};
 
-/// The buckets of the current layout. Each name ends with the version of
-/// the format of the bucket.
-pub const BUCKETS: [&str; 12] = [
+/// The buckets of the current layout: each directory that zan can make at
+/// the top level of the store. Each name ends with the version of the
+/// format of the bucket. `zan doctor` reports other names as unknown.
+pub const BUCKETS: [&str; 13] = [
     "builds-v1",
     "catalogue-v1",
     "git-v1",
     "index-v1",
-    "lake-v1",
-    "mathlib-v1",
+    LAKE_PROXY,
+    LAKE,
+    MATHLIB,
     OBJECTS,
     "sources-v1",
     TMP,
-    "toolchains-v1",
+    TOOLCHAINS,
     "tools-v1",
     TREES,
 ];
@@ -771,6 +773,8 @@ mod tests {
     fn old_buckets() {
         assert!(is_old_bucket("objects-v0"));
         assert!(is_old_bucket("toolchains-v0"));
+        assert!(is_old_bucket("lake-proxy-v0"));
+        assert!(!is_old_bucket("lake-proxy-v1"));
         assert!(!is_old_bucket("objects-v1"));
         assert!(!is_old_bucket("objects-v2"));
         assert!(!is_old_bucket("photos-v0"));

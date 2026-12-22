@@ -65,3 +65,16 @@ pub const TREES: &str = "trees-v1";
 
 /// The staging directory.
 pub const TMP: &str = "tmp";
+
+/// The directory of the installed toolchains.
+pub const TOOLCHAINS: &str = "toolchains-v1";
+
+/// The directory of the Mathlib cache.
+pub const MATHLIB: &str = "mathlib-v1";
+
+/// The default Lake cache directory (`LAKE_CACHE_DIR`).
+pub const LAKE: &str = "lake-v1";
+
+/// The directory of the answers of the `lake` proxy, for example the
+/// output of `lake --version` for each toolchain.
+pub const LAKE_PROXY: &str = "lake-proxy-v1";

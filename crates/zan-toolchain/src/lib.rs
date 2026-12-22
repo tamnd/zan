@@ -63,4 +63,4 @@ pub use settings::{OVERRIDES_TOML, Owner, Settings, ZAN_TOML, set_default, set_o
 pub use uninstall::{Removed, uninstall};
 
 /// The directory in the store that holds the toolchains.
-pub const TOOLCHAINS: &str = "toolchains-v1";
+pub const TOOLCHAINS: &str = zan_store::TOOLCHAINS;

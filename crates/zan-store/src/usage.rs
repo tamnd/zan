@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::Error;
 use crate::maintain::disk_bytes;
-use crate::{OBJECTS, TMP, TREES};
+use crate::{OBJECTS, TMP, TOOLCHAINS, TREES};
 
 /// The disk use of one top-level directory of the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +104,7 @@ pub fn disk_usage(root: &Path) -> Result<Usage, Error> {
 /// The order of the buckets: toolchains first, the shared objects late.
 fn rank(name: &str) -> u8 {
     match name {
-        "toolchains-v1" => 0,
+        TOOLCHAINS => 0,
         OBJECTS => 2,
         TREES => 3,
         TMP => 4,

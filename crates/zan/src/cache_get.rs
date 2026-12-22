@@ -28,7 +28,7 @@ use crate::toolchain::Context;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The directory of the Mathlib cache in the store (spec 9.2.2).
-pub(crate) const MATHLIB_DIR: &str = "mathlib-v1";
+pub(crate) const MATHLIB_DIR: &str = zan_store::MATHLIB;
 
 /// A cache protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

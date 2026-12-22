@@ -25,8 +25,13 @@ use crate::Output;
 use crate::toolchain::Context;
 
 /// The buckets that `zan cache prune --ci` clears, because zan can download
-/// their data again.
-const CI_BUCKETS: [&str; 3] = ["git-v1", "mathlib-v1", "sources-v1"];
+/// or make their data again.
+const CI_BUCKETS: [&str; 4] = [
+    "git-v1",
+    zan_store::LAKE_PROXY,
+    zan_store::MATHLIB,
+    "sources-v1",
+];
 
 /// `zan cache dir`: write the path of the store to stdout.
 pub(crate) fn dir(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
@@ -124,6 +129,7 @@ fn bucket_label(name: &str, files: u64, dirs: u64) -> String {
         "trees-v1" => format!("trees ({})", format::thousands(files)),
         "mathlib-v1" => files_label("mathlib archives"),
         "lake-v1" => files_label("lake cache"),
+        "lake-proxy-v1" => files_label("lake proxy answers"),
         "sources-v1" => files_label("sources"),
         "builds-v1" => files_label("local builds"),
         "git-v1" => files_label("git"),
@@ -750,4 +756,24 @@ fn home() -> Option<PathBuf> {
 
 fn elapsed(out: &Output) -> String {
     format::duration(Duration::from_millis(out.elapsed_ms()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_bucket_has_a_label() {
+        for bucket in zan_store::BUCKETS {
+            let label = bucket_label(bucket, 1, 1);
+            assert!(!label.starts_with(bucket), "{label}");
+        }
+    }
+
+    #[test]
+    fn prune_for_ci_clears_only_known_buckets() {
+        for bucket in CI_BUCKETS {
+            assert!(zan_store::BUCKETS.contains(&bucket), "{bucket}");
+        }
+    }
 }

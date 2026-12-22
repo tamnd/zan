@@ -190,7 +190,7 @@ pub(super) fn store(d: &mut Doctor<'_>) {
                     crate::VERSION
                 ),
             )
-            .fix("`zan self update`"),
+            .fix(update_fix(d.receipt.is_some())),
         );
     }
     let old = old_tmp_entries(&root.join(TMP));
@@ -255,6 +255,17 @@ pub(super) fn store(d: &mut Doctor<'_>) {
     }
     d.push(Check::ok("store", "root", detail));
     d.checks.extend(checks);
+}
+
+/// How to get a newer zan. Only an install with a receipt can update
+/// itself. Without a receipt, a package manager, a container image or a
+/// manual download put zan there, and that tool updates it.
+fn update_fix(receipt: bool) -> &'static str {
+    if receipt {
+        "`zan self update`"
+    } else {
+        "update zan with the tool that installed it"
+    }
 }
 
 /// The names at the top of the store that this zan does not know.
@@ -609,6 +620,7 @@ mod tests {
         for name in [
             "objects-v1",
             "objects-v2",
+            "lake-proxy-v1",
             "CACHEDIR.TAG",
             "VERSION",
             "notes",
@@ -616,6 +628,12 @@ mod tests {
             fs::create_dir(dir.path().join(name)).unwrap();
         }
         assert_eq!(unknown_entries(dir.path()), ["notes", "objects-v2"]);
+    }
+
+    #[test]
+    fn only_an_install_with_a_receipt_updates_itself() {
+        assert_eq!(update_fix(true), "`zan self update`");
+        assert!(!update_fix(false).contains("zan self"));
     }
 
     #[test]

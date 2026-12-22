@@ -137,7 +137,7 @@ fn version(lake: Prepared) -> Result<Ran, Diagnostic> {
     put(&mut hasher, stat(&lake.dir.join("bin/lake")).as_bytes());
     let file = lake
         .cache
-        .join("lake-proxy-v1")
+        .join(zan_store::LAKE_PROXY)
         .join(format!("version-{}", hasher.finalize().to_hex()));
     if let Ok(text) = fs::read(&file) {
         return Ok(Ran::Done(write_stdout(&text)));
