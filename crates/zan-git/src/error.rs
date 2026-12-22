@@ -1,0 +1,411 @@
+//! The error type of `zan-git`.
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+use zan_errors::{Code, Diagnostic};
+
+use crate::git::{GitVersion, MIN_VERSION};
+use crate::url::Scheme;
+
+/// An error from `zan-git`.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The `git` program could not start.
+    GitMissing {
+        /// The program.
+        program: PathBuf,
+        /// The cause.
+        source: io::Error,
+    },
+    /// `git --version` gave text that zan cannot read.
+    GitVersion {
+        /// The program.
+        program: PathBuf,
+        /// The start of the output.
+        output: String,
+    },
+    /// The git program is older than [`MIN_VERSION`].
+    GitTooOld {
+        /// The program.
+        program: PathBuf,
+        /// Its version.
+        found: GitVersion,
+    },
+    /// The URL is not a URL that zan can use.
+    BadUrl {
+        /// The URL with no password.
+        url: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// The protocol of the URL is allowed only in a URL that the user
+    /// wrote.
+    ProtocolRefused {
+        /// The URL with no password.
+        url: String,
+        /// The protocol.
+        scheme: Scheme,
+    },
+    /// A revision is not 40 or 64 hex digits.
+    BadRev {
+        /// The text.
+        rev: String,
+    },
+    /// A path in a repository is not valid.
+    BadPath {
+        /// The path.
+        path: String,
+    },
+    /// A path that zan reads with [`Repo::read_file`] is not a file at the
+    /// revision.
+    ///
+    /// [`Repo::read_file`]: crate::Repo::read_file
+    NotAFile {
+        /// The path.
+        path: String,
+        /// The revision.
+        rev: String,
+        /// What is at the path, for example `directory`.
+        kind: &'static str,
+    },
+    /// The store repository of a URL holds another URL. Two URLs have the
+    /// same 16 hex digit name, or the repository was changed by hand.
+    UrlMismatch {
+        /// The store repository.
+        path: PathBuf,
+        /// The normalized URL in the repository, or empty if it has none.
+        stored: String,
+        /// The normalized URL that zan wanted.
+        wanted: String,
+    },
+    /// A git command failed.
+    Git {
+        /// What zan did, for example `fetch`.
+        op: &'static str,
+        /// The URL with no password, if the command used one.
+        url: Option<String>,
+        /// The exit code.
+        status: Option<i32>,
+        /// The end of git's error output.
+        stderr: String,
+    },
+    /// The fetch ended, but the store does not have the revision.
+    NotFetched {
+        /// The URL with no password.
+        url: String,
+        /// The revision.
+        rev: String,
+    },
+    /// The target directory of a checkout exists.
+    Exists {
+        /// The directory.
+        path: PathBuf,
+    },
+    /// zan could not take the lock of a store repository.
+    Lock(zan_fs::LockError),
+    /// A file operation failed.
+    Fs(zan_fs::Error),
+    /// A file operation failed.
+    Io {
+        /// The operation, for example `write`.
+        op: &'static str,
+        /// The path.
+        path: PathBuf,
+        /// The cause.
+        source: io::Error,
+    },
+}
+
+impl Error {
+    pub(crate) fn io(op: &'static str, path: impl Into<PathBuf>) -> impl FnOnce(io::Error) -> Self {
+        let path = path.into();
+        move |source| Error::Io { op, path, source }
+    }
+
+    /// The zan error code for this error.
+    pub fn code(&self) -> Code {
+        match self {
+            Error::GitMissing { .. } | Error::GitVersion { .. } | Error::GitTooOld { .. } => {
+                Code::GitMissing
+            }
+            Error::BadUrl { .. }
+            | Error::ProtocolRefused { .. }
+            | Error::BadRev { .. }
+            | Error::BadPath { .. } => Code::SettingInvalid,
+            Error::UrlMismatch { .. } => Code::Invariant,
+            Error::Git { stderr, .. } => git_code(stderr),
+            Error::NotFetched { .. } | Error::NotAFile { .. } => Code::GitNotFound,
+            Error::Exists { .. } => Code::Internal,
+            Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => io_code(e.kind()),
+            Error::Lock(_) => Code::LockTimeout,
+            Error::Io { source, .. } => io_code(source.kind()),
+        }
+    }
+
+    /// Makes a diagnostic with the code, the message, the details and a
+    /// hint.
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let mut diagnostic = Diagnostic::new(self.code(), self.to_string());
+        if let Some(source) = std::error::Error::source(self) {
+            diagnostic = diagnostic.cause_chain(source);
+        }
+        match self {
+            Error::GitMissing { .. } => {
+                diagnostic.hint("Install git, or put the directory of git on PATH")
+            }
+            Error::GitTooOld { found, .. } => diagnostic
+                .detail(format!("zan needs git {MIN_VERSION} or newer, and found {found}"))
+                .hint("Install a newer git"),
+            Error::ProtocolRefused { scheme, .. } => diagnostic
+                .detail(format!(
+                    "zan uses {scheme} only when the URL is in your own lakefile or manifest, not when a dependency names it"
+                ))
+                .hint("Use the https:// or ssh URL of the repository"),
+            Error::UrlMismatch { path, .. } => diagnostic.hint(format!(
+                "Remove `{}`. zan fetches it again",
+                path.display()
+            )),
+            Error::Git { stderr, .. } if !stderr.is_empty() => {
+                for line in stderr.lines() {
+                    diagnostic = diagnostic.detail(line.to_owned());
+                }
+                diagnostic
+            }
+            Error::Lock(_) => {
+                diagnostic.hint("Another zan process fetches from this repository. Wait for it, or set ZAN_LOCK_TIMEOUT")
+            }
+            _ => diagnostic,
+        }
+    }
+}
+
+/// A code from git's error output.
+fn git_code(stderr: &str) -> Code {
+    let text = stderr.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&["not allowed"]) {
+        Code::SettingInvalid
+    } else if has(&[
+        "authentication failed",
+        "could not read username",
+        "could not read password",
+        "permission denied",
+        "terminal prompts disabled",
+    ]) {
+        Code::AuthRequired
+    } else if has(&[
+        "could not resolve host",
+        "connection refused",
+        "connection timed out",
+        "network is unreachable",
+        "failed to connect",
+    ]) {
+        Code::HostUnreachable
+    } else if has(&[
+        "not our ref",
+        "couldn't find remote ref",
+        "no such remote ref",
+        "repository not found",
+        "does not appear to be a git repository",
+        "not found",
+        "unadvertised object",
+        "bad object",
+    ]) {
+        Code::GitNotFound
+    } else {
+        Code::RequestFailed
+    }
+}
+
+fn io_code(kind: io::ErrorKind) -> Code {
+    match kind {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            Code::PermissionDenied
+        }
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
+        _ => Code::Internal,
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::GitMissing { program, .. } => {
+                write!(f, "zan could not run `{}`", program.display())
+            }
+            Error::GitVersion { program, output } => write!(
+                f,
+                "`{} --version` gave `{output}`, which is not a git version",
+                program.display()
+            ),
+            Error::GitTooOld { program, found } => write!(
+                f,
+                "`{}` is git {found}, and zan needs git {MIN_VERSION} or newer",
+                program.display()
+            ),
+            Error::BadUrl { url, reason } => write!(f, "`{url}` is not a valid git URL: {reason}"),
+            Error::ProtocolRefused { url, scheme } => write!(
+                f,
+                "a dependency uses the URL `{url}`, and zan does not fetch {scheme} URLs from dependencies"
+            ),
+            Error::BadRev { rev } => {
+                write!(f, "`{rev}` is not a git commit id (40 or 64 hex digits)")
+            }
+            Error::BadPath { path } => write!(f, "`{path}` is not a valid path in a repository"),
+            Error::NotAFile { path, rev, kind } => {
+                write!(f, "`{path}` at {rev} is a {kind}, not a file")
+            }
+            Error::UrlMismatch {
+                path,
+                stored,
+                wanted,
+            } => {
+                if stored.is_empty() {
+                    write!(
+                        f,
+                        "the store repository `{}` has no URL, and zan wanted {wanted}",
+                        path.display()
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the store repository `{}` is for {stored}, and zan wanted {wanted}",
+                        path.display()
+                    )
+                }
+            }
+            Error::Git {
+                op, url, status, ..
+            } => {
+                write!(f, "git {op}")?;
+                if let Some(url) = url {
+                    write!(f, " from {url}")?;
+                }
+                match status {
+                    Some(code) => write!(f, " failed with exit code {code}"),
+                    None => write!(f, " was stopped by a signal"),
+                }
+            }
+            Error::NotFetched { url, rev } => {
+                write!(f, "git fetch from {url} did not give the commit {rev}")
+            }
+            Error::Exists { path } => write!(f, "`{}` exists", path.display()),
+            Error::Lock(e) => e.fmt(f),
+            Error::Fs(e) => e.fmt(f),
+            Error::Io { op, path, .. } => write!(f, "failed to {op} `{}`", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::GitMissing { source, .. } | Error::Io { source, .. } => Some(source),
+            Error::Lock(e) => std::error::Error::source(e),
+            Error::Fs(e) => std::error::Error::source(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<zan_fs::Error> for Error {
+    fn from(e: zan_fs::Error) -> Self {
+        Error::Fs(e)
+    }
+}
+
+impl From<zan_fs::LockError> for Error {
+    fn from(e: zan_fs::LockError) -> Self {
+        Error::Lock(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_errors_get_codes() {
+        assert_eq!(
+            git_code("fatal: transport 'file' not allowed"),
+            Code::SettingInvalid
+        );
+        assert_eq!(
+            git_code(
+                "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+            ),
+            Code::AuthRequired
+        );
+        assert_eq!(
+            git_code("fatal: unable to access 'https://x/': Could not resolve host: x"),
+            Code::HostUnreachable
+        );
+        assert_eq!(
+            git_code("fatal: remote error: upload-pack: not our ref 0123"),
+            Code::GitNotFound
+        );
+        assert_eq!(
+            git_code("error: Server does not allow request for unadvertised object 0123"),
+            Code::GitNotFound
+        );
+        assert_eq!(git_code("fatal: early EOF"), Code::RequestFailed);
+    }
+
+    #[test]
+    fn each_error_has_a_message_and_a_code() {
+        let errors = [
+            Error::GitTooOld {
+                program: "git".into(),
+                found: GitVersion {
+                    major: 2,
+                    minor: 17,
+                    patch: 1,
+                },
+            },
+            Error::ProtocolRefused {
+                url: "http://h/a".into(),
+                scheme: Scheme::Http,
+            },
+            Error::UrlMismatch {
+                path: "/s/git-v1/0123456789abcdef".into(),
+                stored: "https://h/a".into(),
+                wanted: "https://h/b".into(),
+            },
+            Error::Git {
+                op: "fetch",
+                url: Some("https://h/a".into()),
+                status: Some(128),
+                stderr: "fatal: not our ref".into(),
+            },
+            Error::NotAFile {
+                path: "lakefile.toml".into(),
+                rev: "0123".into(),
+                kind: "directory",
+            },
+        ];
+        let text: Vec<String> = errors
+            .iter()
+            .map(|e| {
+                let d = e.to_diagnostic();
+                format!("{d} {d:?}")
+            })
+            .collect();
+        assert!(text[0].contains("git 2.17.1"), "{}", text[0]);
+        assert!(text[0].contains("Z0312"), "{}", text[0]);
+        assert!(text[1].contains("Z0309"), "{}", text[1]);
+        assert!(text[2].contains("Z0903"), "{}", text[2]);
+        assert!(
+            text[3].contains("Z0109") && text[3].contains("not our ref"),
+            "{}",
+            text[3]
+        );
+        assert!(
+            text[4].contains("Z0109") && text[4].contains("`lakefile.toml` at 0123 is a directory"),
+            "{}",
+            text[4]
+        );
+    }
+}
