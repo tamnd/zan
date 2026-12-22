@@ -75,6 +75,11 @@ pub(crate) struct Item {
     /// The module is part of the `Mathlib` library and the project is not
     /// Mathlib, so the file needs the Mathlib directory as its base.
     pub(crate) in_mathlib: bool,
+    /// The module, for example `Mathlib.Algebra.Group.Defs`.
+    pub(crate) module: String,
+    /// The directory of the package of the module, relative to the project.
+    /// `None` if no package has the module; zan does not check it then.
+    pub(crate) package: Option<PathBuf>,
 }
 
 /// The `leantar` command for one project.
@@ -156,9 +161,9 @@ impl Unpacker {
     /// Unpack the files that come from `items` until the channel closes.
     ///
     /// Each of the `processes` threads takes the files that wait, up to
-    /// [`MAX_BATCH`], and runs one `leantar` for them. `done` gets the size
-    /// of each batch that worked. After the first failure, zan drops the
-    /// files that come later and gives the error.
+    /// [`MAX_BATCH`], and gives them to `work`, which runs one `leantar`
+    /// for them with [`Unpacker::run`]. After the first failure, zan drops
+    /// the files that come later and gives the error.
     ///
     /// One `leantar` uses a few cores at most, so on a machine with many
     /// cores some processes side by side unpack Mathlib much faster than
@@ -167,7 +172,7 @@ impl Unpacker {
         &self,
         first: Option<Item>,
         items: Receiver<Item>,
-        done: &(dyn Fn(usize) + Sync),
+        work: &(dyn Fn(&[Item]) -> Result<(), Error> + Sync),
     ) -> Result<(), Error> {
         let items = Mutex::new((first, items));
         let failure = Mutex::new(None);
@@ -178,11 +183,8 @@ impl Unpacker {
                         if lock(&failure).is_some() {
                             continue;
                         }
-                        match self.run(&batch) {
-                            Ok(()) => done(batch.len()),
-                            Err(e) => {
-                                lock(&failure).get_or_insert(e);
-                            }
+                        if let Err(e) = work(&batch) {
+                            lock(&failure).get_or_insert(e);
                         }
                     }
                 });
@@ -290,10 +292,14 @@ mod tests {
             Item {
                 file: PathBuf::from("/c/a.ltar"),
                 in_mathlib: true,
+                module: "Mathlib.A".to_owned(),
+                package: None,
             },
             Item {
                 file: PathBuf::from("/c/b.ltar"),
                 in_mathlib: false,
+                module: "B".to_owned(),
+                package: None,
             },
         ];
         assert_eq!(
@@ -328,6 +334,8 @@ mod tests {
                 .send(Item {
                     file: PathBuf::from(format!("{i}.ltar")),
                     in_mathlib: false,
+                    module: format!("M{i}"),
+                    package: None,
                 })
                 .unwrap();
         }
@@ -348,7 +356,11 @@ mod tests {
         };
         let batches = Mutex::new(Vec::new());
         unpacker
-            .pipeline(None, send(1000), &|files| lock(&batches).push(files))
+            .pipeline(None, send(1000), &|batch| {
+                unpacker.run(batch)?;
+                lock(&batches).push(batch.len());
+                Ok(())
+            })
             .unwrap();
         let batches = batches.into_inner().unwrap();
         assert_eq!(batches.iter().sum::<usize>(), 1000);
@@ -389,7 +401,11 @@ mod tests {
         };
         let done = Mutex::new(0);
         let e = unpacker
-            .pipeline(None, send(600), &|files| *lock(&done) += files)
+            .pipeline(None, send(600), &|batch| {
+                unpacker.run(batch)?;
+                *lock(&done) += batch.len();
+                Ok(())
+            })
             .unwrap_err();
         assert!(matches!(e, Error::Leantar { .. }), "{e:?}");
         assert_eq!(done.into_inner().unwrap(), 0);

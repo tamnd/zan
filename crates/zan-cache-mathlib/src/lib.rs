@@ -12,6 +12,12 @@
 //! because its trace has the hash in the `.ltar` header, is not unpacked
 //! again.
 //!
+//! After the unpack, zan hashes the build files of each module that it
+//! unpacked and compares them with the hashes in its trace (see
+//! [`verify`]). For a module that fails, zan removes its files and its
+//! `.ltar` file and downloads the file again. A second failure is an
+//! error.
+//!
 //! After a `get` that leaves every file in place, zan writes a record of
 //! the stamps of the files that the result depends on. [`fresh`] checks
 //! this record, which takes a few stats per module instead of reading
@@ -26,6 +32,7 @@ mod error;
 mod parallel;
 mod stamp;
 mod state;
+mod unchecked;
 mod unpack;
 
 pub mod archives;
@@ -33,6 +40,7 @@ pub mod hash;
 pub mod location;
 pub mod project;
 pub mod roots;
+pub mod verify;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -56,6 +64,7 @@ use crate::location::{CANONICAL_REPO, Location, Settings};
 use crate::project::{LIB_DIR, MANIFEST, TOOLCHAIN};
 use crate::stamp::Stamp;
 use crate::state::Entry;
+use crate::unchecked::Journal;
 use crate::unpack::{Item, Unpacker};
 
 /// What the user asks for.
@@ -307,6 +316,17 @@ pub fn get(
     let inputs = input_stamps(project);
     project.check()?;
     let threads = threads();
+    // A run that stopped before it checked the files that it unpacked left
+    // a list of them. Their `.ltar` files are gone after this when they
+    // failed, so this run downloads them again.
+    unchecked::recover(project, &cx.cache_dir, threads, &|item, failed| {
+        report(Event::Warning(format!(
+            "An earlier run unpacked `{}` and stopped before the check. The file `{}` {}, so zan removed the files of the module.",
+            item.module,
+            failed.bad.path.display(),
+            failed.why()
+        )));
+    })?;
     let roots = roots::resolve(project, &options.items)?;
     let hashes = hash::hash_modules(project, &roots, threads)?;
     for path in &hashes.missing_sources {
@@ -341,17 +361,10 @@ pub fn get(
         return Err(Error::NoLeantar(leantar.to_owned()));
     }
 
-    let locations = if to_download.is_empty() {
-        Vec::new()
+    let journal = if options.unpack {
+        Some(Journal::open(project.root())?)
     } else {
-        let mathlib_dir = project.root().join(project.mathlib_dir());
-        let repo = options
-            .repo
-            .clone()
-            .or_else(|| location::detect_repo(&mathlib_dir))
-            .unwrap_or_else(|| CANONICAL_REPO.to_owned());
-        cx.settings
-            .locations(&repo, || location::head_commit(&mathlib_dir))
+        None
     };
     let job = Job {
         project,
@@ -359,8 +372,11 @@ pub fn get(
         cx,
         report,
         counts: Counts::default(),
+        locations: OnceLock::new(),
+        journal,
+        retry: Mutex::new(Vec::new()),
     };
-    let unpacked = job.run(&cached, &to_download, &locations, threads);
+    let unpacked = job.run(&cached, &to_download, threads);
 
     let mut counts = job.counts;
     counts.error(unpacked)?;
@@ -568,6 +584,13 @@ struct Job<'a> {
     cx: &'a Context<'a>,
     report: &'a (dyn Fn(Event) + Sync),
     counts: Counts,
+    /// The root URLs, which zan finds when it first needs them.
+    locations: OnceLock<Vec<Location>>,
+    /// The lists of the modules that zan did not check yet. `None` when
+    /// zan does not unpack.
+    journal: Option<Journal>,
+    /// The modules that failed the check, to download again.
+    retry: Mutex<Vec<Item>>,
 }
 
 impl Job<'_> {
@@ -577,15 +600,14 @@ impl Job<'_> {
         &self,
         cached: &[&Module],
         to_download: &[&Module],
-        locations: &[Location],
         threads: usize,
     ) -> Result<(), Error> {
-        let downloader = Downloader {
-            client: self.cx.client,
-            locations,
-            dir: &self.cx.cache_dir,
-            staging: self.cx.staging.as_deref(),
+        let locations: &[Location] = if to_download.is_empty() {
+            &[]
+        } else {
+            self.locations()
         };
+        let downloader = self.downloader(locations);
         let next = AtomicUsize::new(0);
         thread::scope(|scope| {
             let (sender, receiver) = mpsc::channel::<Item>();
@@ -612,10 +634,11 @@ impl Job<'_> {
                         processes: leantar_processes(threads, available_memory()),
                         threads: LEANTAR_THREADS.min(threads),
                     };
-                    unpacker.pipeline(Some(first), receiver, &|files| {
-                        self.counts.unpacked.fetch_add(files, Ordering::Relaxed);
-                        (self.report)(Event::Unpacked { files });
-                    })
+                    unpacker.pipeline(Some(first), receiver, &|batch| {
+                        self.unpack(&unpacker, batch, false)
+                    })?;
+                    // The downloads are done, because the channel is closed.
+                    self.retry(&unpacker)
                 })
             });
 
@@ -670,18 +693,43 @@ impl Job<'_> {
         })
     }
 
-    /// Download the file of `module`, and send it to `leantar`.
-    fn download(&self, downloader: &Downloader<'_>, module: &Module, sender: &Sender<Item>) {
-        match downloader.fetch(&ltar_name(module.hash)) {
+    /// The root URLs, in the order that zan tries them.
+    fn locations(&self) -> &[Location] {
+        self.locations.get_or_init(|| {
+            let mathlib_dir = self.project.root().join(self.project.mathlib_dir());
+            let repo = self
+                .options
+                .repo
+                .clone()
+                .or_else(|| location::detect_repo(&mathlib_dir))
+                .unwrap_or_else(|| CANONICAL_REPO.to_owned());
+            self.cx
+                .settings
+                .locations(&repo, || location::head_commit(&mathlib_dir))
+        })
+    }
+
+    fn downloader<'b>(&'b self, locations: &'b [Location]) -> Downloader<'b> {
+        Downloader {
+            client: self.cx.client,
+            locations,
+            dir: &self.cx.cache_dir,
+            staging: self.cx.staging.as_deref(),
+        }
+    }
+
+    /// Download the file `name`. Count it, and give `true` if zan has it
+    /// now.
+    fn fetch(&self, downloader: &Downloader<'_>, name: &str) -> bool {
+        match downloader.fetch(name) {
             Ok(Fetched::Downloaded { bytes, .. }) => {
                 self.counts.downloaded.fetch_add(1, Ordering::Relaxed);
                 self.counts.bytes.fetch_add(bytes, Ordering::Relaxed);
-                if self.options.unpack {
-                    self.queue(self.needs(module), sender);
-                }
+                true
             }
             Ok(Fetched::Missing) => {
                 self.counts.missing.fetch_add(1, Ordering::Relaxed);
+                false
             }
             Err(e) => {
                 let mut failures = self
@@ -691,8 +739,77 @@ impl Job<'_> {
                     .unwrap_or_else(PoisonError::into_inner);
                 failures.0 += 1;
                 failures.1.get_or_insert(e);
+                false
             }
         }
+    }
+
+    /// Download the file of `module`, and send it to `leantar`.
+    fn download(&self, downloader: &Downloader<'_>, module: &Module, sender: &Sender<Item>) {
+        if self.fetch(downloader, &ltar_name(module.hash)) && self.options.unpack {
+            self.queue(self.needs(module), sender);
+        }
+    }
+
+    /// Unpack `batch` with one `leantar`, and check its modules. A module
+    /// that fails the check goes to the list to download again, or, when
+    /// this is the `second` time, gives [`Error::Damaged`].
+    fn unpack(&self, unpacker: &Unpacker, batch: &[Item], second: bool) -> Result<(), Error> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let list = self
+            .journal
+            .as_ref()
+            .map(|journal| journal.note(batch))
+            .transpose()?;
+        let ran = unpacker.run(batch);
+        // Also after a failure: `leantar` can have unpacked some files.
+        let failed = unchecked::check(self.project.root(), batch, unpacker.threads)?;
+        if let (Some(journal), Some(list)) = (&self.journal, list) {
+            journal.done(list);
+        }
+        ran?;
+        let files = batch.len() - failed.len();
+        self.counts.unpacked.fetch_add(files, Ordering::Relaxed);
+        (self.report)(Event::Unpacked { files });
+        let mut retry = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+        for failed in failed {
+            let item = &batch[failed.index];
+            if second {
+                return Err(Error::Damaged {
+                    module: item.module.clone(),
+                    path: failed.bad.path.clone(),
+                    why: failed.why(),
+                });
+            }
+            (self.report)(Event::Warning(format!(
+                "The file `{}` of `{}` {}. zan removed the files of the module and downloads them again.",
+                failed.bad.path.display(),
+                item.module,
+                failed.why()
+            )));
+            retry.push(item.clone());
+        }
+        Ok(())
+    }
+
+    /// Download the files of the modules that failed the check again, and
+    /// unpack and check them.
+    fn retry(&self, unpacker: &Unpacker) -> Result<(), Error> {
+        let items = std::mem::take(&mut *self.retry.lock().unwrap_or_else(PoisonError::into_inner));
+        if items.is_empty() {
+            return Ok(());
+        }
+        let downloader = self.downloader(self.locations());
+        let items: Vec<Item> = items
+            .into_iter()
+            .filter(|item| {
+                let name = item.file.file_name().unwrap_or_default().to_string_lossy();
+                self.fetch(&downloader, &name)
+            })
+            .collect();
+        self.unpack(unpacker, &items, true)
     }
 
     /// The file of `module` to unpack, or `None` if it is unpacked already.
@@ -704,6 +821,8 @@ impl Job<'_> {
         Some(Item {
             file,
             in_mathlib: !self.project.is_mathlib() && in_mathlib(&module.name),
+            module: module.name.to_string(),
+            package: self.project.source_dir(&module.name).map(Path::to_path_buf),
         })
     }
 
