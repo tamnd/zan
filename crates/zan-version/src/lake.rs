@@ -15,6 +15,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use crate::LeanRelease;
+
 /// Parse a natural number as `String.toNat?` of Lean does: ASCII digits,
 /// with one `_` between two digits as a separator.
 ///
@@ -198,6 +200,34 @@ impl StdVer {
         Ok(StdVer { core, special })
     }
 
+    /// Compare two versions in zan's order: the order of [`LeanRelease`],
+    /// where `rc10` comes after `rc2`. Lake compares suffixes as text, so
+    /// for Lake `4.40.0-rc10 < 4.40.0-rc2`. When a version is not a Lean
+    /// release (for example the suffix is `beta`, or a number does not
+    /// fit in 16 bits), this is Lake's order.
+    ///
+    /// ```
+    /// use std::cmp::Ordering;
+    /// use zan_version::lake::StdVer;
+    ///
+    /// let rc2 = StdVer::parse("4.40.0-rc2").unwrap();
+    /// let rc10 = StdVer::parse("4.40.0-rc10").unwrap();
+    /// assert_eq!(rc10.cmp(&rc2), Ordering::Less);
+    /// assert_eq!(rc10.zan_cmp(&rc2), Ordering::Greater);
+    /// ```
+    pub fn zan_cmp(&self, other: &StdVer) -> Ordering {
+        let release = |v: &StdVer| match LeanRelease::parse(&format!("v{v}")) {
+            r @ LeanRelease::Version { .. } => Some(r),
+            _ => None,
+        };
+        if let (Some(a), Some(b)) = (release(self), release(other))
+            && let Some(ord) = a.partial_cmp(&b)
+        {
+            return ord;
+        }
+        self.cmp(other)
+    }
+
     fn of_core(core: SemVerCore) -> StdVer {
         StdVer {
             core,
@@ -363,6 +393,24 @@ impl ToolchainVer {
         }
     }
 
+    /// `a < b` in zan's order: as [`ToolchainVer::lt`], but two releases
+    /// compare with [`StdVer::zan_cmp`].
+    pub fn zan_lt(&self, other: &ToolchainVer) -> bool {
+        match (self, other) {
+            (ToolchainVer::Release(a), ToolchainVer::Release(b)) => a.zan_cmp(b).is_lt(),
+            _ => self.lt(other),
+        }
+    }
+
+    /// `a <= b` in zan's order: as [`ToolchainVer::le`], but two releases
+    /// compare with [`StdVer::zan_cmp`].
+    pub fn zan_le(&self, other: &ToolchainVer) -> bool {
+        match (self, other) {
+            (ToolchainVer::Release(a), ToolchainVer::Release(b)) => a.zan_cmp(b).is_le(),
+            _ => self.le(other),
+        }
+    }
+
     /// `a <= b` in Lake's order.
     pub fn le(&self, other: &ToolchainVer) -> bool {
         match (self, other) {
@@ -447,14 +495,16 @@ impl ComparatorOp {
             .map(|(tk, op)| (*op, tk.len()))
     }
 
-    fn test<T: Ord + ?Sized>(self, ver: &T, bound: &T) -> bool {
+    /// Whether the operator holds when the version compares to the bound
+    /// as `ord`.
+    fn holds(self, ord: Ordering) -> bool {
         match self {
-            ComparatorOp::Lt => ver < bound,
-            ComparatorOp::Le => ver <= bound,
-            ComparatorOp::Gt => ver > bound,
-            ComparatorOp::Ge => ver >= bound,
-            ComparatorOp::Eq => ver == bound,
-            ComparatorOp::Ne => ver != bound,
+            ComparatorOp::Lt => ord.is_lt(),
+            ComparatorOp::Le => ord.is_le(),
+            ComparatorOp::Gt => ord.is_gt(),
+            ComparatorOp::Ge => ord.is_ge(),
+            ComparatorOp::Eq => ord.is_eq(),
+            ComparatorOp::Ne => ord.is_ne(),
         }
     }
 }
@@ -536,16 +586,24 @@ impl VerComparator {
     /// suffix, it must have the same core, and the suffixes compare as
     /// strings.
     pub fn test(&self, ver: &StdVer) -> bool {
+        self.test_by(ver, StdVer::cmp)
+    }
+
+    /// [`VerComparator::test`] with zan's order of versions
+    /// ([`StdVer::zan_cmp`]) in place of Lake's.
+    pub fn test_zan(&self, ver: &StdVer) -> bool {
+        self.test_by(ver, StdVer::zan_cmp)
+    }
+
+    fn test_by(&self, ver: &StdVer, cmp: fn(&StdVer, &StdVer) -> Ordering) -> bool {
         if self.include_suffixes || ver.special.is_empty() {
-            return self.op.test(ver, &self.ver);
+            return self.op.holds(cmp(ver, &self.ver));
         }
         if self.ver.special.is_empty() {
             return false;
         }
-        self.ver.core == ver.core
-            && self
-                .op
-                .test(ver.special.as_str(), self.ver.special.as_str())
+        // Same core, so only the suffixes decide.
+        self.ver.core == ver.core && self.op.holds(cmp(ver, &self.ver))
     }
 }
 
@@ -592,6 +650,14 @@ impl VerRange {
         self.clauses
             .iter()
             .any(|c| c.iter().all(|cmp| cmp.test(ver)))
+    }
+
+    /// [`VerRange::test`] with zan's order of versions
+    /// ([`StdVer::zan_cmp`]) in place of Lake's.
+    pub fn test_zan(&self, ver: &StdVer) -> bool {
+        self.clauses
+            .iter()
+            .any(|c| c.iter().all(|cmp| cmp.test_zan(ver)))
     }
 }
 
@@ -975,5 +1041,35 @@ mod tests {
             "invalid major version: expected numeral or wildcard, got 'v1'"
         );
         assert_eq!(e("@1"), "expected comparison operator");
+    }
+
+    #[test]
+    fn zan_order() {
+        let v = |s: &str| StdVer::parse(s).unwrap();
+        assert!(v("4.40.0-rc10").zan_cmp(&v("4.40.0-rc2")).is_gt());
+        assert!(v("4.40.0-rc10").zan_cmp(&v("4.40.0")).is_lt());
+        assert!(v("4.40.0-m5").zan_cmp(&v("4.40.0-rc1")).is_lt());
+        // Not Lean releases: Lake's order.
+        assert!(v("1.0.0-beta10").zan_cmp(&v("1.0.0-beta2")).is_lt());
+        assert!(v("70000.0.0-rc10").zan_cmp(&v("70000.0.0-rc2")).is_lt());
+
+        let range = VerRange::parse(">=4.40.0-rc2").unwrap();
+        assert!(!range.test(&v("4.40.0-rc10")));
+        assert!(range.test_zan(&v("4.40.0-rc10")));
+        let range = VerRange::parse("<4.40.0-rc10").unwrap();
+        assert!(!range.test(&v("4.40.0-rc2")));
+        assert!(range.test_zan(&v("4.40.0-rc2")));
+        let range = VerRange::parse(">=4.40.0-").unwrap();
+        assert_eq!(
+            range.test(&v("4.40.0-rc10")),
+            range.test_zan(&v("4.40.0-rc10"))
+        );
+
+        let t = |s: &str| ToolchainVer::parse(s);
+        let (rc2, rc10) = (t("v4.40.0-rc2"), t("v4.40.0-rc10"));
+        assert!(rc10.lt(&rc2) && !rc10.zan_lt(&rc2));
+        assert!(rc2.zan_lt(&rc10) && rc2.zan_le(&rc10) && !rc2.le(&rc10));
+        let n = t("nightly-2026-12-01");
+        assert!(!n.zan_le(&rc2) && n.zan_le(&n));
     }
 }

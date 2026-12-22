@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use zan_imports::Name;
 use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
-use zan_version::lake::{StdVer, ToolchainVer};
+use zan_version::lake::{StdVer, ToolchainVer, VerRange};
 
 use crate::error::{Error, PathKind};
 use crate::event::{Candidate, Event};
@@ -497,8 +497,12 @@ impl Resolver<'_> {
                     })?;
                     parsed.push((ver, v.revision));
                 }
-                let Some((ver, revision)) = parsed.into_iter().find(|(ver, _)| range.test(ver))
-                else {
+                let lake = parsed.iter().position(|(ver, _)| range.test(ver));
+                let zan = parsed.iter().position(|(ver, _)| range.test_zan(ver));
+                if lake != zan {
+                    self.order_note(range, lake.into_iter().chain(zan).map(|i| &parsed[i].0));
+                }
+                let Some((ver, revision)) = lake.map(|i| parsed.swap_remove(i)) else {
                     return Err(Error::VersionNotFound {
                         full_name,
                         range: range.to_string(),
@@ -782,6 +786,28 @@ impl Resolver<'_> {
         Ok(())
     }
 
+    /// Say which pair of versions Lake and zan order in different ways,
+    /// when a version range chose in Lake's order a version that zan's
+    /// order would not choose. `chosen` are the two choices.
+    fn order_note<'v>(&mut self, range: &VerRange, chosen: impl Iterator<Item = &'v StdVer>) {
+        for ver in chosen {
+            for cmp in range.clauses().iter().flatten() {
+                if cmp.test(ver) != cmp.test_zan(ver) {
+                    let (first, second) = if ver < &cmp.ver {
+                        (ver, &cmp.ver)
+                    } else {
+                        (&cmp.ver, ver)
+                    };
+                    self.events.push(Event::LakeOrder {
+                        first: first.to_string(),
+                        second: second.to_string(),
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
     /// `Workspace.updateToolchain`. Gives the new toolchain, if Lake
     /// writes one.
     fn update_toolchain(&mut self, deps: &[Materialized]) -> Result<Option<ToolchainVer>, Error> {
@@ -790,6 +816,7 @@ impl Resolver<'_> {
         let mut tc = root_tc.clone();
         let mut fixed = self.input.root.fixed_toolchain;
         let mut clashes = Vec::new();
+        let mut order = Vec::new();
         for dep in deps {
             let Some(dep_tc) = self.read_toolchain(&dep.pkg_dir())? else {
                 continue;
@@ -807,7 +834,7 @@ impl Resolver<'_> {
                             clashes.push(clash);
                         }
                         false
-                    } else if current.le(&dep_tc) {
+                    } else if lake_le(current, &dep_tc, &mut order) {
                         true
                     } else {
                         clashes.push(clash);
@@ -815,9 +842,9 @@ impl Resolver<'_> {
                     }
                 }
                 Some(current) => {
-                    if dep_tc.le(current) {
+                    if lake_le(&dep_tc, current, &mut order) {
                         false
-                    } else if !fixed && current.lt(&dep_tc) {
+                    } else if !fixed && lake_lt(current, &dep_tc, &mut order) {
                         true
                     } else {
                         clashes.push(clash);
@@ -831,6 +858,7 @@ impl Resolver<'_> {
                 fixed = dep.fixed_toolchain;
             }
         }
+        self.events.extend(order);
         if !clashes.is_empty() {
             let mut candidates = Vec::with_capacity(clashes.len() + 1);
             if let Some(toolchain) = tc {
@@ -1004,5 +1032,46 @@ fn package_dir(name: &str, git_dir: &str, sub: Option<&str>) -> Result<String, E
             Ok(dir)
         }
         None => Ok(git_dir.to_owned()),
+    }
+}
+
+/// `a <= b` in Lake's order of toolchains. When zan's order gives
+/// another answer, add a note to `notes`.
+fn lake_le(a: &ToolchainVer, b: &ToolchainVer, notes: &mut Vec<Event>) -> bool {
+    let lake = a.le(b);
+    if lake != a.zan_le(b) {
+        order_note(a, b, lake, notes);
+    }
+    lake
+}
+
+/// `a < b` in Lake's order of toolchains, with a note as in [`lake_le`].
+fn lake_lt(a: &ToolchainVer, b: &ToolchainVer, notes: &mut Vec<Event>) -> bool {
+    let lake = a.lt(b);
+    if lake != a.zan_lt(b) {
+        order_note(a, b, lake, notes);
+    }
+    lake
+}
+
+/// The note for two toolchains that Lake and zan order in different ways.
+/// `a_first` says whether Lake puts `a` first.
+fn order_note(a: &ToolchainVer, b: &ToolchainVer, a_first: bool, notes: &mut Vec<Event>) {
+    let (first, second) = if a_first { (a, b) } else { (b, a) };
+    let note = Event::LakeOrder {
+        first: tag(first),
+        second: tag(second),
+    };
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+/// The short name of a toolchain for a note, for example `v4.40.0-rc10`.
+fn tag(toolchain: &ToolchainVer) -> String {
+    let text = toolchain.to_string();
+    match text.split_once(':') {
+        Some((_, tag)) => tag.to_owned(),
+        None => text,
     }
 }

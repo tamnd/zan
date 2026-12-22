@@ -12,6 +12,8 @@ pub enum Level {
     Info,
     /// Lake prints the message with `warning:`.
     Warning,
+    /// A message of zan that Lake does not print, with `note:`.
+    Note,
 }
 
 /// A toolchain that a package asks for.
@@ -105,6 +107,18 @@ pub enum Event {
         /// The new toolchain.
         toolchain: ToolchainVer,
     },
+    /// Lake's order of two versions decided a choice, and zan's order
+    /// would choose another way. Lake compares the suffixes of versions as
+    /// text, so `v4.40.0-rc10` comes before `v4.40.0-rc2`. The resolver
+    /// follows Lake, so that the files are the files that Lake writes.
+    /// Lake does not print this message: with `--lake-compat` the caller
+    /// does not show it (see [`Event::from_lake`]).
+    LakeOrder {
+        /// The version that Lake puts first.
+        first: String,
+        /// The version that Lake puts second.
+        second: String,
+    },
 }
 
 impl Event {
@@ -115,8 +129,14 @@ impl Event {
             | Event::MissingManifest { .. }
             | Event::BadManifest { .. }
             | Event::ToolchainClash { .. } => Level::Warning,
+            Event::LakeOrder { .. } => Level::Note,
             _ => Level::Info,
         }
+    }
+
+    /// Whether Lake prints the message too.
+    pub fn from_lake(&self) -> bool {
+        !matches!(self, Event::LakeOrder { .. })
     }
 }
 
@@ -175,6 +195,9 @@ impl fmt::Display for Event {
             }
             Event::ToolchainUpdate { toolchain } => {
                 write!(f, "updating toolchain to '{toolchain}'")
+            }
+            Event::LakeOrder { first, second } => {
+                write!(f, "Lake orders {first} before {second}; zan followed Lake")
             }
         }
     }
