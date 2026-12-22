@@ -39,6 +39,7 @@ use zan_fs::{LockError, LockFile, LockOptions};
 
 use crate::error::Error;
 use crate::id::{ObjectId, TreeId};
+use crate::share::{DataKey, Groups, Sharing, sharing};
 use crate::store::Store;
 use crate::tree::Node;
 use crate::{INDEX, LAKE, LAKE_PROXY, MATHLIB, OBJECTS, PRUNE_LOCK, TMP, TOOLCHAINS, TREES};
@@ -144,8 +145,8 @@ pub struct Pruned {
     pub buckets: Vec<String>,
     /// The disk bytes of the old buckets.
     pub bucket_bytes: u64,
-    /// Objects that no kept tree uses, but that have another hard link, for
-    /// example in a project. Prune keeps them.
+    /// Objects that no kept tree uses, but that have another hard link or
+    /// a clone, for example in a project. Prune keeps them.
     pub linked: u64,
     /// Objects and trees that no root uses, but that are newer than the
     /// grace period, and the objects of such trees. Prune keeps them.
@@ -227,9 +228,10 @@ impl Store {
     /// Remove the data that no root uses.
     ///
     /// - An object stays if a root tree uses it, if a young tree uses it,
-    ///   if it has more than one hard link, or if its status changed in the
-    ///   grace period. The status time changes when the object is published
-    ///   and when it gets a new hard link. Other objects go.
+    ///   if it has more than one hard link, if it has a clone that does not
+    ///   go with this prune (macOS), or if its status changed in the grace
+    ///   period. The status time changes when the object is published and
+    ///   when it gets a new hard link. Other objects go.
     /// - A tree stays if it is a root or if it is young.
     /// - An entry of `tmp/` goes if nobody touched it for `tmp_age`. The
     ///   hard links of a trash entry do not keep an object. A trash entry
@@ -618,6 +620,10 @@ impl Store {
 /// an artifact that Lake also linked into a project, frees nothing. Each
 /// file counts once. A missing path gives 0.
 ///
+/// On macOS a file that dyld loads is a clone of its object (see
+/// [`Store::adopt`]). A clone counts as a hard link does: its data counts
+/// only if all files of its clone group are under these paths.
+///
 /// zan reads the link count on Unix only. On other systems each file
 /// counts as if it had one link.
 pub fn own_bytes(paths: &[PathBuf]) -> Result<u64, Error> {
@@ -628,14 +634,18 @@ pub fn own_bytes(paths: &[PathBuf]) -> Result<u64, Error> {
     Ok(released.bytes())
 }
 
-/// The hard links in the trash entries and in the released directories.
+/// The hard links and the clones in the trash entries and in the released
+/// directories.
 #[derive(Debug, Default)]
 struct Released {
     /// For each inode with more than one link: the links in these
-    /// directories, the links in all, and the disk bytes.
+    /// directories, the links in all, and the disk bytes. The bytes are 0
+    /// for an inode in a clone group, because its group counts them.
     inodes: HashMap<(u64, u64), (u64, u64, u64)>,
+    /// The clone groups, with the disk bytes of each.
+    clones: Groups<u64>,
     /// The disk bytes of the directories, the symlinks and the files that
-    /// have one link.
+    /// have one link and no clone.
     own_bytes: u64,
 }
 
@@ -656,19 +666,32 @@ impl Released {
                 stack.extend(trash_entries(&path)?.into_iter().map(|(p, _)| p));
                 continue;
             }
+            let clone = clone_of(&path, &meta, false);
+            if let Some(clone) = &clone {
+                self.clones.add(clone, || disk_bytes(&meta));
+            }
             match inode(&meta) {
                 Some(key) if links(&meta) > 1 => {
-                    let entry =
-                        self.inodes
-                            .entry(key)
-                            .or_insert((0, links(&meta), disk_bytes(&meta)));
+                    let bytes = if clone.is_some() {
+                        0
+                    } else {
+                        disk_bytes(&meta)
+                    };
+                    let entry = self.inodes.entry(key).or_insert((0, links(&meta), bytes));
                     entry.0 += 1;
                     here.insert(key);
                 }
+                _ if clone.is_some() => {}
                 _ => self.own_bytes += disk_bytes(&meta),
             }
         }
         Ok(here)
+    }
+
+    /// The files of the clone group of `clone` that are in these
+    /// directories.
+    fn clones(&self, clone: &Sharing) -> u64 {
+        self.clones.get(clone).map_or(0, |group| group.here)
     }
 
     /// The links of a file that are in these directories.
@@ -679,7 +702,8 @@ impl Released {
     }
 
     /// The bytes that the removal of these directories frees, apart from
-    /// the objects: the own bytes, and each inode whose links are all here.
+    /// the objects: the own bytes, each inode whose links are all here,
+    /// and each clone group whose files are all here.
     fn bytes(&self) -> u64 {
         self.own_bytes
             + self
@@ -688,7 +712,21 @@ impl Released {
                 .filter(|(here, all, _)| here >= all)
                 .map(|(_, _, bytes)| bytes)
                 .sum::<u64>()
+            + self
+                .clones
+                .values()
+                .filter(|group| group.here >= group.names)
+                .map(|group| group.value)
+                .sum::<u64>()
     }
+}
+
+/// The clone group of the file at `path`, or `None` if the file has no
+/// clone. Only macOS makes clones (see [`Store::adopt`]), and zan asks
+/// only for the files that can be clones. `object` tells that the file is
+/// in `objects-v1`.
+fn clone_of(path: &Path, meta: &fs::Metadata, object: bool) -> Option<Sharing> {
+    sharing(path, meta, object).filter(|s| matches!(s.key, DataKey::Clones(..)))
 }
 
 /// The device and inode numbers of a file. Other systems than Unix give
@@ -709,9 +747,14 @@ fn inode(_meta: &fs::Metadata) -> Option<(u64, u64)> {
 }
 
 /// Whether prune keeps an object that no root uses: if it is not a file,
-/// if it has a hard link that does not go with this prune, if a young tree
-/// uses it (`used`), or if its status changed after the cutoff. Each kept
-/// file counts in `pruned`, and each young one goes into `young`.
+/// if it has a hard link or a clone that does not go with this prune, if a
+/// young tree uses it (`used`), or if its status changed after the cutoff.
+/// Each kept file counts in `pruned`, and each young one goes into
+/// `young`.
+///
+/// A clone in another place, for example a library in the Lake cache,
+/// keeps the data on disk. So a delete of its object frees nothing, and
+/// the object stays, as an object with a hard link does.
 fn keep(
     path: &Path,
     meta: &fs::Metadata,
@@ -724,6 +767,12 @@ fn keep(
         return true;
     }
     if links(meta).saturating_sub(released.links(meta)) > 1 {
+        pruned.linked += 1;
+        return true;
+    }
+    if let Some(clone) = clone_of(path, meta, true)
+        && clone.names.saturating_sub(released.clones(&clone)) > 1
+    {
         pruned.linked += 1;
         return true;
     }
@@ -856,7 +905,9 @@ fn stat(path: &Path) -> Result<Option<fs::Metadata>, Error> {
 
 /// Delete the files of a trash entry that have no other hard link, and
 /// the entry itself if no file has one. `freed` counts the disk bytes of
-/// the deleted files.
+/// the deleted files. A clone frees nothing while another file of its
+/// clone group stays, so it does not count. The last file of the group
+/// has no clone left and counts.
 fn empty_trash(trash: &Path, freed: &mut u64) -> Result<(), Error> {
     let mut dir_bytes = 0;
     let mut kept = false;
@@ -869,8 +920,11 @@ fn empty_trash(trash: &Path, freed: &mut u64) -> Result<(), Error> {
             dir_bytes += disk_bytes(&meta);
             stack.extend(trash_entries(&path)?.into_iter().map(|(p, _)| p));
         } else if links(&meta) <= 1 {
+            let shared = clone_of(&path, &meta, false).is_some();
             remove_read_only(&path)?;
-            *freed += disk_bytes(&meta);
+            if !shared {
+                *freed += disk_bytes(&meta);
+            }
         } else {
             kept = true;
         }
