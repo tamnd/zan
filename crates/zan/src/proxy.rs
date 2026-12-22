@@ -129,7 +129,19 @@ pub(crate) fn lake_in(
     args: &[&str],
     global: &GlobalArgs,
 ) -> Result<ExitStatus, Diagnostic> {
-    run_lake(dir, toolchain, args, global, || {
+    lake_with_vars_in(dir, toolchain, args, &[], global)
+}
+
+/// Run `lake` as [`lake_in`] does, with the environment variables `vars`
+/// added.
+pub(crate) fn lake_with_vars_in(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    vars: &[(&str, &str)],
+    global: &GlobalArgs,
+) -> Result<ExitStatus, Diagnostic> {
+    run_lake(dir, toolchain, args, vars, global, || {
         std::process::Stdio::from(io::stderr())
     })
 }
@@ -142,14 +154,16 @@ pub(crate) fn lake_quiet_in(
     args: &[&str],
     global: &GlobalArgs,
 ) -> Result<ExitStatus, Diagnostic> {
-    run_lake(dir, toolchain, args, global, std::process::Stdio::null)
+    run_lake(dir, toolchain, args, &[], global, std::process::Stdio::null)
 }
 
-/// The steps of [`lake_in`]. `stdout` gives the stdout of each run.
+/// The steps of [`lake_in`]. `vars` are added to the environment, and
+/// `stdout` gives the stdout of each run.
 fn run_lake(
     dir: &Path,
     toolchain: Option<&str>,
     args: &[&str],
+    vars: &[(&str, &str)],
     global: &GlobalArgs,
     stdout: fn() -> std::process::Stdio,
 ) -> Result<ExitStatus, Diagnostic> {
@@ -162,7 +176,11 @@ fn run_lake(
     let line = [std::env::args_os().next().unwrap_or_default()];
     let start = |prepared: Prepared| {
         let mut command = prepared.command;
-        command.args(args).current_dir(dir).stdout(stdout());
+        command
+            .args(args)
+            .envs(vars.iter().copied())
+            .current_dir(dir)
+            .stdout(stdout());
         wait(command)
     };
     let first = prepare("lake", &line, &global)?;

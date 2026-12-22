@@ -8,6 +8,7 @@
 use std::fmt;
 
 use zan_errors::Code;
+use zan_imports::Name;
 use zan_reservoir::{Package, Version};
 
 use crate::Require;
@@ -180,8 +181,15 @@ pub trait Source {
     fn exists(&mut self, at: &Location) -> Result<bool, SourceError>;
 
     /// The `require`s of the lakefile at `at`, in the order of the file.
-    /// The error is the message of the lakefile reader.
-    fn requires(&mut self, at: &Location, lang: ConfigLang) -> Result<Vec<Require>, SourceError>;
+    /// `name` is the name that the workspace gives the package, as in the
+    /// manifest. Lake gives it to the lakefile, which can read it with
+    /// `__name__`. The error is the message of the lakefile reader.
+    fn requires(
+        &mut self,
+        name: &Name,
+        at: &Location,
+        lang: ConfigLang,
+    ) -> Result<Vec<Require>, SourceError>;
 
     /// The Reservoir package `scope/name`, or `None` if Reservoir does not
     /// have it.

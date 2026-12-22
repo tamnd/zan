@@ -1,12 +1,13 @@
 //! The [`Source`] of `zan update`: Git remotes through the store, files on
 //! the disk, lakefiles, and Reservoir.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use zan_errors::{Code, Diagnostic};
 use zan_git::{Git, GitStore, Origin, RemoteUrl, Repo, Rev};
+use zan_imports::Name;
 use zan_lakefile::{LakeVersion, Lakefile};
 use zan_probe::{Probe, Request, Toolchain};
 use zan_reservoir::{Package, Reservoir, Version};
@@ -146,9 +147,10 @@ pub(crate) struct RealSource<'s, 'a, 'p> {
     /// The directory for the `lakefile.lean` files of commits.
     scratch: PathBuf,
     next_idx: u32,
-    /// The names of the packages with `post_update` hooks, as the probe
-    /// gives them. zan does not run the hooks.
-    pub(crate) hooks: BTreeSet<String>,
+    /// The number of `post_update` hooks of each package that has hooks,
+    /// by its name in the manifest. `None` means that zan could not count
+    /// them, because Lake's `translate-config` read the lakefile.
+    pub(crate) hooks: BTreeMap<String, Option<u64>>,
 }
 
 impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
@@ -177,7 +179,7 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             toolchain_file,
             scratch: store.tmp().join("zan-update-lakefiles"),
             next_idx: 1,
-            hooks: BTreeSet::new(),
+            hooks: BTreeMap::new(),
         }
     }
 
@@ -214,20 +216,16 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
         Ok(config.requires)
     }
 
-    /// The configuration of a `lakefile.lean` through the probe.
+    /// The configuration of a `lakefile.lean` of the package `name`
+    /// through the probe.
     fn lean_requires(
         &mut self,
+        name: &Name,
         ws_dir: &Path,
         file: &str,
         project: bool,
     ) -> Result<Vec<Require>, SourceError> {
-        let (rel_dir, name) = match file.rsplit_once('/') {
-            Some((dir, name)) => (dir, name),
-            None => (".", file),
-        };
-        let mut request = Request::new(ws_dir, name);
-        request.rel_dir = PathBuf::from(rel_dir);
-        request.idx = self.next_idx;
+        let request = request_of(name, ws_dir, file, self.next_idx);
         self.next_idx += 1;
         let (probe, toolchain) = if project {
             self.prober.project()?
@@ -238,8 +236,9 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             .load(toolchain, &request)
             .map_err(|e| read_error(&ReadError::Probe(e)))?;
         let config = config_of(&loaded.output).map_err(|e| read_error(&e))?;
-        if config.post_update_hooks > 0 {
-            self.hooks.insert(config.name.to_string_unescaped());
+        if config.post_update_hooks != Some(0) {
+            self.hooks
+                .insert(name.to_string_unescaped(), config.post_update_hooks);
         }
         Ok(config.requires)
     }
@@ -318,7 +317,12 @@ impl Source for RealSource<'_, '_, '_> {
         }
     }
 
-    fn requires(&mut self, at: &Location, lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
+    fn requires(
+        &mut self,
+        name: &Name,
+        at: &Location,
+        lang: ConfigLang,
+    ) -> Result<Vec<Require>, SourceError> {
         match (at, lang) {
             (Location::Workspace(path), ConfigLang::Toml) => {
                 let disk = self.disk(path);
@@ -327,7 +331,7 @@ impl Source for RealSource<'_, '_, '_> {
             }
             (Location::Workspace(path), ConfigLang::Lean) => {
                 let ws = self.ws.to_path_buf();
-                self.lean_requires(&ws, path, true)
+                self.lean_requires(name, &ws, path, true)
             }
             (Location::Git { url, commit, path }, lang) => {
                 let rev = parse_rev(commit)?;
@@ -349,7 +353,7 @@ impl Source for RealSource<'_, '_, '_> {
                     ConfigLang::Toml => self.toml_requires(path, &text),
                     ConfigLang::Lean => {
                         let dir = self.lakefile_dir(url, commit, path, &text)?;
-                        self.lean_requires(&dir, path, false)
+                        self.lean_requires(name, &dir, path, false)
                     }
                 }
             }
@@ -401,6 +405,23 @@ impl RealSource<'_, '_, '_> {
         }
         Ok(dir)
     }
+}
+
+/// The probe request for the lakefile `file` (relative to `ws_dir`) of
+/// the package `name`, the package number `idx` of the workspace. Lake
+/// gives the lakefile the name that the workspace gives the package, and
+/// the lakefile can read it with `__name__`. The probe reads the name with
+/// `String.toName`, so it gets the escapes of `Name.toString`.
+fn request_of(name: &Name, ws_dir: &Path, file: &str, idx: u32) -> Request {
+    let (rel_dir, file) = match file.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => (".", file),
+    };
+    let mut request = Request::new(ws_dir, file);
+    request.rel_dir = PathBuf::from(rel_dir);
+    request.idx = idx;
+    request.name = name.to_string();
+    request
 }
 
 /// [`remote`] with the error as a [`SourceError`].
@@ -479,4 +500,72 @@ fn io_error(op: &str, path: &Path, e: &io::Error) -> SourceError {
         _ => Code::Internal,
     };
     SourceError::new(code, format!("cannot {op} {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_probe_gets_the_name_of_the_workspace() {
+        let ws = Path::new("/ws");
+        let doc_gen = Name::from_strs(["doc-gen4"]);
+        let request = request_of(&doc_gen, ws, ".lake/packages/doc-gen4/lakefile.lean", 3);
+        assert_eq!(request.name, "«doc-gen4»");
+        assert_eq!(request.rel_dir, Path::new(".lake/packages/doc-gen4"));
+        assert_eq!(request.file, Path::new("lakefile.lean"));
+        assert_eq!(request.idx, 3);
+        let two = Name::from_strs(["Http", "lean"]);
+        let request = request_of(&two, ws, "lakefile.lean", 1);
+        assert_eq!(request.name, "Http.lean");
+        assert_eq!(request.rel_dir, Path::new("."));
+    }
+
+    /// Lake gives a dependency the name of its `require`, and its lakefile
+    /// can read it with `__name__`. The probe gives the same answer as Lake
+    /// only when zan gives it the name. This test builds the probe, so it runs
+    /// only when `ZAN_PROBE_TOOLCHAIN` is set.
+    #[test]
+    #[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
+    fn a_lakefile_reads_the_name_that_the_workspace_gives() {
+        let Some(tc) = std::env::var_os("ZAN_PROBE_TOOLCHAIN") else {
+            return;
+        };
+        let toolchain = Toolchain::open(PathBuf::from(tc)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = Probe::new(tmp.path().join("tools"), tmp.path().join("cache"));
+        let ws = tmp.path().join("ws");
+        let dir = ws.join(".lake/packages/given");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\n\npackage declared\n\nrequire dep from s!\"../{__name__}\"\n",
+        )
+        .unwrap();
+        let file = ".lake/packages/given/lakefile.lean";
+        let load = |request: &Request| {
+            let output = probe.load(&toolchain, request).unwrap().output;
+            let config = config_of(&output).unwrap();
+            let path = match &config.requires[0].source {
+                Some(zan_resolver::RequireSource::Path { dir, .. }) => dir.clone(),
+                other => panic!("not a path: {other:?}"),
+            };
+            (config.name.to_string(), path)
+        };
+        let given = Name::from_strs(["given"]);
+        // The package keeps the name of its `package` command. So zan
+        // counts the hooks by the name in the manifest, not by this name.
+        assert_eq!(
+            load(&request_of(&given, &ws, file, 1)),
+            ("declared".to_owned(), "../given.1".to_owned())
+        );
+        // Without the name, `__name__` gives the name of the `package`
+        // command.
+        let mut anonymous = request_of(&given, &ws, file, 1);
+        anonymous.name = String::new();
+        assert_eq!(
+            load(&anonymous),
+            ("declared".to_owned(), "../declared.1".to_owned())
+        );
+    }
 }

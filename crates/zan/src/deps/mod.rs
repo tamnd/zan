@@ -34,8 +34,8 @@ use zan_workspace::{DEFAULT_PACKAGES_DIR, PackageConfig, ReadError, config_of_to
 use crate::Output;
 use crate::active::Found as Active;
 use crate::update::{
-    self, Given, Job, Keep, Last, LazyGit, NewFile, Removal, Rounds, Runner, Session, Snapshot,
-    Start, TOOLCHAIN_FILE, known_revs, lock_workspace, recover, run_steps, show_hooks, tidy,
+    self, Ended, Given, Job, Keep, Last, LazyGit, NewFile, Removal, Rounds, Runner, Session,
+    Snapshot, Start, TOOLCHAIN_FILE, hooks, known_revs, lock_workspace, recover, run_steps, tidy,
     user_urls, with_session, write_files,
 };
 
@@ -197,12 +197,12 @@ impl From<Error> for Diagnostic {
 
 /// `zan add`.
 pub(crate) fn run_add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
-    out.finish(add(args, global, out))
+    update::exit(add(args, global, out), out)
 }
 
 /// `zan remove`.
 pub(crate) fn run_remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
-    out.finish(remove(args, global, out))
+    update::exit(remove(args, global, out), out)
 }
 
 /// The new lakefile, and the lines to show for it.
@@ -239,7 +239,7 @@ struct Opened {
     config: PackageConfig,
 }
 
-fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
     with_session(global, |session| {
         let ws = session.ws().to_owned();
         let mut wanted = wish::wishes(args, &session.cx.cwd, &ws)?;
@@ -284,12 +284,13 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnost
             to_update: wanted.iter().map(|w| lake_name(&w.name)).collect(),
             update_toolchain: true,
             dry_run: false,
+            no_hooks: false,
         };
-        resolve_and_write(session, &job, &plan, opened.start, None, out)
+        resolve_and_write(session, &job, &plan, opened.start, None, global, out)
     })
 }
 
-fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
     with_session(global, |session| {
         let ws = session.ws().to_owned();
         let names = names_of(args.packages.iter().map(String::as_str));
@@ -339,19 +340,28 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<(), 
         if to_update.is_empty() {
             write_files(&ws, &[plan.new_lakefile()]).map_err(|e| changed(&ws, e))?;
             show_lines(&plan.lines, out);
-            return Ok(());
+            return Ok(Ended::Done);
         }
         let job = Job {
             to_update,
             update_toolchain: false,
             dry_run: false,
+            no_hooks: false,
         };
         let removing = old.as_ref().map(|old| Removing {
             old,
             names: &job.to_update,
             lake,
         });
-        resolve_and_write(session, &job, &plan, opened.start, removing.as_ref(), out)
+        resolve_and_write(
+            session,
+            &job,
+            &plan,
+            opened.start,
+            removing.as_ref(),
+            global,
+            out,
+        )
     })
 }
 
@@ -421,28 +431,33 @@ struct Removing<'r> {
 
 /// Run the resolver with the edited lakefile of `plan`, then write the
 /// files and change the packages directory. For `zan remove`, zan then
-/// removes the clones of the packages that are gone.
+/// removes the clones of the packages that are gone. Last, Lake runs the
+/// `post_update` hooks.
 fn resolve_and_write(
     session: &mut Session<'_>,
     job: &Job,
     plan: &Plan<'_>,
     start: Start,
     removing: Option<&Removing<'_>>,
+    global: &GlobalArgs,
     out: &Output,
-) -> Result<(), Diagnostic> {
+) -> Result<Ended, Diagnostic> {
     let file = &plan.lakefile.rel;
     let root = |toolchain: &str| config_of_text(file, plan.text, toolchain);
+    let mut ended = Ended::Done;
     let mut finish = |last: &Last<'_>, git: &mut LazyGit<'_>| {
+        hooks::check(last, job, global)?;
         let written = write(last, git, plan, out)?;
         if let Some(removing) = removing {
             show_kept(last, removing, out);
             unlink(last, git, removing.old, &written, out)?;
         }
+        ended = hooks::run(last, job, &written, global, out)?;
         Ok(())
     };
     let given = Given { root: &root, start };
     match session.rounds(job, Some(given), &mut finish, out)? {
-        Rounds::Done => Ok(()),
+        Rounds::Done => Ok(ended),
         Rounds::Unknown { toolchain } => Err(Error::UnknownRules {
             toolchain,
             command: plan.command,
@@ -482,7 +497,6 @@ fn write(
     {
         out.summary(&format!("Updated {TOOLCHAIN_FILE} to {}", toolchain.trim()));
     }
-    show_hooks(last, &written, out);
     let start = Instant::now();
     let steps = &last.resolution.steps;
     run_steps(disk, git, steps, out).map_err(|d| checkout_failed(d, &written, manifest_file))?;

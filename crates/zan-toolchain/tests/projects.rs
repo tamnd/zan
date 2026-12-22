@@ -22,6 +22,11 @@ impl Home {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
+        // The record has no `\\?\` prefix on Windows.
+        let root = match root.to_str().unwrap().strip_prefix(r"\\?\") {
+            Some(plain) => PathBuf::from(plain),
+            None => root,
+        };
         Self { _tmp: tmp, root }
     }
 

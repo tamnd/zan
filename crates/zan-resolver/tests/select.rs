@@ -107,7 +107,12 @@ impl Source for Repo {
         unreachable!()
     }
 
-    fn requires(&mut self, _at: &Location, _lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
+    fn requires(
+        &mut self,
+        _name: &zan_imports::Name,
+        _at: &Location,
+        _lang: ConfigLang,
+    ) -> Result<Vec<Require>, SourceError> {
         unreachable!()
     }
 

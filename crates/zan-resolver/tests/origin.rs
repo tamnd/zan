@@ -128,7 +128,12 @@ impl Source for World {
         Ok(dir || World::file(at).is_some())
     }
 
-    fn requires(&mut self, at: &Location, _lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
+    fn requires(
+        &mut self,
+        _name: &Name,
+        at: &Location,
+        _lang: ConfigLang,
+    ) -> Result<Vec<Require>, SourceError> {
         match at {
             Location::Git { url, .. } if *url == self::url("a") || *url == self::url("b") => {
                 Ok(vec![require("c")])
