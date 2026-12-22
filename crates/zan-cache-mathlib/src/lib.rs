@@ -37,11 +37,11 @@ pub mod roots;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, PoisonError};
-use std::thread;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
+use std::{fmt, thread};
 
 use zan_imports::{Name, Part};
 
@@ -86,9 +86,88 @@ pub struct Context<'a> {
     /// `cache_dir`. Without it, zan puts them in `cache_dir`.
     pub staging: Option<PathBuf>,
     /// The `leantar` program of the toolchain.
-    pub leantar: PathBuf,
+    pub leantar: Leantar<'a>,
     /// The settings from the environment.
     pub settings: Settings,
+}
+
+/// The `leantar` program. Its path can come late: zan can install the
+/// toolchain while the files download, and only the unpack needs it.
+pub struct Leantar<'a> {
+    path: OnceLock<Option<PathBuf>>,
+    wait: Option<Box<dyn Fn() -> Option<PathBuf> + Send + Sync + 'a>>,
+    failed: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
+}
+
+impl<'a> Leantar<'a> {
+    /// The program at `path`.
+    pub fn at(path: PathBuf) -> Self {
+        Leantar {
+            path: OnceLock::from(Some(path)),
+            wait: None,
+            failed: None,
+        }
+    }
+
+    /// The program that `wait` gives. zan calls `wait` the first time it
+    /// needs the program, on any thread, and only once. `None` means that
+    /// there is no toolchain; then [`get`] gives [`Error::NoToolchain`].
+    ///
+    /// `failed` must not wait. It tells if `wait` will give `None`. When it
+    /// does, [`get`] starts no more downloads, because it cannot unpack
+    /// them.
+    pub fn later(
+        wait: impl Fn() -> Option<PathBuf> + Send + Sync + 'a,
+        failed: impl Fn() -> bool + Send + Sync + 'a,
+    ) -> Self {
+        Leantar {
+            path: OnceLock::new(),
+            wait: Some(Box::new(wait)),
+            failed: Some(Box::new(failed)),
+        }
+    }
+
+    /// There is no program, or there will be none. This does not wait.
+    pub fn failed(&self) -> bool {
+        match self.path.get() {
+            Some(path) => path.is_none(),
+            None => self.failed.as_ref().is_some_and(|failed| failed()),
+        }
+    }
+
+    /// The path, if it is known without a wait.
+    pub fn known(&self) -> Option<&Path> {
+        self.path.get()?.as_deref()
+    }
+
+    /// The path. This waits for the toolchain the first time.
+    pub fn path(&self) -> Option<&Path> {
+        self.path
+            .get_or_init(|| self.wait.as_ref().and_then(|wait| wait()))
+            .as_deref()
+    }
+
+    /// The path, as [`Leantar::path`]. When zan must wait for it, `report`
+    /// gets [`Event::WaitingForToolchain`] before the wait and
+    /// [`Event::ToolchainDone`] after it, so that the user sees the wait.
+    fn reported(&self, report: &(dyn Fn(Event) + Sync)) -> Option<&Path> {
+        if let Some(path) = self.path.get() {
+            return path.as_deref();
+        }
+        report(Event::WaitingForToolchain);
+        let path = self.path();
+        report(Event::ToolchainDone);
+        path
+    }
+}
+
+impl fmt::Debug for Leantar<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.path.get() {
+            Some(path) => f.debug_tuple("Leantar").field(path).finish(),
+            None => f.write_str("Leantar(later)"),
+        }
+    }
 }
 
 /// Something that happened, for the progress display.
@@ -121,6 +200,10 @@ pub enum Event {
         /// The bytes downloaded.
         bytes: u64,
     },
+    /// The unpack waits for the toolchain, which zan installs.
+    WaitingForToolchain,
+    /// The wait for the toolchain is over. The install worked or failed.
+    ToolchainDone,
     /// A `leantar` batch is done.
     Unpacked {
         /// The files in the batch.
@@ -205,7 +288,9 @@ fn record_key(project: &Project, cache_dir: &Path, leantar: &Path) -> Vec<u8> {
 /// `report` gets the events. It can run on any thread.
 ///
 /// If some downloads fail, zan still unpacks the files that it has, and
-/// then gives [`Error::Download`].
+/// then gives [`Error::Download`]. If [`Leantar::failed`] says that there
+/// will be no toolchain, zan starts no more downloads, keeps the files that
+/// it has, and gives [`Error::NoToolchain`].
 ///
 /// This always does the full work. Call [`fresh`] first to skip it when
 /// nothing changed.
@@ -249,8 +334,11 @@ pub fn get(
         cached: cached.len(),
         to_download: to_download.len(),
     });
-    if options.unpack && !cx.leantar.is_file() {
-        return Err(Error::NoLeantar(cx.leantar.clone()));
+    if options.unpack
+        && let Some(leantar) = cx.leantar.known()
+        && !leantar.is_file()
+    {
+        return Err(Error::NoLeantar(leantar.to_owned()));
     }
 
     let locations = if to_download.is_empty() {
@@ -274,18 +362,8 @@ pub fn get(
     };
     let unpacked = job.run(&cached, &to_download, &locations, threads);
 
-    let counts = job.counts;
-    let (failed, first) = counts
-        .failures
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner);
-    if let Some(first) = first {
-        return Err(Error::Download {
-            failed,
-            first: Box::new(first),
-        });
-    }
-    unpacked?;
+    let mut counts = job.counts;
+    counts.error(unpacked)?;
     let names = hashes.modules.iter().map(|module| ltar_name(module.hash));
     archives::save(project.root(), names, !options.items.is_empty());
     let summary = Summary {
@@ -299,7 +377,14 @@ pub fn get(
     };
     let complete =
         summary.missing == 0 && hashes.missing_sources.is_empty() && hashes.uncovered.is_empty();
-    if complete && keeps_record(options) {
+    // The key has the path of `leantar`. Without a toolchain, nothing was
+    // to unpack, and zan keeps no record, so the next `get` looks again.
+    let leantar = if complete && keeps_record(options) {
+        cx.leantar.reported(report)
+    } else {
+        None
+    };
+    if let Some(leantar) = leantar {
         let (sources, builds) = module_dirs(project, &hashes);
         let mut entries = inputs;
         entries.extend(stamps(project.root(), sources));
@@ -318,7 +403,7 @@ pub fn get(
         entries.extend(
             stamps(project.root(), outputs).map(|(path, stamp)| (path, stamp.trusted(now))),
         );
-        let key = record_key(project, &cx.cache_dir, &cx.leantar);
+        let key = record_key(project, &cx.cache_dir, leantar);
         state::save(project.root(), &key, summary.modules as u64, entries);
     }
     Ok(summary)
@@ -448,8 +533,32 @@ struct Counts {
     bytes: AtomicU64,
     unpacked: AtomicUsize,
     up_to_date: AtomicUsize,
+    /// The downloads stopped because there is no toolchain.
+    stopped: AtomicBool,
     /// The number of failed downloads, and the first error.
     failures: Mutex<(usize, Option<Error>)>,
+}
+
+impl Counts {
+    /// The error of the job, if any. A failed install comes first, because
+    /// it stopped the downloads. Then come the failed downloads, because
+    /// zan still unpacks the other files, and then the unpack.
+    fn error(&mut self, unpacked: Result<(), Error>) -> Result<(), Error> {
+        if *self.stopped.get_mut() {
+            return Err(Error::NoToolchain);
+        }
+        let failures = self
+            .failures
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let (failed, Some(first)) = std::mem::take(failures) {
+            return Err(Error::Download {
+                failed,
+                first: Box::new(first),
+            });
+        }
+        unpacked
+    }
 }
 
 /// One call of [`get`]. Its threads share it.
@@ -471,14 +580,6 @@ impl Job<'_> {
         locations: &[Location],
         threads: usize,
     ) -> Result<(), Error> {
-        let unpacker = Unpacker {
-            leantar: self.cx.leantar.clone(),
-            root: self.project.root().to_path_buf(),
-            mathlib_dir: self.project.mathlib_dir().to_path_buf(),
-            force: self.options.force_unpack,
-            processes: leantar_processes(threads, available_memory()),
-            threads: LEANTAR_THREADS.min(threads),
-        };
         let downloader = Downloader {
             client: self.cx.client,
             locations,
@@ -489,9 +590,29 @@ impl Job<'_> {
         thread::scope(|scope| {
             let (sender, receiver) = mpsc::channel::<Item>();
             let leantar = self.options.unpack.then(|| {
-                let unpacker = &unpacker;
                 scope.spawn(move || {
-                    unpacker.pipeline(receiver, &|files| {
+                    // A `get` with nothing to unpack needs no toolchain, so
+                    // zan asks for `leantar` when the first file comes.
+                    let Ok(first) = receiver.recv() else {
+                        return Ok(());
+                    };
+                    let program = self
+                        .cx
+                        .leantar
+                        .reported(self.report)
+                        .ok_or(Error::NoToolchain)?;
+                    if !program.is_file() {
+                        return Err(Error::NoLeantar(program.to_owned()));
+                    }
+                    let unpacker = Unpacker {
+                        leantar: program.to_owned(),
+                        root: self.project.root().to_path_buf(),
+                        mathlib_dir: self.project.mathlib_dir().to_path_buf(),
+                        force: self.options.force_unpack,
+                        processes: leantar_processes(threads, available_memory()),
+                        threads: LEANTAR_THREADS.min(threads),
+                    };
+                    unpacker.pipeline(Some(first), receiver, &|files| {
                         self.counts.unpacked.fetch_add(files, Ordering::Relaxed);
                         (self.report)(Event::Unpacked { files });
                     })
@@ -522,6 +643,14 @@ impl Job<'_> {
                         while let Some(module) =
                             to_download.get(next.fetch_add(1, Ordering::Relaxed))
                         {
+                            // Without a toolchain, zan cannot unpack the
+                            // files. It keeps the files that it has, and
+                            // gives the error of the install now, not after
+                            // gigabytes of downloads.
+                            if self.options.unpack && self.cx.leantar.failed() {
+                                self.counts.stopped.store(true, Ordering::Relaxed);
+                                break;
+                            }
                             self.download(downloader, module, &sender);
                             (self.report)(Event::Progress {
                                 done: self.counts.done.fetch_add(1, Ordering::Relaxed) + 1,

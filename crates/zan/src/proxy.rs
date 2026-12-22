@@ -21,6 +21,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use zan_cli::OverrideError;
@@ -181,7 +183,10 @@ fn run_lake(
             .envs(vars.iter().copied())
             .current_dir(dir)
             .stdout(stdout());
-        wait(command)
+        let status = wait(command);
+        // zan goes on after Lake, so Ctrl+C must stop it again.
+        restore_interrupt();
+        status
     };
     let first = prepare("lake", &line, &global)?;
     let name = first.name.clone();
@@ -577,6 +582,17 @@ pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
     command.status().map_err(|e| run_error(&command, e))
 }
 
+/// Let Ctrl+C stop zan again after [`wait`].
+#[cfg(windows)]
+pub(crate) fn restore_interrupt() {
+    #[allow(unsafe_code, reason = "the console API of Windows has no safe wrapper")]
+    // SAFETY: a null handler with `FALSE` gives back the default handling
+    // of Ctrl+C in this process.
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
+}
+
 /// Exit with the exit code of the program.
 #[cfg(windows)]
 pub(crate) fn exit(status: ExitStatus) -> ExitCode {
@@ -585,23 +601,60 @@ pub(crate) fn exit(status: ExitStatus) -> ExitCode {
 
 /// Start the command and wait for it. Ctrl+C and Ctrl+\ go to all the
 /// processes of the terminal, so zan catches them and waits for the
-/// program to stop. The program gets the default handlers.
+/// program to stop. The program gets the default handlers. When zan was
+/// started with a signal ignored, as `nohup` does, zan and the program
+/// keep it ignored.
 #[cfg(unix)]
 pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
-    extern "C" fn ignore(_: libc::c_int) {}
-    for signal in [libc::SIGINT, libc::SIGQUIT] {
+    let catch = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for (signal, before) in SIGNALS.into_iter().zip(&BEFORE) {
         #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
         // SAFETY: the handler does nothing, so it is safe in a signal. A new
         // program does not keep a handler, so the child gets the default.
-        unsafe {
-            libc::signal(
-                signal,
-                ignore as extern "C" fn(libc::c_int) as libc::sighandler_t,
-            );
+        // An ignored signal stays ignored in the child.
+        let old = unsafe { libc::signal(signal, catch) };
+        if old == libc::SIG_IGN {
+            #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
+            // SAFETY: this sets one signal back to ignored.
+            unsafe {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+        // A second `wait` before `restore_interrupt` finds the handler of
+        // the first one, which is not the handler to give back.
+        if old != catch && old != libc::SIG_ERR {
+            before.store(old, Ordering::Relaxed);
         }
     }
     command.status().map_err(|e| run_error(&command, e))
 }
+
+/// Give Ctrl+C and Ctrl+\ back the handlers that they had before
+/// [`wait`], so that they stop zan again, but not when zan was started
+/// with them ignored.
+#[cfg(unix)]
+pub(crate) fn restore_interrupt() {
+    for (signal, before) in SIGNALS.into_iter().zip(&BEFORE) {
+        #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
+        // SAFETY: the handler is one that this process had before `wait`:
+        // the default, ignore, or a function of this program.
+        unsafe {
+            libc::signal(signal, before.load(Ordering::Relaxed));
+        }
+    }
+}
+
+/// The signals that [`wait`] catches.
+#[cfg(unix)]
+const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+
+/// The handlers of [`SIGNALS`] from before [`wait`].
+#[cfg(unix)]
+static BEFORE: [AtomicUsize; 2] = [const { AtomicUsize::new(libc::SIG_DFL) }; 2];
+
+/// The handler of [`wait`]. It does nothing.
+#[cfg(unix)]
+extern "C" fn ignore(_: libc::c_int) {}
 
 /// Exit with the exit code of the program. If a signal stopped the
 /// program, stop zan with the same signal.

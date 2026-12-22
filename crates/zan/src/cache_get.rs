@@ -9,12 +9,15 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use zan_cache_mathlib::location::Settings as MathlibSettings;
 use zan_cache_mathlib::{
-    Context as MathlibContext, Error as MathlibError, Event as MathlibEvent, Options, Project,
+    Context as MathlibContext, Error as MathlibError, Event as MathlibEvent, Leantar, Options,
+    Project,
 };
 use zan_cli::args::{CacheGetArgs, GlobalArgs};
 use zan_errors::{Code, Diagnostic};
@@ -99,7 +102,6 @@ pub(crate) fn get(
                 )
                 .hint("Set MATHLIB_CACHE_GET_URL to use another cache server"));
             }
-            let (toolchain, name) = toolchain_dir(&cx, global)?;
             let options = Options {
                 items: args.items.clone(),
                 force_download: args.force,
@@ -107,35 +109,192 @@ pub(crate) fn get(
                 unpack: true,
                 repo: None,
             };
-            let used = Toolchain {
-                dir: &toolchain,
-                name: &name,
-            };
-            mathlib(&cx.cwd, used, &cx.dirs.cache, &options, global, out)
+            let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
+            let found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
+            let name = found.name.to_string();
+            if let Some((dir, _)) = &found.location {
+                let toolchain = Toolchain::Ready(dir);
+                return mathlib(
+                    &cx.cwd,
+                    &toolchain,
+                    &name,
+                    &cx.dirs.cache,
+                    &options,
+                    global,
+                    out,
+                );
+            }
+            // Only the unpack needs the toolchain. zan installs it while it
+            // clones the packages, hashes and downloads.
+            thread::scope(|scope| {
+                let install = Install::start(scope, &cx, global, &found);
+                let toolchain = Toolchain::Installing(&install);
+                let result = mathlib(
+                    &cx.cwd,
+                    &toolchain,
+                    &name,
+                    &cx.dirs.cache,
+                    &options,
+                    global,
+                    out,
+                );
+                // The install goes on after an early error, or when nothing
+                // was to unpack. zan cannot stop it in the middle, so it
+                // says why it does not exit yet.
+                if install.poll().is_none() {
+                    out.note(&format!("waiting for the install of {name} to finish"));
+                }
+                if result.is_ok()
+                    && let Err(e) = install.wait()
+                {
+                    out.warn_diagnostic(e);
+                }
+                result
+            })
         }
         Backend::Lake => crate::cache::get(args, global, out),
     }
 }
 
-/// The directory and the name of the active toolchain. zan installs it if
-/// it is a release that is not installed.
-fn toolchain_dir(cx: &Context, global: &GlobalArgs) -> Result<(PathBuf, String), Diagnostic> {
-    let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
-    let found = active::find(cx, global.toolchain.as_deref(), &settings)?;
-    let dir = match &found.location {
-        Some((dir, _)) => dir.clone(),
-        None => crate::proxy::install(cx, global, &found)?,
-    };
-    Ok((dir, found.name.to_string()))
+/// The toolchain of a Mathlib `get`.
+enum Toolchain<'a, 's> {
+    /// The `lake` proxy runs, with the toolchain in this directory. Lake
+    /// clones missing packages.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "the `lake` proxy runs only on Unix")
+    )]
+    Lake(&'a Path),
+    /// The toolchain is installed in this directory.
+    Ready(&'a Path),
+    /// zan installs the toolchain on another thread.
+    Installing(&'a Install<'s>),
 }
 
-/// The toolchain of a `get`.
-#[derive(Debug, Clone, Copy)]
-struct Toolchain<'a> {
-    /// The directory.
-    dir: &'a Path,
-    /// The canonical name.
-    name: &'a str,
+impl Toolchain<'_, '_> {
+    /// The directory, if zan knows it now.
+    fn known(&self) -> Option<&Path> {
+        match self {
+            Toolchain::Lake(dir) | Toolchain::Ready(dir) => Some(*dir),
+            Toolchain::Installing(install) => install.done(),
+        }
+    }
+
+    /// The directory. This waits for the install.
+    fn dir(&self) -> Result<&Path, Diagnostic> {
+        match self {
+            Toolchain::Lake(dir) | Toolchain::Ready(dir) => Ok(*dir),
+            Toolchain::Installing(install) => install.wait().as_deref().map_err(Clone::clone),
+        }
+    }
+
+    /// The `leantar` of the toolchain, for the unpack.
+    fn leantar(&self) -> Leantar<'_> {
+        match self {
+            Toolchain::Lake(dir) | Toolchain::Ready(dir) => Leantar::at(leantar_in(dir)),
+            Toolchain::Installing(install) => Leantar::later(
+                move || install.wait().as_deref().ok().map(leantar_in),
+                move || matches!(install.poll(), Some(Err(_))),
+            ),
+        }
+    }
+}
+
+/// The path of `leantar` in the toolchain directory `dir`.
+fn leantar_in(dir: &Path) -> PathBuf {
+    dir.join("bin")
+        .join(format!("leantar{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// The install of a toolchain on another thread.
+struct Install<'s> {
+    handle: Mutex<Option<ScopedJoinHandle<'s, Result<PathBuf, Diagnostic>>>>,
+    result: OnceLock<Result<PathBuf, Diagnostic>>,
+    /// The thread of the install has ended, so a join does not wait.
+    finished: Arc<AtomicBool>,
+}
+
+/// Sets the flag when it drops, also when the install panics.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl<'s> Install<'s> {
+    /// Start the install of `found`. The install shows no progress and no
+    /// summary lines, so that they do not mix with the progress of the
+    /// download. In JSON mode it still writes its events.
+    fn start<'e>(
+        scope: &'s thread::Scope<'s, 'e>,
+        cx: &'s Context,
+        global: &GlobalArgs,
+        found: &'s active::Found,
+    ) -> Self {
+        let mut quiet = global.clone();
+        quiet.no_progress = true;
+        if !quiet.json {
+            quiet.quiet = quiet.quiet.max(1);
+        }
+        Install::spawn(scope, move || crate::proxy::install(cx, &quiet, found))
+    }
+
+    /// Run `install` on another thread.
+    fn spawn<'e>(
+        scope: &'s thread::Scope<'s, 'e>,
+        install: impl FnOnce() -> Result<PathBuf, Diagnostic> + Send + 's,
+    ) -> Self {
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = SetOnDrop(Arc::clone(&finished));
+        let handle = scope.spawn(move || {
+            let _flag = flag;
+            install()
+        });
+        Install {
+            handle: Mutex::new(Some(handle)),
+            result: OnceLock::new(),
+            finished,
+        }
+    }
+
+    /// The result, if the install is over. This does not wait.
+    fn poll(&self) -> Option<&Result<PathBuf, Diagnostic>> {
+        if self.result.get().is_none() && !self.finished.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.wait())
+    }
+
+    /// The directory, if the install is done and it worked.
+    fn done(&self) -> Option<&Path> {
+        self.result.get()?.as_deref().ok()
+    }
+
+    /// Wait for the install, and give its result.
+    fn wait(&self) -> &Result<PathBuf, Diagnostic> {
+        self.result.get_or_init(|| {
+            let handle = self
+                .handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            handle.map_or_else(
+                || {
+                    Err(Diagnostic::new(
+                        Code::Internal,
+                        "the toolchain install has no result",
+                    ))
+                },
+                |handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                },
+            )
+        })
+    }
 }
 
 /// The lock file in the directory of the `.ltar` files of the store. A
@@ -147,7 +306,8 @@ pub(crate) const USE_LOCK: &str = "use.lock";
 /// Get the Mathlib cache for the project in `root`.
 fn mathlib(
     root: &Path,
-    used: Toolchain<'_>,
+    toolchain: &Toolchain<'_, '_>,
+    name: &str,
     store_root: &Path,
     options: &Options,
     global: &GlobalArgs,
@@ -156,8 +316,7 @@ fn mathlib(
     let lookup = |name: &str| std::env::var(name).ok();
     let (settings, warnings) =
         MathlibSettings::from_lookup(lookup).map_err(|e| e.to_diagnostic())?;
-    let toolchain = used.dir;
-    let project = open_project(root, toolchain, global, out)?;
+    let project = open_project(root, toolchain, store_root, global, out)?;
 
     // `MATHLIB_CACHE_DIR` is the directory of `lake exe cache`. zan uses
     // it if the user set it, so that both programs share the files.
@@ -170,11 +329,7 @@ fn mathlib(
         (dir, Some(store.tmp().to_path_buf()))
     };
 
-    let leantar = toolchain
-        .join("bin")
-        .join(format!("leantar{}", std::env::consts::EXE_SUFFIX));
-
-    let display = Display::new(out);
+    let display = Display::new(out, name);
     for warning in &warnings {
         display.warning(warning);
     }
@@ -185,10 +340,14 @@ fn mathlib(
     let now = SystemTime::now();
     let record = projects::Use {
         project: project.root(),
-        toolchain: used.name,
+        toolchain: name,
         now,
     };
-    if let Some(summary) = zan_cache_mathlib::fresh(&project, options, &cache_dir, &leantar) {
+    // A toolchain that is not installed yet had no record.
+    if let Some(dir) = toolchain.known()
+        && let Some(summary) =
+            zan_cache_mathlib::fresh(&project, options, &cache_dir, &leantar_in(dir))
+    {
         if let Some(home) = &home {
             projects::note_use(home, record);
         }
@@ -201,11 +360,15 @@ fn mathlib(
         client: &client,
         cache_dir,
         staging,
-        leantar,
+        leantar: toolchain.leantar(),
         settings,
     };
 
-    // Only the store has a lock file, because only gc removes files.
+    // Only the store has a lock file, because only gc removes files. The
+    // get holds it until the end, also while it waits for the toolchain
+    // install. That install can wait for the store lock of a gc, but gc
+    // only tries this lock and does not wait for it, so the two cannot
+    // wait for each other.
     let _use_lock = if cx.staging.is_some() {
         // If zan cannot make the directory, the lock gives the error.
         let _ = fs::create_dir_all(&cx.cache_dir);
@@ -224,7 +387,14 @@ fn mathlib(
     };
     let result = zan_cache_mathlib::get(&project, options, &cx, &|event| display.event(event));
     display.clear();
-    let summary = result.map_err(|e| e.to_diagnostic())?;
+    let summary = result.map_err(|e| match e {
+        // The install failed. Its error says why.
+        MathlibError::NoToolchain => toolchain
+            .dir()
+            .err()
+            .unwrap_or_else(|| MathlibError::NoToolchain.to_diagnostic()),
+        e => e.to_diagnostic(),
+    })?;
     if let Some(home) = &home {
         // The record of projects tells `zan gc` that this project uses the
         // `.ltar` files of its list.
@@ -291,19 +461,34 @@ fn report(
 /// Open the project in `root`.
 ///
 /// In a fresh clone, or after `rm -rf .lake`, the packages of the manifest
-/// are not on disk. Then zan runs `lake env` first. Lake loads the
-/// workspace as it does before each command, so it clones each package at
-/// the commit of the manifest. It builds nothing, and it does not move a
-/// package to a new commit.
+/// are not on disk. Then they must be cloned first, at the commits of the
+/// manifest. Nothing is built, and no package moves to a new commit.
+///
+/// `zan cache get` makes the clones itself, so it does not wait for the
+/// toolchain. The `lake` proxy has the toolchain already, and runs
+/// `lake env`: Lake loads the workspace as it does before each command,
+/// and zan keeps a record of that run (see [`remember_workspace`]).
 fn open_project(
     root: &Path,
-    toolchain: &Path,
+    toolchain: &Toolchain<'_, '_>,
+    store_root: &Path,
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Project, Diagnostic> {
     let missing = match Project::open(root) {
         Err(missing @ MathlibError::PackageMissing { .. }) => missing,
         result => return result.map_err(|e| e.to_diagnostic()),
+    };
+    let toolchain = match toolchain {
+        Toolchain::Lake(dir) => *dir,
+        _ if zan_can_clone(root) => {
+            out.note(&format!("{missing}, so zan clones the packages first"));
+            let store = Store::open(store_root).map_err(|e| e.to_diagnostic())?;
+            crate::update::clone_missing(root, &store, out)?;
+            return Project::open(root).map_err(|e| e.to_diagnostic());
+        }
+        // Lake needs the toolchain, so this waits for the install.
+        _ => toolchain.dir()?,
     };
     out.note(&format!("{missing}, so Lake clones the packages first"));
     let before = workspace_hash(root, toolchain);
@@ -315,6 +500,40 @@ fn open_project(
             .cause(format!("`lake env` failed ({status})")));
     }
     Project::open(root).map_err(|e| e.to_diagnostic())
+}
+
+/// The oldest manifest version that zan clones from. Lake reads older
+/// files too, and changes them as it reads them.
+const CLONE_MANIFEST: (u64, u64, u64) = (1, 1, 0);
+
+/// zan can clone the missing packages of the project in `root` from its
+/// manifest alone, as `lake env` would. Else Lake must do it:
+/// - The manifest is older than version 1.1.0, or zan cannot read it.
+/// - A missing package is a directory, not a Git repository.
+/// - `.lake/package-overrides.json` or `LAKE_PKG_URL_MAP` changes the
+///   sources.
+///
+/// zan clones only the packages that are not on disk. It never changes a
+/// checkout that is there.
+fn zan_can_clone(root: &Path) -> bool {
+    if root.join(".lake/package-overrides.json").exists()
+        || std::env::var_os("LAKE_PKG_URL_MAP").is_some_and(|v| !v.is_empty())
+    {
+        return false;
+    }
+    let Ok(bytes) = fs::read(root.join(zan_manifest::DEFAULT_MANIFEST_FILE)) else {
+        return false;
+    };
+    let Ok(manifest) = zan_manifest::parse(&bytes) else {
+        return false;
+    };
+    if manifest.version.core() < CLONE_MANIFEST {
+        return false;
+    }
+    manifest.packages.iter().all(|entry| match &entry.source {
+        zan_manifest::Source::Git { .. } => true,
+        zan_manifest::Source::Path { dir, .. } => root.join(dir).exists(),
+    })
 }
 
 /// The record of the last Lake run that loaded the workspace, exited with
@@ -396,6 +615,8 @@ fn files(n: usize) -> String {
 /// The progress line on a terminal, or progress events in JSON mode.
 struct Display<'a> {
     out: &'a Output,
+    /// The name of the toolchain, for the line of the wait for its install.
+    toolchain: &'a str,
     started: Instant,
     state: Mutex<State>,
 }
@@ -405,12 +626,17 @@ struct State {
     last: Option<Instant>,
     drawn: bool,
     unpacked: usize,
+    /// Downloads run: the last progress event had files to go.
+    downloading: bool,
+    /// The unpack waits for the install of the toolchain.
+    waiting: bool,
 }
 
 impl<'a> Display<'a> {
-    fn new(out: &'a Output) -> Self {
+    fn new(out: &'a Output, toolchain: &'a str) -> Self {
         Self {
             out,
+            toolchain,
             started: Instant::now(),
             state: Mutex::new(State::default()),
         }
@@ -448,6 +674,25 @@ impl<'a> Display<'a> {
                 .out
                 .event(&Event::new("cache.download", self.out.elapsed_ms()).field("from", from)),
             MathlibEvent::Progress { done, total, bytes } => self.progress(done, total, bytes),
+            MathlibEvent::WaitingForToolchain => {
+                self.out.event(
+                    &Event::new("cache.waiting", self.out.elapsed_ms())
+                        .field("toolchain", self.toolchain),
+                );
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.waiting = true;
+                if !state.downloading {
+                    self.draw_wait(&mut state);
+                }
+            }
+            MathlibEvent::ToolchainDone => {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.waiting = false;
+                if state.drawn && !state.downloading {
+                    let _ = write!(io::stderr().lock(), "\r\x1b[2K");
+                    state.drawn = false;
+                }
+            }
             MathlibEvent::Unpacked { files } => {
                 self.state
                     .lock()
@@ -464,6 +709,7 @@ impl<'a> Display<'a> {
     fn progress(&self, done: usize, total: usize, bytes: u64) {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.downloading = done < total;
         if done < total && state.last.is_some_and(|t| now - t < PROGRESS_INTERVAL) {
             return;
         }
@@ -496,6 +742,22 @@ impl<'a> Display<'a> {
                 format::bytes(bytes),
                 format::rate(rate),
                 format::thousands(state.unpacked as u64),
+            );
+            state.drawn = true;
+        }
+        if !state.downloading && state.waiting {
+            self.draw_wait(&mut state);
+        }
+    }
+
+    /// The downloads are done, and the unpack waits for the install. The
+    /// install shows no progress, so without this line zan looks stuck.
+    fn draw_wait(&self, state: &mut State) {
+        if self.out.progress {
+            let _ = write!(
+                io::stderr().lock(),
+                "\r\x1b[2KWaiting for the install of {} to finish",
+                self.toolchain,
             );
             state.drawn = true;
         }
@@ -546,11 +808,16 @@ pub(crate) fn from_lake(
     };
     let global = GlobalArgs::from_env();
     let out = Output::new(&global);
-    let used = Toolchain {
-        dir: &lake.dir,
-        name: &lake.name,
-    };
-    let result = mathlib(&lake.cwd, used, &lake.cache, &options, &global, &out);
+    let toolchain = Toolchain::Lake(&lake.dir);
+    let result = mathlib(
+        &lake.cwd,
+        &toolchain,
+        &lake.name,
+        &lake.cache,
+        &options,
+        &global,
+        &out,
+    );
     Ok(Ran::Done(out.finish(result)))
 }
 
@@ -584,4 +851,95 @@ fn ready(root: &Path, toolchain: &Path) -> bool {
     let lakefile = modified("lakefile.lean").or_else(|| modified("lakefile.toml"));
     let older = matches!((lakefile, manifest), (Some(l), Some(m)) if l <= m);
     older || workspace_known(root, toolchain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_failed_install_gives_its_error_and_no_leantar() {
+        thread::scope(|scope| {
+            let install = Install::spawn(scope, || {
+                Err(Diagnostic::new(Code::RequestFailed, "the download failed"))
+            });
+            let toolchain = Toolchain::Installing(&install);
+            // The downloads ask without a wait, until the end of the
+            // install shows.
+            let leantar = toolchain.leantar();
+            while install.poll().is_none() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(leantar.failed());
+            assert!(leantar.path().is_none());
+            let error = toolchain.dir().unwrap_err();
+            assert_eq!(error.code(), Code::RequestFailed);
+            assert_eq!(error.message(), "the download failed");
+            // The result stays, and no second wait blocks.
+            assert!(toolchain.dir().is_err());
+            assert!(toolchain.known().is_none());
+        });
+    }
+
+    #[test]
+    fn the_unpack_waits_for_the_install_once() {
+        let runs = AtomicUsize::new(0);
+        let counter = &runs;
+        let (go, wait) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let install = Install::spawn(scope, move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                wait.recv().unwrap();
+                Ok(PathBuf::from("/tc"))
+            });
+            let toolchain = Toolchain::Installing(&install);
+            // Before the install is done, zan does not know the directory.
+            assert!(toolchain.known().is_none());
+            let leantar = toolchain.leantar();
+            assert!(leantar.known().is_none());
+            assert!(install.poll().is_none());
+            assert!(!leantar.failed());
+            go.send(()).unwrap();
+            assert_eq!(leantar.path(), Some(leantar_in(Path::new("/tc")).as_path()));
+            assert_eq!(toolchain.dir().unwrap(), Path::new("/tc"));
+            assert_eq!(toolchain.known(), Some(Path::new("/tc")));
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn zan_clones_only_from_a_new_manifest_of_git_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = r#"{"url": "https://example.invalid/m", "type": "git", "subDir": null, "scope": "", "rev": "1111111111111111111111111111111111111111", "name": "mathlib", "manifestFile": "lake-manifest.json", "inputRev": "master", "inherited": false, "configFile": "lakefile.lean"}"#;
+        let path = r#"{"type": "path", "scope": "", "name": "local", "manifestFile": "lake-manifest.json", "inherited": false, "dir": "./local", "configFile": "lakefile.lean"}"#;
+        let manifest = |version: &str, packages: &[&str]| {
+            format!(
+                r#"{{"version": {version}, "packagesDir": ".lake/packages", "packages": [{}], "name": "p", "lakeDir": ".lake"}}"#,
+                packages.join(", ")
+            )
+        };
+        let write = |text: &str| fs::write(root.join("lake-manifest.json"), text).unwrap();
+
+        assert!(!zan_can_clone(root), "no manifest");
+        write(&manifest("\"1.1.0\"", &[git]));
+        assert!(zan_can_clone(root));
+        write("{");
+        assert!(!zan_can_clone(root), "a manifest zan cannot read");
+        write(&manifest("7", &[git]));
+        assert!(!zan_can_clone(root), "an old manifest");
+
+        // A missing directory package: only Lake can say what to do.
+        write(&manifest("\"1.1.0\"", &[git, path]));
+        assert!(!zan_can_clone(root));
+        fs::create_dir(root.join("local")).unwrap();
+        assert!(zan_can_clone(root));
+
+        let overrides = root.join(".lake/package-overrides.json");
+        fs::create_dir_all(overrides.parent().unwrap()).unwrap();
+        fs::write(&overrides, "{}").unwrap();
+        assert!(!zan_can_clone(root), "overrides");
+    }
 }

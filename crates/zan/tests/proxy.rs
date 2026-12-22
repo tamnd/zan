@@ -1496,51 +1496,42 @@ echo "LAKE=on-stdout"
 const MATHLIB_MANIFEST: &str = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"url": "https://github.com/leanprover-community/mathlib4", "type": "git", "subDir": null, "scope": "leanprover-community", "rev": "1111111111111111111111111111111111111111", "name": "mathlib", "manifestFile": "lake-manifest.json", "inputRev": "master", "inherited": false, "configFile": "lakefile.lean"}], "name": "p", "lakeDir": ".lake"}"#;
 
 #[test]
-fn cache_get_in_a_fresh_clone_lets_lake_clone_the_packages() {
-    for through_lake in [false, true] {
-        let home = Home::new();
-        let project = home.dir("p");
-        home.file("p/lean-toolchain", "v4.37.1\n");
-        home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
-        // A lakefile newer than the manifest, as `git clone` writes them.
-        home.file("p/lakefile.toml", "name = \"p\"\n");
-        home.program("v4.37.1", "lake", CLONING_LAKE);
-        home.program("v4.37.1", "leantar", "exit 0\n");
-        let log = home.root.join("lake.log");
-        let lake = home.proxy("bin", "lake");
-        let bin = lake.parent().unwrap();
-        let mut command = if through_lake {
-            let mut command = home.command(&lake, &project, &[bin]);
-            command.args(["exe", "cache", "get"]);
-            command
-        } else {
-            let mut command = home.command(Path::new(BIN), &project, &[bin]);
-            command.args(["cache", "get"]);
-            command
-        };
-        let out = command
-            .env("LAKE_LOG", &log)
-            .env("ZAN_OFFLINE", "1")
-            .output()
-            .unwrap();
-        let stderr = text(&out.stderr);
-        // Lake ran once, for `lake env`, and did not build `cache`.
-        assert_eq!(fs::read_to_string(&log).unwrap(), "env\n", "{stderr}");
-        assert!(
-            stderr.contains(
-                "note: the package `mathlib` is not in `.lake/packages/mathlib`, so Lake clones the packages first"
-            ),
-            "{stderr}"
-        );
-        // Then zan hashed Mathlib. It is offline, so the file is missing.
-        assert!(stderr.contains("Z0101"), "{stderr}");
-        assert!(!stderr.contains("Z0303"), "{stderr}");
-        assert!(!text(&out.stdout).contains("on-stdout"));
-        assert_eq!(
-            fs::read_to_string(project.join("lake-manifest.json")).unwrap(),
-            MATHLIB_MANIFEST
-        );
-    }
+fn lake_exe_cache_get_in_a_fresh_clone_lets_lake_clone_the_packages() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    // A lakefile newer than the manifest, as `git clone` writes them.
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.program("v4.37.1", "lake", CLONING_LAKE);
+    home.program("v4.37.1", "leantar", "exit 0\n");
+    let log = home.root.join("lake.log");
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    let out = home
+        .command(&lake, &project, &[bin])
+        .args(["exe", "cache", "get"])
+        .env("LAKE_LOG", &log)
+        .env("ZAN_OFFLINE", "1")
+        .output()
+        .unwrap();
+    let stderr = text(&out.stderr);
+    // Lake ran once, for `lake env`, and did not build `cache`.
+    assert_eq!(fs::read_to_string(&log).unwrap(), "env\n", "{stderr}");
+    assert!(
+        stderr.contains(
+            "note: the package `mathlib` is not in `.lake/packages/mathlib`, so Lake clones the packages first"
+        ),
+        "{stderr}"
+    );
+    // Then zan hashed Mathlib. It is offline, so the file is missing.
+    assert!(stderr.contains("Z0101"), "{stderr}");
+    assert!(!stderr.contains("Z0303"), "{stderr}");
+    assert!(!text(&out.stdout).contains("on-stdout"));
+    assert_eq!(
+        fs::read_to_string(project.join("lake-manifest.json")).unwrap(),
+        MATHLIB_MANIFEST
+    );
 }
 
 #[test]
@@ -1554,8 +1545,8 @@ fn cache_get_reports_a_failed_clone() {
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
     let out = home
-        .command(Path::new(BIN), &project, &[bin])
-        .args(["cache", "get"])
+        .command(&lake, &project, &[bin])
+        .args(["exe", "cache", "get"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -1633,4 +1624,525 @@ fn a_lake_run_lets_the_next_cache_get_skip_lake() {
     fs::remove_file(project.join("fail")).unwrap();
     assert_eq!(get().0, "exe cache get\n");
     assert_eq!(get().0, "");
+}
+
+const EMPTY_MANIFEST: &str = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "mathlib", "lakeDir": ".lake"}"#;
+
+const MISSING_NOTE: &str = "note: the package `mathlib` is not in `.lake/packages/mathlib`";
+
+/// A manifest entry for the Git package `name`.
+fn git_entry(name: &str, url: &str, rev: &str) -> String {
+    format!(
+        r#"{{"url": "{url}", "type": "git", "subDir": null, "scope": "", "rev": "{rev}", "name": "{name}", "manifestFile": "lake-manifest.json", "inputRev": "main", "inherited": false, "configFile": "lakefile.lean"}}"#
+    )
+}
+
+/// The manifest of the project `p` with these entries.
+fn project_manifest(entries: &[String]) -> String {
+    format!(
+        r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}], "name": "p", "lakeDir": ".lake"}}"#,
+        entries.join(", ")
+    )
+}
+
+/// Run git in `dir` with no configuration of the user.
+fn git(home: &Home, dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("HOME", home.root.join("home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "zan test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "zan test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+    text(&out.stdout).trim().to_owned()
+}
+
+/// A Git repository with a small Mathlib. Gives its `file://` URL and
+/// its commit.
+fn mathlib_repo(home: &Home) -> (String, String) {
+    let dir = home.dir("up/mathlib");
+    git(home, &dir, &["init", "-q"]);
+    home.file("up/mathlib/lean-toolchain", "v4.37.1\n");
+    home.file("up/mathlib/lakefile.lean", "-- Mathlib\n");
+    home.file("up/mathlib/lake-manifest.json", EMPTY_MANIFEST);
+    home.file("up/mathlib/Mathlib.lean", "");
+    git(home, &dir, &["add", "-A"]);
+    git(home, &dir, &["commit", "-q", "-m", "first"]);
+    let rev = git(home, &dir, &["rev-parse", "HEAD"]);
+    (format!("file://{}", dir.display()), rev)
+}
+
+/// A small Mathlib in `p/.lake/packages/mathlib`, as Lake clones it.
+fn mathlib_on_disk(home: &Home, toolchain: &str) {
+    let m = "p/.lake/packages/mathlib";
+    home.file(
+        &format!("{m}/.git/HEAD"),
+        "1111111111111111111111111111111111111111\n",
+    );
+    home.file(&format!("{m}/lean-toolchain"), &format!("{toolchain}\n"));
+    home.file(&format!("{m}/lakefile.lean"), "-- Mathlib\n");
+    home.file(&format!("{m}/lake-manifest.json"), EMPTY_MANIFEST);
+    home.file(&format!("{m}/Mathlib.lean"), "");
+}
+
+/// The `.ltar` files in the Mathlib cache of the store.
+fn archives(home: &Home) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(home.root.join("cache/mathlib-v1")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "ltar"))
+        .collect()
+}
+
+/// The lines of stderr that start an error.
+fn errors(stderr: &str) -> usize {
+    stderr.lines().filter(|l| l.starts_with("error")).count()
+}
+
+/// What a [`Server`] does with each request.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Send the body.
+    Body,
+    /// Send the body after 2 seconds.
+    Late,
+    /// Send the headers and 4 bytes of the body, then nothing.
+    Stall,
+    /// Read the request and send nothing, as a proxy that hangs.
+    Hang,
+}
+
+/// A small HTTP server on this computer.
+struct Server {
+    addr: std::net::SocketAddr,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Server {
+    fn start(body: &[u8], answer: Answer) -> Self {
+        use std::io::{BufRead as _, BufReader};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&requests);
+        let body = body.to_vec();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let body = body.clone();
+                let count = std::sync::Arc::clone(&count);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    match answer {
+                        Answer::Body => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                        Answer::Late => {
+                            std::thread::sleep(Duration::from_secs(2));
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                        Answer::Stall => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body[..4]);
+                            std::thread::sleep(Duration::from_secs(120));
+                        }
+                        Answer::Hang => std::thread::sleep(Duration::from_secs(120)),
+                    }
+                });
+            }
+        });
+        Self { addr, requests }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The body of a `.ltar` file: the magic, a trace hash and a little more.
+fn ltar_body() -> Vec<u8> {
+    let mut body = b"LTR3".to_vec();
+    body.extend_from_slice(&7u64.to_le_bytes());
+    body.extend_from_slice(b"./.lake/build/lib/lean/Mathlib.trace\0");
+    body
+}
+
+/// Run `command` and give its output. zan must stop within a minute, so a
+/// thread that never ends fails the test.
+fn output_within(command: &mut Command) -> Output {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(child.wait_with_output()));
+    recv.recv_timeout(Duration::from_secs(60))
+        .expect("zan did not stop")
+        .unwrap()
+}
+
+/// Start `command`, send it SIGINT (Ctrl+C) when `ready` is true, and give
+/// its output. zan must stop soon after the signal.
+fn interrupt_when(command: &mut Command, ready: impl Fn() -> bool) -> Output {
+    use std::os::unix::process::CommandExt as _;
+    // A shell starts a command in the background with SIGINT ignored, and
+    // zan keeps it ignored. So the test can run that way too, the command
+    // starts with the default.
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
+    // SAFETY: `signal` is safe between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(child.wait_with_output()));
+    let start = std::time::Instant::now();
+    while !ready() {
+        if let Ok(out) = recv.try_recv() {
+            panic!("zan stopped too early: {}", text(&out.unwrap().stderr));
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "never ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert!(status.success());
+    recv.recv_timeout(Duration::from_secs(20))
+        .expect("zan did not stop after Ctrl+C")
+        .unwrap()
+}
+
+#[test]
+fn cache_get_clones_the_packages_itself_and_keeps_local_changes() {
+    let home = Home::new();
+    let (url, rev) = mathlib_repo(&home);
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    let aux = git_entry(
+        "aux",
+        "file:///nonexistent/aux",
+        "2222222222222222222222222222222222222222",
+    );
+    home.file(
+        "p/lake-manifest.json",
+        &project_manifest(&[git_entry("mathlib", &url, &rev), aux]),
+    );
+    // A checkout that the user changed. zan must not touch it.
+    let local = home.file("p/.lake/packages/aux/Local.lean", "-- my change\n");
+    home.program(
+        "v4.37.1",
+        "lake",
+        "printf '%s\\n' \"$*\" >> \"$LAKE_LOG\"\nexit 7\n",
+    );
+    home.program("v4.37.1", "leantar", "exit 0\n");
+    let log = home.root.join("lake.log");
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    let out = output_within(
+        home.command(Path::new(BIN), &project, &[bin])
+            .args(["cache", "get"])
+            .env("LAKE_LOG", &log)
+            .env("ZAN_OFFLINE", "1"),
+    );
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains(&format!("{MISSING_NOTE}, so zan clones the packages first")),
+        "{stderr}"
+    );
+    assert!(!log.exists(), "{stderr}");
+    let mathlib = project.join(".lake/packages/mathlib");
+    assert!(mathlib.join("Mathlib.lean").is_file(), "{stderr}");
+    assert_eq!(git(&home, &mathlib, &["rev-parse", "HEAD"]), rev);
+    assert_eq!(fs::read_to_string(&local).unwrap(), "-- my change\n");
+    // Then zan hashed Mathlib. It is offline, so the file is missing.
+    assert!(stderr.contains("Z0101"), "{stderr}");
+}
+
+// When the manifest alone does not say what to clone, Lake does it, as
+// before.
+#[test]
+fn cache_get_lets_lake_clone_when_the_manifest_is_not_enough() {
+    // The name of the case, the manifest and the environment.
+    type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let old = MATHLIB_MANIFEST
+        .replace(r#""version": "1.1.0""#, r#""version": 7"#)
+        .replace(r#""scope": "leanprover-community", "#, "");
+    let cases: [Case; 3] = [
+        ("overrides", MATHLIB_MANIFEST, &[]),
+        ("url map", MATHLIB_MANIFEST, &[("LAKE_PKG_URL_MAP", "{}")]),
+        ("old manifest", &old, &[]),
+    ];
+    for (case, manifest, vars) in cases {
+        let home = Home::new();
+        let project = home.dir("p");
+        home.file("p/lean-toolchain", "v4.37.1\n");
+        home.file("p/lake-manifest.json", manifest);
+        home.file("p/lakefile.lean", "-- p\n");
+        if case == "overrides" {
+            home.file("p/.lake/package-overrides.json", "{}");
+        }
+        home.program("v4.37.1", "lake", CLONING_LAKE);
+        home.program("v4.37.1", "leantar", "exit 0\n");
+        let log = home.root.join("lake.log");
+        let lake = home.proxy("bin", "lake");
+        let bin = lake.parent().unwrap();
+        let out = output_within(
+            home.command(Path::new(BIN), &project, &[bin])
+                .args(["cache", "get"])
+                .env("LAKE_LOG", &log)
+                .env("ZAN_OFFLINE", "1")
+                .envs(vars.iter().copied()),
+        );
+        let stderr = text(&out.stderr);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap_or_default(),
+            "env\n",
+            "{case}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "{MISSING_NOTE}, so Lake clones the packages first"
+            )),
+            "{case}: {stderr}"
+        );
+        assert!(stderr.contains("Z0101"), "{case}: {stderr}");
+    }
+}
+
+#[test]
+fn cache_get_reports_a_failed_clone_of_zan() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    let missing = home.root.join("nonexistent");
+    home.file(
+        "p/lake-manifest.json",
+        &project_manifest(&[git_entry(
+            "mathlib",
+            &format!("file://{}", missing.display()),
+            "1111111111111111111111111111111111111111",
+        )]),
+    );
+    home.program("v4.37.1", "leantar", "exit 0\n");
+    let out = output_within(
+        home.command(Path::new(BIN), &project, &[])
+            .args(["cache", "get"])
+            .env("ZAN_OFFLINE", "1"),
+    );
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert_eq!(errors(&stderr), 1, "{stderr}");
+    assert!(stderr.contains("nonexistent"), "{stderr}");
+    assert!(!project.join(".lake/packages/mathlib").exists());
+}
+
+#[test]
+fn offline_cache_get_without_the_toolchain_gives_one_error() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    mathlib_on_disk(&home, "v4.36.0");
+    let out = output_within(
+        home.command(Path::new(BIN), &project, &[])
+            .args(["cache", "get"])
+            .env("ZAN_OFFLINE", "1"),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert_eq!(errors(&stderr), 1, "{stderr}");
+    assert!(stderr.contains("Z0101"), "{stderr}");
+    assert!(
+        !home
+            .root
+            .join("cache/toolchains-v1/leanprover--lean4---v4.36.0")
+            .exists()
+    );
+}
+
+/// A command for `zan cache get` in `p` that gets the files from `server`.
+/// Every request to another computer goes to `proxy`, so no test reaches
+/// the network.
+fn get_from(home: &Home, server: &Server, proxy: &str) -> Command {
+    let mut command = home.command(Path::new(BIN), &home.root.join("p"), &[]);
+    command
+        .args(["cache", "get"])
+        .env("MATHLIB_CACHE_GET_URL", server.url())
+        .env_remove("MATHLIB_CACHE_DIR")
+        .env_remove("MATHLIB_CACHE_BASE_URL")
+        .env("HTTPS_PROXY", proxy)
+        .env("HTTP_PROXY", proxy)
+        .env("ALL_PROXY", proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("ZAN_HTTP_TIMEOUT", "5");
+    command
+}
+
+// The toolchain install fails while the files download. zan starts no
+// more downloads, gives the error of the install once, and keeps the files
+// that it has for the next run. The install fails at once here, so the
+// one file can come before or after the failure.
+#[test]
+fn a_failed_install_keeps_the_downloaded_files() {
+    let home = Home::new();
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    mathlib_on_disk(&home, "v4.36.0");
+    let server = Server::start(&ltar_body(), Answer::Body);
+    // Nothing listens on port 9, so the install fails.
+    let out = output_within(&mut get_from(&home, &server, "http://127.0.0.1:9"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(errors(&stderr), 1, "{stderr}");
+    assert!(
+        stderr.contains("installing leanprover/lean4:v4.36.0"),
+        "{stderr}"
+    );
+    let requests = server.requests();
+    assert!(requests <= 1, "{stderr}");
+    assert_eq!(archives(&home).len(), requests, "{stderr}");
+
+    // With the toolchain, the next run gets the file if it is not there
+    // yet, and unpacks it.
+    let unpacks = home.root.join("leantar.log");
+    home.program(
+        "v4.36.0",
+        "leantar",
+        &format!("echo \"$*\" >> '{}'\n", unpacks.display()),
+    );
+    let out = output_within(&mut get_from(&home, &server, "http://127.0.0.1:9"));
+    let stderr = text(&out.stderr);
+    assert_eq!(server.requests(), 1, "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&unpacks)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1,
+        "{stderr}"
+    );
+}
+
+// Ctrl+C while the install hangs and the files are already in the cache:
+// zan stops, and the next run finds the files.
+#[test]
+fn ctrl_c_during_the_install_keeps_the_downloaded_files() {
+    let home = Home::new();
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    mathlib_on_disk(&home, "v4.36.0");
+    let server = Server::start(&ltar_body(), Answer::Body);
+    let proxy = Server::start(b"", Answer::Hang);
+    let out = interrupt_when(&mut get_from(&home, &server, &proxy.url()), || {
+        proxy.requests() > 0 && archives(&home).len() == 1
+    });
+    assert_eq!(out.status.signal(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(archives(&home).len(), 1);
+    assert!(
+        !home
+            .root
+            .join("cache/toolchains-v1/leanprover--lean4---v4.36.0")
+            .exists()
+    );
+}
+
+// Ctrl+C in the middle of a download, after Lake cloned the packages:
+// zan stops and leaves no part of the file in the cache.
+#[test]
+fn ctrl_c_after_lake_stops_the_download() {
+    let home = Home::new();
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    // With overrides, Lake clones the packages.
+    home.file("p/.lake/package-overrides.json", "{}");
+    home.program("v4.37.1", "lake", CLONING_LAKE);
+    home.program("v4.37.1", "leantar", "exit 0\n");
+    let log = home.root.join("lake.log");
+    let server = Server::start(&ltar_body(), Answer::Stall);
+    let mut command = get_from(&home, &server, "http://127.0.0.1:9");
+    command.env("LAKE_LOG", &log);
+    let out = interrupt_when(&mut command, || server.requests() > 0);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.signal(), Some(2), "{stderr}");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "env\n");
+    assert_eq!(archives(&home), Vec::<PathBuf>::new());
+}
+
+// zan was started with Ctrl+C ignored, as `nohup` or `trap '' INT` do. After
+// Lake cloned the packages, Ctrl+C must still not stop zan.
+#[test]
+fn ignored_ctrl_c_stays_ignored_after_lake() {
+    let home = Home::new();
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    home.file("p/.lake/package-overrides.json", "{}");
+    home.program("v4.37.1", "lake", CLONING_LAKE);
+    // zan writes the list of files to `leantar`, so it must read it.
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
+    let log = home.root.join("lake.log");
+    let server = Server::start(&ltar_body(), Answer::Late);
+    let mut zan = get_from(&home, &server, "http://127.0.0.1:9");
+    zan.env("LAKE_LOG", &log);
+    // `exec` keeps the process, so the signal goes to zan.
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "trap '' INT; exec \"$@\"", "sh"])
+        .arg(zan.get_program())
+        .args(zan.get_args());
+    for (key, value) in zan.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    command.current_dir(zan.get_current_dir().unwrap());
+    let out = interrupt_when(&mut command, || server.requests() > 0);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "env\n");
+    assert_eq!(archives(&home).len(), 1, "{stderr}");
 }
