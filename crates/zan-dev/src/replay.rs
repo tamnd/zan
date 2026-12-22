@@ -40,8 +40,14 @@ const NO_BUILD: [&str; 2] = ["--no-build", "--no-cache"];
 /// The module prefixes of the toolchain.
 const CORE: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
 
-/// A call that used more processor time than this started Lake. A call
-/// that the proxy answers from its record uses a few milliseconds.
+/// A call with a larger peak resident set than this started Lake. Lake
+/// loads the Lean runtime and uses more than 80 MB. The proxy uses less
+/// than 20 MB when it answers from its record, also for `import Mathlib`.
+const LAKE_RSS: u64 = 64 << 20;
+
+/// Where zan-dev cannot get the peak resident set: a call that used more
+/// processor time than this started Lake. On a busy machine, an answer from
+/// the record for a large project can also use more.
 const LAKE_CPU: Duration = Duration::from_millis(20);
 
 /// The endings that a body edit puts at the end of a file.
@@ -906,7 +912,10 @@ fn replay(
         }
         let (zan, run) = runner.zan(request, &header)?;
         let repeat = asked.insert(index, epoch) == Some(epoch);
-        let ran_lake = run.cpu.is_some_and(|cpu| cpu > LAKE_CPU);
+        let ran_lake = match run.max_rss {
+            Some(rss) => rss > LAKE_RSS,
+            None => run.cpu.is_some_and(|cpu| cpu > LAKE_CPU),
+        };
         if repeat {
             tally.repeats += 1;
             tally.repeats_with_lake += usize::from(ran_lake);
