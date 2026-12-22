@@ -16,7 +16,9 @@ Checks, each of which fails the script:
 - each answer of the proxy has the exit code and the stdout of the Lake of
   the toolchain, byte for byte;
 - no measured run of the proxy started Lake: Lake loads the Lean runtime and
-  uses more than 64 MB, the proxy uses less than 20 MB from its record.
+  uses more than 64 MB, the proxy uses less than 20 MB from its record. On
+  Linux a child starts with the peak resident set of this script (about
+  20 MB), so the peak of a short process is the peak of the script.
 
 Linux only. Usage:
 
@@ -173,6 +175,7 @@ def main():
         print(f"| {name} | {ms(w['median'])} | {ms(w['p95'])} | {ms(w['min'])} | {ms(w['max'])} | {ms(c['median'])} | {ms(c['p95'])} | {peak[side] / 1e6:.1f} MB |")
     print()
     print(f"Lake of the toolchain, one run for the reference answer: peak RSS {lake_usage.ru_maxrss * 1024 / 1e6:.0f} MB.")
+    print("On Linux a child starts with the peak RSS of this script, so a peak RSS near that of the floor is the script, not the process.")
     for error in errors:
         print(f"::error::{error}")
     return 1 if errors else 0
