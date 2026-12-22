@@ -5,11 +5,14 @@ use std::collections::BTreeMap;
 
 use zan_errors::Code;
 use zan_reservoir::{Package, Version};
+use zan_resolver::origin::Origin;
 use zan_resolver::select::{
     Choice, Newest, Notice, Rule, SelectError, TAGS_TO_CHECK, ToolchainMatch, Wanted, newest,
     select,
 };
-use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError};
+use zan_resolver::{
+    ConfigLang, Location, PinOf, Ref, Refs, Require, Source, SourceError, pin_fits,
+};
 use zan_version::lake::ToolchainVer;
 
 const URL: &str = "https://example.com/batteries";
@@ -62,7 +65,10 @@ impl Repo {
 
 impl Source for Repo {
     fn refs(&mut self, url: &str) -> Result<Refs, SourceError> {
-        assert_eq!(url, URL);
+        // Another URL is an empty repository.
+        if url != URL {
+            return Ok(Refs::default());
+        }
         let mut refs: Vec<Ref> = self
             .tags
             .iter()
@@ -441,4 +447,45 @@ fn newest_is_the_first_tag_in_zan_order_or_the_tip() {
         matches!(err, SelectError::NoDefaultBranch { .. }),
         "{err:?}"
     );
+}
+
+fn pin_at(rev: &str, input_rev: Option<&str>) -> PinOf {
+    PinOf {
+        by: Origin::Manifest(zan_imports::Name::from_strs(["a"])),
+        rev: rev.to_owned(),
+        input_rev: input_rev.map(str::to_owned),
+        url: URL.to_owned(),
+        sub_dir: None,
+    }
+}
+
+#[test]
+fn a_branch_pin_admits_commits_that_are_not_older() {
+    let mut repo = Repo::new()
+        .tag("v1", &lean("v4.38.0"))
+        .tip(&lean("v4.39.0"))
+        .commit("old", &lean("v4.37.0"))
+        .commit("same", &lean("v4.39.0"));
+    let main = pin_at("commit-main", Some("main"));
+    assert!(pin_fits(&mut repo, &pin_at("same", None), &main));
+    assert!(pin_fits(&mut repo, &pin_at("commit-main", None), &main));
+    assert!(!pin_fits(&mut repo, &pin_at("old", None), &main));
+    assert!(!pin_fits(&mut repo, &pin_at("commit-v1", None), &main));
+    // With no toolchain, zan cannot say that the commit is older.
+    assert!(pin_fits(&mut repo, &pin_at("no-toolchain", None), &main));
+    // No input revision is the default branch.
+    assert!(pin_fits(
+        &mut repo,
+        &pin_at("same", None),
+        &pin_at("commit-main", None)
+    ));
+    // A tag and a commit admit only themselves.
+    let tag = pin_at("commit-v1", Some("v1"));
+    assert!(!pin_fits(&mut repo, &pin_at("commit-main", None), &tag));
+    let commit = pin_at("commit-v1", Some("commit-v1"));
+    assert!(!pin_fits(&mut repo, &pin_at("commit-main", None), &commit));
+    // Another repository does not fit.
+    let mut other = pin_at("same", None);
+    other.url = "https://example.com/other".to_owned();
+    assert!(!pin_fits(&mut repo, &other, &main));
 }

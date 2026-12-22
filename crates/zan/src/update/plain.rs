@@ -154,6 +154,42 @@ pub(crate) fn mathlib_clone_pins(ws: &Path, manifest: &Manifest, package: &Name)
         .is_some_and(|m| m.packages.iter().any(|e| e.name == *package))
 }
 
+/// Whether a conflict of pins needs the user, so that plain `zan update`
+/// shows it without `-v`. It does if the user named the package, because
+/// the pin blocks the update. It does if Lake ignores a pin of Mathlib,
+/// because then the Mathlib cache does not fit. Else it does if a direct
+/// dependency needs the package itself (`inherited: false` in its
+/// manifest), and the commit that Lake keeps does not fit the pin of that
+/// dependency (see [`zan_resolver::pin_fits`]). Other events do not.
+pub(crate) fn pin_matters(
+    event: &Event,
+    to_update: &[Name],
+    requires: &[Require],
+    source: &mut dyn zan_resolver::Source,
+) -> bool {
+    let Event::PinConflict {
+        package,
+        kept,
+        ignored,
+        needed,
+    } = event
+    else {
+        return false;
+    };
+    if to_update.contains(package) {
+        return true;
+    }
+    let Origin::Manifest(by) = &ignored.by else {
+        return true;
+    };
+    if *by == mathlib() {
+        return true;
+    }
+    *needed
+        && requires.iter().any(|r| r.name == *by)
+        && !zan_resolver::pin_fits(source, kept, ignored)
+}
+
 /// A package with the pin that Lake keeps and the pin that it ignores.
 type Conflict<'e> = (&'e Name, &'e PinOf, &'e PinOf);
 
@@ -171,6 +207,7 @@ pub(crate) fn pin_conflicts(
             package,
             kept,
             ignored,
+            ..
         } = event
         else {
             continue;
@@ -179,8 +216,8 @@ pub(crate) fn pin_conflicts(
             .iter_mut()
             .find(|(k, i, _)| **k == kept.by && **i == ignored.by)
         {
-            Some((_, _, packages)) => packages.push((package, kept, ignored)),
-            None => pairs.push((&kept.by, &ignored.by, vec![(package, kept, ignored)])),
+            Some((_, _, packages)) => packages.push((package, &**kept, &**ignored)),
+            None => pairs.push((&kept.by, &ignored.by, vec![(package, &**kept, &**ignored)])),
         }
     }
     let pin = |p: &PinOf| {
