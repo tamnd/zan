@@ -73,6 +73,10 @@ pub struct ExtractOptions {
     pub read_only: bool,
     /// The current time, used to clamp file times.
     pub now: SystemTime,
+    /// Start the write-back of each file to the disk when it is complete,
+    /// and do not wait for it (see [`zan_fs::start_write`]). This helps a
+    /// caller that syncs the files later. The default is off.
+    pub start_write: bool,
 }
 
 impl Default for ExtractOptions {
@@ -82,6 +86,7 @@ impl Default for ExtractOptions {
             case_insensitive: cfg!(any(windows, target_os = "macos")),
             read_only: true,
             now: SystemTime::now(),
+            start_write: false,
         }
     }
 }
@@ -200,6 +205,11 @@ pub(crate) fn extract_into<R: Read>(
                     mode,
                     offset,
                 )?;
+                // `write_file` closed its writable descriptor, so the file
+                // can run at once (see `zan_fs::start_write`).
+                if options.start_write {
+                    zan_fs::start_write(&path);
+                }
                 summary.blake3.push((rel, digest));
                 summary.files += 1;
                 summary.unpacked_size += header.size;

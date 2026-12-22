@@ -93,7 +93,7 @@ impl Store {
     }
 
     /// Whether this store syncs. See [`Store::sync`].
-    pub(crate) fn syncs(&self) -> bool {
+    pub fn syncs(&self) -> bool {
         self.sync
     }
 

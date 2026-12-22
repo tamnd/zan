@@ -11,6 +11,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - On Linux 5.8 and later, `zan toolchain install` makes the names of a new toolchain durable with one `syncfs` in place of an `fsync` for each of its about 920 directories. On a busy disk this step went from a median of 36.5 s to 3.9 s. On older kernels, where `syncfs` does not report a failed write, on macOS and on Windows, zan still syncs each directory, and it does so too when `syncfs` fails.
+- On Linux, `zan toolchain install` asks the kernel to start to write each file to the disk as soon as it is unpacked, from a background thread, so that the sync before the files go into the store has less to wait for. On GitHub runners the install took about 1.7 s less (median of 5 runs, on two runners). This is only a hint: the syncs of the install do not change.
 
 ### For zan developers
 

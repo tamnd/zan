@@ -13,8 +13,8 @@ mod link;
 mod lock;
 
 pub use atomic::{
-    AtomicFile, AtomicOptions, is_temp_name, sync_dir, sync_filesystem, syncfs_reports_errors,
-    write_atomic,
+    AtomicFile, AtomicOptions, is_temp_name, start_write, sync_dir, sync_filesystem,
+    syncfs_reports_errors, write_atomic,
 };
 pub use busy::{BUSY_WAIT, is_busy, retry_busy};
 pub use cachedir::{

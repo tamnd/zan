@@ -16,6 +16,7 @@ blake3.workspace = true
 sha2.workspace = true
 unicode-normalization.workspace = true
 zan-errors.workspace = true
+zan-fs.workspace = true
 zan-http.workspace = true
 zstd.workspace = true
 
