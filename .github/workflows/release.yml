@@ -53,6 +53,37 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: grep -q "^## ${VERSION}" CHANGELOG.md
 
+  crates-token:
+    name: Check the crates.io token
+    needs: plan
+    if: ${{ !contains(needs.plan.outputs.version, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
+    steps:
+      # The script of the workflow's own commit does the check. The script
+      # of an older tag does not know --check-token and would publish.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the token
+        id: check
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        # A bad token skips only the crates job. The GitHub release, the
+        # image and the packages go on.
+        run: |
+          if python3 installer/publish-crates.py --check-token 2> error.txt; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            message="$(tr '\n' ' ' < error.txt) The release goes on without the crates."
+            echo "::warning title=crates.io::${message}"
+            echo "Publish to crates.io is skipped: ${message}" >> "$GITHUB_STEP_SUMMARY"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build (${{ matrix.target }})
     needs: plan
@@ -193,8 +224,8 @@ jobs:
 
   crates:
     name: Publish to crates.io
-    needs: [plan, publish]
-    if: ${{ !contains(needs.plan.outputs.version, '-') }}
+    needs: [plan, publish, crates-token]
+    if: ${{ !contains(needs.plan.outputs.version, '-') && needs.crates-token.outputs.ok == 'true' }}
     runs-on: ubuntu-latest
     # The first release of a new crate waits for the rate limit of crates.io.
     timeout-minutes: 350
