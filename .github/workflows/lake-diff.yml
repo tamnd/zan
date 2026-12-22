@@ -1,0 +1,117 @@
+name: lake_diff
+
+# Compare the lakefile probe of zan-probe with Lake on real packages, for
+# a new Lean release: the ignored test crates/zan-probe/tests/lake_diff.rs.
+# Each job takes one Lean version and fetches each package at its tag
+# v<version>. A package with no such tag is skipped. The scripts are in
+# .github/lake-diff. Run it by hand from the Actions tab or with
+# `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`.
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: Lean versions, separated by spaces, for example "4.37.0 4.38.0-rc2"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  versions:
+    name: Read the versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - id: list
+        env:
+          VERSIONS: ${{ inputs.versions }}
+        run: |
+          list='[]'
+          for v in $VERSIONS; do
+            if ! printf '%s\n' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'; then
+              echo "::error::'$v' is not a Lean version such as 4.37.0 or 4.38.0-rc2"
+              exit 1
+            fi
+            list=$(printf '%s' "$list" | jq -c --arg v "$v" '. + [$v] | unique')
+          done
+          if [ "$list" = '[]' ]; then
+            echo "::error::give at least one Lean version"
+            exit 1
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  compare:
+    name: v${{ matrix.lean }}
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ${{ fromJSON(needs.versions.outputs.list) }}
+    env:
+      LEAN_VERSION: ${{ matrix.lean }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Download Lean
+        run: |
+          d="lean-$LEAN_VERSION-linux"
+          mkdir -p "$RUNNER_TEMP/tc" && cd "$RUNNER_TEMP/tc"
+          curl -fsSL --retry 5 -o "$d.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/$d.tar.zst"
+          sha256sum "$d.tar.zst"
+          tar --zstd -xf "$d.tar.zst" && rm "$d.tar.zst"
+          echo "ZAN_PROBE_TOOLCHAIN=$RUNNER_TEMP/tc/$d" >> "$GITHUB_ENV"
+          "$d/bin/lean" --version
+      - name: Fetch the packages at v${{ matrix.lean }}
+        run: |
+          corpus="$RUNNER_TEMP/corpus"
+          echo "ZAN_PROBE_CORPUS=$corpus" >> "$GITHUB_ENV"
+          while read -r name url; do
+            sh .github/lake-diff/fetch.sh "$corpus" "$name" "$url" "refs/tags/v$LEAN_VERSION"
+          done <<'EOF'
+          aesop https://github.com/leanprover-community/aesop
+          batteries https://github.com/leanprover-community/batteries
+          doc-gen4 https://github.com/leanprover/doc-gen4
+          import-graph https://github.com/leanprover-community/import-graph
+          mathlib4 https://github.com/leanprover-community/mathlib4
+          plausible https://github.com/leanprover-community/plausible
+          quote4 https://github.com/leanprover-community/quote4
+          repl https://github.com/leanprover-community/repl
+          verso https://github.com/leanprover/verso
+          EOF
+          sh .github/lake-diff/fetch.sh "$corpus" t1
+          ls "$corpus"
+      - name: Build the test
+        run: cargo test -p zan-probe --locked --test lake_diff --no-run
+      - name: Compare the probe with Lake
+        run: |
+          set -o pipefail
+          cargo test -p zan-probe --locked --test lake_diff \
+            -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/lake_diff.log"
+      - name: Result
+        if: always()
+        run: |
+          # shellcheck disable=SC2046
+          bash .github/lake-diff/result.sh "$RUNNER_TEMP/lake_diff.log" $(ls "$ZAN_PROBE_CORPUS")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: lake-diff-v${{ matrix.lean }}
+          path: ${{ runner.temp }}/lake_diff.log
+          if-no-files-found: warn
+          retention-days: 14

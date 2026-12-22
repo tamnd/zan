@@ -2,6 +2,12 @@
 
 All notable changes to zan are in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). zan uses [Semantic Versioning](https://semver.org/). Before 1.0, a minor release can contain breaking changes. We list each breaking change under "Breaking".
 
+## Unreleased
+
+### For zan developers
+
+- A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners, as the ignored test `crates/zan-probe/tests/lake_diff.rs` does on a server. Start it by hand with the Lean versions to test, for example `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. It runs one job for each version, and fetches each of 9 packages (Mathlib, Batteries, Aesop and others) at the tag of that version. A package with no such tag is skipped. It has no schedule, because the runners are shared.
+
 ## 0.0.7 - 2026-12-23
 
 This release can change the dependencies of a project. `zan add` and `zan remove` edit `lakefile.toml` and get the packages, and `zan tree` and `zan why` show where each package comes from. `zan gc` now also frees the Mathlib files that no project uses. An old answer to `lake setup-file` is fixed: if you edit files while Lake runs, update. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
