@@ -154,6 +154,8 @@ pub(crate) struct RealSource<'s, 'a, 'p> {
     /// by its name in the manifest. `None` means that zan could not count
     /// them, because Lake's `translate-config` read the lakefile.
     pub(crate) hooks: BTreeMap<String, Option<u64>>,
+    /// Starts the prefetch of a Git package, with its URL and commit.
+    prefetch: super::prefetch::Start<'s>,
 }
 
 impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
@@ -183,7 +185,16 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             scratch: store.tmp().join("zan-update-lakefiles"),
             next_idx: 1,
             hooks: BTreeMap::new(),
+            prefetch: None,
         }
+    }
+
+    /// Call `start` with the URL and the commit of each Git package whose
+    /// lakefile the resolver reads, before zan reads the configuration in
+    /// it. `start` must not change what the resolver sees: it can only
+    /// fetch into the store.
+    pub(crate) fn prefetch_packages(&mut self, start: &'s dyn Fn(&str, &str)) {
+        self.prefetch = Some(start);
     }
 
     /// Ask the remotes `urls` for their refs in parallel, and keep the
@@ -389,6 +400,9 @@ impl Source for RealSource<'_, '_, '_> {
                         ),
                     ));
                 };
+                if let Some(start) = self.prefetch {
+                    start(url, commit);
+                }
                 match lang {
                     ConfigLang::Toml => self.toml_requires(path, &text),
                     ConfigLang::Lean => {
