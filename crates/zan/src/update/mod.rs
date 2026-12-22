@@ -1011,6 +1011,66 @@ fn url_map() -> Result<BTreeMap<Name, String>, Error> {
         .collect()
 }
 
+/// Clone each Git package of the manifest in `ws` that is not on disk, at
+/// the commit of the manifest. Lake does this when it loads a workspace,
+/// for example in `lake env` after a fresh `git clone`. zan does it with
+/// its Git store, so it needs no toolchain and no Lake. A clone that is on
+/// disk stays as it is, and zan writes no manifest. Gives the number of
+/// clones that zan made.
+pub(crate) fn clone_missing(ws: &Path, store: &Store, out: &Output) -> Result<usize, Diagnostic> {
+    let _lock = lock_workspace(ws, out)?;
+    recover(ws, out)?;
+    let path = ws.join(zan_manifest::DEFAULT_MANIFEST_FILE);
+    let bytes = std::fs::read(&path).map_err(commit::io_error("read", &path))?;
+    let manifest =
+        zan_manifest::parse(&bytes).map_err(|e| e.to_diagnostic(&path.display().to_string()))?;
+    let packages_dir = zan_resolver::path::normalize(
+        manifest
+            .packages_dir
+            .as_deref()
+            .unwrap_or(DEFAULT_PACKAGES_DIR),
+    );
+    for warning in steps::tidy(ws, &packages_dir)? {
+        out.warn_diagnostic(&warning);
+    }
+    let known = known_revs(Some(&bytes), &packages_dir);
+    // The entries that are not inherited come from the `require`s of the
+    // root, so their URLs are the URLs that the user wrote.
+    let user_urls: BTreeSet<String> = manifest
+        .packages
+        .iter()
+        .filter(|entry| !entry.inherited)
+        .filter_map(|entry| match &entry.source {
+            zan_manifest::Source::Git { url, .. } => Some(url.clone()),
+            zan_manifest::Source::Path { .. } => None,
+        })
+        .collect();
+    let mut git = LazyGit::new(store);
+    let mut runner = Runner::new(ws, &packages_dir, &mut git, &user_urls, &known);
+    let mut made = 0;
+    let result = manifest.packages.iter().try_for_each(|entry| {
+        let zan_manifest::Source::Git { url, rev, .. } = &entry.source else {
+            return Ok(());
+        };
+        let dir = zan_resolver::path::join(&packages_dir, &entry.name.to_string_unescaped());
+        if std::fs::symlink_metadata(native(ws, &dir)).is_ok() {
+            return Ok(());
+        }
+        runner.run(&Step::Checkout {
+            dir,
+            url: url.clone(),
+            commit: rev.clone(),
+        })?;
+        made += 1;
+        Ok::<(), Error>(())
+    });
+    for warning in &runner.warnings {
+        out.warn_diagnostic(warning);
+    }
+    result?;
+    Ok(made)
+}
+
 /// Run the steps of a round.
 pub(crate) fn run_steps(
     disk: &Disk<'_>,

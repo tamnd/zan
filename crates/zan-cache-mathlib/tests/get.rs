@@ -6,15 +6,19 @@
 mod common;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::server::{Reply, Server};
 use zan_cache_mathlib::hash::{content_hash, file_hash, ltar_name, path_hash, root_hash};
 use zan_cache_mathlib::location::{CANONICAL_REPO, Settings};
-use zan_cache_mathlib::{Context, Error, Event, Options, Project, Summary, archives, fresh, get};
+use zan_cache_mathlib::{
+    Context, Error, Event, Leantar, Options, Project, Summary, archives, fresh, get,
+};
 use zan_errors::Code;
 use zan_http::{Client, Config};
 use zan_imports::Name;
@@ -196,6 +200,16 @@ impl Fixture {
         options: &Options,
         config: Config,
     ) -> (Result<Summary, Error>, Vec<Event>) {
+        self.run_with(server, options, config, Leantar::at(self.leantar.clone()))
+    }
+
+    fn run_with(
+        &self,
+        server: &Server,
+        options: &Options,
+        config: Config,
+        leantar: Leantar<'_>,
+    ) -> (Result<Summary, Error>, Vec<Event>) {
         let base = server.url("");
         let (settings, _) =
             Settings::from_lookup(|name| (name == "MATHLIB_CACHE_BASE_URL").then(|| base.clone()))
@@ -205,7 +219,7 @@ impl Fixture {
             client: &client,
             cache_dir: self.cache.clone(),
             staging: None,
-            leantar: self.leantar.clone(),
+            leantar,
             settings,
         };
         let project = Project::open(&self.root).unwrap();
@@ -325,6 +339,164 @@ fn downloads_and_unpacks_then_uses_the_cache() {
     let (result, _) = fx.run(&server, &forced, config());
     assert_eq!(result.unwrap().unpacked, 3);
     assert!(fx.log().contains("args: -f -x"), "{}", fx.log());
+}
+
+#[test]
+fn a_leantar_that_comes_later_is_asked_for_once() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let all: Vec<u64> = hashes.values().copied().collect();
+    let server = server(&all);
+    let asked = AtomicUsize::new(0);
+    let later = Leantar::later(
+        || {
+            asked.fetch_add(1, Ordering::Relaxed);
+            Some(fx.leantar.clone())
+        },
+        || false,
+    );
+    assert_eq!(later.known(), None);
+    // The sources of the fixture are too young for the record without a
+    // pause.
+    settle();
+    let (result, events) = fx.run_with(&server, &options(), config(), later);
+    assert_eq!(result.unwrap().unpacked, 3);
+    assert_eq!(asked.load(Ordering::Relaxed), 1);
+    assert_eq!(waits(&events), 1, "{events:?}");
+    assert!(fx.log().contains("args: -x"), "{}", fx.log());
+    // The record has the path that came later.
+    assert!(fx.fresh(&options()).is_some());
+}
+
+/// How many times `get` said that it waits for the toolchain. Each wait
+/// must also say that it is over.
+fn waits(events: &[Event]) -> usize {
+    let mut waiting = false;
+    let mut count = 0;
+    for event in events {
+        match event {
+            Event::WaitingForToolchain => {
+                assert!(!waiting, "{events:?}");
+                waiting = true;
+                count += 1;
+            }
+            Event::ToolchainDone => {
+                assert!(waiting, "{events:?}");
+                waiting = false;
+            }
+            _ => {}
+        }
+    }
+    assert!(!waiting, "{events:?}");
+    count
+}
+
+// All files are up to date, so nothing is to unpack, but the record needs
+// the path of `leantar`. The wait for it shows in the events.
+#[test]
+fn the_record_reports_the_wait_for_the_toolchain() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let all: Vec<u64> = hashes.values().copied().collect();
+    let server = server(&all);
+    let (result, _) = fx.run(&server, &options(), config());
+    result.unwrap();
+    fx.write_traces(&hashes);
+    settle();
+
+    let later = Leantar::later(|| Some(fx.leantar.clone()), || false);
+    let (result, events) = fx.run_with(&server, &options(), config(), later);
+    let summary = result.unwrap();
+    assert_eq!((summary.up_to_date, summary.unpacked), (3, 0));
+    assert_eq!(waits(&events), 1, "{events:?}");
+    assert!(fx.fresh(&options()).is_some());
+}
+
+#[test]
+fn a_failed_install_stops_the_downloads_and_keeps_the_files() {
+    let fx = Fixture::new();
+    // Mathlib gets 300 more modules, and the server answers each file
+    // after 100 ms. The install fails when the first file is asked for.
+    let count = 300;
+    let mut imports = String::from("import Mathlib.A\n");
+    for i in 0..count {
+        write(
+            &fx.mathlib().join(format!("Mathlib/M{i}.lean")),
+            &format!("def m{i} := {i}\n"),
+        );
+        writeln!(imports, "import Mathlib.M{i}").unwrap();
+    }
+    write(&fx.mathlib().join("Mathlib.lean"), &imports);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let asked = Arc::clone(&asked);
+        Server::start(move |_, _| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            Reply::ok(&ltar(0))
+        })
+    };
+    let failed = || asked.load(Ordering::SeqCst) > 0;
+    let config = Config {
+        per_host: 4,
+        ..config()
+    };
+    let (result, _) = fx.run_with(&server, &options(), config, Leantar::later(|| None, failed));
+    assert!(matches!(result, Err(Error::NoToolchain)), "{result:?}");
+    let requests = server.requests();
+    assert!(
+        requests.len() < 50,
+        "{} of {} files",
+        requests.len(),
+        count + 3
+    );
+    // The files that were on the way when the install failed stay for the
+    // next `get`.
+    for request in &requests {
+        let name = request.path.rsplit('/').next().unwrap();
+        assert!(fx.cache.join(name).is_file(), "{name}");
+    }
+    assert_eq!(fx.log(), "");
+}
+
+#[test]
+fn without_a_toolchain_nothing_downloads() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let all: Vec<u64> = hashes.values().copied().collect();
+    let server = server(&all);
+    let (result, _) = fx.run_with(
+        &server,
+        &options(),
+        config(),
+        Leantar::later(|| None, || true),
+    );
+    assert!(matches!(result, Err(Error::NoToolchain)), "{result:?}");
+    assert!(server.requests().is_empty());
+    assert_eq!(fx.log(), "");
+}
+
+#[test]
+fn without_a_toolchain_a_get_with_nothing_to_unpack_works() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let all: Vec<u64> = hashes.values().copied().collect();
+    let server = server(&all);
+    let (result, _) = fx.run(&server, &options(), config());
+    result.unwrap();
+    fx.write_traces(&hashes);
+    settle();
+
+    let (result, _) = fx.run_with(
+        &server,
+        &options(),
+        config(),
+        Leantar::later(|| None, || true),
+    );
+    let summary = result.unwrap();
+    assert_eq!((summary.up_to_date, summary.unpacked), (3, 0));
+    // The key of the record needs the path of `leantar`, so there is none.
+    assert!(fx.fresh(&options()).is_none());
 }
 
 #[test]

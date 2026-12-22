@@ -106,6 +106,9 @@ pub enum Error {
     },
     /// The toolchain has no `leantar`.
     NoLeantar(PathBuf),
+    /// There is no toolchain, so there is no `leantar`. The caller of
+    /// [`crate::Leantar::later`] knows why.
+    NoToolchain,
     /// `leantar` failed.
     Leantar {
         /// The exit status, as text.
@@ -156,7 +159,7 @@ impl Error {
             Error::Download { first, .. } => first.code(),
             Error::Http(e) => e.code(),
             Error::NotLtar { .. } => Code::VerifyFailed,
-            Error::NoLeantar(_) => Code::ArtifactMissing,
+            Error::NoLeantar(_) | Error::NoToolchain => Code::ArtifactMissing,
             Error::Leantar { .. } => Code::ToolOutput,
             Error::Io { source, .. } => match source.kind() {
                 io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
@@ -301,6 +304,7 @@ impl fmt::Display for Error {
             Error::NoLeantar(path) => {
                 write!(f, "the toolchain has no `leantar` at `{}`", path.display())
             }
+            Error::NoToolchain => write!(f, "there is no toolchain to unpack the files with"),
             Error::Leantar { status, files } => {
                 write!(
                     f,
