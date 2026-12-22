@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### For zan developers
+
+- `installer/release-check.sh` and `installer/release-check.ps1` check a published release as a new user gets it. They take each install command from the install page of the docs: `curl | sh`, the link with a version, `zan self update`, the Docker image, Homebrew, `irm | iex` and Scoop. Each way installs zan in a new home and then runs `zan --version`, `zan new demo`, `lake build` and `lake exe demo` in a new terminal. The workflow `release-check.yml` runs the Windows ways on `windows-latest`, and the image and `curl | sh` on `ubuntu-24.04-arm`.
+
 ## 0.0.4 - 2026-12-22
 
 This release fixes `zan self update` from 0.0.3, keeps the store safe when a prune runs during an install, fixes uninstall and prune on Windows when a file is in use, and makes `lake exe cache get` fast when there is nothing to download. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
