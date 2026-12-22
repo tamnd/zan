@@ -28,11 +28,14 @@ Or use a package manager:
 brew install tamnd/tap/zan               # macOS and Linux
 scoop bucket add tamnd https://github.com/tamnd/scoop-bucket
 scoop install tamnd/zan                  # Windows
-cargo install zan --locked && zan self install
+cargo install zan --locked               # any system with Rust
+zan self install                         # after cargo: adds lean and lake
 docker run --rm -it ghcr.io/tamnd/zan    # a container with zan ready
 ```
 
 `zan self install` adds the `lean` and `lake` commands. The other ways do it for you.
+
+To remove zan, run `zan self uninstall --purge`. It also removes the toolchains, the cache and the settings. If a package manager installed zan, zan keeps the binary and gives the command that removes it, for example `cargo uninstall zan`.
 
 ## Start a project
 

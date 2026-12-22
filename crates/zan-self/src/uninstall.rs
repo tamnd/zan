@@ -5,6 +5,15 @@
 //! profiles. With `--purge` it also removes the store, the settings and
 //! `$ZAN_HOME`. It never removes a file in the home of elan.
 //!
+//! A zan that another program installed (`cargo install`, Homebrew, Scoop
+//! or a downloaded binary) has no receipt. That program owns the binary, so
+//! zan keeps it. zan removes only what it made: the proxies that
+//! `zan self install` made next to the binary and, with `--purge`, the
+//! store, the settings and `$ZAN_HOME`.
+//!
+//! [`plan_uninstall`] does each check that can fail, so [`uninstall`]
+//! starts to remove files only when the plan is complete.
+//!
 //! The installer can make files and directories that hold only zan: a
 //! `~/.profile` with only the PATH line, the install directory and the
 //! `conf.d` directory of fish. zan removes a profile that is empty after it
@@ -17,22 +26,27 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::proxies::find_proxies;
 use crate::replace::is_zan_file;
-use crate::{Error, LOCK, PathEdit, Receipt, load_receipt, lock};
+use crate::{DEFAULT_PROXIES, Error, LOCK, Manager, PathEdit, Receipt, load_receipt, lock};
 
 /// What `zan self uninstall` will remove. Make it with [`plan_uninstall`],
 /// show it to the user, then give it to [`uninstall`].
 #[derive(Debug, Clone)]
 pub struct Plan {
-    /// The receipt of the installation.
-    pub receipt: Receipt,
+    /// The receipt of the installation. `None` if another program installed
+    /// zan. zan then keeps the binary.
+    pub receipt: Option<Receipt>,
+    /// The program that installed zan, if there is no receipt and zan can
+    /// tell the program.
+    pub manager: Option<Manager>,
     /// The path of the receipt.
     pub receipt_path: PathBuf,
     /// The data directory of zan.
     pub home: PathBuf,
     /// The binary.
     pub binary: PathBuf,
-    /// The proxies that are links to the binary. zan removes them.
+    /// The proxies that are links to zan. zan removes them.
     pub proxies: Vec<PathBuf>,
     /// The files with proxy names that are not links to zan. zan keeps them.
     pub kept: Vec<PathBuf>,
@@ -86,31 +100,53 @@ fn user_home(lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// no purge. zan refuses a directory that is the root, the home directory or
 /// a directory that holds or is in the home of elan. `lookup` reads an
 /// environment variable, for example `std::env::var_os`.
+///
+/// If there is no receipt, another program installed zan. The plan then
+/// keeps the binary and lists the proxies that are files of zan, unless the
+/// package of that program makes the proxies.
+///
+/// zan checks that it can write in each directory where it removes a file,
+/// so that the removal does not stop half done.
 pub fn plan_uninstall(
     home: &Path,
     exe: &Path,
     purge: &[PathBuf],
     lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Plan, Error> {
-    let (receipt, receipt_path) = load_receipt(home, exe, true)?;
+    let (receipt, receipt_path, manager) = match load_receipt(home, exe, true) {
+        Ok((receipt, path)) => (Some(receipt), path, None),
+        Err(Error::NoReceipt { path, manager, .. }) => (None, path, manager),
+        Err(e) => return Err(e),
+    };
     let elan = elan_home(&lookup);
     let elan = elan.as_deref();
+    let binary = receipt
+        .as_ref()
+        .map_or_else(|| exe.to_owned(), Receipt::binary_path);
+    let install_dir = binary.parent().unwrap_or(Path::new(".")).to_owned();
     if let Some(elan) = elan
-        && is_inside(&receipt.install_dir, elan)
+        && is_inside(&install_dir, elan)
     {
-        return Err(Error::ElanDir(receipt.install_dir.clone()));
+        return Err(Error::ElanDir(install_dir));
     }
-    let binary = receipt.binary_path();
-    let old = fs::read(&binary).map_err(Error::io("read", &binary))?;
     let mut proxies = Vec::new();
     let mut kept = Vec::new();
-    for name in &receipt.proxies {
-        let path = receipt.proxy_path(name);
-        if is_zan_file(&path, &binary, &old) {
-            proxies.push(path);
-        } else if fs::symlink_metadata(&path).is_ok() {
-            kept.push(path);
+    match &receipt {
+        Some(receipt) => {
+            let old = fs::read(&binary).map_err(Error::io("read", &binary))?;
+            for name in &receipt.proxies {
+                let path = receipt.proxy_path(name);
+                if is_zan_file(&path, &binary, &old) {
+                    proxies.push(path);
+                } else if fs::symlink_metadata(&path).is_ok() {
+                    kept.push(path);
+                }
+            }
         }
+        // The package of Homebrew, Scoop or WinGet makes the proxies, and
+        // the package manager removes them.
+        None if manager.is_some_and(Manager::owns_bin_dir) => {}
+        None => proxies = find_proxies(exe, &DEFAULT_PROXIES),
     }
 
     let user = user_home(&lookup);
@@ -120,7 +156,7 @@ pub fn plan_uninstall(
         let refused = !dir.is_absolute()
             || dir.parent().is_none()
             || user.as_deref() == Some(dir.as_path())
-            || is_inside(&receipt.install_dir, dir);
+            || is_inside(&install_dir, dir);
         if refused {
             return Err(Error::UnsafePurge(dir.clone()));
         }
@@ -141,15 +177,70 @@ pub fn plan_uninstall(
             .any(|other| other != d && d.starts_with(other) && other.exists())
     });
 
-    Ok(Plan {
+    let plan = Plan {
         home: home.to_owned(),
         binary,
         proxies,
         kept,
         purge: dirs,
         receipt,
+        manager,
         receipt_path,
-    })
+    };
+    check_writable(&plan)?;
+    Ok(plan)
+}
+
+/// Check that zan can write in each directory where [`uninstall`] removes
+/// or changes a file. A shell profile can be a link, so zan checks the
+/// directory of the file that the link names.
+fn check_writable(plan: &Plan) -> Result<(), Error> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut add = |dir: Option<&Path>| {
+        if let Some(dir) = dir
+            && !dirs.iter().any(|d| d == dir)
+        {
+            dirs.push(dir.to_owned());
+        }
+    };
+    for path in &plan.proxies {
+        add(path.parent());
+    }
+    if let Some(receipt) = &plan.receipt {
+        add(plan.binary.parent());
+        add(plan.receipt_path.parent());
+        for edit in &receipt.path_edits {
+            if let PathEdit::Line { file, .. } | PathEdit::File(file) = edit
+                && let Ok(target) = fs::canonicalize(file)
+            {
+                add(target.parent());
+            }
+        }
+    }
+    for (dir, _) in &plan.purge {
+        add(dir.parent());
+        add(Some(dir));
+    }
+    dirs.iter().try_for_each(|dir| writable(dir))
+}
+
+/// Tell if this process can make and remove files in `dir`. A directory
+/// that does not exist has nothing to remove. On Windows the permissions of
+/// a directory do not stop a removal in the same way, so zan does not check.
+#[cfg(unix)]
+fn writable(dir: &Path) -> Result<(), Error> {
+    use rustix::fs::{Access, access};
+    match access(dir, Access::WRITE_OK | Access::EXEC_OK) {
+        Ok(()) => Ok(()),
+        Err(e) if e == rustix::io::Errno::NOENT => Ok(()),
+        Err(e) => Err(Error::io("write in", dir)(io::Error::from(e))),
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn writable(_dir: &Path) -> Result<(), Error> {
+    Ok(())
 }
 
 /// Remove what `plan` lists.
@@ -157,49 +248,31 @@ pub fn plan_uninstall(
 /// zan removes the profile lines first and the binary near the end, so that
 /// a failure leaves a zan that can run `zan self uninstall` again.
 pub fn uninstall(plan: &Plan) -> Result<Removed, Error> {
-    let guard = lock(&plan.home)?;
+    // A zan with no receipt can have no `$ZAN_HOME`. zan does not make the
+    // directory only to hold the lock.
+    let guard = if plan.receipt.is_some() || plan.home.is_dir() {
+        Some(lock(&plan.home)?)
+    } else {
+        None
+    };
     let mut removed = Removed::default();
-    for edit in &plan.receipt.path_edits {
-        match edit {
-            PathEdit::Line {
-                file,
-                line,
-                created,
-            } => {
-                if remove_line(file, line, *created)? {
-                    removed.path_edits.push(file.clone());
-                }
-            }
-            PathEdit::File(file) => match fs::remove_file(file) {
-                Ok(()) => {
-                    removed.path_edits.push(file.clone());
-                    // The `conf.d` directory of fish, if the installer made it.
-                    if let Some(parent) = file.parent() {
-                        let _ = fs::remove_dir(parent);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io("remove", file)(e)),
-            },
-            PathEdit::WindowsUserPath(dir) => match remove_user_path(dir) {
-                Ok(true) => removed.path_edits.push(dir.clone()),
-                Ok(false) => {}
-                Err(message) => removed.warnings.push(format!(
-                    "cannot remove `{}` from the user Path: {message}",
-                    dir.display()
-                )),
-            },
+    if let Some(receipt) = &plan.receipt {
+        for edit in &receipt.path_edits {
+            remove_edit(edit, &mut removed)?;
         }
     }
-    for path in plan.proxies.iter().chain([&plan.binary]) {
+    let binary = plan.receipt.as_ref().map(|_| &plan.binary);
+    for path in plan.proxies.iter().chain(binary) {
         if remove_file(path)? {
             removed.files.push(path.clone());
         }
     }
-    // The installer makes the install directory. `remove_dir` keeps it if it
-    // holds other files.
-    let _ = fs::remove_dir(&plan.receipt.install_dir);
-    remove_file(&plan.receipt_path)?;
+    if let Some(receipt) = &plan.receipt {
+        // The installer makes the install directory. `remove_dir` keeps it
+        // if it holds other files.
+        let _ = fs::remove_dir(&receipt.install_dir);
+        remove_file(&plan.receipt_path)?;
+    }
     drop(guard);
     let _ = fs::remove_file(plan.home.join(LOCK));
     for (dir, _) in &plan.purge {
@@ -210,6 +283,42 @@ pub fn uninstall(plan: &Plan) -> Result<Removed, Error> {
     // put more files in it. Remove it only if it is empty now.
     let _ = fs::remove_dir(&plan.home);
     Ok(removed)
+}
+
+/// Undo one change that the installer made to the shell profiles or to the
+/// user `Path`.
+fn remove_edit(edit: &PathEdit, removed: &mut Removed) -> Result<(), Error> {
+    match edit {
+        PathEdit::Line {
+            file,
+            line,
+            created,
+        } => {
+            if remove_line(file, line, *created)? {
+                removed.path_edits.push(file.clone());
+            }
+        }
+        PathEdit::File(file) => match fs::remove_file(file) {
+            Ok(()) => {
+                removed.path_edits.push(file.clone());
+                // The `conf.d` directory of fish, if the installer made it.
+                if let Some(parent) = file.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io("remove", file)(e)),
+        },
+        PathEdit::WindowsUserPath(dir) => match remove_user_path(dir) {
+            Ok(true) => removed.path_edits.push(dir.clone()),
+            Ok(false) => {}
+            Err(message) => removed.warnings.push(format!(
+                "cannot remove `{}` from the user Path: {message}",
+                dir.display()
+            )),
+        },
+    }
+    Ok(())
 }
 
 /// Remove a file. Gives `false` if it did not exist.
