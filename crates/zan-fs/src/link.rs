@@ -214,8 +214,10 @@ pub fn clone_or_copy(src: &Path, dst: &Path) -> Result<LinkMode> {
     }
 }
 
-/// How many times [`hard_link`] tries again.
-const LINK_RETRIES: u32 = 20;
+/// How many times [`hard_link`] tries again. A try takes microseconds, and
+/// a process that replaces the file without a pause can win many times in a
+/// row: with 20, a test with such a process failed on a CI runner.
+const LINK_RETRIES: u32 = 1000;
 
 /// Makes `dst` a hard link to `src`. `dst` must not exist.
 ///
