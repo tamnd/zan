@@ -19,6 +19,9 @@ zan-fetch.workspace = true
 zan-fs.workspace = true
 zan-http.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

@@ -4,11 +4,11 @@ mod common;
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::Install;
 use zan_errors::Code;
-use zan_self::{Error, PathEdit, plan_uninstall, uninstall};
+use zan_self::{Error, Manager, PathEdit, plan_uninstall, uninstall};
 
 fn env(pairs: Vec<(&'static str, PathBuf)>) -> impl Fn(&str) -> Option<OsString> {
     move |name| {
@@ -227,11 +227,111 @@ fn refuses_an_install_in_elan_home() {
     assert!(matches!(err, Error::ElanDir(_)), "{err}");
 }
 
+/// A zan with no receipt in `dir`, as a package manager installs it, with
+/// the hard links `lean` and `lake` that `zan self install` makes and a
+/// `leanc` that is not zan. Gives the binary and the purge directories.
+fn managed(root: &Path, dir: &str) -> (PathBuf, Vec<PathBuf>) {
+    let bin = root.join(dir);
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("zan");
+    fs::write(&exe, common::fake_zan("0.1.0")).unwrap();
+    fs::hard_link(&exe, bin.join("lean")).unwrap();
+    fs::hard_link(&exe, bin.join("lake")).unwrap();
+    fs::write(bin.join("leanc"), "not zan").unwrap();
+    let purge = vec![
+        root.join(".cache/zan"),
+        root.join(".config/zan"),
+        root.join("share/zan"),
+    ];
+    fs::create_dir_all(root.join(".cache/zan/toolchains")).unwrap();
+    fs::write(root.join(".cache/zan/toolchains/lean"), [0; 100]).unwrap();
+    fs::create_dir_all(root.join(".config/zan")).unwrap();
+    (exe, purge)
+}
+
+fn home_lookup(root: &Path) -> impl Fn(&str) -> Option<OsString> {
+    env(vec![
+        ("HOME", root.to_owned()),
+        ("USERPROFILE", root.to_owned()),
+    ])
+}
+
 #[test]
-fn no_receipt_names_the_package_manager() {
+fn cargo_install_keeps_the_binary_and_removes_what_zan_made() {
     let tmp = tempfile::tempdir().unwrap();
-    let exe = tmp.path().join("Cellar/zan/0.1.0/bin/zan");
-    let err = plan_uninstall(tmp.path(), &exe, &[], |_| None).unwrap_err();
-    let diagnostic = err.to_diagnostic();
-    assert_eq!(diagnostic.hints(), ["Run `brew uninstall zan`"]);
+    let root = tmp.path();
+    let (exe, purge) = managed(root, ".cargo/bin");
+    let home = root.join("share/zan");
+    let plan = plan_uninstall(&home, &exe, &purge, home_lookup(root)).unwrap();
+    assert!(plan.receipt.is_none());
+    assert_eq!(plan.manager, Some(Manager::Cargo));
+    let bin = exe.parent().unwrap();
+    assert_eq!(plan.proxies, [bin.join("lean"), bin.join("lake")]);
+    assert_eq!(plan.purge.len(), 2, "{:?}", plan.purge);
+    let removed = uninstall(&plan).unwrap();
+    assert_eq!(removed.files, [bin.join("lean"), bin.join("lake")]);
+    assert_eq!(removed.purged.len(), 2);
+    assert!(exe.exists());
+    assert_eq!(fs::read_to_string(bin.join("leanc")).unwrap(), "not zan");
+    for dir in &purge {
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+}
+
+#[test]
+fn homebrew_keeps_the_proxies_of_its_package() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (exe, _) = managed(root, "Cellar/zan/0.1.0/bin");
+    let home = root.join("share/zan");
+    let plan = plan_uninstall(&home, &exe, &[], home_lookup(root)).unwrap();
+    assert_eq!(plan.manager, Some(Manager::Homebrew));
+    assert_eq!(plan.proxies, Vec::<PathBuf>::new());
+    let removed = uninstall(&plan).unwrap();
+    assert_eq!(removed.files, Vec::<PathBuf>::new());
+    let bin = exe.parent().unwrap();
+    assert!(exe.exists() && bin.join("lean").exists() && bin.join("lake").exists());
+    assert!(root.join(".cache/zan/toolchains/lean").exists());
+    // zan does not make `$ZAN_HOME` or its parents for the lock.
+    assert!(!root.join("share").exists());
+}
+
+#[test]
+fn no_receipt_still_refuses_unsafe_purges() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (exe, _) = managed(root, ".cargo/bin");
+    let home = root.join("share/zan");
+    for dir in [root.to_owned(), root.join(".cargo")] {
+        let err = plan_uninstall(&home, &exe, &[dir], home_lookup(root)).unwrap_err();
+        assert!(matches!(err, Error::UnsafePurge(_)), "{err}");
+    }
+    let err = plan_uninstall(&home, &exe, &[root.join(".elan")], home_lookup(root)).unwrap_err();
+    assert!(matches!(err, Error::ElanDir(_)), "{err}");
+}
+
+/// A directory that zan cannot write in stops the plan, before zan removes
+/// a file.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_zan_cannot_write_stops_the_plan() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (exe, purge) = managed(root, ".cargo/bin");
+    let home = root.join("share/zan");
+    let bin = exe.parent().unwrap();
+    fs::set_permissions(bin, fs::Permissions::from_mode(0o555)).unwrap();
+    // The root user can write in each directory.
+    let probe = bin.join("probe");
+    let root_user = fs::write(&probe, "").is_ok();
+    let result = plan_uninstall(&home, &exe, &purge, home_lookup(root));
+    fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+    if root_user {
+        return;
+    }
+    let err = result.unwrap_err();
+    assert!(matches!(err, Error::Io { .. }), "{err}");
+    assert!(bin.join("lean").exists());
+    assert!(root.join(".cache/zan/toolchains/lean").exists());
 }

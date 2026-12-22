@@ -115,7 +115,7 @@ pub(crate) fn update(
 
 /// `zan self uninstall`.
 pub(crate) fn uninstall(purge: bool, yes: bool, global: &GlobalArgs, out: &Output) -> ExitCode {
-    let plan = match plan(purge, global, out) {
+    let plan = match plan(purge, global) {
         Ok(plan) => plan,
         Err(diagnostic) => return out.finish(Err(diagnostic)),
     };
@@ -149,9 +149,34 @@ pub(crate) fn uninstall(purge: bool, yes: bool, global: &GlobalArgs, out: &Outpu
     for warning in &removed.warnings {
         warn(out, warning);
     }
+    report(&plan, &removed, out);
+    Exit::Success.into()
+}
+
+/// Tell what `zan self uninstall` removed, and what the user does next.
+fn report(plan: &zan_self::Plan, removed: &zan_self::Removed, out: &Output) {
+    let proxies = removed.files.iter().filter(|f| **f != plan.binary).count();
+    let proxies = format::count(
+        u64::try_from(proxies).unwrap_or(u64::MAX),
+        "proxy",
+        "proxies",
+    );
+    // The command that removes the binary, if another program owns it.
+    let next = match (&plan.receipt, plan.manager) {
+        (Some(_), _) => None,
+        (None, Some(manager)) => Some(format!("Now run `{}`", manager.uninstall_command())),
+        (None, None) => Some(format!("Now remove `{}`", show(&plan.binary))),
+    };
     out.event(
         &Event::new("self.uninstall", out.elapsed_ms())
-            .field("version", plan.receipt.version.as_str())
+            .field(
+                "version",
+                plan.receipt
+                    .as_ref()
+                    .map_or(crate::VERSION, |r| r.version.as_str()),
+            )
+            .field("manager", plan.manager.map(|m| m.name().replace('`', "")))
+            .field("binary_removed", plan.receipt.is_some())
             .field("files", removed.files.len())
             .field("path_edits", removed.path_edits.len())
             .field(
@@ -162,19 +187,21 @@ pub(crate) fn uninstall(purge: bool, yes: bool, global: &GlobalArgs, out: &Outpu
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect::<Vec<_>>(),
             )
-            .field("bytes", plan.purge_bytes()),
+            .field("bytes", plan.purge_bytes())
+            .field("next", next.as_deref()),
     );
-    out.summary(&format!(
-        "Removed zan {} and {} from {}",
-        plan.receipt.version,
-        format::count(
-            u64::try_from(removed.files.iter().filter(|f| **f != plan.binary).count())
-                .unwrap_or(u64::MAX),
-            "proxy",
-            "proxies"
-        ),
-        show(&plan.receipt.install_dir)
-    ));
+    match &plan.receipt {
+        Some(receipt) => out.summary(&format!(
+            "Removed zan {} and {proxies} from {}",
+            receipt.version,
+            show(&receipt.install_dir)
+        )),
+        None if !removed.files.is_empty() => out.summary(&format!(
+            "Removed {proxies} from {}",
+            show(plan.binary.parent().unwrap_or(&plan.binary))
+        )),
+        None => {}
+    }
     if !removed.path_edits.is_empty() {
         out.summary(&format!(
             "Removed the PATH changes from {}. A new shell has the new PATH",
@@ -196,10 +223,12 @@ pub(crate) fn uninstall(purge: bool, yes: bool, global: &GlobalArgs, out: &Outpu
             )
         ));
     }
-    Exit::Success.into()
+    if let Some(next) = next {
+        out.summary(&next);
+    }
 }
 
-fn plan(purge: bool, global: &GlobalArgs, out: &Output) -> Result<zan_self::Plan, Diagnostic> {
+fn plan(purge: bool, global: &GlobalArgs) -> Result<zan_self::Plan, Diagnostic> {
     let home = zan_self::zan_home(env).map_err(|e| e.to_diagnostic())?;
     let exe = current_exe()?;
     let dirs = if purge {
@@ -209,44 +238,7 @@ fn plan(purge: bool, global: &GlobalArgs, out: &Output) -> Result<zan_self::Plan
     } else {
         Vec::new()
     };
-    zan_self::plan_uninstall(&home, &exe, &dirs, env).map_err(|e| {
-        if let zan_self::Error::NoReceipt { manager, .. } = &e
-            && manager.is_none_or(|m| !m.owns_bin_dir())
-        {
-            remove_proxies(&exe, out);
-        }
-        e.to_diagnostic()
-    })
-}
-
-/// Remove the proxies that `zan self install` made next to a zan without a
-/// receipt. The tool that installed zan removes only the binary, and the
-/// hard links would still run the old zan.
-fn remove_proxies(exe: &Path, out: &Output) {
-    match zan_self::remove_proxies(exe, &DEFAULT_PROXIES, env) {
-        Ok(removed) if removed.is_empty() => {}
-        Ok(removed) => {
-            out.event(
-                &Event::new("self.uninstall.proxies", out.elapsed_ms()).field(
-                    "removed",
-                    removed
-                        .iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect::<Vec<_>>(),
-                ),
-            );
-            out.summary(&format!(
-                "Removed {} from {}",
-                format::count(
-                    u64::try_from(removed.len()).unwrap_or(u64::MAX),
-                    "proxy",
-                    "proxies"
-                ),
-                show(exe.parent().unwrap_or(exe))
-            ));
-        }
-        Err(e) => warn(out, &format!("zan did not remove the proxies: {e}")),
-    }
+    zan_self::plan_uninstall(&home, &exe, &dirs, env).map_err(|e| e.to_diagnostic())
 }
 
 /// `zan self install`: make the proxies next to the running zan.

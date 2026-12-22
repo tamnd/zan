@@ -739,7 +739,8 @@ pub enum SelfCommand {
         as_elan: bool,
     },
     /// Remove zan, its proxies and the lines that the installer added to
-    /// shell profiles.
+    /// shell profiles. If a package manager installed zan, zan keeps the
+    /// binary and names the command that removes it.
     Uninstall {
         /// Also remove the store, the settings and the data directory of zan.
         #[arg(long)]
