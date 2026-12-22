@@ -1,4 +1,4 @@
-//! `zan self update` and `zan self uninstall`.
+//! `zan self update`, `zan self install` and `zan self uninstall`.
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -9,7 +9,7 @@ use zan_cli::args::GlobalArgs;
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_output::path::display_path;
 use zan_output::{Event, Mode, Style, format};
-use zan_self::{Receipt, Source, UpdateOptions, Version};
+use zan_self::{DEFAULT_PROXIES, Linked, Manager, Receipt, Source, UpdateOptions, Version};
 
 use crate::Output;
 
@@ -115,7 +115,7 @@ pub(crate) fn update(
 
 /// `zan self uninstall`.
 pub(crate) fn uninstall(purge: bool, yes: bool, global: &GlobalArgs, out: &Output) -> ExitCode {
-    let plan = match plan(purge, global) {
+    let plan = match plan(purge, global, out) {
         Ok(plan) => plan,
         Err(diagnostic) => return out.finish(Err(diagnostic)),
     };
@@ -199,7 +199,7 @@ pub(crate) fn uninstall(purge: bool, yes: bool, global: &GlobalArgs, out: &Outpu
     Exit::Success.into()
 }
 
-fn plan(purge: bool, global: &GlobalArgs) -> Result<zan_self::Plan, Diagnostic> {
+fn plan(purge: bool, global: &GlobalArgs, out: &Output) -> Result<zan_self::Plan, Diagnostic> {
     let home = zan_self::zan_home(env).map_err(|e| e.to_diagnostic())?;
     let exe = current_exe()?;
     let dirs = if purge {
@@ -209,7 +209,290 @@ fn plan(purge: bool, global: &GlobalArgs) -> Result<zan_self::Plan, Diagnostic> 
     } else {
         Vec::new()
     };
-    zan_self::plan_uninstall(&home, &exe, &dirs, env).map_err(|e| e.to_diagnostic())
+    zan_self::plan_uninstall(&home, &exe, &dirs, env).map_err(|e| {
+        if let zan_self::Error::NoReceipt { manager, .. } = &e
+            && manager.is_none_or(|m| !m.owns_bin_dir())
+        {
+            remove_proxies(&exe, out);
+        }
+        e.to_diagnostic()
+    })
+}
+
+/// Remove the proxies that `zan self install` made next to a zan without a
+/// receipt. The tool that installed zan removes only the binary, and the
+/// hard links would still run the old zan.
+fn remove_proxies(exe: &Path, out: &Output) {
+    match zan_self::remove_proxies(exe, &DEFAULT_PROXIES, env) {
+        Ok(removed) if removed.is_empty() => {}
+        Ok(removed) => {
+            out.event(
+                &Event::new("self.uninstall.proxies", out.elapsed_ms()).field(
+                    "removed",
+                    removed
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>(),
+                ),
+            );
+            out.summary(&format!(
+                "Removed {} from {}",
+                format::count(
+                    u64::try_from(removed.len()).unwrap_or(u64::MAX),
+                    "proxy",
+                    "proxies"
+                ),
+                show(exe.parent().unwrap_or(exe))
+            ));
+        }
+        Err(e) => warn(out, &format!("zan did not remove the proxies: {e}")),
+    }
+}
+
+/// `zan self install`: make the proxies next to the running zan.
+///
+/// `--as-elan` is not available yet.
+pub(crate) fn install(as_elan: bool, out: &Output) -> ExitCode {
+    if as_elan {
+        return out.error(
+            &format!(
+                "`zan self install --as-elan` is not available in zan {}. See {} for the plan",
+                crate::VERSION,
+                crate::PLAN_URL
+            ),
+            Exit::Failure,
+        );
+    }
+    out.finish(install_proxies(out))
+}
+
+fn install_proxies(out: &Output) -> Result<(), Diagnostic> {
+    let exe = current_exe()?;
+    let dir = exe.parent().unwrap_or(&exe).to_owned();
+    let home = zan_self::zan_home(env).map_err(|e| e.to_diagnostic())?;
+    let receipt_path = home.join(zan_self::RECEIPT);
+    let receipt = Receipt::load(&receipt_path)
+        .ok()
+        .flatten()
+        .filter(|r| zan_self::same_file(&r.binary_path(), &exe));
+    let manager = if receipt.is_some() {
+        None
+    } else {
+        Manager::detect(&exe)
+    };
+    if let Some(manager) = manager.filter(|m| m.owns_bin_dir()) {
+        out.event(
+            &Event::new("self.install", out.elapsed_ms())
+                .field("dir", dir.to_string_lossy().into_owned())
+                .field("manager", manager.name().replace('`', ""))
+                .field("changed", false),
+        );
+        out.summary(&format!(
+            "{} installed this zan, and its package makes the proxies. zan changed nothing",
+            manager.name()
+        ));
+        check_path(&exe, out);
+        return Ok(());
+    }
+
+    let linked =
+        zan_self::link_proxies(&exe, &DEFAULT_PROXIES, env).map_err(|e| e.to_diagnostic())?;
+    if let Some(mut receipt) = receipt {
+        // The installer made the proxies. A proxy that zan made now goes in
+        // the receipt, so that `zan self update` and `zan self uninstall`
+        // know it.
+        let mut changed = false;
+        for name in DEFAULT_PROXIES {
+            if linked.made.contains(&zan_self::proxy_path(&exe, name))
+                && !receipt.proxies.iter().any(|p| p == name)
+            {
+                receipt.proxies.push(name.to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            receipt.save(&receipt_path).map_err(|e| e.to_diagnostic())?;
+        }
+    }
+    for kept in &linked.kept {
+        warn(
+            out,
+            &format!(
+                "zan keeps `{}`, because it is not a link to zan",
+                show(kept)
+            ),
+        );
+    }
+    let names = |paths: &[PathBuf]| -> Vec<String> {
+        paths
+            .iter()
+            .filter_map(|p| p.file_stem())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect()
+    };
+    out.event(
+        &Event::new("self.install", out.elapsed_ms())
+            .field("dir", dir.to_string_lossy().into_owned())
+            .field("manager", manager.map(|m| m.name().replace('`', "")))
+            .field("made", names(&linked.made))
+            .field("relinked", names(&linked.relinked))
+            .field("unchanged", names(&linked.unchanged))
+            .field("kept", names(&linked.kept))
+            .field("changed", !linked.is_unchanged()),
+    );
+    summarize(&linked, &dir, &names, out);
+    check_path(&exe, out);
+    Ok(())
+}
+
+fn summarize(linked: &Linked, dir: &Path, names: &dyn Fn(&[PathBuf]) -> Vec<String>, out: &Output) {
+    let count = |paths: &[PathBuf]| {
+        format::count(
+            u64::try_from(paths.len()).unwrap_or(u64::MAX),
+            "proxy",
+            "proxies",
+        )
+    };
+    if !linked.made.is_empty() {
+        out.summary(&format!(
+            "Made {} in {}: {}",
+            count(&linked.made),
+            show(dir),
+            names(&linked.made).join(", ")
+        ));
+    }
+    if !linked.relinked.is_empty() {
+        out.summary(&format!(
+            "Linked {} of an older zan to this zan: {}",
+            count(&linked.relinked),
+            names(&linked.relinked).join(", ")
+        ));
+    }
+    if linked.is_unchanged() {
+        if linked.unchanged.is_empty() {
+            out.summary(&format!(
+                "zan made no proxies, because other programs have their names in {}",
+                show(dir)
+            ));
+        } else {
+            out.summary(&format!(
+                "The {} in {} are up to date",
+                count(&linked.unchanged),
+                show(dir)
+            ));
+        }
+    }
+}
+
+/// The directories of `PATH`, in order.
+fn path_dirs() -> Vec<PathBuf> {
+    env("PATH").map_or_else(Vec::new, |path| {
+        std::env::split_paths(&path)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .collect()
+    })
+}
+
+/// The first program `name` on `PATH`.
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    path_dirs()
+        .into_iter()
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+}
+
+/// Write a note that tells the user to run `zan self install` if no `lake`
+/// is on `PATH`. `zan new`, `zan init` and `zan toolchain install` call it.
+pub(crate) fn hint_proxies(out: &Output) {
+    if which("lake").is_none() {
+        out.note(
+            "no `lake` is on PATH. Run `zan self install` to make the `lean` and `lake` proxies",
+        );
+    }
+}
+
+/// Tell the user if the directory of zan is not on `PATH`, or if another
+/// `lean` comes first, and give the line that changes it.
+fn check_path(exe: &Path, out: &Output) {
+    let dir = exe.parent().unwrap_or(exe);
+    let file = exe.file_name().unwrap_or_default();
+    let on_path = path_dirs()
+        .iter()
+        .any(|d| zan_self::same_file(&d.join(file), exe));
+    if !on_path {
+        out.summary(&format!(
+            "{} is not on PATH. To add it, {}",
+            show(dir),
+            path_fix(dir)
+        ));
+        return;
+    }
+    let Some(lean) = which("lean") else {
+        return;
+    };
+    if zan_self::same_file(&lean, exe)
+        || lean.parent().is_some_and(|d| d == dir)
+        || zan_self::is_zan_binary(&lean)
+    {
+        return;
+    }
+    let elan = elan_home().is_some_and(|home| lean.starts_with(home));
+    let owner = if elan { " of elan" } else { "" };
+    warn(
+        out,
+        &format!(
+            "`lean` on PATH is `{}`{owner}, so the shell does not run zan. To put zan first, {}",
+            show(&lean),
+            path_fix(dir)
+        ),
+    );
+}
+
+fn elan_home() -> Option<PathBuf> {
+    env("ELAN_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".elan")))
+}
+
+/// What the user does to put `dir` first on `PATH` in the shell of the
+/// user, for example ``add this line to ~/.bashrc and open a new shell:
+/// `export PATH="/home/me/.cargo/bin:$PATH"` ``.
+fn path_fix(dir: &Path) -> String {
+    let text = dir.to_string_lossy();
+    if cfg!(windows) {
+        let dir = text.replace('\'', "''");
+        return format!(
+            "run this in PowerShell and open a new terminal: `[Environment]::SetEnvironmentVariable('Path', '{dir};' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')`"
+        );
+    }
+    let shell = env("SHELL")
+        .map(PathBuf::from)
+        .and_then(|s| s.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    // A path with a quote, `$`, a backquote or a backslash goes in single
+    // quotes.
+    let plain = !text.contains(['"', '\'', '$', '`', '\\']);
+    let single = format!("'{}'", text.replace('\'', "'\\''"));
+    if shell == "fish" {
+        let arg = if plain { format!("\"{text}\"") } else { single };
+        return format!("run `fish_add_path --move {arg}`");
+    }
+    let line = if plain {
+        format!("export PATH=\"{text}:$PATH\"")
+    } else {
+        format!("export PATH={single}:\"$PATH\"")
+    };
+    let profile = match shell.as_str() {
+        "zsh" => env("ZDOTDIR").filter(|v| !v.is_empty()).map_or_else(
+            || "~/.zshrc".to_owned(),
+            |d| show(&PathBuf::from(d).join(".zshrc")),
+        ),
+        "bash" => "~/.bashrc".to_owned(),
+        _ => "~/.profile".to_owned(),
+    };
+    format!("add this line to {profile} and open a new shell: `{line}`")
 }
 
 /// Show the directories that `--purge` removes and ask the user.

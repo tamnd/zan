@@ -107,6 +107,7 @@ pub(crate) fn install(
     for name in toolchains {
         installer.install(&cx, name, out)?;
     }
+    crate::selfcmd::hint_proxies(out);
     Ok(())
 }
 

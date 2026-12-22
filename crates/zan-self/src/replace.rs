@@ -47,7 +47,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Tell if the file at `path` has exactly the bytes `data`.
-fn has_bytes(path: &Path, data: &[u8]) -> bool {
+pub(crate) fn has_bytes(path: &Path, data: &[u8]) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -104,7 +104,7 @@ impl Drop for Temp {
     }
 }
 
-fn temp_path(dir: &Path, what: &str, binary: &str) -> PathBuf {
+pub(crate) fn temp_path(dir: &Path, what: &str, binary: &str) -> PathBuf {
     let suffix = if crate::ends_with(binary, ".exe") {
         ".exe"
     } else {
@@ -191,7 +191,7 @@ fn put(from: &Path, to: &Path) -> Result<(), Error> {
 }
 
 /// Make `link` a hard link to `binary`, or a copy if hard links fail.
-fn relink(binary: &Path, link: &Path, temp: &Path) -> Result<(), Error> {
+pub(crate) fn relink(binary: &Path, link: &Path, temp: &Path) -> Result<(), Error> {
     let _ = fs::remove_file(temp);
     let guard = Temp(Some(temp.to_owned()));
     if fs::hard_link(binary, temp).is_err() {

@@ -199,6 +199,7 @@ fn create(
     } else {
         String::new()
     };
+    crate::selfcmd::hint_proxies(out);
     out.summary(&format!("Ready: {cd}lake build"));
     Ok(Exit::Success.into())
 }

@@ -108,16 +108,7 @@ impl Source {
             url: url.clone(),
             message,
         })?;
-        let asset = archive_name(target);
-        let allow_pre = current.is_pre_release();
-        releases
-            .into_iter()
-            .filter(|(version, assets)| {
-                (allow_pre || !version.is_pre_release()) && assets.contains(&asset)
-            })
-            .map(|(version, _)| version)
-            .max()
-            .ok_or(Error::NoRelease)
+        newest(releases, &archive_name(target), current).ok_or(Error::NoRelease)
     }
 
     /// Download the archive of `version` for `target`, check it against the
@@ -223,6 +214,25 @@ pub fn parse_releases(body: &[u8]) -> Result<Vec<(Version, Vec<String>)>, String
     Ok(out)
 }
 
+/// Pick the newest release that has `asset`. A version with a pre-release
+/// part, such as `0.2.0-rc.1`, counts only if `current` has one too. The
+/// `prerelease` flag of GitHub does not count: zan 0.0.2 has the flag, and
+/// zan 0.0.3 does not, but both are versions without a pre-release part.
+fn newest(
+    releases: Vec<(Version, Vec<String>)>,
+    asset: &str,
+    current: &Version,
+) -> Option<Version> {
+    let allow_pre = current.is_pre_release();
+    releases
+        .into_iter()
+        .filter(|(version, assets)| {
+            (allow_pre || !version.is_pre_release()) && assets.iter().any(|a| a == asset)
+        })
+        .map(|(version, _)| version)
+        .max()
+}
+
 /// Find the SHA-256 of `asset` in a checksum file.
 ///
 /// Each line is `<hex>  <file>`, the output of `sha256sum`. A `*` before the
@@ -269,6 +279,23 @@ mod tests {
         assert_eq!(list[0].1, ["a", "b"]);
         assert_eq!(list[1].1.len(), 0);
         assert!(parse_releases(b"{}").is_err());
+    }
+
+    #[test]
+    fn from_a_github_pre_release_to_a_release() {
+        let body = br#"[
+            {"tag_name": "v0.0.3", "prerelease": false, "assets": [{"name": "z.tar.gz"}]},
+            {"tag_name": "v0.0.2", "prerelease": true, "assets": [{"name": "z.tar.gz"}]},
+            {"tag_name": "v0.0.4-rc.1", "prerelease": true, "assets": [{"name": "z.tar.gz"}]},
+            {"tag_name": "v0.0.5", "assets": [{"name": "other.zip"}]}
+        ]"#;
+        let v = |text: &str| text.parse::<Version>().unwrap();
+        let list = parse_releases(body).unwrap();
+        let pick = |current: &str| newest(list.clone(), "z.tar.gz", &v(current));
+        assert_eq!(pick("0.0.2"), Some(v("0.0.3")));
+        assert_eq!(pick("0.0.3"), Some(v("0.0.3")));
+        assert_eq!(pick("0.0.3-rc.1"), Some(v("0.0.4-rc.1")));
+        assert_eq!(newest(list, "none", &v("0.0.2")), None);
     }
 
     #[test]

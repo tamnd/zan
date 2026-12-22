@@ -1,14 +1,31 @@
-//! `zan self update` and `zan self uninstall` through the binary. These
-//! tests use no network.
+//! `zan self update`, `zan self install` and `zan self uninstall` through
+//! the binary. These tests use no network.
 
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
+const EXE: &str = std::env::consts::EXE_SUFFIX;
 
 fn run(bin: &Path, root: &Path, args: &[&str]) -> Output {
-    Command::new(bin)
+    command(bin, root, args).output().unwrap()
+}
+
+/// Run `bin` with `PATH` set to `path`.
+fn run_on_path(bin: &Path, root: &Path, args: &[&str], path: &[&Path]) -> Output {
+    command(bin, root, args)
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .env("SHELL", "/bin/bash")
+        .env_remove("ZDOTDIR")
+        .output()
+        .unwrap()
+}
+
+fn command(bin: &Path, root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(bin);
+    command
         .args(args)
         .env_remove("ZAN_JSON")
         .env_remove("ZAN_COLOR")
@@ -24,9 +41,8 @@ fn run(bin: &Path, root: &Path, args: &[&str]) -> Output {
         .env("ZAN_HOME", root.join("zan-home"))
         .env("ZAN_CACHE_DIR", root.join("cache"))
         .env("ZAN_CONFIG_DIR", root.join("config"))
-        .env("ZAN_OFFLINE", "true")
-        .output()
-        .unwrap()
+        .env("ZAN_OFFLINE", "true");
+    command
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -135,4 +151,318 @@ fn uninstall_purge_with_yes() {
     assert!(!root.join("cache").exists());
     assert!(!root.join("zan-home").exists());
     assert!(root.join(".elan/bin").is_dir());
+}
+
+/// Copy the binary to `dir`, as `cargo install` does, with no receipt.
+fn copy_zan(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let zan = dir.join(format!("zan{EXE}"));
+    fs::copy(BIN, &zan).unwrap();
+    zan
+}
+
+fn proxy(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{EXE}"))
+}
+
+const PROXIES: [&str; 8] = [
+    "zanx",
+    "lean",
+    "lake",
+    "leanc",
+    "leanmake",
+    "leanchecker",
+    "lean-beam",
+    "lean-beam-mcp",
+];
+
+#[test]
+fn the_binary_has_the_marker() {
+    assert!(zan_self::is_zan_binary(Path::new(BIN)));
+    assert_eq!(PROXIES, zan_self::DEFAULT_PROXIES);
+}
+
+#[test]
+fn install_makes_the_proxies_once() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    let zan = copy_zan(&bin);
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("Made 8 proxies in "), "{err}");
+    assert!(err.contains(&PROXIES.join(", ")), "{err}");
+    assert!(!err.contains("PATH"), "{err}");
+    // On Windows `same_file` does not know hard links, so the test
+    // compares the bytes.
+    let data = fs::read(&zan).unwrap();
+    for name in PROXIES {
+        assert!(fs::read(proxy(&bin, name)).unwrap() == data, "{name}");
+    }
+    assert!(!root.join("zan-home").join(zan_self::RECEIPT).exists());
+
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("The 8 proxies in "), "{err}");
+    assert!(err.contains(" are up to date"), "{err}");
+    let out = run_on_path(&zan, root, &["self", "install", "--json"], &[&bin]);
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains(r#""type":"self.install""#), "{stdout}");
+    assert!(stdout.contains(r#""changed":false"#), "{stdout}");
+    let files = fs::read_dir(&bin).unwrap().count();
+    assert_eq!(files, 9);
+}
+
+#[test]
+fn install_keeps_a_file_that_is_not_zan() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    let zan = copy_zan(&bin);
+    fs::write(proxy(&bin, "lake"), "not zan").unwrap();
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("warning: zan keeps `"), "{err}");
+    assert!(err.contains("because it is not a link to zan"), "{err}");
+    assert!(err.contains("Made 7 proxies in "), "{err}");
+    assert_eq!(fs::read(proxy(&bin, "lake")).unwrap(), b"not zan");
+}
+
+#[test]
+fn install_relinks_the_proxies_of_an_older_zan() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    // `cargo install` writes a new file, so the proxies stay links to the
+    // older zan. Here the older zan is a copy with one more byte.
+    let mut older = fs::read(BIN).unwrap();
+    older.push(0);
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(proxy(&bin, "lean"), &older).unwrap();
+    let zan = copy_zan(&bin);
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("Made 7 proxies in "), "{err}");
+    assert!(
+        err.contains("Linked 1 proxy of an older zan to this zan: lean"),
+        "{err}"
+    );
+    assert!(fs::read(proxy(&bin, "lean")).unwrap() == fs::read(&zan).unwrap());
+}
+
+#[test]
+fn install_gives_the_path_line() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    let zan = copy_zan(&bin);
+    let other = root.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let out = run_on_path(&zan, root, &["self", "install"], &[&other]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("is not on PATH. To add it, "), "{err}");
+    // The path of the running zan can differ in form from `bin`, for
+    // example `/private/var` and `/var` on macOS, so the test checks the
+    // ends of the line.
+    let (start, end) = if cfg!(windows) {
+        (
+            "run this in PowerShell and open a new terminal: `[Environment]::SetEnvironmentVariable('Path', '",
+            "bin;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')`",
+        )
+    } else {
+        (
+            "add this line to ~/.bashrc and open a new shell: `export PATH=\"",
+            "/bin:$PATH\"`",
+        )
+    };
+    assert!(err.contains(start), "{err}");
+    assert!(err.trim_end().ends_with(end), "{err}");
+}
+
+#[test]
+fn install_names_the_lean_of_elan() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    let zan = copy_zan(&bin);
+    let elan = root.join(".elan").join("bin");
+    fs::create_dir_all(&elan).unwrap();
+    fs::write(proxy(&elan, "lean"), "elan").unwrap();
+    let out = run_on_path(&zan, root, &["self", "install"], &[&elan, &bin]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("of elan, so the shell does not run zan. To put zan first, "),
+        "{err}"
+    );
+    assert_eq!(err.matches("warning:").count(), 1, "{err}");
+
+    // With zan first, there is no warning.
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin, &elan]);
+    let err = text(&out.stderr);
+    assert!(!err.contains("warning"), "{err}");
+}
+
+#[test]
+fn install_as_elan_is_not_available() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    let zan = copy_zan(&bin);
+    let out = run_on_path(&zan, root, &["self", "install", "--as-elan"], &[&bin]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.starts_with("error: `zan self install --as-elan` is not available in zan "),
+        "{err}"
+    );
+    assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+}
+
+#[test]
+fn install_changes_nothing_for_homebrew() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("Cellar").join("zan").join("0.0.3").join("bin");
+    let zan = copy_zan(&bin);
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("Homebrew installed this zan, and its package makes the proxies"),
+        "{err}"
+    );
+    assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+}
+
+#[test]
+fn install_adds_its_proxies_to_the_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let zan = install(root);
+    let bin = root.join("bin");
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("Made 7 proxies in "), "{err}");
+    let receipt = zan_self::Receipt::load(&root.join("zan-home").join(zan_self::RECEIPT))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.proxies.len(), 8, "{:?}", receipt.proxies);
+    for name in PROXIES {
+        assert!(receipt.proxies.iter().any(|p| p == name), "{name}");
+    }
+}
+
+/// Copy the binary into a `cargo install --root` directory.
+fn cargo_root(root: &Path) -> PathBuf {
+    let cargo = root.join("tools");
+    let zan = copy_zan(&cargo.join("bin"));
+    fs::write(
+        cargo.join(".crates.toml"),
+        "[v1]\n\"zan 0.0.3 (registry+https://github.com/rust-lang/crates.io-index)\" = [\"zan\"]\n",
+    )
+    .unwrap();
+    zan
+}
+
+#[test]
+fn update_from_cargo_names_cargo() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let zan = cargo_root(root);
+    let out = run(&zan, root, &["self", "update"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("Run `cargo install --locked zan`, then `zan self install`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn uninstall_from_cargo_removes_the_proxies() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let zan = cargo_root(root);
+    let bin = zan.parent().unwrap().to_owned();
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = run(&zan, root, &["self", "uninstall"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("Removed 8 proxies from "), "{err}");
+    assert!(err.contains("Run `cargo uninstall zan`"), "{err}");
+    assert!(zan.exists());
+    if cfg!(unix) {
+        let left: Vec<OsString> = fs::read_dir(&bin)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [OsString::from("zan")]);
+    }
+}
+
+#[test]
+fn uninstall_of_a_bare_binary_names_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    let zan = copy_zan(&bin);
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = run(&zan, root, &["self", "uninstall"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("Removed 8 proxies from "), "{err}");
+    assert!(
+        err.contains("or remove zan with the tool that installed it"),
+        "{err}"
+    );
+    assert!(err.contains(&format!("zan{EXE}`")), "{err}");
+}
+
+#[test]
+fn toolchain_install_and_new_say_how_to_get_lake() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    fs::create_dir_all(
+        root.join("cache")
+            .join("toolchains-v1")
+            .join("leanprover--lean4---v4.37.1"),
+    )
+    .unwrap();
+    let empty = root.join("empty");
+    let tools = root.join("tools");
+    fs::create_dir_all(&empty).unwrap();
+    fs::create_dir_all(&tools).unwrap();
+    fs::write(proxy(&tools, "lake"), "").unwrap();
+    let note = "note: no `lake` is on PATH. Run `zan self install`";
+    let bin = Path::new(BIN);
+    let install = ["toolchain", "install", "v4.37.1"];
+
+    let out = run_on_path(bin, root, &install, &[&empty]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("is already installed"), "{err}");
+    assert!(err.contains(note), "{err}");
+    let out = run_on_path(bin, root, &install, &[&tools]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains(note), "{err}");
+
+    let new = ["--offline", "new", "hello"];
+    let out = command(bin, root, &new)
+        .current_dir(root)
+        .env("PATH", &empty)
+        .output()
+        .unwrap();
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains(note), "{err}");
 }

@@ -115,6 +115,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             &cli.global,
             &out,
         )),
+        Command::Zan(SelfCommand::Install { as_elan }) => selfcmd::install(as_elan, &out),
         Command::Zan(SelfCommand::Uninstall { purge, yes }) => {
             selfcmd::uninstall(purge, yes, &cli.global, &out)
         }
