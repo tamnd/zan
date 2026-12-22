@@ -10,6 +10,11 @@
 //! `Range` and `If-Range` after a failure in the middle of the body, detects
 //! stalls and stops at a size limit. Redirects go only to HTTPS URLs, and
 //! credentials never go to a different host.
+//!
+//! zan uses `http://` only for this computer: `localhost`, `127.0.0.0/8`
+//! and `::1`. Plain HTTP over a network lets anyone on the way change the
+//! data, and some files, such as Mathlib's `.ltar` files, have no hash that
+//! zan could check.
 
 mod body;
 mod config;
@@ -23,6 +28,7 @@ pub use error::{Error, ErrorKind};
 pub use reqwest::header;
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
@@ -34,6 +40,34 @@ use crate::error::redact;
 
 /// The maximum number of redirects for one request.
 pub const MAX_REDIRECTS: usize = 5;
+
+/// Whether `url` is an `http://` or `https://` URL of this computer:
+/// `localhost`, an address in `127.0.0.0/8`, or `::1`. zan uses `http://`
+/// only for these.
+///
+/// ```
+/// use zan_http::is_loopback;
+/// assert!(is_loopback("http://127.0.0.1:8080/f"));
+/// assert!(is_loopback("http://[::1]/"));
+/// assert!(is_loopback("http://LocalHost:80"));
+/// assert!(!is_loopback("http://mirror.example.org/"));
+/// assert!(!is_loopback("http://127.0.0.1.example.org/"));
+/// ```
+pub fn is_loopback(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| url_is_loopback(&url))
+}
+
+fn url_is_loopback(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // An IPv6 host keeps its brackets in `host_str`.
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|a| a.is_loopback())
+}
 
 /// The HTTP client. Make one for each process and share it.
 #[derive(Debug)]
@@ -134,7 +168,7 @@ impl Client {
         }
         match parsed.scheme() {
             "https" => {}
-            "http" if self.config.allow_http => {}
+            "http" if self.config.allow_http || url_is_loopback(&parsed) => {}
             _ => return Err(Error::new(ErrorKind::Insecure, shown)),
         }
         Ok((parsed, shown))
