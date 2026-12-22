@@ -611,6 +611,8 @@ fn lake_sandbox_stops_the_lakefile_of_a_dependency() {
         ),
         "{stderr}"
     );
+    // The headline already says why, so there is no `cause:` line.
+    assert_eq!(stderr.matches("LAKE_SANDBOX is set").count(), 1, "{stderr}");
     // This toolchain has no `Lake.CLI.Sandbox`, so no `lake --sandbox`.
     assert!(
         stderr.contains("has no sandbox. Lake has one from v4.38"),
