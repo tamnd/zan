@@ -923,6 +923,16 @@ fn replay(
                 tally.refreshed += 1;
             } else {
                 let start = tally.history.len().saturating_sub(5);
+                eprintln!(
+                    "difference at step {step}: {} {}: Lake exit {:?} with {} bytes, zan exit {:?} with {} bytes, after: {}",
+                    request.file.display(),
+                    if request.no_build { "--no-build" } else { "" },
+                    fresh.code,
+                    fresh.stdout.len(),
+                    zan.code,
+                    zan.stdout.len(),
+                    tally.history[start..].join("; "),
+                );
                 tally.differences.push(Difference {
                     step,
                     request: request.clone(),
@@ -931,11 +941,6 @@ fn replay(
                     zan_stderr: run.stderr,
                     events: tally.history[start..].to_vec(),
                 });
-                eprintln!(
-                    "difference at step {step}: {} {}",
-                    request.file.display(),
-                    if request.no_build { "--no-build" } else { "" }
-                );
             }
             answers.insert(key, fresh);
         }
