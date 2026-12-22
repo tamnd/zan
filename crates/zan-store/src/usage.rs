@@ -1,6 +1,6 @@
 //! Disk accounting: the bytes that the store uses on disk.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,10 @@ pub struct BucketUsage {
     pub bytes: u64,
     /// The number of those files.
     pub files: u64,
+    /// The part of `bytes` in files that also have a hard link outside the
+    /// store, for example Lake artifacts that a project links. A removal
+    /// of the bucket does not free these bytes.
+    pub shared: u64,
     /// The number of direct subdirectories, for example the number of
     /// toolchains in `toolchains-v1`.
     pub dirs: u64,
@@ -33,6 +37,9 @@ pub struct Usage {
     pub exists: bool,
     /// The disk bytes of all files and directories, each one counted once.
     pub bytes: u64,
+    /// The part of `bytes` in files that also have a hard link outside the
+    /// store.
+    pub shared: u64,
     /// The top-level directories, in the order that zan counted them.
     pub buckets: Vec<BucketUsage>,
 }
@@ -46,6 +53,11 @@ pub struct Usage {
 /// counts in `toolchains-v1`, because zan counts that bucket first. Then
 /// come the other buckets in name order, then `objects-v1`, `trees-v1` and
 /// `tmp/`. Symlinks are not followed.
+///
+/// A file has a link outside the store if its link count is higher than
+/// the number of its links in the store. Its bytes are in `shared`. On
+/// systems other than Unix, std gives no link count, so each path counts
+/// and `shared` is 0.
 pub fn disk_usage(root: &Path) -> Result<Usage, Error> {
     let mut usage = Usage {
         root: root.to_path_buf(),
@@ -57,7 +69,7 @@ pub fn disk_usage(root: &Path) -> Result<Usage, Error> {
         Err(e) => return Err(Error::io("read directory", root)(e)),
     };
     usage.exists = true;
-    let mut seen = HashSet::new();
+    let mut seen = Seen::default();
     let mut dirs = Vec::new();
     for entry in top {
         let entry = entry.map_err(Error::io("read directory", root))?;
@@ -67,15 +79,24 @@ pub fn disk_usage(root: &Path) -> Result<Usage, Error> {
         };
         if meta.is_dir() {
             dirs.push(entry.file_name().to_string_lossy().into_owned());
-        } else if first_time(&mut seen, &meta) {
+        } else if seen.first_time(&meta, None) {
             usage.bytes += disk_bytes(&meta);
         }
     }
     dirs.sort_by_key(|name| (rank(name), name.clone()));
     for name in dirs {
-        let bucket = measure(&root.join(&name), name, &mut seen)?;
+        let index = usage.buckets.len();
+        let bucket = measure(&root.join(&name), name, index, &mut seen)?;
         usage.bytes += bucket.bytes;
         usage.buckets.push(bucket);
+    }
+    for inode in seen.inodes.into_values() {
+        if inode.here < inode.all {
+            usage.shared += inode.bytes;
+            if let Some(bucket) = inode.bucket {
+                usage.buckets[bucket].shared += inode.bytes;
+            }
+        }
     }
     Ok(usage)
 }
@@ -91,19 +112,20 @@ fn rank(name: &str) -> u8 {
     }
 }
 
-fn measure(dir: &Path, name: String, seen: &mut HashSet<(u64, u64)>) -> Result<BucketUsage, Error> {
+fn measure(dir: &Path, name: String, index: usize, seen: &mut Seen) -> Result<BucketUsage, Error> {
     let mut bucket = BucketUsage {
         name,
         bytes: 0,
         files: 0,
         dirs: 0,
+        shared: 0,
     };
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     while let Some((path, depth)) = stack.pop() {
         let Some(meta) = metadata(&path)? else {
             continue;
         };
-        if !first_time(seen, &meta) {
+        if !seen.first_time(&meta, Some(index)) {
             continue;
         }
         bucket.bytes += disk_bytes(&meta);
@@ -136,15 +158,57 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {
     }
 }
 
-/// Whether zan sees this inode for the first time. Other systems than Unix
-/// have no stable inode number in std, so each path counts.
-#[cfg(unix)]
-fn first_time(seen: &mut HashSet<(u64, u64)>, meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (meta.nlink() < 2 && !meta.is_dir()) || seen.insert((meta.dev(), meta.ino()))
+/// The files with more than one hard link that zan saw.
+#[derive(Debug, Default)]
+struct Seen {
+    /// The inodes by device and inode number.
+    inodes: HashMap<(u64, u64), Inode>,
 }
 
-#[cfg(not(unix))]
-fn first_time(_seen: &mut HashSet<(u64, u64)>, _meta: &fs::Metadata) -> bool {
-    true
+/// A file with more than one hard link. Only Unix records them.
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code, reason = "no link count in std"))]
+struct Inode {
+    /// The bucket that counted it, or `None` for the top level.
+    bucket: Option<usize>,
+    /// The links that zan saw in the store.
+    here: u64,
+    /// The link count.
+    all: u64,
+    /// The disk bytes.
+    bytes: u64,
+}
+
+impl Seen {
+    /// Record a path, and give whether zan sees its inode for the first
+    /// time. Other systems than Unix have no stable inode number in std, so
+    /// each path counts there.
+    #[cfg(unix)]
+    fn first_time(&mut self, meta: &fs::Metadata, bucket: Option<usize>) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if meta.is_dir() || meta.nlink() < 2 {
+            return true;
+        }
+        let mut first = false;
+        let inode = self
+            .inodes
+            .entry((meta.dev(), meta.ino()))
+            .or_insert_with(|| {
+                first = true;
+                Inode {
+                    bucket,
+                    here: 0,
+                    all: meta.nlink(),
+                    bytes: disk_bytes(meta),
+                }
+            });
+        inode.here += 1;
+        first
+    }
+
+    #[cfg(not(unix))]
+    #[allow(clippy::unused_self, reason = "the same signature as on Unix")]
+    fn first_time(&mut self, _meta: &fs::Metadata, _bucket: Option<usize>) -> bool {
+        true
+    }
 }
