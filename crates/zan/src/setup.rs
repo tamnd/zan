@@ -20,10 +20,15 @@
 //!   Lake does not name these modules when the file starts with `module`,
 //!   but Lake checks them and builds them again when they changed.
 //!
-//! zan compares files by size, times and inode, not by contents. A file
-//! that changed in the last seconds before Lake finished can change again
-//! with the same size and times, so zan does not record an answer that
-//! depends on such a source or configuration file. A `.trace` file that
+//! zan compares files by size, times and inode, not by contents. A source
+//! or configuration file that changed while Lake ran can have changed after
+//! Lake read it, and a file that changed in the last seconds before Lake
+//! started can change again with the same size and times. So zan does not
+//! record an answer that depends on a source or configuration file whose
+//! mtime or ctime is after the start of Lake, or less than [`RACY`] before
+//! it. A program can put back the mtime of a file, but not its ctime. zan
+//! also does not record an answer when a file in the record changed after
+//! the end of Lake (its ctime), as by another build. A `.trace` file that
 //! changed in the [`RACY`] seconds before Lake finished (its mtime or its
 //! ctime) is racy, as in the index of Git: zan keeps a hash of its bytes in
 //! the record, and on the next answers it reads the file again and
@@ -189,6 +194,9 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     if stdin.is_some() {
         command.stdin(Stdio::piped());
     }
+    // A source or configuration file that changes after this time can
+    // change after Lake read it.
+    let started = SystemTime::now();
     let mut child = command.spawn().map_err(|e| run_error(&command, e))?;
     if let (Some(bytes), Some(mut pipe)) = (&stdin, child.stdin.take()) {
         // Lake reads all of stdin first. An error means that Lake stopped
@@ -204,22 +212,29 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     }
     if output.status.success() {
         let lake = Prepared { command, ..lake };
-        let ended = SystemTime::now();
-        record(&lake, &given, &request, &file, &output.stdout, ended);
+        let run = started..SystemTime::now();
+        record(&lake, &given, &request, &file, &output.stdout, &key, &run);
     }
     Ok(Ran::Done(exit(output.status)))
 }
 
 /// Record the answer `stdout` of Lake in `file`, if zan can know all its
-/// inputs.
+/// inputs. `key` is the key before Lake ran, and `run` is the time from
+/// the start to the end of Lake.
+///
+/// zan does not record the answer if a source or configuration file
+/// changed while Lake ran, or less than [`RACY`] before it started (its
+/// mtime or its ctime): Lake can have read the file before the change.
 fn record(
     lake: &Prepared,
     given: &BTreeMap<OsString, OsString>,
     request: &Request,
     file: &Path,
     stdout: &[u8],
-    ended: SystemTime,
+    key: &str,
+    run: &Range<SystemTime>,
 ) {
+    let (start, ended) = (run.start, run.end);
     let configs = lake::inputs(lake, given);
     let mut packages: Vec<&Path> = configs
         .iter()
@@ -242,13 +257,17 @@ fn record(
     if let Header::File = request.header {
         files.push(lake.cwd.join(&request.file));
     }
-    if configs.iter().any(|file| is_recent(file, ended)) {
+    let changed = |path: &Path| Stat::of(path).is_some_and(|stat| stat.is_racy(start));
+    if configs.iter().any(|path| changed(path)) {
         return;
     }
+    // A configuration file that Lake wrote or removed changes the key.
     let name = file
         .file_name()
         .map_or_else(Default::default, OsStr::to_string_lossy);
-    let key = full_key(&name, &lake::key(lake, given));
+    if full_key(&name, &lake::key(lake, given)) != key {
+        return;
+    }
     let builds: Vec<PathBuf> = packages
         .iter()
         .map(|package| package.join(".lake/build"))
@@ -259,11 +278,15 @@ fn record(
     let Some(entries) = entries(&files, &builds, cache.as_deref(), ended) else {
         return;
     };
-    // The sources come from the same stats as the record.
-    let recent_source = entries.iter().any(|entry| {
-        is_source(&entry.path) && entry.stat.is_some_and(|stat| stat.is_recent(ended))
+    // The sources come from the same stats as the record. A file whose
+    // ctime is after the end of Lake changed after Lake used it.
+    let changed = entries.iter().any(|entry| {
+        entry.stat.is_some_and(|stat| {
+            (is_source(&entry.path) && stat.is_racy(start))
+                || is_before_racy(stat.ctime, stat.ctime_nsec, ended + RACY)
+        })
     });
-    if recent_source {
+    if changed {
         return;
     }
     if let Some(bytes) = Record::to_bytes(key.as_bytes(), stdout, &entries) {
@@ -507,13 +530,6 @@ fn source_dirs(text: &str, dirs: &mut Vec<String>) -> Option<()> {
 fn is_source(file: &Path) -> bool {
     file.extension()
         .is_some_and(|extension| extension == "lean")
-}
-
-/// `true` if `file` changed less than [`RACY`] before `ended`.
-fn is_recent(file: &Path, ended: SystemTime) -> bool {
-    fs::metadata(file)
-        .and_then(|meta| meta.modified())
-        .is_ok_and(|modified| modified + RACY > ended)
 }
 
 /// The size, times and inode of a file, after symbolic links. If two stats
