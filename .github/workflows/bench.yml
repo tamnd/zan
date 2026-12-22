@@ -198,8 +198,13 @@ jobs:
         run: |
           limit=$(awk -v cores="$(nproc)" 'BEGIN { print cores / 4 }')
           for _ in $(seq 60); do
-            read -r load _ < /proc/loadavg
-            awk -v load="$load" -v limit="$limit" 'BEGIN { exit !(load < limit) }' && break
+            read -r now _ < /proc/loadavg
+            # gawk has a builtin `load`, so the variable has another name.
+            # awk exits 1 when the load is too high, and 2 on an error.
+            rc=0
+            awk -v now="$now" -v limit="$limit" 'BEGIN { exit !(now < limit) }' || rc=$?
+            [ "$rc" -eq 0 ] && break
+            [ "$rc" -eq 1 ] || { echo "::error::awk failed"; exit 1; }
             sleep 5
           done
           cat /proc/loadavg
@@ -375,8 +380,13 @@ jobs:
         run: |
           limit=$(awk -v cores="$(nproc)" 'BEGIN { print cores / 4 }')
           for _ in $(seq 60); do
-            read -r load _ < /proc/loadavg
-            awk -v load="$load" -v limit="$limit" 'BEGIN { exit !(load < limit) }' && break
+            read -r now _ < /proc/loadavg
+            # gawk has a builtin `load`, so the variable has another name.
+            # awk exits 1 when the load is too high, and 2 on an error.
+            rc=0
+            awk -v now="$now" -v limit="$limit" 'BEGIN { exit !(now < limit) }' || rc=$?
+            [ "$rc" -eq 0 ] && break
+            [ "$rc" -eq 1 ] || { echo "::error::awk failed"; exit 1; }
             sleep 5
           done
           cat /proc/loadavg

@@ -13,7 +13,8 @@ after the wait, as the language server sees it. The script also reads the
 user and sys CPU and the peak resident set of each process from `wait4`.
 
 Each request has its own reference answer from the Lake of the toolchain and
-its own checks. Each of these fails the script:
+its own checks. The script also gives the wall time of Lake itself for the
+request, the median of 5 runs after the first. Each of these fails the script:
 
 - each answer of the proxy has the exit code and the stdout of Lake, byte
   for byte;
@@ -109,6 +110,13 @@ def measure(args, file, modules, floor):
     errors = []
     if lake_code != 0:
         errors.append(f"{file}: Lake gave exit code {lake_code}")
+    # Lake itself, warm after the first run, for the record.
+    lake_walls = []
+    for _ in range(args.lake_runs):
+        wall, code, stdout, _ = run([args.real_lake] + request, args.project, stdin_path)
+        lake_walls.append(wall)
+        if (code, stdout) != (lake_code, lake_out):
+            errors.append(f"{file}: Lake gave two different answers")
     # The first runs of the proxy run Lake and record its answer.
     for _ in range(args.warmup):
         run(zan, args.project, stdin_path)
@@ -147,6 +155,7 @@ def measure(args, file, modules, floor):
         "load_before": load_before,
         "load_after": load_after,
         "lake_peak_rss_bytes": lake_usage.ru_maxrss * 1024,
+        "lake_wall_ms": stats_ms(lake_walls) if lake_walls else None,
         "wall_ms": {side: stats_ms(values) for side, values in walls.items()},
         "cpu_ms": {side: stats_ms(values) for side, values in cpus.items()},
         "peak_rss_bytes": peak,
@@ -164,6 +173,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=200)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--floor", default="/bin/true", help="the process of the floor")
+    parser.add_argument("--lake-runs", type=int, default=5, help="runs of Lake itself, for its time")
     parser.add_argument("--out")
     args = parser.parse_args()
 
@@ -208,7 +218,9 @@ def main():
             print(f"| {name} | {size} | {process} | {ms(w['median'])} | {ms(w['p95'])} | {ms(w['min'])} | {ms(w['max'])} | {ms(c['median'])} | {ms(c['p95'])} | {load} |")
     print()
     for r in results:
-        print(f"- `{r['file']}`: Lake of the toolchain, one run for the reference answer, peak RSS {r['lake_peak_rss_bytes'] / 1e6:.0f} MB")
+        lake = r["lake_wall_ms"]
+        times = f", wall median {ms(lake['median'])} of {lake['n']} warm runs (min {ms(lake['min'])}, max {ms(lake['max'])})" if lake else ""
+        print(f"- `{r['file']}`: Lake of the toolchain itself, peak RSS {r['lake_peak_rss_bytes'] / 1e6:.0f} MB{times}")
     print("- On Linux a child starts with the peak RSS of this script, so the 64 MB check tells a run of Lake, but a small peak RSS is the script, not the process.")
     for error in errors:
         print(f"::error::{error}")
