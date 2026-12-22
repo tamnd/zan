@@ -405,17 +405,32 @@ fn what_a_stopped_run_left_is_removed() {
     fx.git(path, &["fsck", "--no-progress"]);
 }
 
+/// A git that outlives its zan can make the directories of a removed
+/// repository again, without `config`. A power loss can leave `config`
+/// empty. zan makes such a repository again.
 #[test]
-fn a_store_repository_that_is_not_a_repository_is_an_error() {
+fn a_damaged_store_repository_is_made_again() {
     let fx = Fixture::new();
     let store = fx.store("store");
     let repos = GitStore::new(&store, fx.zan_git());
     let remote = fx.remote();
+    let rev = &fx.revs[1];
     let path = store.root().join(BUCKET).join(remote.id().as_str());
-    fs::create_dir_all(&path).unwrap();
-    let err = repos.open(&remote).unwrap_err();
-    assert!(matches!(err, Error::UrlMismatch { .. }), "{err:?}");
-    assert_eq!(err.code(), zan_errors::Code::Invariant);
+    for (name, config) in [("missing", None), ("empty", Some(""))] {
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(path.join("objects/pack")).unwrap();
+        fs::write(path.join("objects/pack/old"), b"x").unwrap();
+        if let Some(text) = config {
+            fs::write(path.join("config"), text).unwrap();
+        }
+        let repo = repos.open(&remote).unwrap();
+        assert!(!repo.has(rev), "{name}");
+        let pkg = fx.path(&format!("{name}/dep"));
+        repo.checkout(rev, &pkg, &fx.url, &remote).unwrap();
+        assert_eq!(fx.git(&pkg, &["status", "--porcelain"]), "", "{name}");
+        assert!(!path.join("objects/pack/old").exists(), "{name}");
+        fx.git(&path, &["fsck", "--no-progress"]);
+    }
 }
 
 /// Starts checkouts in a child process and kills it at different times.
