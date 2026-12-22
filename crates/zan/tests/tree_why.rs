@@ -229,14 +229,14 @@ fn why_names_the_manifest_that_set_the_pin() {
     let ws = Ws::new();
     assert_eq!(
         ok(&ws.zan(&["why", "batteries"])),
-        "batteries main (2222222), pinned by mathlib's lake-manifest.json\n\
+        "batteries main (2222222), pinned by lake-manifest.json of mathlib\n\
          \x20 app (lakefile.toml:3) -> mathlib \"v1\" (lakefile.lean:6) -> batteries \"main\"\n\
          \x20 app (lakefile.toml:3) -> mathlib \"v1\" (lakefile.lean:7) -> aesop \"master\" \
-         (lakefile.toml:3) -> batteries \"v1\"   (not used: mathlib's pin wins)\n"
+         (lakefile.toml:3) -> batteries \"v1\"   (not used: the pin of mathlib wins)\n"
     );
     assert_eq!(
         ok(&ws.zan(&["why", "mathlib"])),
-        "mathlib v1 (1111111), pinned by app's lakefile.toml:3\n\
+        "mathlib v1 (1111111), pinned by lakefile.toml:3 of app\n\
          \x20 app (lakefile.toml:3) -> mathlib \"v1\"\n"
     );
     assert_eq!(
@@ -316,7 +316,7 @@ fn a_missing_clone_is_named_and_not_shown_as_a_leaf() {
     // still knows the owner.
     let text = ok(&ws.zan(&["why", "batteries"]));
     assert!(
-        text.starts_with("batteries main (2222222), pinned by mathlib's lake-manifest.json\n"),
+        text.starts_with("batteries main (2222222), pinned by lake-manifest.json of mathlib\n"),
         "{text}"
     );
     assert!(

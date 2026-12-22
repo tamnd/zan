@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use zan_catalogue::{Catalogue, Platform};
 use zan_cli::args::GlobalArgs;
+use zan_cli::value::is_on;
 use zan_errors::{Code, Diagnostic};
 use zan_output::{Event, Mode, format};
 use zan_store::Store;
@@ -159,15 +160,10 @@ fn open_store(dirs: &Dirs) -> Result<Store, Diagnostic> {
         .map_err(|e| e.to_diagnostic())
 }
 
-/// Whether an install syncs, for the value of `ZAN_NO_SYNC`. No value, an
-/// empty value, `0` and `false` (in any case) mean "sync", because they
-/// are the usual ways to say no. Any other value turns the syncs off.
+/// Whether an install syncs, for the value of `ZAN_NO_SYNC`. [`is_on`]
+/// reads the value, as for `ZAN_OFFLINE` and the other flags.
 fn syncs(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_none_or(|v| {
-        let v = v.to_string_lossy();
-        let v = v.trim();
-        v.is_empty() || v == "0" || v.eq_ignore_ascii_case("false")
-    })
+    !value.is_some_and(is_on)
 }
 
 fn install_one(
@@ -400,7 +396,8 @@ mod tests {
             Some("0"),
             Some("false"),
             Some("FALSE"),
-            Some(" 0 "),
+            Some("no"),
+            Some("Off"),
         ] {
             assert!(syncs(value.map(OsStr::new)), "{value:?}");
         }

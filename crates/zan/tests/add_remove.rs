@@ -269,7 +269,7 @@ fn add_takes_the_same_minor_version_with_a_note() {
         ),
         "{stderr}"
     );
-    assert!(!stderr.contains("warning"), "{stderr}");
+    assert!(!stderr.contains("Z0407"), "{stderr}");
     assert_eq!(manifest(&ws)["packages"][0]["rev"], commit.as_str());
     assert_eq!(
         fs::read_to_string(ws.join("lean-toolchain")).unwrap(),

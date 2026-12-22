@@ -39,7 +39,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zan_errors::{Code, Diagnostic};
 use zan_git::{CloneState, RemoteUrl, Rev};
 use zan_resolver::Step;
-use zan_resolver::path::{Refusal, check_inside, check_target, normalize};
+use zan_resolver::path::{Refusal, check_inside, check_target, join, normalize};
 
 use super::Error;
 use super::commit::{io_error, native};
@@ -488,6 +488,50 @@ impl<'s, 'a> Runner<'s, 'a> {
         }
         Ok(native(&base_dir, &rest))
     }
+}
+
+/// The steps that change something on the disk, for a dry run. A
+/// [`Runner`] does not change a clone that is at its commit, or a packages
+/// directory that is not there. This only reads the disk.
+pub(crate) fn changing<'s>(
+    ws: &Path,
+    git: &mut LazyGit<'_>,
+    steps: &'s [Step],
+) -> Result<Vec<&'s Step>, Error> {
+    // A rename that the dry run does not do: the clones are at the old path.
+    let mut renamed: Option<(&str, &str)> = None;
+    let mut out = Vec::new();
+    for step in steps {
+        let changes = match step {
+            Step::MovePackagesDir { from, to } => {
+                let there = fs::symlink_metadata(native(ws, &normalize(from))).is_ok();
+                if there {
+                    renamed = Some((from, to));
+                }
+                there
+            }
+            Step::Checkout { dir, commit, .. } => {
+                let now = renamed
+                    .and_then(|(from, to)| Some(join(from, &under(dir, to)?)))
+                    .unwrap_or_else(|| dir.clone());
+                let target = native(ws, &normalize(&now));
+                let is_dir = fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir());
+                let state = if is_dir {
+                    let git = git.git().map_err(Error::Git)?;
+                    git.clone_state(&target).map_err(Error::Git)?
+                } else {
+                    None
+                };
+                let head = state.and_then(|state| state.head);
+                head.is_none_or(|head| head.as_str() != commit)
+            }
+            Step::Copy { .. } => true,
+        };
+        if changes {
+            out.push(step);
+        }
+    }
+    Ok(out)
 }
 
 /// Clean the packages directory `packages_dir` after a kill: remove each
