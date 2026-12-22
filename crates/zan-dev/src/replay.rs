@@ -1,0 +1,1163 @@
+//! `zan-dev replay-setup-file`: compare the `setup-file` memo of the `lake`
+//! proxy with Lake (spec 18.3, level 2).
+//!
+//! The command sends many editor requests to the proxy, as the language
+//! server does: `lake setup-file <file> -` with the header of the file as
+//! JSON on stdin, sometimes with `--no-build --no-cache`. It asks Lake for
+//! the answer one time for each request in each state of the project, and
+//! checks that the proxy gives the same exit code and the same stdout,
+//! byte for byte.
+//!
+//! Between the requests it changes the project at random: it touches a
+//! file, edits the body or the imports of a file, changes an option in the
+//! lakefile, changes the manifest, and changes the toolchain if `--toolchain`
+//! names a second one. A memo that gives an old answer after one of these
+//! changes gives a difference. The seed of the random order is printed, so
+//! that a run can be done again.
+//!
+//! The command writes to the files of the project and puts them back at the
+//! end. Run it on a copy of the project.
+
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error;
+use std::fs;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use crate::measure::{self, Run, Samples};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// The options of the editor when it must not build (`dependencyBuildMode`
+/// is `never`).
+const NO_BUILD: [&str; 2] = ["--no-build", "--no-cache"];
+
+/// The module prefixes of the toolchain.
+const CORE: [&str; 4] = ["Init", "Std", "Lean", "Lake"];
+
+/// A call with a larger peak resident set than this started Lake. Lake
+/// loads the Lean runtime and uses more than 80 MB. The proxy uses less
+/// than 20 MB when it answers from its record, also for `import Mathlib`.
+const LAKE_RSS: u64 = 64 << 20;
+
+/// Where zan-dev cannot get the peak resident set: a call that used more
+/// processor time than this started Lake. On a busy machine, an answer from
+/// the record for a large project can also use more.
+const LAKE_CPU: Duration = Duration::from_millis(20);
+
+/// The endings that a body edit puts at the end of a file.
+const BODIES: [&str; 3] = [
+    "",
+    "\n-- zan-dev replay-setup-file: edit 1\n",
+    "\n-- zan-dev replay-setup-file: edit 2\n",
+];
+
+/// Lean options that a lakefile edit can add, in the order of preference.
+const LEAN_OPTIONS: [&str; 3] = [
+    "maxHeartbeats = 400000",
+    "maxRecDepth = 1024",
+    "synthInstance.maxHeartbeats = 40000",
+];
+
+const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--toolchain NAME] [--file FILE]... [--out FILE]";
+
+#[derive(Debug)]
+struct Options {
+    project: PathBuf,
+    lake: PathBuf,
+    requests: usize,
+    seed: u64,
+    edit_every: usize,
+    toolchain: Option<String>,
+    files: Vec<PathBuf>,
+    out: Option<PathBuf>,
+}
+
+fn parse_options(args: &[String]) -> Result<Options> {
+    let mut project = None;
+    let mut lake = None;
+    let mut options = Options {
+        project: PathBuf::new(),
+        lake: PathBuf::new(),
+        requests: 10_000,
+        seed: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos().try_into().unwrap_or(u64::MAX)),
+        edit_every: 25,
+        toolchain: None,
+        files: Vec::new(),
+        out: None,
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or_else(|| format!("`{arg}` needs a value"));
+        match arg.as_str() {
+            "--project" => project = Some(PathBuf::from(value()?)),
+            "--lake" => lake = Some(PathBuf::from(value()?)),
+            "--requests" => options.requests = value()?.parse()?,
+            "--seed" => options.seed = value()?.parse()?,
+            "--edit-every" => options.edit_every = value()?.parse::<usize>()?.max(1),
+            "--toolchain" => options.toolchain = Some(value()?.clone()),
+            "--file" => options.files.push(PathBuf::from(value()?)),
+            "--out" => options.out = Some(PathBuf::from(value()?)),
+            other => return Err(format!("unknown option `{other}`\n{USAGE}").into()),
+        }
+    }
+    options.project = fs::canonicalize(project.ok_or(USAGE)?)?;
+    let lake = lake.ok_or(USAGE)?;
+    options.lake = std::path::absolute(&lake)?;
+    Ok(options)
+}
+
+/// A request of the editor.
+#[derive(Debug, Clone)]
+struct Request {
+    /// The file, relative to the project.
+    file: PathBuf,
+    /// `true` for `--no-build --no-cache`.
+    no_build: bool,
+}
+
+/// A change to the project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Event {
+    Touch,
+    Body,
+    Import,
+    Lakefile,
+    Manifest,
+    Toolchain,
+}
+
+impl Event {
+    const ALL: [Event; 6] = [
+        Event::Touch,
+        Event::Body,
+        Event::Import,
+        Event::Lakefile,
+        Event::Manifest,
+        Event::Toolchain,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Event::Touch => "touch",
+            Event::Body => "body",
+            Event::Import => "import",
+            Event::Lakefile => "lakefile",
+            Event::Manifest => "manifest",
+            Event::Toolchain => "toolchain",
+        }
+    }
+}
+
+/// A source file of the project, as the replay changed it.
+#[derive(Debug)]
+struct Source {
+    original: String,
+    /// The module that an import edit added, if any.
+    import: Option<String>,
+    /// The index in [`BODIES`].
+    body: usize,
+}
+
+impl Source {
+    fn text(&self) -> String {
+        let mut text = self.original.clone();
+        if let Some(module) = &self.import {
+            let at = insert_point(&text, parse_header(&text).end);
+            let line = format!("import {module}\n");
+            if at == text.len() && !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            let at = at.min(text.len());
+            text.insert_str(at, &line);
+        }
+        text.push_str(BODIES[self.body]);
+        text
+    }
+}
+
+/// The project and the changes that the replay made to it. On drop, it
+/// writes the original files back.
+#[derive(Debug)]
+struct Project {
+    root: PathBuf,
+    /// The source files that the replay can change, by module name.
+    sources: BTreeMap<String, Source>,
+    /// The file of each module of the project.
+    files: BTreeMap<String, PathBuf>,
+    /// The imports of each module of the project, as they are now.
+    imports: BTreeMap<String, Vec<String>>,
+    /// Module files (`module` in the header).
+    modules: BTreeSet<String>,
+    /// Other files that the replay changed, with their original contents.
+    others: BTreeMap<PathBuf, Vec<u8>>,
+    lakefile: PathBuf,
+    toolchain: String,
+    alternative: Option<String>,
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        for (module, source) in &self.sources {
+            if source.import.is_some() || source.body != 0 {
+                let _ = fs::write(self.root.join(&self.files[module]), &source.original);
+            }
+        }
+        for (path, bytes) in &self.others {
+            let _ = fs::write(path, bytes);
+        }
+    }
+}
+
+impl Project {
+    fn open(root: &Path, chosen: &[PathBuf], alternative: Option<String>) -> Result<Project> {
+        let lakefile = ["lakefile.toml", "lakefile.lean"]
+            .iter()
+            .map(|name| root.join(name))
+            .find(|path| path.is_file())
+            .ok_or_else(|| format!("{} has no lakefile", root.display()))?;
+        let toolchain = fs::read_to_string(root.join("lean-toolchain"))
+            .map_err(|e| format!("cannot read the lean-toolchain file: {e}"))?;
+        let mut all = Vec::new();
+        lean_files(root, Path::new(""), &mut all)?;
+        let mut files = BTreeMap::new();
+        let mut imports = BTreeMap::new();
+        let mut modules = BTreeSet::new();
+        let mut texts = BTreeMap::new();
+        for file in all {
+            let text = fs::read_to_string(root.join(&file))?;
+            let name = module_name(&file);
+            let header = parse_header(&text);
+            if header.is_module {
+                modules.insert(name.clone());
+            }
+            imports.insert(name.clone(), header.modules());
+            files.insert(name.clone(), file);
+            texts.insert(name, text);
+        }
+        let chosen: Vec<String> = if chosen.is_empty() {
+            files.keys().cloned().collect()
+        } else {
+            chosen.iter().map(|file| module_name(file)).collect()
+        };
+        let mut sources = BTreeMap::new();
+        for name in chosen {
+            let original = texts
+                .remove(&name)
+                .ok_or_else(|| format!("no source file for the module {name}"))?;
+            let source = Source {
+                original,
+                import: None,
+                body: 0,
+            };
+            sources.insert(name, source);
+        }
+        if sources.is_empty() {
+            return Err(format!("{} has no Lean file", root.display()).into());
+        }
+        Ok(Project {
+            root: root.to_path_buf(),
+            sources,
+            files,
+            imports,
+            modules,
+            others: BTreeMap::new(),
+            lakefile,
+            toolchain,
+            alternative,
+        })
+    }
+
+    /// The requests: each chosen file, with and without `--no-build`.
+    fn requests(&self) -> Vec<Request> {
+        self.sources
+            .keys()
+            .flat_map(|name| {
+                [false, true].map(|no_build| Request {
+                    file: self.files[name].clone(),
+                    no_build,
+                })
+            })
+            .collect()
+    }
+
+    /// `true` if the project uses the toolchain of `--toolchain` now.
+    fn on_alternative(&self) -> Result<bool> {
+        Ok(fs::read_to_string(self.root.join("lean-toolchain"))? != self.toolchain)
+    }
+
+    /// `true` if `module` and all that it imports are in the project or in
+    /// the toolchain. Lake does not build a dependency for such a file.
+    fn is_light(&self, module: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![module.to_owned()];
+        while let Some(name) = todo.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            match self.imports.get(&name) {
+                Some(imports) => todo.extend(imports.iter().cloned()),
+                None if is_core(&name) => {}
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// `true` if `from` imports `to`, also through other modules.
+    fn reaches(&self, from: &str, to: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![from.to_owned()];
+        while let Some(name) = todo.pop() {
+            if name == to {
+                return true;
+            }
+            if seen.insert(name.clone())
+                && let Some(imports) = self.imports.get(&name)
+            {
+                todo.extend(imports.iter().cloned());
+            }
+        }
+        false
+    }
+
+    /// A hash of all the files that the replay changes, as they are now.
+    fn state(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for source in self.sources.values() {
+            source.import.hash(&mut hasher);
+            source.body.hash(&mut hasher);
+        }
+        for path in [
+            self.lakefile.clone(),
+            self.root.join("lake-manifest.json"),
+            self.root.join("lean-toolchain"),
+        ] {
+            fs::read(&path).unwrap_or_default().hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    fn write_source(&mut self, module: &str) -> Result<()> {
+        let text = self.sources[module].text();
+        self.imports
+            .insert(module.to_owned(), parse_header(&text).modules());
+        fs::write(self.root.join(&self.files[module]), text)?;
+        Ok(())
+    }
+
+    /// Write `bytes` to `path`, and keep the original contents of `path`.
+    fn write_other(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        if !self.others.contains_key(path) {
+            let original = fs::read(path).unwrap_or_default();
+            self.others.insert(path.to_path_buf(), original);
+        }
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    /// The original contents of `path` and the contents now.
+    fn other(&self, path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+        let now = fs::read(path)?;
+        let original = self
+            .others
+            .get(path)
+            .cloned()
+            .unwrap_or_else(|| now.clone());
+        Ok((original, now))
+    }
+
+    /// Make the change `event`. Return a description, or `None` if the
+    /// change is not possible now.
+    fn change(&mut self, event: Event, rng: &mut Rng) -> Result<Option<String>> {
+        let names: Vec<String> = self.sources.keys().cloned().collect();
+        let module = names[rng.below(names.len())].clone();
+        let path = self.root.join(&self.files[&module]);
+        Ok(Some(match event {
+            Event::Touch => {
+                fs::File::options()
+                    .write(true)
+                    .open(&path)?
+                    .set_modified(SystemTime::now())?;
+                format!("touch {}", self.files[&module].display())
+            }
+            Event::Body => {
+                let source = self.sources.get_mut(&module).ok_or("no source")?;
+                source.body = (source.body + 1 + rng.below(BODIES.len() - 1)) % BODIES.len();
+                let body = source.body;
+                self.write_source(&module)?;
+                format!("body {} {body}", self.files[&module].display())
+            }
+            Event::Import => {
+                let text = if let Some(old) = self.sources[&module].import.clone() {
+                    self.sources.get_mut(&module).ok_or("no source")?.import = None;
+                    format!("unimport {old} in {}", self.files[&module].display())
+                } else {
+                    let candidates: Vec<String> = self
+                        .sources
+                        .keys()
+                        .filter(|other| **other != module && !self.reaches(other, &module))
+                        .filter(|other| {
+                            !self.modules.contains(&module) || self.modules.contains(*other)
+                        })
+                        .filter(|other| !self.imports[&module].contains(other))
+                        .cloned()
+                        .collect();
+                    let Some(other) = candidates.get(rng.below(candidates.len().max(1))) else {
+                        return Ok(None);
+                    };
+                    let other = other.clone();
+                    let text = format!("import {other} in {}", self.files[&module].display());
+                    self.sources.get_mut(&module).ok_or("no source")?.import = Some(other);
+                    text
+                };
+                self.write_source(&module)?;
+                text
+            }
+            Event::Lakefile => {
+                let lakefile = self.lakefile.clone();
+                let (original, now) = self.other(&lakefile)?;
+                let next = if now == original {
+                    edit_lakefile(&lakefile, &original)
+                } else {
+                    original
+                };
+                self.write_other(&lakefile, &next)?;
+                format!(
+                    "lakefile {}",
+                    u8::from(fs::read(&lakefile)? != self.others[&lakefile])
+                )
+            }
+            Event::Manifest => {
+                let manifest = self.root.join("lake-manifest.json");
+                let (original, now) = self.other(&manifest)?;
+                let next = if now == original {
+                    let mut bytes = original;
+                    bytes.extend_from_slice(b"\n");
+                    bytes
+                } else {
+                    original
+                };
+                self.write_other(&manifest, &next)?;
+                "manifest".to_owned()
+            }
+            Event::Toolchain => {
+                let Some(alternative) = self.alternative.clone() else {
+                    return Ok(None);
+                };
+                let file = self.root.join("lean-toolchain");
+                let next = if self.on_alternative()? {
+                    self.toolchain.clone()
+                } else {
+                    if !self.sources.keys().any(|name| self.is_light(name)) {
+                        return Ok(None);
+                    }
+                    format!("{alternative}\n")
+                };
+                self.write_other(&file, next.as_bytes())?;
+                format!("toolchain {}", next.trim())
+            }
+        }))
+    }
+}
+
+/// The lakefile `bytes` with one more Lean option.
+fn edit_lakefile(path: &Path, bytes: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    if path.extension().is_some_and(|e| e == "lean") {
+        return format!("{text}\n-- zan-dev replay-setup-file: lakefile edit\n").into_bytes();
+    }
+    let option = LEAN_OPTIONS
+        .iter()
+        .find(|option| {
+            let key = option.split(' ').next().unwrap_or_default();
+            !text.lines().any(|line| line.trim_start().starts_with(key))
+        })
+        .unwrap_or(&LEAN_OPTIONS[0]);
+    match text.find("[leanOptions]") {
+        Some(at) => {
+            let end = text[at..].find('\n').map_or(text.len(), |n| at + n + 1);
+            let mut out = text.clone();
+            if end == text.len() && !text.ends_with('\n') {
+                out.push('\n');
+            }
+            out.insert_str(end.min(out.len()), &format!("{option}\n"));
+            out.into_bytes()
+        }
+        None => format!("{text}\n[leanOptions]\n{option}\n").into_bytes(),
+    }
+}
+
+/// Add the `.lean` files below `root/dir` to `out`, without `.lake`, hidden
+/// directories and the lakefile.
+fn lean_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(root.join(dir))?.collect::<std::io::Result<_>>()?;
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.starts_with('.') {
+            continue;
+        }
+        let rel = dir.join(&name);
+        if entry.file_type()?.is_dir() {
+            lean_files(root, &rel, out)?;
+        } else if text.ends_with(".lean") && rel != Path::new("lakefile.lean") {
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+/// The module name of a file below the root of the package.
+fn module_name(file: &Path) -> String {
+    let stem = file.with_extension("");
+    stem.components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn is_core(module: &str) -> bool {
+    let root = module.split('.').next().unwrap_or_default();
+    CORE.contains(&root)
+}
+
+/// An `import` in a header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Import {
+    module: String,
+    all: bool,
+    public: bool,
+    meta: bool,
+}
+
+/// The header of a Lean file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Header {
+    is_module: bool,
+    imports: Vec<Import>,
+    /// The byte offset of the end of the header.
+    end: usize,
+}
+
+impl Header {
+    fn modules(&self) -> Vec<String> {
+        self.imports.iter().map(|i| i.module.clone()).collect()
+    }
+
+    /// The header as the language server writes it on the stdin of
+    /// `lake setup-file`: `toJson header` of Lean, compressed, with the
+    /// keys in order, and a newline.
+    pub(crate) fn to_json_line(&self) -> Vec<u8> {
+        let imports: Vec<Value> = self
+            .imports
+            .iter()
+            .map(|import| {
+                json!({
+                    "importAll": import.all,
+                    "isExported": !self.is_module || import.public,
+                    "isMeta": import.meta,
+                    "module": import.module,
+                })
+            })
+            .collect();
+        let header = json!({ "imports": imports, "isModule": self.is_module });
+        let mut line = header.to_string().into_bytes();
+        line.push(b'\n');
+        line
+    }
+}
+
+/// The words of a Lean file, without comments, with their byte offsets.
+struct Words<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Iterator for Words<'a> {
+    type Item = (&'a str, usize);
+
+    fn next(&mut self) -> Option<(&'a str, usize)> {
+        let bytes = self.text.as_bytes();
+        loop {
+            while self.at < bytes.len() && bytes[self.at].is_ascii_whitespace() {
+                self.at += 1;
+            }
+            let rest = &bytes[self.at..];
+            if rest.starts_with(b"--") {
+                self.at += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+            } else if rest.starts_with(b"/-") {
+                let mut depth = 0usize;
+                let mut i = 0;
+                while i < rest.len() {
+                    if rest[i..].starts_with(b"/-") {
+                        depth += 1;
+                        i += 2;
+                    } else if rest[i..].starts_with(b"-/") {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.at += i;
+            } else {
+                break;
+            }
+        }
+        if self.at >= bytes.len() {
+            return None;
+        }
+        let start = self.at;
+        let mut quoted = false;
+        while self.at < bytes.len() {
+            let rest = &self.text[self.at..];
+            let c = rest.chars().next()?;
+            if c == '«' {
+                quoted = true;
+            } else if c == '»' {
+                quoted = false;
+            } else if !quoted
+                && (c.is_whitespace() || rest.starts_with("--") || rest.starts_with("/-"))
+            {
+                break;
+            }
+            self.at += c.len_utf8();
+        }
+        Some((&self.text[start..self.at], start))
+    }
+}
+
+/// Read the header of a Lean file: `module`, `prelude` and the imports.
+pub(crate) fn parse_header(text: &str) -> Header {
+    let mut words = Words { text, at: 0 }.peekable();
+    let mut header = Header {
+        is_module: false,
+        imports: Vec::new(),
+        end: 0,
+    };
+    let end = |word: &str, at: usize| at + word.len();
+    if let Some(&(word @ "module", at)) = words.peek() {
+        header.is_module = true;
+        header.end = end(word, at);
+        words.next();
+    }
+    if let Some(&(word @ "prelude", at)) = words.peek() {
+        header.end = end(word, at);
+        words.next();
+    }
+    loop {
+        let mut import = Import {
+            module: String::new(),
+            all: false,
+            public: false,
+            meta: false,
+        };
+        let mut word = words.next();
+        if let Some(("public", _)) = word {
+            import.public = true;
+            word = words.next();
+        }
+        if let Some(("meta", _)) = word {
+            import.meta = true;
+            word = words.next();
+        }
+        if !matches!(word, Some(("import", _))) {
+            break;
+        }
+        let mut word = words.next();
+        if let Some(("all", _)) = word {
+            import.all = true;
+            word = words.next();
+        }
+        let Some((name, at)) = word else {
+            break;
+        };
+        name.clone_into(&mut import.module);
+        header.end = end(name, at);
+        header.imports.push(import);
+    }
+    header
+}
+
+/// The offset of the start of the line after the header that ends at
+/// `end`.
+fn insert_point(text: &str, end: usize) -> usize {
+    if end == 0 {
+        return 0;
+    }
+    text[end..].find('\n').map_or(text.len(), |n| end + n + 1)
+}
+
+/// A small random generator (`SplitMix64`), so that a seed gives the same run
+/// on each computer.
+#[derive(Debug)]
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A number below `n`, or 0 if `n` is 0.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the result is below n, which is a usize"
+    )]
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+}
+
+/// The answer of a program to a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Answer {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+}
+
+/// A difference between the proxy and Lake.
+#[derive(Debug)]
+struct Difference {
+    step: usize,
+    request: Request,
+    lake: Answer,
+    zan: Answer,
+    zan_stderr: Vec<u8>,
+    events: Vec<String>,
+}
+
+/// What the replay saw.
+#[derive(Debug, Default)]
+struct Tally {
+    events: BTreeMap<&'static str, usize>,
+    history: Vec<String>,
+    lake: Vec<Duration>,
+    hits: Vec<Duration>,
+    misses: Vec<Duration>,
+    repeats: usize,
+    repeats_with_lake: usize,
+    refreshed: usize,
+    differences: Vec<Difference>,
+}
+
+/// Runs the real Lake and the proxy.
+#[derive(Debug)]
+struct Runner {
+    project: PathBuf,
+    proxy: PathBuf,
+    zan: PathBuf,
+    /// The real `lake` of each toolchain, by the contents of
+    /// `lean-toolchain`.
+    lakes: HashMap<String, PathBuf>,
+}
+
+impl Runner {
+    fn command(&self, program: &Path, request: &Request) -> Command {
+        let mut command = Command::new(program);
+        command
+            .current_dir(&self.project)
+            .arg("setup-file")
+            .arg(&request.file)
+            .arg("-");
+        if request.no_build {
+            command.args(NO_BUILD);
+        }
+        command
+    }
+
+    /// The real `lake` of the toolchain of the project now.
+    fn real_lake(&mut self) -> Result<PathBuf> {
+        let toolchain = fs::read_to_string(self.project.join("lean-toolchain"))?;
+        if let Some(lake) = self.lakes.get(&toolchain) {
+            return Ok(lake.clone());
+        }
+        let mut command = Command::new(&self.zan);
+        command
+            .args(["toolchain", "which", "lake"])
+            .current_dir(&self.project);
+        let lake = measure::output(command)
+            .map(|text| PathBuf::from(text.trim()))
+            .ok_or_else(|| format!("`zan toolchain which lake` failed for {}", toolchain.trim()))?;
+        self.lakes.insert(toolchain, lake.clone());
+        Ok(lake)
+    }
+
+    fn lake(&mut self, request: &Request, header: &[u8]) -> Result<(Answer, Run)> {
+        let lake = self.real_lake()?;
+        let run = measure::run(&mut self.command(&lake, request), Some(header), true)?;
+        let answer = Answer {
+            code: run.code,
+            stdout: run.stdout.clone(),
+        };
+        Ok((answer, run))
+    }
+
+    fn zan(&self, request: &Request, header: &[u8]) -> Result<(Answer, Run)> {
+        let run = measure::run(&mut self.command(&self.proxy, request), Some(header), true)?;
+        let answer = Answer {
+            code: run.code,
+            stdout: run.stdout.clone(),
+        };
+        Ok((answer, run))
+    }
+}
+
+pub(crate) fn run(args: &[String]) -> Result<()> {
+    let options = parse_options(args)?;
+    let mut project = Project::open(&options.project, &options.files, options.toolchain.clone())?;
+    let requests = project.requests();
+    let mut runner = Runner {
+        project: options.project.clone(),
+        proxy: options.lake.clone(),
+        zan: fs::canonicalize(&options.lake)?,
+        lakes: HashMap::new(),
+    };
+    let load_before = measure::load();
+    println!(
+        "seed {} (run again with --seed {})",
+        options.seed, options.seed
+    );
+    println!(
+        "{}: {} files, {} requests, a change every {} requests on average, load {}",
+        options.project.display(),
+        project.sources.len(),
+        options.requests,
+        options.edit_every,
+        measure::load_text(load_before),
+    );
+    let mut rng = Rng(options.seed);
+    let tally = replay(&options, &mut project, &requests, &mut runner, &mut rng)?;
+    drop(project);
+    let load_after = measure::load();
+    let report = report(&options, &tally, &runner, load_before, load_after);
+    print_summary(&tally, load_after);
+    if let Some(out) = &options.out {
+        fs::write(out, serde_json::to_string_pretty(&report)? + "\n")?;
+        println!("wrote {}", out.display());
+    }
+    if tally.differences.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the proxy and Lake gave {} different answers",
+            tally.differences.len()
+        )
+        .into())
+    }
+}
+
+fn replay(
+    options: &Options,
+    project: &mut Project,
+    requests: &[Request],
+    runner: &mut Runner,
+    rng: &mut Rng,
+) -> Result<Tally> {
+    let mut tally = Tally::default();
+    let mut answers: HashMap<(usize, u64, u64), Answer> = HashMap::new();
+    let mut asked: HashMap<usize, usize> = HashMap::new();
+    let mut epoch = 0usize;
+    for step in 0..options.requests {
+        if rng.below(options.edit_every) == 0 {
+            let event = Event::ALL[rng.below(Event::ALL.len())];
+            if let Some(text) = project.change(event, rng)? {
+                *tally.events.entry(event.name()).or_default() += 1;
+                tally.history.push(format!("{step}: {text}"));
+                epoch += 1;
+            }
+        }
+        let alternative = project.on_alternative()?;
+        let allowed: Vec<usize> = (0..requests.len())
+            .filter(|&i| !alternative || project.is_light(&module_name(&requests[i].file)))
+            .collect();
+        let Some(&index) = allowed.get(rng.below(allowed.len())) else {
+            // No file can be asked for with the other toolchain. Go back.
+            project.change(Event::Toolchain, rng)?;
+            epoch += 1;
+            continue;
+        };
+        let request = &requests[index];
+        let text = fs::read_to_string(project.root.join(&request.file))?;
+        let header = parse_header(&text).to_json_line();
+        let mut hasher = DefaultHasher::new();
+        header.hash(&mut hasher);
+        let key = (index, hasher.finish(), project.state());
+        if let Entry::Vacant(entry) = answers.entry(key) {
+            let (answer, run) = runner.lake(request, &header)?;
+            tally.lake.push(run.wall);
+            entry.insert(answer);
+        }
+        let (zan, run) = runner.zan(request, &header)?;
+        let repeat = asked.insert(index, epoch) == Some(epoch);
+        let ran_lake = match run.max_rss {
+            Some(rss) => rss > LAKE_RSS,
+            None => run.cpu.is_some_and(|cpu| cpu > LAKE_CPU),
+        };
+        if repeat {
+            tally.repeats += 1;
+            tally.repeats_with_lake += usize::from(ran_lake);
+        }
+        if ran_lake {
+            tally.misses.push(run.wall);
+        } else {
+            tally.hits.push(run.wall);
+        }
+        if answers[&key] != zan {
+            let (fresh, lake_run) = runner.lake(request, &header)?;
+            tally.lake.push(lake_run.wall);
+            if fresh == zan {
+                tally.refreshed += 1;
+            } else {
+                let start = tally.history.len().saturating_sub(5);
+                eprintln!(
+                    "difference at step {step}: {} {}: Lake exit {:?} with {} bytes, zan exit {:?} with {} bytes, after: {}",
+                    request.file.display(),
+                    if request.no_build { "--no-build" } else { "" },
+                    fresh.code,
+                    fresh.stdout.len(),
+                    zan.code,
+                    zan.stdout.len(),
+                    tally.history[start..].join("; "),
+                );
+                tally.differences.push(Difference {
+                    step,
+                    request: request.clone(),
+                    lake: fresh.clone(),
+                    zan,
+                    zan_stderr: run.stderr,
+                    events: tally.history[start..].to_vec(),
+                });
+            }
+            answers.insert(key, fresh);
+        }
+        if (step + 1) % 500 == 0 {
+            let hits = Samples::new(tally.hits.iter().copied());
+            eprintln!(
+                "{}/{}: {} differences, {} hits (median {}), Lake ran {} times",
+                step + 1,
+                options.requests,
+                tally.differences.len(),
+                hits.len(),
+                measure::ms_text(hits.median()),
+                tally.lake.len(),
+            );
+        }
+    }
+    Ok(tally)
+}
+
+fn lossy(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.chars().take(4000).collect()
+}
+
+fn report(
+    options: &Options,
+    tally: &Tally,
+    runner: &Runner,
+    load_before: Option<[f64; 3]>,
+    load_after: Option<[f64; 3]>,
+) -> Value {
+    let lakes: BTreeMap<String, Value> = runner
+        .lakes
+        .iter()
+        .map(|(toolchain, lake)| {
+            let version = measure::version(lake, &options.project);
+            (
+                toolchain.trim().to_owned(),
+                json!({ "lake": lake, "version": version }),
+            )
+        })
+        .collect();
+    let differences: Vec<Value> = tally
+        .differences
+        .iter()
+        .map(|d| {
+            json!({
+                "step": d.step,
+                "file": d.request.file,
+                "no_build": d.request.no_build,
+                "lake": { "code": d.lake.code, "stdout": lossy(&d.lake.stdout) },
+                "zan": { "code": d.zan.code, "stdout": lossy(&d.zan.stdout), "stderr": lossy(&d.zan_stderr) },
+                "events": d.events,
+            })
+        })
+        .collect();
+    json!({
+        "seed": options.seed,
+        "project": options.project,
+        "requests": options.requests,
+        "edit_every": options.edit_every,
+        "machine": measure::machine(),
+        "load_before": measure::load_json(load_before),
+        "load_after": measure::load_json(load_after),
+        "loaded": measure::is_loaded(load_before) || measure::is_loaded(load_after),
+        "zan": measure::version(&runner.zan, &options.project),
+        "toolchains": lakes,
+        "events": tally.events,
+        "lake_runs_ms": Samples::new(tally.lake.iter().copied()).to_json(),
+        "hits_ms": Samples::new(tally.hits.iter().copied()).to_json(),
+        "misses_ms": Samples::new(tally.misses.iter().copied()).to_json(),
+        "repeats": tally.repeats,
+        "repeats_with_lake": tally.repeats_with_lake,
+        "refreshed": tally.refreshed,
+        "differences": differences,
+        "history": tally.history,
+    })
+}
+
+fn print_summary(tally: &Tally, load_after: Option<[f64; 3]>) {
+    let events: Vec<String> = tally
+        .events
+        .iter()
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    let lake = Samples::new(tally.lake.iter().copied());
+    let hits = Samples::new(tally.hits.iter().copied());
+    let misses = Samples::new(tally.misses.iter().copied());
+    println!("changes: {}", events.join(", "));
+    println!(
+        "lake setup-file: {} runs, median {}, 95% {}",
+        lake.len(),
+        measure::ms_text(lake.median()),
+        measure::ms_text(lake.quantile(0.95)),
+    );
+    println!(
+        "proxy from the record: {} answers, median {}, 95% {}, max {}",
+        hits.len(),
+        measure::ms_text(hits.median()),
+        measure::ms_text(hits.quantile(0.95)),
+        measure::ms_text(hits.quantile(1.0)),
+    );
+    println!(
+        "proxy that ran Lake: {} answers, median {}",
+        misses.len(),
+        measure::ms_text(misses.median()),
+    );
+    println!(
+        "repeats: {}, of which {} ran Lake; answers of Lake that changed with no change of the files (a build ran in between): {}",
+        tally.repeats, tally.repeats_with_lake, tally.refreshed
+    );
+    println!(
+        "differences: {}, load after {}",
+        tally.differences.len(),
+        measure::load_text(load_after)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headers_are_read() {
+        let text = "/- Copyright -/\nmodule\n\npublic import A.B -- note\nimport all C\nmeta import D\n\npublic section\n";
+        let header = parse_header(text);
+        assert!(header.is_module);
+        assert_eq!(header.modules(), ["A.B", "C", "D"]);
+        assert!(header.imports[0].public && header.imports[1].all && header.imports[2].meta);
+        assert_eq!(
+            &text[..header.end],
+            "/- Copyright -/\nmodule\n\npublic import A.B -- note\nimport all C\nmeta import D"
+        );
+        assert_eq!(
+            String::from_utf8(header.to_json_line()).unwrap(),
+            concat!(
+                r#"{"imports":[{"importAll":false,"isExported":true,"isMeta":false,"module":"A.B"},"#,
+                r#"{"importAll":true,"isExported":false,"isMeta":false,"module":"C"},"#,
+                r#"{"importAll":false,"isExported":false,"isMeta":true,"module":"D"}],"isModule":true}"#,
+                "\n"
+            )
+        );
+    }
+
+    #[test]
+    fn plain_files_export_their_imports() {
+        let header =
+            parse_header("import Mathlib.Data.Nat\n/-! doc -/\ntheorem t : True := trivial\n");
+        assert!(!header.is_module);
+        assert_eq!(header.modules(), ["Mathlib.Data.Nat"]);
+        assert!(
+            String::from_utf8(header.to_json_line())
+                .unwrap()
+                .contains(r#""isExported":true"#)
+        );
+        assert_eq!(parse_header("def x := 1\n").imports, []);
+    }
+
+    #[test]
+    fn an_import_goes_after_the_header() {
+        let source = Source {
+            original: "import A\n\ndef x := 1\n".to_owned(),
+            import: Some("B".to_owned()),
+            body: 1,
+        };
+        assert_eq!(
+            source.text(),
+            format!("import A\nimport B\n\ndef x := 1\n{}", BODIES[1])
+        );
+        let source = Source {
+            original: "def x := 1".to_owned(),
+            import: Some("B".to_owned()),
+            body: 0,
+        };
+        assert_eq!(source.text(), "import B\ndef x := 1");
+    }
+
+    #[test]
+    fn the_lakefile_gets_an_option() {
+        let toml = b"name = \"p\"\n\n[leanOptions]\nautoImplicit = false\n";
+        let edited = edit_lakefile(Path::new("lakefile.toml"), toml);
+        assert_eq!(
+            String::from_utf8(edited).unwrap(),
+            "name = \"p\"\n\n[leanOptions]\nmaxHeartbeats = 400000\nautoImplicit = false\n"
+        );
+        let edited = edit_lakefile(Path::new("lakefile.toml"), b"name = \"p\"\n");
+        assert!(
+            String::from_utf8(edited)
+                .unwrap()
+                .ends_with("[leanOptions]\nmaxHeartbeats = 400000\n")
+        );
+    }
+
+    #[test]
+    fn the_seed_gives_the_same_numbers() {
+        let mut a = Rng(7);
+        let mut b = Rng(7);
+        let first: Vec<usize> = (0..5).map(|_| a.below(100)).collect();
+        let second: Vec<usize> = (0..5).map(|_| b.below(100)).collect();
+        assert_eq!(first, second);
+        assert_eq!(a.below(0), 0);
+    }
+
+    #[test]
+    fn module_names_come_from_paths() {
+        assert_eq!(module_name(Path::new("A/B/C.lean")), "A.B.C");
+        assert_eq!(module_name(Path::new("./Main.lean")), "Main");
+        assert!(is_core("Std.Data.HashMap"));
+        assert!(!is_core("Mathlib.Tactic"));
+    }
+}

@@ -4,6 +4,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `zan-dev bench` runs the commands of the 0.1 claims with zan, with elan and Lake, and with the toolchain directly: `lean --version`, `lake env`, `lake setup-file` the first time and again, `elan show`, and `lake exe cache get` with nothing to do when the project uses Mathlib. It makes 3 warm-up runs and 10 measured runs of each, and it changes the order of the tools on each run. It writes a table and a JSON file with the median, the 95% interval, the CPU time, the peak RSS, the load before and after each scenario, the machine, the versions and the revision of the project.
+- `zan-dev replay-setup-file` replays editor requests against `lake setup-file` through the proxy and compares the exit code and stdout with the answer of Lake, byte for byte. Between the requests it changes the project: it touches files, changes a body or an import, changes the lakefile, the manifest and the toolchain. It asks Lake once for each request and state, and asks Lake again when the answers are not the same, because a build can change the answer of `--no-build`. It prints the seed, so a run can be repeated, and the times of the answers from the record.
+
 ## 0.0.3 - 2026-12-22
 
 This release installs and runs Lean toolchains. It is the first release with installers and packages, and the first that is not a GitHub pre-release. Install it with `curl -LsSf https://zan.tamnd.com/install.sh | sh` on Linux and macOS, `irm https://zan.tamnd.com/install.ps1 | iex` on Windows, `brew install tamnd/tap/zan`, `scoop install tamnd/zan`, or `cargo install zan --locked && zan self install`. The image `ghcr.io/tamnd/zan` has zan, the proxies and git. The `toolchain`, `cache`, `gc`, `new`, `init`, `doctor` and `self` commands work, and the `lean` and `lake` proxies run the active toolchain. Build a project with `lake build` through the proxy. `zan build`, `zan add`, `zan update` and the other package commands are not available yet, and they exit with status 1.

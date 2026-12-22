@@ -3,6 +3,8 @@
 //! ```text
 //! zan-dev catalogue [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]
 //! zan-dev catalogue --check [--data DIR]
+//! zan-dev bench --project DIR --zan DIR [--elan DIR] [--file FILE] [--runs N] [--warmup N] [--only ID]... [--out FILE]
+//! zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--toolchain NAME] [--file FILE]... [--out FILE]
 //! ```
 //!
 //! `catalogue` makes the toolchain catalogue again from
@@ -15,10 +17,17 @@
 //! `--unpack v4.37.1/linux` also downloads that asset, extracts it with
 //! `zan-fetch` and records the unpacked size, the number of entries and the
 //! tree hash of `zan-store`.
+//!
+//! `bench` times the commands of zan against elan and Lake (spec 13.9).
+//! `replay-setup-file` compares the `setup-file` memo of the `lake` proxy
+//! with Lake over many editor requests (spec 18.3).
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod bench;
 mod catalogue;
+mod measure;
+mod replay;
 
 use std::process::ExitCode;
 
@@ -26,8 +35,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("catalogue") => catalogue::run(&args[1..]),
+        Some("bench") => bench::run(&args[1..]),
+        Some("replay-setup-file") => replay::run(&args[1..]),
         _ => Err(
-            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]"
+            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]"
                 .into(),
         ),
     };
