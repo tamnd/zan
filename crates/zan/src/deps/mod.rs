@@ -590,41 +590,14 @@ fn show_kept(last: &Last<'_>, removing: &Removing<'_>, out: &Output) {
 /// directory, has a `require` of `name`. zan reads a `lakefile.lean` as
 /// text, with no Lean.
 fn needs(last: &Last<'_>, entry: &PackageEntry, name: &Name, lake: LakeVersion) -> bool {
-    let Ok(dir) = zan_resolver::entry_dir(entry, &last.disk.root.packages_dir, false) else {
-        return false;
-    };
-    let file = entry.config_file.as_str();
-    let is_lean = |file: &str| {
-        std::path::Path::new(file)
-            .extension()
-            .is_some_and(|e| e == "lean")
-    };
-    let has_ext = std::path::Path::new(file)
-        .extension()
-        .is_some_and(|e| e == "lean" || e == "toml");
-    let candidates = if has_ext {
-        vec![file.to_owned()]
-    } else {
-        vec![format!("{file}.lean"), format!("{file}.toml")]
-    };
-    let Some((file, text)) = candidates.into_iter().find_map(|file| {
-        let text = std::fs::read_to_string(last.disk.ws.join(&dir).join(&file)).ok()?;
-        Some((file, text))
-    }) else {
-        return false;
-    };
-    if is_lean(&file) {
-        return zan_lakefile::lean_requires(&text).is_some_and(|requires| {
-            requires
-                .iter()
-                .filter_map(|r| r.name.as_ref())
-                .any(|n| lake_name(&n.plain()) == *name)
-        });
-    }
-    Lakefile::parse(&file, &text, lake)
-        .ok()
-        .and_then(|lakefile| config_of_toml(&lakefile).ok())
-        .is_some_and(|config| config.requires.iter().any(|r| r.name == *name))
+    crate::graph::package_requires(
+        last.disk.ws,
+        entry,
+        &last.disk.root.packages_dir,
+        false,
+        lake,
+    )
+    .is_ok_and(|requires| requires.list.iter().any(|r| r.name == *name))
 }
 
 /// The detail that says which files zan wrote.
