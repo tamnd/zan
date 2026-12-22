@@ -221,6 +221,9 @@ struct Plan<'p> {
     names: String,
     /// `add`, `remove` or `update --promote`.
     command: &'static str,
+    /// The entries of `zan add`. zan warns when one of them is not at the
+    /// pin of Mathlib.
+    added: &'p [NewRequire],
 }
 
 impl Plan<'_> {
@@ -253,7 +256,9 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
         if session.found.lang == ConfigLang::Lean {
             let active = session.active()?;
             let lake = lake_version(&active.name.to_string())?;
-            choose(session, &active, &[], &mut wanted, out)?;
+            let file = zan_manifest::DEFAULT_MANIFEST_FILE;
+            let old = parsed(&Snapshot::take(&ws, file)?);
+            choose(session, &active, &[], old.as_ref(), &mut wanted, out)?;
             let lines = wanted
                 .iter()
                 .map(|new| zan_lakefile::lean_require_line(new, lake))
@@ -267,6 +272,7 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
             session,
             &opened.active,
             &opened.config.requires,
+            parsed(&opened.start.manifest).as_ref(),
             &mut wanted,
             out,
         )?;
@@ -284,6 +290,7 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
             lines,
             names,
             command: "add",
+            added: &wanted,
         };
         let job = Job {
             to_update: wanted.iter().map(|w| lake_name(&w.name)).collect(),
@@ -323,6 +330,7 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             lines,
             names,
             command: "remove",
+            added: &[],
         };
         let old = opened
             .start
@@ -451,6 +459,8 @@ pub(crate) fn promote(
             lines,
             names,
             command: "update --promote",
+            // The loop above gives the note about the Mathlib cache.
+            added: &[],
         };
         resolve_and_write(session, &job, &plan, opened.start, None, global, out)
     })
@@ -567,6 +577,7 @@ fn resolve_and_write(
     let mut ended = Ended::Done;
     let mut finish = |last: &Last<'_>, git: &mut LazyGit<'_>| {
         hooks::check(last, job, global)?;
+        warn_mathlib(last, plan.added, out);
         let written = write(last, git, plan, out)?;
         if let Some(removing) = removing {
             show_kept(last, removing, out);
@@ -584,6 +595,22 @@ fn resolve_and_write(
             names: plan.names.clone(),
         }
         .into()),
+    }
+}
+
+/// Warn for each entry of `zan add` that is not at the pin of Mathlib,
+/// because the Mathlib cache then does not fit.
+fn warn_mathlib(last: &Last<'_>, added: &[NewRequire], out: &Output) {
+    for new in added {
+        if let Some(warning) =
+            update::not_the_pin_of_mathlib(&lake_name(&new.name), last.resolution)
+        {
+            // With no `require`, the pin of Mathlib counts again.
+            out.warn_diagnostic(&warning.hint(format!(
+                "Run `zan remove {}` to use the revision of Mathlib again",
+                new.name
+            )));
+        }
     }
 }
 
@@ -755,12 +782,21 @@ fn checkout_failed(diagnostic: Diagnostic, written: &[String], manifest_file: &s
         ))
 }
 
-/// Choose a revision for each entry that has none, for the toolchain of
-/// the workspace, and show the choice.
+/// The manifest in `file`. `None` if there is no manifest or zan cannot
+/// read it: the resolver gives that error.
+fn parsed(file: &Snapshot) -> Option<Manifest> {
+    zan_manifest::parse(file.bytes.as_deref()?).ok()
+}
+
+/// Choose a revision for each entry that has none, and show the choice. A
+/// package that the manifest `old` already has from another package keeps
+/// its revision. For any other package, zan chooses for the toolchain of
+/// the workspace.
 fn choose(
     session: &mut Session<'_>,
     active: &Active,
     requires: &[Require],
+    old: Option<&Manifest>,
     wanted: &mut [NewRequire],
     out: &Output,
 ) -> Result<(), Diagnostic> {
@@ -777,17 +813,102 @@ fn choose(
         if let NewSource::Git { url, .. } = &new.source {
             urls.insert(url.clone());
         }
+        let name = lake_name(&new.name);
+        let inherited = old.and_then(|m| m.packages.iter().find(|e| e.name == name && e.inherited));
+        let mapped = session.url_map.get(&name).cloned();
         let wish: &NewRequire = new;
-        let (shown, choice) =
-            session.with_source(active, urls, |source| pick(wish, &have, source))?;
-        show_choice(&new.name, &shown, &choice, out);
+        let chosen = session.with_source(active, urls, |source| {
+            if let Some(entry) = inherited
+                && let Some(chosen) = keep(wish, entry, mapped.as_deref(), source)
+            {
+                return Ok(chosen);
+            }
+            pick(wish, &have, source).map(|(shown, choice)| Chosen::New { shown, choice })
+        })?;
+        let chosen_rev = match chosen {
+            Chosen::New { shown, choice } => {
+                show_choice(&new.name, &shown, &choice, out);
+                choice.rev
+            }
+            Chosen::Kept { shown, rev, commit } => {
+                let short = commit.get(..7).unwrap_or(&commit);
+                out.summary(&format!(
+                    "Resolved {} → {shown}@{} (rev {short}, already in the manifest)",
+                    new.name,
+                    if rev == commit { short } else { rev.as_str() }
+                ));
+                out.note(&format!(
+                    "the project already has {} through another package, so zan keeps that revision",
+                    new.name
+                ));
+                rev
+            }
+        };
         match &mut new.source {
-            NewSource::Reservoir { pin, .. } => *pin = Pin::Rev(choice.rev),
-            NewSource::Git { rev, .. } => *rev = Some(choice.rev),
+            NewSource::Reservoir { pin, .. } => *pin = Pin::Rev(chosen_rev),
+            NewSource::Git { rev, .. } => *rev = Some(chosen_rev),
             NewSource::Path { .. } => {}
         }
     }
     Ok(())
+}
+
+/// The revision of an entry of `zan add` that has none.
+enum Chosen {
+    /// The choice of [`pick`].
+    New {
+        /// The package, as zan shows it.
+        shown: String,
+        /// The revision.
+        choice: Choice,
+    },
+    /// The revision that the manifest already has.
+    Kept {
+        /// The package, as zan shows it.
+        shown: String,
+        /// The `rev` to write: a tag or the commit.
+        rev: String,
+        /// The commit.
+        commit: String,
+    },
+}
+
+/// Keep the pin of `entry`, which the manifest has from another package.
+/// With another commit in the `require`, Lake would replace that pin, and
+/// a cache such as the one of Mathlib would not fit. `mapped` is the URL of
+/// the package in `LAKE_PKG_URL_MAP`, which Lake writes into the manifest.
+/// `None` if `new` is not the same package of the same repository.
+fn keep(
+    new: &NewRequire,
+    entry: &PackageEntry,
+    mapped: Option<&str>,
+    source: &mut dyn Source,
+) -> Option<Chosen> {
+    let zan_manifest::Source::Git {
+        url,
+        rev,
+        input_rev,
+        sub_dir,
+    } = &entry.source
+    else {
+        return None;
+    };
+    let (wanted, wanted_dir, shown) = match &new.source {
+        NewSource::Reservoir { scope, .. } => {
+            let git = source.reservoir_package(scope, &new.name).ok()??.git?;
+            (git.url, git.sub_dir, format!("{scope}/{}", new.name))
+        }
+        NewSource::Git { url, sub_dir, .. } => (url.clone(), sub_dir.clone(), zan_git::redact(url)),
+        NewSource::Path { .. } => return None,
+    };
+    if wanted_dir != *sub_dir || !zan_resolver::same_repo(source, mapped.unwrap_or(&wanted), url) {
+        return None;
+    }
+    Some(Chosen::Kept {
+        shown,
+        rev: zan_resolver::lasting_rev(source, url, rev, input_rev.as_deref()),
+        commit: rev.clone(),
+    })
 }
 
 /// Choose the revision of `new` with the rules of 8.4.4 of the spec.

@@ -11,6 +11,8 @@ use std::process::{Command, Output};
 
 mod common;
 
+use common::recorded;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
 const V38: &str = "leanprover/lean4:v4.38.0";
@@ -249,6 +251,22 @@ fn sync_checks_out_a_new_pin_after_a_pull() {
         "Synced 1 package with lake-manifest.json: it was in place already",
         "{text}"
     );
+}
+
+// `zan gc` keeps the toolchain of a recorded project. Here the record is
+// empty, and the manifest matches, so no resolver runs.
+#[test]
+fn sync_records_the_project() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let data = r.root.join("zan-home");
+    fs::remove_dir_all(&data).unwrap();
+    r.ok(&ws, &["sync", "--offline", "--check", "--no-toolchain"]);
+    assert_eq!(recorded(&data), []);
+    r.ok(&ws, &["sync", "--no-toolchain"]);
+    assert_eq!(recorded(&data), [(ws, V38.to_owned())]);
 }
 
 #[test]
