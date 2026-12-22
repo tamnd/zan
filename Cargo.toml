@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tamnd/zan"
+homepage = "https://zan.tamnd.com"
 authors = ["zan contributors"]
 
 [workspace.dependencies]

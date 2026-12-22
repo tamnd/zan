@@ -219,7 +219,12 @@ mod tests {
         assert!(matches!(err("me/lean:stable"), Error::UnknownOrigin(_)));
         assert!(matches!(err("bad name"), Error::Name(_)));
         // As in elan, an absolute path must have `bin/lean`.
-        assert!(matches!(err("/abs/path"), Error::Name(_)));
+        let absolute = if cfg!(windows) {
+            r"C:\abs\path"
+        } else {
+            "/abs/path"
+        };
+        assert!(matches!(err(absolute), Error::Name(_)));
         // v4.19.0 has no SHA-256 from GitHub.
         assert!(matches!(err("v4.19.0"), Error::NoChecksum { .. }));
         // A release that zan does not know can still have a canonical name.
