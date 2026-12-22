@@ -23,6 +23,9 @@
 //! zan-dev lakefile-corpus corpus --lake 37 --expect lake-v4.37.0
 //! ```
 //!
+//! With `--edit OUT`, it edits the `[[require]]` entries of each file and
+//! writes the edited files under `OUT`. See the `edit` module.
+//!
 //! The corpus files are data. The command only reads and parses them.
 
 use std::collections::BTreeMap;
@@ -33,9 +36,12 @@ use std::path::{Path, PathBuf};
 
 use zan_lakefile::{Config, LakeVersion, Lakefile, LakefileError};
 
+mod edit;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR]";
+const USAGE: &str =
+    "usage: zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT]";
 
 const LAKEFILE: &str = "lakefile.toml";
 
@@ -44,18 +50,21 @@ struct Options {
     dir: PathBuf,
     lake: Option<LakeVersion>,
     expect: Option<PathBuf>,
+    edit: Option<PathBuf>,
 }
 
 fn parse_options(args: &[String]) -> Result<Options> {
     let mut dir = None;
     let mut lake = None;
     let mut expect = None;
+    let mut edit = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--lake" => lake = Some(lake_of(value()?)?),
             "--expect" => expect = Some(PathBuf::from(value()?)),
+            "--edit" => edit = Some(PathBuf::from(value()?)),
             other if other.starts_with('-') => {
                 return Err(format!("unknown option `{other}`\n{USAGE}").into());
             }
@@ -67,6 +76,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         dir: dir.ok_or(USAGE)?,
         lake,
         expect,
+        edit,
     })
 }
 
@@ -154,6 +164,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let files = lakefiles(&options.dir)?;
     if let Some(expect) = &options.expect {
         return against_lake(&options, expect, &files);
+    }
+    if let Some(out) = &options.edit {
+        return edit::run(&options, out, &files);
     }
     let mut summary = Summary::default();
     for rel in &files {
