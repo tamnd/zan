@@ -42,9 +42,11 @@ pub struct Config {
     /// The maximum number of open requests in the process.
     pub global: usize,
     /// Use the certificate store of the operating system on Linux too.
-    /// macOS and Windows always use it. `ZAN_NATIVE_TLS=1` sets it.
+    /// macOS and Windows always use it. The zan command sets it from
+    /// `--native-tls` and `ZAN_NATIVE_TLS`.
     pub native_tls: bool,
-    /// A PEM file with more root certificates. `SSL_CERT_FILE` sets it.
+    /// A PEM file with more root certificates. `SSL_CERT_FILE` sets it, and
+    /// `--cert` and `ZAN_CA_BUNDLE` of the zan command replace it.
     pub cert_file: Option<PathBuf>,
     /// Allow `http://` URLs. Only tests set this.
     pub allow_http: bool,
@@ -79,9 +81,10 @@ impl Config {
     /// Make a configuration from the default values and the environment.
     ///
     /// `lookup` gives the value of an environment variable, for example
-    /// `std::env::var_os`. This function reads `ZAN_HTTP_TIMEOUT`,
-    /// `ZAN_NATIVE_TLS` and `SSL_CERT_FILE`. An empty value is the same as
-    /// no value.
+    /// `std::env::var_os`. This function reads `ZAN_HTTP_TIMEOUT` and
+    /// `SSL_CERT_FILE`. An empty value is the same as no value. The command
+    /// line parses `ZAN_NATIVE_TLS`, so that all flags of zan accept the same
+    /// values.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<OsString>) -> Result<Self, Error> {
         let get = |name: &str| lookup(name).filter(|v| !v.is_empty());
         let mut config = Self::default();
@@ -92,13 +95,6 @@ impl Config {
                 .filter(|&n| n > 0)
                 .ok_or_else(|| setting("ZAN_HTTP_TIMEOUT", &value, "a number of seconds"))?;
             config.read_timeout = Duration::from_secs(seconds);
-        }
-        if let Some(value) = get("ZAN_NATIVE_TLS") {
-            config.native_tls = match value.to_str().map(str::trim) {
-                Some("1" | "true" | "yes" | "on") => true,
-                Some("0" | "false" | "no" | "off") => false,
-                _ => return Err(setting("ZAN_NATIVE_TLS", &value, "1 or 0")),
-            };
         }
         if let Some(value) = get("SSL_CERT_FILE") {
             config.cert_file = Some(PathBuf::from(value));
@@ -152,7 +148,8 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(config.read_timeout, Duration::from_secs(5));
-        assert!(config.native_tls);
+        // The command line sets it, not this function.
+        assert!(!config.native_tls);
         assert_eq!(config.cert_file, Some(PathBuf::from("/etc/ca.pem")));
         let config = Config::from_lookup(lookup(&[("ZAN_HTTP_TIMEOUT", "")])).unwrap();
         assert_eq!(config.read_timeout, Duration::from_secs(30));
@@ -160,11 +157,7 @@ mod tests {
 
     #[test]
     fn bad_values() {
-        for (name, value) in [
-            ("ZAN_HTTP_TIMEOUT", "abc"),
-            ("ZAN_HTTP_TIMEOUT", "0"),
-            ("ZAN_NATIVE_TLS", "maybe"),
-        ] {
+        for (name, value) in [("ZAN_HTTP_TIMEOUT", "abc"), ("ZAN_HTTP_TIMEOUT", "0")] {
             let e = Config::from_lookup(lookup(&[(name, value)])).unwrap_err();
             assert_eq!(e.code(), zan_errors::Code::SettingInvalid);
             assert!(e.to_string().contains(name), "{e}");

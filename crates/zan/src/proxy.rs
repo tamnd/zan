@@ -49,8 +49,7 @@ pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
     };
     let global = GlobalArgs {
         toolchain: argument,
-        offline: flag("ZAN_OFFLINE"),
-        ..GlobalArgs::default()
+        ..GlobalArgs::from_env()
     };
     let result = if program == "lake" {
         lake(&args, &global)
@@ -366,16 +365,6 @@ fn recursion_count() -> u32 {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0)
-}
-
-/// `true` if the variable `name` is set to a value that means yes.
-pub(crate) fn flag(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| {
-        !matches!(
-            value.to_str().map(str::to_ascii_lowercase).as_deref(),
-            Some("" | "0" | "false" | "no" | "off")
-        )
-    })
 }
 
 /// A command for `target`. On Windows, a program without an extension is a

@@ -72,10 +72,7 @@ pub(crate) fn get(
 
     let cache_dir = lake_cache_dir(&cx)?;
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
-    let mut config = zan_http::Config::from_lookup(|name| std::env::var_os(name))
-        .map_err(|e| e.to_diagnostic())?;
-    config.offline = global.offline;
-    let client = zan_http::Client::new(config).map_err(|e| e.to_diagnostic())?;
+    let client = crate::net::client(global)?;
     let getter = Getter::new(&client, &store, LakeCache::new(cache_dir)).force(args.force);
 
     let mut failed = Vec::new();

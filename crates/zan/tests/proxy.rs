@@ -95,6 +95,9 @@ impl Home {
             .env_remove("ZAN_JSON")
             .env_remove("ZAN_COLOR")
             .env_remove("ZAN_OFFLINE")
+            .env_remove("ZAN_NATIVE_TLS")
+            .env_remove("ZAN_CA_BUNDLE")
+            .env_remove("SSL_CERT_FILE")
             .env_remove("ZAN_TOOLCHAIN")
             .env_remove("ELAN_TOOLCHAIN")
             .env_remove("LEAN_RECURSION_COUNT")
@@ -369,6 +372,34 @@ fn a_toolchain_that_is_not_installed_is_installed() {
         "{stderr}"
     );
     assert!(stderr.contains("Z0101"), "{stderr}");
+}
+
+#[test]
+fn the_proxy_reads_the_flags_and_the_cert_file() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    let lean = home.proxy("bin", "lean");
+    let bin = lean.parent().unwrap();
+    let missing = home.root.join("missing.pem");
+    let out = home
+        .command(&lean, &project, &[bin])
+        .env("ZAN_OFFLINE", "yes")
+        .env("ZAN_CA_BUNDLE", &missing)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains(&missing.display().to_string()), "{stderr}");
+
+    let out = home
+        .command(&lean, &project, &[bin])
+        .env("ZAN_OFFLINE", "TRUE")
+        .env("ZAN_NATIVE_TLS", "on")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("Z0101"), "{}", text(&out.stderr));
 }
 
 #[test]

@@ -37,7 +37,15 @@ where
 }
 
 /// Writes a completion script for `shell` to `out`.
-pub fn write_completions(shell: args::Shell, out: &mut dyn Write) {
+///
+/// `clap_complete` panics when a write fails, for example when the reader
+/// of a pipe closes it early. So the script goes into memory first, and the
+/// caller gets the write error.
+///
+/// # Errors
+///
+/// The error of the write to `out`.
+pub fn write_completions(shell: args::Shell, out: &mut dyn Write) -> std::io::Result<()> {
     use clap_complete::Shell as S;
     let shell = match shell {
         args::Shell::Bash => S::Bash,
@@ -46,7 +54,10 @@ pub fn write_completions(shell: args::Shell, out: &mut dyn Write) {
         args::Shell::Powershell => S::PowerShell,
         args::Shell::Zsh => S::Zsh,
     };
-    clap_complete::generate(shell, &mut command(), "zan", out);
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut command(), "zan", &mut script);
+    out.write_all(&script)?;
+    out.flush()
 }
 
 /// An unknown topic for `zan help`.

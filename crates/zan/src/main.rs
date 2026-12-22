@@ -15,6 +15,7 @@ mod elan;
 #[cfg(unix)]
 mod lake;
 mod maintain;
+mod net;
 mod project;
 mod proxy;
 mod selfcmd;
@@ -83,8 +84,8 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
     let out = Output::new(&cli.global);
     match cli.command {
         Command::GenerateShellCompletion(args) => {
-            let mut stdout = io::stdout().lock();
-            zan_cli::write_completions(args.shell, &mut stdout);
+            // A closed pipe, as in `| head`, is not an error of zan.
+            let _ = zan_cli::write_completions(args.shell, &mut io::stdout().lock());
             Exit::Success.into()
         }
         Command::Help(args) => match zan_cli::help_text(&args.topic) {
