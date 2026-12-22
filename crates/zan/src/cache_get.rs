@@ -343,6 +343,22 @@ impl<'s> Install<'s> {
 /// in the cache and has not unpacked yet.
 pub(crate) const USE_LOCK: &str = "use.lock";
 
+/// The directory of the `.ltar` files of Mathlib that the user set.
+/// `MATHLIB_CACHE_DIR` is the directory of `lake exe cache`. zan uses it
+/// if the user set it, so that both programs share the files. An empty
+/// value is not set.
+pub(crate) fn user_cache_dir() -> Option<PathBuf> {
+    std::env::var_os("MATHLIB_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The directory of the `.ltar` files of Mathlib: the one that the user
+/// set, else [`MATHLIB_DIR`] in the store at `store_root`.
+pub(crate) fn cache_dir(store_root: &Path) -> PathBuf {
+    user_cache_dir().unwrap_or_else(|| store_root.join(MATHLIB_DIR))
+}
+
 /// Get the Mathlib cache for the project in `root`.
 fn mathlib(
     root: &Path,
@@ -358,15 +374,11 @@ fn mathlib(
         MathlibSettings::from_lookup(lookup).map_err(|e| e.to_diagnostic())?;
     let project = open_project(root, toolchain, store_root, global, out)?;
 
-    // `MATHLIB_CACHE_DIR` is the directory of `lake exe cache`. zan uses
-    // it if the user set it, so that both programs share the files.
-    let set = std::env::var_os("MATHLIB_CACHE_DIR").filter(|v| !v.is_empty());
-    let (cache_dir, staging) = if let Some(dir) = set {
-        (PathBuf::from(dir), None)
+    let (cache_dir, staging) = if let Some(dir) = user_cache_dir() {
+        (dir, None)
     } else {
         let store = Store::open(store_root).map_err(|e| e.to_diagnostic())?;
-        let dir = store.root().join(MATHLIB_DIR);
-        (dir, Some(store.tmp().to_path_buf()))
+        (cache_dir(store.root()), Some(store.tmp().to_path_buf()))
     };
 
     let display = Display::new(out, name);

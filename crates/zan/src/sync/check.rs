@@ -14,7 +14,7 @@
 //! can still need the network for a cloud release of one of them.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::json;
@@ -203,12 +203,7 @@ fn archives(
         );
         return None;
     }
-    let cache_dir = std::env::var_os("MATHLIB_CACHE_DIR")
-        .filter(|v| !v.is_empty())
-        .map_or_else(
-            || store_root.join(crate::cache_get::MATHLIB_DIR),
-            PathBuf::from,
-        );
+    let cache_dir = crate::cache_get::cache_dir(store_root);
     let result = Project::open(ws).and_then(|project| {
         let options = Options {
             items: Vec::new(),

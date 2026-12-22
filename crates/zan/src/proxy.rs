@@ -345,9 +345,11 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
                 command.env("LAKE_CACHE_DIR", cx.dirs.cache.join(zan_store::LAKE));
             }
             // `lake exe cache` and `zan cache get` share the Mathlib cache.
-            if std::env::var_os("MATHLIB_CACHE_DIR").is_none() {
-                let dir = cx.dirs.cache.join(crate::cache_get::MATHLIB_DIR);
-                command.env("MATHLIB_CACHE_DIR", dir);
+            if crate::cache_get::user_cache_dir().is_none() {
+                command.env(
+                    "MATHLIB_CACHE_DIR",
+                    crate::cache_get::cache_dir(&cx.dirs.cache),
+                );
             }
             // Without elan, Lake stops with exit code 4 when it changes
             // `lean-toolchain`, and zan runs it again.

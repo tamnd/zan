@@ -22,7 +22,9 @@
 //! Git store has each commit of the clone. A `HEAD` at another commit is
 //! not work of the user by itself. Any other clone stays as it is, with a
 //! warning (Z0311), and the last line names it. `zan sync` never moves a
-//! clone to `.lake/zan/kept`.
+//! clone to `.lake/zan/kept`. With `--locked`, a clone that stays at
+//! another commit than its pin makes the exit code 1 (Z0308), because CI
+//! runs `--locked` to be sure that the workspace matches.
 //!
 //! `zan sync --check` changes nothing and uses no network. See [`check`].
 
@@ -76,6 +78,8 @@ struct Done {
     changed: usize,
     /// The directories of the clones that zan left as they are.
     kept: Vec<String>,
+    /// The part of `kept` that is not at its pin.
+    away: Vec<String>,
 }
 
 impl Done {
@@ -86,6 +90,7 @@ impl Done {
         }
         self.changed += runner.changed;
         self.kept.append(&mut runner.kept);
+        self.away.append(&mut runner.away);
     }
 }
 
@@ -151,6 +156,23 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
     )?;
     let artifacts = artifacts(ws, args, toolchain_dir.as_deref(), global, out)?;
     last_line(&manifest_file, &manifest, &written, &done, artifacts, out);
+    if global.locked && !done.away.is_empty() {
+        // CI runs `--locked` to be sure that the workspace matches.
+        let away = names(&done.away, &packages_dir(Some(&manifest)));
+        return Err(Diagnostic::new(
+            Code::ManifestOutOfDate,
+            format!(
+                "{} {} in {manifest_file}, and --locked needs each clone at its pin",
+                and_list(&away),
+                if away.len() == 1 {
+                    "is not at its pin"
+                } else {
+                    "are not at their pins"
+                },
+            ),
+        )
+        .hint("Save your work in another place and remove the directory, then run `zan sync --locked` again"));
+    }
     Ok(())
 }
 
@@ -352,17 +374,7 @@ fn last_line(
     artifacts: Artifacts,
     out: &Output,
 ) {
-    let dir = packages_dir(Some(manifest));
-    let kept: Vec<String> = done
-        .kept
-        .iter()
-        .map(|d| {
-            d.strip_prefix(&dir)
-                .and_then(|rest| rest.strip_prefix('/'))
-                .unwrap_or(d)
-                .to_owned()
-        })
-        .collect();
+    let kept = names(&done.kept, &packages_dir(Some(manifest)));
     let total = manifest.packages.len();
     if out.mode() == Mode::Json {
         out.event(
@@ -406,6 +418,18 @@ fn last_line(
             parts.join(", ")
         ));
     }
+}
+
+/// The names of the clones in `dirs`: their paths in `packages_dir`.
+fn names(dirs: &[String], packages_dir: &str) -> Vec<String> {
+    dirs.iter()
+        .map(|d| {
+            d.strip_prefix(packages_dir)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .unwrap_or(d)
+                .to_owned()
+        })
+        .collect()
 }
 
 /// `a`, `a and b`, or `a, b and c`.

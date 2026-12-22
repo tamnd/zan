@@ -86,3 +86,82 @@ pub(crate) fn recorded(data: &Path) -> Vec<(PathBuf, String)> {
         })
         .collect()
 }
+
+/// Make the toolchain in `dir` (`bin/lean` must exist) a toolchain for a
+/// Mathlib with a `lakefile.lean`, as the real one has. zan reads that
+/// lakefile with `lake translate-config toml`, and the `bin/lake` of the
+/// toolchain answers with the TOML in `toml`. `leantar` is the script
+/// `leantar`: it must read its input to the end, or zan can fail to write
+/// it ("Broken pipe"). The header of `lib/lean/Init.olean` gives Lean
+/// 4.0.0, which the probe does not know, so zan asks Lake.
+#[cfg(unix)]
+pub(crate) fn mathlib_toolchain(dir: &Path, toml: &Path, leantar: &str) {
+    let lib = dir.join("lib/lean");
+    fs::create_dir_all(&lib).unwrap();
+    let mut header = [0u8; 88];
+    header[..5].copy_from_slice(b"olean");
+    header[5] = 2;
+    header[7..12].copy_from_slice(b"4.0.0");
+    header[40..80].copy_from_slice("1".repeat(40).as_bytes());
+    fs::write(lib.join("Init.olean"), header).unwrap();
+    write_program(&dir.join("bin/leantar"), leantar);
+    write_program(
+        &dir.join("bin/lake"),
+        &format!(
+            "#!/bin/sh\nfor out; do :; done\ncp '{}' \"$out\"\n",
+            toml.display()
+        ),
+    );
+}
+
+/// A cache server of Mathlib on this computer. It sends the same `.ltar`
+/// file for each request.
+#[cfg(unix)]
+pub(crate) struct CacheServer {
+    /// The URL to give in `MATHLIB_CACHE_GET_URL`.
+    pub(crate) url: String,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl CacheServer {
+    pub(crate) fn start() -> Self {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // The magic of a `.ltar` file, a trace hash and a little more.
+        let mut body = b"LTR3".to_vec();
+        body.extend_from_slice(&7u64.to_le_bytes());
+        body.extend_from_slice(b"./.lake/build/lib/lean/Mathlib.trace\0");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        Self { url, requests }
+    }
+
+    /// The number of requests so far.
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
