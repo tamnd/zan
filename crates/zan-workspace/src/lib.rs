@@ -15,14 +15,15 @@
 //!
 //! ```no_run
 //! use std::path::Path;
-//! use zan_workspace::{ConfigReader, Node, Workspace, find_root};
+//! use zan_workspace::{Lakefiles, Node, Workspace, find_root};
 //!
-//! # fn reader() -> Box<dyn ConfigReader> { unimplemented!() }
 //! let found = find_root(Path::new("."), None)?;
 //! for note in found.notes() {
 //!     println!("{note}");
 //! }
-//! let ws = Workspace::load(&found, &mut *reader())?;
+//! let toolchain = std::fs::read_to_string(found.dir.join("lean-toolchain")).ok();
+//! let mut reader = Lakefiles::new(toolchain.as_deref());
+//! let ws = Workspace::load(&found, &mut reader)?;
 //! for edge in ws.edges(Node::Root) {
 //!     println!("{} -> {:?}", edge.require.pretty_name(), edge.to);
 //! }
@@ -30,7 +31,8 @@
 //! ```
 //!
 //! The crate reads each lakefile through the [`ConfigReader`] trait.
-//! [`ProbeReader`] reads a `lakefile.lean` with `zan-probe`.
+//! [`Lakefiles`] reads a `lakefile.toml` with `zan-lakefile` and a
+//! `lakefile.lean` with `zan-probe`.
 //!
 //! The paths of the manifest come from files that other people write.
 //! The crate checks them with [`zan_resolver::entry_dir`], so a package
@@ -45,7 +47,8 @@ mod load;
 mod root;
 
 pub use config::{
-    ConfigAt, ConfigReader, PackageConfig, ProbeReader, ReadError, config_of, lake_name,
+    ConfigAt, ConfigReader, Lakefiles, PackageConfig, ProbeReader, ReadError, config_of,
+    config_of_toml, lake_name,
 };
 pub use error::Error;
 pub use load::{Edge, Node, Package, PackageState, Workspace};

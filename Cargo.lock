@@ -2108,6 +2108,7 @@ dependencies = [
  "tempfile",
  "zan-errors",
  "zan-imports",
+ "zan-lakefile",
  "zan-manifest",
  "zan-probe",
  "zan-resolver",
