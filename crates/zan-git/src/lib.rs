@@ -34,6 +34,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod clone;
 mod config;
 mod error;
 mod git;
@@ -43,10 +44,11 @@ mod rev;
 mod url;
 mod verify;
 
+pub use clone::CloneState;
 pub use error::Error;
 pub use git::{Git, GitVersion, MIN_VERSION};
 pub use pack::{PACK_THREADS, PACKS, RemovedPacks};
-pub use repo::{BUCKET, FILTER, GitStore, Repo};
+pub use repo::{BUCKET, FILTER, GitStore, RemoteRef, RemoteRefs, Repo};
 pub use rev::Rev;
 pub use url::{Origin, RemoteUrl, RepoId, Scheme, redact};
 pub use verify::{Verdict, verify};

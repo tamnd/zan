@@ -196,34 +196,12 @@ impl Repo<'_> {
         path: &str,
         from: &RemoteUrl,
     ) -> Result<Option<Vec<u8>>, Error> {
-        if path.is_empty()
-            || path.starts_with('/')
-            || path.chars().any(char::is_control)
-            || path.split('/').any(|part| part.is_empty() || part == "..")
-        {
-            return Err(Error::BadPath {
-                path: path.to_owned(),
-            });
-        }
+        check_path(path)?;
         let _lock = self.lock()?;
         self.prepare()?;
         self.fetch_locked(rev, from)?;
-        // `ls-tree` exits with 0 and prints nothing if the path is absent.
-        // Each other failure, for example of the fetch of a tree, exits
-        // with another code. git reads the path as a pattern, so zan asks
-        // for a literal path and keeps only the entry with this exact name.
-        let git = &self.store.git;
-        let mut ls = git.remote(from);
-        ls.arg("--literal-pathspecs")
-            .arg("--git-dir")
-            .arg(&self.path)
-            .args(["ls-tree", "-z", "--full-tree", rev.as_str(), "--", path]);
-        let listed = git.run(ls, "ls-tree", Some(from))?.stdout;
-        let Some(entry) = listed
-            .split(|&b| b == 0)
-            .filter_map(TreeEntry::parse)
-            .find(|e| e.path == path.as_bytes())
-        else {
+        let listed = self.list(rev, path, from)?;
+        let Some(entry) = TreeEntry::find(&listed, path) else {
             return Ok(None);
         };
         if !matches!(entry.mode, "100644" | "100755") || entry.kind != "blob" {
@@ -233,11 +211,103 @@ impl Repo<'_> {
                 kind: entry.describe(),
             });
         }
+        let git = &self.store.git;
         let mut cat = git.remote(from);
         cat.arg("--git-dir")
             .arg(&self.path)
             .args(["cat-file", "blob", entry.id]);
         Ok(Some(git.run(cat, "cat-file", Some(from))?.stdout))
+    }
+
+    /// Whether the commit `rev` has a file, a directory, a symbolic link
+    /// or a submodule at `path`. `.` is the top directory, which each
+    /// commit has. Fetches as [`Repo::read_file`] does.
+    pub fn exists(&self, rev: &Rev, path: &str, from: &RemoteUrl) -> Result<bool, Error> {
+        if path != "." {
+            check_path(path)?;
+        }
+        let _lock = self.lock()?;
+        self.prepare()?;
+        self.fetch_locked(rev, from)?;
+        if path == "." {
+            return Ok(true);
+        }
+        let listed = self.list(rev, path, from)?;
+        Ok(TreeEntry::find(&listed, path).is_some())
+    }
+
+    /// The output of `git ls-tree` for one path. The caller holds the lock.
+    ///
+    /// `ls-tree` exits with 0 and prints nothing if the path is absent.
+    /// Each other failure, for example of the fetch of a tree, exits with
+    /// another code. git reads the path as a pattern, so zan asks for a
+    /// literal path, and the caller keeps only the entry with this exact
+    /// name.
+    fn list(&self, rev: &Rev, path: &str, from: &RemoteUrl) -> Result<Vec<u8>, Error> {
+        let git = &self.store.git;
+        let mut ls = git.remote(from);
+        ls.arg("--literal-pathspecs")
+            .arg("--git-dir")
+            .arg(&self.path)
+            .args(["ls-tree", "-z", "--full-tree", rev.as_str(), "--", path]);
+        Ok(git.run(ls, "ls-tree", Some(from))?.stdout)
+    }
+
+    /// The commit of the object `oid` in the remote `from`, as `git fetch
+    /// origin OID` gives it. For an annotated tag, this is the commit that
+    /// the tag points to. Gives `None` if the remote does not have the
+    /// object, or if the object is not a commit and not a tag of one.
+    ///
+    /// The fetch goes into the store, as with [`Repo::fetch`].
+    pub fn commit_of(&self, oid: &Rev, from: &RemoteUrl) -> Result<Option<Rev>, Error> {
+        let _lock = self.lock()?;
+        self.prepare()?;
+        match self.fetch_locked(oid, from) {
+            Ok(_) => {}
+            Err(err) if err.is_missing_object() => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        let git = &self.store.git;
+        let mut cmd = git.local();
+        cmd.arg("--git-dir").arg(&self.path).args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{oid}^{{commit}}"),
+        ]);
+        let output = cmd
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|source| Error::GitMissing {
+                program: git.program().to_path_buf(),
+                source,
+            })?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Ok(Rev::parse(text.trim()).ok())
+    }
+
+    /// The refs of the remote `from`, as `git ls-remote --symref` gives
+    /// them. This asks the remote each time and changes nothing in the
+    /// store, but it makes the repository if it is missing, because git
+    /// runs in it.
+    pub fn ls_remote(&self, from: &RemoteUrl) -> Result<RemoteRefs, Error> {
+        {
+            let _lock = self.lock()?;
+            self.prepare()?;
+        }
+        // git reads `remote.origin.url` from the command line. In the
+        // store repository no other config gives a URL for `origin`.
+        let git = &self.store.git;
+        let mut cmd = git.remote(from);
+        cmd.arg("--git-dir")
+            .arg(&self.path)
+            .args(["ls-remote", "--symref", "origin"]);
+        let output = git.run(cmd, "ls-remote", Some(from))?;
+        Ok(RemoteRefs::parse(&String::from_utf8_lossy(&output.stdout)))
     }
 
     /// Checks out the commit `rev` into the new directory `dir`, as
@@ -642,6 +712,89 @@ fn write_bare(dir: &Path, normalized: &str) -> Result<(), Error> {
     )
 }
 
+/// A ref of a remote, as `git ls-remote` gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRef {
+    /// The full name, for example `refs/heads/main`, or `HEAD`.
+    pub name: String,
+    /// The object that the ref points to.
+    pub oid: String,
+    /// The object that an annotated tag points to, from the `^{}` line
+    /// of the tag. `None` for other refs.
+    pub peeled: Option<String>,
+}
+
+/// The refs of a remote, as `git ls-remote --symref` gives them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteRefs {
+    /// The branch that `HEAD` points to, for example `refs/heads/main`.
+    /// `None` if `HEAD` is detached or missing.
+    pub head: Option<String>,
+    /// The refs, in the order of git. `HEAD` is in the list if the remote
+    /// has it.
+    pub refs: Vec<RemoteRef>,
+}
+
+impl RemoteRefs {
+    /// Reads the output of `git ls-remote --symref`.
+    ///
+    /// ```
+    /// let text = "ref: refs/heads/main\tHEAD\n\
+    ///             1111111111111111111111111111111111111111\tHEAD\n\
+    ///             1111111111111111111111111111111111111111\trefs/heads/main\n\
+    ///             2222222222222222222222222222222222222222\trefs/tags/v1\n\
+    ///             1111111111111111111111111111111111111111\trefs/tags/v1^{}\n";
+    /// let refs = zan_git::RemoteRefs::parse(text);
+    /// assert_eq!(refs.head.as_deref(), Some("refs/heads/main"));
+    /// assert_eq!(refs.refs.len(), 3);
+    /// assert_eq!(refs.refs[2].peeled.as_deref(), Some("1111111111111111111111111111111111111111"));
+    /// ```
+    pub fn parse(text: &str) -> RemoteRefs {
+        let mut out = RemoteRefs::default();
+        for line in text.lines() {
+            let Some((left, name)) = line.split_once('\t') else {
+                continue;
+            };
+            if let Some(target) = left.strip_prefix("ref: ") {
+                if name == "HEAD" {
+                    out.head = Some(target.to_owned());
+                }
+                continue;
+            }
+            if !left.bytes().all(|b| b.is_ascii_hexdigit()) || left.is_empty() {
+                continue;
+            }
+            if let Some(tag) = name.strip_suffix("^{}") {
+                if let Some(r) = out.refs.iter_mut().rev().find(|r| r.name == tag) {
+                    r.peeled = Some(left.to_owned());
+                }
+                continue;
+            }
+            out.refs.push(RemoteRef {
+                name: name.to_owned(),
+                oid: left.to_owned(),
+                peeled: None,
+            });
+        }
+        out
+    }
+}
+
+/// Refuses a path that is empty, absolute, has an empty part, `..` or a
+/// control character.
+fn check_path(path: &str) -> Result<(), Error> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| part.is_empty() || part == "..")
+    {
+        return Err(Error::BadPath {
+            path: path.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// One entry of `git ls-tree -z`: `<mode> <type> <id>\t<path>`.
 struct TreeEntry<'a> {
     mode: &'a str,
@@ -651,6 +804,14 @@ struct TreeEntry<'a> {
 }
 
 impl<'a> TreeEntry<'a> {
+    /// The entry with exactly the name `path` in the output of `ls-tree`.
+    fn find(listed: &'a [u8], path: &str) -> Option<Self> {
+        listed
+            .split(|&b| b == 0)
+            .filter_map(TreeEntry::parse)
+            .find(|e| e.path == path.as_bytes())
+    }
+
     fn parse(line: &'a [u8]) -> Option<Self> {
         let tab = line.iter().position(|&b| b == b'\t')?;
         let head = std::str::from_utf8(&line[..tab]).ok()?;

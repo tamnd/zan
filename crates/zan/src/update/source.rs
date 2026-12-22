@@ -1,0 +1,434 @@
+//! The [`Source`] of `zan update`: Git remotes through the store, files on
+//! the disk, lakefiles, and Reservoir.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+use zan_errors::{Code, Diagnostic};
+use zan_git::{Git, GitStore, Origin, RemoteUrl, Repo, Rev};
+use zan_lakefile::{LakeVersion, Lakefile};
+use zan_probe::{Probe, Request, Toolchain};
+use zan_reservoir::{Package, Reservoir, Version};
+use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError};
+use zan_store::Store;
+use zan_workspace::{ReadError, config_of, config_of_toml};
+
+/// The probe and the toolchain that reads `lakefile.lean`. zan opens
+/// them only when a `lakefile.lean` must be read, because most workspaces
+/// have none, and the toolchain can be missing.
+pub(crate) struct Prober<'a> {
+    tools: PathBuf,
+    project_cache: PathBuf,
+    dep_cache: PathBuf,
+    find_dir: Box<dyn FnMut() -> Result<PathBuf, Diagnostic> + 'a>,
+    opened: Option<Opened>,
+}
+
+/// The probes and the toolchain of a [`Prober`].
+struct Opened {
+    project: Probe,
+    deps: Probe,
+    toolchain: Toolchain,
+}
+
+impl<'a> Prober<'a> {
+    /// A prober for the workspace `ws`. `find_dir` gives the directory of
+    /// the toolchain of the Lake that runs, and installs it if needed.
+    pub(crate) fn new(
+        store: &Store,
+        ws: &Path,
+        find_dir: impl FnMut() -> Result<PathBuf, Diagnostic> + 'a,
+    ) -> Self {
+        let index = store.root().join(zan_store::INDEX);
+        Prober {
+            tools: store.root().join("tools-v1"),
+            project_cache: ws.join(".lake").join("zan").join("probe"),
+            dep_cache: index.join("probe"),
+            find_dir: Box::new(find_dir),
+            opened: None,
+        }
+    }
+
+    fn open(&mut self) -> Result<&Opened, SourceError> {
+        if self.opened.is_none() {
+            let dir = (self.find_dir)().map_err(|d| SourceError::new(d.code(), d.message()))?;
+            let toolchain =
+                Toolchain::open(dir).map_err(|e| SourceError::new(e.code(), e.to_string()))?;
+            self.opened = Some(Opened {
+                project: Probe::new(&self.tools, &self.project_cache),
+                deps: Probe::new(&self.tools, &self.dep_cache),
+                toolchain,
+            });
+        }
+        Ok(self.opened.as_ref().expect("opened above"))
+    }
+
+    /// The probe for the files of the workspace and its toolchain.
+    pub(crate) fn project(&mut self) -> Result<(&Probe, &Toolchain), SourceError> {
+        let opened = self.open()?;
+        Ok((&opened.project, &opened.toolchain))
+    }
+
+    /// The probe for the files of commits and its toolchain.
+    fn deps(&mut self) -> Result<(&Probe, &Toolchain), SourceError> {
+        let opened = self.open()?;
+        Ok((&opened.deps, &opened.toolchain))
+    }
+}
+
+/// The Git store, made when the first Git question comes, so that a
+/// workspace with no Git dependency does not need git.
+pub(crate) struct LazyGit<'a> {
+    store: &'a Store,
+    repos: Option<GitStore>,
+}
+
+impl<'a> LazyGit<'a> {
+    /// The Git store of `store`, not made yet.
+    pub(crate) fn new(store: &'a Store) -> Self {
+        LazyGit { store, repos: None }
+    }
+
+    /// The Git store. It finds git the first time.
+    pub(crate) fn repos(&mut self) -> Result<&GitStore, zan_git::Error> {
+        if self.repos.is_none() {
+            self.repos = Some(GitStore::new(self.store, Git::find("git")?));
+        }
+        Ok(self.repos.as_ref().expect("made above"))
+    }
+
+    /// The git program.
+    pub(crate) fn git(&mut self) -> Result<&Git, zan_git::Error> {
+        Ok(self.repos()?.git())
+    }
+}
+
+/// The answers of the real world for the resolver.
+pub(crate) struct RealSource<'s, 'a, 'p> {
+    /// The workspace directory.
+    ws: &'s Path,
+    git: &'s mut LazyGit<'a>,
+    reservoir: &'s Reservoir<'a>,
+    prober: &'s mut Prober<'p>,
+    /// The rules of the Lake that runs, for `lakefile.toml`. `None` for a
+    /// Lake that does not read `lakefile.toml`.
+    lake: Option<LakeVersion>,
+    /// The name of the toolchain of the Lake that runs.
+    toolchain_name: String,
+    /// The URLs that the user wrote: in the lakefile and the manifest of
+    /// the root, and in `LAKE_PKG_URL_MAP`. They can be local paths.
+    user_urls: BTreeSet<String>,
+    refs: HashMap<String, Refs>,
+    /// The text of `lean-toolchain` after an update of the toolchain that
+    /// zan did not write yet.
+    toolchain_file: Option<String>,
+    /// The directory for the `lakefile.lean` files of commits.
+    scratch: PathBuf,
+    next_idx: u32,
+}
+
+impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
+    /// A source for the workspace `ws`, with the Lake of the toolchain
+    /// `toolchain_name`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        ws: &'s Path,
+        store: &Store,
+        git: &'s mut LazyGit<'a>,
+        reservoir: &'s Reservoir<'a>,
+        prober: &'s mut Prober<'p>,
+        toolchain_name: &str,
+        user_urls: BTreeSet<String>,
+        toolchain_file: Option<String>,
+    ) -> Self {
+        RealSource {
+            ws,
+            git,
+            reservoir,
+            prober,
+            lake: LakeVersion::of_toolchain(toolchain_name),
+            toolchain_name: toolchain_name.to_owned(),
+            user_urls,
+            refs: HashMap::new(),
+            toolchain_file,
+            scratch: store.tmp().join("zan-update-lakefiles"),
+            next_idx: 1,
+        }
+    }
+
+    /// The path of a workspace location on the disk.
+    fn disk(&self, path: &str) -> PathBuf {
+        if path == "." {
+            self.ws.to_path_buf()
+        } else {
+            self.ws.join(path)
+        }
+    }
+
+    /// The remote and the store repository of `url`.
+    fn repo(&mut self, url: &str) -> Result<(Repo<'_>, RemoteUrl), SourceError> {
+        let remote = remote_url(self.ws, url, &self.user_urls)?;
+        let repos = self.git.repos().map_err(|e| git_error(&e))?;
+        let repo = repos.open(&remote).map_err(|e| git_error(&e))?;
+        Ok((repo, remote))
+    }
+
+    /// The configuration of a `lakefile.toml` with this text.
+    fn toml_requires(&self, file: &str, text: &[u8]) -> Result<Vec<Require>, SourceError> {
+        let Some(lake) = self.lake else {
+            return Err(read_error(&ReadError::OldLake {
+                toolchain: self.toolchain_name.clone(),
+            }));
+        };
+        let text = String::from_utf8_lossy(text);
+        let lakefile =
+            Lakefile::parse(file, &text, lake).map_err(|e| read_error(&ReadError::Lakefile(e)))?;
+        // The unknown keys of a dependency are not shown: the user cannot
+        // change its lakefile.
+        let config = config_of_toml(&lakefile).map_err(|e| read_error(&e))?;
+        Ok(config.requires)
+    }
+
+    /// The configuration of a `lakefile.lean` through the probe.
+    fn lean_requires(
+        &mut self,
+        ws_dir: &Path,
+        file: &str,
+        project: bool,
+    ) -> Result<Vec<Require>, SourceError> {
+        let (rel_dir, name) = match file.rsplit_once('/') {
+            Some((dir, name)) => (dir, name),
+            None => (".", file),
+        };
+        let mut request = Request::new(ws_dir, name);
+        request.rel_dir = PathBuf::from(rel_dir);
+        request.idx = self.next_idx;
+        self.next_idx += 1;
+        let (probe, toolchain) = if project {
+            self.prober.project()?
+        } else {
+            self.prober.deps()?
+        };
+        let loaded = probe
+            .load(toolchain, &request)
+            .map_err(|e| read_error(&ReadError::Probe(e)))?;
+        let config = config_of(&loaded.output).map_err(|e| read_error(&e))?;
+        Ok(config.requires)
+    }
+}
+
+impl Source for RealSource<'_, '_, '_> {
+    fn refs(&mut self, url: &str) -> Result<Refs, SourceError> {
+        if let Some(refs) = self.refs.get(url) {
+            return Ok(refs.clone());
+        }
+        let (repo, remote) = self.repo(url)?;
+        let listed = repo.ls_remote(&remote).map_err(|e| git_error(&e))?;
+        let refs = Refs {
+            head: listed.head,
+            refs: listed
+                .refs
+                .into_iter()
+                .map(|r| Ref {
+                    name: r.name,
+                    oid: r.oid,
+                    peeled: r.peeled,
+                })
+                .collect(),
+        };
+        self.refs.insert(url.to_owned(), refs.clone());
+        Ok(refs)
+    }
+
+    fn commit(&mut self, url: &str, oid: &str) -> Result<Option<String>, SourceError> {
+        let Ok(rev) = Rev::parse(oid) else {
+            return Ok(None);
+        };
+        let (repo, remote) = self.repo(url)?;
+        let commit = repo.commit_of(&rev, &remote).map_err(|e| git_error(&e))?;
+        Ok(commit.map(|c| c.as_str().to_owned()))
+    }
+
+    fn read(&mut self, at: &Location) -> Result<Option<Vec<u8>>, SourceError> {
+        match at {
+            Location::Workspace(path) => {
+                if path == "lean-toolchain"
+                    && let Some(text) = &self.toolchain_file
+                {
+                    return Ok(Some(text.clone().into_bytes()));
+                }
+                let disk = self.disk(path);
+                match fs::read(&disk) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(io_error("read", &disk, &e)),
+                }
+            }
+            Location::Git { url, commit, path } => {
+                let rev = parse_rev(commit)?;
+                let (repo, remote) = self.repo(url)?;
+                repo.read_file(&rev, path, &remote)
+                    .map_err(|e| git_error(&e))
+            }
+        }
+    }
+
+    fn exists(&mut self, at: &Location) -> Result<bool, SourceError> {
+        match at {
+            Location::Workspace(path) => {
+                if path == "lean-toolchain" && self.toolchain_file.is_some() {
+                    return Ok(true);
+                }
+                let disk = self.disk(path);
+                disk.try_exists().map_err(|e| io_error("find", &disk, &e))
+            }
+            Location::Git { url, commit, path } => {
+                let rev = parse_rev(commit)?;
+                let (repo, remote) = self.repo(url)?;
+                repo.exists(&rev, path, &remote).map_err(|e| git_error(&e))
+            }
+        }
+    }
+
+    fn requires(&mut self, at: &Location, lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
+        match (at, lang) {
+            (Location::Workspace(path), ConfigLang::Toml) => {
+                let disk = self.disk(path);
+                let text = fs::read(&disk).map_err(|e| io_error("read", &disk, &e))?;
+                self.toml_requires(&disk.display().to_string(), &text)
+            }
+            (Location::Workspace(path), ConfigLang::Lean) => {
+                let ws = self.ws.to_path_buf();
+                self.lean_requires(&ws, path, true)
+            }
+            (Location::Git { url, commit, path }, lang) => {
+                let rev = parse_rev(commit)?;
+                let text = {
+                    let (repo, remote) = self.repo(url)?;
+                    repo.read_file(&rev, path, &remote)
+                        .map_err(|e| git_error(&e))?
+                };
+                let Some(text) = text else {
+                    return Err(SourceError::new(
+                        Code::LakefileInvalid,
+                        format!(
+                            "no file `{path}` in commit {commit} of {}",
+                            zan_git::redact(url)
+                        ),
+                    ));
+                };
+                match lang {
+                    ConfigLang::Toml => self.toml_requires(path, &text),
+                    ConfigLang::Lean => {
+                        let dir = self.lakefile_dir(url, commit, path, &text)?;
+                        self.lean_requires(&dir, path, false)
+                    }
+                }
+            }
+        }
+    }
+
+    fn reservoir_package(
+        &mut self,
+        scope: &str,
+        name: &str,
+    ) -> Result<Option<Package>, SourceError> {
+        self.reservoir
+            .package(scope, name)
+            .map_err(|e| SourceError::new(e.code(), e.to_string()))
+    }
+
+    fn reservoir_versions(&mut self, scope: &str, name: &str) -> Result<Vec<Version>, SourceError> {
+        self.reservoir
+            .versions(scope, name)
+            .map_err(|e| SourceError::new(e.code(), e.to_string()))
+    }
+}
+
+impl RealSource<'_, '_, '_> {
+    /// Write the `lakefile.lean` of a commit to a directory of its own, so
+    /// that the probe can read it. The directory depends only on the URL
+    /// and the commit, so the cache of the probe finds the result of an
+    /// earlier run. Only the lakefile is there: a lakefile that imports
+    /// other files of its package does not load.
+    fn lakefile_dir(
+        &self,
+        url: &str,
+        commit: &str,
+        path: &str,
+        text: &[u8],
+    ) -> Result<PathBuf, SourceError> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(url.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(commit.as_bytes());
+        let hex = hasher.finalize().to_hex();
+        let dir = self.scratch.join(&hex.as_str()[..16]);
+        let file = dir.join(path);
+        if fs::read(&file).ok().as_deref() != Some(text) {
+            if let Some(parent) = file.parent() {
+                fs::create_dir_all(parent).map_err(|e| io_error("create", parent, &e))?;
+            }
+            zan_fs::write_atomic(&file, text).map_err(|e| io_error("write", &file, e.io()))?;
+        }
+        Ok(dir)
+    }
+}
+
+/// [`remote`] with the error as a [`SourceError`].
+fn remote_url(
+    ws: &Path,
+    url: &str,
+    user_urls: &BTreeSet<String>,
+) -> Result<RemoteUrl, SourceError> {
+    remote(ws, url, user_urls).map_err(|e| git_error(&e))
+}
+
+/// The URL for git. Lake uses the real path of a URL that is a path on the
+/// disk. A local path is allowed only in a URL from the user.
+pub(crate) fn remote(
+    ws: &Path,
+    url: &str,
+    user_urls: &BTreeSet<String>,
+) -> Result<RemoteUrl, zan_git::Error> {
+    let origin = if user_urls.contains(url) {
+        Origin::User
+    } else {
+        Origin::Dependency
+    };
+    let on_disk = if url.is_empty() {
+        None
+    } else {
+        zan_workspace::canonical(&ws.join(url)).ok()
+    };
+    let text = match &on_disk {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => url.to_owned(),
+    };
+    RemoteUrl::parse(&text, origin)
+}
+
+fn parse_rev(commit: &str) -> Result<Rev, SourceError> {
+    Rev::parse(commit).map_err(|e| git_error(&e))
+}
+
+/// A [`SourceError`] for an error of `zan-git`.
+fn git_error(e: &zan_git::Error) -> SourceError {
+    SourceError::new(e.code(), e.to_string())
+}
+
+fn read_error(e: &ReadError) -> SourceError {
+    SourceError::new(e.code(), e.to_string())
+}
+
+fn io_error(op: &str, path: &Path, e: &io::Error) -> SourceError {
+    let code = match e.kind() {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            Code::PermissionDenied
+        }
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
+        _ => Code::Internal,
+    };
+    SourceError::new(code, format!("cannot {op} {}: {e}", path.display()))
+}
