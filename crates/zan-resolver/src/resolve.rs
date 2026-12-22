@@ -14,12 +14,12 @@ use std::collections::BTreeMap;
 
 use zan_imports::Name;
 use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
-use zan_version::lake::{StdVer, ToolchainVer};
+use zan_version::lake::{StdVer, ToolchainVer, VerRange};
 
-use crate::error::Error;
+use crate::error::{Error, PathKind};
 use crate::event::{Candidate, Event};
 use crate::git::{self, Checkout, ExistingClone};
-use crate::path::{extension, join, normalize, strip_dir};
+use crate::path::{extension, is_inside, join, normalize, strip_dir};
 use crate::source::{ConfigLang, Location, Source, SourceError};
 use crate::{InputVer, Require, RequireSource, UpdateEpoch};
 
@@ -79,6 +79,17 @@ pub struct Input {
 }
 
 /// A change to the disk that `lake update` makes, in order.
+///
+/// The resolver checks the paths of the steps as text (see
+/// [`crate::path::is_inside`]): the target of [`Step::Checkout`] and of
+/// [`Step::Copy`] is strictly inside the packages directory, and the
+/// `from` of [`Step::MovePackagesDir`] is strictly inside the workspace.
+/// The text check cannot see symbolic links. A link in the packages
+/// directory can point anywhere. So the code that runs the steps must
+/// check again on the disk: it must open each part of the path with
+/// `O_NOFOLLOW` (or an equal call on Windows), or make the parent
+/// directory canonical and check that it is still inside, before it
+/// removes, writes or renames anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// Rename the packages directory.
@@ -332,6 +343,7 @@ impl Resolver<'_> {
                     && old != self.pkgs_dir
                     && self.dir_exists(&old)?
                 {
+                    guard(&file, PathKind::PackagesDir, &old, ".")?;
                     let new = self.pkgs_dir.clone();
                     self.events.push(Event::PackagesDirChanged {
                         old: old.clone(),
@@ -414,7 +426,7 @@ impl Resolver<'_> {
                 let rel_src = join(parent_dir, dir);
                 let rel_path = if copy {
                     let dst = join(&self.pkgs_dir, &pretty);
-                    self.copy(&rel_src, &dst)?;
+                    self.copy(&pretty, &rel_src, &dst)?;
                     dst
                 } else {
                     rel_src.clone()
@@ -485,8 +497,12 @@ impl Resolver<'_> {
                     })?;
                     parsed.push((ver, v.revision));
                 }
-                let Some((ver, revision)) = parsed.into_iter().find(|(ver, _)| range.test(ver))
-                else {
+                let lake = parsed.iter().position(|(ver, _)| range.test(ver));
+                let zan = parsed.iter().position(|(ver, _)| range.test_zan(ver));
+                if lake != zan {
+                    self.order_note(range, lake.into_iter().chain(zan).map(|i| &parsed[i].0));
+                }
+                let Some((ver, revision)) = lake.map(|i| parsed.swap_remove(i)) else {
                     return Err(Error::VersionNotFound {
                         full_name,
                         range: range.to_string(),
@@ -529,11 +545,8 @@ impl Resolver<'_> {
             .get(&entry.name)
             .cloned()
             .unwrap_or(git.url);
+        let rel_pkg_dir = package_dir(&git.name, &git.dir, git.sub_dir.as_deref())?;
         let commit = self.checkout(&git.name, &git.dir, &url, git.input_rev.as_deref())?;
-        let rel_pkg_dir = match &git.sub_dir {
-            Some(sub) => join(&git.dir, sub),
-            None => git.dir,
-        };
         entry.source = zan_manifest::Source::Git {
             url,
             rev: commit,
@@ -577,7 +590,7 @@ impl Resolver<'_> {
                 if *copy && self.epoch.copies_paths() {
                     let dst = join(&self.pkgs_dir, &pretty);
                     if !self.dir_exists(&normalize(&dst))? {
-                        self.copy(dir, &dst)?;
+                        self.copy(&pretty, dir, &dst)?;
                     }
                     dst
                 } else {
@@ -589,14 +602,24 @@ impl Resolver<'_> {
             } => {
                 let git_dir = join(&self.pkgs_dir, &pretty);
                 let url = self.input.url_map.get(&entry.name).unwrap_or(url).clone();
+                let rel_pkg_dir = package_dir(&pretty, &git_dir, sub_dir.as_deref())?;
                 self.checkout(&pretty, &git_dir, &url, Some(rev))?;
-                match sub_dir {
-                    Some(sub) => join(&git_dir, sub),
-                    None => git_dir,
-                }
+                rel_pkg_dir
             }
         };
         let pkg_dir = normalize(&rel_pkg_dir);
+        // The entry can come from the manifest of another package. Its
+        // files must stay in the package directory.
+        let config = join(&pkg_dir, &entry.config_file);
+        guard(&pretty, PathKind::ConfigFile, &config, &pkg_dir)?;
+        if let Some(file) = &entry.manifest_file {
+            guard(
+                &pretty,
+                PathKind::ManifestFile,
+                &join(&pkg_dir, file),
+                &pkg_dir,
+            )?;
+        }
         if !self.dir_exists(&pkg_dir)? {
             return Err(Error::PackageDirNotFound {
                 name: pretty,
@@ -625,6 +648,7 @@ impl Resolver<'_> {
         url: &str,
         rev: Option<&str>,
     ) -> Result<String, Error> {
+        guard(name, PathKind::Clone, git_dir, &self.pkgs_dir)?;
         let dir = normalize(git_dir);
         let c = Checkout {
             name,
@@ -654,7 +678,8 @@ impl Resolver<'_> {
     }
 
     /// `copyDirAll`, after the removal of the target.
-    fn copy(&mut self, from: &str, to: &str) -> Result<(), Error> {
+    fn copy(&mut self, name: &str, from: &str, to: &str) -> Result<(), Error> {
+        guard(name, PathKind::Copy, to, &self.pkgs_dir)?;
         let src = normalize(from);
         if !self.dir_exists(&src)? {
             return Err(Error::NoSuchFile {
@@ -761,6 +786,28 @@ impl Resolver<'_> {
         Ok(())
     }
 
+    /// Say which pair of versions Lake and zan order in different ways,
+    /// when a version range chose in Lake's order a version that zan's
+    /// order would not choose. `chosen` are the two choices.
+    fn order_note<'v>(&mut self, range: &VerRange, chosen: impl Iterator<Item = &'v StdVer>) {
+        for ver in chosen {
+            for cmp in range.clauses().iter().flatten() {
+                if cmp.test(ver) != cmp.test_zan(ver) {
+                    let (first, second) = if ver < &cmp.ver {
+                        (ver, &cmp.ver)
+                    } else {
+                        (&cmp.ver, ver)
+                    };
+                    self.events.push(Event::LakeOrder {
+                        first: first.to_string(),
+                        second: second.to_string(),
+                    });
+                    return;
+                }
+            }
+        }
+    }
+
     /// `Workspace.updateToolchain`. Gives the new toolchain, if Lake
     /// writes one.
     fn update_toolchain(&mut self, deps: &[Materialized]) -> Result<Option<ToolchainVer>, Error> {
@@ -769,6 +816,7 @@ impl Resolver<'_> {
         let mut tc = root_tc.clone();
         let mut fixed = self.input.root.fixed_toolchain;
         let mut clashes = Vec::new();
+        let mut order = Vec::new();
         for dep in deps {
             let Some(dep_tc) = self.read_toolchain(&dep.pkg_dir())? else {
                 continue;
@@ -786,7 +834,7 @@ impl Resolver<'_> {
                             clashes.push(clash);
                         }
                         false
-                    } else if current.le(&dep_tc) {
+                    } else if lake_le(current, &dep_tc, &mut order) {
                         true
                     } else {
                         clashes.push(clash);
@@ -794,9 +842,9 @@ impl Resolver<'_> {
                     }
                 }
                 Some(current) => {
-                    if dep_tc.le(current) {
+                    if lake_le(&dep_tc, current, &mut order) {
                         false
-                    } else if !fixed && current.lt(&dep_tc) {
+                    } else if !fixed && lake_lt(current, &dep_tc, &mut order) {
                         true
                     } else {
                         clashes.push(clash);
@@ -810,6 +858,7 @@ impl Resolver<'_> {
                 fixed = dep.fixed_toolchain;
             }
         }
+        self.events.extend(order);
         if !clashes.is_empty() {
             let mut candidates = Vec::with_capacity(clashes.len() + 1);
             if let Some(toolchain) = tc {
@@ -957,5 +1006,72 @@ impl Resolver<'_> {
             return Ok(true);
         }
         self.exists(&path)
+    }
+}
+
+/// Refuse a path that leaves `dir`, before a step uses it.
+fn guard(name: &str, kind: PathKind, path: &str, dir: &str) -> Result<(), Error> {
+    if is_inside(path, dir, kind.strict()) {
+        Ok(())
+    } else {
+        Err(Error::UnsafePath {
+            name: name.to_owned(),
+            kind,
+            path: path.to_owned(),
+            dir: dir.to_owned(),
+        })
+    }
+}
+
+/// The directory of a Git package: the clone, or `subDir` in the clone.
+fn package_dir(name: &str, git_dir: &str, sub: Option<&str>) -> Result<String, Error> {
+    match sub {
+        Some(sub) => {
+            let dir = join(git_dir, sub);
+            guard(name, PathKind::SubDir, &dir, git_dir)?;
+            Ok(dir)
+        }
+        None => Ok(git_dir.to_owned()),
+    }
+}
+
+/// `a <= b` in Lake's order of toolchains. When zan's order gives
+/// another answer, add a note to `notes`.
+fn lake_le(a: &ToolchainVer, b: &ToolchainVer, notes: &mut Vec<Event>) -> bool {
+    let lake = a.le(b);
+    if lake != a.zan_le(b) {
+        order_note(a, b, lake, notes);
+    }
+    lake
+}
+
+/// `a < b` in Lake's order of toolchains, with a note as in [`lake_le`].
+fn lake_lt(a: &ToolchainVer, b: &ToolchainVer, notes: &mut Vec<Event>) -> bool {
+    let lake = a.lt(b);
+    if lake != a.zan_lt(b) {
+        order_note(a, b, lake, notes);
+    }
+    lake
+}
+
+/// The note for two toolchains that Lake and zan order in different ways.
+/// `a_first` says whether Lake puts `a` first.
+fn order_note(a: &ToolchainVer, b: &ToolchainVer, a_first: bool, notes: &mut Vec<Event>) {
+    let (first, second) = if a_first { (a, b) } else { (b, a) };
+    let note = Event::LakeOrder {
+        first: tag(first),
+        second: tag(second),
+    };
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+/// The short name of a toolchain for a note, for example `v4.40.0-rc10`.
+fn tag(toolchain: &ToolchainVer) -> String {
+    let text = toolchain.to_string();
+    match text.split_once(':') {
+        Some((_, tag)) => tag.to_owned(),
+        None => text,
     }
 }

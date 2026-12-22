@@ -208,6 +208,9 @@ codes! {
     PinConflict = ("0408", Warning, "A parent package pins this package, so the update has no effect"),
     /// A new Mathlib project uses a toolchain that is not a release.
     MathlibNotRelease = ("0409", Warning, "The toolchain is not a release, so Mathlib may not work with it"),
+    /// A package name or a path from a manifest, a lakefile or Reservoir
+    /// leaves the directory that must hold it.
+    UnsafePackagePath = ("0410", Error, "A package path leaves its directory"),
 
     /// The toolchain name is not known.
     UnknownToolchain = ("0501", Error, "The toolchain name is not known"),
