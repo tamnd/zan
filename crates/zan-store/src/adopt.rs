@@ -10,7 +10,7 @@ use std::thread;
 
 use crate::error::Error;
 use crate::id::ObjectId;
-use crate::store::{Store, hash_reader, refresh, remove_file, unique};
+use crate::store::{Step, Store, hash_reader, hook, refresh, remove_file, unique};
 use crate::tree::{Entry, Tree};
 
 /// The largest number of threads that hash files.
@@ -193,7 +193,9 @@ impl Store {
     ///
     /// A prune can delete the object between the check and the link. Then
     /// zan links the file as a new object. If another writer was faster, zan
-    /// tries again, up to 3 times, and then copies the file.
+    /// tries again, up to 3 times, and then copies the file. On Windows the
+    /// new link, and on all systems a new clone, holds the prune lock until
+    /// it is young (see [`Store::name_lock`]).
     fn link_file(
         &self,
         job: &FileJob,
@@ -226,10 +228,29 @@ impl Store {
                 ready = true;
             }
             let shard = self.shard(&target)?;
-            match share(path, &target, clone) {
+            let linked = {
+                // A clone is a new file, but it can keep the times of the
+                // file, so it needs the lock and a new time on Unix too.
+                let _lock = if clone {
+                    self.keep_lock()?
+                } else {
+                    self.name_lock()?
+                };
+                hook(Step::Name, &target);
+                let linked = share(path, &target, clone);
+                if linked.is_ok() {
+                    hook(Step::Refresh, &target);
+                    if clone {
+                        refresh(&target);
+                    } else {
+                        crate::store::new_name(&target);
+                    }
+                }
+                linked
+            };
+            match linked {
                 Ok(()) => {
                     self.mark_dirty(shard);
-                    crate::store::new_name(&target);
                     return Ok((id, size, Outcome::Added));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}

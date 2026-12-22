@@ -123,9 +123,13 @@ impl Error {
             Error::Lock(_) => diagnostic.hint(
                 "Wait for the other zan process to finish, then run the command again",
             ),
-            Error::InUse { .. } => diagnostic.hint(
-                "Close the editors, Lean servers and other programs that use files in it, then run the command again",
-            ),
+            // Windows gives "access denied" both for a file that another
+            // process has open and for a missing permission, so the hint
+            // names both.
+            Error::InUse { path, .. } => diagnostic.hint(format!(
+                "Close the editors and Lean servers and run the command again. If it still fails, check that you may change `{}`",
+                path.display()
+            )),
             _ => diagnostic,
         }
     }
@@ -242,6 +246,21 @@ mod tests {
             missing
                 .to_string()
                 .starts_with("the store has no executable object 0000")
+        );
+    }
+
+    #[test]
+    fn the_in_use_hint_names_the_permissions_too() {
+        let e = Error::InUse {
+            path: PathBuf::from("/s/toolchains-v1/x"),
+            source: io::Error::from(io::ErrorKind::PermissionDenied),
+        };
+        assert_eq!(e.code(), Code::DirInUse);
+        assert_eq!(
+            e.to_diagnostic().hints(),
+            [
+                "Close the editors and Lean servers and run the command again. If it still fails, check that you may change `/s/toolchains-v1/x`"
+            ]
         );
     }
 }

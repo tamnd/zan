@@ -19,12 +19,17 @@
 //! than [`tmp_age`] is `late` with any error, because a prune can delete
 //! its staging directory, and the error then names the object that zan
 //! could not copy into it. `fail` is a problem.
+//!
+//! In an add, an error that names one of its objects counts as a missing
+//! object, for example a hard link that fails because a prune is deleting
+//! the object. The report checks in `trace/` that no prune removed such
+//! an object in its grace period, so `late` does not hide a store bug.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use zan_catalogue::{Catalogue, Platform};
 use zan_fs::{LinkMode, Linker};
@@ -32,7 +37,7 @@ use zan_http::{Client, Config};
 use zan_store::{Entry, Node, ObjectId, PruneOptions, Store, StoreLock, Tree, TreeId};
 use zan_toolchain::{Dirs, InstalledToolchain, Outcome};
 
-use super::{Result, Rng, server};
+use super::{Result, Rng, server, trace};
 
 /// The number of different files that `add` chooses from. The adds share
 /// them, so most adds find objects that are in the store.
@@ -290,18 +295,24 @@ impl Worker {
     /// `projects/<slot>-<gen>-<n>.tree` with the tree marks a finished
     /// project for the check at the end.
     fn add(&mut self) -> std::result::Result<Done, Failure> {
+        let start = SystemTime::now();
+        let mut puts = HashMap::new();
         let files = 3 + self.rng.below(18);
         let mut entries = vec![Entry::dir("src")];
         for i in 0..files {
             let (bytes, exec) = pool_file(self.rng.below(POOL));
+            let put = SystemTime::now();
             let object = self.store.put_bytes(&bytes, exec)?;
+            puts.insert((object.id, exec), put);
             entries.push(Entry::file(format!("src/f{i}"), object.id, exec));
         }
         let own = format!(
             "slot {} generation {} file {}\n",
             self.slot, self.generation, self.count
         );
+        let put = SystemTime::now();
         let object = self.store.put_bytes(own.as_bytes(), false)?;
+        puts.insert((object.id, false), put);
         entries.push(Entry::file("own", object.id, false));
         let tree = Tree::new(entries)?;
         self.store.flush()?;
@@ -310,8 +321,15 @@ impl Worker {
         let projects = self.root.join("projects");
         let name = format!("{}-{}-{}", self.slot, self.generation, self.count);
         let dest = projects.join(&name);
-        self.store
-            .checkout(&tree, &dest, &Linker::new(LinkMode::Hardlink))?;
+        if let Err(e) = self
+            .store
+            .checkout(&tree, &dest, &Linker::new(LinkMode::Hardlink))
+        {
+            let missing = self.trace_missing(&e, start, &puts);
+            let mut failure = Failure::from(e);
+            failure.missing |= missing;
+            return Err(failure);
+        }
         let part = projects.join(format!(".{name}.tree.part"));
         let done = projects.join(format!("{name}.tree"));
         fs::write(&part, tree.encode()).map_err(|e| io_failure("write", &part, &e))?;
@@ -326,6 +344,44 @@ impl Worker {
             zan_store::remove_tree(&dir).map_err(|e| io_failure("remove", &dir, &e))?;
         }
         Ok(Done::Ok)
+    }
+
+    /// Write the object of a failed checkout to the trace, with the time
+    /// of its put. The object is the missing object of the error, or the
+    /// object whose path the error names, for example in a hard link that
+    /// failed because a prune was deleting the object. The result is
+    /// whether the error names an object. The trace is for the report
+    /// only, so an error in it is lost.
+    fn trace_missing(
+        &self,
+        e: &zan_store::Error,
+        start: SystemTime,
+        puts: &HashMap<(ObjectId, bool), SystemTime>,
+    ) -> bool {
+        let message = chain(e);
+        let found = match e {
+            zan_store::Error::MissingObject { object, exec } => Some((*object, *exec)),
+            _ => puts.keys().copied().find(|(id, exec)| {
+                let path = self.store.object_path(id, *exec);
+                message.contains(&*path.to_string_lossy())
+            }),
+        };
+        let Some(object) = found else {
+            return false;
+        };
+        let times = trace::Missing {
+            start,
+            put: puts.get(&object).copied().unwrap_or(start),
+        };
+        let _ = trace::missing(
+            &self.root,
+            self.slot,
+            self.generation,
+            &self.store,
+            object,
+            &times,
+        );
+        true
     }
 
     /// Read each file of a random toolchain and compare it with its tree.
@@ -421,7 +477,9 @@ impl Worker {
         let mut options = PruneOptions::new(installed_trees(&self.dirs)?);
         options.grace = self.grace;
         options.tmp_age = tmp_age(self.grace);
-        self.store.prune(lock, &options)?;
+        let pruned = self.store.prune(lock, &options)?;
+        trace::pruned(&self.root, self.slot, self.generation, options.now, &pruned)
+            .map_err(|e| problem(format!("write the trace: {e}")))?;
         Ok(Done::Ok)
     }
 

@@ -4,6 +4,17 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.5 - 2026-12-22
+
+This release is for macOS users above all. With zan 0.0.4 and older, `lake build` and other `lake` commands failed at times with "Library not loaded" after a toolchain install. The release also adds `ZAN_LOCK_TIMEOUT`, checks each download host with `zan doctor --network`, and unpacks the Mathlib cache on more cores. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
+
+- On macOS, zan no longer shares the programs and libraries of a toolchain with the store by hard link, so macOS cannot see lake under its store name. In a test that repeats the install steps on macOS 26, lake failed in 177 of 600 runs with hard links and in none of 600 with clones. The exact step inside macOS is still not known.
+- A toolchain that an older zan installed on macOS is repaired the first time `lake`, `lean` or another program of it runs through the proxy. `zan doctor` warns about a toolchain that still has hard links.
+- `ZAN_LOCK_TIMEOUT` sets how long zan waits for a lock that another zan process holds. Before, a hint named this setting, but zan did not read it.
+- `zan doctor --network` checks each host that zan downloads from, all at the same time, and gives one line for each host.
+- `zan gc` and `zan cache prune` now say when they keep data because it is less than one hour old, and when you can run them again. Before, `zan gc` after `zan toolchain uninstall` could say that there was nothing to remove while gigabytes stayed on the disk.
+- When several zan processes use one store at the same time, a cleanup no longer stops because another one removed the same files first. On Windows, a cleanup can also no longer delete a file that another zan just added.
+
 ### Added
 
 - `ZAN_LOCK_TIMEOUT` sets how long zan waits for a lock that another zan process holds. Give seconds, or a number with `s`, `m` or `h`, for example `ZAN_LOCK_TIMEOUT=30m`. `0` means no wait. The default stays at 10 minutes. The setting applies to every lock: the store, the toolchains, the projects and the self update. `zan doctor` warns when the value is not a time.
@@ -12,6 +23,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - `zan cache get` for Mathlib runs several `leantar` processes side by side, with at most 256 files each. It runs one for each two cores and at most 8, and on Linux at most one for each 64 MiB of free memory. Before, it ran one `leantar` at a time, and one `leantar` kept less than two cores busy, even with more threads. Now the unpack uses more of the cores.
+- The hint of Z0516 now also says to check the permissions of the directory. On Windows a missing permission gives the same "access denied" error as a file that another process has open, so zan cannot tell the two apart. The hint is "Close the editors and Lean servers and run the command again. If it still fails, check that you may change `<dir>`".
 
 ### Fixed
 
@@ -21,6 +33,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - Some hints named a command or a setting that does not work. The hint for a lock timeout (Z0507) named `ZAN_LOCK_TIMEOUT`, which zan did not read. It reads it now. The hint for a toolchain that has no release for this platform (Z0502) said to run `elan toolchain link`, which the `elan` proxy of zan does not have. It now says to build Lean and write the path of its directory in `lean-toolchain`. The hints for a bad `.olean` file said to run `zan sync`, which is not available yet. They now say to build the module again or to run `zan cache get --force`. The hint for a TLS error (Z0103) now names `--cert`, `ZAN_CA_BUNDLE` and `SSL_CERT_FILE`. A test now reads the hints in the sources and fails when one names a zan command that is not available.
 - The release check of `zan doctor --network` could wait 30 seconds for each of three attempts. It now uses the short timeouts of the host checks.
 - `elan which` through the proxy did not read `ZAN_OFFLINE`, `ZAN_NATIVE_TLS` and `ZAN_CA_BUNDLE`. The other `elan` commands already read them.
+- `zan gc` and `zan cache prune` did not say when they kept data because it was less than one hour old. A running install can own such data, so prune keeps it for this grace period. After `zan toolchain uninstall` of a toolchain from the last hour, `zan gc --dry-run` said "No other store data to remove." while 3 GiB stayed in the store. Now they say, for example, "Kept 3 GiB of data that is less than 1 hour old. Run `zan gc` again after 09:58 to remove it." With `-v` they also give the counts of the young objects and trees, and of the objects with another hard link. The JSON events have the new fields `young_bytes` and `young_until_ms`.
+- `zan gc` after `zan toolchain uninstall` could keep the data of the toolchain for two hours, not one. The uninstall leaves the files that have another hard link in `tmp/`, and gc deleted them. The delete of a hard link makes the data young again, so gc kept it for one more hour. Now gc keeps these files in `tmp/` while their data is young, and removes them with the data in the first gc after the hour. Such a file never stays more than one day.
+- `zan gc`, `zan cache prune`, `zan cache clean` and `zan toolchain uninstall` could fail with Z0901 "failed to remove `tmp/trash-...`: The system cannot find the file specified" when another zan process removed the same trash entry at the same time. `zan-dev stress` found it on Windows. A file or directory that the other process removed first now counts as removed, on all systems. On Windows the other process can still have an entry open for a short time, and zan now waits up to two seconds for it.
+- On Windows a prune could delete an object or a tree that another zan process had just put into the store, and that process then failed with Z0903 "the store has no object". NTFS can give a new name the creation time of a file that had the same name a few seconds before. zan set a new time just after the rename, but a prune could see the old time first. zan also gave no new time to an object or a tree that another process had put first, and a put of a tree that another process had put first could fail. Now the rename or the link and the new time hold the prune lock, and zan makes an object or a tree young also when it was already there. `zan-dev stress` found it.
 
 ### For zan developers
 

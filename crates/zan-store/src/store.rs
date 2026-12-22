@@ -185,9 +185,6 @@ impl Store {
         drop(file);
         let added = self.commit_object(&part, &id, exec)?;
         guard.0 = None;
-        if added {
-            new_name(&self.object_path(&id, exec));
-        }
         Ok(Object {
             id,
             exec,
@@ -208,7 +205,23 @@ impl Store {
         }
         let _lock = self.keep_lock()?;
         if self.has_object(id, exec) {
-            refresh(&self.object_path(id, exec));
+            let path = self.object_path(id, exec);
+            hook(Step::Refresh, &path);
+            refresh(&path);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// [`Store::reuse_object`] for a tree at `path`.
+    fn reuse_tree(&self, path: &Path) -> Result<bool, Error> {
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let _lock = self.keep_lock()?;
+        if path.is_file() {
+            hook(Step::Refresh, path);
+            refresh(path);
             return Ok(true);
         }
         Ok(false)
@@ -235,24 +248,62 @@ impl Store {
         }
     }
 
+    /// Take the prune lock shared for a new name in the store, on Windows
+    /// only. Windows can give a new name an old creation time (see
+    /// [`new_name`]), and zan sets a new time only after the rename or the
+    /// link. While the lock is held, a prune cannot see the old time and
+    /// delete the object. On Unix the rename or the link itself sets a new
+    /// status time, so the result there is `None`.
+    pub(crate) fn name_lock(&self) -> Result<Option<LockFile>, Error> {
+        if cfg!(windows) {
+            self.keep_lock()
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Move a finished file to its object path. The file must have the
     /// content of `id` and must be read-only. Returns `false` if the object
-    /// was in the store before, and then the file is deleted.
+    /// was in the store before, and then the file is deleted. In both cases
+    /// the object is young when this returns.
     fn commit_object(&self, file: &Path, id: &ObjectId, exec: bool) -> Result<bool, Error> {
         let target = self.object_path(id, exec);
         let shard = self.shard(&target)?;
-        match fs::rename(file, &target) {
-            Ok(()) => {
-                self.mark_dirty(shard);
-                Ok(true)
-            }
+        let mut wait = Duration::from_millis(10);
+        let mut waited = Duration::ZERO;
+        loop {
+            let renamed = {
+                let _lock = self.name_lock()?;
+                hook(Step::Name, &target);
+                let renamed = fs::rename(file, &target);
+                if renamed.is_ok() {
+                    hook(Step::Refresh, &target);
+                    new_name(&target);
+                }
+                renamed
+            };
+            let error = match renamed {
+                Ok(()) => {
+                    self.mark_dirty(shard);
+                    return Ok(true);
+                }
+                Err(e) => e,
+            };
             // On Windows a rename onto a read-only file fails. The object is
             // there, and its content is the same.
-            Err(_) if target.is_file() => {
+            if self.reuse_object(id, exec)? {
                 remove_file(file)?;
-                Ok(false)
+                return Ok(false);
             }
-            Err(e) => Err(Error::io("rename", file)(e)),
+            // The object is gone. On Windows its name stays until each
+            // process that has it open closes it, and a rename onto it then
+            // fails. Try again for a short time.
+            if !zan_fs::is_busy(&error) || waited >= zan_fs::BUSY_WAIT {
+                return Err(Error::io("rename", file)(error));
+            }
+            std::thread::sleep(wait);
+            waited += wait;
+            wait = (wait * 2).min(Duration::from_millis(500));
         }
     }
 
@@ -301,18 +352,14 @@ impl Store {
     pub fn put_tree(&self, tree: &Tree) -> Result<TreeId, Error> {
         let id = tree.id();
         let path = self.tree_path(&id);
-        if path.is_file() {
-            // Check again under the lock: a prune can delete an old tree.
-            let _lock = self.keep_lock()?;
-            if path.is_file() {
-                refresh(&path);
-                return Ok(id);
-            }
+        if !self.reuse_tree(&path)? {
+            self.write_tree(tree, &path)?;
         }
-        self.write_tree(tree, &path)?;
         Ok(id)
     }
 
+    /// Write a tree to `path`. The tree is young when this returns, also if
+    /// another writer put it first.
     fn write_tree(&self, tree: &Tree, path: &Path) -> Result<(), Error> {
         fs::create_dir_all(&self.trees).map_err(Error::io("create directory", &self.trees))?;
         let mut file = AtomicOptions::new()
@@ -321,9 +368,23 @@ impl Store {
             .create(path)?;
         file.write_all(&tree.encode())
             .map_err(Error::io("write", file.temp_path()))?;
-        file.commit()?;
-        new_name(path);
-        Ok(())
+        let committed = {
+            let _lock = self.name_lock()?;
+            hook(Step::Name, path);
+            let committed = file.commit();
+            if committed.is_ok() {
+                hook(Step::Refresh, path);
+                new_name(path);
+            }
+            committed
+        };
+        match committed {
+            Ok(()) => Ok(()),
+            // On Windows a rename onto a read-only file fails. Another
+            // writer put the same tree first.
+            Err(_) if self.reuse_tree(path)? => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Read a tree and check that its content has the BLAKE3 of its name.
@@ -702,5 +763,185 @@ pub(crate) fn refresh(_path: &Path) {}
 pub(crate) fn new_name(path: &Path) {
     if cfg!(windows) {
         refresh(path);
+    }
+}
+
+/// A step of a new name in the store, for the hooks of the tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// zan is about to rename or link a file to the name.
+    Name,
+    /// The name is there, and zan is about to make it young.
+    Refresh,
+}
+
+/// A hook of a test, with the directory of its paths.
+#[cfg(test)]
+type Hook = (PathBuf, Box<dyn FnMut(Step, &Path) + Send>);
+
+#[cfg(test)]
+static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+/// Call `hook` at each step of a new name under `dir`, in each thread.
+#[cfg(test)]
+pub(crate) fn set_hook(dir: &Path, hook: impl FnMut(Step, &Path) + Send + 'static) {
+    HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((dir.to_path_buf(), Box::new(hook)));
+}
+
+/// Call the test hooks for `path`. Outside the tests this does nothing.
+pub(crate) fn hook(step: Step, path: &Path) {
+    #[cfg(test)]
+    {
+        let mut hooks = HOOKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (dir, hook) in hooks.iter_mut() {
+            if path.starts_with(dir) {
+                hook(step, path);
+            }
+        }
+    }
+    #[cfg(not(test))]
+    let _ = (step, path);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+    use crate::tree::Entry;
+    use crate::{PruneOptions, Pruned};
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        (dir, store)
+    }
+
+    fn prune(store: &Store, dry_run: bool) -> Pruned {
+        let lock = store.lock(|_| {}).unwrap();
+        let mut options = PruneOptions::new(Vec::new());
+        options.dry_run = dry_run;
+        store.prune(&lock, &options).unwrap()
+    }
+
+    /// Make a file look two hours old to prune. On Windows this is the
+    /// creation time that NTFS can give a new name. Unix has no way to set
+    /// the status time.
+    fn make_old(path: &Path) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            let old = SystemTime::now() - Duration::from_hours(2);
+            OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_created(old))
+                .unwrap();
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+    }
+
+    const PUT: &[u8] = b"a new object\n";
+    const ADOPTED: &[u8] = b"an adopted object\n";
+
+    /// The names that [`put_each`] makes, with their content.
+    fn names(store: &Store) -> Vec<(PathBuf, Vec<u8>)> {
+        let tree = |name: &str, bytes| {
+            let tree = Tree::new(vec![Entry::file(name, ObjectId::of(bytes), false)]).unwrap();
+            (store.tree_path(&tree.id()), tree.encode())
+        };
+        vec![
+            (store.object_path(&ObjectId::of(PUT), false), PUT.to_vec()),
+            tree("a", PUT),
+            (
+                store.object_path(&ObjectId::of(ADOPTED), false),
+                ADOPTED.to_vec(),
+            ),
+            tree("b", ADOPTED),
+        ]
+    }
+
+    /// Put an object and a tree, and adopt a directory with one file. This
+    /// makes the four new names of [`names`].
+    fn put_each(store: &Store) {
+        let object = store.put_bytes(PUT, false).unwrap();
+        let tree = Tree::new(vec![Entry::file("a", object.id, false)]).unwrap();
+        store.put_tree(&tree).unwrap();
+        let staging = store.staging("adopt").unwrap();
+        fs::write(staging.path().join("b"), ADOPTED).unwrap();
+        store.adopt(staging.path()).unwrap();
+    }
+
+    /// The state just after the rename or the link, before the refresh: on
+    /// Windows the new name can have an old creation time. A prune must not
+    /// delete the name then, and after the put it must keep it.
+    #[test]
+    fn a_prune_does_not_see_a_new_name_before_its_refresh() {
+        let (_dir, store) = store();
+        let root = store.root().to_path_buf();
+        let steps = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&steps);
+        set_hook(store.root(), move |step, path| {
+            if step != Step::Refresh {
+                return;
+            }
+            seen.fetch_add(1, Ordering::Relaxed);
+            make_old(path);
+            if cfg!(windows) {
+                let lock = LockOptions::exclusive().try_lock(&root.join(PRUNE_LOCK));
+                assert!(lock.is_err(), "a prune can delete {}", path.display());
+            } else {
+                let store = Store::open(&root).unwrap();
+                let pruned = prune(&store, true);
+                assert_eq!(pruned.objects + pruned.trees, 0, "{}", path.display());
+            }
+        });
+        put_each(&store);
+        assert_eq!(steps.load(Ordering::Relaxed), 4);
+        let pruned = prune(&store, false);
+        assert_eq!(pruned.objects + pruned.trees, 0);
+        for (path, _) in names(&store) {
+            assert!(path.is_file(), "{}", path.display());
+        }
+    }
+
+    /// Another writer puts the same object or tree just before the rename
+    /// or the link, and on Windows it has an old creation time. The put
+    /// must make it young.
+    #[test]
+    fn a_name_that_another_writer_made_first_becomes_young() {
+        let (_dir, store) = store();
+        let made = Arc::new(AtomicU32::new(0));
+        let count = Arc::clone(&made);
+        let names = names(&store);
+        let contents = names.clone();
+        set_hook(store.root(), move |step, path| {
+            if step != Step::Name || path.exists() {
+                return;
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+            let (_, bytes) = contents.iter().find(|(p, _)| p == path).unwrap();
+            fs::write(path, bytes).unwrap();
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(path, permissions).unwrap();
+            make_old(path);
+        });
+        put_each(&store);
+        assert_eq!(made.load(Ordering::Relaxed), 4);
+        let pruned = prune(&store, false);
+        assert_eq!(pruned.objects + pruned.trees, 0);
+        for (path, _) in names {
+            assert!(path.is_file(), "{}", path.display());
+        }
     }
 }
