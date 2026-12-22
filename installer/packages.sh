@@ -40,7 +40,7 @@ cat > "$out/zan.rb" <<END
 class Zan < Formula
   desc "Install Lean 4, manage its versions and get Mathlib ready to use"
   homepage "https://zan.tamnd.com"
-  license any_of: ["MIT", "Apache-2.0"]
+  license "Apache-2.0"
 
   livecheck do
     url :stable
@@ -98,7 +98,7 @@ cat > "$out/zan.json" <<END
     "version": "$version",
     "description": "Install Lean 4, manage its versions and get Mathlib ready to use",
     "homepage": "https://zan.tamnd.com",
-    "license": "MIT|Apache-2.0",
+    "license": "Apache-2.0",
     "architecture": {
         "64bit": {
             "url": "$base/zan-x86_64-pc-windows-msvc.zip",
