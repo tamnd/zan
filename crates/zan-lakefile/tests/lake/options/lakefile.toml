@@ -1,0 +1,3 @@
+name = "o"
+leanOptions = [["a"], {name = "b"}, ["c", -1]]
+moreServerOptions = 3

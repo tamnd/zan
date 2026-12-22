@@ -1,4 +1,19 @@
-//! The files that Lake writes for a new package.
+//! `lakefile.toml` as Lake reads it, and the files that Lake writes for a
+//! new package.
+//!
+//! [`Lakefile::parse`] reads a `lakefile.toml` with the rules of a Lake
+//! release. It gives the same configuration, the same defaults and the same
+//! errors as `loadTomlConfig` of that release, from Lean v4.8.0. The rules
+//! changed in some releases, so the caller gives the release, which
+//! [`LakeVersion::of_toolchain`] gets from `lean-toolchain`.
+//!
+//! ```
+//! use zan_lakefile::{LakeVersion, Lakefile};
+//!
+//! let text = "name = \"hello\"\nsrcDir = 1\n";
+//! let err = Lakefile::parse("lakefile.toml", text, LakeVersion::new(36)).unwrap_err();
+//! assert_eq!(err.to_string(), "lakefile.toml:2:9: expected string");
+//! ```
 //!
 //! `zan new` and `zan init` must write the same files as `lake new` and
 //! `lake init`. [`plan`] gives these files for a package name, a template
@@ -23,12 +38,30 @@
 //! This crate does no I/O. Each file says which Lean file it comes from
 //! (Apache-2.0).
 
+mod decode;
 mod error;
+mod field;
+mod lake;
+mod lakefile;
+mod lean_name;
+mod model;
 mod name;
 mod template;
+mod toml;
+mod unknown;
+mod ver;
 mod version;
 
-pub use error::NameError;
+pub use error::{DecodeError, LakefileError, NameError};
+pub use lake::LakeVersion;
+pub use lakefile::Lakefile;
+pub use lean_name::{LeanName, NamePart};
+pub use model::{
+    CacheKind, CacheService, Config, FieldValue, Fields, Glob, LeanOption, OptionValue, Pattern,
+    Require, RequireVersion, Source, Target, TargetKind,
+};
 pub use name::{Name, PackageName, quote};
 pub use template::{CONFIG_FILES, File, Lang, Options, Plan, Template, plan};
+pub use unknown::UnknownKey;
+pub use ver::{Comparator, CompareOp, InputVer, StdVer, VerRange};
 pub use version::lean_version;

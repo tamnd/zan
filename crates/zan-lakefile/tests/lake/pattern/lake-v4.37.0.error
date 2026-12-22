@@ -1,0 +1,2 @@
+error: lakefile.toml:2:14: unknown preset 'x'
+error: lakefile.toml:7:22: key extension: expected string pattern

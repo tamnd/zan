@@ -1,0 +1,7 @@
+name = "p"
+
+[[lean_lib]]
+srcDir = "a"
+
+[[lean_lib]]
+name = 7

@@ -1,0 +1,1 @@
+error: lakefile.toml:6:10: invalid dependency version constraint: invalid version range: bare versions are not supported; if you want to pin a specific version, use '=' before the full version; otherwise, use '≥' to support it and future versions

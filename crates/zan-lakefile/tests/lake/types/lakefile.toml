@@ -1,0 +1,7 @@
+name = "types"
+srcDir = 1
+buildType = "fast"
+version = "x"
+leanOptions = {a = 1.5, b.c = true}
+moreLeanArgs = ["a", 2, 3]
+versionTags = 1

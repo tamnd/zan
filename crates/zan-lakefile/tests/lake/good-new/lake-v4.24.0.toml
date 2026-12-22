@@ -1,0 +1,26 @@
+name = "new"
+moreGlobalServerArgs = ["-x"]
+"enableArtifactCache?" = true
+
+[[require]]
+name = "c"
+path = "../c"
+
+[[require]]
+name = "v"
+scope = "s"
+version = "^1.2"
+
+[[lean_lib]]
+name = "N"
+needs = ["pkg/lib:static", "+M.A"]
+precompileModules = true
+
+[[input_file]]
+name = "data"
+path = "data.txt"
+text = true
+
+[[input_dir]]
+name = "assets"
+filter = {extension = ["png"]}

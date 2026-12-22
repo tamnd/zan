@@ -1,0 +1,12 @@
+name = "pat"
+versionTags = {preset = "x"}
+
+[[input_dir]]
+name = "a"
+path = "a"
+filter = {extension = "png"}
+
+[[input_dir]]
+name = "b"
+path = "b"
+filter = {not = {fileName = "*"}}

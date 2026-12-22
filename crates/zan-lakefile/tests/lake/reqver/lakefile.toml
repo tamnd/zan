@@ -1,0 +1,10 @@
+name = "reqver"
+
+[[require]]
+name = "a"
+version = ">=x"
+
+[[require]]
+name = "b"
+git = {url = 3, subDir = "x"}
+rev = 5
