@@ -4,6 +4,17 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.5 - 2026-12-22
+
+This release is for macOS users above all. With zan 0.0.4 and older, `lake build` and other `lake` commands failed at times with "Library not loaded" after a toolchain install. The release also adds `ZAN_LOCK_TIMEOUT`, checks each download host with `zan doctor --network`, and unpacks the Mathlib cache on more cores. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
+
+- On macOS, zan no longer shares the programs and libraries of a toolchain with the store by hard link, so macOS cannot see lake under its store name. In a test that repeats the install steps on macOS 26, lake failed in 177 of 600 runs with hard links and in none of 600 with clones. The exact step inside macOS is still not known.
+- A toolchain that an older zan installed on macOS is repaired the first time `lake`, `lean` or another program of it runs through the proxy. `zan doctor` warns about a toolchain that still has hard links.
+- `ZAN_LOCK_TIMEOUT` sets how long zan waits for a lock that another zan process holds. Before, a hint named this setting, but zan did not read it.
+- `zan doctor --network` checks each host that zan downloads from, all at the same time, and gives one line for each host.
+- `zan gc` and `zan cache prune` now say when they keep data because it is less than one hour old, and when you can run them again. Before, `zan gc` after `zan toolchain uninstall` could say that there was nothing to remove while gigabytes stayed on the disk.
+- When several zan processes use one store at the same time, a cleanup no longer stops because another one removed the same files first. On Windows, a cleanup can also no longer delete a file that another zan just added.
+
 ### Added
 
 - `ZAN_LOCK_TIMEOUT` sets how long zan waits for a lock that another zan process holds. Give seconds, or a number with `s`, `m` or `h`, for example `ZAN_LOCK_TIMEOUT=30m`. `0` means no wait. The default stays at 10 minutes. The setting applies to every lock: the store, the toolchains, the projects and the self update. `zan doctor` warns when the value is not a time.
