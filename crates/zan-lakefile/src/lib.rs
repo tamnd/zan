@@ -35,10 +35,17 @@
 //! assert!(plan.files[1].contents.contains("defaultTargets = [\"Hello\"]"));
 //! ```
 //!
+//! [`Lakefile::add_require`], [`Lakefile::remove_require`] and the other
+//! edit methods change the `[[require]]` entries for `zan add`,
+//! `zan remove` and `zan upgrade`. They change only the bytes of the entry,
+//! and parse the new text again to check that Lake reads the wanted
+//! change and nothing else.
+//!
 //! This crate does no I/O. Each file says which Lean file it comes from
 //! (Apache-2.0).
 
 mod decode;
+mod edit;
 mod error;
 mod field;
 mod lake;
@@ -52,6 +59,7 @@ mod unknown;
 mod ver;
 mod version;
 
+pub use edit::{Change, EditError, Edited, KeyChange, NewRequire, NewSource, Pin};
 pub use error::{DecodeError, LakefileError, NameError};
 pub use lake::LakeVersion;
 pub use lakefile::Lakefile;

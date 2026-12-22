@@ -189,6 +189,8 @@ codes! {
     PackageNameInvalid = ("0315", Error, "The package name is not valid"),
     /// `zan new` or `zan init` could not make a git repository.
     GitInitFailed = ("0316", Warning, "zan could not make a git repository"),
+    /// zan cannot make an edit of the `[[require]]` entries of `lakefile.toml`.
+    LakefileEdit = ("0317", Error, "zan cannot make this change to lakefile.toml"),
 
     /// No set of versions satisfies the requirements.
     NoSolution = ("0401", Error, "No set of versions satisfies the requirements"),
