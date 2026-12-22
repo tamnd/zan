@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use zan_catalogue::Catalogue;
 use zan_version::ToolchainName;
 
-use super::{installed, is_linked, resolve};
+use super::{Net, add_known_project, installed, is_linked, resolve};
+use crate::active::command_line_base;
 use crate::{Dirs, Error, Reason, Request, Settings, active, parse, parse_in};
 
 /// elan stops `lean --version` after this time.
@@ -49,7 +50,7 @@ pub fn show(
     let default = settings.default_toolchain().map(|(text, _)| text);
     let resolved_default = match default {
         Some(text) => {
-            let name = parse_in(text, request.cwd, dirs)?;
+            let name = parse_in(text, &command_line_base(request.cwd), dirs)?;
             Some(resolve_name(&name, &names, catalogue)?.to_string())
         }
         None => None,
@@ -100,6 +101,11 @@ pub fn show(
     }
     match active(request, dirs, settings) {
         Ok(resolution) => {
+            if let Reason::ToolchainFile(file) = &resolution.active.reason
+                && let Some(project) = file.parent()
+            {
+                add_known_project(dirs, project);
+            }
             let resolved = resolve_name(&resolution.active.name, &names, catalogue);
             if let Some(why) = override_text(&resolution.active.reason) {
                 match resolved {
@@ -158,7 +164,7 @@ pub fn resolve_name(
     let Some(channel) = remote.channel else {
         return Ok(name.clone());
     };
-    let resolved = resolve(name, installed, catalogue, false);
+    let resolved = resolve(name, installed, catalogue, Net::default());
     match resolved.live.ok().or(resolved.cached) {
         // The text is a release name with an origin, so it parses as a
         // release.

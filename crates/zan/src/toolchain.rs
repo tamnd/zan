@@ -29,6 +29,8 @@ const AVAILABLE: [(&str, &str, Channel); 3] = [
 pub(crate) struct Context {
     pub(crate) dirs: Dirs,
     pub(crate) cwd: PathBuf,
+    /// True if zan must not use the network: `--offline` or `ZAN_OFFLINE`.
+    pub(crate) offline: bool,
 }
 
 impl Context {
@@ -40,7 +42,11 @@ impl Context {
             Some(dir) => cwd.join(dir),
             None => cwd,
         };
-        Ok(Self { dirs, cwd })
+        Ok(Self {
+            dirs,
+            cwd,
+            offline: global.offline,
+        })
     }
 
     /// The catalogue in the binary. zan decodes it the first time a command

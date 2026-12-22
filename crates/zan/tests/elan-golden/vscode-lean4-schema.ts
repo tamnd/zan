@@ -2,13 +2,17 @@
 // `elan dump-state` and `elan toolchain gc --json`.
 //
 // Source: https://github.com/leanprover/vscode-lean4
-// Commit: ae3e403e78a44ab933c96167a1746a86777587f8
+// Commit: 1ec1167768bb75574bfce78dc25f15087379c2bb (master on 2026-12-21).
+// The two files are the same at ae3e403e78a44ab933c96167a1746a86777587f8.
 // Files: vscode-lean4/src/utils/elan.ts and vscode-lean4/src/utils/zod.ts
 // License: Apache-2.0, Copyright the vscode-lean4 authors.
 //
-// zan does not run this file. crates/zan/tests/elan.rs has a check in
-// Rust that follows it field by field. The extension reads the version of
-// elan from `elan --version` with the regular expression /^elan (\S+)/.
+// Each part below starts with a `// From` line and is a copy of the
+// source with no change. check-schema.ts checks that, and then checks
+// JSON output with these schemas. crates/zan/tests/elan.rs also has a
+// check in Rust that follows the schemas field by field. The extension
+// reads the version of elan from `elan --version` with the regular
+// expression /^elan (\S+)/.
 
 // From src/utils/zod.ts.
 export const semVerSchema = z.string().transform((v, ctx) => {

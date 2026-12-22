@@ -20,7 +20,7 @@ use zan_cli::args::GlobalArgs;
 use zan_errors::{Diagnostic, Exit};
 use zan_output::Style;
 use zan_toolchain::elan::settings::{ElanSettings, override_key};
-use zan_toolchain::elan::{ELAN_COMPAT_VERSION, Gc, StateDump};
+use zan_toolchain::elan::{ELAN_COMPAT_VERSION, Gc, Net, StateDump};
 use zan_toolchain::{Request, Settings};
 
 use crate::toolchain::Context;
@@ -164,7 +164,11 @@ fn hint(command: &str, rest: &[&str]) -> Option<String> {
 /// `elan dump-state`: the state as pretty JSON, with no newline at the end.
 fn dump_state(no_net: bool) -> ExitCode {
     command(|cx, request, settings| {
-        StateDump::new(request, &cx.dirs, settings, cx.catalogue(), no_net)
+        let net = Net {
+            no_net,
+            offline: cx.offline,
+        };
+        StateDump::new(request, &cx.dirs, settings, cx.catalogue(), net)
             .map(|d| Reply::text(d.to_text()))
             .map_err(|e| e.to_diagnostic())
     })
@@ -173,7 +177,7 @@ fn dump_state(no_net: bool) -> ExitCode {
 /// `elan toolchain gc --json`: the used and unused toolchains.
 fn gc() -> ExitCode {
     command(|cx, request, settings| {
-        Gc::new(request, &cx.dirs, settings, cx.catalogue())
+        Gc::new(request, &cx.dirs, settings, cx.catalogue(), cx.offline)
             .map(|gc| Reply::text(gc.to_text()))
             .map_err(|e| e.to_diagnostic())
     })
@@ -201,7 +205,7 @@ impl Reply {
 fn command(
     make: impl FnOnce(&Context, &Request<'_>, &Settings) -> Result<Reply, Diagnostic>,
 ) -> ExitCode {
-    let global = GlobalArgs::default();
+    let global = GlobalArgs::from_env();
     let out = Output::new(&global);
     let reply = (|| -> Result<Reply, Diagnostic> {
         let cx = Context::new(&global)?;
@@ -413,7 +417,7 @@ fn unexpected(command: &str, flag: &str) -> ExitCode {
 
 /// Write an error for an elan command that the proxy does not run.
 fn not_handled(command: &str, hint: &str) -> ExitCode {
-    let global = GlobalArgs::default();
+    let global = GlobalArgs::from_env();
     let out = Output::new(&global);
     let label = out.painter.paint(Style::Error, "error");
     let hint_label = out.painter.paint(Style::Hint, "hint");

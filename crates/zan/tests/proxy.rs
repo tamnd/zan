@@ -228,12 +228,28 @@ fn a_plus_argument_selects_the_toolchain() {
         "{stdout}"
     );
 
+    // As in elan, an empty `+` names the current directory.
     let out = home
         .command(&lean, &project, &[bin])
-        .arg("+")
+        .args(["+", "x"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).starts_with("error[Z0501]: "),
+        "{}",
+        text(&out.stderr)
+    );
+    let stage = home.dir("stage");
+    home.script("stage/bin/lean");
+    let out = home
+        .command(&lean, &stage, &[bin])
+        .args(["+", "x"])
+        .output()
+        .unwrap();
+    // elan gives the path as it reads it: `.` joined with the empty name.
+    let stdout = ok(&out);
+    assert!(stdout.starts_with("arg:x\nELAN_TOOLCHAIN=./\n"), "{stdout}");
 }
 
 #[test]
@@ -417,6 +433,93 @@ fn no_toolchain_is_an_error() {
         "{}",
         text(&out.stderr)
     );
+}
+
+/// Make a toolchain of elan whose `lean` is the script.
+fn elan_toolchain(home: &Home, dir_name: &str) -> PathBuf {
+    home.script(&format!("elan/toolchains/{dir_name}/bin/lean"));
+    home.root.join("elan/toolchains").join(dir_name)
+}
+
+#[test]
+fn offline_a_channel_is_the_newest_installed_toolchain() {
+    let home = Home::new();
+    elan_toolchain(&home, "leanprover--lean4---v4.9.0");
+    let newest = elan_toolchain(&home, "leanprover--lean4---v4.10.0");
+    elan_toolchain(&home, "leanprover--lean4---v4.11.0-rc1");
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "leanprover/lean4:stable\n");
+    let lean = home.proxy("bin", "lean");
+    let out = home
+        .command(&lean, &project, &[lean.parent().unwrap()])
+        .env("ZAN_OFFLINE", "1")
+        .output()
+        .unwrap();
+    let stdout = ok(&out);
+    assert_eq!(line(&stdout, "ELAN_TOOLCHAIN="), "leanprover/lean4:v4.10.0");
+    assert_eq!(
+        text(&out.stderr),
+        "note: zan is offline, so it uses 'leanprover/lean4:v4.10.0', the newest installed toolchain of the channel\n"
+    );
+    assert!(newest.is_dir());
+    // As elan, the proxy adds the project to `known-projects`.
+    let known = fs::read_to_string(home.root.join("elan/known-projects")).unwrap();
+    assert_eq!(known, project.to_str().unwrap());
+
+    // With no release of the channel, zan stops.
+    home.file("p/lean-toolchain", "leanprover/lean4-nightly:nightly\n");
+    let out = home
+        .command(&lean, &project, &[lean.parent().unwrap()])
+        .env("ZAN_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).starts_with("error[Z0101]: "),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
+fn a_broken_link_is_not_installed() {
+    let home = Home::new();
+    home.dir("elan/toolchains");
+    std::os::unix::fs::symlink(
+        home.root.join("missing"),
+        home.root.join("elan/toolchains/mylink"),
+    )
+    .unwrap();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "mylink\n");
+    let lean = home.proxy("bin", "lean");
+    let out = home
+        .command(&lean, &project, &[lean.parent().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.starts_with("error[Z0501]: `mylink` has no program `lean`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_absolute_path_needs_bin_lean() {
+    let home = Home::new();
+    let project = home.dir("p");
+    let missing = home.root.join("missing");
+    home.file("p/lean-toolchain", &format!("{}\n", missing.display()));
+    let lean = home.proxy("bin", "lean");
+    let out = home
+        .command(&lean, &project, &[lean.parent().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.starts_with("error[Z0310]: "), "{stderr}");
+    assert!(stderr.contains("no Lean toolchain found at"), "{stderr}");
 }
 
 #[test]

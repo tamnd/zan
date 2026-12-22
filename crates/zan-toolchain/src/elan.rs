@@ -18,7 +18,8 @@ use serde_json::{Map, Value, json};
 use zan_catalogue::Catalogue;
 use zan_version::{Channel, DEFAULT_ORIGIN, ToolchainName};
 
-use crate::{Dirs, Error, InstalledToolchain, Reason, Request, Settings, active, parse_in};
+use crate::active::command_line_base;
+use crate::{Dirs, Error, InstalledToolchain, Reason, Request, Settings, Source, active, parse_in};
 
 pub mod settings;
 mod show;
@@ -106,30 +107,40 @@ pub struct StateDump {
 impl StateDump {
     /// Find the state for `request.cwd`. `request.argument` must be `None`.
     ///
-    /// With `no_net`, a channel does not resolve, as in elan. Without it,
-    /// zan resolves a channel from the catalogue and does not use the
-    /// network.
+    /// With `net.no_net`, a channel does not resolve, as in elan. Without
+    /// it, zan resolves a channel from the catalogue and does not use the
+    /// network. When zan is offline, a channel fails as it fails in elan
+    /// with no network.
+    ///
+    /// As elan, the function adds the project of a `lean-toolchain` file
+    /// to elan's `known-projects`.
     pub fn new(
         request: &Request<'_>,
         dirs: &Dirs,
         settings: &Settings,
         catalogue: &Catalogue,
-        no_net: bool,
+        net: Net,
     ) -> Result<Self, Error> {
-        let installed = installed(dirs)?;
-        let names: Vec<&str> = installed.iter().map(|t| t.name.as_str()).collect();
-        let resolve = |name: &ToolchainName| resolve(name, &names, catalogue, no_net);
-
-        let default = match settings.default_toolchain() {
-            Some((text, _)) => Some(parse_in(text, request.cwd, dirs)?),
-            None => None,
-        };
+        // The order of the steps is the order of elan, so that the first
+        // error is the error of elan.
         let active_override = match active(request, dirs, settings) {
             Ok(resolution) => OverrideReason::from_reason(&resolution.active.reason)
                 .map(|reason| (resolution.active.name, reason)),
             Err(Error::NoToolchain) => None,
             Err(e) => return Err(e),
         };
+        if let Some((_, OverrideReason::ToolchainFile(file))) = &active_override
+            && let Some(project) = file.parent()
+        {
+            add_known_project(dirs, project);
+        }
+        let default = match settings.default_toolchain() {
+            Some((text, _)) => Some(parse_in(text, &command_line_base(request.cwd), dirs)?),
+            None => None,
+        };
+        let installed = installed(dirs)?;
+        let names: Vec<&str> = installed.iter().map(|t| t.name.as_str()).collect();
+        let resolve = |name: &ToolchainName| resolve(name, &names, catalogue, net);
         let resolved_active = active_override
             .as_ref()
             .map(|(name, _)| name)
@@ -195,11 +206,15 @@ impl Gc {
     /// The roots are the projects in elan's `known-projects`, the defaults
     /// of zan and elan, `ZAN_TOOLCHAIN` and `ELAN_TOOLCHAIN`, and the
     /// overrides of elan and zan. A linked toolchain is never unused.
+    ///
+    /// When zan is `offline`, a project with a channel uses the newest
+    /// installed toolchain of the channel, as in elan with no network.
     pub fn new(
         request: &Request<'_>,
         dirs: &Dirs,
         settings: &Settings,
         catalogue: &Catalogue,
+        offline: bool,
     ) -> Result<Self, Error> {
         let installed = installed(dirs)?;
         let names: Vec<&str> = installed.iter().map(|t| t.name.as_str()).collect();
@@ -208,12 +223,16 @@ impl Gc {
         // A project uses the toolchain of its `lean-toolchain`. elan
         // resolves a channel with the network here, and zan uses the
         // catalogue.
+        let net = Net {
+            no_net: false,
+            offline,
+        };
         for root in known_projects(dirs)? {
             let dir = Path::new(&root);
             let Some(name) = project_toolchain(dir, dirs) else {
                 continue;
             };
-            let resolved = resolve(&name, &names, catalogue, false);
+            let resolved = resolve(&name, &names, catalogue, net);
             if let Some(toolchain) = resolved.live.ok().or(resolved.cached) {
                 used.push((root, toolchain));
             }
@@ -221,9 +240,14 @@ impl Gc {
 
         // The defaults and the environment use the installed toolchains
         // only, as `resolve_toolchain_desc_ext(.., true, true)` in elan.
+        let base = command_line_base(request.cwd);
+        let cached_net = Net {
+            no_net: true,
+            offline,
+        };
         let mut cached = |user: &str, text: &str| -> Result<(), Error> {
-            let name = parse_in(text, request.cwd, dirs)?;
-            if let Some(toolchain) = resolve(&name, &names, catalogue, true).cached {
+            let name = parse_in(text, &base, dirs)?;
+            if let Some(toolchain) = resolve(&name, &names, catalogue, cached_net).cached {
                 used.push((user.to_owned(), toolchain));
             }
             Ok(())
@@ -254,11 +278,12 @@ impl Gc {
         }
 
         let mut names_used: HashSet<String> = used.iter().map(|(_, t)| t.clone()).collect();
-        // The name that zan uses for an override is used too, so that zan
-        // never calls a toolchain unused when zan runs it.
-        for (dir, text) in overrides {
+        // The name that zan uses for an override of zan is used too, so
+        // that zan never calls a toolchain unused when zan runs it. elan
+        // reads its own overrides with no lookup, so they need nothing more.
+        for (dir, text) in &settings.zan_overrides {
             if let Ok(name) = parse_in(text, Path::new(dir), dirs) {
-                let resolved = resolve(&name, &names, catalogue, false);
+                let resolved = resolve(&name, &names, catalogue, net);
                 names_used.extend(resolved.live.ok().into_iter().chain(resolved.cached));
             }
         }
@@ -290,10 +315,60 @@ impl Gc {
 }
 
 /// The toolchains of zan and elan, sorted as elan sorts its toolchains.
+///
+/// As elan's `list_toolchains`, every entry of elan's `toolchains`
+/// directory that is not a file is a toolchain: a directory with no
+/// `bin/lean` and a symlink to nothing too. A name that elan cannot read is
+/// an error, as in elan.
 fn installed(dirs: &Dirs) -> Result<Vec<InstalledToolchain>, Error> {
-    let mut list = crate::installed(dirs)?;
+    let mut list: Vec<InstalledToolchain> = crate::installed(dirs)?
+        .into_iter()
+        .filter(|t| t.source == Source::Zan)
+        .collect();
+    if let Some(dir) = dirs.elan_toolchains() {
+        for (dir_name, path) in elan_entries(&dir)? {
+            let name = zan_version::parse_resolved(&zan_version::from_dir_name(&dir_name))
+                .map_err(Error::Name)?
+                .to_string();
+            if !list.iter().any(|t| t.name == name) {
+                list.push(InstalledToolchain {
+                    name,
+                    path,
+                    source: Source::Elan,
+                    receipt: None,
+                });
+            }
+        }
+    }
     list.sort_by_cached_key(|t| sort_key(&t.name));
     Ok(list)
+}
+
+/// The entries of elan's `toolchains` directory that are not files. A
+/// missing directory has no entries.
+fn elan_entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io("read directory", dir)(e)),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(Error::io("read directory", dir))?;
+        let keep = entry.file_type().is_ok_and(|t| !t.is_file());
+        if let (true, Ok(name)) = (keep, entry.file_name().into_string()) {
+            out.push((name, entry.path()));
+        }
+    }
+    Ok(out)
+}
+
+/// The newest installed toolchain of `channel`, as elan finds it when it
+/// cannot reach the network. See [`latest_local`].
+pub fn latest_installed(dirs: &Dirs, channel: Channel) -> Result<Option<String>, Error> {
+    let list = installed(dirs)?;
+    let names: Vec<&str> = list.iter().map(|t| t.name.as_str()).collect();
+    Ok(latest_local(&names, channel))
 }
 
 /// A linked toolchain: a name with no origin whose directory is a symlink.
@@ -301,6 +376,31 @@ fn installed(dirs: &Dirs) -> Result<Vec<InstalledToolchain>, Error> {
 fn is_linked(toolchain: &InstalledToolchain) -> bool {
     !toolchain.name.contains(':')
         && fs::symlink_metadata(&toolchain.path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Add a project directory to elan's `known-projects`, as elan's
+/// `gc::add_root`: read the lines, add the directory if it is not there,
+/// and write the file again. zan writes a temporary file and renames it.
+/// As in elan, an error to read or write the file is ignored.
+pub fn add_known_project(dirs: &Dirs, dir: &Path) {
+    let (Some(home), Some(root)) = (&dirs.elan_home, dir.to_str()) else {
+        return;
+    };
+    let path = home.join(KNOWN_PROJECTS);
+    let mut roots: Vec<&str> = Vec::new();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    if path.exists() {
+        roots.extend(text.split('\n'));
+    }
+    if roots.contains(&root) {
+        return;
+    }
+    roots.push(root);
+    let _ = zan_fs::write_atomic(&path, roots.join("\n").as_bytes());
 }
 
 /// The lines of elan's `known-projects`. A missing file has no lines.
@@ -328,14 +428,22 @@ fn project_toolchain(dir: &Path, dirs: &Dirs) -> Option<ToolchainName> {
     parse_in(line, dir, dirs).ok()
 }
 
+/// How a channel resolves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Net {
+    /// elan's `--no-net`: a channel does not resolve, and there is no
+    /// warning.
+    pub no_net: bool,
+    /// zan is offline: a channel fails as in elan with no network.
+    pub offline: bool,
+}
+
+/// The error text of elan when it cannot reach the network.
+pub const NO_DOWNLOAD: &str = "error during download";
+
 /// Resolve a name as elan's `mk_toolchain_resolution`. `installed` is in
 /// elan's order.
-fn resolve(
-    name: &ToolchainName,
-    installed: &[&str],
-    catalogue: &Catalogue,
-    no_net: bool,
-) -> Resolved {
+fn resolve(name: &ToolchainName, installed: &[&str], catalogue: &Catalogue, net: Net) -> Resolved {
     let itself = || Resolved {
         live: Ok(name.to_string()),
         cached: Some(name.to_string()),
@@ -355,6 +463,8 @@ fn resolve(
     match channel {
         // elan reads the file from GitHub. zan has no such file in the
         // catalogue.
+        // elan reads this file from GitHub even with `--no-net`.
+        Channel::LeanToolchain if net.offline => failed(NO_DOWNLOAD.to_owned()),
         Channel::LeanToolchain => failed(
             crate::resolve_channel(remote.clone(), catalogue).map_or_else(
                 |e| e.to_string(),
@@ -366,8 +476,10 @@ fn resolve(
             remote.origin
         )),
         Channel::Stable | Channel::Beta | Channel::Nightly => {
-            let live = if no_net {
+            let live = if net.no_net {
                 Err(NO_NET.to_owned())
+            } else if net.offline {
+                Err(NO_DOWNLOAD.to_owned())
             } else {
                 crate::resolve_channel(remote.clone(), catalogue)
                     .map(|r| r.to_string())
@@ -708,6 +820,99 @@ mod tests {
         assert_eq!(
             resolved_json(&resolved).to_string(),
             r#"{"live":{"Err":"Cannot fetch latest release tag under `--no-net`"},"cached":null}"#
+        );
+    }
+
+    fn dirs(root: &Path) -> Dirs {
+        Dirs {
+            cache: root.join("cache"),
+            config: root.join("config"),
+            elan_home: Some(root.join("elan")),
+        }
+    }
+
+    #[test]
+    fn known_projects_are_added_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        let file = tmp.path().join("elan").join(KNOWN_PROJECTS);
+        // With no elan home, there is nothing to write.
+        add_known_project(&dirs, Path::new("/p"));
+        assert!(!file.exists());
+
+        fs::create_dir_all(tmp.path().join("elan")).unwrap();
+        add_known_project(&dirs, Path::new("/p"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "/p");
+        add_known_project(&dirs, Path::new("/q"));
+        add_known_project(&dirs, Path::new("/p"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "/p\n/q");
+        // As elan, an empty line stays, and the new root comes after it.
+        fs::write(&file, "/p\n").unwrap();
+        add_known_project(&dirs, Path::new("/q"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "/p\n\n/q");
+        assert_eq!(known_projects(&dirs).unwrap(), ["/p", "/q"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_entry_that_is_not_a_file_is_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        let toolchains = tmp.path().join("elan").join("toolchains");
+        fs::create_dir_all(toolchains.join("leanprover--lean4---v4.9.0").join("bin")).unwrap();
+        fs::write(toolchains.join("leanprover--lean4---v4.9.0/bin/lean"), "").unwrap();
+        // A directory with no `bin/lean`, a link to nothing and a file.
+        fs::create_dir(toolchains.join("other--fork---v4.40.0")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("missing"), toolchains.join("mylink")).unwrap();
+        fs::write(toolchains.join("notes"), "").unwrap();
+        let names: Vec<String> = installed(&dirs)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(
+            names,
+            ["leanprover/lean4:v4.9.0", "mylink", "other/fork:v4.40.0"]
+        );
+        assert_eq!(
+            latest_installed(&dirs, Channel::Stable).unwrap().as_deref(),
+            Some("other/fork:v4.40.0")
+        );
+        assert_eq!(latest_installed(&dirs, Channel::Nightly).unwrap(), None);
+    }
+
+    #[test]
+    fn an_offline_channel_fails_as_elan_with_no_network() {
+        let stable = ToolchainName::Remote(zan_version::Remote {
+            origin: DEFAULT_ORIGIN.to_owned(),
+            release: "stable".to_owned(),
+            channel: Some(Channel::Stable),
+        });
+        let installed = ["leanprover/lean4:v4.9.0"];
+        let catalogue = zan_catalogue::embedded();
+        let offline = Net {
+            no_net: false,
+            offline: true,
+        };
+        let resolved = resolve(&stable, &installed, catalogue, offline);
+        assert_eq!(resolved.live, Err(NO_DOWNLOAD.to_owned()));
+        assert_eq!(resolved.cached.as_deref(), Some("leanprover/lean4:v4.9.0"));
+        // `--no-net` wins, as in elan.
+        let resolved = resolve(
+            &stable,
+            &installed,
+            catalogue,
+            Net {
+                no_net: true,
+                offline: true,
+            },
+        );
+        assert_eq!(resolved.live, Err(NO_NET.to_owned()));
+        // A name that is not a channel resolves to itself.
+        let local = ToolchainName::Local("mytc".to_owned());
+        assert_eq!(
+            resolve(&local, &installed, catalogue, offline).live,
+            Ok("mytc".to_owned())
         );
     }
 

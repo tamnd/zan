@@ -131,12 +131,13 @@ pub fn active(
     dirs: &Dirs,
     settings: &Settings,
 ) -> Result<Resolution, Error> {
+    let base = command_line_base(request.cwd);
     let from = |text: &str, reason: Reason| -> Result<Resolution, Error> {
         let text = text.trim();
         Ok(Resolution {
             active: Active {
                 text: text.to_owned(),
-                name: parse_in(text, request.cwd, dirs)?,
+                name: parse_in(text, &base, dirs)?,
                 reason,
             },
             walk: Vec::new(),
@@ -152,7 +153,7 @@ pub fn active(
         return from(text, Reason::Environment("ELAN_TOOLCHAIN"));
     }
     let mut walk = Vec::new();
-    if let Some(active) = walk_up(request.cwd, dirs, settings, &mut walk)? {
+    if let Some(active) = walk_up(request.cwd, &base, dirs, settings, &mut walk)? {
         return Ok(Resolution { active, walk });
     }
     match settings.default_toolchain() {
@@ -165,9 +166,23 @@ pub fn active(
     }
 }
 
-/// The directory walk, step 3 of the order.
+/// The directory for a relative path in a name from the command line, the
+/// environment, the default or `leanpkg.toml`. elan uses `.`, so the path
+/// of the toolchain is `./name`. If zan runs for another directory, for
+/// example with `-C`, the base is that directory.
+pub(crate) fn command_line_base(cwd: &Path) -> PathBuf {
+    if std::env::current_dir().is_ok_and(|here| here == cwd) {
+        PathBuf::from(".")
+    } else {
+        cwd.to_path_buf()
+    }
+}
+
+/// The directory walk, step 3 of the order. `base` is the directory for a
+/// relative path in `leanpkg.toml`.
 fn walk_up(
     cwd: &Path,
+    base: &Path,
     dirs: &Dirs,
     settings: &Settings,
     walk: &mut Vec<Check>,
@@ -196,6 +211,11 @@ fn walk_up(
                 dir: d.to_path_buf(),
                 owner,
             };
+            // elan reads its overrides as written, with no lookup: see
+            // `zan_version::parse_resolved`.
+            if owner == Owner::Elan {
+                return resolved(text, reason).map(Some);
+            }
             return named(text, d, dirs, reason).map(Some);
         }
 
@@ -222,7 +242,7 @@ fn walk_up(
         {
             check.leanpkg_file = Some(text.clone());
             walk.push(check);
-            return named(&text, d, dirs, Reason::LeanpkgFile(file)).map(Some);
+            return named(&text, base, dirs, Reason::LeanpkgFile(file)).map(Some);
         }
 
         let parent = d.parent();
@@ -232,19 +252,20 @@ fn walk_up(
         {
             check.toolchain_dir = true;
             walk.push(check);
-            let text = match source {
-                Source::Zan => Receipt::read(d)
-                    .ok()
-                    .flatten()
-                    .map_or_else(|| zan_version::from_dir_name(dir_name), |r| r.name),
-                Source::Elan | Source::Path => zan_version::from_dir_name(dir_name),
-            };
-            return named(
-                &text,
-                d,
-                dirs,
-                Reason::InToolchainDirectory(d.to_path_buf()),
-            )
+            let reason = Reason::InToolchainDirectory(d.to_path_buf());
+            return match source {
+                Source::Zan => {
+                    let text = Receipt::read(d)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| zan_version::from_dir_name(dir_name), |r| r.name);
+                    named(&text, d, dirs, reason)
+                }
+                // As elan's `ToolchainDesc::from_toolchain_dir`.
+                Source::Elan | Source::Path => {
+                    resolved(&zan_version::from_dir_name(dir_name), reason)
+                }
+            }
             .map(Some);
         }
         walk.push(check);
@@ -258,6 +279,15 @@ fn named(text: &str, base: &Path, dirs: &Dirs, reason: Reason) -> Result<Active,
     Ok(Active {
         text: text.to_owned(),
         name: parse_in(text, base, dirs)?,
+        reason,
+    })
+}
+
+/// A name that elan wrote, read as elan reads it.
+fn resolved(text: &str, reason: Reason) -> Result<Active, Error> {
+    Ok(Active {
+        text: text.to_owned(),
+        name: zan_version::parse_resolved(text).map_err(Error::Name)?,
         reason,
     })
 }
