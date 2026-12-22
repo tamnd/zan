@@ -5,6 +5,13 @@
 //! because the probe takes them from Lake's TOML encoder. Like Lake's
 //! `translate-config`, the encoder leaves out a field that has its default
 //! value.
+//!
+//! Each name of a package, a `require`, a target, a script or a module is
+//! `Name.toString` of Lean, as Lake writes it in TOML and in
+//! `lake-manifest.json`. A part that is not an identifier has `«` and `»`:
+//! `«Http.lean»` is one part, `Http.lean` is two, and `«doc-gen4»` has a
+//! dash. TOML keys and option names, such as `pp.unicode.fun`, have no
+//! escapes.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -61,7 +68,7 @@ pub enum Source {
 /// One `require` of the package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Require {
-    /// The package name.
+    /// The package name, with escapes, for example `«doc-gen4»`.
     pub name: String,
     /// The Reservoir scope, or an empty string.
     pub scope: String,
@@ -144,7 +151,7 @@ impl ProbeOutput {
             .unwrap_or(&EMPTY)
     }
 
-    /// The package name, as the lakefile gives it.
+    /// The package name, with escapes, for example `«doc-gen4»`.
     pub fn name(&self) -> Option<&str> {
         self.package().get("name").and_then(Value::as_str)
     }
@@ -168,7 +175,7 @@ impl ProbeOutput {
         self.array("lean_exes")
     }
 
-    /// The default targets.
+    /// The default targets, with escapes.
     pub fn default_targets(&self) -> Vec<&str> {
         self.array("default_targets")
             .iter()
@@ -346,6 +353,26 @@ mod tests {
         assert_eq!(r[2].options["x"], "1");
         assert_eq!(out.default_targets(), ["Foo"]);
         assert_eq!(out.imports(), ["/w/.lake/build/lib/lean/Local.olean"]);
+    }
+
+    #[test]
+    fn names_keep_their_escapes() {
+        // `«Http.lean»` has one part and `Http.lean` has two.
+        let names = ["«Http.lean»", "Http.lean", "«doc-gen4»", "«monoid.space»"];
+        for name in names {
+            let s = sample()
+                .replace(r#""name":"t1""#, &format!(r#""name":"{name}""#))
+                .replace(r#""name":"foo""#, &format!(r#""name":"{name}""#))
+                .replace(r#"["Foo"]"#, &format!(r#"["{name}"]"#));
+            let out = ProbeOutput::parse(s.as_bytes(), 1, HASH).unwrap();
+            assert_eq!(out.name(), Some(name));
+            assert_eq!(out.requires()[1].name, name);
+            assert_eq!(out.default_targets(), [name]);
+            assert_eq!(zan_lakefile::LeanName::parse(name).to_string(), name);
+        }
+        let parts = |s: &str| zan_lakefile::LeanName::parse(s).parts().len();
+        assert_eq!(parts(names[0]), 1);
+        assert_eq!(parts(names[1]), 2);
     }
 
     #[test]

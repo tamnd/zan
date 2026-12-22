@@ -20,6 +20,7 @@ zan-fs.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 toml_edit.workspace = true
+zan-lakefile.workspace = true
 
 [lints]
 workspace = true

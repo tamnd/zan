@@ -197,3 +197,48 @@ package hello
         .collect();
     assert_eq!(names.len(), 0);
 }
+
+#[test]
+#[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
+fn names_keep_their_escapes() {
+    // `«Http.lean»` has one part and `Http.lean` has two. Lake writes both
+    // with `Name.toString` into `lake-manifest.json`, so the probe must keep
+    // them apart.
+    let Some(tc) = toolchain_dir() else { return };
+    let toolchain = Toolchain::open(&tc).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let probe = Probe::new(tmp.path().join("tools"), tmp.path().join("cache"));
+    let names = ["«Http.lean»", "Http.lean", "«doc-gen4»", "«monoid.space»"];
+    for (i, name) in names.iter().enumerate() {
+        let ws = tmp.path().join(format!("ws{i}"));
+        fs::create_dir_all(&ws).unwrap();
+        let requires = names
+            .iter()
+            .enumerate()
+            .map(|(j, dep)| format!("require {dep} from \"../dep{j}\"\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        // `require X` declares the constant `X`, so the library needs another
+        // name. `«Http.lean».Lib` has an escaped part and a plain part.
+        let lib = format!("{name}.Lib");
+        let lakefile = format!(
+            "import Lake\nopen Lake DSL\n\npackage {name}\n\n{requires}\n@[default_target]\nlean_lib {lib}\n"
+        );
+        fs::write(ws.join("lakefile.lean"), &lakefile).unwrap();
+        let out = probe
+            .load(&toolchain, &Request::new(&ws, "lakefile.lean"))
+            .unwrap()
+            .output;
+        assert_eq!(out.name(), Some(*name), "{lakefile}");
+        let requires: Vec<String> = out.requires().into_iter().map(|r| r.name).collect();
+        assert_eq!(requires, names);
+        assert_eq!(out.default_targets(), [lib.as_str()]);
+        assert_eq!(out.lean_libs()[0]["name"], lib.as_str());
+        let parsed = zan_lakefile::LeanName::parse(out.name().unwrap());
+        assert_eq!(parsed.to_string(), *name);
+        let parsed = zan_lakefile::LeanName::parse(out.default_targets()[0]);
+        assert_eq!(parsed.to_string(), lib);
+    }
+    assert_eq!(zan_lakefile::LeanName::parse(names[0]).parts().len(), 1);
+    assert_eq!(zan_lakefile::LeanName::parse(names[1]).parts().len(), 2);
+}
