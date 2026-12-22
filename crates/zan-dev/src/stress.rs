@@ -22,10 +22,13 @@
 //!
 //! The run fails if a worker reports a failed operation, if a worker exits
 //! before the end, or if the check finds a problem. The directory of a
-//! failed run stays, with a log for each worker in `log/`.
+//! failed run stays, with a log for each worker in `log/`. For an add
+//! that did not find an object, `trace/` has the times of its put and of
+//! the prunes that removed the object, and the report checks them.
 
 mod check;
 mod server;
+mod trace;
 mod worker;
 
 use std::collections::BTreeMap;
@@ -121,6 +124,16 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let mut problems = drive(&options, seed, &root, server.port)?;
     let run_time = start.elapsed();
     let ops = read_logs(&root.join("log"), &mut problems)?;
+    let notes = match trace::check(&root, options.grace_ms) {
+        Ok(found) => {
+            problems.extend(found.problems);
+            found.notes
+        }
+        Err(e) => {
+            problems.push(format!("the trace check stopped: {e}"));
+            Vec::new()
+        }
+    };
 
     let check_start = Instant::now();
     let report = check::run(&root, server.port).unwrap_or_else(|e| check::Report {
@@ -157,6 +170,9 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         options.grace_ms,
         if options.faults { "" } else { " --no-faults" }
     );
+    for note in &notes {
+        println!("note: {note}");
+    }
     if problems.is_empty() {
         println!("stress: no problems with seed {seed}");
         if options.keep {
