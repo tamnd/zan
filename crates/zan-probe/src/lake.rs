@@ -14,10 +14,16 @@
 //! `translate-config` loads only the package's own configuration. It does
 //! not read `lake-manifest.json` and does not load the dependencies. But
 //! with `LAKE_SANDBOX=1`, the Lake of v4.38.0-rc2 (not of v4.37.0) runs each
-//! command in a sandbox and runs `lake resolve-deps` first, which can write the manifest
-//! and `lean-toolchain`. So zan removes `LAKE_SANDBOX` for this run, and it
-//! copies these two files into the new directory in place of links, so that
-//! no write can go through to the project.
+//! command in a sandbox and runs `lake resolve-deps` first, which can write
+//! the manifest and `lean-toolchain`. zan copies these two files into the
+//! new directory in place of links, so that no write can go through to the
+//! project.
+//!
+//! zan does not come here for a `lakefile.lean` with `LAKE_SANDBOX=1` (see
+//! [`crate::check_unsandboxed`]), unless `LAKE_INADVISABLY_NO_SANDBOX=1`
+//! turns the sandbox off again. For a `lakefile.toml` it does, and the
+//! sandbox of Lake does not accept `-f`. So zan removes `LAKE_SANDBOX` for
+//! this run.
 //!
 //! The output is partial. Lake's TOML has no scripts, custom targets, facets
 //! or post-update hooks, so these fields are `null`. zan cannot see the
@@ -112,9 +118,10 @@ pub(crate) fn translate(
         cmd.arg("-K").arg(format!("{k}={v}"));
     }
     cmd.args(["translate-config", "toml"]).arg(&out.0);
-    // In the sandbox, Lake resolves the dependencies before the command.
-    // `translate-config` does not need them.
-    cmd.env_remove("LAKE_SANDBOX");
+    // Only a `lakefile.toml` comes here with `LAKE_SANDBOX=1` alone. It has
+    // no code, and Lake's sandbox refuses `-f`. With both variables set,
+    // Lake has no sandbox, and the removal changes nothing.
+    cmd.env_remove(crate::LAKE_SANDBOX);
     if req.lean_path.is_empty() {
         cmd.env_remove("LEAN_PATH");
     } else {

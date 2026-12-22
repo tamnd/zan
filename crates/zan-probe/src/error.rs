@@ -115,6 +115,20 @@ pub enum Error {
         /// The limit.
         limit: Limit,
     },
+    /// `LAKE_SANDBOX=1` asks for a sandbox, and zan has none for the code
+    /// of a `lakefile.lean`. See [`crate::check_unsandboxed`].
+    Sandbox {
+        /// The package, for example `mathlib` or `lakefile.lean`. Empty if
+        /// the caller names it.
+        package: String,
+        /// The directory where the user runs the Lake command.
+        dir: PathBuf,
+        /// The Lake command that does the same work, for example `update`.
+        /// Empty if no one command does it.
+        command: String,
+        /// `true` if the Lake of the toolchain has `--sandbox`.
+        lake_has_sandbox: bool,
+    },
     /// The probe printed something that is not `zan-probe/1` output.
     Output {
         /// What is wrong.
@@ -156,6 +170,7 @@ impl Error {
             | Error::Limit { .. } => Code::LakefileEval,
             // These are not errors in the lakefile.
             Error::Compile { .. } => Code::NativeFailed,
+            Error::Sandbox { .. } => Code::LakefileSandbox,
             Error::Output { .. } => Code::ToolOutput,
             Error::Toolchain { .. } | Error::Start { .. } | Error::Request { .. } => Code::Internal,
             Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => io_code(e.kind()),
@@ -201,6 +216,27 @@ impl Error {
                      needs it"
                 }
             }),
+            Error::Sandbox {
+                dir,
+                command,
+                lake_has_sandbox,
+                ..
+            } => diagnostic
+                .hint(match (lake_has_sandbox, command.is_empty()) {
+                    (false, _) => {
+                        "The Lake of this toolchain has no sandbox. Lake has one from v4.38"
+                            .to_owned()
+                    }
+                    (true, true) => "Lake can run the lakefile in a sandbox: give `--sandbox` \
+                                     to the Lake command"
+                        .to_owned(),
+                    (true, false) => format!(
+                        "Lake can run the lakefile in a sandbox: run `lake --sandbox {command}` \
+                         in {}",
+                        dir.display()
+                    ),
+                })
+                .hint("If you trust this lakefile, set LAKE_INADVISABLY_NO_SANDBOX=1"),
             _ => diagnostic,
         }
     }
@@ -293,6 +329,14 @@ impl fmt::Display for Error {
                     f,
                     "{}: zan stopped the evaluation at {limit}",
                     file.display()
+                )
+            }
+            Error::Sandbox { package, .. } => {
+                if !package.is_empty() {
+                    write!(f, "{package}: ")?;
+                }
+                f.write_str(
+                    "LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile",
                 )
             }
             Error::Output { message } => write!(f, "the lakefile probe gave bad output: {message}"),

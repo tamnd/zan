@@ -18,6 +18,8 @@ use zan_workspace::{ReadError, config_of, config_of_toml};
 /// them only when a `lakefile.lean` must be read, because most workspaces
 /// have none, and the toolchain can be missing.
 pub(crate) struct Prober<'a> {
+    ws: PathBuf,
+    update: bool,
     tools: PathBuf,
     project_cache: PathBuf,
     dep_cache: PathBuf,
@@ -42,6 +44,8 @@ impl<'a> Prober<'a> {
     ) -> Self {
         let index = store.root().join(zan_store::INDEX);
         Prober {
+            ws: ws.to_path_buf(),
+            update: false,
             tools: store.root().join("tools-v1"),
             project_cache: ws.join(".lake").join("zan").join("probe"),
             dep_cache: index.join("probe"),
@@ -50,14 +54,30 @@ impl<'a> Prober<'a> {
         }
     }
 
+    /// The prober of `zan update`. With `LAKE_SANDBOX=1`, the error then
+    /// gives `lake --sandbox update` in the workspace. For `zan add` and
+    /// `zan remove`, that command is not the same work: it does not change
+    /// the lakefile. So there the error only says to give `--sandbox` to
+    /// the Lake command.
+    pub(crate) fn for_update(mut self) -> Self {
+        self.update = true;
+        self
+    }
+
     fn open(&mut self) -> Result<&Opened, SourceError> {
         if self.opened.is_none() {
             let dir = (self.find_dir)().map_err(|d| SourceError::new(d.code(), d.message()))?;
             let toolchain =
                 Toolchain::open(dir).map_err(|e| SourceError::new(e.code(), e.to_string()))?;
+            let mut project = Probe::new(&self.tools, &self.project_cache);
+            let mut deps = Probe::new(&self.tools, &self.dep_cache);
+            if self.update {
+                project = project.command("update", &self.ws);
+                deps = deps.command("update", &self.ws);
+            }
             self.opened = Some(Opened {
-                project: Probe::new(&self.tools, &self.project_cache),
-                deps: Probe::new(&self.tools, &self.dep_cache),
+                project,
+                deps,
                 toolchain,
             });
         }
@@ -426,7 +446,28 @@ fn git_error(e: &zan_git::Error) -> SourceError {
 }
 
 fn read_error(e: &ReadError) -> SourceError {
-    SourceError::new(e.code(), e.to_string())
+    // The error of the resolver puts the path of the lakefile before the
+    // message, so the message does not name it again.
+    if let ReadError::Probe(zan_probe::Error::Sandbox {
+        package,
+        dir,
+        command,
+        lake_has_sandbox,
+    }) = e
+        && !package.is_empty()
+    {
+        return read_error(&ReadError::Probe(zan_probe::Error::Sandbox {
+            package: String::new(),
+            dir: dir.clone(),
+            command: command.clone(),
+            lake_has_sandbox: *lake_has_sandbox,
+        }));
+    }
+    let error = SourceError::new(e.code(), e.to_string());
+    e.to_diagnostic()
+        .hints()
+        .iter()
+        .fold(error, |error, hint| error.hint(hint.clone()))
 }
 
 fn io_error(op: &str, path: &Path, e: &io::Error) -> SourceError {
