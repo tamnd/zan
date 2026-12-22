@@ -147,6 +147,21 @@ jobs:
             exit 1
           fi
 
+  package:
+    name: Crate packages
+    # crates.io cannot take a release back, so build each crate from its
+    # package, without the files that only the repository has.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo package --workspace --exclude zan-dev --exclude zan-olean --locked
+
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
@@ -206,7 +221,7 @@ jobs:
   ci-success:
     name: CI success
     if: always()
-    needs: [fmt, clippy, test, installer, musl, size, msrv, deny, typos, zizmor]
+    needs: [fmt, clippy, test, installer, musl, size, package, msrv, deny, typos, zizmor]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
