@@ -113,7 +113,7 @@ fn help_for_codes_and_commands() {
 
 #[test]
 fn completions() {
-    for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
+    for shell in ["bash", "zsh", "fish", "elvish", "nushell", "powershell"] {
         let out = zan(&["generate-shell-completion", shell]);
         assert!(out.status.success(), "{shell}");
         assert!(text(&out.stdout).contains("toolchain"), "{shell}");
@@ -201,10 +201,11 @@ fn toolchain_install_offline_fails() {
 
 #[test]
 fn a_closed_pipe_is_not_a_panic() {
-    let runs: [&[&str]; 7] = [
+    let runs: [&[&str]; 8] = [
         &["generate-shell-completion", "bash"],
         &["generate-shell-completion", "elvish"],
         &["generate-shell-completion", "fish"],
+        &["generate-shell-completion", "nushell"],
         &["generate-shell-completion", "powershell"],
         &["generate-shell-completion", "zsh"],
         &["--help"],

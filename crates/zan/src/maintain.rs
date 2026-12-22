@@ -307,14 +307,14 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
 /// its objects that no kept toolchain uses. An object that two removed
 /// toolchains use counts for the first one.
 #[derive(Debug, Default)]
-struct Freed {
+pub(crate) struct Freed {
     /// The bytes of each removal, in the order of [`Plan::removals`].
-    each: Vec<u64>,
+    pub(crate) each: Vec<u64>,
     /// The number of these objects.
     objects: u64,
 }
 
-fn freed_bytes(store: &Store, plan: &Plan) -> Freed {
+pub(crate) fn freed_bytes(store: &Store, plan: &Plan) -> Freed {
     let mut seen: HashSet<(ObjectId, bool)> = HashSet::new();
     for id in trees(plan.kept()) {
         if let Ok(tree) = store.tree(&id) {

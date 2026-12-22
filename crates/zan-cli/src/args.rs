@@ -766,6 +766,8 @@ pub enum Shell {
     Elvish,
     /// Fish.
     Fish,
+    /// Nushell.
+    Nushell,
     /// PowerShell.
     Powershell,
     /// Zsh.
