@@ -315,31 +315,80 @@ fn module_path(name: &str) -> Option<String> {
 
 /// The source file of the module at `rel` whose artifacts are in `lib`.
 ///
-/// The trace names the source file that Lake read. A trace from another
-/// computer, as in a downloaded cache, names a file that is not here. Then
-/// the source is below the root of the package, if the package does not
-/// set another source directory.
+/// An old trace names the source file that Lake read. A trace of Lake 4.36
+/// and later names no files, and a trace from another computer, as in a
+/// downloaded cache, names a file that is not here. Then zan looks for the
+/// source below the root of the package and below each source directory
+/// that the configuration of the package sets. The source must be in one of
+/// these directories only. `None` if the configuration sets a source
+/// directory that zan cannot read.
 fn source(trace: &Path, lib: &str, rel: &str) -> Option<PathBuf> {
-    let name = format!("/{rel}.lean");
+    let name = format!("{rel}.lean");
     let recorded = fs::read(trace)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|trace| {
             trace["inputs"].as_array()?.iter().find_map(|input| {
                 let path = input.get(0)?.as_str()?;
-                path.ends_with(&name).then(|| PathBuf::from(path))
+                path.strip_suffix(&name)?
+                    .ends_with('/')
+                    .then(|| PathBuf::from(path))
             })
         });
     if let Some(path) = recorded.filter(|path| path.is_file()) {
         return Some(path);
     }
     let package = Path::new(lib.strip_suffix("/.lake/build/lib/lean")?);
-    let sets_source = ["lakefile.lean", "lakefile.toml"].iter().any(|config| {
-        fs::read(package.join(config))
-            .is_ok_and(|text| text.windows(6).any(|window| window == b"srcDir"))
-    });
-    let path = PathBuf::from(format!("{}{name}", package.display()));
-    (!sets_source && path.is_file()).then_some(path)
+    let mut set = Vec::new();
+    for config in ["lakefile.lean", "lakefile.toml"] {
+        if let Ok(text) = fs::read_to_string(package.join(config)) {
+            source_dirs(&text, &mut set)?;
+        }
+    }
+    // A library directory is below the source directory of the package.
+    let mut dirs = vec![String::new()];
+    for first in &set {
+        dirs.push(first.clone());
+        dirs.extend(set.iter().map(|second| format!("{first}/{second}")));
+    }
+    dirs.sort();
+    dirs.dedup();
+    let mut found = dirs
+        .iter()
+        .map(|dir| package.join(dir).join(&name))
+        .filter(|path| path.is_file());
+    let path = found.next()?;
+    found.next().is_none().then_some(path)
+}
+
+/// Add to `dirs` each source directory that the configuration `text` sets,
+/// as in `srcDir := "src"` or `srcDir = "src"`. `None` if `text` has the
+/// word `srcDir` in another form, as in `srcDir := root / "src"` or in a
+/// comment.
+fn source_dirs(text: &str, dirs: &mut Vec<String>) -> Option<()> {
+    for (at, _) in text.match_indices("srcDir") {
+        let rest = text[at + "srcDir".len()..].trim_start_matches([' ', '\t']);
+        let rest = rest
+            .strip_prefix(":=")
+            .or_else(|| rest.strip_prefix('='))?
+            .trim_start_matches([' ', '\t']);
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (dir, after) = rest[1..].split_once(quote)?;
+        if dir.contains(['\\', '\n']) {
+            return None;
+        }
+        let after = after.trim_start_matches([' ', '\t', '\r']);
+        let ends =
+            after.is_empty() || after.starts_with(['\n', ',', '}', '#']) || after.starts_with("--");
+        if !ends {
+            return None;
+        }
+        let dir = dir.trim_start_matches("./").trim_end_matches('/');
+        if !dir.is_empty() && dir != "." {
+            dirs.push(dir.to_owned());
+        }
+    }
+    Some(())
 }
 
 /// `true` for a file that Lake reads but does not write.
@@ -591,12 +640,87 @@ mod tests {
         fs::write(lib.join("A/B.trace"), trace.to_string()).unwrap();
         assert_eq!(answer_files(&answer).unwrap()[2], other);
 
-        // With another source directory and no trace, zan does not know the
-        // source.
+        // With no trace and no source directory, the source is below the
+        // root.
         fs::remove_file(lib.join("A/B.trace")).unwrap();
-        assert!(answer_files(&answer).is_some());
+        assert_eq!(answer_files(&answer).unwrap()[2], root.join("A/B.lean"));
+        // The source is in two directories, so zan does not know the source.
         fs::write(root.join("lakefile.toml"), "srcDir = \"src\"\n").unwrap();
         assert_eq!(answer_files(&answer), None);
+        fs::remove_file(root.join("A/B.lean")).unwrap();
+        assert_eq!(answer_files(&answer).unwrap()[2], other);
+    }
+
+    #[test]
+    fn the_source_of_a_package_with_scripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let answer = package(&root, &["A.B"]);
+        let lib = root.join(".lake/build/lib/lean");
+        // The trace of Lake 4.36 names no files.
+        let trace = r#"{"schemaVersion":"2025-09-10","depHash":"00","outputs":{"m":true}}"#;
+        fs::write(lib.join("A/B.trace"), trace).unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::write(root.join("scripts/lint.lean"), "").unwrap();
+        // The configurations of Batteries and of Mathlib.
+        fs::write(
+            root.join("lakefile.toml"),
+            "[[lean_exe]]\nname = \"lint\"\nsrcDir = \"scripts\"\n",
+        )
+        .unwrap();
+        assert_eq!(answer_files(&answer).unwrap()[2], root.join("A/B.lean"));
+        fs::remove_file(root.join("lakefile.toml")).unwrap();
+        let lean = "lean_exe lint where\n  srcDir := \"scripts\"\n  supportInterpreter := true\n";
+        fs::write(root.join("lakefile.lean"), lean).unwrap();
+        assert_eq!(answer_files(&answer).unwrap()[2], root.join("A/B.lean"));
+
+        // A library below the source directory of the package.
+        fs::write(
+            root.join("lakefile.lean"),
+            "package p where\n  srcDir := \"src\"\nlean_lib L where\n  srcDir := \"lib\"\n",
+        )
+        .unwrap();
+        fs::remove_file(root.join("A/B.lean")).unwrap();
+        let nested = root.join("src/lib/A/B.lean");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, "").unwrap();
+        assert_eq!(answer_files(&answer).unwrap()[2], nested);
+
+        // A source directory that zan cannot read.
+        fs::write(
+            root.join("lakefile.lean"),
+            "lean_lib L where\n  srcDir := \"src\" / \"lib\"\n",
+        )
+        .unwrap();
+        assert_eq!(answer_files(&answer), None);
+    }
+
+    #[test]
+    fn source_directories() {
+        let dirs = |text: &str| {
+            let mut dirs = Vec::new();
+            source_dirs(text, &mut dirs).map(|()| dirs)
+        };
+        assert_eq!(dirs("name = \"x\"\n"), Some(vec![]));
+        assert_eq!(
+            dirs("srcDir = \"a\"\nsrcDir='b/' # comment\r\n"),
+            Some(vec!["a".to_owned(), "b".to_owned()])
+        );
+        assert_eq!(
+            dirs("{ srcDir := \"./c\", roots := #[`C] }\nsrcDir := \".\" -- root"),
+            Some(vec!["c".to_owned()])
+        );
+        assert_eq!(dirs("srcDir := \"a\""), Some(vec!["a".to_owned()]));
+        for text in [
+            "srcDir := dir",
+            "srcDir := \"a\" ++ \"b\"",
+            "srcDir := \"a\\\\b\"",
+            "srcDirs := #[\"a\"]",
+            "-- the srcDir of the package",
+            "srcDir := \"a",
+        ] {
+            assert_eq!(dirs(text), None, "{text}");
+        }
     }
 
     #[test]

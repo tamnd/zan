@@ -6,6 +6,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Fixed
 
+- The `lake setup-file` memo recorded no answer that imports a module of Batteries or Mathlib, so each request of the editor started Lake. The trace files of Lake 4.36 do not name the source file, and zan did not look for the source in a package whose configuration has the word `srcDir`. Batteries and Mathlib set `srcDir` for their scripts. zan now reads each `srcDir = "dir"` and `srcDir := "dir"` of the configuration, and uses the source if it is in exactly one of the directories. In a copy of Batteries, a repeated request now takes 5 ms and not 240 ms.
 - The checksum file of the Windows archive named the file `*dist/zan-x86_64-pc-windows-msvc.zip`, so `sha256sum -c` could not find the archive. The checksum files now contain only the archive name.
 - The flags that an environment variable sets (`ZAN_OFFLINE`, `ZAN_JSON`, `ZAN_NO_PROGRESS`, `ZAN_NATIVE_TLS` and the others) accepted only `true` and `false` in zan commands, so `ZAN_OFFLINE=1 zan toolchain list` was a usage error. The commands and the proxies now use one rule: the empty value and `0`, `false`, `no` and `off` in any case turn a flag off, and all other values turn it on.
 - `zan generate-shell-completion bash | head -3` panicked when `head` closed the pipe. zan now stops without an error.
