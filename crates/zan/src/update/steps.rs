@@ -107,6 +107,9 @@ pub(crate) struct Runner<'s, 'a> {
     /// The warnings for the user, for example about a package that zan
     /// moved aside.
     pub(crate) warnings: Vec<Diagnostic>,
+    /// The number of steps that changed the disk. A clone that is at its
+    /// commit does not count.
+    pub(crate) changed: usize,
 }
 
 impl<'s, 'a> Runner<'s, 'a> {
@@ -125,6 +128,7 @@ impl<'s, 'a> Runner<'s, 'a> {
             user_urls,
             known,
             warnings: Vec::new(),
+            changed: 0,
         }
     }
 
@@ -139,11 +143,12 @@ impl<'s, 'a> Runner<'s, 'a> {
 
     /// Rename the packages directory, as Lake does when `packagesDir`
     /// changes.
-    fn move_dir(&self, from: &str, to: &str) -> Result<(), Error> {
+    fn move_dir(&mut self, from: &str, to: &str) -> Result<(), Error> {
         let from = self.checked(".", from, false)?;
         if fs::symlink_metadata(&from).is_err() {
             return Ok(());
         }
+        self.changed += 1;
         let to = native(self.ws, &normalize(to));
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).map_err(io_error("create", parent))?;
@@ -164,6 +169,7 @@ impl<'s, 'a> Runner<'s, 'a> {
         let remote = remote(self.ws, url, self.user_urls).map_err(Error::Git)?;
         let state = match fs::symlink_metadata(&target) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.changed += 1;
                 return self.fresh(&rev, &target, &remote);
             }
             Err(e) => return Err(io_error("read", &target)(e)),
@@ -193,6 +199,7 @@ impl<'s, 'a> Runner<'s, 'a> {
             return Ok(());
         }
         let old = state.map(|s| s.origin);
+        self.changed += 1;
         self.replace(dir, &target, &rev, &remote, old.as_ref())
     }
 
@@ -354,7 +361,8 @@ impl<'s, 'a> Runner<'s, 'a> {
     /// Copy a directory, as Lake's `copyDirAll` does after it removes the
     /// target. zan copies into a temporary directory first, so a failure
     /// leaves the old target.
-    fn copy(&self, from: &str, to: &str) -> Result<(), Error> {
+    fn copy(&mut self, from: &str, to: &str) -> Result<(), Error> {
+        self.changed += 1;
         let target = self.checked(self.packages_dir, to, true)?;
         let src = self.ws.join(from);
         let tmp = target.with_file_name(format!("{COPY}{}", unique()));
@@ -753,7 +761,7 @@ mod tests {
         let mut git = LazyGit::new(&store);
         let urls = BTreeSet::new();
         let known = BTreeMap::new();
-        let runner = Runner::new(&ws, "dep/pkgs", &mut git, &urls, &known);
+        let mut runner = Runner::new(&ws, "dep/pkgs", &mut git, &urls, &known);
         runner.copy("dep", "dep/pkgs/dep").unwrap();
         let copied = ws.join("dep/pkgs/dep");
         assert_eq!(fs::read_to_string(copied.join("a.txt")).unwrap(), "a");

@@ -1,6 +1,30 @@
-//! `zan update --lake-compat`: choose the dependencies as `lake update`
-//! does, change the packages directory, and write the manifest and
-//! `lean-toolchain`.
+//! `zan update`: choose the dependencies as `lake update` does, change
+//! the packages directory, and write the manifest and `lean-toolchain`.
+//!
+//! Plain `zan update` and `zan update --lake-compat` write the same
+//! manifest and check out the same commits. Plain `zan update` differs
+//! from `lake update` in these ways (spec 8.5.1):
+//!
+//! - A name that is not a dependency is an error (Z0303) for each
+//!   toolchain, also when zan runs the real `lake update`. Lake before
+//!   v4.37 accepts it with no message.
+//! - A named package that only a dependency pins gets a warning (Z0408):
+//!   its entry comes from the manifest of the parent again, so the update
+//!   has no effect. `--promote` adds a `require` for it.
+//! - Two dependencies that pin a package at different commits give a
+//!   warning (Z0408). Lake uses the first pin with no message.
+//! - zan shows a table of the changes, and `Already up to date` when it
+//!   changes nothing. A dry run shows the table.
+//! - A new `lean-toolchain` keeps the newline of the old file. Lake writes
+//!   no newline.
+//! - `--locked` is an error (Z0308) before any network access.
+//!
+//! zan says `Already up to date` only after a full run of the resolver,
+//! so the answer is the answer of `lake update`. zan asks each remote for
+//! its refs once, and fetches no commit that the store has.
+//!
+//! `--lake-compat` turns these differences off. Then the messages are
+//! the messages of Lake, and `lean-toolchain` has no newline.
 //!
 //! The resolver of `zan-resolver` makes the choices. This module gives it
 //! the real world through [`source::RealSource`], runs the steps of the
@@ -49,6 +73,7 @@
 
 mod commit;
 pub(crate) mod hooks;
+mod plain;
 mod source;
 mod steps;
 
@@ -59,7 +84,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use zan_cli::args::{GlobalArgs, UpdateArgs};
-use zan_errors::{Code, Diagnostic, Exit};
+use zan_errors::{Code, Diagnostic};
 use zan_fs::{LockError, LockFile, LockOptions};
 use zan_git::Rev;
 use zan_imports::Name;
@@ -81,6 +106,7 @@ use crate::active::{self, Found as Active};
 use crate::toolchain::Context;
 use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, write_files};
+pub(crate) use plain::{cache_note, check_names, mathlib_clone_pins};
 pub(crate) use source::LazyGit;
 pub(crate) use source::remote;
 use source::{Prober, RealSource};
@@ -103,8 +129,15 @@ const LOCK: [&str; 3] = [".lake", "zan", "lock"];
 /// An error of `zan update` that is not an error of a crate below.
 #[derive(Debug)]
 pub(crate) enum Error {
-    /// `zan update` without `--lake-compat`.
-    NeedsLakeCompat,
+    /// `--locked` with `zan update`, which changes the manifest.
+    Locked,
+    /// A name to update that is not a dependency of the project.
+    UnknownPackage {
+        /// The name.
+        name: String,
+        /// The nearest dependency, for a hint.
+        near: Option<String>,
+    },
     /// `LAKE_PKG_URL_MAP` is not a JSON object of strings.
     UrlMap {
         /// What is wrong.
@@ -159,9 +192,9 @@ impl Error {
     /// The zan code of the error.
     pub(crate) fn code(&self) -> Code {
         match self {
-            Error::NeedsLakeCompat | Error::UrlMap { .. } | Error::DryRunDelegated { .. } => {
-                Code::SettingInvalid
-            }
+            Error::UrlMap { .. } | Error::DryRunDelegated { .. } => Code::SettingInvalid,
+            Error::Locked => Code::ManifestOutOfDate,
+            Error::UnknownPackage { .. } => Code::UnknownPackage,
             Error::Io { source, .. } => match source.kind() {
                 io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
                     Code::PermissionDenied
@@ -188,22 +221,29 @@ impl Error {
     pub(crate) fn to_diagnostic(&self) -> Diagnostic {
         match self {
             Error::Git(e) => e.to_diagnostic(),
-            Error::NeedsLakeCompat => Diagnostic::new(self.code(), self.to_string())
-                .exit(Exit::Usage)
-                .hint("Run `zan update --lake-compat`, which chooses as `lake update` does"),
+            Error::Locked => Diagnostic::new(self.code(), self.to_string())
+                .hint("Run `zan update` without `--locked`"),
+            Error::UnknownPackage { near, .. } => {
+                let d = Diagnostic::new(self.code(), self.to_string());
+                match near {
+                    Some(near) => d.hint(format!("Did you mean `{near}`?")),
+                    None => d.hint("Run `zan tree` to see the dependencies"),
+                }
+            }
             Error::Io { source, .. } => {
                 Diagnostic::new(self.code(), self.to_string()).cause(source.to_string())
             }
             Error::DryRunDelegated { .. } => Diagnostic::new(self.code(), self.to_string())
-                .hint("Run `zan update --lake-compat` with no `--dry-run`"),
+                .hint("Run `zan update` with no `--dry-run`"),
             Error::Plan { path, .. } => {
                 Diagnostic::new(self.code(), self.to_string()).hint(format!(
                     "Check `lake-manifest.json` and `lean-toolchain`, then remove {}",
                     path.display()
                 ))
             }
-            Error::Changed { .. } => Diagnostic::new(self.code(), self.to_string())
-                .hint("Run `zan update --lake-compat` again"),
+            Error::Changed { .. } => {
+                Diagnostic::new(self.code(), self.to_string()).hint("Run `zan update` again")
+            }
             Error::Lock(LockError::Io(_)) => Diagnostic::new(self.code(), self.to_string()),
             Error::Lock(_) => Diagnostic::new(self.code(), self.to_string())
                 .hint("Wait for the other zan to stop, or set `ZAN_LOCK_TIMEOUT` to wait longer"),
@@ -215,9 +255,12 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::NeedsLakeCompat => f.write_str(
-                "this version of `zan update` needs `--lake-compat`: zan has no resolver of its own yet",
+            Error::Locked => f.write_str(
+                "`zan update` changes the manifest, and `--locked` does not allow a change",
             ),
+            Error::UnknownPackage { name, .. } => {
+                write!(f, "`{name}` is not a dependency of this project")
+            }
             Error::UrlMap { reason } => write!(f, "'LAKE_PKG_URL_MAP' has invalid JSON: {reason}"),
             Error::Io { op, path, .. } => write!(f, "cannot {op} {}", path.display()),
             Error::Unsafe { path, reason } => {
@@ -303,35 +346,49 @@ pub(crate) enum Ended {
 }
 
 fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
-    if !args.lake_compat {
-        return Err(Error::NeedsLakeCompat.into());
+    // The check needs no network: any run of `zan update` can change the
+    // manifest.
+    if global.locked {
+        return Err(Error::Locked.into());
     }
-    let job = Job {
-        to_update: args.packages.iter().map(|p| lake_name(p)).collect(),
-        update_toolchain: !args.no_toolchain_update,
-        dry_run: args.dry_run,
-        no_hooks: args.no_hooks,
+    if args.promote {
+        return crate::deps::promote(args, global, out);
+    }
+    let job = Job::of(args);
+    with_session(global, |session| update_in(session, &job, args, out))
+}
+
+/// `zan update` in a session. The caller holds no lock of the workspace.
+pub(crate) fn update_in(
+    session: &mut Session<'_>,
+    job: &Job,
+    args: &UpdateArgs,
+    out: &Output,
+) -> Result<Ended, Diagnostic> {
+    let ws = session.ws().to_owned();
+    let global = session.global;
+    // A dry run writes nothing, so it does not take the lock.
+    let _lock = if job.dry_run {
+        None
+    } else {
+        let lock = lock_workspace(&ws, out)?;
+        recover(&ws, out)?;
+        Some(lock)
     };
-    with_session(global, |session| {
-        let ws = session.ws().to_owned();
-        // A dry run writes nothing, so it does not take the lock.
-        let _lock = if args.dry_run {
-            None
-        } else {
-            let lock = lock_workspace(&ws, out)?;
-            recover(&ws, out)?;
-            Some(lock)
-        };
-        let mut hooks = Ended::Done;
-        let mut last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
-            hooks = finish(last, git, &job, global, out)?;
-            Ok(())
-        };
-        match session.rounds(&job, None, &mut last, out)? {
-            Rounds::Done => Ok(hooks),
-            Rounds::Unknown { toolchain } => delegate(&ws, &toolchain, args, global, out),
+    let mut hooks = Ended::Done;
+    let mut last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
+        hooks = finish(last, git, job, global, out)?;
+        Ok(())
+    };
+    match session.rounds(job, None, &mut last, out)? {
+        Rounds::Done => Ok(hooks),
+        Rounds::Unknown { toolchain } => {
+            if job.plain() {
+                session.check_names_for_lake(job, &toolchain)?;
+            }
+            delegate(&ws, &toolchain, args, global, out)
         }
-    })
+    }
 }
 
 /// What `zan update`, `zan add` and `zan remove` share: the workspace,
@@ -403,6 +460,42 @@ pub(crate) struct Job {
     pub(crate) dry_run: bool,
     /// Do not run the `post_update` hooks.
     pub(crate) no_hooks: bool,
+    /// Plain `zan update`, or the messages and files of Lake only.
+    pub(crate) style: Style,
+}
+
+/// How `zan update` talks and writes `lean-toolchain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Style {
+    /// Plain `zan update`: check the names, warn about pins, show the
+    /// changes, and keep the newline of `lean-toolchain`. Lake does none
+    /// of this.
+    Plain,
+    /// `--lake-compat`, `zan add` and `zan remove`: the messages of Lake
+    /// only, and `lean-toolchain` as Lake writes it.
+    Lake,
+}
+
+impl Job {
+    /// Whether this is plain `zan update`.
+    pub(crate) fn plain(&self) -> bool {
+        self.style == Style::Plain
+    }
+
+    /// The job of `zan update` with these arguments.
+    pub(crate) fn of(args: &UpdateArgs) -> Job {
+        Job {
+            to_update: args.packages.iter().map(|p| lake_name(p)).collect(),
+            update_toolchain: !args.no_toolchain_update,
+            dry_run: args.dry_run,
+            no_hooks: args.no_hooks,
+            style: if args.lake_compat {
+                Style::Lake
+            } else {
+                Style::Plain
+            },
+        }
+    }
 }
 
 /// The result of the last round, for the code that writes it.
@@ -569,10 +662,22 @@ impl<'a> Session<'a> {
             };
             match round.outcome {
                 Outcome::Done(resolution) => {
+                    if job.plain() {
+                        for warning in plain::pin_conflicts(&round.conflicts, &resolution) {
+                            out.warn_diagnostic(&warning);
+                        }
+                    }
+                    let text = toolchain_file.as_deref().map(|name| {
+                        if job.plain() {
+                            plain::toolchain_text(name, disk.start.toolchain.bytes.as_deref())
+                        } else {
+                            name.to_owned()
+                        }
+                    });
                     let last = Last {
                         disk: &disk,
                         resolution: &resolution,
-                        toolchain_file: toolchain_file.as_deref(),
+                        toolchain_file: text.as_deref(),
                         toolchain: &active.name.to_string(),
                         active: &active,
                         cx: self.cx,
@@ -584,7 +689,9 @@ impl<'a> Session<'a> {
                 Outcome::Restart { toolchain, steps } => {
                     let new = toolchain.to_string();
                     if job.dry_run {
-                        show_plan(&steps, out);
+                        if !job.plain() {
+                            show_plan(&steps, out);
+                        }
                         out.summary(&format!(
                             "would write {new} to {TOOLCHAIN_FILE}; Lake then runs again with it, so the rest is not known"
                         ));
@@ -610,6 +717,36 @@ impl<'a> Session<'a> {
             toolchain: active.name.to_string(),
         }
         .into())
+    }
+
+    /// Check the names to update before zan runs the real `lake update`
+    /// of `toolchain`. zan reads the `require`s of a `lakefile.toml` root.
+    /// It does not run a `lakefile.lean` for them: the user did not ask
+    /// zan to run code. Then only the manifest counts.
+    fn check_names_for_lake(&mut self, job: &Job, toolchain: &str) -> Result<(), Diagnostic> {
+        if job.to_update.is_empty() {
+            return Ok(());
+        }
+        let ws = self.found.dir.clone();
+        let (requires, manifest_file) = match self.found.lang {
+            ConfigLang::Toml => {
+                let mut reader = Lakefiles::new(Some(toolchain));
+                let config = reader
+                    .read(&root_at(&ws, self.found))
+                    .map_err(|e| e.to_diagnostic())?;
+                let names: Vec<Name> = config.requires.iter().map(|r| r.name.clone()).collect();
+                let file = config
+                    .manifest_file
+                    .unwrap_or_else(|| zan_manifest::DEFAULT_MANIFEST_FILE.to_owned());
+                (Some(names), file)
+            }
+            ConfigLang::Lean => (None, zan_manifest::DEFAULT_MANIFEST_FILE.to_owned()),
+        };
+        let old = Snapshot::take(&ws, &manifest_file)?
+            .bytes
+            .and_then(|bytes| zan_manifest::parse(&bytes).ok());
+        plain::check_names(&job.to_update, requires.as_deref(), old.as_ref())?;
+        Ok(())
     }
 
     /// Read the root and run the resolver with the toolchain of `wanted`.
@@ -640,7 +777,17 @@ impl<'a> Session<'a> {
         let root_hooks = config.post_update_hooks;
         let root = root_of(config, self.found);
         if first {
-            *start = Some(start_of(&ws, &root, wanted.job.dry_run, out)?);
+            let at_start = start_of(&ws, &root, wanted.job.dry_run, out)?;
+            if wanted.job.plain() {
+                let requires: Vec<Name> = root.requires.iter().map(|r| r.name.clone()).collect();
+                let old = at_start
+                    .manifest
+                    .bytes
+                    .as_deref()
+                    .and_then(|bytes| zan_manifest::parse(bytes).ok());
+                plain::check_names(&wanted.job.to_update, Some(&requires), old.as_ref())?;
+            }
+            *start = Some(at_start);
         }
         let user_urls = user_urls(&root.requires, self.url_map);
         let input = input_of(
@@ -662,19 +809,26 @@ impl<'a> Session<'a> {
             user_urls.clone(),
             wanted.toolchain_file.map(str::to_owned),
         );
+        source.prefetch_refs(&refs_wanted(&input));
         let result = zan_resolver::resolve(&input, wanted.epoch, &mut source, &mut events);
         let mut hooks = source.hooks;
         if root_hooks != Some(0) {
             hooks.insert(input.root.name.to_string_unescaped(), root_hooks);
         }
+        // zan shows the conflicts of pins of the last round only: each
+        // round can meet them again.
+        let (conflicts, events): (Vec<_>, Vec<_>) = events
+            .into_iter()
+            .partition(|e| matches!(e, zan_resolver::Event::PinConflict { .. }));
         for event in &events {
-            show_event(event, out);
+            show_event(event, wanted.job.plain(), out);
         }
         Ok(Round {
             outcome: result.map_err(|e| e.to_diagnostic())?,
             input,
             user_urls,
             hooks,
+            conflicts,
         })
     }
 }
@@ -726,6 +880,8 @@ struct Round {
     hooks: BTreeMap<String, Option<u64>>,
     /// The result of the resolver.
     outcome: Outcome,
+    /// The conflicts of pins that the resolver met.
+    conflicts: Vec<zan_resolver::Event>,
 }
 
 /// What zan read at the start of the run, before it changed anything.
@@ -845,18 +1001,65 @@ fn finish(
     out: &Output,
 ) -> Result<Ended, Diagnostic> {
     let new = last.files(&[]);
+    let rows = if job.plain() {
+        for warning in
+            plain::inherited_warnings(&job.to_update, &last.disk.root.requires, last.resolution)
+        {
+            out.warn_diagnostic(&warning);
+        }
+        let old = last
+            .disk
+            .start
+            .manifest
+            .bytes
+            .as_deref()
+            .and_then(|bytes| zan_manifest::parse(bytes).ok());
+        plain::changes(
+            old.as_ref(),
+            &last.resolution.manifest,
+            &last.resolution.origins,
+        )
+    } else {
+        Vec::new()
+    };
     if job.dry_run {
-        show_plan(&last.resolution.steps, out);
+        if job.plain() {
+            plain::show_changes(&rows, out);
+        } else {
+            show_plan(&last.resolution.steps, out);
+        }
+        let mut any = false;
         for file in &new {
-            out.summary(&format!("would write {}", file.rel));
+            // Plain mode names only the files that change.
+            if !job.plain() || file.old != Some(file.bytes) {
+                out.summary(&format!("would write {}", file.rel));
+                any = true;
+            }
+        }
+        if job.plain() && !any {
+            out.summary("Already up to date: zan would write no file");
         }
         hooks::show_plan(last, job, out);
         return Ok(Ended::Done);
     }
     hooks::check(last, job, global)?;
-    run_steps(last.disk, git, &last.resolution.steps, out)?;
+    let changed = run_steps(last.disk, git, &last.resolution.steps, out)?;
     let written = commit::write_files(last.disk.ws, &new)?;
-    show_written(&written, out);
+    if job.plain() {
+        plain::show_changes(&rows, out);
+        if written.is_empty() && changed == 0 && out.mode() != zan_output::Mode::Json {
+            let count = last.resolution.manifest.packages.len();
+            out.summary(&format!(
+                "Already up to date ({count} {} checked in {}ms)",
+                if count == 1 { "package" } else { "packages" },
+                out.elapsed_ms()
+            ));
+        } else {
+            show_written(&written, changed, out);
+        }
+    } else {
+        show_written(&written, changed, out);
+    }
     hooks::run(last, job, &written, global, out)
 }
 
@@ -890,14 +1093,7 @@ fn read_root(
     show: bool,
     out: &Output,
 ) -> Result<PackageConfig, Diagnostic> {
-    let at = ConfigAt {
-        ws_dir: ws,
-        rel_dir: ".",
-        file: found.config_file(),
-        lang: found.lang,
-        name: None,
-        idx: 0,
-    };
+    let at = root_at(ws, found);
     match found.lang {
         ConfigLang::Toml => {
             let mut reader = Lakefiles::new(Some(toolchain));
@@ -922,6 +1118,39 @@ fn read_root(
             }
             config.map_err(|e| e.to_diagnostic())
         }
+    }
+}
+
+/// The Git URLs of the `require`s of the root whose refs the resolver
+/// asks for: each one that it updates, with a revision that is not a
+/// commit. `LAKE_PKG_URL_MAP` changes the URL, as in the resolver.
+fn refs_wanted(input: &Input) -> Vec<String> {
+    input
+        .root
+        .requires
+        .iter()
+        .filter(|r| input.to_update.is_empty() || input.to_update.contains(&r.name))
+        .filter_map(|r| match &r.source {
+            Some(RequireSource::Git { url, rev, .. }) => {
+                let commit = rev.as_deref().is_some_and(|rev| {
+                    rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
+                });
+                (!commit).then(|| input.url_map.get(&r.name).unwrap_or(url).clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where the lakefile of the root is.
+fn root_at<'w>(ws: &'w Path, found: &'w zan_workspace::Found) -> ConfigAt<'w> {
+    ConfigAt {
+        ws_dir: ws,
+        rel_dir: ".",
+        file: found.config_file(),
+        lang: found.lang,
+        name: None,
+        idx: 0,
     }
 }
 
@@ -1071,13 +1300,14 @@ pub(crate) fn clone_missing(ws: &Path, store: &Store, out: &Output) -> Result<us
     Ok(made)
 }
 
-/// Run the steps of a round.
+/// Run the steps of a round. Gives the number of steps that changed the
+/// disk: a clone that is at its commit does not count.
 pub(crate) fn run_steps(
     disk: &Disk<'_>,
     git: &mut LazyGit<'_>,
     steps: &[Step],
     out: &Output,
-) -> Result<(), Diagnostic> {
+) -> Result<usize, Diagnostic> {
     let packages_dir = &disk.root.packages_dir;
     let known = known_revs(disk.start.manifest.bytes.as_deref(), packages_dir);
     let mut runner = Runner::new(disk.ws, packages_dir, git, disk.user_urls, &known);
@@ -1085,7 +1315,8 @@ pub(crate) fn run_steps(
     for warning in &runner.warnings {
         out.warn_diagnostic(warning);
     }
-    result.map_err(Diagnostic::from)
+    result.map_err(Diagnostic::from)?;
+    Ok(runner.changed)
 }
 
 /// Run the real `lake update` of the toolchain `toolchain`.
@@ -1114,10 +1345,11 @@ fn delegate(
     Ok(Ended::Lake(status))
 }
 
-/// Show a message of the resolver as Lake prints it. zan shows only the
-/// messages that Lake prints too.
-fn show_event(event: &zan_resolver::Event, out: &Output) {
-    if !event.from_lake() {
+/// Show a message of the resolver as Lake prints it. With `--lake-compat`,
+/// zan shows only the messages that Lake prints too. Plain `zan update`
+/// also shows the notes of zan.
+fn show_event(event: &zan_resolver::Event, plain: bool, out: &Output) {
+    if !event.from_lake() && !plain {
         return;
     }
     let level = match event.level() {
@@ -1158,11 +1390,14 @@ fn show_plan(steps: &[Step], out: &Output) {
     }
 }
 
-/// Show the files that zan wrote.
-fn show_written(written: &[String], out: &Output) {
+/// Show the files that zan wrote. `changed` is the number of steps that
+/// changed the packages directory.
+fn show_written(written: &[String], changed: usize, out: &Output) {
     if out.mode() == zan_output::Mode::Json {
         out.event(
-            &OutEvent::new("update.done", out.elapsed_ms()).field("written", written.to_vec()),
+            &OutEvent::new("update.done", out.elapsed_ms())
+                .field("written", written.to_vec())
+                .field("changed", changed),
         );
     } else if written.is_empty() {
         out.summary("the manifest is up to date");

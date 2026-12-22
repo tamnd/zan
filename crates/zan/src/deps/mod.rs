@@ -15,13 +15,14 @@
 mod files;
 mod wish;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use zan_cli::args::{AddArgs, GlobalArgs, PackagesArgs};
+use zan_cli::args::{AddArgs, GlobalArgs, PackagesArgs, UpdateArgs};
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_imports::Name;
 use zan_lakefile::{Change, LakeVersion, Lakefile, NewRequire, NewSource, Pin};
@@ -35,8 +36,8 @@ use crate::Output;
 use crate::active::Found as Active;
 use crate::update::{
     self, Ended, Given, Job, Keep, Last, LazyGit, NewFile, Removal, Rounds, Runner, Session,
-    Snapshot, Start, TOOLCHAIN_FILE, hooks, known_revs, lock_workspace, recover, run_steps, tidy,
-    user_urls, with_session, write_files,
+    Snapshot, Start, Style, TOOLCHAIN_FILE, check_names, hooks, known_revs, lock_workspace,
+    recover, run_steps, tidy, user_urls, with_session, write_files,
 };
 
 /// An error of `zan add` or `zan remove`.
@@ -100,7 +101,7 @@ pub(crate) enum Error {
     UnknownRules {
         /// The toolchain.
         toolchain: String,
-        /// `add` or `remove`.
+        /// `add`, `remove` or `update --promote`.
         command: &'static str,
         /// The names, for `lake update`.
         names: String,
@@ -146,7 +147,11 @@ impl Error {
                 .hint(format!("Then run `lake update {names}`")),
             Error::UnknownRules { command, names, .. } => base.hint(format!(
                 "{} the `require` in the lakefile yourself, then run `lake update {names}`",
-                if *command == "add" { "Add" } else { "Delete" }
+                if *command == "remove" {
+                    "Delete"
+                } else {
+                    "Add"
+                }
             )),
             Error::NotIndexed { .. } | Error::NoGitSource { .. } | Error::LeanNotFound { .. } => {
                 base
@@ -214,7 +219,7 @@ struct Plan<'p> {
     lines: Vec<String>,
     /// The names, for `lake update` in a hint.
     names: String,
-    /// `add` or `remove`.
+    /// `add`, `remove` or `update --promote`.
     command: &'static str,
 }
 
@@ -285,6 +290,7 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
             update_toolchain: true,
             dry_run: false,
             no_hooks: false,
+            style: Style::Lake,
         };
         resolve_and_write(session, &job, &plan, opened.start, None, global, out)
     })
@@ -347,6 +353,7 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             update_toolchain: false,
             dry_run: false,
             no_hooks: false,
+            style: Style::Lake,
         };
         let removing = old.as_ref().map(|old| Removing {
             old,
@@ -363,6 +370,118 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             out,
         )
     })
+}
+
+/// `zan update --promote`: add a `require` to the root for each named
+/// package that only a dependency pins, at the input revision of the pin.
+/// Then update the packages. A `require` of the root wins over the pins
+/// of the dependencies, so the update can move the package.
+pub(crate) fn promote(
+    args: &UpdateArgs,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Ended, Diagnostic> {
+    let job = Job::of(args);
+    with_session(global, |session| {
+        let ws = session.ws().to_owned();
+        let config_file = session.found.config_file();
+        let lean = session.found.lang == ConfigLang::Lean;
+        let active = session.active()?;
+        let lake = lake_version(&active.name.to_string())?;
+        // zan does not run a `lakefile.lean` to find its `require`s.
+        let (requires, manifest_file) = if lean {
+            (None, zan_manifest::DEFAULT_MANIFEST_FILE.to_owned())
+        } else {
+            let (_, config) = lakefile_of(&Snapshot::take(&ws, config_file)?, lake)?;
+            let names: Vec<Name> = config.requires.iter().map(|r| r.name.clone()).collect();
+            (Some(names), self::manifest_file(&config))
+        };
+        let old = Snapshot::take(&ws, &manifest_file)?
+            .bytes
+            .and_then(|bytes| zan_manifest::parse(&bytes).ok());
+        check_names(&job.to_update, requires.as_deref(), old.as_ref())?;
+        let mut wanted = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (arg, name) in args.packages.iter().zip(&job.to_update) {
+            if !seen.insert(name) {
+                continue;
+            }
+            if requires.as_ref().is_some_and(|r| r.contains(name)) {
+                out.note(&format!("{arg} is a direct dependency already"));
+                continue;
+            }
+            let entry = old
+                .iter()
+                .flat_map(|m| &m.packages)
+                .find(|e| e.name == *name);
+            wanted.push(promoted(arg, entry)?);
+            if old
+                .as_ref()
+                .is_some_and(|m| update::mathlib_clone_pins(&ws, m, name))
+            {
+                out.warn(&update::cache_note(arg));
+            }
+        }
+        if wanted.is_empty() {
+            return update::update_in(session, &job, args, out);
+        }
+        let names = names_of(wanted.iter().map(|w| w.name.as_str()));
+        if lean {
+            let lines = wanted
+                .iter()
+                .map(|new| zan_lakefile::lean_require_line(new, lake))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_diagnostic())?;
+            return Err(Error::LeanAdd { lines, names }.into());
+        }
+        let _lock = lock_workspace(&ws, out)?;
+        let opened = open(session, config_file, out)?;
+        let mut edited = opened.file;
+        let mut lines = Vec::new();
+        for new in &wanted {
+            let next = edited.add_require(new).map_err(|e| e.to_diagnostic())?;
+            lines.extend(change_line(&new.name, config_file, &next.change));
+            edited = next.file;
+        }
+        let text = edited.to_string();
+        let plan = Plan {
+            lakefile: &opened.lakefile,
+            text: &text,
+            lines,
+            names,
+            command: "update --promote",
+        };
+        resolve_and_write(session, &job, &plan, opened.start, None, global, out)
+    })
+}
+
+/// The `require` that makes the pin of `entry` a pin of the root: the
+/// same Git repository, at the input revision of the pin. `entry` is
+/// `None` if the manifest does not have the package.
+fn promoted(arg: &str, entry: Option<&PackageEntry>) -> Result<NewRequire, Error> {
+    match entry.map(|e| &e.source) {
+        Some(zan_manifest::Source::Git {
+            url,
+            rev,
+            input_rev,
+            sub_dir,
+        }) => Ok(NewRequire {
+            name: arg.to_owned(),
+            source: NewSource::Git {
+                url: url.clone(),
+                rev: Some(input_rev.clone().unwrap_or_else(|| rev.clone())),
+                sub_dir: sub_dir.clone(),
+            },
+        }),
+        Some(zan_manifest::Source::Path { .. }) => Err(Error::Usage {
+            message: format!("{arg} is a path dependency; zan can promote only a Git package"),
+        }),
+        None => Err(Error::Usage {
+            message: format!(
+                "the manifest has no pin of {arg}, so zan does not know what to add; run `zan update` first"
+            ),
+        }),
+    }
 }
 
 /// Read the files at the start of `zan add` or `zan remove`: the

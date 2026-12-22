@@ -370,7 +370,8 @@ pub struct PackagesArgs {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
-    /// The packages to update. The default is all packages.
+    /// The packages to update. The default is all the packages. A package
+    /// that a dependency pins follows that pin, as in `lake update`.
     pub packages: Vec<String>,
     /// Also update the toolchain.
     #[arg(long)]
@@ -381,12 +382,18 @@ pub struct UpdateArgs {
     /// Show the changes, and do not write them.
     #[arg(long)]
     pub dry_run: bool,
-    /// Give the same result as `lake update`.
+    /// Give the same result and the same messages as `lake update`, with
+    /// none of the checks and the change table of zan.
     #[arg(long)]
     pub lake_compat: bool,
     /// Do not run the `post_update` hooks of the packages.
     #[arg(long)]
     pub no_hooks: bool,
+    /// Add each named package that a dependency pins to the lakefile,
+    /// with the `inputRev` of that pin (or its commit if it has none).
+    /// Then update the package to the newest commit of that revision.
+    #[arg(long, requires = "packages", conflicts_with_all = ["lake_compat", "dry_run"])]
+    pub promote: bool,
 }
 
 /// Arguments of `zan upgrade`.
