@@ -165,7 +165,10 @@ fn each_root_kind_keeps_a_toolchain() {
             Box::new(|h: &Home| {
                 write_file(
                     &h.root.join("elan").join("settings.toml"),
-                    &format!("[overrides]\n'{}' = \"{OLD}\"\n", h.root.display()),
+                    &format!(
+                        "version = \"12\"\n[overrides]\n'{}' = \"{OLD}\"\n",
+                        h.root.display()
+                    ),
                 );
             }),
             RootKind::Override {

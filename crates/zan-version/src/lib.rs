@@ -9,6 +9,6 @@ mod release;
 
 pub use name::{
     Channel, DEFAULT_ORIGIN, Lookup, NameError, Remote, ToolchainName, dir_name, from_dir_name,
-    looks_like_path, match_grammar, parse_name,
+    looks_like_path, match_grammar, parse_name, parse_resolved,
 };
 pub use release::{Kind, LeanRelease, MAX_PRE, Pre};

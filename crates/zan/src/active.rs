@@ -9,7 +9,7 @@ use zan_cli::args::GlobalArgs;
 use zan_errors::Diagnostic;
 use zan_output::{Event, Mode, format};
 use zan_toolchain::{Owner, Reason, Receipt, Request, Resolution, Settings, Source};
-use zan_version::{Remote, ToolchainName};
+use zan_version::{Channel, Remote, ToolchainName};
 
 use crate::Output;
 use crate::toolchain::{Context, Installer, source_name};
@@ -23,6 +23,9 @@ pub(crate) struct Found {
     pub(crate) channel: Option<String>,
     /// The directory, if the toolchain is installed.
     pub(crate) location: Option<(PathBuf, Source)>,
+    /// True if zan is offline and took the newest installed toolchain of
+    /// the channel.
+    pub(crate) from_installed: bool,
 }
 
 /// Find the active toolchain for `cx.cwd`. `argument` is the `+toolchain`
@@ -34,20 +37,51 @@ pub(crate) fn find(
 ) -> Result<Found, Diagnostic> {
     let zan_toolchain = std::env::var("ZAN_TOOLCHAIN").ok();
     let elan_toolchain = std::env::var("ELAN_TOOLCHAIN").ok();
+    find_with(
+        cx,
+        argument,
+        zan_toolchain.as_deref(),
+        elan_toolchain.as_deref(),
+        settings,
+    )
+}
+
+/// [`find`] with the values of `ZAN_TOOLCHAIN` and `ELAN_TOOLCHAIN`.
+///
+/// When zan is offline, a channel is the newest installed toolchain of the
+/// channel, as in elan when the network fails. elan's order of the
+/// installed toolchains decides, and the origin does not matter, as in
+/// elan.
+pub(crate) fn find_with(
+    cx: &Context,
+    argument: Option<&str>,
+    zan_toolchain: Option<&str>,
+    elan_toolchain: Option<&str>,
+    settings: &Settings,
+) -> Result<Found, Diagnostic> {
     let request = Request {
         argument,
-        zan_toolchain: zan_toolchain.as_deref(),
-        elan_toolchain: elan_toolchain.as_deref(),
+        zan_toolchain,
+        elan_toolchain,
         cwd: &cx.cwd,
     };
     let resolution =
         zan_toolchain::active(&request, &cx.dirs, settings).map_err(|e| e.to_diagnostic())?;
+    let mut from_installed = false;
     let (name, channel) = match &resolution.active.name {
         ToolchainName::Remote(remote) => {
             let channel = remote.channel.map(|c| c.to_string());
-            let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
-                .map_err(|e| e.to_diagnostic())?;
-            (ToolchainName::Remote(resolved), channel)
+            let name = match remote.channel {
+                Some(c) if cx.offline => {
+                    from_installed = true;
+                    offline_channel(cx, remote, c).map_err(|e| e.to_diagnostic())?
+                }
+                _ => ToolchainName::Remote(
+                    zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
+                        .map_err(|e| e.to_diagnostic())?,
+                ),
+            };
+            (name, channel)
         }
         other => (other.clone(), None),
     };
@@ -57,7 +91,31 @@ pub(crate) fn find(
         name,
         channel,
         location,
+        from_installed,
     })
+}
+
+/// The newest installed toolchain of a channel, for an offline zan.
+fn offline_channel(
+    cx: &Context,
+    remote: &Remote,
+    channel: Channel,
+) -> Result<ToolchainName, zan_toolchain::Error> {
+    let custom = remote.origin != zan_version::DEFAULT_ORIGIN
+        && remote.origin.strip_suffix("-nightly") != Some(zan_version::DEFAULT_ORIGIN);
+    if channel == Channel::Beta && custom {
+        return Err(zan_toolchain::Error::Channel {
+            origin: remote.origin.clone(),
+            channel,
+        });
+    }
+    if channel == Channel::LeanToolchain {
+        return Err(zan_toolchain::Error::Offline(remote.to_string()));
+    }
+    match zan_toolchain::elan::latest_installed(&cx.dirs, channel)? {
+        Some(text) => zan_version::parse_resolved(&text).map_err(zan_toolchain::Error::Name),
+        None => Err(zan_toolchain::Error::Offline(remote.to_string())),
+    }
 }
 
 /// `zan toolchain show`: the active toolchain and why. With `-v`, every

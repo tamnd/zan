@@ -210,11 +210,8 @@ pub fn parse_name(
     base_dir: &Path,
     lookup: &impl Lookup,
 ) -> Result<ToolchainName, NameError> {
-    if name.is_empty() {
-        return Err(NameError::Empty);
-    }
-
-    // 1. A directory with `bin/lean` is a path toolchain.
+    // 1. A directory with `bin/lean` is a path toolchain. As in elan, this
+    // check comes first, so an empty name names `base_dir` itself.
     let path = if Path::new(name).is_absolute() {
         PathBuf::from(name)
     } else {
@@ -223,12 +220,19 @@ pub fn parse_name(
     if lookup.has_lean(&path) {
         return Ok(ToolchainName::Path(path));
     }
-    if looks_like_path(name) && !name.starts_with('/') {
+    // As in elan 4.5, a name that is clearly a path must have `bin/lean`.
+    // On Windows `/x` is not absolute, so it falls through to step 2.
+    if looks_like_path(name) && (Path::new(name).is_absolute() || !name.starts_with('/')) {
         return Err(NameError::NoLean(path));
     }
 
-    // 2. An absolute Unix path is a path toolchain. zan reports a missing
-    // `bin/lean` when it uses the toolchain, as elan does.
+    if name.is_empty() {
+        return Err(NameError::Empty);
+    }
+
+    // 2. On Windows, a name that starts with `/` is a path toolchain, as in
+    // elan's `from_resolved_str`. zan reports a missing `bin/lean` when it
+    // uses the toolchain.
     if name.starts_with('/') {
         return Ok(ToolchainName::Path(PathBuf::from(name)));
     }
@@ -260,6 +264,30 @@ pub fn parse_name(
         release,
         channel,
     }))
+}
+
+/// Parse a name that elan wrote, as elan's `ToolchainDesc::from_resolved_str`
+/// does.
+///
+/// elan reads the overrides in `settings.toml` and the directory names in
+/// `~/.elan/toolchains` this way. There is no path check, no lookup of linked
+/// toolchains, no default origin and no channel. So `stable` is the local
+/// toolchain `stable`, and `leanprover/lean4:stable` is the release with the
+/// tag `stable`.
+pub fn parse_resolved(name: &str) -> Result<ToolchainName, NameError> {
+    if name.starts_with('/') {
+        return Ok(ToolchainName::Path(PathBuf::from(name)));
+    }
+    match match_grammar(name) {
+        Some((Some(origin), release)) => Ok(ToolchainName::Remote(Remote {
+            origin: origin.to_owned(),
+            release: release.to_owned(),
+            channel: None,
+        })),
+        Some((None, name)) => Ok(ToolchainName::Local(name.to_owned())),
+        None if name.is_empty() => Err(NameError::Empty),
+        None => Err(NameError::Invalid(name.to_owned())),
+    }
 }
 
 #[cfg(test)]
@@ -387,10 +415,56 @@ mod tests {
             ToolchainName::Local("my-build".into())
         );
         assert!(matches!(parse("a/b:other"), ToolchainName::Remote(_)));
-        // An absolute path with no bin/lean is still a path toolchain.
+        // An absolute path with no bin/lean is an error, as in elan 4.5.
         if cfg!(unix) {
-            assert_eq!(parse("/missing"), ToolchainName::Path("/missing".into()));
+            assert_eq!(
+                parse_name("/missing", Path::new("/p"), &fake),
+                Err(NameError::NoLean("/missing".into()))
+            );
         }
+    }
+
+    #[test]
+    fn resolved_names_are_not_looked_up() {
+        assert_eq!(
+            parse_resolved("stable"),
+            Ok(ToolchainName::Local("stable".into()))
+        );
+        assert_eq!(
+            parse_resolved("leanprover/lean4:stable"),
+            Ok(ToolchainName::Remote(Remote {
+                origin: "leanprover/lean4".into(),
+                release: "stable".into(),
+                channel: None,
+            }))
+        );
+        assert_eq!(
+            parse_resolved("leanprover/lean4:4.37.1")
+                .unwrap()
+                .to_string(),
+            "leanprover/lean4:4.37.1"
+        );
+        assert_eq!(
+            parse_resolved("/opt/lean"),
+            Ok(ToolchainName::Path("/opt/lean".into()))
+        );
+        assert_eq!(parse_resolved(""), Err(NameError::Empty));
+        assert_eq!(
+            parse_resolved("a/b/c:d"),
+            Err(NameError::Invalid("a/b/c:d".into()))
+        );
+    }
+
+    #[test]
+    fn an_empty_name_can_name_the_base_directory() {
+        let fake = Fake {
+            lean_dirs: vec![PathBuf::from("./")],
+            linked: vec![],
+        };
+        assert_eq!(
+            parse_name("", Path::new("."), &fake),
+            Ok(ToolchainName::Path("./".into()))
+        );
     }
 
     #[test]

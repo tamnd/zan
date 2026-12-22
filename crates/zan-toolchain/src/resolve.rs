@@ -218,7 +218,8 @@ mod tests {
         assert!(matches!(err("me/lean:v1"), Error::UnknownOrigin(o) if o == "me/lean"));
         assert!(matches!(err("me/lean:stable"), Error::UnknownOrigin(_)));
         assert!(matches!(err("bad name"), Error::Name(_)));
-        assert!(matches!(err("/abs/path"), Error::NotRelease(_)));
+        // As in elan, an absolute path must have `bin/lean`.
+        assert!(matches!(err("/abs/path"), Error::Name(_)));
         // v4.19.0 has no SHA-256 from GitHub.
         assert!(matches!(err("v4.19.0"), Error::NoChecksum { .. }));
         // A release that zan does not know can still have a canonical name.

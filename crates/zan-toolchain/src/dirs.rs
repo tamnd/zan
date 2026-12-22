@@ -13,7 +13,8 @@ pub struct Dirs {
     /// The user settings (`$ZAN_CONFIG_DIR`): `zan.toml` and
     /// `overrides.toml`.
     pub config: PathBuf,
-    /// The home of elan, if zan found one. zan reads it and never writes to it.
+    /// The home of elan, if zan found one. zan reads it. As elan does, zan
+    /// adds projects to its `known-projects` file and writes nothing else.
     pub elan_home: Option<PathBuf>,
 }
 

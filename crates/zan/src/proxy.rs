@@ -22,10 +22,11 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
+use zan_cli::OverrideError;
 use zan_cli::args::GlobalArgs;
 use zan_errors::Diagnostic;
 use zan_output::{Painter, Style};
-use zan_toolchain::{Owner, Reason, Settings};
+use zan_toolchain::{Owner, Reason, Settings, Source};
 use zan_version::ToolchainName;
 
 use crate::active::{self, Found};
@@ -45,6 +46,12 @@ const LAKE_RESTART: i32 = 4;
 pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
     let argument = match zan_cli::take_toolchain_override(&mut args) {
         Ok(argument) => argument,
+        // As in elan, `lean +` names the toolchain ``, which is not valid
+        // unless the current directory is a toolchain.
+        Err(OverrideError::Empty) => {
+            args.remove(1);
+            Some(String::new())
+        }
         Err(err) => return override_error(&err),
     };
     let global = GlobalArgs {
@@ -185,20 +192,47 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
     let argv0 = args.first().map_or(OsStr::new(""), OsString::as_os_str);
     let cx = Context::new(global)?;
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
-    let found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
+    let mut found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
     override_notice(&found);
+    offline_note(&found);
+    if let Reason::ToolchainFile(file) = &found.resolution.active.reason
+        && let Some((_, Source::Elan)) = &found.location
+        && let Some(project) = file.parent()
+    {
+        zan_toolchain::elan::add_known_project(&cx.dirs, project);
+    }
 
-    let dir = match &found.location {
-        Some((dir, _)) => dir.clone(),
-        None => install(&cx, global, &found)?,
+    let exe = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    let mut count = recursion_count();
+    // When the toolchain has no such program, elan runs its proxy again
+    // with `ELAN_TOOLCHAIN` set to the name of the toolchain. The name can
+    // then mean another toolchain. For example, elan reads an override
+    // `stable` as a linked toolchain, but `ELAN_TOOLCHAIN=stable` is the
+    // channel. zan does the same steps here, with no new process. When a
+    // step finds the same toolchain, zan stops and looks on `PATH`.
+    while count < RECURSION_MAX && lacks(&found, &exe) {
+        let name = found.name.to_string();
+        let again = active::find_with(&cx, None, None, Some(&name), &settings)?;
+        if again.name == found.name {
+            break;
+        }
+        offline_note(&again);
+        count += 1;
+        found = again;
+    }
+
+    let dir = match (&found.location, &found.name, cx.dirs.elan_toolchains()) {
+        (Some((dir, _)), _, _) => dir.clone(),
+        // elan never installs a local toolchain. It looks for the program
+        // in `~/.elan/toolchains/<name>/bin`, which can be a broken link.
+        (None, ToolchainName::Local(local), Some(toolchains)) => toolchains.join(local),
+        (None, _, _) => install(&cx, global, &found)?,
     };
     zan_toolchain::mark_used(&cx.dirs, &dir);
     let name = found.name.to_string();
     let bin = dir.join("bin");
     let proxies = proxy_dir(argv0, &cx.cwd);
-    let count = recursion_count();
 
-    let exe = format!("{program}{}", std::env::consts::EXE_SUFFIX);
     let mut target = bin.join(&exe);
     if !target.is_file() {
         // As elan does: use the program on `PATH`, but not the proxy.
@@ -298,6 +332,29 @@ fn override_notice(found: &Found) {
     );
 }
 
+/// True if the toolchain is not there, or has no program `exe`, and is not
+/// a release that zan can install.
+fn lacks(found: &Found, exe: &str) -> bool {
+    match &found.location {
+        Some((dir, _)) => !dir.join("bin").join(exe).is_file(),
+        None => matches!(found.name, ToolchainName::Local(_)),
+    }
+}
+
+/// The note for a channel that an offline zan resolved to the newest
+/// installed toolchain.
+fn offline_note(found: &Found) {
+    if !found.from_installed {
+        return;
+    }
+    let note = painter().paint(Style::Hint, "note");
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{note}: zan is offline, so it uses '{}', the newest installed toolchain of the channel",
+        found.name
+    );
+}
+
 /// Install the active toolchain. Only a release can be installed.
 pub(crate) fn install(
     cx: &Context,
@@ -313,8 +370,14 @@ pub(crate) fn install(
         "{note}: installing {remote}, {}",
         active::why(&found.resolution.active.reason, cx)
     );
+    let installer = Installer::new(cx, global)?;
+    // Offline, zan stops before it looks in the catalogue, so a release
+    // that the catalogue does not know gives the same error.
+    if cx.offline {
+        return Err(zan_toolchain::Error::Offline(remote.to_string()).to_diagnostic());
+    }
     let out = Output::new(global);
-    Installer::new(cx, global)?.install(cx, &remote.to_string(), &out)
+    installer.install(cx, &remote.to_string(), &out)
 }
 
 fn painter() -> Painter {

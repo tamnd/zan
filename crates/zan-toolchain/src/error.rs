@@ -58,6 +58,9 @@ pub enum Error {
         /// The directory of the toolchain in elan's home, if elan has it.
         elan: Option<PathBuf>,
     },
+    /// The toolchain is not installed, and zan is offline, so it cannot
+    /// install it or resolve its channel.
+    Offline(String),
     /// No setting names a toolchain for the directory.
     NoToolchain,
     /// A `lean-toolchain` file is empty or has a name that is not valid.
@@ -133,6 +136,7 @@ impl Error {
                 Code::ToolchainFileInvalid
             }
             Error::Setting { .. } => Code::SettingInvalid,
+            Error::Offline(_) => Code::OfflineMissing,
             Error::NoProject(_) => Code::NoProject,
             Error::NoPlatformBuild { .. } => Code::NoPlatformBuild,
             Error::NoChecksum { .. } => Code::ChecksumMismatch,
@@ -188,6 +192,7 @@ impl Error {
                 )
             }
             Error::Setting { .. } => diagnostic.hint("Correct the file, or remove it"),
+            Error::Offline(_) => diagnostic.hint("Run the same command once without --offline"),
             Error::NoProject(_) => diagnostic.hint(
                 "Run the command in a project, or use `zan toolchain pin --override` to set the toolchain of a directory",
             ),
@@ -234,6 +239,9 @@ impl fmt::Display for Error {
                 "the files of `{name}` have tree {actual}, but the catalogue has tree {expected}"
             ),
             Error::NotInstalled { name, .. } => write!(f, "zan did not install `{name}`"),
+            Error::Offline(name) => {
+                write!(f, "toolchain {name} is not installed and --offline is set")
+            }
             Error::NoToolchain => f.write_str("no toolchain is set for this directory"),
             Error::ToolchainFile { path, line, .. } if line.is_empty() => {
                 write!(f, "`{}` has no toolchain name", path.display())

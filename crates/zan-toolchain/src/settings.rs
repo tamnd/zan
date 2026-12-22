@@ -62,11 +62,13 @@ impl Settings {
         if let Some(doc) = read(&overrides)? {
             settings.zan_overrides = string_table(&overrides, &doc, "overrides")?;
         }
+        // As elan, zan stops at a file that elan cannot read: a missing or
+        // unknown `version`, or an override that is not a valid name.
         if let Some(path) = dirs.elan_settings()
-            && let Some(doc) = read(&path)?
+            && let Some(elan) = crate::elan::settings::ElanSettings::read(&path)?
         {
-            settings.elan_default = optional_string(&path, &doc, &["default_toolchain"])?;
-            settings.elan_overrides = string_table(&path, &doc, "overrides")?;
+            settings.elan_default = elan.default_toolchain;
+            settings.elan_overrides = elan.overrides;
         }
         Ok(settings)
     }
@@ -340,5 +342,22 @@ mod tests {
         ));
         fs::write(&path, "[toolchain\n").unwrap();
         assert!(matches!(Settings::load(&dirs), Err(Error::Setting { .. })));
+    }
+
+    #[test]
+    fn a_bad_elan_file_stops_every_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = dirs(tmp.path());
+        fs::create_dir_all(dirs.elan_home.as_ref().unwrap()).unwrap();
+        let path = dirs.elan_settings().unwrap();
+        for text in [
+            "default_toolchain = \"stable\"\n",
+            "version = \"3\"\n",
+            "version = \"12\"\n[overrides]\n\"/a\" = \"bad name\"\n",
+        ] {
+            fs::write(&path, text).unwrap();
+            let err = Settings::load(&dirs).unwrap_err();
+            assert_eq!(err.code(), zan_errors::Code::SettingInvalid, "{text}");
+        }
     }
 }
