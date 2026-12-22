@@ -1,0 +1,41 @@
+name = "good-pkg"
+version = "1.2.3"
+keywords = ["a", "b"]
+testDriver = "test"
+leanOptions = {pp.unicode.fun = true, autoImplicit = false}
+moreServerOptions = [["linter.all", true]]
+versionTags = {startsWith = "v"}
+defaultTargets = ["Good", "good-exe"]
+
+[[require]]
+name = "batteries"
+scope = "leanprover-community"
+rev = "main"
+
+[[require]]
+name = "local"
+path = "../local"
+
+[[require]]
+name = "g"
+git = {url = "https://example.com/g", subDir = "sub"}
+rev = "v1"
+options = {x = "1", a = "2"}
+
+[[lean_lib]]
+name = "Good"
+roots = ["Good", "Other"]
+defaultFacets = ["static"]
+
+[[lean_lib]]
+name = "Lib2"
+globs = ["Lib2.+", "X.*"]
+libName = "lib2"
+
+[[lean_exe]]
+name = "good-exe"
+root = "Main"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "Ex.Two"

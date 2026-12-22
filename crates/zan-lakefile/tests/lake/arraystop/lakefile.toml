@@ -1,0 +1,7 @@
+name = "s"
+
+[[require]]
+name = 1
+
+[[require]]
+name = 2

@@ -1,0 +1,2 @@
+error: lakefile.toml:5:9: expected glob
+error: lakefile.toml:6:14: expected name

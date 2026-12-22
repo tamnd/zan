@@ -4,3 +4,5 @@ crates/*/tests/fixtures/** -text
 crates/zan-catalogue/data/** -text
 # The golden trees are the files that Lake wrote, byte for byte.
 crates/*/tests/golden/** -text
+# The lakefiles and what Lake did with them, byte for byte.
+crates/*/tests/lake/** -text

@@ -1,0 +1,35 @@
+name = "new"
+enableArtifactCache = true
+fixedToolchain = true
+allowImportAll = true
+moreServerArgs = ["-x"]
+
+[[lean_lib]]
+name = "N"
+needs = ["@pkg/lib:static", "+M.A"]
+precompileModules = true
+
+[[input_file]]
+name = "data"
+path = "data.txt"
+text = true
+
+[[input_dir]]
+name = "assets"
+path = "assets"
+filter = {extension = ["png"]}
+
+[[cache_service]]
+name = "mine"
+type = "reservoir"
+apiEndpoint = "https://r.example/api/"
+
+[[require]]
+name = "c"
+path = "../c"
+copy = true
+
+[[require]]
+name = "v"
+scope = "s"
+version = "^1.2"

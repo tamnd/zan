@@ -1,0 +1,5 @@
+error: lakefile.toml:5:6: expected string or table
+error: lakefile.toml:9:17: key source: expected one of 'path' or 'git'
+error: lakefile.toml:1:0: key source: missing required key: type
+error: lakefile.toml:16:7: key name: expected string
+error: lakefile.toml:17:7: key path: expected string

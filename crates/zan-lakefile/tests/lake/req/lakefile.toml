@@ -1,0 +1,17 @@
+name = "req"
+
+[[require]]
+name = "a"
+git = 1
+
+[[require]]
+name = "b"
+source = {type = "svn"}
+
+[[require]]
+name = "c"
+source = {}
+
+[[require]]
+name = 4
+path = 1

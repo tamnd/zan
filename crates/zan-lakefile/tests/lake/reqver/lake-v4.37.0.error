@@ -1,0 +1,3 @@
+error: lakefile.toml:5:10: invalid dependency version constraint: invalid version core: incorrect number of components: got 1, expected 3
+error: lakefile.toml:10:6: expected string
+error: lakefile.toml:9:13: key url: expected string

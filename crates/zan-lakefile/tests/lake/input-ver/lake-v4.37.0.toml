@@ -1,0 +1,11 @@
+name = "iv"
+
+[[require]]
+name = "d"
+scope = "s"
+rev = "abc"
+
+[[require]]
+name = "e"
+scope = "s"
+version = "~1.2 || >=2.0.0"
