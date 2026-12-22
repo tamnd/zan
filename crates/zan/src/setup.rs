@@ -235,8 +235,7 @@ fn record(
     if let Header::File = request.header {
         files.push(lake.cwd.join(&request.file));
     }
-    let sources = files.iter().filter(|file| is_source(file));
-    if sources.chain(&configs).any(|file| is_recent(file, ended)) {
+    if configs.iter().any(|file| is_recent(file, ended)) {
         return;
     }
     let name = file
@@ -250,7 +249,16 @@ fn record(
     let cache = given
         .get(OsStr::new("LAKE_CACHE_DIR"))
         .map(|dir| lake.cwd.join(dir));
-    let entries = entries(&files, &builds, cache.as_deref(), ended);
+    let Some(entries) = entries(&files, &builds, cache.as_deref(), ended) else {
+        return;
+    };
+    // The sources come from the same stats as the record.
+    let recent_source = entries.iter().any(|entry| {
+        is_source(&entry.path) && entry.stat.is_some_and(|stat| stat.is_recent(ended))
+    });
+    if recent_source {
+        return;
+    }
     if let Some(bytes) = Record::to_bytes(key.as_bytes(), stdout, &entries) {
         lake::save(file, &bytes);
     }
@@ -520,7 +528,12 @@ impl Stat {
     /// The stat of `path`. `None` if the file does not exist or zan cannot
     /// read its metadata.
     fn of(path: &Path) -> Option<Self> {
-        fs::metadata(path).ok().map(|meta| Self {
+        fs::metadata(path).ok().map(|meta| Self::from_meta(&meta))
+    }
+
+    /// The stat in the metadata `meta`.
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        Self {
             size: meta.len(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
@@ -528,7 +541,7 @@ impl Stat {
             ctime_nsec: meta.ctime_nsec(),
             dev: meta.dev(),
             ino: meta.ino(),
-        })
+        }
     }
 
     /// `true` if the file changed less than [`RACY`] before `at`, or after
@@ -626,14 +639,14 @@ struct Entry<P> {
 /// stats now. The artifacts below a build directory in `builds` are grouped
 /// by directory, if they are plain files and not in the artifact cache
 /// `cache` of Lake. A directory that changed less than [`RACY`] before
-/// `ended` is recent.
+/// `ended` is recent. `None` if a thread of the stats failed.
 fn entries(
     files: &[PathBuf],
     builds: &[PathBuf],
     cache: Option<&Path>,
     ended: SystemTime,
-) -> Vec<Entry<PathBuf>> {
-    let mut list = Vec::new();
+) -> Option<Vec<Entry<PathBuf>>> {
+    let mut units = Vec::new();
     let mut dirs: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for file in files {
@@ -641,50 +654,124 @@ fn entries(
             continue;
         }
         match file.parent() {
-            Some(dir) if is_grouped(file, builds, cache) => {
+            Some(dir) if may_group(file, builds, cache) => {
                 dirs.entry(dir).or_default().push(file);
             }
+            _ => units.push((file.as_path(), Vec::new())),
+        }
+    }
+    units.extend(dirs);
+    let run = |units: &[(&Path, Vec<&Path>)]| {
+        let mut list = Vec::new();
+        for (path, artifacts) in units {
+            unit_entries(path, artifacts, ended, &mut list);
+        }
+        list
+    };
+    // A file is one stat, a directory is one stat and one for each
+    // artifact.
+    let stats: usize = units.iter().map(|(_, artifacts)| 1 + artifacts.len()).sum();
+    let threads = if stats < PARALLEL_FROM {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(4, |n| n.get().min(THREADS))
+    };
+    if threads == 1 {
+        return Some(run(&units));
+    }
+    // Parts with about the same number of stats, in the order of the units.
+    let mut parts = Vec::new();
+    let (mut start, mut count) = (0, 0);
+    for (at, (_, artifacts)) in units.iter().enumerate() {
+        count += 1 + artifacts.len();
+        if count * threads >= stats * (parts.len() + 1) {
+            parts.push(&units[start..=at]);
+            start = at + 1;
+        }
+    }
+    if start < units.len() {
+        parts.push(&units[start..]);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = parts
+            .into_iter()
+            .map(|part| scope.spawn(move || run(part)))
+            .collect();
+        let mut list = Vec::new();
+        for handle in handles {
+            list.extend(handle.join().ok()?);
+        }
+        Some(list)
+    })
+}
+
+/// Add to `list` the entries of a file `path` with no `artifacts`, or of a
+/// directory `path` and its `artifacts`, with their stats now. An artifact
+/// that is not a plain file with one link becomes a file of its own.
+fn unit_entries(
+    path: &Path,
+    artifacts: &[&Path],
+    ended: SystemTime,
+    list: &mut Vec<Entry<PathBuf>>,
+) {
+    if artifacts.is_empty() {
+        list.push(Entry {
+            kind: kind::FILE,
+            stat: Stat::of(path),
+            path: path.to_owned(),
+        });
+        return;
+    }
+    // The stat of the directory comes before the stats of its artifacts, so
+    // that a later change of an artifact also changes the directory after
+    // its stat.
+    let stat = Stat::of(path).filter(|stat| !stat.is_recent(ended));
+    let mut group = vec![Entry {
+        kind: if stat.is_some() {
+            kind::DIR
+        } else {
+            kind::RECENT_DIR
+        },
+        stat,
+        path: path.to_owned(),
+    }];
+    for &artifact in artifacts {
+        // One stat for each artifact. For a plain file, the stat without
+        // symbolic links is the stat after them.
+        match fs::symlink_metadata(artifact) {
+            Ok(meta) if is_plain(&meta) => group.push(Entry {
+                kind: kind::ARTIFACT,
+                stat: Some(Stat::from_meta(&meta)),
+                path: artifact.to_owned(),
+            }),
             _ => list.push(Entry {
                 kind: kind::FILE,
-                stat: Stat::of(file),
-                path: file.clone(),
+                stat: Stat::of(artifact),
+                path: artifact.to_owned(),
             }),
         }
     }
-    for (dir, artifacts) in dirs {
-        // The stat of the directory comes before the stats of its
-        // artifacts, so that a later change of an artifact also changes the
-        // directory after its stat.
-        let stat = Stat::of(dir).filter(|stat| !stat.is_recent(ended));
-        list.push(Entry {
-            kind: if stat.is_some() {
-                kind::DIR
-            } else {
-                kind::RECENT_DIR
-            },
-            stat,
-            path: dir.to_owned(),
-        });
-        list.extend(artifacts.into_iter().map(|artifact| Entry {
-            kind: kind::ARTIFACT,
-            stat: Stat::of(artifact),
-            path: artifact.to_owned(),
-        }));
+    if group.len() > 1 {
+        list.extend(group);
     }
-    list
 }
 
-/// `true` if zan can stat the directory of `file` in place of `file`: an
-/// artifact that is a plain file with one link, below a build directory in
-/// `builds` and not in the artifact cache `cache`.
-fn is_grouped(file: &Path, builds: &[PathBuf], cache: Option<&Path>) -> bool {
+/// `true` if zan can stat the directory of `file` in place of `file`, when
+/// `file` is a plain file (see [`is_plain`]): an artifact below a build
+/// directory in `builds` and not in the artifact cache `cache`.
+fn may_group(file: &Path, builds: &[PathBuf], cache: Option<&Path>) -> bool {
     !is_source(file)
         && file
             .extension()
             .is_some_and(|extension| extension != "trace")
         && builds.iter().any(|build| file.starts_with(build))
         && !cache.is_some_and(|cache| file.starts_with(cache))
-        && fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file() && meta.nlink() == 1)
+}
+
+/// `true` for the metadata `meta` of a plain file with one link: not a
+/// symbolic link, and no other path can change it.
+fn is_plain(meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.nlink() == 1
 }
 
 /// Check the entries `unit`: a file, or a directory and its artifacts.
@@ -1100,7 +1187,7 @@ mod tests {
     /// now.
     fn record_of(root: &Path, files: &[PathBuf]) -> Vec<u8> {
         let builds = [root.join(".lake/build")];
-        let entries = entries(files, &builds, None, SystemTime::now());
+        let entries = entries(files, &builds, None, SystemTime::now()).unwrap();
         Record::to_bytes(b"k", b"{}\n", &entries).unwrap()
     }
 
@@ -1213,6 +1300,12 @@ mod tests {
         assert_eq!(check_now(&refreshed), None);
     }
 
+    /// `true` if a record groups `file` by its directory.
+    fn is_grouped(file: &Path, builds: &[PathBuf], cache: Option<&Path>) -> bool {
+        may_group(file, builds, cache)
+            && fs::symlink_metadata(file).is_ok_and(|meta| is_plain(&meta))
+    }
+
     #[test]
     fn artifacts_that_zan_stats_one_by_one() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1277,6 +1370,81 @@ mod tests {
             fs::remove_file(file).unwrap();
             assert_eq!(check_now(&bytes), None, "{}", file.display());
             fs::write(file, old).unwrap();
+        }
+    }
+
+    /// With many stats, zan stats on more threads. The record is the same
+    /// as on one thread: the files in their order, then each directory and
+    /// its artifacts, with an artifact that is a link or has two links as
+    /// a file of its own before its directory.
+    #[test]
+    fn many_stats_keep_the_order_of_the_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let builds = [root.join(".lake/build")];
+        let mut files = Vec::new();
+        for n in 0..50 {
+            let source = root.join(format!("S{n}.lean"));
+            fs::write(&source, "x").unwrap();
+            files.push(source);
+        }
+        let dirs: Vec<PathBuf> = ["C", "A", "B"]
+            .iter()
+            .map(|name| builds[0].join("lib/lean").join(name))
+            .collect();
+        for dir in &dirs {
+            fs::create_dir_all(dir).unwrap();
+            for n in 0..PARALLEL_FROM / 2 {
+                let olean = dir.join(format!("M{n}.olean"));
+                fs::write(&olean, "x").unwrap();
+                files.push(olean);
+            }
+            backdate(dir);
+        }
+        let target = root.join("T.olean");
+        fs::write(&target, "t").unwrap();
+        let link = dirs[2].join("L.olean");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        backdate(&dirs[2]);
+        files.push(link.clone());
+        // A second link changes the ctime of the file. zan takes the stat
+        // of a file with two links after it saw the links.
+        let linked = dirs[0].join("M0.olean");
+        fs::hard_link(&linked, root.join("H.olean")).unwrap();
+        files.push(files[0].clone());
+
+        let entries = entries(&files, &builds, None, SystemTime::now()).unwrap();
+        let mut want: Vec<(u8, PathBuf)> = files[..50]
+            .iter()
+            .map(|file| (kind::FILE, file.clone()))
+            .collect();
+        let mut sorted = dirs.clone();
+        sorted.sort();
+        for dir in &sorted {
+            if *dir == dirs[2] {
+                want.push((kind::FILE, link.clone()));
+            }
+            if *dir == dirs[0] {
+                want.push((kind::FILE, linked.clone()));
+            }
+            want.push((kind::DIR, dir.clone()));
+            let first = usize::from(*dir == dirs[0]);
+            for n in first..PARALLEL_FROM / 2 {
+                want.push((kind::ARTIFACT, dir.join(format!("M{n}.olean"))));
+            }
+        }
+        let got: Vec<(u8, PathBuf)> = entries
+            .iter()
+            .map(|entry| (entry.kind, entry.path.clone()))
+            .collect();
+        assert_eq!(got, want);
+        for entry in &entries {
+            assert_eq!(
+                entry.stat,
+                Stat::of(&entry.path),
+                "{}",
+                entry.path.display()
+            );
         }
     }
 
