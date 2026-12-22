@@ -133,7 +133,7 @@ pub fn install(
     };
     let path = staging.path().join(RECEIPT);
     fs::write(&path, receipt.encode()).map_err(Error::io("write", &path))?;
-    store.publish(staging, &dest)?;
+    store.publish_tree(staging, &dest, &adopted.tree)?;
     crate::gc::mark_used_in(&toolchains, &dir);
 
     Ok(Outcome::Installed(Installed {

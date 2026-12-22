@@ -20,6 +20,11 @@
 //! just found: the writer either sees it gone and writes it again, or makes
 //! it young before the stat of the prune.
 //!
+//! A new toolchain has no root until its directory moves into
+//! `toolchains-v1`. [`Store::publish_tree`] makes its tree and objects young
+//! under the same shared lock just before that move, so a slow sync before
+//! it does not let a prune delete them.
+//!
 //! One limit stays: the delete of a trash entry sets the ctime of each
 //! object that a kept toolchain shares with the removed one. If the kept
 //! toolchain goes in the next hour, its shared objects go one hour later.
