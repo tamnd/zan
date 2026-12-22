@@ -22,7 +22,9 @@ One more Lake run starts without the program, so its time includes the build.
 
 A "network" run downloads from the cache server. A "mirror" run of zan
 downloads the same files from a local web server, so the difference between
-the two is the cost of the network.
+the two is the cost of the network. zan uses only HTTPS, so the mirror uses a
+certificate from a CA that the script makes, and zan gets the CA in
+`ZAN_CA_BUNDLE`. This needs `openssl`.
 
 Linux only. Usage:
 
@@ -225,12 +227,54 @@ def free_port():
         return s.getsockname()[1]
 
 
+def make_certificate(folder):
+    """Make a CA and a certificate for 127.0.0.1 that it signs.
+
+    rustls does not accept a CA certificate as the certificate of a server,
+    so there are two. Gives the CA file, the certificate and its key.
+    """
+    ca_key, ca = os.path.join(folder, "ca.key"), os.path.join(folder, "ca.pem")
+    key, csr = os.path.join(folder, "key.pem"), os.path.join(folder, "server.csr")
+    cert, ext = os.path.join(folder, "cert.pem"), os.path.join(folder, "server.ext")
+    with open(ext, "w") as f:
+        f.write("basicConstraints = critical, CA:FALSE\n"
+                "extendedKeyUsage = serverAuth\n"
+                "subjectAltName = IP:127.0.0.1\n")
+    new_key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+    for command in (
+        ["openssl", "req", "-x509", *new_key, "-keyout", ca_key, "-out", ca, "-days", "2",
+         "-subj", "/CN=cold-get mirror CA",
+         "-addext", "basicConstraints = critical, CA:TRUE",
+         "-addext", "keyUsage = critical, keyCertSign"],
+        ["openssl", "req", *new_key, "-keyout", key, "-out", csr, "-subj", "/CN=127.0.0.1"],
+        ["openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key, "-CAcreateserial",
+         "-out", cert, "-days", "2", "-extfile", ext],
+    ):
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return ca, cert, key
+
+
+# The web server of Python, with TLS. `python -m http.server` has no TLS.
+PYTHON_SERVER = """
+import functools, http.server, ssl, sys
+root, port, cert, key = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(cert, key)
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"""
+
+
 def start_mirror(ltars, work):
-    """Serve the `.ltar` files of `ltars` at http://127.0.0.1:<port>/f/.
+    """Serve the `.ltar` files of `ltars` at https://127.0.0.1:<port>/f/.
 
     Uses nginx if the host has it, else the web server of Python. Gives the
-    URL, the name of the server and a function that stops it.
+    URL, the name of the server, the CA file for zan and a function that
+    stops the server.
     """
+    ca, cert, key = make_certificate(work)
     root = os.path.join(work, "mirror")
     files = os.path.join(root, "f")
     os.makedirs(files)
@@ -256,7 +300,8 @@ def start_mirror(ltars, work):
                 "http {\n access_log off;\n sendfile on;\n keepalive_requests 100000;\n"
                 f" client_body_temp_path {tmp}; proxy_temp_path {tmp}; fastcgi_temp_path {tmp};\n"
                 f" uwsgi_temp_path {tmp}; scgi_temp_path {tmp};\n"
-                f" server {{ listen 127.0.0.1:{port}; root {root}; }}\n}}\n"
+                f" server {{ listen 127.0.0.1:{port} ssl http2; root {root};\n"
+                f"  ssl_certificate {cert}; ssl_certificate_key {key}; }}\n}}\n"
             )
         command = [nginx, "-p", prefix, "-c", conf, "-e", error_log]
         if subprocess.run(command).returncode != 0:
@@ -270,7 +315,7 @@ def start_mirror(ltars, work):
         server = "nginx"
     else:
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-m", "http.server", "--bind", "127.0.0.1", "--directory", root, str(port)],
+            [sys.executable, "-I", "-c", PYTHON_SERVER, root, str(port), cert, key],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -280,14 +325,14 @@ def start_mirror(ltars, work):
             proc.wait()
 
         server = "python http.server"
-    url = f"http://127.0.0.1:{port}"
+    url = f"https://127.0.0.1:{port}"
     for _ in range(100):
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1):
                 break
         except OSError:
             time.sleep(0.1)
-    return url, server, stop
+    return url, server, ca, stop
 
 
 def network_check(ltars, count=2000, parallel=50):
@@ -326,7 +371,7 @@ def build_cache_program(lake, project, env):
     return round(time.monotonic() - started, 2), proc.returncode, (proc.stdout + proc.stderr)[-4000:]
 
 
-def one_run(tool, kind, args, mirror_url=None, build_first=False):
+def one_run(tool, kind, args, mirror=None, build_first=False):
     """One cold `cache get`. Gives the result and the files at the end."""
     work = tempfile.mkdtemp(prefix="cold-", dir=os.environ.get("RUNNER_TEMP"))
     try:
@@ -338,11 +383,12 @@ def one_run(tool, kind, args, mirror_url=None, build_first=False):
         copy_project(args.project, project)
         env = dict(os.environ, MATHLIB_CACHE_DIR=ltar_dir)
         env.pop("MATHLIB_CACHE_GET_URL", None)
+        env.pop("ZAN_CA_BUNDLE", None)
         if tool == "zan":
             env["ZAN_NO_PROGRESS"] = "1"
             command = [args.zan, "cache", "get", "--json"]
-            if mirror_url:
-                env["MATHLIB_CACHE_GET_URL"] = mirror_url
+            if mirror:
+                env["MATHLIB_CACHE_GET_URL"], env["ZAN_CA_BUNDLE"] = mirror
         else:
             env["PATH"] = args.elan_bin + os.pathsep + env.get("PATH", "")
             lake = os.path.join(args.elan_bin, "lake")
@@ -437,7 +483,9 @@ def one_run(tool, kind, args, mirror_url=None, build_first=False):
             "load_after": load1,
         }
         if proc.returncode != 0:
+            # zan --json gives its errors as events on stdout.
             result["stderr"] = err[-4000:]
+            result["stdout"] = out[-4000:]
         return result, files
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -506,12 +554,12 @@ def main():
         record(*one_run("lake", "network", args))
     if args.mirror_runs > 0:
         work = tempfile.mkdtemp(prefix="mirror-", dir=os.environ.get("RUNNER_TEMP"))
-        url, server, stop = start_mirror(args.ltars, work)
+        url, server, ca, stop = start_mirror(args.ltars, work)
         report["mirror_server"] = server
         try:
             for i in range(args.mirror_runs):
                 log(f"mirror run {i + 1}, zan")
-                record(*one_run("zan", "mirror", args, url))
+                record(*one_run("zan", "mirror", args, (url, ca)))
         finally:
             stop()
             shutil.rmtree(work, ignore_errors=True)
@@ -588,6 +636,7 @@ def main():
     failed = [r for r in report["runs"] if r["exit"] != 0 or (r["build"] and r["build"]["exit"] != 0)]
     for r in failed:
         log(f"{r['tool']} run from {r['kind']} failed with exit {r['exit']}:\n{r.get('stderr', '')}"
+            + (f"\nstdout:\n{r['stdout']}" if r.get("stdout") else "")
             + (f"\nbuild of the cache program:\n{r['build'].get('output', '')}" if r["build"] else ""))
     sys.exit(1 if failed else 0)
 
