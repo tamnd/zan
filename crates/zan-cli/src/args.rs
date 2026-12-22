@@ -427,6 +427,10 @@ pub struct SyncArgs {
     /// Do not install the toolchain.
     #[arg(long = "no-toolchain")]
     pub no_toolchain: bool,
+    /// Change nothing and use no network. Exit with 1 if this machine does
+    /// not have all that `zan sync --offline` needs.
+    #[arg(long)]
+    pub check: bool,
 }
 
 /// Arguments of `zan lock`.

@@ -19,6 +19,10 @@
 //! The files that git ignores (other than `.lake`) of a removed clone go
 //! away with no warning.
 //!
+//! `zan sync` sets [`Runner::keep_in_place`]: a clone with such work
+//! stays where it is, at its commit, with Z0311, and the runner lists it
+//! in [`Runner::kept`].
+//!
 //! A kill in the middle can leave a clone aside as `.zan-aside-*`. The
 //! aside is always at the top of the packages directory, also for a
 //! package name with `/`, and its name has the path of the clone with
@@ -110,6 +114,13 @@ pub(crate) struct Runner<'s, 'a> {
     /// The number of steps that changed the disk. A clone that is at its
     /// commit does not count.
     pub(crate) changed: usize,
+    /// Leave a clone with work of the user as it is, in place of a new
+    /// checkout and a move to `.lake/zan/kept`.
+    keep_in_place: bool,
+    /// The directories of the clones with work of the user that stay as
+    /// they are: at their commit with changes, or, with
+    /// [`Runner::keep_in_place`], at another commit.
+    pub(crate) kept: Vec<String>,
 }
 
 impl<'s, 'a> Runner<'s, 'a> {
@@ -129,7 +140,17 @@ impl<'s, 'a> Runner<'s, 'a> {
             known,
             warnings: Vec::new(),
             changed: 0,
+            keep_in_place: false,
+            kept: Vec::new(),
         }
+    }
+
+    /// Leave each clone with work of the user where it is, at its commit,
+    /// and warn. `zan sync` does this, because the user can still be at
+    /// work in the clone.
+    pub(crate) fn keep_in_place(mut self) -> Self {
+        self.keep_in_place = true;
+        self
     }
 
     /// Run one step.
@@ -162,7 +183,8 @@ impl<'s, 'a> Runner<'s, 'a> {
     /// does. In other cases zan moves the old directory aside, makes a new
     /// clone from the Git store, and moves the `.lake` directory of the
     /// old clone into it. zan removes the old clone if it had no work of
-    /// the user. Else it keeps it in `.lake/zan/kept` and warns.
+    /// the user. Else it keeps it in `.lake/zan/kept` and warns. With
+    /// [`Runner::keep_in_place`], such a clone stays as it is.
     fn checkout(&mut self, dir: &str, url: &str, commit: &str) -> Result<(), Error> {
         let target = self.checked(self.packages_dir, dir, true)?;
         let rev = Rev::parse(commit).map_err(Error::Git)?;
@@ -191,6 +213,7 @@ impl<'s, 'a> Runner<'s, 'a> {
                     .map_err(Error::Git)?;
             }
             if git.clone_changed(&target).map_err(Error::Git)? {
+                self.kept.push(dir.to_owned());
                 self.warnings.push(Diagnostic::new(
                     Code::PackageModified,
                     format!("{dir}: repository has local changes"),
@@ -199,29 +222,45 @@ impl<'s, 'a> Runner<'s, 'a> {
             return Ok(());
         }
         let old = state.map(|s| s.origin);
+        let changed = match &old {
+            // A clone that git cannot read is kept.
+            Some(origin) => self
+                .user_work(dir, &target, &remote, origin.as_deref())
+                .unwrap_or(true),
+            None => true,
+        };
+        if changed && self.keep_in_place {
+            self.kept.push(dir.to_owned());
+            let why = if old.is_some() {
+                "has changes or commits that a new checkout would lose"
+            } else {
+                "is not a Git clone"
+            };
+            self.warnings.push(
+                Diagnostic::new(
+                    Code::PackageModified,
+                    format!("`{dir}` {why}, so zan left it as it is and not at {rev}"),
+                )
+                .hint("Save your work in another place and remove the directory, then run `zan sync` again"),
+            );
+            return Ok(());
+        }
         self.changed += 1;
-        self.replace(dir, &target, &rev, &remote, old.as_ref())
+        self.replace(dir, &target, &rev, &remote, old.is_some(), changed)
     }
 
     /// Move the old directory at `target` aside and make a new clone.
-    /// `old` is `Some` with the URL of its `origin` if the old directory
-    /// is a clone.
+    /// `was_clone` tells if the old directory is a clone, and `changed` if
+    /// it has work of the user.
     fn replace(
         &mut self,
         dir: &str,
         target: &Path,
         rev: &Rev,
         remote: &RemoteUrl,
-        old: Option<&Option<String>>,
+        was_clone: bool,
+        changed: bool,
     ) -> Result<(), Error> {
-        let was_clone = old.is_some();
-        let changed = match old {
-            // A clone that git cannot read is kept.
-            Some(origin) => self
-                .user_work(dir, target, remote, origin.as_deref())
-                .unwrap_or(true),
-            None => true,
-        };
         // The aside is at the top of the packages directory, also for a
         // name with `/`, so `tidy` finds it after a kill.
         let rest = under(dir, self.packages_dir).ok_or_else(|| Error::Unsafe {

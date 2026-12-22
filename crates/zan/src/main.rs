@@ -31,6 +31,7 @@ mod selfcmd;
 mod serve;
 #[cfg(unix)]
 mod setup;
+mod sync;
 mod toolchain;
 mod update;
 
@@ -68,6 +69,7 @@ const AVAILABLE: &[&str] = &[
     "why",
     "outdated",
     "lock",
+    "sync",
     "self update",
     "self install",
     "self uninstall",
@@ -175,6 +177,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Why(args) => graph::run_why(&args, &cli.global, &out),
         Command::Outdated => outdated::run(&cli.global, &out),
         Command::Lock(args) => lock::run(&args, &cli.global, &out),
+        Command::Sync(args) => sync::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }

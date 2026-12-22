@@ -23,7 +23,7 @@ use zan_manifest::Manifest;
 
 use super::{Drift, Inspection, inspect, notes, verdict};
 use crate::Output;
-use crate::update::{self, HookMode, Job, Last, LazyGit, Rounds, Style};
+use crate::update::{self, Finish, HookMode, Job, Last, LazyGit, Rounds, Session, Style};
 
 /// `zan lock`.
 pub(super) fn write(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
@@ -47,28 +47,114 @@ pub(super) fn write(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic>
             ));
             return Ok(());
         }
-        let job = Job {
-            to_update: to_update(&seen.report.drift),
-            update_toolchain: true,
-            dry_run: false,
-            hooks: HookMode::Skip,
-            style: Style::Lock,
-        };
-        let mut write_last = |last: &Last<'_>, _: &mut LazyGit<'_>| finish(last, &job, &seen, out);
-        match session.rounds(&job, None, &mut write_last, out)? {
-            Rounds::Done => Ok(()),
-            Rounds::Unknown { toolchain } => Err(Diagnostic::new(
-                Code::NoDelegate,
-                format!(
-                    "zan does not know the `lake update` of {toolchain}, so `zan lock` cannot choose the pins"
-                ),
-            )
-            .hint(format!(
-                "Run `{}`: it runs the real `lake update`, which also checks out the pins",
-                command(&job.to_update)
-            ))),
+        let written = resolve(session, &seen, &mut |_, _| Ok(()), out)?;
+        if out.mode() == zan_output::Mode::Json {
+            return Ok(());
         }
+        if written.is_empty() {
+            out.summary(&format!("{} is up to date", seen.manifest));
+        } else {
+            out.summary(&format!(
+                "wrote {}. zan checked out nothing: Lake checks out the new pins at the next `lake build`",
+                written.join(" and ")
+            ));
+        }
+        Ok(())
     })
+}
+
+/// The lock step of `zan sync`. The caller holds the lock of the
+/// workspace. If the manifest does not match the lakefiles, zan chooses
+/// the pins as `zan lock` does, runs `steps` with the result, and then
+/// writes the manifest. So a kill before the write leaves the old
+/// manifest, and the next sync starts again from it.
+///
+/// With `--locked` a difference is an error, and so it is with
+/// `--offline`, because zan needs the network to choose the new pins.
+/// Both errors come before zan uses the network.
+pub(crate) fn sync_step(
+    global: &GlobalArgs,
+    steps: &mut Finish<'_>,
+    out: &Output,
+) -> Result<Synced, Diagnostic> {
+    let seen = inspect(global, out)?;
+    if seen.report.drift.is_empty() {
+        return Ok(Synced {
+            manifest: seen.manifest,
+            written: Vec::new(),
+        });
+    }
+    let files = seen.files();
+    if global.locked || global.offline {
+        for d in &seen.report.drift {
+            out.warn_diagnostic(&d.to_diagnostic(files));
+        }
+        let differ = format!("{} does not match {}", files.manifest, files.lakefile);
+        return Err(if global.locked {
+            Diagnostic::new(
+                Code::ManifestOutOfDate,
+                format!("{differ}, and --locked does not allow zan sync to change it"),
+            )
+            .hint("Run `zan sync` without --locked to write the new pins and check them out")
+        } else {
+            Diagnostic::new(
+                Code::OfflineMissing,
+                format!("{differ}, and zan needs the network to choose the new pins"),
+            )
+            .hint("Run `zan sync` once without --offline")
+        });
+    }
+    notes(&seen.report, files, seen.overrides, out);
+    let written = update::with_session(global, |session| resolve(session, &seen, steps, out))?;
+    Ok(Synced {
+        manifest: seen.manifest,
+        written,
+    })
+}
+
+/// What the lock step of `zan sync` did.
+#[derive(Debug)]
+pub(crate) struct Synced {
+    /// The manifest of the root, relative to it.
+    pub(crate) manifest: String,
+    /// The files that zan wrote. Empty if the manifest matched.
+    pub(crate) written: Vec<String>,
+}
+
+/// Run the resolver for the packages that differ, keep each other pin,
+/// and write the manifest. Gives the files that zan wrote.
+fn resolve(
+    session: &mut Session<'_>,
+    seen: &Inspection,
+    steps: &mut Finish<'_>,
+    out: &Output,
+) -> Result<Vec<String>, Diagnostic> {
+    let job = Job {
+        to_update: to_update(&seen.report.drift),
+        update_toolchain: true,
+        dry_run: false,
+        hooks: HookMode::Skip,
+        style: Style::Lock,
+    };
+    let mut written = Vec::new();
+    let mut write_last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
+        steps(last, git)?;
+        written = finish(last, &job, seen, out)?;
+        Ok(())
+    };
+    match session.rounds(&job, None, &mut write_last, out)? {
+        Rounds::Done => Ok(written),
+        Rounds::Unknown { toolchain } => Err(Diagnostic::new(
+            Code::NoDelegate,
+            format!(
+                "zan does not know the `lake update` of {toolchain}, so `zan lock` cannot choose the pins"
+            ),
+        )
+        .hint(format!(
+            "Run `{}`: it runs the real `lake update`, which also checks out the pins",
+            command(&job.to_update)
+        ))),
+    }
 }
 
 /// The packages that `zan lock` updates: each package that differs and
@@ -109,9 +195,15 @@ fn command(names: &[Name]) -> String {
     command
 }
 
-/// Write the manifest of the last round, and nothing else. zan first
-/// checks that each entry that it had to keep is the same.
-fn finish(last: &Last<'_>, job: &Job, seen: &Inspection, out: &Output) -> Result<(), Diagnostic> {
+/// Write the manifest of the last round, and nothing else, and show the
+/// changes. zan first checks that each entry that it had to keep is the
+/// same. Gives the files that zan wrote.
+fn finish(
+    last: &Last<'_>,
+    job: &Job,
+    seen: &Inspection,
+    out: &Output,
+) -> Result<Vec<String>, Diagnostic> {
     let old = last
         .disk
         .start
@@ -133,18 +225,7 @@ fn finish(last: &Last<'_>, job: &Job, seen: &Inspection, out: &Output) -> Result
     let rows = update::changes(old.as_ref(), new, &last.resolution.origins);
     let written = update::write_files(last.disk.ws, &last.files(&[]))?;
     update::show_changes(&rows, out);
-    if out.mode() == zan_output::Mode::Json {
-        return Ok(());
-    }
-    if written.is_empty() {
-        out.summary(&format!("{} is up to date", seen.manifest));
-    } else {
-        out.summary(&format!(
-            "wrote {}. zan checked out nothing: Lake checks out the new pins at the next `lake build`",
-            written.join(" and ")
-        ));
-    }
-    Ok(())
+    Ok(written)
 }
 
 /// The first entry of the root that `zan lock` had to keep and whose pin
