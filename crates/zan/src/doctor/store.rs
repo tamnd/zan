@@ -1,0 +1,641 @@
+//! The checks of the toolchains, the store, the link mode and the project.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use zan_errors::Code;
+use zan_fs::LinkMode;
+use zan_output::format;
+use zan_store::{ObjectId, TMP, TMP_AGE};
+use zan_toolchain::{GcRequest, KEEP_DAYS, Source};
+use zan_version::ToolchainName;
+
+use super::{Check, Doctor};
+use crate::active;
+
+/// The number of objects that a check without `--deep` re-hashes.
+const SAMPLE: usize = 1000;
+
+/// Less free space than this is a warning. A Mathlib project needs about
+/// 5 GiB for the cache and one toolchain.
+const LOW_DISK: u64 = 5 << 30;
+
+/// The trees of the installed toolchains, the active one and the unused
+/// ones.
+pub(super) fn toolchains(d: &mut Doctor<'_>) {
+    let Some(cx) = &d.cx else {
+        return;
+    };
+    let list = match zan_toolchain::installed(&cx.dirs) {
+        Ok(list) => list,
+        Err(e) => {
+            d.push(Check::fail(
+                "toolchains",
+                "list",
+                e.to_diagnostic().message(),
+            ));
+            return;
+        }
+    };
+    let mut checks = Vec::new();
+    let mut count = 0;
+    let mut bytes = 0;
+    for toolchain in list.iter().filter(|t| t.source == Source::Zan) {
+        count += 1;
+        let problem = match (&toolchain.receipt, &d.store) {
+            (None, _) => Some("it has no receipt".to_owned()),
+            (Some(_), None) => Some("the store does not exist".to_owned()),
+            (Some(receipt), Some(store)) => {
+                bytes += receipt.bytes;
+                store
+                    .tree(&receipt.tree)
+                    .err()
+                    .map(|e| e.to_diagnostic().message().to_owned())
+            }
+        };
+        if let Some(problem) = problem {
+            let name = &toolchain.name;
+            checks.push(
+                Check::fail("toolchains", "verify", format!("{name}: {problem}")).fix(format!(
+                    "`zan toolchain uninstall {name}`, then `zan toolchain install {name}`"
+                )),
+            );
+        }
+    }
+    let elan = list.iter().filter(|t| t.source == Source::Elan).count();
+    let mut detail = if count == 0 {
+        "no toolchains of zan".to_owned()
+    } else if checks.is_empty() {
+        format!(
+            "{count} installed, all trees valid ({})",
+            format::bytes(bytes)
+        )
+    } else {
+        format!("{count} installed, {} with problems", checks.len())
+    };
+    if elan > 0 {
+        let _ = write!(detail, ", {elan} of elan");
+    }
+    d.push(Check::ok("toolchains", "installed", detail));
+    d.checks.extend(checks);
+    active_toolchain(d);
+    unused(d);
+}
+
+/// The active toolchain and why.
+fn active_toolchain(d: &mut Doctor<'_>) {
+    let (Some(cx), Some(settings)) = (&d.cx, &d.settings) else {
+        return;
+    };
+    let check = match active::find(cx, d.global.toolchain.as_deref(), settings) {
+        Ok(found) => {
+            let why = active::why(&found.resolution.active.reason, cx);
+            let name = found.name.to_string();
+            if found.location.is_some() {
+                Check::ok("toolchains", "active", format!("{name} is active, {why}"))
+            } else {
+                Check::warn(
+                    "toolchains",
+                    "active",
+                    format!("{name} is active, {why}, but it is not installed"),
+                )
+                .fix(format!("`zan toolchain install {name}`"))
+            }
+        }
+        Err(e) => {
+            let fix = e.hints().first().map_or_else(
+                || "`zan toolchain default stable`".to_owned(),
+                |hint| lower_first(hint),
+            );
+            Check::warn("toolchains", "active", e.message()).fix(fix)
+        }
+    };
+    d.push(check);
+}
+
+/// A hint as a fix line: the hints start with a capital letter, the fix
+/// lines do not.
+fn lower_first(hint: &str) -> String {
+    let mut chars = hint.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(chars).collect()
+    })
+}
+
+/// The toolchains that `zan gc` would remove.
+fn unused(d: &mut Doctor<'_>) {
+    let (Some(cx), Some(settings)) = (&d.cx, &d.settings) else {
+        return;
+    };
+    let zan_toolchain = std::env::var("ZAN_TOOLCHAIN").ok();
+    let elan_toolchain = std::env::var("ELAN_TOOLCHAIN").ok();
+    let request = GcRequest {
+        argument: d.global.toolchain.as_deref(),
+        zan_toolchain: zan_toolchain.as_deref(),
+        elan_toolchain: elan_toolchain.as_deref(),
+        cwd: &cx.cwd,
+        keep: GcRequest::days(KEEP_DAYS),
+        now: SystemTime::now(),
+    };
+    let Ok(plan) = zan_toolchain::plan(&cx.dirs, settings, cx.catalogue(), &request) else {
+        return;
+    };
+    let names: Vec<String> = plan
+        .removals()
+        .map(|c| match c.unused_days {
+            Some(days) => format!("{} unused for {days} days", c.name),
+            None => format!("{} unused for more than {KEEP_DAYS} days", c.name),
+        })
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let freed: u64 = match &d.store {
+        Some(store) => crate::maintain::freed_bytes(store, &plan).each.iter().sum(),
+        None => 0,
+    };
+    d.push(
+        Check::warn("toolchains", "unused", names.join(", "))
+            .fix(format!("`zan gc` frees {}", format::bytes(freed))),
+    );
+}
+
+/// The layout of the store, `tmp/`, a sample of objects and the free disk.
+pub(super) fn store(d: &mut Doctor<'_>) {
+    let Some(cx) = &d.cx else {
+        return;
+    };
+    let root = cx.dirs.cache.clone();
+    let Some(store) = &d.store else {
+        if !root.exists() {
+            let detail = format!("{} is not created yet", d.show(&root));
+            d.push(Check::ok("store", "root", detail));
+        }
+        return;
+    };
+    let mut checks = Vec::new();
+    let unknown = unknown_entries(&root);
+    if !unknown.is_empty() {
+        checks.push(
+            Check::warn(
+                "store",
+                "buckets",
+                format!(
+                    "{} in the store are not known to zan {}; a newer zan can have made them",
+                    unknown.join(", "),
+                    crate::VERSION
+                ),
+            )
+            .fix("`zan self update`"),
+        );
+    }
+    let old = old_tmp_entries(&root.join(TMP));
+    if old > 0 {
+        checks.push(
+            Check::warn(
+                "store",
+                "tmp",
+                format!(
+                    "{} in tmp/ older than 24 hours",
+                    format::count(old, "entry", "entries")
+                ),
+            )
+            .fix("`zan cache prune`"),
+        );
+    }
+    let objects = toolchain_objects(d, store);
+    let (checked, corrupt) = rehash(store, &objects, d.args.deep);
+    let size = zan_store::disk_usage(&root).map_or(0, |u| u.bytes);
+    let mut detail = format!("{}, {}", d.show(&root), format::bytes(size));
+    if corrupt.is_empty() {
+        let _ = write!(
+            detail,
+            ", {} re-hashed, all valid",
+            format::count(checked, "object", "objects")
+        );
+    } else {
+        let names: BTreeSet<&str> = corrupt.iter().map(|(_, name)| name.as_str()).collect();
+        let names: Vec<&str> = names.into_iter().collect();
+        checks.push(
+            Check::fail(
+                "store",
+                "objects",
+                format!(
+                    "{} of {checked} re-hashed objects are corrupt, for example {}",
+                    corrupt.len(),
+                    d.show(&corrupt[0].0)
+                ),
+            )
+            .fix(format!(
+                "delete the corrupt objects, then run `zan toolchain uninstall` and `zan toolchain install` for {}",
+                names.join(", ")
+            )),
+        );
+    }
+    match super::system::free_bytes(&root) {
+        Some(free) if free < LOW_DISK => checks.push(
+            Check::warn(
+                "store",
+                "disk",
+                format!(
+                    "{} free on the disk of the store; a Mathlib project needs about 5 GiB",
+                    format::bytes(free)
+                ),
+            )
+            .fix("free disk space, or set ZAN_CACHE_DIR to a directory on a larger disk"),
+        ),
+        Some(free) => {
+            let _ = write!(detail, ", {} free", format::bytes(free));
+        }
+        None => {}
+    }
+    d.push(Check::ok("store", "root", detail));
+    d.checks.extend(checks);
+}
+
+/// The names at the top of the store that this zan does not know.
+fn unknown_entries(root: &Path) -> Vec<String> {
+    let Ok(dir) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = dir
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            !zan_store::BUCKETS.contains(&name.as_str())
+                && !zan_store::MARKERS.contains(&name.as_str())
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// The number of entries in `tmp/` that `zan cache prune` removes.
+fn old_tmp_entries(tmp: &Path) -> u64 {
+    let Ok(dir) = fs::read_dir(tmp) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let old = dir
+        .filter_map(Result::ok)
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .filter(|time| now.duration_since(*time).is_ok_and(|age| age > TMP_AGE))
+        .count();
+    u64::try_from(old).unwrap_or(u64::MAX)
+}
+
+/// The objects of the installed toolchains of zan, each one time, with the
+/// name of the first toolchain that uses it.
+fn toolchain_objects(d: &Doctor<'_>, store: &zan_store::Store) -> Vec<(ObjectId, bool, String)> {
+    let Some(cx) = &d.cx else {
+        return Vec::new();
+    };
+    let mut list = zan_toolchain::installed(&cx.dirs).unwrap_or_default();
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut seen = HashSet::new();
+    let mut objects = Vec::new();
+    for toolchain in list {
+        let Some(tree) = toolchain
+            .receipt
+            .as_ref()
+            .and_then(|r| store.tree(&r.tree).ok())
+        else {
+            continue;
+        };
+        for (id, exec) in tree.objects() {
+            if seen.insert((id, exec)) {
+                objects.push((id, exec, toolchain.name.clone()));
+            }
+        }
+    }
+    objects
+}
+
+/// Re-hash a sample of `objects`, or all of them with `deep`. Gives the
+/// number of objects that zan read and the paths of the corrupt ones with
+/// the name of a toolchain that uses them.
+fn rehash(
+    store: &zan_store::Store,
+    objects: &[(ObjectId, bool, String)],
+    deep: bool,
+) -> (u64, Vec<(PathBuf, String)>) {
+    let step = if deep {
+        1
+    } else {
+        objects.len().div_ceil(SAMPLE).max(1)
+    };
+    let mut checked = 0;
+    let mut corrupt = Vec::new();
+    for (id, exec, name) in objects.iter().step_by(step) {
+        checked += 1;
+        if store.verify_object(id, *exec).is_err() {
+            corrupt.push((store.object_path(id, *exec), name.clone()));
+        }
+    }
+    (checked, corrupt)
+}
+
+/// Try clone, hardlink and copy from the store to the project.
+pub(super) fn link_mode(d: &mut Doctor<'_>) {
+    let Some(store) = &d.store else {
+        return;
+    };
+    let tmp = store.root().join(TMP);
+    let project = project_lake(d).filter(|dir| dir.is_dir());
+    let target = project.clone().unwrap_or_else(|| tmp.clone());
+    let works = match probe(&tmp, &target) {
+        Ok(works) => works,
+        Err(e) => {
+            d.push(Check::fail(
+                "link mode",
+                "probe",
+                format!("cannot write in {}: {e}", d.show(&tmp)),
+            ));
+            return;
+        }
+    };
+    let place = match &project {
+        Some(dir) => format!("between the store and {}", d.show(dir)),
+        None => "in the store".to_owned(),
+    };
+    let check = match works.first() {
+        Some(LinkMode::Clone) => Check::ok("link mode", "probe", format!("clone works {place}")),
+        Some(LinkMode::Hardlink) => Check::ok(
+            "link mode",
+            "probe",
+            format!("hardlink works {place}; clone does not work on this file system"),
+        ),
+        Some(LinkMode::Copy) => Check::warn(
+            "link mode",
+            "probe",
+            format!("only copy works {place}, so each project uses more disk space"),
+        )
+        .fix("set ZAN_CACHE_DIR to a directory on the disk of your projects")
+        .code(Code::LinkFallback),
+        None => Check::fail(
+            "link mode",
+            "probe",
+            format!("zan cannot put a file of the store {place}"),
+        ),
+    };
+    d.push(check);
+}
+
+/// The Lake directory of the project in the current directory.
+fn project_lake(d: &Doctor<'_>) -> Option<PathBuf> {
+    let cx = d.cx.as_ref()?;
+    let root = zan_toolchain::project_root(&cx.cwd).ok()?;
+    Some(root.join(zan_manifest::DEFAULT_LAKE_DIR))
+}
+
+/// The link modes that work from a file in `src_dir` to `dst_dir`.
+fn probe(src_dir: &Path, dst_dir: &Path) -> io::Result<Vec<LinkMode>> {
+    fs::create_dir_all(src_dir)?;
+    let name = probe_name();
+    let src = src_dir.join(format!("{name}.src"));
+    fs::write(&src, b"zan doctor link probe\n")?;
+    let mut works = Vec::new();
+    for mode in LinkMode::ALL {
+        let dst = dst_dir.join(format!("{name}.{}", mode.as_str()));
+        if mode.link(&src, &dst).is_ok() {
+            works.push(mode);
+        }
+        let _ = fs::remove_file(&dst);
+    }
+    fs::remove_file(&src)?;
+    Ok(works)
+}
+
+/// A file name that no other zan uses at the same time.
+fn probe_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!(".zan-doctor-{}-{nanos}", std::process::id())
+}
+
+/// The lakefile, the manifest, `lean-toolchain` and `.lake`.
+pub(super) fn project(d: &mut Doctor<'_>) {
+    let Some(cx) = &d.cx else {
+        return;
+    };
+    let Ok(root) = zan_toolchain::project_root(&cx.cwd) else {
+        let detail = format!("{} is not in a Lake project", d.show(&cx.cwd));
+        d.push(Check::ok("project", "root", detail));
+        return;
+    };
+    let mut parts = vec![if root.join("lakefile.lean").is_file() {
+        "lakefile.lean".to_owned()
+    } else {
+        "lakefile.toml".to_owned()
+    }];
+    let mut checks = Vec::new();
+    let manifest = manifest(&root, &mut parts, &mut checks);
+    let packages = root.join(
+        manifest
+            .as_ref()
+            .and_then(|m| m.packages_dir.clone())
+            .unwrap_or_else(|| format!("{}/packages", zan_manifest::DEFAULT_LAKE_DIR)),
+    );
+    toolchain_file(&root, &packages, &mut parts, &mut checks);
+    let lake = root.join(
+        manifest
+            .as_ref()
+            .map_or(zan_manifest::DEFAULT_LAKE_DIR, |m| m.lake_dir.as_str()),
+    );
+    if lake.is_dir()
+        && let Err(e) = writable(&lake)
+    {
+        let fix = if cfg!(windows) {
+            format!("give your user write access to {}", d.show(&lake))
+        } else {
+            format!("`sudo chown -R \"$(id -un)\" {}`", d.show(&lake))
+        };
+        checks.push(
+            Check::fail(
+                "project",
+                "lake",
+                format!("cannot write in {}: {e}", d.show(&lake)),
+            )
+            .fix(fix),
+        );
+    }
+    let detail = format!("{}: {}", d.show(&root), parts.join(", "));
+    d.push(Check::ok("project", "root", detail));
+    d.checks.extend(checks);
+}
+
+/// Read `lake-manifest.json` and check that the git packages are there.
+fn manifest(
+    root: &Path,
+    parts: &mut Vec<String>,
+    checks: &mut Vec<Check>,
+) -> Option<zan_manifest::Manifest> {
+    let bytes = match fs::read(root.join(zan_manifest::DEFAULT_MANIFEST_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            parts.push("no lake-manifest.json yet".to_owned());
+            return None;
+        }
+        Err(e) => {
+            checks.push(Check::fail(
+                "project",
+                "manifest",
+                format!("cannot read lake-manifest.json: {e}"),
+            ));
+            return None;
+        }
+    };
+    let manifest = match zan_manifest::parse(&bytes) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            let message = e.to_diagnostic("lake-manifest.json").message().to_owned();
+            checks.push(
+                Check::fail("project", "manifest", message)
+                    .fix("`lake update` writes the manifest again"),
+            );
+            return None;
+        }
+    };
+    parts.push(format::count(
+        u64::try_from(manifest.packages.len()).unwrap_or(u64::MAX),
+        "package",
+        "packages",
+    ));
+    let dir = root.join(
+        manifest
+            .packages_dir
+            .clone()
+            .unwrap_or_else(|| format!("{}/packages", zan_manifest::DEFAULT_LAKE_DIR)),
+    );
+    let missing: Vec<String> = manifest
+        .packages
+        .iter()
+        .filter(|p| matches!(p.source, zan_manifest::Source::Git { .. }))
+        .map(|p| p.name.to_string_unescaped())
+        .filter(|name| !dir.join(name).is_dir())
+        .collect();
+    if !missing.is_empty() {
+        checks.push(
+            Check::warn(
+                "project",
+                "packages",
+                format!("not cloned yet: {}", missing.join(", ")),
+            )
+            .fix("`lake build` clones them"),
+        );
+    }
+    Some(manifest)
+}
+
+/// Check that `lean-toolchain` names a version, and the version of Mathlib.
+fn toolchain_file(root: &Path, packages: &Path, parts: &mut Vec<String>, checks: &mut Vec<Check>) {
+    let Ok(text) = fs::read_to_string(root.join("lean-toolchain")) else {
+        checks.push(
+            Check::warn(
+                "project",
+                "toolchain",
+                "no lean-toolchain, so the default toolchain builds the project",
+            )
+            .fix("`zan toolchain pin stable` writes the release that stable names today"),
+        );
+        return;
+    };
+    let name = text.trim();
+    if let Ok(ToolchainName::Remote(remote)) = zan_toolchain::parse(name, root)
+        && let Some(channel) = remote.channel
+    {
+        checks.push(
+            Check::warn(
+                "project",
+                "toolchain",
+                format!("lean-toolchain names the channel {channel}, not a version"),
+            )
+            .fix(format!(
+                "`zan toolchain pin {channel}` writes the release that {channel} names today"
+            )),
+        );
+        return;
+    }
+    parts.push(format!("toolchain {name}"));
+    let Ok(mathlib) = fs::read_to_string(packages.join("mathlib").join("lean-toolchain")) else {
+        return;
+    };
+    let mathlib = mathlib.trim();
+    if mathlib == name {
+        parts.push("the same as Mathlib".to_owned());
+    } else {
+        checks.push(
+            Check::warn(
+                "project",
+                "toolchain",
+                format!("the project uses {name}, but Mathlib uses {mathlib}"),
+            )
+            .fix(format!("`zan toolchain pin {mathlib}`")),
+        );
+    }
+}
+
+/// Make and delete a file in `dir`.
+fn writable(dir: &Path) -> io::Result<()> {
+    let path = dir.join(probe_name());
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    fs::remove_file(&path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hint_becomes_a_fix_line() {
+        assert_eq!(
+            lower_first("Run `zan toolchain default stable`"),
+            "run `zan toolchain default stable`"
+        );
+        assert_eq!(lower_first(""), "");
+    }
+
+    #[test]
+    fn unknown_entries_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "objects-v1",
+            "objects-v2",
+            "CACHEDIR.TAG",
+            "VERSION",
+            "notes",
+        ] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        assert_eq!(unknown_entries(dir.path()), ["notes", "objects-v2"]);
+    }
+
+    #[test]
+    fn the_probe_leaves_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let works = probe(&dir.path().join("tmp"), dir.path()).unwrap();
+        assert!(works.contains(&LinkMode::Copy), "{works:?}");
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["tmp"]);
+        assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_new_tmp_entry_is_not_old() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("staging")).unwrap();
+        assert_eq!(old_tmp_entries(dir.path()), 0);
+        assert_eq!(old_tmp_entries(&dir.path().join("none")), 0);
+    }
+}

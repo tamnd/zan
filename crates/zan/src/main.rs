@@ -11,6 +11,7 @@ use std::process::ExitCode;
 mod active;
 mod cache;
 mod cache_get;
+mod doctor;
 mod elan;
 #[cfg(unix)]
 mod lake;
@@ -119,6 +120,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         }
         Command::New(args) => project::new(&args, &cli.global, &out),
         Command::Init(args) => project::init(&args, &cli.global, &out),
+        Command::Doctor(args) => doctor::run(&args, &cli.global, &out),
         command => not_available(&command, &out),
     }
 }

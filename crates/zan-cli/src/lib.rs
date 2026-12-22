@@ -47,16 +47,25 @@ where
 /// The error of the write to `out`.
 pub fn write_completions(shell: args::Shell, out: &mut dyn Write) -> std::io::Result<()> {
     use clap_complete::Shell as S;
+    let mut script = Vec::new();
     let shell = match shell {
         args::Shell::Bash => S::Bash,
         args::Shell::Elvish => S::Elvish,
         args::Shell::Fish => S::Fish,
+        args::Shell::Nushell => {
+            let generator = clap_complete_nushell::Nushell;
+            clap_complete::generate(generator, &mut command(), "zan", &mut script);
+            return write_all(out, &script);
+        }
         args::Shell::Powershell => S::PowerShell,
         args::Shell::Zsh => S::Zsh,
     };
-    let mut script = Vec::new();
     clap_complete::generate(shell, &mut command(), "zan", &mut script);
-    out.write_all(&script)?;
+    write_all(out, &script)
+}
+
+fn write_all(out: &mut dyn Write, script: &[u8]) -> std::io::Result<()> {
+    out.write_all(script)?;
     out.flush()
 }
 
