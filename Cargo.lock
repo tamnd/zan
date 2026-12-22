@@ -2028,6 +2028,7 @@ dependencies = [
  "toml_edit",
  "zan-errors",
  "zan-fs",
+ "zan-lakefile",
 ]
 
 [[package]]
@@ -2100,6 +2101,21 @@ dependencies = [
 [[package]]
 name = "zan-version"
 version = "0.0.6"
+
+[[package]]
+name = "zan-workspace"
+version = "0.0.6"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zan-errors",
+ "zan-imports",
+ "zan-lakefile",
+ "zan-manifest",
+ "zan-probe",
+ "zan-resolver",
+ "zan-version",
+]
 
 [[package]]
 name = "zerofrom"

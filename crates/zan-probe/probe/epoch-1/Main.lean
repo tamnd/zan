@@ -82,8 +82,15 @@ partial def parseArgs (args : List String) (acc : Args := {}) : Except String Ar
     parseArgs rest {acc with opts := acc.opts.insert k val}
   | arg :: _ => .error s!"unknown argument '{arg}'"
 
-/-- A name as Lake prints it in a configuration. -/
-def nameStr (n : Name) : String := n.toString (escape := false)
+/--
+A name as Lake writes it in TOML and in `lake-manifest.json`. A part that is
+not an identifier gets `«` and `»`, so `«Http.lean»` (one part) and
+`Http.lean` (two parts) stay apart.
+-/
+def nameStr (n : Name) : String := n.toString
+
+/-- A TOML key or an option name, as it is, for example `pp.unicode.fun`. -/
+def keyStr (n : Name) : String := n.toString (escape := false)
 
 /-! ## TOML to JSON -/
 
@@ -104,7 +111,7 @@ partial def tomlToJson : Toml.Value → Json
 
 /-- Convert a TOML table to a JSON object. The key order is kept. -/
 partial def tableToJson (t : Toml.Table) : Json :=
-  Json.mkObj <| t.items.toList.map fun (k, v) => (nameStr k, tomlToJson v)
+  Json.mkObj <| t.items.toList.map fun (k, v) => (keyStr k, tomlToJson v)
 
 end
 
@@ -188,7 +195,7 @@ def srcJson : Option DependencySrc → Json
 
 /-- The JSON of one `require`. -/
 def requireJson (dep : Dependency) (stx? : Option RequireSyntax) : Json :=
-  let opts := Json.mkObj <| dep.opts.toList.map fun (k, v) => (nameStr k, Json.str v)
+  let opts := Json.mkObj <| dep.opts.toList.map fun (k, v) => (keyStr k, Json.str v)
   let (static, pos) := match stx? with
     | some s => (s.static, Json.mkObj [("line", s.line), ("col", s.col)])
     | none => (false, Json.null)
@@ -357,7 +364,7 @@ unsafe def run (args : Args) : IO UInt32 := do
     ("inputs", Json.mkObj [
       ("lakefile", args.file.toString),
       ("imports", Json.arr imports),
-      ("options", Json.mkObj <| args.opts.toList.map fun (k, v) => (nameStr k, Json.str v))]),
+      ("options", Json.mkObj <| args.opts.toList.map fun (k, v) => (keyStr k, Json.str v))]),
     ("lake_constants", lakeConstants)]
   match args.out with
   | some file => IO.FS.writeFile file out.compress

@@ -90,10 +90,10 @@ pub fn install(
         sha256: Some(Sha256(target.sha256)),
         size: Some(target.asset.size),
     };
-    // The store syncs the file system before it links the files, so the
-    // disk can write each file while the next ones unpack.
+    // A store that syncs does so before it links the files, so the disk
+    // can write each file while the next ones unpack.
     let mut options = ExtractOptions {
-        start_write: true,
+        start_write: store.syncs(),
         ..ExtractOptions::default()
     };
     if let Some(unpacked) = target.asset.unpacked {

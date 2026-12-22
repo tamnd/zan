@@ -67,6 +67,11 @@ pub enum InputVer {
     Git(String),
     /// A range of versions on Reservoir, for example `^1.0`.
     Ver(VerRange),
+    /// The `version` text of a `require` with no source, for Lake before
+    /// v4.32.0, when it does not start with `git#`. That Lake keeps the
+    /// text and fails only when it fetches the package from Reservoir,
+    /// also for a range such as `^1.0`.
+    Unsupported(String),
 }
 
 impl InputVer {
@@ -98,6 +103,7 @@ impl fmt::Display for InputVer {
             InputVer::None => Ok(()),
             InputVer::Git(rev) => write!(f, "git#{rev}"),
             InputVer::Ver(range) => range.fmt(f),
+            InputVer::Unsupported(text) => f.write_str(text),
         }
     }
 }

@@ -518,3 +518,19 @@ fn old_packages_dir_stays_in_the_workspace() {
         }
     );
 }
+
+/// Lake before v4.32.0 keeps the `version` of a `require` as text, and
+/// fails on text that is not `git#REV` only when it fetches the package
+/// from Reservoir. The check comes before the request to Reservoir.
+#[test]
+fn an_old_version_text_fails_when_lake_fetches() {
+    let mut dep = require("doc-gen4", None);
+    dep.scope = "leanprover".to_owned();
+    dep.version = InputVer::Unsupported("^1.0".to_owned());
+    let err = run(&input(vec![dep]), &Table::default()).unwrap_err();
+    assert_eq!(err.code(), Code::LakefileInvalid);
+    assert_eq!(
+        err.to_string(),
+        "«doc-gen4»: unsupported dependency version format '^1.0' (should be \"git#<rev>\")"
+    );
+}

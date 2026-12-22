@@ -385,6 +385,30 @@ fn publish_moves_the_staging_directory() {
     drop(dir);
 }
 
+/// A store without sync skips only the syncs: the objects, the tree and
+/// the published directory are the same.
+#[test]
+fn a_store_without_sync_makes_the_same_result() {
+    let mut results = Vec::new();
+    for sync in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("cache")).unwrap().sync(sync);
+        let staging = store.staging("install").unwrap();
+        sample(staging.path());
+        let adopted = store.adopt(staging.path()).unwrap();
+        let dest = store.root().join("toolchains-v1/lean4");
+        store.publish_tree(staging, &dest, &adopted.tree).unwrap();
+        assert_eq!(store.tree(&adopted.tree.id()).unwrap(), adopted.tree);
+        for (object, exec) in adopted.tree.objects() {
+            store.verify_object(&object, exec).unwrap();
+        }
+        assert_eq!(fs::read(dest.join("bin/lean")).unwrap(), b"lean binary");
+        assert_eq!(names(store.tmp()), Vec::<String>::new());
+        results.push((adopted.tree.id(), adopted.new_objects, names(&dest)));
+    }
+    assert_eq!(results[0], results[1]);
+}
+
 #[test]
 fn dropped_staging_keeps_the_objects() {
     let (_dir, store) = store();

@@ -34,6 +34,7 @@ pub struct Store {
     trees: PathBuf,
     tmp: PathBuf,
     dirty: Mutex<BTreeSet<PathBuf>>,
+    sync: bool,
 }
 
 /// An object in the store.
@@ -72,7 +73,28 @@ impl Store {
             tmp: root.join(TMP),
             root,
             dirty: Mutex::new(BTreeSet::new()),
+            sync: true,
         })
+    }
+
+    /// Whether [`Store::adopt`], [`Store::put_tree`] and [`Store::publish`]
+    /// wait until the data is on the disk. The default is `true`.
+    ///
+    /// With `false`, zan does not sync the files, the directories or the
+    /// file system. The hash checks and the order of the renames do not
+    /// change, and readers see the same data, from the page cache. This is
+    /// only for a machine that nobody uses after the job, such as a CI
+    /// runner: after a power loss the store can have damaged files, and
+    /// `zan doctor --deep` finds them.
+    #[must_use]
+    pub fn sync(mut self, sync: bool) -> Self {
+        self.sync = sync;
+        self
+    }
+
+    /// Whether this store syncs. See [`Store::sync`].
+    pub fn syncs(&self) -> bool {
+        self.sync
     }
 
     /// The root directory.
@@ -364,6 +386,8 @@ impl Store {
         fs::create_dir_all(&self.trees).map_err(Error::io("create directory", &self.trees))?;
         let mut file = AtomicOptions::new()
             .mode(0o444)
+            .sync(self.sync)
+            .sync_dir(self.sync)
             .staging(&self.tmp)
             .create(path)?;
         file.write_all(&tree.encode())
@@ -433,9 +457,10 @@ impl Store {
 
     /// Make the staging directory appear at `dest` with one rename.
     ///
-    /// zan first syncs the directories that got new objects and each
-    /// directory of the staging tree, so that after the rename the tree and
-    /// all its objects are on disk. If `dest` exists, the result is
+    /// zan first makes the names of the new objects and the directories of
+    /// the staging tree durable (see `Store::sync_names`), so that after
+    /// the rename the tree and all its objects are on disk (unless the store
+    /// does not sync, see [`Store::sync`]). If `dest` exists, the result is
     /// [`Error::Exists`] and the staging directory is deleted. `dest` must be
     /// on the same file system as the store.
     pub fn publish(&self, staging: Staging, dest: &Path) -> Result<(), Error> {
@@ -462,16 +487,17 @@ impl Store {
         dest: &Path,
         tree: Option<&Tree>,
     ) -> Result<(), Error> {
-        self.flush()?;
         let path = staging.path().to_path_buf();
-        sync_tree(&path)?;
+        if self.sync {
+            self.sync_names(&path)?;
+        }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
         }
         let lock = match tree {
             Some(tree) => {
                 let lock = self.keep_lock()?;
-                if self.renew(tree, &path)? {
+                if self.renew(tree, &path)? && self.sync {
                     self.flush()?;
                 }
                 lock
@@ -486,7 +512,7 @@ impl Store {
         match renamed {
             Ok(()) => {
                 staging.keep();
-                if let Some(parent) = dest.parent() {
+                if let Some(parent) = dest.parent().filter(|_| self.sync) {
                     zan_fs::sync_dir(parent)?;
                 }
                 Ok(())
@@ -494,6 +520,50 @@ impl Store {
             Err(_) if fs::symlink_metadata(dest).is_ok() => Err(Error::Exists(dest.to_path_buf())),
             Err(e) => Err(Error::io("rename", path)(e)),
         }
+    }
+
+    /// Make the new names durable before the rename of `staging`: the names
+    /// of the new objects, and the files and directories of `staging`.
+    ///
+    /// On Linux 5.8 and later, zan runs one `syncfs` for each file system
+    /// (usually one), in place of one `fsync` for each directory. A
+    /// toolchain has about 900 directories, and their `fsync` calls take
+    /// seconds on a slow or busy disk. On other systems, on older kernels
+    /// (where `syncfs` does not report a failed write-back) and when a
+    /// `syncfs` fails, zan syncs each directory.
+    ///
+    /// The order of an install, and why a crash at each step is safe:
+    ///
+    /// 1. zan extracts the files into `staging`. Nothing in `objects-v1`,
+    ///    `trees-v1` or `toolchains-v1` has a new name yet.
+    /// 2. [`Store::adopt`] syncs the data of the files (one `syncfs` on
+    ///    Linux) and only then links each file into `objects-v1`. So each
+    ///    name in `objects-v1` points to data that is on the disk. After a
+    ///    crash a new name can be missing, but it is never there with
+    ///    damaged data.
+    /// 3. [`Store::put_tree`] writes the tree with its own syncs. A tree
+    ///    whose objects lost their names after a crash is not damaged: a
+    ///    later install puts the objects back.
+    /// 4. This function makes the names of step 2 and the directories of
+    ///    `staging` durable. With `syncfs` it also writes the data of the
+    ///    files that came after step 2, such as the receipt.
+    /// 5. The rename makes `staging` appear at its destination, and zan
+    ///    syncs the parent. After a crash before this sync, the destination
+    ///    is missing or complete.
+    fn sync_names(&self, staging: &Path) -> Result<(), Error> {
+        let dirs = std::mem::take(
+            &mut *self
+                .dirty
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if sync_file_systems(staging, &dirs) {
+            return Ok(());
+        }
+        for dir in &dirs {
+            zan_fs::sync_dir(dir)?;
+        }
+        sync_tree(staging)
     }
 
     /// Make `tree` and each of its objects young, and put back the tree or
@@ -695,6 +765,38 @@ pub(crate) fn remove_file(path: &Path) -> Result<(), Error> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io("remove", path)(e)),
+    }
+}
+
+/// Run `syncfs` one time for each file system of `staging` and `dirs`. The
+/// result is `false` if zan must sync each directory instead: on systems
+/// other than Linux, on Linux before 5.8, and when a `syncfs` fails.
+fn sync_file_systems(staging: &Path, dirs: &BTreeSet<PathBuf>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !zan_fs::syncfs_reports_errors() {
+            return false;
+        }
+        let mut done: Vec<u64> = Vec::new();
+        for dir in std::iter::once(staging).chain(dirs.iter().map(PathBuf::as_path)) {
+            let Ok(meta) = fs::metadata(dir) else {
+                return false;
+            };
+            if done.contains(&meta.dev()) {
+                continue;
+            }
+            if !matches!(zan_fs::sync_filesystem(dir), Ok(true)) {
+                return false;
+            }
+            done.push(meta.dev());
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (staging, dirs);
+        false
     }
 }
 

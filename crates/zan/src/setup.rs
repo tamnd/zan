@@ -53,7 +53,7 @@
 //! The records are in `.lake/zan/setup-file-v2` in the workspace, one file
 //! for each request.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
@@ -646,20 +646,45 @@ fn entries(
     cache: Option<&Path>,
     ended: SystemTime,
 ) -> Option<Vec<Entry<PathBuf>>> {
+    // zan compares the bytes of the paths here, not their components,
+    // because there are many files. A path that has the same file in
+    // another spelling only becomes one more entry.
+    let grouping = Grouping::new(builds, cache);
     let mut units = Vec::new();
-    let mut dirs: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
-    let mut seen = BTreeSet::new();
+    let mut dirs: Vec<(&Path, Vec<&Path>)> = Vec::new();
+    let mut index: HashMap<&[u8], Option<usize>> = HashMap::new();
+    // The files of one module come together, so most files have the
+    // directory of the file before them.
+    let mut previous: Option<(&[u8], Option<usize>)> = None;
+    let mut seen = HashSet::new();
     for file in files {
-        if !seen.insert(file) {
+        let bytes = file.as_os_str().as_bytes();
+        if !seen.insert(bytes) {
             continue;
         }
-        match file.parent() {
-            Some(dir) if may_group(file, builds, cache) => {
-                dirs.entry(dir).or_default().push(file);
-            }
-            _ => units.push((file.as_path(), Vec::new())),
+        let group = split(bytes)
+            .filter(|&(_, name)| Grouping::may_group_name(name))
+            .and_then(|(dir, _)| match previous {
+                Some((previous_dir, group)) if previous_dir == dir => group,
+                _ => {
+                    let group = *index.entry(dir).or_insert_with(|| {
+                        grouping.may_group_dir(dir).then(|| {
+                            dirs.push((Path::new(OsStr::from_bytes(dir)), Vec::new()));
+                            dirs.len() - 1
+                        })
+                    });
+                    previous = Some((dir, group));
+                    group
+                }
+            });
+        match group {
+            Some(at) => dirs[at].1.push(file),
+            None => units.push((file.as_path(), Vec::new())),
         }
     }
+    // The directories in the order of their paths, so that the record does
+    // not depend on the order of the answer.
+    dirs.sort_by_key(|(dir, _)| *dir);
     units.extend(dirs);
     let run = |units: &[(&Path, Vec<&Path>)]| {
         let mut list = Vec::new();
@@ -765,16 +790,103 @@ fn unit_entries(
     }
 }
 
-/// `true` if zan can stat the directory of `file` in place of `file`, when
-/// `file` is a plain file (see [`is_plain`]): an artifact below a build
-/// directory in `builds` and not in the artifact cache `cache`.
-fn may_group(file: &Path, builds: &[PathBuf], cache: Option<&Path>) -> bool {
-    !is_source(file)
-        && file
-            .extension()
-            .is_some_and(|extension| extension != "trace")
-        && builds.iter().any(|build| file.starts_with(build))
-        && !cache.is_some_and(|cache| file.starts_with(cache))
+/// The files that zan can stat by their directory, when they are plain
+/// files (see [`is_plain`]): artifacts below a build directory and not in
+/// the artifact cache of Lake. zan tests the bytes of the paths.
+struct Grouping {
+    /// Each build directory, with one `/` at the end.
+    builds: Vec<Vec<u8>>,
+    /// The artifact cache, with one `/` at the end.
+    cache: Option<Vec<u8>>,
+    /// `false` when zan cannot test a path for the cache by its bytes.
+    on: bool,
+}
+
+impl Grouping {
+    /// The grouping for the build directories `builds` and the artifact
+    /// cache `cache` of Lake.
+    fn new(builds: &[PathBuf], cache: Option<&Path>) -> Self {
+        let builds = builds.iter().filter_map(|build| prefix(build)).collect();
+        match cache.map(prefix) {
+            None => Self {
+                builds,
+                cache: None,
+                on: true,
+            },
+            Some(cache) => Self {
+                builds,
+                on: cache.is_some(),
+                cache,
+            },
+        }
+    }
+
+    /// `true` if zan can stat the file `name` by its directory: an
+    /// artifact that is not a source or a trace.
+    fn may_group_name(name: &[u8]) -> bool {
+        let extension = match name.iter().rposition(|&byte| byte == b'.') {
+            Some(0) | None => return false,
+            Some(dot) => &name[dot + 1..],
+        };
+        extension != b"lean" && extension != b"trace"
+    }
+
+    /// `true` if zan can stat the files in the directory `dir` by `dir`:
+    /// `dir` is below a build directory and not in the artifact cache.
+    fn may_group_dir(&self, dir: &[u8]) -> bool {
+        let below = |prefix: &[u8]| {
+            dir.len() + 1 >= prefix.len()
+                && dir.starts_with(&prefix[..prefix.len() - 1])
+                && (dir.len() + 1 == prefix.len() || dir[prefix.len() - 1] == b'/')
+        };
+        self.on
+            && self.builds.iter().any(|build| below(build))
+            && !self.cache.as_deref().is_some_and(below)
+    }
+
+    /// `true` if zan can stat `file` by its directory, when `file` is a
+    /// plain file.
+    #[cfg(test)]
+    fn may_group(&self, file: &Path) -> bool {
+        split(file.as_os_str().as_bytes())
+            .is_some_and(|(dir, name)| Self::may_group_name(name) && self.may_group_dir(dir))
+    }
+}
+
+/// The bytes of the absolute path `dir` with one `/` at the end, so that a
+/// byte prefix tests if a path is below `dir`. `.` parts and repeated `/`
+/// are removed. `None` for a path with a `..` part or that is not absolute.
+fn prefix(dir: &Path) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for part in dir.components() {
+        match part {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => {
+                bytes.push(b'/');
+                bytes.extend_from_slice(name.as_bytes());
+            }
+            _ => return None,
+        }
+    }
+    (dir.has_root() && !bytes.is_empty()).then(|| {
+        bytes.push(b'/');
+        bytes
+    })
+}
+
+/// The directory and the name of the absolute path `file`, from its bytes.
+/// `None` for a path with an empty, `.` or `..` part, so that the bytes of
+/// the directory are the only spelling of it.
+fn split(file: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = file.strip_prefix(b"/")?;
+    if rest
+        .split(|&byte| byte == b'/')
+        .any(|part| part.is_empty() || part == b"." || part == b"..")
+    {
+        return None;
+    }
+    let at = file.iter().rposition(|&byte| byte == b'/')?;
+    (at > 0).then(|| (&file[..at], &file[at + 1..]))
 }
 
 /// `true` for the metadata `meta` of a plain file with one link: not a
@@ -1311,8 +1423,78 @@ mod tests {
 
     /// `true` if a record groups `file` by its directory.
     fn is_grouped(file: &Path, builds: &[PathBuf], cache: Option<&Path>) -> bool {
-        may_group(file, builds, cache)
+        Grouping::new(builds, cache).may_group(file)
             && fs::symlink_metadata(file).is_ok_and(|meta| is_plain(&meta))
+    }
+
+    #[test]
+    fn grouping_tests_the_bytes_of_the_paths() {
+        let grouping = Grouping::new(&[PathBuf::from("/p/.lake/build")], None);
+        let group = |file: &str| grouping.may_group(Path::new(file));
+        assert!(group("/p/.lake/build/lib/lean/A.olean"));
+        assert!(group("/p/.lake/build/A.olean.server"));
+        assert!(!group("/p/.lake/build/lib/lean/A.trace"));
+        assert!(!group("/p/.lake/build/lib/lean/A.lean"));
+        assert!(!group("/p/.lake/build/lib/lean/.olean"));
+        assert!(!group("/p/.lake/build/lib/lean/olean"));
+        assert!(!group("/p/.lake/build2/lib/A.olean"));
+        assert!(!group("/p/.lake/A.olean"));
+        // Another spelling of a directory: the file gets its own stat.
+        assert!(!group("/p/.lake/build//lib/A.olean"));
+        assert!(!group("/p/.lake/build/./lib/A.olean"));
+        assert!(!group("/p/.lake/build/lib/../lib/A.olean"));
+        assert!(!group("p/.lake/build/lib/A.olean"));
+
+        // The build directory and the cache in another spelling.
+        let grouping = Grouping::new(
+            &[PathBuf::from("/p//.lake/./build/")],
+            Some(Path::new("/p/.lake/build/cache/")),
+        );
+        assert!(grouping.may_group(Path::new("/p/.lake/build/lib/A.olean")));
+        assert!(!grouping.may_group(Path::new("/p/.lake/build/cache/A.olean")));
+        assert!(!grouping.may_group(Path::new("/p/.lake/build/cache/x/A.olean")));
+        assert!(grouping.may_group(Path::new("/p/.lake/build/cache2/A.olean")));
+        // A cache with `..` cannot be tested by bytes, so zan groups no
+        // file.
+        let grouping = Grouping::new(
+            &[PathBuf::from("/p/.lake/build")],
+            Some(Path::new("/p/x/../.lake/build/cache")),
+        );
+        assert!(!grouping.may_group(Path::new("/p/.lake/build/lib/A.olean")));
+    }
+
+    #[test]
+    fn files_of_one_directory_in_two_places_make_one_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let builds = [root.join(".lake/build")];
+        let [a, b] = ["B", "A"].map(|name| builds[0].join("lib/lean").join(name));
+        let mut files = Vec::new();
+        for n in 0..2 {
+            for dir in [&a, &b] {
+                fs::create_dir_all(dir).unwrap();
+                let olean = dir.join(format!("M{n}.olean"));
+                fs::write(&olean, "x").unwrap();
+                files.push(olean);
+            }
+        }
+        files.push(files[0].clone());
+        backdate(&a);
+        backdate(&b);
+        let entries = entries(&files, &builds, None, SystemTime::now()).unwrap();
+        let got: Vec<(u8, PathBuf)> = entries
+            .iter()
+            .map(|entry| (entry.kind, entry.path.clone()))
+            .collect();
+        let want = vec![
+            (kind::DIR, b.clone()),
+            (kind::ARTIFACT, b.join("M0.olean")),
+            (kind::ARTIFACT, b.join("M1.olean")),
+            (kind::DIR, a.clone()),
+            (kind::ARTIFACT, a.join("M0.olean")),
+            (kind::ARTIFACT, a.join("M1.olean")),
+        ];
+        assert_eq!(got, want);
     }
 
     #[test]
