@@ -1906,6 +1906,7 @@ dependencies = [
 name = "zan-dev"
 version = "0.0.5"
 dependencies = [
+ "blake3",
  "libc",
  "serde_json",
  "tempfile",
