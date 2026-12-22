@@ -141,6 +141,10 @@ jobs:
             end=$(date +%s.%N)
             wall=$(echo "$end - $start" | bc)
             files=$(find "$dir/p/.lake/packages/mathlib/.lake/build" -type f 2>/dev/null | wc -l)
+            if [ "$MODE" = warm ] && [ "$run" = 1 ]; then
+              (cd "$dir/p/.lake/packages/mathlib" && find .lake/build -type f | sort > "$RUNNER_TEMP/list-$side"
+                grep -r --include='*.hash' . .lake/build | sort > "$RUNNER_TEMP/hashes-$side")
+            fi
             read -r user sys < "$dir/cpu" || true
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$side" "$run" "$status" "$wall" "$user" "$sys" "$load" "$files" >> "$results"
             echo "::group::$side run $run: exit $status, $wall s"
@@ -172,4 +176,21 @@ jobs:
               echo "- $side: median wall $median s over $(awk -F'\t' -v s="$side" '$1 == s' "$results" | wc -l) runs, $(nproc) cores"
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -f "$RUNNER_TEMP/list-after" ]; then
+            echo "## Files that only before has"
+            comm -23 "$RUNNER_TEMP/list-before" "$RUNNER_TEMP/list-after" | tee "$RUNNER_TEMP/only"
+            echo "## Files that only after has"
+            comm -13 "$RUNNER_TEMP/list-before" "$RUNNER_TEMP/list-after"
+            m=$dir/p/.lake/packages/mathlib
+            while read -r f; do
+              echo "### $f"
+              grep -F "$f:" "$RUNNER_TEMP/hashes-before" || true
+              data=${f%.hash}
+              ls -l "$m/$data" || true
+              echo "CR bytes: $(tr -cd '\r' < "$m/$data" | wc -c)"
+              echo "NUL bytes: $(tr -cd '\000' < "$m/$data" | wc -c)"
+              mod=${data#.lake/build/ir/}; mod=${mod#.lake/build/lib/lean/}; mod=${mod%%.*}
+              echo "trace: $(cat "$m/.lake/build/lib/lean/$mod.trace" | head -c 3000)"
+            done < "$RUNNER_TEMP/only"
+          fi
           ! awk -F'\t' '$3 != 0' "$results" | grep -q .
