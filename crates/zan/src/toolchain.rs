@@ -26,6 +26,7 @@ const AVAILABLE: [(&str, &str, Channel); 3] = [
 ];
 
 /// The directories and the working directory of a command.
+#[derive(Debug)]
 pub(crate) struct Context {
     pub(crate) dirs: Dirs,
     pub(crate) cwd: PathBuf,

@@ -67,7 +67,12 @@ impl Source for Table {
         })
     }
 
-    fn requires(&mut self, _at: &Location, _lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
+    fn requires(
+        &mut self,
+        _name: &Name,
+        _at: &Location,
+        _lang: ConfigLang,
+    ) -> Result<Vec<Require>, SourceError> {
         Ok(Vec::new())
     }
 
@@ -448,8 +453,13 @@ impl Source for WithManifest<'_> {
         self.table.exists(at)
     }
 
-    fn requires(&mut self, at: &Location, lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
-        self.table.requires(at, lang)
+    fn requires(
+        &mut self,
+        name: &Name,
+        at: &Location,
+        lang: ConfigLang,
+    ) -> Result<Vec<Require>, SourceError> {
+        self.table.requires(name, at, lang)
     }
 
     fn reservoir_package(

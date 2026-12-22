@@ -6,12 +6,24 @@
 //! the base directory is a symbolic link, and the canonical parent of the
 //! target is inside the canonical base directory.
 //!
+//! When a clone must move to another commit, zan makes a new checkout
+//! from the Git store and moves the `.lake` of the old clone into it, so
+//! the build files stay, as in Lake.
+//!
 //! zan never removes work of the user. Before it replaces a clone, it
-//! checks for changes in the files and for commits that no remote, tag,
-//! old manifest or Git store has. A clone with such work goes to
-//! `.lake/zan/kept`. A kill in the middle can leave a clone aside as
-//! `.zan-aside-*` in the packages directory: [`tidy`] puts it back or
-//! keeps it at the start of the next run.
+//! checks for changes that git does not ignore, and for commits at
+//! `HEAD`, on a branch or in the stash that no remote branch of the clone,
+//! old manifest or Git store has. A tag does not count, because the user
+//! can tag a commit of their own. A clone with such work goes to
+//! `.lake/zan/kept` with Z0311, and so does a clone that git cannot read.
+//! The files that git ignores (other than `.lake`) of a removed clone go
+//! away with no warning.
+//!
+//! A kill in the middle can leave a clone aside as `.zan-aside-*`. The
+//! aside is always at the top of the packages directory, also for a
+//! package name with `/`, and its name has the path of the clone with
+//! escapes. [`tidy`] puts it back or keeps it at the start of the next
+//! run.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -203,10 +215,15 @@ impl<'s, 'a> Runner<'s, 'a> {
                 .unwrap_or(true),
             None => true,
         };
-        let name = target
-            .file_name()
-            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let aside = target.with_file_name(format!("{ASIDE}{}-{name}", unique()));
+        // The aside is at the top of the packages directory, also for a
+        // name with `/`, so `tidy` finds it after a kill.
+        let rest = under(dir, self.packages_dir).ok_or_else(|| Error::Unsafe {
+            path: PathBuf::from(dir),
+            reason: "it is not inside its directory".to_owned(),
+        })?;
+        let name = encode_name(&rest);
+        let base_dir = native(self.ws, &normalize(self.packages_dir));
+        let aside = base_dir.join(format!("{ASIDE}{}-{name}", unique()));
         fs::rename(target, &aside).map_err(io_error("rename", target))?;
         if let Err(e) = self.fresh(rev, target, remote) {
             let _ = fs::rename(&aside, target);
@@ -450,26 +467,87 @@ pub(crate) fn tidy(ws: &Path, packages_dir: &str) -> Result<Vec<Diagnostic>, Err
         let Some(rest) = file_name.strip_prefix(ASIDE) else {
             continue;
         };
-        // The rest is `PID-NANOS-COUNT-NAME`.
-        let name = rest
-            .splitn(4, '-')
-            .nth(3)
-            .filter(|n| !n.is_empty() && !n.starts_with('.'));
-        if let Some(name) = name {
-            let target = dir.join(name);
+        // The rest is `PID-NANOS-COUNT-NAME`, and the name has escapes.
+        let encoded = rest.splitn(4, '-').nth(3).unwrap_or_default();
+        let place = decode_name(encoded).filter(|rel| put_back_to(&dir, rel));
+        if let Some(rel) = &place {
+            let target = native(&dir, rel);
             if fs::symlink_metadata(&target).is_err() {
                 fs::rename(&path, &target).map_err(io_error("rename", &path))?;
                 continue;
             }
         }
-        let name = name.unwrap_or("package");
-        let kept = keep(ws, name, &path);
+        let shown = place.unwrap_or_else(|| "package".to_owned());
+        let flat = if encoded.is_empty() {
+            "package"
+        } else {
+            encoded
+        };
+        let kept = keep(ws, flat, &path);
         warnings.push(kept_warning(
-            &format!("an earlier `zan update` stopped and left the old clone of `{name}` aside"),
+            &format!("an earlier `zan update` stopped and left the old clone of `{shown}` aside"),
             &kept,
         ));
     }
     Ok(warnings)
+}
+
+/// The path `rel` of a clone under the packages directory as one name:
+/// `%` becomes `%25`, `/` becomes `%2F` and `\\` becomes `%5C`.
+fn encode_name(rel: &str) -> String {
+    let mut name = String::with_capacity(rel.len());
+    for c in rel.chars() {
+        match c {
+            '%' => name.push_str("%25"),
+            '/' => name.push_str("%2F"),
+            '\\' => name.push_str("%5C"),
+            c => name.push(c),
+        }
+    }
+    name
+}
+
+/// The path of [`encode_name`] back. `None` if the name is not one that
+/// zan makes.
+fn decode_name(name: &str) -> Option<String> {
+    let mut rel = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find('%') {
+        rel.push_str(&rest[..at]);
+        let (c, after) = match rest.get(at..at + 3)? {
+            "%25" => ('%', at + 3),
+            "%2F" => ('/', at + 3),
+            "%5C" => ('\\', at + 3),
+            _ => return None,
+        };
+        rel.push(c);
+        rest = &rest[after..];
+    }
+    rel.push_str(rest);
+    Some(rel)
+}
+
+/// Whether zan can put a clone back at `rel` in the packages directory
+/// `dir`: each part is a normal name, and each parent exists and is a
+/// directory, not a symbolic link.
+fn put_back_to(dir: &Path, rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\\'))
+        || parts[0].starts_with('.')
+    {
+        return false;
+    }
+    let mut path = dir.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Move a directory with work of the user to `.lake/zan/kept`. If zan
@@ -570,6 +648,50 @@ fn unique() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_asides_go_back_to_paths() {
+        for rel in ["a", "a/b", "50%/x", r"a\b", "%2F"] {
+            assert_eq!(decode_name(&encode_name(rel)).as_deref(), Some(rel));
+        }
+        assert_eq!(encode_name("a/b%"), "a%2Fb%25");
+        assert_eq!(decode_name("a%2"), None);
+        assert_eq!(decode_name("a%41"), None);
+    }
+
+    #[test]
+    fn tidy_puts_back_a_clone_with_a_slash_in_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let packages = ws.join(".lake/packages");
+        fs::create_dir_all(packages.join("a")).unwrap();
+        // The new clone of `a/b` was not made yet.
+        let aside = packages.join(".zan-aside-1-2-3-a%2Fb");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(aside.join("mine.txt"), "mine").unwrap();
+        assert_eq!(tidy(ws, ".lake/packages").unwrap().len(), 0);
+        assert!(packages.join("a/b/mine.txt").is_file());
+        assert!(!aside.exists());
+
+        // The new clone is there: the old one is kept with a flat name.
+        fs::create_dir_all(&aside).unwrap();
+        let warnings = tidy(ws, ".lake/packages").unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message().contains("`a/b`"), "{warnings:?}");
+        let kept: Vec<String> = fs::read_dir(ws.join(".lake/zan/kept"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].starts_with("a%2Fb-"), "{kept:?}");
+
+        // A name that leaves the packages directory is never put back.
+        let evil = packages.join(".zan-aside-1-2-3-..%2Fx");
+        fs::create_dir_all(&evil).unwrap();
+        assert_eq!(tidy(ws, ".lake/packages").unwrap().len(), 1);
+        assert!(!ws.join(".lake/x").exists());
+        assert!(!evil.exists());
+    }
 
     #[test]
     fn under_gives_the_part_inside() {

@@ -419,7 +419,7 @@ mod tests {
         let dir = root.join(name);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.37.1\n").unwrap();
-        fs::canonicalize(dir).unwrap()
+        simplify(fs::canonicalize(dir).unwrap())
     }
 
     fn at(days: u64) -> SystemTime {

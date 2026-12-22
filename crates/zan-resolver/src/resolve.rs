@@ -779,7 +779,7 @@ impl Resolver<'_> {
         let location = self.locate(&normalize(&file));
         let requires = self
             .source
-            .requires(&location, lang)
+            .requires(&dep.entry.name, &location, lang)
             .map_err(|cause| Error::Config { name, file, cause })?;
         self.packages.push(Package {
             name: dep.entry.name.clone(),

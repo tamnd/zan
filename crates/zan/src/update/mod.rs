@@ -13,11 +13,42 @@
 //! again with the new toolchain. zan does the same rounds in one process:
 //! it keeps the new toolchain in memory until the last round is done.
 //!
+//! Git questions go to the Git store of zan. `lakefile.toml` is read with
+//! `zan-lakefile`, and `lakefile.lean` with the probe. zan shows the
+//! warnings about the lakefile of the root only, because the user cannot
+//! change the lakefile of a dependency.
+//!
+//! The rules come from the toolchain of the workspace. For a release
+//! after the newest that zan knows, zan uses the newest rules with a
+//! warning. For any other toolchain that zan does not know, such as a pull
+//! request toolchain, zan runs the real `lake update` of the toolchain.
+//! If a later round gets such a toolchain, zan runs the real Lake from the
+//! first toolchain, because it has written no file yet.
+//!
 //! zan holds the lock of the workspace, [`lock_workspace`], for the whole
-//! run. zan does not run the `post_update` hooks of packages yet. It says
-//! so after an update that changed the manifest.
+//! run. `--dry-run` does not take it. A second zan waits up to
+//! `ZAN_LOCK_TIMEOUT`, then fails with Z0507. zan also compares the
+//! manifest and `lean-toolchain` with the bytes that it read at the start:
+//! if one changed while zan ran, zan does not write them (Z0903), but
+//! `.lake/packages` can already have the new revisions.
+//!
+//! After an update that changed the manifest, [`hooks`] runs the
+//! `post_update` hooks of the packages through Lake. `zan add` and
+//! `zan remove` run them in the same way.
+//!
+//! The known gaps:
+//!
+//! - Lake before v4.35 can write a short hash. zan writes the full hash.
+//! - The `lakefile.lean` of a Git dependency is read alone, so a lakefile
+//!   that imports files of its own package does not load.
+//! - zan does not print the Git messages of Lake, such as `cloning`.
+//! - A directory in `.lake/packages` that is not a clone goes to
+//!   `.lake/zan/kept`. Lake runs `git init` in it.
+//! - The files that git ignores in a replaced clone (other than `.lake`)
+//!   are not kept.
 
 mod commit;
+pub(crate) mod hooks;
 mod source;
 mod steps;
 
@@ -248,18 +279,25 @@ impl Rules {
 
 /// `zan update`.
 pub(crate) fn run(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
-    match update(args, global, out) {
+    exit(update(args, global, out), out)
+}
+
+/// The exit code of `zan update`, `zan add` or `zan remove`.
+pub(crate) fn exit(result: Result<Ended, Diagnostic>, out: &Output) -> ExitCode {
+    match result {
         Ok(Ended::Done) => out.finish(Ok(())),
         Ok(Ended::Lake(status)) => crate::proxy::exit(status),
         Err(diagnostic) => out.finish(Err(diagnostic)),
     }
 }
 
-/// How `zan update` ended.
-enum Ended {
-    /// zan made the update.
+/// How `zan update`, `zan add` or `zan remove` ended.
+#[derive(Debug)]
+pub(crate) enum Ended {
+    /// zan made the change.
     Done,
-    /// The real `lake update` ran and gave this status.
+    /// The real `lake update` ran and gave this status: in place of zan,
+    /// or for the `post_update` hooks.
     Lake(std::process::ExitStatus),
 }
 
@@ -271,6 +309,7 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
         to_update: args.packages.iter().map(|p| lake_name(p)).collect(),
         update_toolchain: !args.no_toolchain_update,
         dry_run: args.dry_run,
+        no_hooks: args.no_hooks,
     };
     with_session(global, |session| {
         let ws = session.ws().to_owned();
@@ -282,10 +321,13 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
             recover(&ws, out)?;
             Some(lock)
         };
-        let mut last =
-            |last: &Last<'_>, git: &mut LazyGit<'_>| finish(last, git, args.dry_run, out);
+        let mut hooks = Ended::Done;
+        let mut last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
+            hooks = finish(last, git, &job, global, out)?;
+            Ok(())
+        };
         match session.rounds(&job, None, &mut last, out)? {
-            Rounds::Done => Ok(Ended::Done),
+            Rounds::Done => Ok(hooks),
             Rounds::Unknown { toolchain } => delegate(&ws, &toolchain, args, global, out),
         }
     })
@@ -358,6 +400,8 @@ pub(crate) struct Job {
     pub(crate) update_toolchain: bool,
     /// Show the steps, and change nothing.
     pub(crate) dry_run: bool,
+    /// Do not run the `post_update` hooks.
+    pub(crate) no_hooks: bool,
 }
 
 /// The result of the last round, for the code that writes it.
@@ -369,8 +413,15 @@ pub(crate) struct Last<'a> {
     pub(crate) resolution: &'a zan_resolver::Resolution,
     /// The new `lean-toolchain`, if a round changed it.
     pub(crate) toolchain_file: Option<&'a str>,
-    /// The packages with `post_update` hooks.
-    pub(crate) hooks: &'a BTreeSet<String>,
+    /// The toolchain of the last round.
+    pub(crate) toolchain: &'a str,
+    /// The toolchain of the last round, to find its directory.
+    pub(crate) active: &'a Active,
+    /// The directories of zan.
+    pub(crate) cx: &'a Context,
+    /// The number of `post_update` hooks of each package with hooks, or
+    /// `None` if zan could not count them.
+    pub(crate) hooks: &'a BTreeMap<String, Option<u64>>,
 }
 
 impl<'a> Last<'a> {
@@ -516,6 +567,9 @@ impl Session<'_> {
                         disk: &disk,
                         resolution: &resolution,
                         toolchain_file: toolchain_file.as_deref(),
+                        toolchain: &active.name.to_string(),
+                        active: &active,
+                        cx: self.cx,
                         hooks: &round.hooks,
                     };
                     finish(&last, &mut self.git)?;
@@ -577,7 +631,7 @@ impl Session<'_> {
             Some(root) => root(&name)?,
             None => read_root(&ws, self.found, &name, &mut prober, first, out)?,
         };
-        let root_hooks = config.post_update_hooks > 0;
+        let root_hooks = config.post_update_hooks;
         let root = root_of(config, self.found);
         if first {
             *start = Some(start_of(&ws, &root, wanted.job.dry_run, out)?);
@@ -604,8 +658,8 @@ impl Session<'_> {
         );
         let result = zan_resolver::resolve(&input, wanted.epoch, &mut source, &mut events);
         let mut hooks = source.hooks;
-        if root_hooks {
-            hooks.insert(input.root.name.to_string_unescaped());
+        if root_hooks != Some(0) {
+            hooks.insert(input.root.name.to_string_unescaped(), root_hooks);
         }
         for event in &events {
             show_event(event, out);
@@ -661,8 +715,9 @@ struct Round {
     input: Input,
     /// The URLs that the user wrote.
     user_urls: BTreeSet<String>,
-    /// The packages with `post_update` hooks.
-    hooks: BTreeSet<String>,
+    /// The number of `post_update` hooks of each package with hooks, or
+    /// `None` if zan could not count them.
+    hooks: BTreeMap<String, Option<u64>>,
     /// The result of the resolver.
     outcome: Outcome,
 }
@@ -774,68 +829,29 @@ pub(crate) struct Disk<'a> {
 }
 
 /// The last round of `zan update`: run the steps, then write the manifest
-/// and `lean-toolchain` together. A dry run only shows them.
+/// and `lean-toolchain` together, then run the `post_update` hooks. A dry
+/// run only shows them.
 fn finish(
     last: &Last<'_>,
     git: &mut LazyGit<'_>,
-    dry_run: bool,
+    job: &Job,
+    global: &GlobalArgs,
     out: &Output,
-) -> Result<(), Diagnostic> {
+) -> Result<Ended, Diagnostic> {
     let new = last.files(&[]);
-    if dry_run {
+    if job.dry_run {
         show_plan(&last.resolution.steps, out);
         for file in &new {
             out.summary(&format!("would write {}", file.rel));
         }
-        return Ok(());
+        hooks::show_plan(last, job, out);
+        return Ok(Ended::Done);
     }
+    hooks::check(last, job, global)?;
     run_steps(last.disk, git, &last.resolution.steps, out)?;
     let written = commit::write_files(last.disk.ws, &new)?;
     show_written(&written, out);
-    show_hooks(last, &written, out);
-    Ok(())
-}
-
-/// Say which `post_update` hooks zan did not run, if zan wrote the
-/// manifest.
-pub(crate) fn show_hooks(last: &Last<'_>, written: &[String], out: &Output) {
-    let disk = last.disk;
-    if !written.contains(&disk.start.manifest.rel) {
-        return;
-    }
-    let in_manifest: BTreeSet<String> = last
-        .resolution
-        .manifest
-        .packages
-        .iter()
-        .map(|p| p.name.to_string_unescaped())
-        .chain([disk.root.name.to_string_unescaped()])
-        .collect();
-    let names: Vec<&str> = last
-        .hooks
-        .intersection(&in_manifest)
-        .map(String::as_str)
-        .collect();
-    if let Some(line) = hooks_line(&names) {
-        out.warn(&line);
-    }
-}
-
-/// The line about the `post_update` hooks that zan did not run, for the
-/// packages `names`. `None` if there are none.
-fn hooks_line(names: &[&str]) -> Option<String> {
-    if names.is_empty() {
-        return None;
-    }
-    let list: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
-    let mut line = format!(
-        "zan did not run the `post_update` hooks of {}; `lake update` runs them",
-        list.join(", ")
-    );
-    if names.contains(&"mathlib") {
-        line.push_str("; the hook of `mathlib` only gets the build cache, so run `zan cache get`");
-    }
-    Some(line)
+    hooks::run(last, job, &written, global, out)
 }
 
 /// The commit of each Git package in the old manifest, by the directory of
@@ -1092,15 +1108,6 @@ fn show_written(written: &[String], out: &Output) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_hooks_line_names_the_packages() {
-        assert_eq!(hooks_line(&[]), None);
-        let line = hooks_line(&["app", "mathlib"]).unwrap();
-        assert!(line.contains("`app`, `mathlib`"), "{line}");
-        assert!(line.contains("zan cache get"), "{line}");
-        assert!(!hooks_line(&["app"]).unwrap().contains("zan cache get"));
-    }
 
     #[test]
     fn known_revs_come_from_the_old_manifest() {

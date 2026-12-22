@@ -602,8 +602,9 @@ fn lake_sandbox_stops_the_lakefile_of_a_dependency() {
     let out = home.zan_with(&ws, &["update", "--lake-compat"], &[("LAKE_SANDBOX", "1")]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let stderr = text(&out.stderr);
+    // zan first says how it reads the manifest and the toolchain.
     assert_eq!(
-        stderr.lines().next(),
+        stderr.lines().find(|l| l.starts_with("error")),
         Some(
             "error[Z0318]: .lake/packages/dep/lakefile.lean: LAKE_SANDBOX is set, and zan has \
              no sandbox for the code of this lakefile"

@@ -173,7 +173,12 @@ impl Source for Recorded<'_> {
         })
     }
 
-    fn requires(&mut self, at: &Location, lang: ConfigLang) -> Result<Vec<Require>, SourceError> {
+    fn requires(
+        &mut self,
+        _name: &Name,
+        at: &Location,
+        lang: ConfigLang,
+    ) -> Result<Vec<Require>, SourceError> {
         if lang == ConfigLang::Lean {
             return Err(source_error("the test reads only `lakefile.toml`"));
         }
