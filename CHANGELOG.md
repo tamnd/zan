@@ -6,6 +6,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Changed
 
+- An answer of `lake setup-file` from the record needs fewer file stats. zan still stats each source and each `.trace` file. For the other artifacts in the build directory of a package (`.lake/build`), zan first stats their directory, and stats the artifacts only when the directory changed. When Lake built another module in the same directory and the artifacts of the answer are the same, zan still gives the recorded answer, and keeps the new stat of the directory. zan stats each artifact on its own when it is in the artifact cache of Lake, when it is a symbolic link or has more than one link, and when its directory changed in the 2 seconds before the record. An artifact that a program changes in place, with no change to its directory, its trace or its source, is not seen. Lake does not see it either and gives the same answer. The records are now in `.lake/zan/setup-file-v2`, in a binary form. zan does not read the records of 0.0.5 and older, and a damaged record only makes zan run Lake.
 - zan now has one license, the Apache License 2.0. Before, you could choose between it and the MIT license. The releases up to 0.0.5 keep both.
 
 ### For zan developers

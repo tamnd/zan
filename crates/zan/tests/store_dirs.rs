@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// Versioned directories that zan keeps outside the store.
 const OUTSIDE: [&str; 1] = [
     // In `.lake/zan` of a project.
-    "setup-file-v1",
+    "setup-file-v2",
 ];
 
 /// Whether `text` is a versioned directory name, such as `trees-v1`.
