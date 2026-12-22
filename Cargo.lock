@@ -2027,6 +2027,7 @@ dependencies = [
  "toml_edit",
  "zan-errors",
  "zan-fs",
+ "zan-lakefile",
 ]
 
 [[package]]
