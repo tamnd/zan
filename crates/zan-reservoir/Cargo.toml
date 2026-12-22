@@ -1,0 +1,26 @@
+[package]
+name = "zan-reservoir"
+description = "Look up Lean packages in the Reservoir index, as Lake does, with a cache in zan's store."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../INTERNAL.md"
+exclude = ["tests/**"]
+
+[dependencies]
+blake3.workspace = true
+zan-errors.workspace = true
+zan-fs.workspace = true
+zan-http.workspace = true
+zan-manifest.workspace = true
+zan-store.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

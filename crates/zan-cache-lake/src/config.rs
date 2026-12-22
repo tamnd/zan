@@ -44,9 +44,7 @@ pub const ENDPOINT_DEPRECATION: &str =
 /// The settings that Lake reads from the environment for the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LakeEnv {
-    /// The Reservoir API: `RESERVOIR_API_URL`, else
-    /// `RESERVOIR_API_BASE_URL` with `/v1`, else
-    /// [`crate::DEFAULT_RESERVOIR_API`].
+    /// The Reservoir API, from [`zan_reservoir::api_url`].
     pub reservoir_api: String,
     /// The Lake system configuration file: `LAKE_CONFIG`, else
     /// `~/.lake/config.toml`.
@@ -77,12 +75,7 @@ impl LakeEnv {
     /// assert_eq!(env.lake_config.unwrap(), Path::new("/home/u/.lake/config.toml"));
     /// ```
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> Self {
-        let base = lookup("RESERVOIR_API_BASE_URL").map_or_else(
-            || "https://reservoir.lean-lang.org/api".to_owned(),
-            trim_slash,
-        );
-        let reservoir_api =
-            lookup("RESERVOIR_API_URL").map_or_else(|| format!("{base}/v1"), trim_slash);
+        let reservoir_api = zan_reservoir::api_url(&lookup);
         let lake_config = lookup("LAKE_CONFIG")
             .map(PathBuf::from)
             .or_else(|| home.map(|h| h.join(".lake").join("config.toml")));

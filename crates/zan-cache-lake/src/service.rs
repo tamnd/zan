@@ -3,15 +3,7 @@
 use std::fmt::Write as _;
 
 use zan_hash::Hash;
-
-/// The Reservoir API that Lake uses when nothing else is set.
-pub const DEFAULT_RESERVOIR_API: &str = "https://reservoir.lean-lang.org/api/v1";
-
-/// The headers that Lake sends with each Reservoir API request.
-pub const RESERVOIR_HEADERS: [(&str, &str); 2] = [
-    ("x-reservoir-api-version", "1.0.0"),
-    ("x-lake-registry-api-version", "0.1.0"),
-];
+use zan_reservoir::uri_encode;
 
 /// Where a service keeps its files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +11,7 @@ pub enum Endpoints {
     /// A Reservoir API. It answers each request with a redirect to its
     /// storage.
     Reservoir {
-        /// The API URL, for example [`DEFAULT_RESERVOIR_API`].
+        /// The API URL, for example [`crate::DEFAULT_RESERVOIR_API`].
         api: String,
     },
     /// A plain bucket.
@@ -256,24 +248,6 @@ pub(crate) fn trim_slash(mut url: String) -> String {
         url.pop();
     }
     url
-}
-
-/// Lake's `uriEncode`: keep ASCII letters, digits and `-_.~`, and write
-/// each other byte of the UTF-8 text as `%XX`.
-///
-/// ```
-/// assert_eq!(zan_cache_lake::uri_encode("a b/ü~"), "a%20b%2F%C3%BC~");
-/// ```
-pub fn uri_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
 }
 
 /// Lake's `toolchain2Dir`: the toolchain name as one path segment. `/`

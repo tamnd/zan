@@ -56,6 +56,7 @@ pub struct Body<'c> {
     received: u64,
     total: Option<u64>,
     validator: Option<HeaderValue>,
+    etag: Option<String>,
     skip: u64,
     attempts: u32,
     failures: u32,
@@ -99,6 +100,7 @@ impl<'c> Body<'c> {
             received: 0,
             total: None,
             validator: None,
+            etag: None,
             skip: 0,
             attempts: 0,
             failures: 0,
@@ -143,6 +145,25 @@ impl<'c> Body<'c> {
     /// The URL, without credentials and without the query.
     pub fn url(&self) -> &str {
         &self.shown
+    }
+
+    /// The `ETag` header of the response, weak or strong. Send it back in
+    /// `If-None-Match` to ask whether the file changed. A server that
+    /// agrees answers 304, which is [`ErrorKind::NotModified`].
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    /// Read the rest of the body.
+    pub fn read_all(&mut self) -> Result<Vec<u8>, Error> {
+        let capacity = self.total.unwrap_or(0).min(1 << 26);
+        let mut out = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
+        self.read_to_end(&mut out).map_err(|e| {
+            Error::from_io(e).unwrap_or_else(|e| {
+                Error::new(ErrorKind::Transport, self.shown.clone()).with_source(e)
+            })
+        })?;
+        Ok(out)
     }
 
     pub(crate) async fn open(&mut self) -> Result<(), Error> {
@@ -191,6 +212,11 @@ impl<'c> Body<'c> {
             200 => {
                 if self.received == 0 {
                     self.validator = validator(response.headers());
+                    self.etag = response
+                        .headers()
+                        .get(ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
                 } else if self.validator.is_some() {
                     return Err(Failure::new(ErrorKind::Changed));
                 } else {
@@ -206,6 +232,7 @@ impl<'c> Body<'c> {
                 }
                 self.total = total.or_else(|| length.map(|n| start + n));
             }
+            304 => return Err(Failure::new(ErrorKind::NotModified)),
             _ => return Err(Failure::from_status(status, response.headers())),
         }
         if let (Some(limit), Some(total)) = (self.limit, self.total)
