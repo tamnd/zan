@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### For zan developers
+
+- The probe of `zan-probe` now writes each name of a package, a `require`, a target, a script and a module as Lake writes it in `lake-manifest.json`, with `«` and `»` around a part that is not an identifier. Before, it wrote `package «Http.lean»` (one part) and `package Http.lean` (two parts) both as `Http.lean`. TOML keys and option names keep their plain text, for example `pp.unicode.fun`. The probe source changed, so its hash in the cache key changed too, and zan does not read an answer of the old probe.
+
 ## 0.0.6 - 2026-12-22
 
 This release makes the Lean server start with less work: when zan answers `lake setup-file` from its record, it reads the state of far fewer files. A project where you turned on the artifact cache of Lake (`LAKE_ARTIFACT_CACHE`) gains less, because zan still checks each file that comes from that cache. `zan self uninstall` now also works for a zan from cargo, Homebrew or Scoop, and `zan cache get` can use a Mathlib mirror on your own computer. From this release, zan has one license, Apache-2.0. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.

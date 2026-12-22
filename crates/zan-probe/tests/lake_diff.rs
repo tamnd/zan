@@ -185,14 +185,6 @@ fn lake_view(toolchain: &Path, pkg: &Path, file: &str) -> Map<String, Value> {
     };
     // The probe gives cache services by name only.
     view.remove("cache_service");
-    // Lake escapes names with « » in TOML. The probe gives the plain name.
-    if let Some(Value::Array(targets)) = view.get_mut("defaultTargets") {
-        for t in targets {
-            if let Value::String(s) = t {
-                *s = s.replace(['«', '»'], "");
-            }
-        }
-    }
     view
 }
 
