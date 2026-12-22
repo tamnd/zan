@@ -737,7 +737,10 @@ mod tests {
         );
         assert_eq!(
             sides("cache-get-first", "zan"),
-            (zan.clone(), vec![project.join(".lake/zan/mathlib-cache-v1")])
+            (
+                zan.clone(),
+                vec![project.join(".lake/zan/mathlib-cache-v1")]
+            )
         );
         assert_eq!(
             sides("setup-file-first", "zan"),
