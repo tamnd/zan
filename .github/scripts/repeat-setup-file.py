@@ -1,20 +1,22 @@
-"""Time one `lake setup-file` request of the editor many times (spec 13).
+"""Time `lake setup-file` requests of the editor many times (spec 13).
 
 The language server starts `lake setup-file FILE -` for each file that the
-editor opens, and gives the header of the file as JSON on stdin. The script
-sends the same request to the `lake` proxy of zan again and again, so that
-the proxy answers from its record, and runs `/bin/true` in the same loop as
-the floor: the cost to start any process from this script. The two take
-turns, so that a change of the load hits both.
+editor opens, and gives the header of the file as JSON on stdin. For each
+request in the list, the script sends the request to the `lake` proxy of zan
+again and again, so that the proxy answers from its record, and runs
+`/bin/true` in the same loop as the floor: the cost to start any process
+from this script. The two take turns, so that a change of the load hits
+both.
 
 Each time is the wall time of the whole process, from before the spawn to
 after the wait, as the language server sees it. The script also reads the
 user and sys CPU and the peak resident set of each process from `wait4`.
 
-Checks, each of which fails the script:
+Each request has its own reference answer from the Lake of the toolchain and
+its own checks. Each of these fails the script:
 
-- each answer of the proxy has the exit code and the stdout of the Lake of
-  the toolchain, byte for byte;
+- each answer of the proxy has the exit code and the stdout of Lake, byte
+  for byte;
 - no measured run of the proxy started Lake: Lake loads the Lean runtime and
   uses more than 64 MB, the proxy uses less than 20 MB from its record. On
   Linux a child starts with the peak resident set of this script (about
@@ -22,9 +24,12 @@ Checks, each of which fails the script:
 
 Linux only. Usage:
 
-    repeat-setup-file.py --lake ZAN_BIN/lake --real-lake LAKE --project DIR \
-        --file Bench/Real.lean --module Mathlib.Data.Real.Basic \
-        [--repeats 200] [--warmup 5] [--out FILE]
+    repeat-setup-file.py --zan ZAN_BIN/zan --lake ZAN_BIN/lake --real-lake LAKE \
+        --project DIR --request Bench/Real.lean=Mathlib.Data.Real.Basic \
+        --request Bench/All.lean=Mathlib [--repeats 200] [--warmup 5] [--out FILE]
+
+A request is `FILE=MODULE[,MODULE]...`: the file and the modules that its
+header imports.
 """
 
 import argparse
@@ -70,44 +75,40 @@ def quantile(values, q):
     return ordered[max(0, math.ceil(q * len(ordered)) - 1)]
 
 
-def stats(values):
+def stats_ms(values):
     return {
         "n": len(values),
-        "median": quantile(values, 0.5),
-        "p95": quantile(values, 0.95),
-        "min": min(values),
-        "max": max(values),
+        "median": quantile(values, 0.5) * 1000,
+        "p95": quantile(values, 0.95) * 1000,
+        "min": min(values) * 1000,
+        "max": max(values) * 1000,
     }
 
 
-def ms(seconds):
-    return f"{seconds * 1000:.2f} ms"
+def ms(value):
+    return f"{value:.2f} ms"
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--lake", required=True, help="the lake proxy of zan")
-    parser.add_argument("--real-lake", required=True, help="the Lake of the toolchain")
-    parser.add_argument("--project", required=True)
-    parser.add_argument("--file", required=True)
-    parser.add_argument("--module", action="append", required=True, help="an import of the file")
-    parser.add_argument("--repeats", type=int, default=200)
-    parser.add_argument("--warmup", type=int, default=5)
-    parser.add_argument("--floor", default="/bin/true", help="the process of the floor")
-    parser.add_argument("--out")
-    args = parser.parse_args()
+def modules_of(stdout):
+    """The number of modules in `importArts` of an answer, or None."""
+    try:
+        return len(json.loads(stdout)["importArts"])
+    except (ValueError, KeyError, TypeError):
+        return None
 
+
+def measure(args, file, modules, floor):
+    """Measure one request. Returns its part of the report."""
     with tempfile.NamedTemporaryFile(prefix="header-", suffix=".json", delete=False) as f:
-        f.write(header(args.module))
+        f.write(header(modules))
         stdin_path = f.name
-    request = ["setup-file", args.file, "-"]
+    request = ["setup-file", file, "-"]
     zan = [args.lake] + request
-    floor = [args.floor]
 
     _, lake_code, lake_out, lake_usage = run([args.real_lake] + request, args.project, stdin_path)
     errors = []
     if lake_code != 0:
-        errors.append(f"Lake gave exit code {lake_code}")
+        errors.append(f"{file}: Lake gave exit code {lake_code}")
     # The first runs of the proxy run Lake and record its answer.
     for _ in range(args.warmup):
         run(zan, args.project, stdin_path)
@@ -135,24 +136,54 @@ def main():
     os.unlink(stdin_path)
 
     if with_lake:
-        errors.append(f"{with_lake} of {args.repeats} runs of the proxy started Lake")
+        errors.append(f"{file}: {with_lake} of {args.repeats} runs of the proxy started Lake")
     if different:
-        errors.append(f"{different} of {args.repeats} answers of the proxy are not the answer of Lake")
+        errors.append(f"{file}: {different} of {args.repeats} answers of the proxy are not the answer of Lake")
+    return {
+        "file": file,
+        "imports": modules,
+        "answer_bytes": len(lake_out),
+        "modules": modules_of(lake_out),
+        "load_before": load_before,
+        "load_after": load_after,
+        "lake_peak_rss_bytes": lake_usage.ru_maxrss * 1024,
+        "wall_ms": {side: stats_ms(values) for side, values in walls.items()},
+        "cpu_ms": {side: stats_ms(values) for side, values in cpus.items()},
+        "peak_rss_bytes": peak,
+        "errors": errors,
+    }
 
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--zan", required=True, help="the zan binary, for its version")
+    parser.add_argument("--lake", required=True, help="the lake proxy of zan")
+    parser.add_argument("--real-lake", required=True, help="the Lake of the toolchain")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--request", action="append", required=True, help="FILE=MODULE[,MODULE]...")
+    parser.add_argument("--repeats", type=int, default=200)
+    parser.add_argument("--warmup", type=int, default=5)
+    parser.add_argument("--floor", default="/bin/true", help="the process of the floor")
+    parser.add_argument("--out")
+    args = parser.parse_args()
+
+    requests = []
+    for text in args.request:
+        file, _, modules = text.partition("=")
+        if not file or not modules:
+            parser.error(f"bad request {text}")
+        requests.append((file, modules.split(",")))
+    version = subprocess.run([args.zan, "--version"], capture_output=True, text=True, check=True).stdout.strip()
+
+    results = [measure(args, file, modules, [args.floor]) for file, modules in requests]
+    errors = [error for result in results for error in result["errors"]]
     report = {
-        "request": {"file": args.file, "modules": args.module, "stdout_bytes": len(lake_out)},
-        "machine": {
-            "cores": os.cpu_count(),
-            "kernel": platform.release(),
-            "load_before": load_before,
-            "load_after": load_after,
-        },
+        "zan": version,
+        "machine": {"cores": os.cpu_count(), "kernel": platform.release()},
         "repeats": args.repeats,
         "warmup": args.warmup,
-        "lake_peak_rss_bytes": lake_usage.ru_maxrss * 1024,
-        "wall_ms": {side: {k: v * 1000 if k != "n" else v for k, v in stats(values).items()} for side, values in walls.items()},
-        "cpu_ms": {side: {k: v * 1000 if k != "n" else v for k, v in stats(values).items()} for side, values in cpus.items()},
-        "peak_rss_bytes": peak,
+        "floor": args.floor,
+        "requests": results,
         "errors": errors,
     }
     if args.out:
@@ -160,22 +191,25 @@ def main():
             json.dump(report, f, indent=2)
             f.write("\n")
 
-    zan_wall, floor_wall = stats(walls["zan"]), stats(walls["floor"])
-    zan_cpu, floor_cpu = stats(cpus["zan"]), stats(cpus["floor"])
-    print("## One `lake setup-file` request, repeated")
+    print("## `lake setup-file` requests, repeated")
     print()
-    print(f"- request: `lake setup-file {args.file} -` with the header of `import {' '.join(args.module)}` on stdin ({len(lake_out)} bytes of answer)")
-    print(f"- {args.repeats} measured runs of each, after {args.warmup} runs of the proxy that are not measured; the proxy and `{args.floor}` take turns")
-    print(f"- {os.cpu_count()} cores, load {load_before[0]:.2f} before and {load_after[0]:.2f} after")
-    print(f"- wall time of the whole process, from the spawn to the wait")
+    print(f"- zan: {version}")
+    print(f"- {args.repeats} measured runs of each process for each request, after {args.warmup} runs of the proxy that are not measured; the proxy and `{args.floor}` take turns")
+    print(f"- {os.cpu_count()} cores; wall time of the whole process, from the spawn to the wait")
     print()
-    print("| process | wall median | wall p95 | wall min | wall max | CPU median | CPU p95 | peak RSS |")
-    print("|---|---|---|---|---|---|---|---|")
-    for side, name, w, c in [("zan", "`lake` proxy of zan", zan_wall, zan_cpu), ("floor", f"`{args.floor}`", floor_wall, floor_cpu)]:
-        print(f"| {name} | {ms(w['median'])} | {ms(w['p95'])} | {ms(w['min'])} | {ms(w['max'])} | {ms(c['median'])} | {ms(c['p95'])} | {peak[side] / 1e6:.1f} MB |")
+    print("| request | answer | process | wall median | wall p95 | wall min | wall max | CPU median | CPU p95 | load before, after |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
+    for r in results:
+        name = f"`{r['file']}`: `import {' '.join(r['imports'])}`"
+        size = f"{r['answer_bytes']:,} bytes, {r['modules']} modules"
+        load = f"{r['load_before'][0]:.2f}, {r['load_after'][0]:.2f}"
+        for side, process in [("zan", "`lake` proxy"), ("floor", f"`{args.floor}`")]:
+            w, c = r["wall_ms"][side], r["cpu_ms"][side]
+            print(f"| {name} | {size} | {process} | {ms(w['median'])} | {ms(w['p95'])} | {ms(w['min'])} | {ms(w['max'])} | {ms(c['median'])} | {ms(c['p95'])} | {load} |")
     print()
-    print(f"Lake of the toolchain, one run for the reference answer: peak RSS {lake_usage.ru_maxrss * 1024 / 1e6:.0f} MB.")
-    print("On Linux a child starts with the peak RSS of this script, so a peak RSS near that of the floor is the script, not the process.")
+    for r in results:
+        print(f"- `{r['file']}`: Lake of the toolchain, one run for the reference answer, peak RSS {r['lake_peak_rss_bytes'] / 1e6:.0f} MB")
+    print("- On Linux a child starts with the peak RSS of this script, so the 64 MB check tells a run of Lake, but a small peak RSS is the script, not the process.")
     for error in errors:
         print(f"::error::{error}")
     return 1 if errors else 0

@@ -4,8 +4,9 @@ name: Bench
 # use the same project and the same Lean release. The job writes the table to
 # the job summary and uploads the JSON of `zan-dev bench`.
 #
-# The `repeat` job sends one `lake setup-file` request with Mathlib imports to
-# the proxy many times, with `/bin/true` in the same loop as the floor. Set
+# The `repeat` job sends `lake setup-file` requests with Mathlib imports to the
+# proxy many times, `import Mathlib.Data.Real.Basic` and `import Mathlib`,
+# with `/bin/true` in the same loop as the floor. Set
 # `runs` to 0 to run only this job, and `repeats` to 0 to skip it.
 
 on:
@@ -24,7 +25,7 @@ on:
         required: false
         default: "20"
       repeats:
-        description: "Repeats of one setup-file request in the repeat job. 0: no repeat job."
+        description: "Repeats of each setup-file request in the repeat job. 0: no repeat job."
         required: false
         default: "200"
       warmup:
@@ -310,7 +311,7 @@ jobs:
           [ "$FAIR" = ok ]
 
   repeat:
-    name: Repeat one setup-file request
+    name: Repeat setup-file requests
     if: ${{ inputs.repeats != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -359,6 +360,7 @@ jobs:
           PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" new bench --mathlib="$LEAN"
           cd "$PROJECT"
           printf 'import Mathlib.Data.Real.Basic\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/Real.lean
+          printf 'import Mathlib\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/All.lean
           PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" cache get
           du -sh "$PROJECT"
 
@@ -379,15 +381,16 @@ jobs:
           done
           cat /proc/loadavg
 
-      - name: Repeat the request
+      - name: Repeat the requests
         env:
           REPEATS: ${{ inputs.repeats }}
         run: |
           set -o pipefail
           real_lake=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lake)
-          PATH="$ZAN_BIN:$PATH" python3 -I .github/scripts/repeat-setup-file.py --lake "$ZAN_BIN/lake" \
-            --real-lake "$real_lake" --project "$PROJECT" --file Bench/Real.lean \
-            --module Mathlib.Data.Real.Basic --repeats "$REPEATS" --out "$RUNNER_TEMP/repeat.json" \
+          PATH="$ZAN_BIN:$PATH" python3 -I .github/scripts/repeat-setup-file.py --zan "$ZAN_BIN/zan" \
+            --lake "$ZAN_BIN/lake" --real-lake "$real_lake" --project "$PROJECT" \
+            --request Bench/Real.lean=Mathlib.Data.Real.Basic --request Bench/All.lean=Mathlib \
+            --repeats "$REPEATS" --out "$RUNNER_TEMP/repeat.json" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
