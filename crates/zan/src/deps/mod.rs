@@ -35,9 +35,9 @@ use zan_workspace::{DEFAULT_PACKAGES_DIR, PackageConfig, ReadError, config_of_to
 use crate::Output;
 use crate::active::Found as Active;
 use crate::update::{
-    self, Ended, Given, Job, Keep, Last, LazyGit, NewFile, Removal, Rounds, Runner, Session,
-    Snapshot, Start, Style, TOOLCHAIN_FILE, check_names, hooks, known_revs, lock_workspace,
-    recover, run_steps, tidy, user_urls, with_session, write_files,
+    self, Ended, Given, HookMode, Job, Keep, Last, LazyGit, NewFile, Removal, Rounds, Runner,
+    Session, Snapshot, Start, Style, TOOLCHAIN_FILE, check_names, hooks, known_revs,
+    lock_workspace, recover, run_steps, tidy, user_urls, with_session, write_files,
 };
 
 /// An error of `zan add` or `zan remove`.
@@ -289,7 +289,7 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
             to_update: wanted.iter().map(|w| lake_name(&w.name)).collect(),
             update_toolchain: true,
             dry_run: false,
-            no_hooks: false,
+            hooks: HookMode::Run,
             style: Style::Lake,
         };
         resolve_and_write(session, &job, &plan, opened.start, None, global, out)
@@ -352,7 +352,7 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             to_update,
             update_toolchain: false,
             dry_run: false,
-            no_hooks: false,
+            hooks: HookMode::Run,
             style: Style::Lake,
         };
         let removing = old.as_ref().map(|old| Removing {

@@ -5,24 +5,31 @@
 //! Lake v4.35.0 and later. For an older release, zan runs `lake init` of
 //! that release, so the files are the files of that Lake.
 //!
-//! A Mathlib template then needs Mathlib. zan runs `lake update` through
-//! the proxy, as `lake new` does, and Mathlib gets its cache.
+//! A Mathlib template then needs Mathlib. `lake new` runs `lake update`
+//! for it. zan does the same work itself with [`update::new_project`], so
+//! the manifest is the one that Lake writes. Then zan gets the build files
+//! of Mathlib as `zan cache get` does, in the same process, so that
+//! `lake build` does not build Mathlib from source. `--no-artifacts`
+//! skips that step. If the toolchain is not installed, zan installs it on
+//! another thread during these two steps.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::thread;
 
-use zan_cli::args::{GlobalArgs, InitArgs, NewArgs, Template as TemplateArg};
+use zan_cli::args::{CacheGetArgs, GlobalArgs, InitArgs, NewArgs, Template as TemplateArg};
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_lakefile::{CONFIG_FILES, Lang, Options, PackageName, Template};
 use zan_output::Event;
 use zan_toolchain::{Request as ActiveRequest, Settings};
 use zan_version::{LeanRelease, ToolchainName};
 
-use crate::Output;
-use crate::proxy;
+use crate::cache_get::Install;
 use crate::toolchain::{Context, Installer};
+use crate::update::{self, Ended};
+use crate::{Output, proxy};
 
 /// The first release with the templates of `zan-lakefile`. zan runs the
 /// real `lake init` for an older release.
@@ -40,6 +47,8 @@ struct Request<'a> {
     mathlib: Option<&'a str>,
     /// `--lean`.
     lean: bool,
+    /// `--no-artifacts`.
+    no_artifacts: bool,
 }
 
 /// Run `zan new`.
@@ -50,6 +59,7 @@ pub(crate) fn new(args: &NewArgs, global: &GlobalArgs, out: &Output) -> ExitCode
         template: args.template,
         mathlib: args.mathlib.as_deref(),
         lean: args.lean,
+        no_artifacts: args.no_artifacts,
     };
     run(&request, global, out)
 }
@@ -62,6 +72,7 @@ pub(crate) fn init(args: &InitArgs, global: &GlobalArgs, out: &Output) -> ExitCo
         template: args.template,
         mathlib: args.mathlib.as_deref(),
         lean: args.lean,
+        no_artifacts: args.no_artifacts,
     };
     run(&request, global, out)
 }
@@ -120,18 +131,15 @@ fn create(
     let rev = request.mathlib.filter(|rev| !rev.is_empty());
 
     let mut chosen = choose(&cx, &dir, global, request.mathlib)?;
-    if chosen.dir.is_none()
-        && !global.offline
-        && let ToolchainName::Remote(remote) = &chosen.name
-    {
-        chosen.dir = Some(Installer::new(&cx, global)?.install(&cx, &remote.to_string(), out)?);
-    }
-    let toolchain = chosen.name.to_string();
-    fs::create_dir_all(&dir).map_err(io_error("create directory", &dir))?;
-
     // The real `lake init` also gets Mathlib, so zan does not run
     // `lake update` after it.
     let delegated = rev.is_none() && needs_lake(&chosen.name);
+    let mathlib_next = template.is_math() && !global.offline && !delegated;
+    let install_later = install(&cx, &mut chosen, mathlib_next, global, out)?;
+    let toolchain = chosen.name.to_string();
+    fs::create_dir_all(&dir).map_err(io_error("create directory", &dir))?;
+
+    let mut mathlib_rev = None;
     let files = if delegated {
         let mut args = vec!["init", name_text.as_str()];
         let spec = format!("{}.{}", template.name(), lang.name());
@@ -145,17 +153,16 @@ fn create(
         }
         None
     } else {
-        Some(write_plan(
-            &dir,
-            &Options {
-                name: &name,
-                template,
-                lang,
-                toolchain: &toolchain,
-                mathlib_rev: rev,
-            },
-            out,
-        )?)
+        let options = Options {
+            name: &name,
+            template,
+            lang,
+            toolchain: &toolchain,
+            mathlib_rev: rev,
+        };
+        let (files, plan_rev) = write_plan(&dir, &options, out)?;
+        mathlib_rev = plan_rev;
+        Some(files)
     };
 
     let shown = shown_path(request, &dir, &cx.cwd);
@@ -171,23 +178,27 @@ fn create(
             .field("files", files),
     );
     out.summary(&format!("Created project `{name}` at {shown}"));
-    let state = if installed {
-        "installed"
-    } else {
-        "not installed"
+    let state = match (installed, &install_later) {
+        (true, _) => "installed",
+        (false, Some(_)) => "installing",
+        (false, None) => "not installed",
     };
     out.summary(&format!("Toolchain {toolchain} ({state})"));
 
-    if template.is_math() && !global.offline && !delegated {
-        let mut args = vec!["update"];
-        // Lake keeps the toolchain when the Mathlib revision is a release tag.
-        // For another revision, Lake takes the toolchain of Mathlib.
-        if rev.is_none_or(is_release_tag) {
-            args.push("--keep-toolchain");
-        }
-        let status = proxy::lake_in(&dir, None, &args, global)?;
-        if !status.success() {
-            return Ok(lake_failed(status, "update", &dir, out));
+    let mut no_build = false;
+    if mathlib_next {
+        let mathlib = Mathlib {
+            dir: &dir,
+            rev,
+            lakefile_rev: mathlib_rev.as_deref(),
+            no_artifacts: request.no_artifacts,
+            toolchain: &toolchain,
+            install: install_later.as_deref(),
+        };
+        match get_mathlib(&cx, &mathlib, global, out)? {
+            Got::Stop(code) => return Ok(code),
+            Got::All => {}
+            Got::NoBuildFiles => no_build = true,
         }
     } else if template.is_math() && global.offline {
         out.summary(
@@ -200,8 +211,182 @@ fn create(
         String::new()
     };
     crate::selfcmd::hint_proxies(out);
-    out.summary(&format!("Ready: {cd}lake build"));
+    if no_build {
+        out.summary(&no_build_files(&dir));
+    } else {
+        out.summary(&format!("Ready: {cd}lake build"));
+    }
     Ok(Exit::Success.into())
+}
+
+/// The Mathlib of a new project.
+#[derive(Debug)]
+struct Mathlib<'a> {
+    /// The project.
+    dir: &'a Path,
+    /// `--mathlib=<rev>`, if a revision was given.
+    rev: Option<&'a str>,
+    /// The revision of Mathlib in the lakefile.
+    lakefile_rev: Option<&'a str>,
+    /// `--no-artifacts`.
+    no_artifacts: bool,
+    /// The toolchain of the project, as in `lean-toolchain`.
+    toolchain: &'a str,
+    /// The release to install, if the toolchain is not installed.
+    install: Option<&'a str>,
+}
+
+/// Install the toolchain of a new project if it is not installed. For a
+/// Mathlib project (`mathlib_next`), zan installs it on another thread
+/// while it gets the packages, so this gives the release to install then.
+fn install(
+    cx: &Context,
+    chosen: &mut Chosen,
+    mathlib_next: bool,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Option<String>, Diagnostic> {
+    if chosen.dir.is_some() || global.offline {
+        return Ok(None);
+    }
+    let ToolchainName::Remote(remote) = &chosen.name else {
+        return Ok(None);
+    };
+    if mathlib_next {
+        return Ok(Some(remote.to_string()));
+    }
+    chosen.dir = Some(Installer::new(cx, global)?.install(cx, &remote.to_string(), out)?);
+    Ok(None)
+}
+
+/// Install the release `remote` on another thread while `f` runs.
+fn install_while<T>(
+    cx: &Context,
+    remote: &str,
+    global: &GlobalArgs,
+    out: &Output,
+    f: impl FnOnce(&Install<'_>) -> Result<T, Diagnostic>,
+) -> Result<T, Diagnostic> {
+    // The install shows no progress and no summary lines, so that they do
+    // not mix with the lines of the packages. In JSON mode it still writes
+    // its events.
+    let mut quiet = global.clone();
+    quiet.no_progress = true;
+    if !quiet.json {
+        quiet.quiet = quiet.quiet.max(1);
+    }
+    let quiet = &quiet;
+    thread::scope(|scope| {
+        let install = Install::spawn(scope, move || {
+            let out = Output::new(quiet);
+            Installer::new(cx, quiet)?.install(cx, remote, &out)
+        });
+        let result = f(&install);
+        // zan cannot stop the install in the middle, so it says why it
+        // does not exit yet.
+        if install.poll().is_none() {
+            out.note(&format!("waiting for the install of {remote} to finish"));
+        }
+        if result.is_ok()
+            && let Err(e) = install.wait()
+        {
+            out.warn_diagnostic(e);
+        }
+        result
+    })
+}
+
+/// What [`get_mathlib`] got.
+#[derive(Debug)]
+enum Got {
+    /// The packages and the build files of Mathlib.
+    All,
+    /// The packages, and no build files because of `--no-artifacts`.
+    NoBuildFiles,
+    /// A step failed and printed its error. `zan new` stops with this
+    /// exit code.
+    Stop(ExitCode),
+}
+
+/// Get Mathlib and its packages, as the `lake update` of `lake new` does,
+/// then the build files of Mathlib. The install of the toolchain, if it
+/// is needed, runs at the same time.
+fn get_mathlib(
+    cx: &Context,
+    mathlib: &Mathlib<'_>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Got, Diagnostic> {
+    match mathlib.install {
+        Some(remote) => install_while(cx, remote, global, out, |install| {
+            mathlib_steps(mathlib, Some(install), global, out)
+        }),
+        None => mathlib_steps(mathlib, None, global, out),
+    }
+}
+
+/// The steps of [`get_mathlib`].
+fn mathlib_steps(
+    mathlib: &Mathlib<'_>,
+    install: Option<&Install<'_>>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Got, Diagnostic> {
+    let dir = mathlib.dir;
+    let wait = install.map(|install| move || install.wait().clone());
+    let installing = wait.as_ref().map(|wait| update::Installing {
+        name: mathlib.toolchain,
+        wait,
+    });
+    // Lake keeps the toolchain when the Mathlib revision is a release tag.
+    // For another revision, Lake takes the toolchain of Mathlib.
+    let update_toolchain = !mathlib.rev.is_none_or(is_release_tag);
+    let tag = mathlib.lakefile_rev.filter(|rev| is_release_tag(rev));
+    let (ended, lake_ran_hook) = update::new_project(dir, tag, update_toolchain, installing.as_ref(), global, out)
+        .map_err(|e| {
+            e.hint(format!(
+                "The project files are in {}. Fix the problem, then run `zan update --lake-compat` there",
+                dir.display()
+            ))
+        })?;
+    if let Ended::Lake(status) = ended
+        && !status.success()
+    {
+        return Ok(Got::Stop(lake_failed(status, "update", dir, out)));
+    }
+    // The hook of Mathlib in that `lake update` got the build files.
+    if lake_ran_hook {
+        return Ok(Got::All);
+    }
+    if mathlib.no_artifacts {
+        return Ok(Got::NoBuildFiles);
+    }
+    let args = CacheGetArgs {
+        items: Vec::new(),
+        service: None,
+        rev: None,
+        mathlib: true,
+        lake: false,
+        force: false,
+    };
+    // The get clones, hashes and downloads while the install goes on.
+    let running = install.map(|install| (mathlib.toolchain, install));
+    match crate::cache_get::get_in(dir, &args, running, global, out) {
+        Ok(()) => Ok(Got::All),
+        Err(diagnostic) => {
+            let code = out.finish(Err(diagnostic));
+            out.summary(&no_build_files(dir));
+            Ok(Got::Stop(code))
+        }
+    }
+}
+
+/// The last line when the project has no build files of Mathlib.
+fn no_build_files(dir: &Path) -> String {
+    format!(
+        "Run `zan cache get` in {} before `lake build`. Without the build files of Mathlib, Lake builds Mathlib from source, and that takes hours",
+        dir.display()
+    )
 }
 
 /// Refuse a directory that has a lakefile, as Lake does.
@@ -221,8 +406,12 @@ fn no_lakefile(dir: &Path) -> Result<(), Diagnostic> {
 }
 
 /// Write the files of the template, make the git repository, and give the
-/// paths of the files.
-fn write_plan(dir: &Path, options: &Options<'_>, out: &Output) -> Result<Vec<String>, Diagnostic> {
+/// paths of the files and the Mathlib revision of the lakefile.
+fn write_plan(
+    dir: &Path,
+    options: &Options<'_>,
+    out: &Output,
+) -> Result<(Vec<String>, Option<String>), Diagnostic> {
     let plan = zan_lakefile::plan(options, |path| dir.join(path).exists());
     for file in &plan.files {
         write(dir, file)?;
@@ -244,11 +433,12 @@ fn write_plan(dir: &Path, options: &Options<'_>, out: &Output) -> Result<Vec<Str
             ),
         );
     }
-    Ok(plan
+    let files = plan
         .files
         .iter()
         .map(|file| file.path.display().to_string())
-        .collect())
+        .collect();
+    Ok((files, plan.mathlib_rev))
 }
 
 /// The directory of the package and the text of its name.
@@ -487,6 +677,7 @@ mod tests {
             template: None,
             mathlib: None,
             lean: false,
+            no_artifacts: false,
         };
         let (found, name) = target(&init(None), &dir).unwrap();
         assert_eq!((found, name.as_str()), (dir.clone(), "my_pkg"));
@@ -501,6 +692,7 @@ mod tests {
             template: None,
             mathlib: None,
             lean: false,
+            no_artifacts: false,
         };
         assert_eq!(
             target(&new, &dir).unwrap_err().code(),

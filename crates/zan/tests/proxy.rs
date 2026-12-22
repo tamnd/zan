@@ -1504,7 +1504,7 @@ fn lake_exe_cache_get_in_a_fresh_clone_lets_lake_clone_the_packages() {
     // A lakefile newer than the manifest, as `git clone` writes them.
     home.file("p/lakefile.toml", "name = \"p\"\n");
     home.program("v4.37.1", "lake", CLONING_LAKE);
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
@@ -1566,7 +1566,7 @@ fn a_lake_run_lets_the_next_cache_get_skip_lake() {
     // A lakefile newer than the manifest, as `git clone` writes them.
     let lakefile = home.file("p/lakefile.toml", "name = \"p\"\n");
     home.program("v4.37.1", "lake", CLONING_LAKE);
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
@@ -1871,7 +1871,7 @@ fn cache_get_clones_the_packages_itself_and_keeps_local_changes() {
         "lake",
         "printf '%s\\n' \"$*\" >> \"$LAKE_LOG\"\nexit 7\n",
     );
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
@@ -1919,7 +1919,7 @@ fn cache_get_lets_lake_clone_when_the_manifest_is_not_enough() {
             home.file("p/.lake/package-overrides.json", "{}");
         }
         home.program("v4.37.1", "lake", CLONING_LAKE);
-        home.program("v4.37.1", "leantar", "exit 0\n");
+        home.program("v4.37.1", "leantar", "cat > /dev/null\n");
         let log = home.root.join("lake.log");
         let lake = home.proxy("bin", "lake");
         let bin = lake.parent().unwrap();
@@ -1961,7 +1961,7 @@ fn cache_get_reports_a_failed_clone_of_zan() {
             "1111111111111111111111111111111111111111",
         )]),
     );
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let out = output_within(
         home.command(Path::new(BIN), &project, &[])
             .args(["cache", "get"])
@@ -2049,7 +2049,7 @@ fn a_failed_install_keeps_the_downloaded_files() {
     home.program(
         "v4.36.0",
         "leantar",
-        &format!("echo \"$*\" >> '{}'\n", unpacks.display()),
+        &format!("cat > /dev/null\necho \"$*\" >> '{}'\n", unpacks.display()),
     );
     let out = output_within(&mut get_from(&home, &server, "http://127.0.0.1:9"));
     let stderr = text(&out.stderr);
@@ -2099,7 +2099,7 @@ fn ctrl_c_after_lake_stops_the_download() {
     // With overrides, Lake clones the packages.
     home.file("p/.lake/package-overrides.json", "{}");
     home.program("v4.37.1", "lake", CLONING_LAKE);
-    home.program("v4.37.1", "leantar", "exit 0\n");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
     let server = Server::start(&ltar_body(), Answer::Stall);
     let mut command = get_from(&home, &server, "http://127.0.0.1:9");
