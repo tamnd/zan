@@ -25,6 +25,9 @@ pub struct PackageConfig {
     pub manifest_file: Option<String>,
     /// The `fixedToolchain` option.
     pub fixed_toolchain: bool,
+    /// The number of `post_update` hooks. Only a `lakefile.lean` can
+    /// have them. `lake update` runs them after it writes the manifest.
+    pub post_update_hooks: u64,
 }
 
 impl PackageConfig {
@@ -36,6 +39,7 @@ impl PackageConfig {
             packages_dir: None,
             manifest_file: None,
             fixed_toolchain: false,
+            post_update_hooks: 0,
         }
     }
 }
@@ -358,6 +362,7 @@ pub fn config_of_toml(lakefile: &Lakefile) -> Result<PackageConfig, ReadError> {
             config.package.get("fixedToolchain"),
             Some(FieldValue::Bool(true) | FieldValue::OptBool(Some(true)))
         ),
+        post_update_hooks: 0,
     })
 }
 
@@ -445,6 +450,11 @@ pub fn config_of(output: &ProbeOutput) -> Result<PackageConfig, ReadError> {
             .get("fixedToolchain")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        post_update_hooks: output
+            .json()
+            .get("post_update_hooks")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
     })
 }
 
@@ -477,12 +487,10 @@ fn require_of(r: zan_probe::Require) -> Result<Require, ReadError> {
 /// A Lean name from the text that the probe gives.
 ///
 /// The text is the name with escapes, as Lean writes it, for example
-/// `«doc-gen4»` or `«Http.lean»`. A probe of today writes names without
-/// escapes. For such text, a name that is not a plain identifier, such
-/// as `doc-gen4`, becomes one part. But the text `Http.lean` then gives
-/// the parts `Http` and `lean`, also for `package «Http.lean»`. 15 of
-/// the 1018 packages of Reservoir have a dot in the name. The probe will
-/// write the escapes, and this gap then goes away.
+/// `«doc-gen4»` or `«Http.lean»`. The probe writes the escapes, as Lake
+/// does in `lake-manifest.json`. Text that is not a name, such as
+/// `doc-gen4` with no escapes, becomes one part. The user can type such
+/// text on the command line.
 pub fn lake_name(text: &str) -> Name {
     let parsed = Name::parse(text);
     if parsed.is_anonymous() {
@@ -579,5 +587,20 @@ mod tests {
             "{err}"
         );
         assert!(config_of(&output("{}", "")).is_err());
+    }
+
+    #[test]
+    fn the_count_of_post_update_hooks() {
+        assert_eq!(
+            config_of(&output(r#"{"name": "demo"}"#, ""))
+                .unwrap()
+                .post_update_hooks,
+            0
+        );
+        let json = r#"{"schema": "zan-probe/1", "probe": {"epoch": 1, "lean_githash": "abc"},
+            "package": {"name": "mathlib"}, "requires": [], "lean_libs": [],
+            "lean_exes": [], "input_files": [], "input_dirs": [], "post_update_hooks": 1}"#;
+        let out = ProbeOutput::parse(json.as_bytes(), 1, "abc").unwrap();
+        assert_eq!(config_of(&out).unwrap().post_update_hooks, 1);
     }
 }

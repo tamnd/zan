@@ -242,13 +242,7 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
         found = again;
     }
 
-    let dir = match (&found.location, &found.name, cx.dirs.elan_toolchains()) {
-        (Some((dir, _)), _, _) => dir.clone(),
-        // elan never installs a local toolchain. It looks for the program
-        // in `~/.elan/toolchains/<name>/bin`, which can be a broken link.
-        (None, ToolchainName::Local(local), Some(toolchains)) => toolchains.join(local),
-        (None, _, _) => install(&cx, global, &found)?,
-    };
+    let dir = toolchain_dir(&cx, global, &found)?;
     zan_toolchain::mark_used(&cx.dirs, &dir);
     let name = found.name.to_string();
     let bin = dir.join("bin");
@@ -396,6 +390,25 @@ fn offline_note(found: &Found) {
         "{note}: zan is offline, so it uses '{}', the newest installed toolchain of the channel",
         found.name
     );
+}
+
+/// The directory of the toolchain `found`. zan installs it if it is
+/// missing.
+pub(crate) fn toolchain_dir(
+    cx: &Context,
+    global: &GlobalArgs,
+    found: &Found,
+) -> Result<PathBuf, Diagnostic> {
+    Ok(
+        match (&found.location, &found.name, cx.dirs.elan_toolchains()) {
+            (Some((dir, _)), _, _) => dir.clone(),
+            // elan never installs a local toolchain. It looks for the
+            // program in `~/.elan/toolchains/<name>/bin`, which can be a
+            // broken link.
+            (None, ToolchainName::Local(local), Some(toolchains)) => toolchains.join(local),
+            (None, _, _) => install(cx, global, found)?,
+        },
+    )
 }
 
 /// Install the active toolchain. Only a release can be installed.

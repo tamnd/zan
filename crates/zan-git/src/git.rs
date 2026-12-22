@@ -254,7 +254,7 @@ pub(crate) fn config_arg(key: &str, value: impl AsRef<OsStr>) -> OsString {
 
 /// The last lines of git's error output, at most 2000 bytes, with the URL
 /// replaced by its redacted form.
-fn clean_stderr(stderr: &[u8], url: Option<&RemoteUrl>) -> String {
+pub(crate) fn clean_stderr(stderr: &[u8], url: Option<&RemoteUrl>) -> String {
     let mut text = String::from_utf8_lossy(stderr).trim().to_owned();
     if let Some(url) = url {
         text = text.replace(url.as_str(), &url.redacted());

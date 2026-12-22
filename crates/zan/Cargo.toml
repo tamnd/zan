@@ -28,18 +28,23 @@ zan-cli.workspace = true
 zan-errors.workspace = true
 zan-fetch.workspace = true
 zan-fs.workspace = true
+zan-git.workspace = true
 zan-http.workspace = true
+zan-imports.workspace = true
 zan-lakefile.workspace = true
 zan-manifest.workspace = true
 zan-output.workspace = true
+zan-probe.workspace = true
+zan-reservoir.workspace = true
+zan-resolver.workspace = true
 zan-self.workspace = true
 zan-store.workspace = true
 zan-toolchain.workspace = true
 zan-version.workspace = true
+zan-workspace.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-zan-imports.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Time"] }
