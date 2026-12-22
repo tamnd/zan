@@ -76,6 +76,7 @@
 
 mod commit;
 pub(crate) mod hooks;
+pub(crate) mod journal;
 mod plain;
 mod source;
 mod steps;
@@ -111,7 +112,8 @@ use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, write_files};
 use hooks::MATHLIB;
 pub(crate) use plain::{
-    cache_note, changes, check_names, mathlib_clone_pins, not_the_pin_of_mathlib, show_changes,
+    Change, cache_note, changes, check_names, mathlib_clone_pins, not_the_pin_of_mathlib,
+    show_changes,
 };
 pub(crate) use source::LazyGit;
 pub(crate) use source::Prober;
@@ -169,6 +171,18 @@ pub(crate) enum Error {
         /// Why zan refuses it, as a part of a sentence.
         reason: String,
     },
+    /// The journal of an earlier `zan upgrade` names a file whose real
+    /// path is not inside the workspace.
+    Outside {
+        /// The file, relative to the workspace.
+        file: String,
+        /// The path that a write of the file changes.
+        real: PathBuf,
+        /// The copy of the old content. `None` if the file did not exist.
+        copy: Option<PathBuf>,
+        /// The directory of the journal.
+        dir: PathBuf,
+    },
     /// A Git operation failed.
     Git(zan_git::Error),
     /// The toolchain changed in each round.
@@ -219,7 +233,7 @@ impl Error {
                 io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
                 _ => Code::Internal,
             },
-            Error::Unsafe { .. } => Code::UnsafePackagePath,
+            Error::Unsafe { .. } | Error::Outside { .. } => Code::UnsafePackagePath,
             Error::Git(e) => e.code(),
             Error::TooManyRestarts { .. } | Error::NewToolchain { .. } => Code::ToolchainConflict,
             Error::Plan { .. } | Error::Changed { .. } => Code::Invariant,
@@ -261,6 +275,18 @@ impl Error {
             Error::Changed { .. } => {
                 Diagnostic::new(self.code(), self.to_string()).hint("Run `zan update` again")
             }
+            Error::Outside {
+                real, copy, dir, ..
+            } => {
+                let fix = match copy {
+                    Some(copy) => format!("copy {} to {}", copy.display(), real.display()),
+                    None => format!("remove {} if `zan upgrade` made it", real.display()),
+                };
+                Diagnostic::new(self.code(), self.to_string()).hint(format!(
+                    "If the link is yours, {fix}. Then remove {}",
+                    dir.display()
+                ))
+            }
             Error::NewToolchain { names, .. } => {
                 let mut command = "zan update".to_owned();
                 for name in names {
@@ -293,6 +319,11 @@ impl fmt::Display for Error {
             Error::Unsafe { path, reason } => {
                 write!(f, "zan refuses the path {}: {reason}", path.display())
             }
+            Error::Outside { file, real, .. } => write!(
+                f,
+                "the journal of an earlier `zan upgrade` names {file}, and its real path {} is not inside the workspace, so zan changed no file",
+                real.display()
+            ),
             Error::Git(e) => e.fmt(f),
             Error::TooManyRestarts { toolchain } => write!(
                 f,
@@ -767,12 +798,18 @@ pub(crate) struct Given<'g> {
     pub(crate) root: &'g RootConfig<'g>,
     /// The files at the start.
     pub(crate) start: Start,
+    /// The toolchain of the first round, as if `lean-toolchain` named it.
+    /// `zan upgrade mathlib` gives the toolchain of the new Mathlib, so
+    /// that zan reads each package once, with that toolchain. `None` is
+    /// the toolchain of the workspace.
+    pub(crate) toolchain: Option<String>,
 }
 
 impl fmt::Debug for Given<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Given")
             .field("start", &self.start)
+            .field("toolchain", &self.toolchain)
             .finish_non_exhaustive()
     }
 }
@@ -874,7 +911,13 @@ impl<'a> Session<'a> {
         // write yet.
         let mut toolchain_file: Option<String> = None;
         let (root, mut start) = match given {
-            Some(given) => (Some(given.root), Some(given.start)),
+            Some(given) => {
+                if let Some(name) = given.toolchain {
+                    active = active::find_with(self.cx, Some(&name), None, None, self.settings)?;
+                    toolchain_file = Some(name);
+                }
+                (Some(given.root), Some(given.start))
+            }
             None => (None, None),
         };
         for _ in 0..MAX_ROUNDS {
@@ -1195,6 +1238,16 @@ pub(crate) fn recover(ws: &Path, out: &Output) -> Result<(), Diagnostic> {
         out.note(&format!(
             "zan finished the write of {rel} that an earlier run of zan started"
         ));
+    }
+    let back = journal::roll_back(ws, journal::Author::Found)?;
+    if !back.is_empty() {
+        out.note(&format!(
+            "a `zan upgrade` stopped before it was done, so zan put back the old {}",
+            back.join(", ")
+        ));
+        out.note(
+            "`.lake/packages` can have the new revisions. `lake build` checks out the revisions of the manifest",
+        );
     }
     Ok(())
 }
