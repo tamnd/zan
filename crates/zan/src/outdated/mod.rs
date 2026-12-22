@@ -1,8 +1,9 @@
 //! `zan outdated`: for each package of the manifest, the revision that
 //! the toolchain of the project can take and the newest revision.
 //!
-//! The `Compatible` column is the choice of `zan add` (rules 1 to 4 of
-//! 8.4.4 of the spec). The `Latest` column is the newest tag in zan's
+//! The `Compatible` column is the choice of `zan add` (8.4.4 of the
+//! spec). A revision that was made for a lower patch release of the
+//! toolchain shows that release. The `Latest` column is the newest tag in zan's
 //! order, or the tip of the default branch if there are no tags. zan
 //! asks each remote at the same time, up to [`JOBS`] at once. It reads
 //! `lean-toolchain` through a [`Peek`](zan_git::Peek), which fetches no
@@ -284,7 +285,7 @@ fn ask_remote(
         versions: &versions,
         mathlib: name.eq_ignore_ascii_case("mathlib"),
     };
-    checked.compatible = match select(&wanted, ask.have, ToolchainMatch::Strict, source) {
+    checked.compatible = match select(&wanted, ask.have, ToolchainMatch::default(), source) {
         Ok(choice) => Some(choice),
         Err(SelectError::NoMatch { .. } | SelectError::NoMathlibTag { .. }) => None,
         Err(e) => return Err(e.to_diagnostic()),
@@ -400,7 +401,15 @@ impl Report<'_> {
             } else {
                 let compatible = checked.compatible.as_ref().map_or_else(
                     || "none".to_owned(),
-                    |c| rev_cell(&c.rev, &c.commit, checked.tags.contains(&c.rev)),
+                    |c| {
+                        let cell = rev_cell(&c.rev, &c.commit, checked.tags.contains(&c.rev));
+                        match (c.rule, &c.toolchain) {
+                            (Rule::SameMinor, Some(tc)) => {
+                                format!("{cell} (for {})", short_toolchain(&tc.to_string()))
+                            }
+                            _ => cell,
+                        }
+                    },
                 );
                 let (latest, needs) = match &checked.latest {
                     Some(n) => {
@@ -511,6 +520,7 @@ fn rule_name(rule: Rule) -> &'static str {
         Rule::Reservoir => "reservoir",
         Rule::OtherTag => "other-tag",
         Rule::BranchTip => "branch-tip",
+        Rule::SameMinor => "same-minor",
         Rule::Older => "older",
         Rule::Unchecked => "unchecked",
     }
