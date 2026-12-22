@@ -82,6 +82,7 @@ use crate::toolchain::Context;
 use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, write_files};
 pub(crate) use source::LazyGit;
+pub(crate) use source::remote;
 use source::{Prober, RealSource};
 pub(crate) use steps::{Keep, Removal, Runner, tidy};
 
@@ -482,7 +483,12 @@ impl fmt::Debug for Given<'_> {
     }
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
+    /// Reservoir.
+    pub(crate) fn reservoir(&self) -> &'a Reservoir<'a> {
+        self.reservoir
+    }
+
     /// The workspace directory.
     pub(crate) fn ws(&self) -> &Path {
         &self.found.dir

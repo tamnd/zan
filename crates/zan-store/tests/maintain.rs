@@ -769,6 +769,9 @@ fn prune_removes_old_tmp_entries_and_trash() {
     let (_dir, store) = store();
     let tmp = store.tmp().to_path_buf();
     fs::write(tmp.join("old.part"), b"old").unwrap();
+    // A killed `zan outdated` leaves its bare repo in `tmp/`.
+    fs::create_dir_all(tmp.join("peek-1-0/objects/pack")).unwrap();
+    fs::write(tmp.join("peek-1-0/objects/pack/a.pack"), b"pack").unwrap();
     fs::create_dir_all(tmp.join("trash-1/entry")).unwrap();
     fs::write(tmp.join("trash-1/entry/file"), b"x").unwrap();
     thread::sleep(Duration::from_millis(50));
@@ -787,7 +790,7 @@ fn prune_removes_old_tmp_entries_and_trash() {
     options.now = cutoff;
     options.tmp_age = Duration::ZERO;
     let pruned = store.prune(&lock, &options).unwrap();
-    assert_eq!(pruned.tmp, 2);
+    assert_eq!(pruned.tmp, 3);
     assert!(pruned.tmp_bytes > 0);
     assert_eq!(names(&tmp), ["fresh.part"]);
 }

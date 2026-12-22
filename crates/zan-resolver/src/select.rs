@@ -380,6 +380,73 @@ pub fn select(
     selector.run(&refs, mode)
 }
 
+/// The newest revision of a package, as [`newest`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Newest {
+    /// The tag, or the default branch.
+    pub rev: String,
+    /// The commit.
+    pub commit: String,
+    /// `rev` is a tag.
+    pub tag: bool,
+    /// The `lean-toolchain` of the commit. `None` if it has none.
+    pub toolchain: Option<ToolchainVer>,
+}
+
+/// The newest revision of `wanted` in zan's order (8.4.6 of the spec):
+/// the first tag of [`sorted_tags`], or the tip of the default branch if
+/// the remote has no tags. Rule 5 names the same revision in its warning.
+///
+/// # Errors
+///
+/// [`SelectError::NoDefaultBranch`] when the remote has no tags and no
+/// default branch, [`SelectError::UnsafeSubDir`], and the failures of the
+/// source.
+pub fn newest(wanted: &Wanted<'_>, source: &mut dyn Source) -> Result<Newest, SelectError> {
+    let source_error = |cause| SelectError::Source {
+        name: wanted.name.to_owned(),
+        cause,
+    };
+    let path = match wanted.sub_dir {
+        Some(sub) => {
+            check_inside(&join("repo", sub), "repo", false).map_err(|refusal| {
+                SelectError::UnsafeSubDir {
+                    name: wanted.name.to_owned(),
+                    sub_dir: sub.to_owned(),
+                    refusal,
+                }
+            })?;
+            normalize(&join(sub, "lean-toolchain"))
+        }
+        None => "lean-toolchain".to_owned(),
+    };
+    let refs = source.refs(wanted.url).map_err(source_error)?;
+    let (rev, commit, tag) = match sorted_tags(&refs).first() {
+        Some(r) => (tag_name(r).to_owned(), r.commit().to_owned(), true),
+        None => match default_branch(&refs) {
+            Some((name, tip)) => (name.to_owned(), tip.commit().to_owned(), false),
+            None => {
+                return Err(SelectError::NoDefaultBranch {
+                    name: wanted.name.to_owned(),
+                    url: wanted.url.to_owned(),
+                });
+            }
+        },
+    };
+    let at = Location::Git {
+        url: wanted.url.to_owned(),
+        commit: commit.clone(),
+        path,
+    };
+    let bytes = source.read(&at).map_err(source_error)?;
+    Ok(Newest {
+        rev,
+        commit,
+        tag,
+        toolchain: bytes.map(|b| ToolchainVer::from_file(&String::from_utf8_lossy(&b))),
+    })
+}
+
 /// A candidate that was read, for rule 5 and the errors.
 struct Seen {
     rev: String,
@@ -707,7 +774,7 @@ fn tag_name(r: &Ref) -> &str {
 /// The tags of the remote, newest first in zan's order: tags that are
 /// versions (with or without a `v`) by [`StdVer::zan_cmp`], then the other
 /// tags by name, last name first.
-fn sorted_tags(refs: &Refs) -> Vec<&Ref> {
+pub fn sorted_tags(refs: &Refs) -> Vec<&Ref> {
     let mut tags: Vec<(&Ref, Option<StdVer>)> = refs
         .refs
         .iter()
