@@ -283,6 +283,39 @@ fn dry_run_writes_nothing() {
     assert!(!ws.join(".lake").join("packages").exists());
 }
 
+/// A dry run shows only what the real run then does.
+#[test]
+fn a_dry_run_of_an_up_to_date_project_shows_no_step() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, url) = home.package("dep", V38);
+    let ws = home.workspace(V38, &url);
+    ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    let dry = ["update", "--lake-compat", "--dry-run"];
+    let stderr = ok(&home.zan(&ws, &dry));
+    assert!(!stderr.contains("would"), "{stderr}");
+    assert!(stderr.contains("the manifest is up to date"), "{stderr}");
+    let stderr = ok(&home.zan(&ws, &["update", "--dry-run"]));
+    assert!(
+        stderr.contains("Already up to date: zan would write no file"),
+        "{stderr}"
+    );
+
+    // Without its clone, the real run makes the clone and writes no file.
+    let clone = ws.join(".lake").join("packages").join("dep");
+    fs::remove_dir_all(&clone).unwrap();
+    for args in [&dry[..], &["update", "--dry-run"]] {
+        let stderr = ok(&home.zan(&ws, args));
+        assert!(stderr.contains("would check out"), "{stderr}");
+        assert!(!stderr.contains("would write"), "{stderr}");
+        assert!(stderr.contains("the manifest is up to date"), "{stderr}");
+        assert!(!stderr.contains("Already up to date"), "{stderr}");
+        assert!(!clone.exists());
+    }
+}
+
 #[test]
 fn an_unknown_toolchain_needs_the_real_lake() {
     let home = Home::new();

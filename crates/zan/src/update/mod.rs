@@ -935,7 +935,7 @@ impl<'a> Session<'a> {
                     }
                     if job.dry_run {
                         if !job.plain() {
-                            show_plan(&steps, out);
+                            show_plan(&steps::changing(&ws, &mut self.git, &steps)?, out);
                         }
                         out.summary(&format!(
                             "would write {new} to {TOOLCHAIN_FILE}; Lake then runs again with it, so the rest is not known"
@@ -1288,21 +1288,30 @@ fn finish(
         Vec::new()
     };
     if job.dry_run {
+        let steps = steps::changing(last.disk.ws, git, &last.resolution.steps)?;
+        let files: Vec<&str> = new
+            .iter()
+            .filter(|file| file.old != Some(file.bytes))
+            .map(|file| file.rel)
+            .collect();
         if job.plain() {
             plain::show_changes(&rows, out);
-        } else {
-            show_plan(&last.resolution.steps, out);
         }
-        let mut any = false;
-        for file in &new {
-            // Plain mode names only the files that change.
-            if !job.plain() || file.old != Some(file.bytes) {
-                out.summary(&format!("would write {}", file.rel));
-                any = true;
-            }
+        // In plain mode, the table shows the packages that move. With no
+        // change of a file it is empty, but a clone can be missing or at
+        // another commit.
+        if !job.plain() || files.is_empty() {
+            show_plan(&steps, out);
         }
-        if job.plain() && !any {
-            out.summary("Already up to date: zan would write no file");
+        for file in &files {
+            out.summary(&format!("would write {file}"));
+        }
+        if files.is_empty() {
+            out.summary(if job.plain() && steps.is_empty() {
+                "Already up to date: zan would write no file"
+            } else {
+                "the manifest is up to date"
+            });
         }
         hooks::show_plan(last, job, out);
         return Ok(Ended::Done);
@@ -1631,8 +1640,8 @@ fn show_event(event: &zan_resolver::Event, plain: bool, out: &Output) {
     }
 }
 
-/// Show the steps that a dry run would run.
-fn show_plan(steps: &[Step], out: &Output) {
+/// Show the steps that a real run would run, for a dry run.
+fn show_plan(steps: &[&Step], out: &Output) {
     for step in steps {
         let line = match step {
             Step::MovePackagesDir { from, to } => format!("would rename {from} to {to}"),
