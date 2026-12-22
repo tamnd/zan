@@ -1,6 +1,6 @@
 [package]
 name = "zan-manifest"
-description = "Read lake-manifest.json as Lake reads it."
+description = "Read and write lake-manifest.json as Lake does."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

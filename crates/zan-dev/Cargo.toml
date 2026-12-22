@@ -16,6 +16,7 @@ zan-catalogue.workspace = true
 zan-fetch.workspace = true
 zan-fs.workspace = true
 zan-http.workspace = true
+zan-manifest.workspace = true
 zan-store.workspace = true
 zan-toolchain.workspace = true
 zan-version.workspace = true

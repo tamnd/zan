@@ -1,0 +1,3 @@
+{"version": 7, "packagesDir": ".lake/packages", "name": "seven", "lakeDir": ".lake",
+ "packages": [
+  {"url": "https://github.com/leanprover/std4", "type": "git", "subDir": null, "rev": "abc", "name": "std", "manifestFile": "lake-manifest.json", "inputRev": "main", "inherited": false, "configFile": "lakefile.lean"}]}

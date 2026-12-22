@@ -4,6 +4,7 @@
 //! zan-dev catalogue [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]
 //! zan-dev catalogue --check [--data DIR]
 //! zan-dev bench --project DIR --zan DIR [--elan DIR] [--file FILE] [--runs N] [--warmup N] [--only ID]... [--out FILE]
+//! zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]
 //! zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--toolchain NAME] [--file FILE]... [--out FILE]
 //! zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N]
 //!                [--no-faults] [--dir DIR] [--keep]
@@ -21,6 +22,8 @@
 //! tree hash of `zan-store`.
 //!
 //! `bench` times the commands of zan against elan and Lake (spec 13.9).
+//! `manifest-corpus` writes each `lake-manifest.json` of a corpus again and
+//! compares the bytes with the file (spec 08.3.8).
 //! `replay-setup-file` compares the `setup-file` memo of the `lake` proxy
 //! with Lake over many editor requests (spec 18.3).
 //! `stress` runs many processes on one store, kills some of them, and
@@ -30,6 +33,7 @@
 
 mod bench;
 mod catalogue;
+mod manifest_corpus;
 mod measure;
 mod replay;
 mod stress;
@@ -41,10 +45,11 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("catalogue") => catalogue::run(&args[1..]),
         Some("bench") => bench::run(&args[1..]),
+        Some("manifest-corpus") => manifest_corpus::run(&args[1..]),
         Some("replay-setup-file") => replay::run(&args[1..]),
         Some("stress") => stress::run(&args[1..]),
         _ => Err(
-            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
+            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
                 .into(),
         ),
     };
