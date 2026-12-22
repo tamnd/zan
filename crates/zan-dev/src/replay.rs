@@ -15,6 +15,19 @@
 //! changes gives a difference. The seed of the random order is printed, so
 //! that a run can be done again.
 //!
+//! With `--edit-during N`, about one request in N also changes the project
+//! while the proxy runs: an import or a body edit of a source, 100 to 1000
+//! ms after the start. The edit happens only if the proxy still runs then,
+//! so only when the proxy started Lake. The replay does not compare this
+//! answer, because the project changed in the middle of it, but it compares
+//! the next answers as usual. A memo that records the answer of such a run
+//! with the new stat of the edited file gives an old answer later.
+//!
+//! The proxy runs with `ZAN_DEBUG_SETUP_FILE` set, so it tells on stderr if
+//! it answered from its record, and if not, if it recorded the answer of
+//! Lake or why not. The replay counts these lines. A proxy that does not
+//! write them is counted from its resident set and processor time.
+//!
 //! The command writes to the files of the project and puts them back at the
 //! end. Run it on a copy of the project.
 
@@ -25,7 +38,7 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -58,6 +71,15 @@ const LAKE_RSS: u64 = 64 << 20;
 /// the record for a large project can also use more.
 const LAKE_CPU: Duration = Duration::from_millis(20);
 
+/// The variable that makes the proxy tell what it did with each request.
+const DEBUG: &str = "ZAN_DEBUG_SETUP_FILE";
+
+/// The start of the lines of the proxy for [`DEBUG`].
+const DEBUG_LINE: &str = "zan: setup-file: ";
+
+/// The line of [`DEBUG`] for an answer from the record.
+const FROM_RECORD: &str = "from the record";
+
 /// The endings that a body edit puts at the end of a file.
 const BODIES: [&str; 3] = [
     "",
@@ -72,7 +94,7 @@ const LEAN_OPTIONS: [&str; 3] = [
     "synthInstance.maxHeartbeats = 40000",
 ];
 
-const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--toolchain NAME] [--file FILE]... [--out FILE]";
+const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--toolchain NAME] [--file FILE]... [--out FILE]";
 
 #[derive(Debug)]
 struct Options {
@@ -81,6 +103,9 @@ struct Options {
     requests: usize,
     seed: u64,
     edit_every: usize,
+    /// About one request in this many has an edit while the proxy runs.
+    /// 0 for none.
+    edit_during: usize,
     toolchain: Option<String>,
     files: Vec<PathBuf>,
     out: Option<PathBuf>,
@@ -97,6 +122,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             .duration_since(UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos().try_into().unwrap_or(u64::MAX)),
         edit_every: 25,
+        edit_during: 0,
         toolchain: None,
         files: Vec::new(),
         out: None,
@@ -110,6 +136,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--requests" => options.requests = value()?.parse()?,
             "--seed" => options.seed = value()?.parse()?,
             "--edit-every" => options.edit_every = value()?.parse::<usize>()?.max(1),
+            "--edit-during" => options.edit_during = value()?.parse()?,
             "--toolchain" => options.toolchain = Some(value()?.clone()),
             "--file" => options.files.push(PathBuf::from(value()?)),
             "--out" => options.out = Some(PathBuf::from(value()?)),
@@ -779,6 +806,18 @@ fn ran_lake(run: &Run, own_peak: Option<u64>) -> bool {
     }
 }
 
+/// The [`DEBUG`] line of the proxy in `stderr`, with no detail in
+/// parentheses: `from the record`, `recorded`, or `not recorded: ` and the
+/// reason.
+fn outcome(stderr: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(stderr).ok()?;
+    let line = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(DEBUG_LINE))?;
+    Some(line.split(" (").next().unwrap_or(line))
+}
+
 /// A difference between the proxy and Lake.
 #[derive(Debug)]
 struct Difference {
@@ -801,7 +840,69 @@ struct Tally {
     repeats: usize,
     repeats_with_lake: usize,
     refreshed: usize,
+    /// The requests that were to have an edit while the proxy ran.
+    during_tries: usize,
+    /// The edits that happened while the proxy ran.
+    during: Vec<String>,
+    /// What the proxy did with the requests, from its [`DEBUG`] lines.
+    outcomes: BTreeMap<String, usize>,
     differences: Vec<Difference>,
+}
+
+impl Tally {
+    /// `true` if the call `run` of the proxy started Lake: from its
+    /// [`DEBUG`] line, which is counted, or else from [`ran_lake`].
+    fn ran_lake(&mut self, run: &Run, own_peak: Option<u64>) -> bool {
+        match outcome(&run.stderr) {
+            Some(outcome) => {
+                *self.outcomes.entry(outcome.to_owned()).or_default() += 1;
+                outcome != FROM_RECORD
+            }
+            None => ran_lake(run, own_peak),
+        }
+    }
+
+    /// Show and keep a difference at `step` between the answer `lake` of
+    /// Lake and the answer `zan` of the proxy, with the last changes.
+    fn difference(
+        &mut self,
+        step: usize,
+        request: &Request,
+        lake: &Answer,
+        zan: Answer,
+        zan_stderr: Vec<u8>,
+    ) {
+        let start = self.history.len().saturating_sub(5);
+        eprintln!(
+            "difference at step {step}: {} {}: Lake exit {:?} with {} bytes, zan exit {:?} with {} bytes, after: {}",
+            request.file.display(),
+            if request.no_build { "--no-build" } else { "" },
+            lake.code,
+            lake.stdout.len(),
+            zan.code,
+            zan.stdout.len(),
+            self.history[start..].join("; "),
+        );
+        self.differences.push(Difference {
+            step,
+            request: request.clone(),
+            lake: lake.clone(),
+            zan,
+            zan_stderr,
+            events: self.history[start..].to_vec(),
+        });
+    }
+
+    fn progress(&self, done: usize, requests: usize) {
+        let hits = Samples::new(self.hits.iter().copied());
+        eprintln!(
+            "{done}/{requests}: {} differences, {} hits (median {}), Lake ran {} times",
+            self.differences.len(),
+            hits.len(),
+            measure::ms_text(hits.median()),
+            self.lake.len(),
+        );
+    }
 }
 
 /// Runs the real Lake and the proxy.
@@ -857,7 +958,9 @@ impl Runner {
     }
 
     fn zan(&self, request: &Request, header: &[u8]) -> Result<(Answer, Run)> {
-        let run = measure::run(&mut self.command(&self.proxy, request), Some(header), true)?;
+        let mut command = self.command(&self.proxy, request);
+        command.env(DEBUG, "1");
+        let run = measure::run(&mut command, Some(header), true)?;
         let answer = Answer {
             code: run.code,
             stdout: run.stdout.clone(),
@@ -960,9 +1063,29 @@ fn replay(
                 LAKE_RSS >> 20
             );
         }
-        let (zan, run) = runner.zan(request, &header)?;
+        let during = options.edit_during > 0 && rng.below(options.edit_during) == 0;
+        let (zan, run) = if during {
+            tally.during_tries += 1;
+            let (zan, run, edit) = zan_with_edit(runner, project, request, &header, rng)?;
+            if let Some(text) = edit {
+                // The answer comes from the project before and after the
+                // edit. The next requests show if the proxy kept it.
+                tally
+                    .history
+                    .push(format!("{step}: during the run: {text}"));
+                tally.during.push(format!("{step}: {text}"));
+                epoch += 1;
+                asked.insert(index, epoch);
+                tally.ran_lake(&run, own_peak);
+                tally.misses.push(run.wall);
+                continue;
+            }
+            (zan, run)
+        } else {
+            runner.zan(request, &header)?
+        };
         let repeat = asked.insert(index, epoch) == Some(epoch);
-        let ran_lake = ran_lake(&run, own_peak);
+        let ran_lake = tally.ran_lake(&run, own_peak);
         if repeat {
             tally.repeats += 1;
             tally.repeats_with_lake += usize::from(ran_lake);
@@ -978,42 +1101,49 @@ fn replay(
             if fresh == zan {
                 tally.refreshed += 1;
             } else {
-                let start = tally.history.len().saturating_sub(5);
-                eprintln!(
-                    "difference at step {step}: {} {}: Lake exit {:?} with {} bytes, zan exit {:?} with {} bytes, after: {}",
-                    request.file.display(),
-                    if request.no_build { "--no-build" } else { "" },
-                    fresh.code,
-                    fresh.stdout.len(),
-                    zan.code,
-                    zan.stdout.len(),
-                    tally.history[start..].join("; "),
-                );
-                tally.differences.push(Difference {
-                    step,
-                    request: request.clone(),
-                    lake: fresh.clone(),
-                    zan,
-                    zan_stderr: run.stderr,
-                    events: tally.history[start..].to_vec(),
-                });
+                tally.difference(step, request, &fresh, zan, run.stderr);
             }
             answers.insert(key, fresh.seal());
         }
         if (step + 1) % 500 == 0 {
-            let hits = Samples::new(tally.hits.iter().copied());
-            eprintln!(
-                "{}/{}: {} differences, {} hits (median {}), Lake ran {} times",
-                step + 1,
-                options.requests,
-                tally.differences.len(),
-                hits.len(),
-                measure::ms_text(hits.median()),
-                tally.lake.len(),
-            );
+            tally.progress(step + 1, options.requests);
         }
     }
     Ok(tally)
+}
+
+/// Run the proxy for `request`, and edit the imports or the body of a source
+/// 100 to 1000 ms after the start, if the proxy still runs then. The text of
+/// the edit, or `None` if the proxy ended first or no edit was possible.
+fn zan_with_edit(
+    runner: &Runner,
+    project: &mut Project,
+    request: &Request,
+    header: &[u8],
+    rng: &mut Rng,
+) -> Result<(Answer, Run, Option<String>)> {
+    let delay = Duration::from_millis(100 + rng.below(900) as u64);
+    let event = if rng.below(2) == 0 {
+        Event::Import
+    } else {
+        Event::Body
+    };
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| runner.zan(request, header).map_err(|e| e.to_string()));
+        let until = Instant::now() + delay;
+        while !call.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let edit = if call.is_finished() {
+            None
+        } else {
+            project.change(event, rng)?
+        };
+        let (answer, run) = call
+            .join()
+            .map_err(|_| "the call of the proxy panicked")??;
+        Ok((answer, run, edit))
+    })
 }
 
 fn lossy(bytes: &[u8]) -> String {
@@ -1071,6 +1201,10 @@ fn report(
         "repeats": tally.repeats,
         "repeats_with_lake": tally.repeats_with_lake,
         "refreshed": tally.refreshed,
+        "edit_during": options.edit_during,
+        "during_tries": tally.during_tries,
+        "edits_during_run": tally.during,
+        "outcomes": tally.outcomes,
         "differences": differences,
         "history": tally.history,
     })
@@ -1108,6 +1242,21 @@ fn print_summary(tally: &Tally, load_after: Option<[f64; 3]>) {
         "repeats: {}, of which {} ran Lake; answers of Lake that changed with no change of the files (a build ran in between): {}",
         tally.repeats, tally.repeats_with_lake, tally.refreshed
     );
+    if tally.during_tries > 0 {
+        println!(
+            "edits while the proxy ran Lake: {} of {} tries",
+            tally.during.len(),
+            tally.during_tries
+        );
+    }
+    if !tally.outcomes.is_empty() {
+        let outcomes: Vec<String> = tally
+            .outcomes
+            .iter()
+            .map(|(outcome, n)| format!("{outcome} {n}"))
+            .collect();
+        println!("the proxy says: {}", outcomes.join(", "));
+    }
     println!(
         "differences: {}, load after {}",
         tally.differences.len(),
@@ -1139,6 +1288,19 @@ mod tests {
                 "\n"
             )
         );
+    }
+
+    #[test]
+    fn outcomes_come_from_the_last_debug_line() {
+        assert_eq!(
+            outcome(b"lake: note\nzan: setup-file: not recorded: source (a source changed while Lake ran)\n"),
+            Some("not recorded: source")
+        );
+        assert_eq!(
+            outcome(b"zan: setup-file: from the record\n"),
+            Some(FROM_RECORD)
+        );
+        assert_eq!(outcome(b"error: unknown module\n"), None);
     }
 
     #[test]

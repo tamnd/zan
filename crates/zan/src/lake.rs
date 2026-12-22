@@ -461,6 +461,7 @@ pub(crate) fn is_input(name: &[u8]) -> bool {
     const PREFIXES: [&[u8]; 5] = [b"ELAN", b"LAKE", b"LEAN", b"RESERVOIR", b"ZAN"];
     const NAMES: [&[u8]; 5] = [b"HOME", b"XDG_CACHE_HOME", b"XDG_CONFIG_HOME", b"AR", b"CC"];
     name != b"LEAN_RECURSION_COUNT"
+        && name != crate::setup::DEBUG.as_bytes()
         && (PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name))
 }
 
@@ -696,7 +697,13 @@ mod tests {
         ] {
             assert!(is_input(name.as_bytes()), "{name}");
         }
-        for name in ["LEAN_RECURSION_COUNT", "TERM", "SSH_CLIENT", "CCACHE"] {
+        for name in [
+            "LEAN_RECURSION_COUNT",
+            "ZAN_DEBUG_SETUP_FILE",
+            "TERM",
+            "SSH_CLIENT",
+            "CCACHE",
+        ] {
             assert!(!is_input(name.as_bytes()), "{name}");
         }
     }
