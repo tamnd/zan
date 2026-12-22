@@ -4,6 +4,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### For zan developers
+
+- `zan-git` repairs the pack of a revision when git cannot read it. zan checks only the ends of a pack before it uses it, so damage in the middle showed up as a failed checkout, and each later checkout of that revision failed the same way. Now, when git fails to read the files from the pack, zan removes the pack, makes it again from the store and tries once more. git reads from the pack with no network, so a network error cannot hide the damage.
+- `zan-git` makes the pack of a revision faster. The store repository now has a detached `HEAD` at the last revision that zan packed. Before, its `HEAD` named a branch that did not exist, and git pack-objects looked for `HEAD` in all places for refs once for each object: for the 48 000 objects of Mathlib, 600 000 failed file lookups. zan also lists the commits for the pack while git fetches the files of the revision. On a 4-core server, the pack step of the first checkout of Mathlib went from about 3.4 s to 1.1 s. The pack has the same size.
+
 ## 0.0.6 - 2026-12-22
 
 This release makes the Lean server start with less work: when zan answers `lake setup-file` from its record, it reads the state of far fewer files. A project where you turned on the artifact cache of Lake (`LAKE_ARTIFACT_CACHE`) gains less, because zan still checks each file that comes from that cache. `zan self uninstall` now also works for a zan from cargo, Homebrew or Scoop, and `zan cache get` can use a Mathlib mirror on your own computer. From this release, zan has one license, Apache-2.0. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
