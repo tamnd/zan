@@ -405,6 +405,25 @@ fn update_from_cargo_names_cargo() {
     );
 }
 
+/// The files in `dir`.
+fn names(dir: &Path) -> Vec<OsString> {
+    let mut names: Vec<OsString> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The store, the settings and `$ZAN_HOME` that `--purge` removes.
+fn add_data(root: &Path) {
+    fs::create_dir_all(root.join("cache/toolchains")).unwrap();
+    fs::write(root.join("cache/toolchains/x"), [0; 2048]).unwrap();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(root.join("config/zan.toml"), "x = 1\n").unwrap();
+    fs::create_dir_all(root.join("zan-home")).unwrap();
+}
+
 #[test]
 fn uninstall_from_cargo_removes_the_proxies() {
     let root = tempfile::tempdir().unwrap();
@@ -415,17 +434,89 @@ fn uninstall_from_cargo_removes_the_proxies() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let out = run(&zan, root, &["self", "uninstall"]);
     let err = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(out.status.success(), "{err}");
     assert!(err.contains("Removed 8 proxies from "), "{err}");
-    assert!(err.contains("Run `cargo uninstall zan`"), "{err}");
+    assert_eq!(
+        err.lines().last(),
+        Some("Now run `cargo uninstall zan`"),
+        "{err}"
+    );
     assert!(zan.exists());
     if cfg!(unix) {
-        let left: Vec<OsString> = fs::read_dir(&bin)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(left, [OsString::from("zan")]);
+        assert_eq!(names(&bin), [OsString::from("zan")]);
     }
+}
+
+#[test]
+fn uninstall_purge_from_cargo_keeps_only_the_binary() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let zan = cargo_root(root);
+    let bin = zan.parent().unwrap().to_owned();
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    add_data(root);
+
+    // Without `--yes` and with no terminal, zan removes nothing.
+    let out = run(&zan, root, &["self", "uninstall", "--purge"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("--yes"), "{err}");
+    assert_eq!(names(&bin).len(), 9);
+    assert!(root.join("cache/toolchains/x").exists());
+
+    let out = run(&zan, root, &["self", "uninstall", "--purge", "--yes"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("Z0309"), "{err}");
+    assert!(err.contains("Removed 8 proxies from "), "{err}");
+    assert!(err.contains("of data in 3 directories"), "{err}");
+    assert_eq!(
+        err.lines().last(),
+        Some("Now run `cargo uninstall zan`"),
+        "{err}"
+    );
+    for dir in ["cache", "config", "zan-home"] {
+        assert!(!root.join(dir).exists(), "{dir}");
+    }
+    assert!(zan.exists());
+    assert!(root.join("tools/.crates.toml").exists());
+    if cfg!(unix) {
+        assert_eq!(names(&bin), [OsString::from("zan")]);
+    }
+}
+
+#[test]
+fn uninstall_purge_from_scoop_keeps_the_package() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("scoop").join("apps").join("zan").join("current");
+    let zan = copy_zan(&bin);
+    // The package of Scoop makes its own proxies. zan does not touch them.
+    common::place_copy(Path::new(BIN), &proxy(&bin, "lean"));
+    add_data(root);
+    let out = run(
+        &zan,
+        root,
+        &["self", "uninstall", "--purge", "--yes", "--json"],
+    );
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout} {}", text(&out.stderr));
+    assert!(stdout.contains(r#""type":"self.uninstall""#), "{stdout}");
+    assert!(stdout.contains(r#""manager":"Scoop""#), "{stdout}");
+    assert!(
+        stdout.contains(r#""next":"Now run `scoop uninstall zan`""#),
+        "{stdout}"
+    );
+    for dir in ["cache", "config", "zan-home"] {
+        assert!(!root.join(dir).exists(), "{dir}");
+    }
+    assert_eq!(names(&bin).len(), 2);
+
+    let out = run(&zan, root, &["self", "uninstall"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err.trim_end(), "Now run `scoop uninstall zan`");
 }
 
 #[test]
@@ -438,13 +529,12 @@ fn uninstall_of_a_bare_binary_names_the_file() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let out = run(&zan, root, &["self", "uninstall"]);
     let err = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(out.status.success(), "{err}");
     assert!(err.contains("Removed 8 proxies from "), "{err}");
-    assert!(
-        err.contains("or remove zan with the tool that installed it"),
-        "{err}"
-    );
-    assert!(err.contains(&format!("zan{EXE}`")), "{err}");
+    let last = err.lines().last().unwrap_or_default();
+    assert!(last.starts_with("Now remove `"), "{err}");
+    assert!(last.ends_with(&format!("zan{EXE}`")), "{err}");
+    assert!(zan.exists());
 }
 
 #[test]

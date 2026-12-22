@@ -7,9 +7,9 @@
 //! binary and the proxies. [`uninstall`] removes what the installer added.
 //!
 //! zan never changes the files of elan. A zan that a package manager
-//! installed has no receipt, and then zan tells the user to use the package
-//! manager. `cargo install` gives only the binary, so [`link_proxies`] makes
-//! the proxies next to it.
+//! installed has no receipt. `zan self update` then tells the user to use
+//! the package manager, and [`uninstall`] keeps the binary. `cargo install`
+//! gives only the binary, so [`link_proxies`] makes the proxies next to it.
 
 mod archive;
 mod error;
