@@ -174,16 +174,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Tree(args) => graph::run_tree(&args, &cli.global, &out),
         Command::Why(args) => graph::run_why(&args, &cli.global, &out),
         Command::Outdated => outdated::run(&cli.global, &out),
-        // Plain `zan lock` writes the manifest, and comes later.
-        Command::Lock(args) if args.check || args.normalize => {
-            lock::run(&args, &cli.global, &out)
-        }
-        Command::Lock(_) => out.error(
-            &format!(
-                "`zan lock` without --check or --normalize is not available in zan {VERSION}. See {PLAN_URL} for the plan"
-            ),
-            Exit::Failure,
-        ),
+        Command::Lock(args) => lock::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }

@@ -403,6 +403,7 @@ fn input(golden: &Golden) -> Input {
     Input {
         root,
         to_update,
+        keep_pins: false,
         update_toolchain,
         url_map,
         clones,

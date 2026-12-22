@@ -1,7 +1,9 @@
-//! `zan lock --check` and `zan lock --normalize` on a workspace that the
-//! test writes to the disk. The root `app` requires `mathlib` from Git,
-//! and `mathlib` requires `batteries`. The clones are directories with a
-//! `.git/HEAD` file at the pin. No test uses Git, Lean or the network.
+//! `zan lock`, `zan lock --check` and `zan lock --normalize` on a
+//! workspace that the test writes to the disk. In the first tests, the
+//! root `app` requires `mathlib` from Git, and `mathlib` requires
+//! `batteries`. The clones are directories with a `.git/HEAD` file at the
+//! pin. The last tests use Git repositories on the disk. No test uses Lean
+//! or the network.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -164,7 +166,7 @@ fn a_new_revision_is_drift() {
         "{text}"
     );
     assert!(
-        text.contains("hint: Run `zan update mathlib` to move mathlib to v2"),
+        text.contains("hint: Run `zan lock` to move mathlib to v2"),
         "{text}"
     );
     assert!(
@@ -430,6 +432,27 @@ fn a_git_require_with_another_sub_dir_is_drift() {
 }
 
 #[test]
+fn a_sub_dir_that_zan_cannot_compare_does_not_hide_a_new_revision() {
+    let ws = with_sub_dir(None);
+    ws.write(
+        "lakefile.toml",
+        &format!("{}subDir = \"a\\\\b\"\n", root("v2")),
+    );
+    let (code, text) = ws.check(&[]);
+    assert_eq!(code, 1, "{text}");
+    assert!(
+        text.contains(
+            "lake-manifest.json pins mathlib at 1111111 from v1, but lakefile.toml asks for v2"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("mathlib: zan cannot compare the directory lib of the manifest with"),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_reservoir_require_is_named_when_zan_did_not_check_it() {
     let ws = Ws::new();
     ws.write(
@@ -482,11 +505,28 @@ fn a_lean_root_needs_its_toolchain() {
 }
 
 #[test]
-fn plain_lock_is_not_available_yet() {
+fn plain_lock_changes_nothing_when_the_manifest_matches() {
     let ws = Ws::new();
     let out = ws.zan(&["lock"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("without --check or --normalize"));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(
+            "lake-manifest.json matches lakefile.toml and the lakefiles of the packages, so zan lock changes nothing"
+        ),
+        "{text}"
+    );
+    assert_eq!(ws.read("lake-manifest.json"), good_manifest());
+
+    ws.write("lakefile.toml", &root("v2"));
+    let out = ws.zan(&["lock", "--locked"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("`zan lock` can change the manifest, and `--locked` does not allow a change"),
+        "{text}"
+    );
+    assert_eq!(ws.read("lake-manifest.json"), good_manifest());
 }
 
 #[test]
@@ -672,10 +712,11 @@ impl Repos {
         );
     }
 
-    /// Run `zan lock --check`, which must find `headline`, then the
-    /// command of its first hint, then `zan lock --check` again, which
-    /// must pass.
-    fn repair(&self, ws: &Path, headline: &str, command: &str) {
+    /// Run `zan lock --check`, which must find `headline` and give
+    /// `zan lock` as its first hint. Then run `zan lock`, which may change
+    /// the manifest only. Then `zan lock --check` must pass, and a second
+    /// `zan lock` must change nothing.
+    fn repair(&self, ws: &Path, headline: &str) {
         let out = self.zan(ws, &["lock", "--check"]);
         let text = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(out.status.code(), Some(1), "{text}");
@@ -685,23 +726,76 @@ impl Repos {
             .find_map(|l| l.split_once("Run `").map(|(_, rest)| rest))
             .and_then(|rest| rest.split_once('`'))
             .unwrap_or_else(|| panic!("no hint: {text}"));
-        let hint = hint.to_owned();
-        assert_eq!(hint, command, "{text}");
-        let args: Vec<&str> = hint.split(' ').skip(1).collect();
-        let out = self.zan(ws, &args);
+        assert_eq!(hint, "zan lock", "{text}");
+        let before = disk(ws);
+        let out = self.zan(ws, &["lock"]);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
         assert!(
-            out.status.success(),
-            "{hint}: {}",
-            String::from_utf8_lossy(&out.stderr)
+            text.contains("wrote lake-manifest.json. zan checked out nothing"),
+            "{text}"
         );
+        assert_eq!(disk(ws), before, "zan lock changed more than the manifest");
         let out = self.zan(ws, &["lock", "--check"]);
         let text = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(0), "after `{hint}`: {text}");
+        assert_eq!(out.status.code(), Some(0), "after `zan lock`: {text}");
         assert!(
             text.contains("lake-manifest.json matches lakefile.toml"),
             "{text}"
         );
+        let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+        let out = self.zan(ws, &["lock"]);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("so zan lock changes nothing"), "{text}");
+        assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
     }
+
+    /// Add a commit to the branch `main` of the repository `name`.
+    fn advance(&self, name: &str) {
+        let dir = self.root.join("up").join(name);
+        fs::write(dir.join("NEWS"), "new\n").unwrap();
+        self.git(&dir, &["add", "-A"]);
+        self.git(&dir, &["commit", "-q", "-m", "new"]);
+    }
+}
+
+/// Each file and directory of the workspace `ws` but the manifest and
+/// the lock of zan, with the bytes of each file. `.lake` itself is not in
+/// the list, because the lock of zan is in it.
+fn disk(ws: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(ws: &Path, dir: &Path, seen: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path.strip_prefix(ws).unwrap().to_path_buf();
+            if rel == Path::new("lake-manifest.json") || rel == Path::new(".lake/zan") {
+                continue;
+            }
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                if rel != Path::new(".lake") {
+                    seen.insert(rel, None);
+                }
+                walk(ws, &path, seen);
+            } else {
+                seen.insert(rel, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut seen = BTreeMap::new();
+    walk(ws, ws, &mut seen);
+    seen
+}
+
+/// The entries of the manifest of `ws`, by name.
+fn pins(ws: &Path) -> BTreeMap<String, serde_json::Value> {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(ws.join("lake-manifest.json")).unwrap()).unwrap();
+    manifest["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["name"].as_str().unwrap().to_owned(), e.clone()))
+        .collect()
 }
 
 /// The `file://` URL of a local path, also on Windows.
@@ -727,7 +821,7 @@ fn git_require(name: &str, url: &str, extra: &str) -> String {
 }
 
 #[test]
-fn zan_update_repairs_no_manifest_and_a_new_require() {
+fn zan_lock_repairs_no_manifest_and_a_new_require() {
     if !git_works() {
         return;
     }
@@ -738,8 +832,10 @@ fn zan_update_repairs_no_manifest_and_a_new_require() {
     r.repair(
         &ws,
         "The workspace has no lake-manifest.json, and lakefile.toml has 1 `require`",
-        "zan update",
     );
+    let a_pin = pins(&ws)["a"].clone();
+    // `zan update` would move `a` to the new commit. `zan lock` keeps it.
+    r.advance("a");
     fs::write(
         ws.join("lakefile.toml"),
         format!(
@@ -752,12 +848,12 @@ fn zan_update_repairs_no_manifest_and_a_new_require() {
     r.repair(
         &ws,
         "lake-manifest.json has no entry for b, which lakefile.toml requires",
-        "zan update b",
     );
+    assert_eq!(pins(&ws)["a"], a_pin);
 }
 
 #[test]
-fn zan_update_repairs_a_missing_entry_of_a_dependency() {
+fn zan_lock_repairs_a_missing_entry_of_a_dependency() {
     if !git_works() {
         return;
     }
@@ -766,9 +862,8 @@ fn zan_update_repairs_a_missing_entry_of_a_dependency() {
     let a = r.repo("a", ".", &git_require("c", &c, ""));
     let ws = r.workspace(&git_require("a", &a, ""));
     r.update(&ws);
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(ws.join("lake-manifest.json")).unwrap()).unwrap();
-    let mut manifest = manifest;
+    let good = fs::read(ws.join("lake-manifest.json")).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_slice(&good).unwrap();
     manifest["packages"]
         .as_array_mut()
         .unwrap()
@@ -778,22 +873,34 @@ fn zan_update_repairs_a_missing_entry_of_a_dependency() {
         serde_json::to_string_pretty(&manifest).unwrap(),
     )
     .unwrap();
+    r.advance("a");
     r.repair(
         &ws,
         "lake-manifest.json has no entry for c, which a requires",
-        "zan update a",
     );
+    // `a` keeps its pin, and `c` comes back as `zan update` wrote it.
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), good);
 }
 
 #[test]
-fn zan_update_repairs_a_new_url_and_a_new_revision() {
+fn zan_lock_repairs_a_new_url_and_a_new_revision() {
     if !git_works() {
         return;
     }
     let mut r = Repos::new();
     let a = r.repo("a", ".", "");
-    let ws = r.workspace(&git_require("a", &a, ""));
+    let b = r.repo("b", ".", "");
+    let requires = |rev: &str| {
+        format!(
+            "{}{}",
+            git_require("a", &a, "").replace("rev = \"main\"", &format!("rev = \"{rev}\"")),
+            git_require("b", &b, "")
+        )
+    };
+    let ws = r.workspace(&requires("main"));
     r.update(&ws);
+    let b_pin = pins(&ws)["b"].clone();
+    r.advance("b");
     // A mirror of `a`, through the map.
     let mirror = r.root.join("mirror/a");
     fs::create_dir_all(r.root.join("mirror")).unwrap();
@@ -802,7 +909,8 @@ fn zan_update_repairs_a_new_url_and_a_new_revision() {
         &["clone", "-q", "--bare", &a, mirror.to_str().unwrap()],
     );
     r.urls.insert("a".to_owned(), file_url(&mirror));
-    r.repair(&ws, "but LAKE_PKG_URL_MAP gives file://", "zan update a");
+    r.repair(&ws, "but LAKE_PKG_URL_MAP gives file://");
+    assert_eq!(pins(&ws)["a"]["url"], file_url(&mirror));
     // A tag in place of the branch.
     r.git(&r.root.join("up/a"), &["tag", "v1"]);
     r.git(
@@ -811,15 +919,16 @@ fn zan_update_repairs_a_new_url_and_a_new_revision() {
     );
     fs::write(
         ws.join("lakefile.toml"),
-        format!("name = \"app\"\n{}", git_require("a", &a, ""))
-            .replace("rev = \"main\"", "rev = \"v1\""),
+        format!("name = \"app\"\n{}", requires("v1")),
     )
     .unwrap();
-    r.repair(&ws, "but lakefile.toml asks for v1", "zan update a");
+    r.repair(&ws, "but lakefile.toml asks for v1");
+    assert_eq!(pins(&ws)["a"]["inputRev"], "v1");
+    assert_eq!(pins(&ws)["b"], b_pin);
 }
 
 #[test]
-fn zan_update_repairs_a_new_sub_dir() {
+fn zan_lock_repairs_a_new_sub_dir() {
     if !git_works() {
         return;
     }
@@ -844,12 +953,11 @@ fn zan_update_repairs_a_new_sub_dir() {
     r.repair(
         &ws,
         "lake-manifest.json gets a from the subdirectory lib of its repository, but lakefile.toml gives the subdirectory src",
-        "zan update a",
     );
 }
 
 #[test]
-fn zan_update_repairs_a_new_directory_a_copy_and_a_new_kind() {
+fn zan_lock_repairs_a_new_directory_a_copy_and_a_new_kind() {
     if !git_works() {
         return;
     }
@@ -869,13 +977,11 @@ fn zan_update_repairs_a_new_directory_a_copy_and_a_new_kind() {
     r.repair(
         &ws,
         "lake-manifest.json gets a from the directory deps/a, but lakefile.toml gives deps/b",
-        "zan update a",
     );
     fs::write(ws.join("lakefile.toml"), path("deps/b", "copy = true\n")).unwrap();
     r.repair(
         &ws,
         "lakefile.toml asks for a copy of the directory of a, but lake-manifest.json has no copy",
-        "zan update a",
     );
     fs::write(
         ws.join("lakefile.toml"),
@@ -885,12 +991,11 @@ fn zan_update_repairs_a_new_directory_a_copy_and_a_new_kind() {
     r.repair(
         &ws,
         "lake-manifest.json has a as a directory, but lakefile.toml requires it from Git",
-        "zan update a",
     );
 }
 
 #[test]
-fn zan_update_repairs_entries_that_nothing_requires() {
+fn zan_lock_repairs_entries_that_nothing_requires() {
     if !git_works() {
         return;
     }
@@ -904,7 +1009,10 @@ fn zan_update_repairs_entries_that_nothing_requires() {
         git_require("b", &b, "")
     ));
     r.update(&ws);
-    // `b` is no longer required.
+    // `b` is no longer required. Its entry goes, and the others stay.
+    let mut want = pins(&ws);
+    want.remove("b");
+    r.advance("a");
     fs::write(
         ws.join("lakefile.toml"),
         format!("name = \"app\"\n{}", git_require("a", &a, "")),
@@ -913,9 +1021,10 @@ fn zan_update_repairs_entries_that_nothing_requires() {
     r.repair(
         &ws,
         "lake-manifest.json has an entry for b, but lakefile.toml does not require it",
-        "zan update b",
     );
-    // `c` is no longer required by `a`, and `a` moved past it.
+    assert_eq!(pins(&ws), want);
+    // `c` is no longer required by `a`, and `a` moved past it. The entry
+    // of `c`, which only `a` brought in, goes.
     let up_a = r.root.join("up/a");
     fs::write(up_a.join("lakefile.toml"), "name = \"a\"\n").unwrap();
     r.git(&up_a, &["commit", "-q", "-am", "no c"]);
@@ -924,17 +1033,19 @@ fn zan_update_repairs_entries_that_nothing_requires() {
     r.git(&clone, &["checkout", "-q", "FETCH_HEAD"]);
     let head = r.git(&clone, &["rev-parse", "HEAD"]);
     let text = fs::read_to_string(ws.join("lake-manifest.json")).unwrap();
-    let old = r.git(&r.root.join("up/a"), &["rev-parse", "HEAD~1"]);
+    let old = want["a"]["rev"].as_str().unwrap().to_owned();
     fs::write(ws.join("lake-manifest.json"), text.replace(&old, &head)).unwrap();
+    let mut want = pins(&ws);
+    want.remove("c");
     r.repair(
         &ws,
         "lake-manifest.json has an entry for c, but no package of the workspace requires it",
-        "zan update c",
     );
+    assert_eq!(pins(&ws), want);
 }
 
 #[test]
-fn zan_update_repairs_another_packages_dir() {
+fn zan_lock_repairs_another_packages_dir() {
     if !git_works() {
         return;
     }
@@ -942,6 +1053,8 @@ fn zan_update_repairs_another_packages_dir() {
     let a = r.repo("a", ".", "");
     let ws = r.workspace(&git_require("a", &a, ""));
     r.update(&ws);
+    let want = pins(&ws);
+    r.advance("a");
     fs::write(
         ws.join("lakefile.toml"),
         format!(
@@ -953,6 +1066,45 @@ fn zan_update_repairs_another_packages_dir() {
     r.repair(
         &ws,
         "lake-manifest.json has the packages directory .lake/packages, but the workspace uses deps",
-        "zan update",
+    );
+    assert_eq!(pins(&ws), want);
+    assert!(!ws.join("deps").exists());
+}
+
+#[test]
+fn zan_lock_stops_when_the_new_pins_need_another_toolchain() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let a = r.repo("a", ".", "");
+    let ws = r.workspace(&git_require("a", &a, ""));
+    r.update(&ws);
+    let up_a = r.root.join("up/a");
+    fs::write(up_a.join("lean-toolchain"), "leanprover/lean4:v4.39.0\n").unwrap();
+    r.git(&up_a, &["commit", "-q", "-am", "v4.39.0"]);
+    r.git(&up_a, &["tag", "v2"]);
+    fs::write(
+        ws.join("lakefile.toml"),
+        format!("name = \"app\"\n{}", git_require("a", &a, ""))
+            .replace("rev = \"main\"", "rev = \"v2\""),
+    )
+    .unwrap();
+    let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+    let out = r.zan(&ws, &["lock"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("the new pins need the toolchain leanprover/lean4:v4.39.0, and `zan lock` does not change lean-toolchain"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Run `zan update a` to change the pins and lean-toolchain together"),
+        "{text}"
+    );
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
+    assert_eq!(
+        fs::read_to_string(ws.join("lean-toolchain")).unwrap(),
+        format!("{V38}\n")
     );
 }

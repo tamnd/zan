@@ -110,7 +110,7 @@ use crate::toolchain::Context;
 use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, write_files};
 use hooks::MATHLIB;
-pub(crate) use plain::{cache_note, check_names, mathlib_clone_pins};
+pub(crate) use plain::{cache_note, changes, check_names, mathlib_clone_pins, show_changes};
 pub(crate) use source::LazyGit;
 pub(crate) use source::Prober;
 use source::RealSource;
@@ -194,6 +194,13 @@ pub(crate) enum Error {
     },
     /// zan cannot take the lock of the workspace.
     Lock(LockError),
+    /// The new pins of `zan lock` need another toolchain.
+    NewToolchain {
+        /// The toolchain.
+        toolchain: String,
+        /// The packages that `zan lock` updated.
+        names: Vec<Name>,
+    },
 }
 
 impl Error {
@@ -212,7 +219,7 @@ impl Error {
             },
             Error::Unsafe { .. } => Code::UnsafePackagePath,
             Error::Git(e) => e.code(),
-            Error::TooManyRestarts { .. } => Code::ToolchainConflict,
+            Error::TooManyRestarts { .. } | Error::NewToolchain { .. } => Code::ToolchainConflict,
             Error::Plan { .. } | Error::Changed { .. } => Code::Invariant,
             Error::Lock(LockError::Io(e)) => match e.kind() {
                 io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
@@ -251,6 +258,16 @@ impl Error {
             }
             Error::Changed { .. } => {
                 Diagnostic::new(self.code(), self.to_string()).hint("Run `zan update` again")
+            }
+            Error::NewToolchain { names, .. } => {
+                let mut command = "zan update".to_owned();
+                for name in names {
+                    command.push(' ');
+                    command.push_str(&name.to_string_unescaped());
+                }
+                Diagnostic::new(self.code(), self.to_string()).hint(format!(
+                    "Run `{command}` to change the pins and {TOOLCHAIN_FILE} together"
+                ))
             }
             Error::Lock(LockError::Io(_)) => Diagnostic::new(self.code(), self.to_string()),
             Error::Lock(_) => Diagnostic::new(self.code(), self.to_string())
@@ -293,6 +310,10 @@ impl fmt::Display for Error {
                 path.display()
             ),
             Error::Lock(e) => write!(f, "cannot lock the workspace: {e}"),
+            Error::NewToolchain { toolchain, .. } => write!(
+                f,
+                "the new pins need the toolchain {toolchain}, and `zan lock` does not change {TOOLCHAIN_FILE}"
+            ),
         }
     }
 }
@@ -631,6 +652,10 @@ pub(crate) enum Style {
     /// `--lake-compat`, `zan add` and `zan remove`: the messages of Lake
     /// only, and `lean-toolchain` as Lake writes it.
     Lake,
+    /// `zan lock`: keep each pin that is not in `to_update`, and write
+    /// the manifest only. A new toolchain is an error, because `zan lock`
+    /// does not run the steps or change `lean-toolchain`.
+    Lock,
 }
 
 /// What the update does with the `post_update` hooks.
@@ -901,6 +926,13 @@ impl<'a> Session<'a> {
                 }
                 Outcome::Restart { toolchain, steps } => {
                     let new = toolchain.to_string();
+                    if job.style == Style::Lock {
+                        return Err(Error::NewToolchain {
+                            toolchain: new,
+                            names: job.to_update.clone(),
+                        }
+                        .into());
+                    }
                     if job.dry_run {
                         if !job.plain() {
                             show_plan(&steps, out);
@@ -1171,6 +1203,7 @@ fn input_of(
     };
     Ok(Input {
         to_update: job.to_update.clone(),
+        keep_pins: job.style == Style::Lock,
         update_toolchain: job.update_toolchain,
         url_map: url_map.clone(),
         clones,
