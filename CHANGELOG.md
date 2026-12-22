@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Changed
+
+- zan now has one license, the Apache License 2.0. Before, you could choose between it and the MIT license. The releases up to 0.0.5 keep both.
+
 ### For zan developers
 
 - `zan-manifest` now writes `lake-manifest.json` with the bytes that Lake writes, in each format from version `7` to `1.3.0`. For example, `manifest.to_text(Format::V1_1)` gives the file that Lake of Lean v4.10 to v4.29 writes. `Format::of_toolchain` gives the format that the Lake of a toolchain writes, and `unknown_fields` lists the fields that Lake drops when it writes. No command writes manifests yet.

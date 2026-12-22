@@ -60,4 +60,4 @@ All text in this repository uses simple technical English. Read [STYLE.md](STYLE
 
 ## License
 
-By contributing, you agree that your contributions are dual licensed under the MIT license and the Apache License, Version 2.0.
+By contributing, you agree that your contributions are licensed under the [Apache License, Version 2.0](LICENSE).

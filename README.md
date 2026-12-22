@@ -4,7 +4,7 @@ zan installs Lean 4, picks the right version for each project, and gets Mathlib 
 
 [![CI](https://github.com/tamnd/zan/actions/workflows/ci.yml/badge.svg)](https://github.com/tamnd/zan/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/zan)](https://crates.io/crates/zan)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
 
 It does the work of [elan](https://github.com/leanprover/elan), and it runs Lake for you with your existing projects. zan is in early development: expect rough edges, and please [report them](https://github.com/tamnd/zan/issues).
 
@@ -67,9 +67,6 @@ Read [CONTRIBUTING.md](https://github.com/tamnd/zan/blob/main/CONTRIBUTING.md) b
 
 ## License
 
-zan is licensed under either of these licenses, at your option:
+zan is licensed under the [Apache License, Version 2.0](https://github.com/tamnd/zan/blob/main/LICENSE).
 
-- [Apache License, Version 2.0](https://github.com/tamnd/zan/blob/main/LICENSE-APACHE)
-- [MIT license](https://github.com/tamnd/zan/blob/main/LICENSE-MIT)
-
-Unless you state otherwise, any contribution that you submit for inclusion in zan is dual licensed as above, without additional terms or conditions.
+Unless you state otherwise, any contribution that you submit for inclusion in zan has the same license, without additional terms or conditions.
