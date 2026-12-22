@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `ZAN_NO_SYNC=1` makes `zan toolchain install` (and the install that a proxy starts) return without a wait for the disk. zan does not sync the files, the directories or the file system. An empty value, `0` and `false` keep the syncs. The hash checks and the order of the renames do not change. Use it only on a machine that nobody uses after the job, such as a GitHub-hosted runner: after a power loss the store can have damaged files, and `zan doctor --deep` finds them. On a GitHub runner, a toolchain install and a cold `zan cache get` after it took 3.2 s less, of about 41 s (median of 6 runs). The install alone returns about 9 s earlier, but its data must still go to the disk, and the next step waits for a part of it.
+
 ### Changed
 
 - On Linux 5.8 and later, `zan toolchain install` makes the names of a new toolchain durable with one `syncfs` in place of an `fsync` for each of its about 920 directories. On a busy disk this step went from a median of 36.5 s to 3.9 s. On older kernels, where `syncfs` does not report a failed write, on macOS and on Windows, zan still syncs each directory, and it does so too when `syncfs` fails.
