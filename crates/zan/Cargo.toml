@@ -6,7 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
+documentation = "https://zan.tamnd.com/docs/"
+readme = "../../README.md"
+keywords = ["lean", "lean4", "mathlib", "elan", "lake"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["tests/**"]
 
 [[bin]]
 name = "zan"
@@ -40,6 +46,16 @@ windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# `cargo binstall zan` downloads the release archive and builds nothing.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/zan-{ target }.tar.gz"
+bin-dir = "zan-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/zan-{ target }.zip"
+pkg-fmt = "zip"
 
 [lints]
 workspace = true

@@ -48,6 +48,12 @@ We use insta for snapshot tests of command output. When the output changes on pu
 - Add one `type:` label and one or more `area:` labels.
 - CI must pass before a merge. We squash commits when we merge.
 
+## Releases
+
+1. Change the version in `Cargo.toml` and add a `## <version>` section to `CHANGELOG.md`.
+2. Push the tag `v<version>`. The release workflow builds the archives, makes the GitHub release, and publishes the crates and the container image.
+3. Run `installer/packages.sh <version> <sha256.sum> <directory>` with the checksum file of the release. Commit `zan.rb` to `Formula/` in `tamnd/homebrew-tap` and `zan.json` to `bucket/` in `tamnd/scoop-bucket`.
+
 ## Writing rules
 
 All text in this repository uses simple technical English. Read [STYLE.md](STYLE.md). In short: use short sentences, use the active voice, and use one word for one meaning.
