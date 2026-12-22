@@ -280,6 +280,34 @@ pub(crate) fn redact(url: &reqwest::Url) -> String {
     url.to_string()
 }
 
+/// The URL without its user name, password, query and fragment, so that it
+/// is safe to show in an error or a log. A text that is not a valid URL
+/// loses the same parts.
+///
+/// ```
+/// use zan_http::redact_url;
+/// assert_eq!(
+///     redact_url("http://user:token@mirror.example/a?sig=s"),
+///     "http://mirror.example/a"
+/// );
+/// assert_eq!(redact_url("http://user:token@bad host/a#f"), "http://bad host/a");
+/// ```
+pub fn redact_url(url: &str) -> String {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        return redact(&parsed);
+    }
+    let url = &url[..url.find(['?', '#']).unwrap_or(url.len())];
+    let Some(at) = url.find("://") else {
+        return url.to_owned();
+    };
+    let rest = &url[at + 3..];
+    let end = rest.find('/').unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(user) => format!("{}{}", &url[..at + 3], &rest[user + 1..]),
+        None => url.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -189,7 +189,7 @@ impl<'c> Body<'c> {
     async fn request(&mut self) -> Result<Response, Failure> {
         let mut request = self
             .client
-            .http
+            .http_for(&self.url)
             .request(self.method.clone(), self.url.clone())
             .headers(self.headers.clone());
         if let Some(payload) = &self.payload {
