@@ -16,12 +16,14 @@ mod deps;
 mod doctor;
 mod elan;
 mod gc_data;
+mod graph;
 #[cfg(unix)]
 mod lake;
 mod maintain;
 mod net;
 mod project;
 mod proxy;
+mod screen;
 mod selfcmd;
 #[cfg(unix)]
 mod serve;
@@ -60,6 +62,8 @@ const AVAILABLE: &[&str] = &[
     "update",
     "add",
     "remove",
+    "tree",
+    "why",
     "self update",
     "self install",
     "self uninstall",
@@ -163,6 +167,8 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Update(args) => update::run(&args, &cli.global, &out),
         Command::Add(args) => deps::run_add(&args, &cli.global, &out),
         Command::Remove(args) => deps::run_remove(&args, &cli.global, &out),
+        Command::Tree(args) => graph::run_tree(&args, &cli.global, &out),
+        Command::Why(args) => graph::run_why(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }

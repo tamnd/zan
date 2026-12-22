@@ -1834,6 +1834,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
+ "terminal_size",
  "windows-sys 0.61.2",
  "zan-cache-lake",
  "zan-cache-mathlib",

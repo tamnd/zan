@@ -81,6 +81,6 @@ pub use model::{
 };
 pub use name::{Name, PackageName, quote};
 pub use template::{CONFIG_FILES, File, Lang, Options, Plan, Template, plan};
-pub use unknown::UnknownKey;
+pub use unknown::{UnknownKey, nearest};
 pub use ver::{Comparator, CompareOp, InputVer, StdVer, VerRange};
 pub use version::lean_version;

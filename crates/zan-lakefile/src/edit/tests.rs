@@ -418,3 +418,12 @@ fn add_then_remove_gives_the_same_bytes() {
         }
     }
 }
+
+#[test]
+fn require_lines_of_tables_and_inline_tables() {
+    let text = "name = \"a\"\r\n\r\n# tactics\r\n[[require]]\r\nname = \"b\"\r\n\r\n[[require]]\r\nname = \"c\"";
+    assert_eq!(parse(text, 37).require_lines(), Some(vec![4, 7]));
+    let text = "name = \"a\"\nrequire = [\n  {name = \"b\"},\n  {name = \"c\"}]\n";
+    assert_eq!(parse(text, 37).require_lines(), Some(vec![3, 4]));
+    assert_eq!(parse("name = \"a\"\n", 37).require_lines(), Some(vec![]));
+}

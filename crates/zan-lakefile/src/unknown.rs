@@ -222,6 +222,18 @@ fn confusion(table: &str, key: &str) -> Option<&'static str> {
     }
 }
 
+/// The name in `names` that is nearest to `key`, for a "did you mean"
+/// hint. It must be at most 2 edits away, or at most a third of the
+/// length of `key`.
+///
+/// ```
+/// assert_eq!(zan_lakefile::nearest("batterie", &["aesop", "batteries"]).as_deref(), Some("batteries"));
+/// assert_eq!(zan_lakefile::nearest("mathlib", &["aesop"]), None);
+/// ```
+pub fn nearest(key: &str, names: &[&str]) -> Option<String> {
+    suggest(key, names)
+}
+
 /// The nearest name, if it is at most 2 edits away or at most a third of
 /// the length of the key.
 fn suggest(key: &str, names: &[&str]) -> Option<String> {

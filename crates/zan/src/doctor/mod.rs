@@ -406,7 +406,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// Tell if the terminal takes UTF-8. Windows consoles do. On other systems
 /// the first set variable of `LC_ALL`, `LC_CTYPE` and `LANG` must name
 /// UTF-8.
-fn is_utf8(lookup: impl Fn(&str) -> Option<OsString>) -> bool {
+pub(crate) fn is_utf8(lookup: impl Fn(&str) -> Option<OsString>) -> bool {
     if cfg!(windows) {
         return true;
     }

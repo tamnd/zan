@@ -46,6 +46,7 @@ mod epoch;
 mod error;
 mod event;
 mod git;
+pub mod origin;
 pub mod path;
 mod require;
 mod resolve;

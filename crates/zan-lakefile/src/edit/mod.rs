@@ -851,6 +851,32 @@ impl Lakefile {
         )
     }
 
+    /// The line of each `require` entry, from 1, in the order of
+    /// [`crate::Config::requires`]: the line of the `[[require]]` header, or of the
+    /// `{` of an inline table. `None` if zan cannot find the entries in
+    /// the text.
+    ///
+    /// ```
+    /// use zan_lakefile::{LakeVersion, Lakefile};
+    ///
+    /// let text = "name = \"a\"\n\n[[require]]\nname = \"batteries\"\n\n[[require]]\nname = \"Qq\"\n";
+    /// let file = Lakefile::parse("lakefile.toml", text, LakeVersion::new(37)).unwrap();
+    /// assert_eq!(file.require_lines(), Some(vec![3, 6]));
+    /// ```
+    pub fn require_lines(&self) -> Option<Vec<usize>> {
+        let mut work = self.text.clone();
+        if !work.ends_with('\n') {
+            work.push_str(text::line_ending(&self.text));
+        }
+        let doc = text::read(&work).ok()?;
+        let entries = entries(&doc);
+        if entries.len() != self.config.requires.len() {
+            return None;
+        }
+        let line = |pos: usize| work[..pos].bytes().filter(|&b| b == b'\n').count() + 1;
+        Some(entries.iter().map(|e| line(e.span.start)).collect())
+    }
+
     /// The index of the only entry with the name.
     fn find_require(&self, name: &str) -> Result<usize, EditError> {
         let found: Vec<usize> = lake_name(self.lake, name).map_or_else(Vec::new, |n| {
