@@ -28,6 +28,7 @@ mod stamp;
 mod state;
 mod unpack;
 
+pub mod archives;
 pub mod hash;
 pub mod location;
 pub mod project;
@@ -167,7 +168,8 @@ pub fn fresh(
     cache_dir: &Path,
     leantar: &Path,
 ) -> Option<Summary> {
-    if !keeps_record(options) {
+    // A record from zan 0.0.6 or older comes with no list of archives.
+    if !keeps_record(options) || !archives::exists(project.root()) {
         return None;
     }
     let key = record_key(project, cache_dir, leantar);
@@ -284,6 +286,8 @@ pub fn get(
         });
     }
     unpacked?;
+    let names = hashes.modules.iter().map(|module| ltar_name(module.hash));
+    archives::save(project.root(), names, !options.items.is_empty());
     let summary = Summary {
         modules: hashes.modules.len(),
         cached: cached.len(),

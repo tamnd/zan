@@ -16,6 +16,7 @@ zan-catalogue.workspace = true
 zan-errors.workspace = true
 zan-fetch.workspace = true
 zan-fs.workspace = true
+zan-hash.workspace = true
 zan-http.workspace = true
 zan-store.workspace = true
 serde_json.workspace = true

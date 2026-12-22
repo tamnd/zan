@@ -110,6 +110,14 @@ pub enum Error {
     },
     /// No directory from the start to the root has a lakefile.
     NoProject(PathBuf),
+    /// zan cannot read its record of projects, so it cannot tell which
+    /// projects exist.
+    Projects {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        message: String,
+    },
     /// The toolchain has no such program.
     NoProgram {
         /// The toolchain.
@@ -161,6 +169,7 @@ impl Error {
             Error::BrokenLink { .. } => Code::LinkTargetMissing,
             Error::Linked { .. } => Code::ToolchainLinked,
             Error::NoProject(_) => Code::NoProject,
+            Error::Projects { .. } => Code::ProjectsUnreadable,
             Error::NoPlatformBuild { .. } => Code::NoPlatformBuild,
             Error::NoChecksum { .. } => Code::ChecksumMismatch,
             Error::TreeMismatch { .. } => Code::VerifyFailed,
@@ -236,6 +245,9 @@ impl Error {
                 )
             }
             Error::Setting { .. } => diagnostic.hint("Correct the file, or remove it"),
+            Error::Projects { .. } => diagnostic
+                .cause("zan gc removes nothing while it cannot tell which projects use the store")
+                .hint("Correct the file, or remove it. zan records each project again when you next use it"),
             Error::Offline(_) => diagnostic.hint("Run the same command once without --offline"),
             Error::NoProject(_) => diagnostic.hint(
                 "Run the command in a project, or use `zan toolchain pin --override` to set the toolchain of a directory",
@@ -335,6 +347,11 @@ impl fmt::Display for Error {
                 f,
                 "no project in `{}` or in a parent directory",
                 dir.display()
+            ),
+            Error::Projects { path, message } => write!(
+                f,
+                "zan cannot use its record of projects `{}`: {message}",
+                path.display()
             ),
             Error::NoProgram { name, program, .. } => {
                 write!(f, "`{name}` has no program `{program}`")

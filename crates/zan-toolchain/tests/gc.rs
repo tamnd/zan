@@ -63,6 +63,7 @@ impl Home {
             cwd: &self.root,
             keep: GcRequest::days(keep_days),
             now: self.now,
+            projects: &[],
         }
     }
 

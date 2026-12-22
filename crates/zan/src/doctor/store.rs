@@ -11,7 +11,7 @@ use zan_errors::Code;
 use zan_fs::LinkMode;
 use zan_output::format;
 use zan_store::{ObjectId, TMP, TMP_AGE};
-use zan_toolchain::{GcRequest, KEEP_DAYS, Source};
+use zan_toolchain::{GcRequest, KEEP_DAYS, Source, projects};
 use zan_version::ToolchainName;
 
 use super::{Check, Doctor};
@@ -168,13 +168,23 @@ fn unused(d: &mut Doctor<'_>) {
     };
     let zan_toolchain = std::env::var("ZAN_TOOLCHAIN").ok();
     let elan_toolchain = std::env::var("ELAN_TOOLCHAIN").ok();
+    let now = SystemTime::now();
+    // Without the record of projects, `zan gc` removes nothing.
+    let projects = match &cx.home {
+        Some(home) => match projects::load(home, GcRequest::days(KEEP_DAYS), now) {
+            Ok(projects) => projects,
+            Err(_) => return,
+        },
+        None => Vec::new(),
+    };
     let request = GcRequest {
         argument: d.global.toolchain.as_deref(),
         zan_toolchain: zan_toolchain.as_deref(),
         elan_toolchain: elan_toolchain.as_deref(),
         cwd: &cx.cwd,
         keep: GcRequest::days(KEEP_DAYS),
-        now: SystemTime::now(),
+        now,
+        projects: &projects,
     };
     let Ok(plan) = zan_toolchain::plan(&cx.dirs, settings, cx.catalogue(), &request) else {
         return;

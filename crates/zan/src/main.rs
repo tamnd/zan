@@ -15,6 +15,7 @@ mod clock;
 mod deps;
 mod doctor;
 mod elan;
+mod gc_data;
 #[cfg(unix)]
 mod lake;
 mod maintain;
