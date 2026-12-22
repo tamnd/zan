@@ -63,14 +63,50 @@ fn offline_sends_nothing() {
 }
 
 #[test]
-fn http_needs_opt_in() {
+fn http_only_for_this_computer() {
     let server = Server::start(|_, _| Reply::ok(b"x"));
-    let client = Client::new(Config::default()).unwrap();
-    let e = client.get(&server.url("/a")).bytes().unwrap_err();
-    assert_eq!(e.kind(), &ErrorKind::Insecure);
-    assert_eq!(server.connections(), 0);
+    let client = Client::new(Config {
+        allow_http: false,
+        ..config()
+    })
+    .unwrap();
+    // The server is on 127.0.0.1.
+    assert_eq!(client.get(&server.url("/a")).bytes().unwrap(), b"x");
+    let localhost = server.url("/b").replace("127.0.0.1", "localhost");
+    assert_eq!(client.get(&localhost).bytes().unwrap(), b"x");
+    for url in [
+        "http://example.invalid/a",
+        "http://127.0.0.1.example.invalid/a",
+        "http://10.0.0.1/a",
+    ] {
+        let e = client.get(url).bytes().unwrap_err();
+        assert_eq!(e.kind(), &ErrorKind::Insecure, "{url}");
+        assert!(e.to_string().contains("HTTPS"), "{e}");
+    }
+    assert_eq!(server.requests().len(), 2);
     let e = client.get("not a url").bytes().unwrap_err();
     assert_eq!(e.kind(), &ErrorKind::BadUrl);
+}
+
+#[test]
+fn redirect_to_http_is_refused() {
+    // Not even to this computer, so that no server can send zan from
+    // `https://` to plain HTTP.
+    let server = Server::start(|_, request| {
+        if request.path == "/a" {
+            Reply::redirect("/b")
+        } else {
+            Reply::ok(b"x")
+        }
+    });
+    let client = Client::new(Config {
+        allow_http: false,
+        ..config()
+    })
+    .unwrap();
+    let e = client.get(&server.url("/a")).bytes().unwrap_err();
+    assert_eq!(e.kind(), &ErrorKind::Redirect);
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[test]

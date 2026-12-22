@@ -127,17 +127,33 @@ impl Settings {
     /// A bad `MATHLIB_CACHE_FROM` or `MATHLIB_CACHE_PARALLEL_MAX` gives a
     /// warning in the second value, and zan ignores it, as Mathlib does. A
     /// bad `MATHLIB_CACHE_REPO_SCOPE` is an error.
+    ///
+    /// An `http://` URL in `MATHLIB_CACHE_GET_URL` or
+    /// `MATHLIB_CACHE_BASE_URL` is an error unless its host is this
+    /// computer. Mathlib takes any `http://` URL, but `.ltar` files have no
+    /// hash that zan could check, so over a network anyone on the way could
+    /// change them.
     pub fn from_lookup(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<(Settings, Vec<String>), Error> {
         let get = |name: &str| lookup(name).filter(|v| !v.trim().is_empty());
         let mut warnings = Vec::new();
+        let url = |name: &'static str| match get(name) {
+            Some(value) if is_remote_http(&value) => Err(Error::Setting {
+                name,
+                value: value.trim().to_owned(),
+                expected: "an https:// URL. zan takes http:// only for this computer \
+                    (localhost, 127.0.0.1 or ::1), because .ltar files have no hash that \
+                    zan could check",
+            }),
+            value => Ok(value.map(|v| normalize_url(&v))),
+        };
         let mut settings = Settings {
-            get_url: get("MATHLIB_CACHE_GET_URL").map(|v| normalize_url(&v)),
+            get_url: url("MATHLIB_CACHE_GET_URL")?,
             ..Settings::default()
         };
-        if let Some(url) = get("MATHLIB_CACHE_BASE_URL") {
-            settings.base_url = normalize_url(&url);
+        if let Some(url) = url("MATHLIB_CACHE_BASE_URL")? {
+            settings.base_url = url;
         }
         if let Some(list) = get("MATHLIB_CACHE_FROM") {
             match Container::parse_list(&list) {
@@ -209,6 +225,14 @@ impl Settings {
             })
             .collect()
     }
+}
+
+/// Whether `url` is an `http://` URL of another computer.
+fn is_remote_http(url: &str) -> bool {
+    let url = url.trim();
+    url.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+        && !zan_http::is_loopback(url)
 }
 
 /// Trim a URL and drop each `/` at its end.
@@ -309,14 +333,14 @@ mod tests {
 
     #[test]
     fn forks_read_master_then_their_commit() {
-        let (s, _) = settings(&[("MATHLIB_CACHE_BASE_URL", " http://h/ ")]);
+        let (s, _) = settings(&[("MATHLIB_CACHE_BASE_URL", " https://h/ ")]);
         let locations = s.locations("Me/Mathlib4", || Some("abc".into()));
         let urls: Vec<String> = locations.iter().map(|l| l.file_url("x.ltar")).collect();
         assert_eq!(
             urls,
             [
-                "http://h/mathlib4-master/f/x.ltar",
-                "http://h/mathlib4-forks/f/me/mathlib4/abc/x.ltar"
+                "https://h/mathlib4-master/f/x.ltar",
+                "https://h/mathlib4-forks/f/me/mathlib4/abc/x.ltar"
             ]
         );
     }
@@ -324,7 +348,7 @@ mod tests {
     #[test]
     fn get_url_replaces_every_container() {
         let (s, _) = settings(&[
-            ("MATHLIB_CACHE_GET_URL", "http://mirror/"),
+            ("MATHLIB_CACHE_GET_URL", "https://mirror/"),
             ("MATHLIB_CACHE_REPO_SCOPE", "ABC1"),
         ]);
         let urls: Vec<String> = s
@@ -332,13 +356,13 @@ mod tests {
             .iter()
             .map(|l| l.file_url("x.ltar"))
             .collect();
-        assert_eq!(urls, ["http://mirror/f/x.ltar"]);
+        assert_eq!(urls, ["https://mirror/f/x.ltar"]);
         let urls: Vec<String> = s
             .locations("me/m", || None)
             .iter()
             .map(|l| l.file_url("x.ltar"))
             .collect();
-        assert_eq!(urls, ["http://mirror/f/me/m/ABC1/x.ltar"]);
+        assert_eq!(urls, ["https://mirror/f/me/m/ABC1/x.ltar"]);
     }
 
     #[test]
@@ -357,6 +381,30 @@ mod tests {
         assert!(matches!(error, Error::Setting { .. }));
         let (s, _) = settings(&[("MATHLIB_CACHE_FROM", "Forks")]);
         assert_eq!(s.cache_from, Some(vec![Container::Forks]));
+    }
+
+    #[test]
+    fn http_only_for_this_computer() {
+        for url in [
+            "http://127.0.0.1:8080/",
+            "http://localhost",
+            "HTTP://[::1]:9000",
+        ] {
+            let (s, _) = settings(&[("MATHLIB_CACHE_GET_URL", url)]);
+            assert_eq!(s.get_url.as_deref(), Some(url.trim_end_matches('/')));
+        }
+        let (s, _) = settings(&[("MATHLIB_CACHE_BASE_URL", "http://127.0.0.2")]);
+        assert_eq!(s.base_url, "http://127.0.0.2");
+        for name in ["MATHLIB_CACHE_GET_URL", "MATHLIB_CACHE_BASE_URL"] {
+            for url in ["http://mirror.example.org/", " Http://10.0.0.1 "] {
+                let error =
+                    Settings::from_lookup(|n| (n == name).then(|| url.to_owned())).unwrap_err();
+                let text = error.to_string();
+                assert!(text.contains(name), "{text}");
+                assert!(text.contains("https://"), "{text}");
+                assert!(text.contains(url.trim()), "{text}");
+            }
+        }
     }
 
     #[test]

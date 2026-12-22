@@ -48,7 +48,9 @@ pub struct Config {
     /// A PEM file with more root certificates. `SSL_CERT_FILE` sets it, and
     /// `--cert` and `ZAN_CA_BUNDLE` of the zan command replace it.
     pub cert_file: Option<PathBuf>,
-    /// Allow `http://` URLs. Only tests set this.
+    /// Allow `http://` URLs to any host, and redirects to them. Only tests
+    /// set this. Without it, zan takes `http://` only for this computer
+    /// (see [`is_loopback`](crate::is_loopback)), and never in a redirect.
     pub allow_http: bool,
     /// The shortest time between two progress reports.
     pub progress_interval: Duration,
