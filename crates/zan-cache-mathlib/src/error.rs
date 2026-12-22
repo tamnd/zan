@@ -109,6 +109,17 @@ pub enum Error {
     /// There is no toolchain, so there is no `leantar`. The caller of
     /// [`crate::Leantar::later`] knows why.
     NoToolchain,
+    /// A file that zan unpacked does not have the hash in its trace, also
+    /// after zan downloaded the `.ltar` file again.
+    Damaged {
+        /// The module, for example `Mathlib.Algebra.Group.Defs`.
+        module: String,
+        /// The file, relative to the project.
+        path: PathBuf,
+        /// What is wrong, for example `has the hash 0000000000000001, but
+        /// the trace says 47b9a79f0c14f079`.
+        why: String,
+    },
     /// `leantar` failed.
     Leantar {
         /// The exit status, as text.
@@ -158,7 +169,7 @@ impl Error {
             Error::Setting { .. } => Code::SettingInvalid,
             Error::Download { first, .. } => first.code(),
             Error::Http(e) => e.code(),
-            Error::NotLtar { .. } => Code::VerifyFailed,
+            Error::NotLtar { .. } | Error::Damaged { .. } => Code::VerifyFailed,
             Error::NoLeantar(_) | Error::NoToolchain => Code::ArtifactMissing,
             Error::Leantar { .. } => Code::ToolOutput,
             Error::Io { source, .. } => match source.kind() {
@@ -231,6 +242,9 @@ impl Error {
             Error::NotLtar { .. } => {
                 diagnostic.hint("Check the proxy settings, or set `HTTPS_PROXY`")
             }
+            Error::Damaged { why, .. } => diagnostic.cause(why.clone()).hint(
+                "zan removed the files. Run the command again later, or build the module with `lake build`",
+            ),
             Error::NoLeantar(_) => diagnostic
                 .hint("Use a Lean toolchain from March 2026 or later, which has `leantar`"),
             _ => diagnostic,
@@ -305,6 +319,11 @@ impl fmt::Display for Error {
                 write!(f, "the toolchain has no `leantar` at `{}`", path.display())
             }
             Error::NoToolchain => write!(f, "there is no toolchain to unpack the files with"),
+            Error::Damaged { module, path, .. } => write!(
+                f,
+                "the file `{}` of `{module}` does not match its trace, also after a new download",
+                path.display()
+            ),
             Error::Leantar { status, files } => {
                 write!(
                     f,
