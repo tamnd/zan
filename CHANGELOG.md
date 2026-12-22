@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Fixed
+
+- `zan self uninstall` removed `~/.bashrc`, `~/.profile` or another profile that was there before the install, if the file was empty after zan took out its PATH line. `install.sh` now writes `"created": true` in the receipt for each profile that it makes, and zan removes an empty profile only if the receipt says so. A receipt of an earlier install has no such entry, so zan keeps the file. A later run of `install.sh` keeps the entry of the earlier receipt.
+
 ## 0.0.3 - 2026-12-22
 
 This release installs and runs Lean toolchains. It is the first release with installers and packages, and the first that is not a GitHub pre-release. Install it with `curl -LsSf https://zan.tamnd.com/install.sh | sh` on Linux and macOS, `irm https://zan.tamnd.com/install.ps1 | iex` on Windows, `brew install tamnd/tap/zan`, `scoop install tamnd/zan`, or `cargo install zan --locked && zan self install`. The image `ghcr.io/tamnd/zan` has zan, the proxies and git. The `toolchain`, `cache`, `gc`, `new`, `init`, `doctor` and `self` commands work, and the `lean` and `lake` proxies run the active toolchain. Build a project with `lake build` through the proxy. `zan build`, `zan add`, `zan update` and the other package commands are not available yet, and they exit with status 1.
