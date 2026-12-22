@@ -15,7 +15,10 @@
 //! another worker removed first. `late` is a missing object in an
 //! operation that took longer than the grace period of prune, or a missing
 //! file in `tmp/` in an operation that took longer than [`tmp_age`]: the
-//! store does not promise to keep them then. `fail` is a problem.
+//! store does not promise to keep them then. An install that took longer
+//! than [`tmp_age`] is `late` with any error, because a prune can delete
+//! its staging directory, and the error then names the object that zan
+//! could not copy into it. `fail` is a problem.
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -48,7 +51,7 @@ const OPS: [(Op, u64); 6] = [
     (Op::Gc, 10),
 ];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Op {
     /// Put files, write a tree and check it out into a project.
     Add,
@@ -201,7 +204,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             Ok(Done::Ok) => format!("{} ok {ms}\n", op.name()),
             Ok(Done::Skip(why)) => format!("{} skip {ms} {why}\n", op.name()),
             Err(f) => {
-                let staged = f.message.contains(&*worker.store.tmp().to_string_lossy());
+                let staged =
+                    op == Op::Install || f.message.contains(&*worker.store.tmp().to_string_lossy());
                 let kind = if (f.missing && elapsed > worker.grace)
                     || (staged && elapsed > tmp_age(worker.grace))
                 {
