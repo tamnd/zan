@@ -179,7 +179,7 @@ fn lake_cache_dir(cx: &Context) -> Result<PathBuf, Diagnostic> {
         )
         .hint("Unset `LAKE_CACHE_DIR` or set it to a directory")),
         Some(dir) => Ok(PathBuf::from(dir)),
-        None => Ok(cx.dirs.cache.join("lake-v1")),
+        None => Ok(cx.dirs.cache.join(zan_store::LAKE)),
     }
 }
 

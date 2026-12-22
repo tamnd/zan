@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Fixed
+
+- `zan doctor` warned that `lake-proxy-v1` in the store is not known to zan, and suggested `zan self update`. The `lake` proxy makes this directory for the output of `lake --version`. The store now has one list of the directories that zan makes, and a test fails when the sources name a versioned directory that is not in it. `zan cache size` names the directory "lake proxy answers", and `zan cache prune --ci` removes it, because zan can make the answers again. `zan doctor` now suggests `zan self update` only for an install with a receipt. For other installs, it says to update zan with the tool that installed it.
+
 ## 0.0.3 - 2026-12-22
 
 This release installs and runs Lean toolchains. It is the first release with installers and packages, and the first that is not a GitHub pre-release. Install it with `curl -LsSf https://zan.tamnd.com/install.sh | sh` on Linux and macOS, `irm https://zan.tamnd.com/install.ps1 | iex` on Windows, `brew install tamnd/tap/zan`, `scoop install tamnd/zan`, or `cargo install zan --locked && zan self install`. The image `ghcr.io/tamnd/zan` has zan, the proxies and git. The `toolchain`, `cache`, `gc`, `new`, `init`, `doctor` and `self` commands work, and the `lean` and `lake` proxies run the active toolchain. Build a project with `lake build` through the proxy. `zan build`, `zan add`, `zan update` and the other package commands are not available yet, and they exit with status 1.

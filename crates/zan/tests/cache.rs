@@ -167,6 +167,52 @@ fn size_and_clean_show_files_shared_with_a_project() {
     assert!(project.is_file());
 }
 
+// The `lake` proxy keeps the output of `lake --version` in `lake-proxy-v1`.
+// `size` names it, prune keeps it, and `prune --ci` and `clean` remove it.
+#[test]
+fn lake_proxy_answers_are_sized_pruned_and_cleaned() {
+    let home = Home::new();
+    Store::open(home.cache()).unwrap();
+    let dir = home.cache().join("lake-proxy-v1");
+    let answers = || {
+        fs::read_dir(&dir).map_or(0, |iter| {
+            iter.filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("version-")
+            })
+            .count()
+        })
+    };
+    let write = || {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("version-0123"), "Lake version 5.0.0\n").unwrap();
+    };
+    write();
+
+    let out = home.run(&["cache", "size"]);
+    let text = stdout(&out);
+    assert!(text.contains("  lake proxy answers (1 file)"), "{text}");
+
+    let out = home.run(&["cache", "prune"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(answers(), 1);
+    let out = home.run(&["--json", "cache", "prune", "--ci", "--dry-run"]);
+    let plan = events_of(&out).last().unwrap().clone();
+    assert_eq!(plan["entries"], 1, "{plan}");
+    assert_eq!(answers(), 1);
+    let out = home.run(&["cache", "prune", "--ci"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(answers(), 0);
+
+    write();
+    let out = home.run(&["cache", "clean"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(answers(), 0);
+}
+
 #[test]
 fn clean_refuses_a_directory_that_is_not_a_store() {
     let home = Home::new();

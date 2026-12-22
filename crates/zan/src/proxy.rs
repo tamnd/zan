@@ -264,7 +264,7 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
         "lake" => {
             // An empty `LAKE_CACHE_DIR` turns the cache off, so zan keeps it.
             if std::env::var_os("LAKE_CACHE_DIR").is_none() {
-                command.env("LAKE_CACHE_DIR", cx.dirs.cache.join("lake-v1"));
+                command.env("LAKE_CACHE_DIR", cx.dirs.cache.join(zan_store::LAKE));
             }
             // `lake exe cache` and `zan cache get` share the Mathlib cache.
             if std::env::var_os("MATHLIB_CACHE_DIR").is_none() {
