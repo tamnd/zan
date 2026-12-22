@@ -1905,6 +1905,8 @@ dependencies = [
 name = "zan-dev"
 version = "0.0.3"
 dependencies = [
+ "libc",
+ "serde_json",
  "zan-catalogue",
  "zan-fetch",
  "zan-http",

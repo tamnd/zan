@@ -10,11 +10,15 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+serde_json.workspace = true
 zan-catalogue.workspace = true
 zan-fetch.workspace = true
 zan-http.workspace = true
 zan-store.workspace = true
 zan-version.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true
