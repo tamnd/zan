@@ -6,3 +6,6 @@ crates/zan-catalogue/data/** -text
 crates/*/tests/golden/** -text
 # The lakefiles and what Lake did with them, byte for byte.
 crates/*/tests/lake/** -text
+# The source of the probe is part of its cache key, so its bytes are the
+# same on each system.
+crates/zan-probe/probe/** -text

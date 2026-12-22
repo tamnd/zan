@@ -21,12 +21,21 @@
 //!
 //! The probe never writes into Lake's `.lake/config`. It writes one file
 //! only, its output, which zan names in the `run` directory of its cache.
+//!
+//! zan has a probe source, an epoch, for each range of Lake versions, and a
+//! table of the toolchains that it tested. For a toolchain that is not in
+//! the table, zan tries the epoch of the nearest older toolchain in the
+//! table. If that probe does not compile, or zan cannot run a probe at all,
+//! for example on Windows, zan asks the toolchain's own Lake with
+//! `lake translate-config toml` (spec 8.6.6). That answer is partial: it has
+//! no scripts, custom targets, facets or hooks.
 
 mod cache;
 mod compile;
 mod epoch;
 mod error;
 mod key;
+mod lake;
 mod output;
 mod run;
 mod toolchain;
@@ -37,13 +46,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub use epoch::{EPOCHS, Epoch, KNOWN, Known, for_githash};
+pub use epoch::{EPOCHS, Epoch, KNOWN, Known, for_githash, nearest_older};
 pub use error::{Error, Limit};
 pub use output::{ProbeOutput, Require, Source, Version};
 pub use run::Limits;
 pub use toolchain::{Toolchain, platform};
 
 use cache::Cache;
+use epoch::LAKE;
 use key::KeyInputs;
 
 /// The output schema of the probe.
@@ -61,7 +71,10 @@ pub struct Request {
     /// The package's index in the workspace. The root package is 0.
     pub idx: u32,
     /// The package name that the workspace gives it. The root package has
-    /// none, so this is empty for it.
+    /// none, so this is empty for it. The probe reads it with Lean's
+    /// `String.toName`, so give it with escapes, as the probe writes names:
+    /// `«Http.lean»` is one part, and `Http.lean` is the two parts `Http` and
+    /// `lean`.
     pub name: String,
     /// The `-K` options, by name.
     pub options: BTreeMap<String, String>,
@@ -129,7 +142,7 @@ pub struct Loaded {
 
 /// What the probe does, for a progress line. The probe builds and runs
 /// only on a cache miss, so a cache hit gives no steps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum Step<'a> {
     /// Another zan holds the lock of the probe build, and zan waits for it.
@@ -149,6 +162,41 @@ pub enum Step<'a> {
         /// The configuration file.
         file: &'a Path,
     },
+    /// The probe or Lake has read this configuration file for
+    /// [`Limits::slow`] (10 seconds), and it goes on. This comes at most
+    /// once for each run. The command tells the user once, for example
+    /// "Reading lakefile.lean with Lean, this can take a while on a busy
+    /// disk". Most of a slow run is often the wait for the toolchain's
+    /// `.olean` files on a busy disk, and that wait does not count in the
+    /// CPU time limit.
+    Slow {
+        /// The configuration file.
+        file: &'a Path,
+    },
+    /// zan asks the toolchain's Lake to read this configuration file,
+    /// because the probe cannot do it.
+    Lake {
+        /// The configuration file.
+        file: &'a Path,
+        /// Why the probe cannot read it, for example
+        /// [`Error::UnknownToolchain`].
+        why: &'a Error,
+    },
+}
+
+/// How zan reads a configuration with one toolchain.
+#[derive(Debug)]
+enum Plan {
+    /// Run the probe of this epoch.
+    Probe {
+        /// The epoch.
+        epoch: &'static Epoch,
+        /// `true` if zan does not know the toolchain and tries the epoch of
+        /// the nearest older one.
+        nearest: bool,
+    },
+    /// Ask Lake, because the probe cannot run.
+    Lake(Error),
 }
 
 /// The probe, with its tool directory, its cache and its limits.
@@ -192,7 +240,10 @@ impl Probe {
     /// The output from the cache, if the cache has a valid one. This runs no
     /// Lean.
     pub fn cached(&self, toolchain: &Toolchain, req: &Request) -> Result<Option<Loaded>, Error> {
-        let epoch = epoch_of(toolchain)?;
+        let epoch = match self.plan(toolchain) {
+            Plan::Probe { epoch, .. } => epoch,
+            Plan::Lake(_) => &LAKE,
+        };
         let req = &req.resolved()?;
         let config_file = req.config_file();
         let lakefile = read(&config_file)?;
@@ -218,6 +269,7 @@ impl Probe {
     }
 
     /// Load the configuration: from the cache if it can, else with the probe.
+    /// If the probe cannot run, zan asks Lake, and the output is partial.
     ///
     /// The first load for a toolchain builds the probe. This takes about
     /// 10 seconds on a quiet machine.
@@ -240,18 +292,81 @@ impl Probe {
         self.run(toolchain, &req.resolved()?, progress)
     }
 
+    /// Ask the toolchain's Lake for the configuration, as zan does when the
+    /// probe cannot run. This reads no cache. The output is partial.
+    ///
+    /// zan uses it to compare the probe with Lake.
+    pub fn ask_lake(&self, toolchain: &Toolchain, req: &Request) -> Result<Loaded, Error> {
+        self.run_lake(toolchain, &req.resolved()?, &mut |_| {})
+    }
+
     /// The probe program for a toolchain. zan builds it if it is not there.
     pub fn program(&self, toolchain: &Toolchain) -> Result<PathBuf, Error> {
         self.program_with_progress(toolchain, &mut |_| {})
     }
 
     /// [`Probe::program`], and tell `progress` each step before zan does it.
+    ///
+    /// The error is the reason that zan uses Lake for this toolchain, if
+    /// it has no probe for it.
     pub fn program_with_progress(
         &self,
         toolchain: &Toolchain,
         progress: &mut dyn FnMut(Step<'_>),
     ) -> Result<PathBuf, Error> {
-        compile::ensure(&self.tools, epoch_of(toolchain)?, toolchain, progress)
+        match self.plan(toolchain) {
+            Plan::Probe { epoch, nearest } => self.ensure(epoch, nearest, toolchain, progress),
+            Plan::Lake(why) => Err(why),
+        }
+    }
+
+    /// Choose the probe epoch for a toolchain, or Lake (spec 8.6.6).
+    fn plan(&self, toolchain: &Toolchain) -> Plan {
+        if cfg!(windows) {
+            return Plan::Lake(Error::Unsupported {
+                os: std::env::consts::OS,
+            });
+        }
+        if let Some(epoch) = for_githash(toolchain.githash()) {
+            return Plan::Probe {
+                epoch,
+                nearest: false,
+            };
+        }
+        let release = toolchain.release();
+        let Some(epoch) = release
+            .and_then(nearest_older)
+            .and_then(|k| epoch::get(k.epoch))
+        else {
+            return Plan::Lake(Error::UnknownToolchain {
+                githash: toolchain.githash().to_owned(),
+                release: release.map(ToString::to_string),
+            });
+        };
+        match compile::failed(&self.tools, epoch, toolchain) {
+            Some(e) => Plan::Lake(e),
+            None => Plan::Probe {
+                epoch,
+                nearest: true,
+            },
+        }
+    }
+
+    /// Build the probe if it is not there. If the epoch is a guess and its
+    /// source does not compile, record that, so that the next load goes to
+    /// Lake at once.
+    fn ensure(
+        &self,
+        epoch: &Epoch,
+        nearest: bool,
+        toolchain: &Toolchain,
+        progress: &mut dyn FnMut(Step<'_>),
+    ) -> Result<PathBuf, Error> {
+        let result = compile::ensure(&self.tools, epoch, toolchain, progress);
+        if nearest && let Err(e) = &result {
+            compile::remember_failure(&self.tools, epoch, toolchain, e)?;
+        }
+        result
     }
 
     fn run(
@@ -260,8 +375,58 @@ impl Probe {
         req: &Request,
         progress: &mut dyn FnMut(Step<'_>),
     ) -> Result<Loaded, Error> {
-        let epoch = epoch_of(toolchain)?;
-        let program = compile::ensure(&self.tools, epoch, toolchain, progress)?;
+        let why = match self.plan(toolchain) {
+            Plan::Probe { epoch, nearest } => {
+                match self.run_probe(epoch, nearest, toolchain, req, progress) {
+                    Err(e) if probe_cannot_run(&e) => e,
+                    other => return other,
+                }
+            }
+            Plan::Lake(why) => why,
+        };
+        progress(Step::Lake {
+            file: &req.config_file(),
+            why: &why,
+        });
+        self.run_lake(toolchain, req, progress)
+    }
+
+    /// Ask Lake, and cache its answer if zan can see each input.
+    fn run_lake(
+        &self,
+        toolchain: &Toolchain,
+        req: &Request,
+        progress: &mut dyn FnMut(Step<'_>),
+    ) -> Result<Loaded, Error> {
+        let config_file = req.config_file();
+        let lakefile = read(&config_file)?;
+        let slow = &mut || progress(Step::Slow { file: &config_file });
+        let translated = lake::translate(toolchain, req, &self.cache, self.limits, slow)?;
+        let json = lake::to_json(&translated.toml, toolchain.githash(), req)?;
+        let output = ProbeOutput::parse(&json, LAKE.number, toolchain.githash())?;
+        let key = key_of(&LAKE, toolchain, req, &lakefile, &[]);
+        if lake::imports_in_toolchain(req, &lakefile, toolchain) && read(&config_file)? == lakefile
+        {
+            self.cache.put_output(&key, &json)?;
+            self.cache.put_imports(&config_file, &[])?;
+        }
+        Ok(Loaded {
+            output,
+            key,
+            fresh: true,
+            messages: translated.messages,
+        })
+    }
+
+    fn run_probe(
+        &self,
+        epoch: &Epoch,
+        nearest: bool,
+        toolchain: &Toolchain,
+        req: &Request,
+        progress: &mut dyn FnMut(Step<'_>),
+    ) -> Result<Loaded, Error> {
+        let program = self.ensure(epoch, nearest, toolchain, progress)?;
         let config_file = req.config_file();
         let lakefile = read(&config_file)?;
         progress(Step::Read { file: &config_file });
@@ -292,7 +457,8 @@ impl Probe {
             cmd.env("LEAN_PATH", lean_path(&req.lean_path)?);
         }
 
-        let finished = run::run(cmd, self.limits)
+        let slow = &mut || progress(Step::Slow { file: &config_file });
+        let finished = run::run(cmd, self.limits, slow)
             .map_err(|s| run::stopped_error(s, &program, &config_file))?;
         let json = match std::fs::read(&out.0) {
             Ok(json) => json,
@@ -341,10 +507,14 @@ impl Probe {
     }
 }
 
-fn epoch_of(toolchain: &Toolchain) -> Result<&'static Epoch, Error> {
-    for_githash(toolchain.githash()).ok_or_else(|| Error::UnknownToolchain {
-        githash: toolchain.githash().to_owned(),
-    })
+/// `true` if the error says that the probe could not build or start. zan
+/// then asks Lake. An error in the lakefile is not one of them: Lake would
+/// give the same error.
+fn probe_cannot_run(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Compile { .. } | Error::Start { .. } | Error::Unsupported { .. }
+    )
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
@@ -353,7 +523,7 @@ fn read(path: &Path) -> Result<Vec<u8>, Error> {
 
 /// The output file of one probe run. zan removes it when it has read it,
 /// or when the run fails.
-struct RunFile(PathBuf);
+pub(crate) struct RunFile(pub(crate) PathBuf);
 
 impl Drop for RunFile {
     fn drop(&mut self) {
@@ -419,7 +589,7 @@ fn key_of(
     .key()
 }
 
-fn lean_path(dirs: &[PathBuf]) -> Result<OsString, Error> {
+pub(crate) fn lean_path(dirs: &[PathBuf]) -> Result<OsString, Error> {
     std::env::join_paths(dirs).map_err(|e| Error::Request {
         message: format!("cannot put the import directories in `LEAN_PATH`: {e}"),
     })

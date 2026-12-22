@@ -5,7 +5,9 @@
 //! - `<key>.json` is the output of one probe run, as the probe printed it.
 //! - `imports/<id>.json` lists the local imports of one configuration file,
 //!   from its last probe run. `<id>` is a hash of the file's path.
-//! - `run/` holds the output file of each probe run while it runs.
+//! - `run/` holds the output file of each probe run while it runs. When zan
+//!   asks Lake in place of the probe, it also holds Lake's copy of the
+//!   package directory and Lake's TOML.
 //!
 //! The key holds the bytes of each local import, so zan must know the
 //! imports before it can compute the key. The import list of the last run
@@ -91,10 +93,16 @@ impl Cache {
     /// A new path for the output file of one probe run. No other process
     /// or thread gets the same path.
     pub(crate) fn run_file(&self) -> Result<PathBuf, Error> {
+        self.run_base().map(|p| p.with_extension("json"))
+    }
+
+    /// A new path in `run/`, with no extension. No other process or thread
+    /// gets the same path.
+    pub(crate) fn run_base(&self) -> Result<PathBuf, Error> {
         let dir = self.dir.join("run");
         ensure_dir(&dir)?;
         Ok(dir.join(format!(
-            "{}-{}.json",
+            "{}-{}",
             std::process::id(),
             RUNS.fetch_add(1, Ordering::Relaxed)
         )))

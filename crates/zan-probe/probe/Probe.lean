@@ -2,27 +2,25 @@
 Copyright (c) 2026 zan contributors.
 Released under Apache 2.0 license as described in the file LICENSE.
 -/
-import Lake
-import Lake.CLI.Translate.Toml
-import Lake.Load.Lean.Eval
-import Lake.Load.Manifest
-import Lake.Load.Package
-import Lean.Elab.Frontend
-import Lean.Elab.Import
 
-/-! # zan-probe, epoch 1
+/-! # zan-probe
 
 The probe loads one `lakefile.lean` with the toolchain's own Lake library and
 writes the configuration as `zan-probe/1` JSON to the file `--out`.
+
+zan builds the probe from two files: `epoch-N/Compat.lean` first, then this
+file. The epoch file has the imports and the few definitions that differ
+between Lake releases: `epoch`, `srcJson` and `cacheServiceNames`. This file
+has the rest, and every epoch shares it.
 
 The JSON does not go to standard output, because the lakefile is a program
 too and can write there. The probe makes the `--out` file empty before it
 does anything else. zan reads a missing file as "the probe did not start",
 for example because the loader did not find the Lean libraries.
 
-Epoch 1 is for Lake with the module system: `LakefileConfig.loadFromEnv`,
-`mkPackage` and `Package.mkTomlConfig` are public. Lake's `elabConfigFile`
-is private, so the probe elaborates the file itself, in the same steps.
+`LakefileConfig.loadFromEnv`, `mkPackage` and `Package.mkTomlConfig` are
+public in each supported Lake. Lake's `elabConfigFile` is private, so the
+probe elaborates the file itself, in the same steps.
 
 The probe writes only the `--out` file. Lake writes `.lake/config/<idx>/lakefile.olean`
 and its trace; the probe does not, because zan caches the JSON instead.
@@ -41,9 +39,6 @@ namespace ZanProbe
 
 /-- The output schema. zan rejects output with another value. -/
 def schema : String := "zan-probe/1"
-
-/-- The probe epoch of this source. -/
-def epoch : Nat := 1
 
 /-- The command line of the probe. -/
 structure Args where
@@ -183,15 +178,6 @@ def versionJson : InputVer → Json
   | .none => .null
   | .git rev => Json.mkObj [("kind", "git"), ("rev", rev)]
   | .ver ver => Json.mkObj [("kind", "ver"), ("range", ver.toString)]
-
-/-- The JSON of a dependency source. -/
-def srcJson : Option DependencySrc → Json
-  | none => .null
-  | some (.path dir copy) =>
-    Json.mkObj [("type", "path"), ("dir", dir.toString), ("copy", copy)]
-  | some (.git url rev subDir) =>
-    Json.mkObj [("type", "git"), ("url", url),
-      ("rev", toJson rev), ("subDir", toJson (subDir.map (·.toString)))]
 
 /-- The JSON of one `require`. -/
 def requireJson (dep : Dependency) (stx? : Option RequireSyntax) : Json :=
@@ -340,8 +326,6 @@ unsafe def run (args : Args) : IO UInt32 := do
     Json.mkObj [("name", nameStr decl.name), ("on", nameStr decl.config.kind)]
   let scripts := pkg.scripts.toList.toArray.map fun (n, script) =>
     Json.mkObj [("name", nameStr n), ("doc", toJson script.doc?)]
-  let cacheServices := pkg.cacheServices.toList.toArray.map fun (n, _) =>
-    Json.str (nameStr n)
 
   let out := Json.mkObj [
     ("schema", schema),
@@ -358,7 +342,7 @@ unsafe def run (args : Args) : IO UInt32 := do
     ("custom_targets", Json.arr customTargets),
     ("facets", Json.arr facets),
     ("scripts", Json.arr scripts),
-    ("cache_services", Json.arr cacheServices),
+    ("cache_services", Json.arr (cacheServiceNames pkg)),
     ("post_update_hooks", pkg.postUpdateHooks.size),
     ("default_targets", toJson (pkg.defaultTargets.map nameStr)),
     ("inputs", Json.mkObj [
