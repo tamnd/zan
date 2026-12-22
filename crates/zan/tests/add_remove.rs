@@ -588,6 +588,8 @@ fn lake_sandbox_stops_add_before_the_lakefile_of_the_package() {
         "{stderr}"
     );
     assert_eq!(first.matches("lakefile.lean").count(), 1, "{stderr}");
+    // The headline already says why, so there is no `cause:` line.
+    assert_eq!(stderr.matches("LAKE_SANDBOX is set").count(), 1, "{stderr}");
     assert!(
         stderr.contains("give `--sandbox` to the Lake command"),
         "{stderr}"

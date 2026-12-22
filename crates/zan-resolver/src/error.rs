@@ -260,6 +260,11 @@ impl Error {
     }
 
     /// Make a diagnostic for the error.
+    ///
+    /// The message of a [`SourceError`] becomes a cause only when the
+    /// headline does not already end with it. For example, the headline
+    /// of [`Error::Config`] is `lakefile.lean: <message>`, so a cause line
+    /// would say the same sentence again.
     pub fn to_diagnostic(&self) -> Diagnostic {
         let diagnostic = Diagnostic::new(self.code(), self.to_string());
         match self {
@@ -269,7 +274,11 @@ impl Error {
             | Error::VersionsFailed { cause: c, .. }
             | Error::Config { cause: c, .. }
             | Error::Read { cause: c, .. } => {
-                let diagnostic = diagnostic.cause(c.message.clone());
+                let diagnostic = if diagnostic.message().ends_with(c.message.as_str()) {
+                    diagnostic
+                } else {
+                    diagnostic.cause(c.message.clone())
+                };
                 c.hints.iter().fold(diagnostic, |d, h| d.hint(h.clone()))
             }
             Error::UnknownPackage { .. } => {
@@ -452,5 +461,55 @@ impl fmt::Display for Shown<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sandbox() -> SourceError {
+        SourceError::new(
+            Code::LakefileSandbox,
+            "LAKE_SANDBOX is set, and zan has no sandbox for the code of this lakefile",
+        )
+        .hint("If you trust this lakefile, set LAKE_INADVISABLY_NO_SANDBOX=1")
+    }
+
+    #[test]
+    fn a_headline_that_ends_with_the_cause_has_no_cause_line() {
+        let err = Error::Config {
+            name: "dep".to_owned(),
+            file: ".lake/packages/dep/lakefile.lean".to_owned(),
+            cause: sandbox(),
+        };
+        let d = err.to_diagnostic();
+        assert_eq!(
+            d.message(),
+            ".lake/packages/dep/lakefile.lean: LAKE_SANDBOX is set, and zan has no sandbox \
+             for the code of this lakefile"
+        );
+        assert_eq!(d.causes(), [] as [&str; 0]);
+        assert_eq!(
+            d.hints(),
+            ["If you trust this lakefile, set LAKE_INADVISABLY_NO_SANDBOX=1"]
+        );
+
+        let err = Error::CloneFailed {
+            name: "dep".to_owned(),
+            url: "https://example.com/dep".to_owned(),
+            cause: SourceError::new(Code::GitNotFound, "repository not found"),
+        };
+        assert_eq!(err.to_diagnostic().causes(), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_headline_without_the_cause_keeps_the_cause_line() {
+        let err = Error::ReservoirFailed {
+            full_name: "leanprover-community/batteries".to_owned(),
+            cause: SourceError::new(Code::RequestFailed, "HTTP 503 from reservoir.lean-lang.org"),
+        };
+        let d = err.to_diagnostic();
+        assert_eq!(d.causes(), ["HTTP 503 from reservoir.lean-lang.org"]);
     }
 }
