@@ -736,11 +736,20 @@ fn unit_entries(
         path: path.to_owned(),
     }];
     for &artifact in artifacts {
-        // One stat for each artifact. For a plain file, the stat without
-        // symbolic links is the stat after them.
+        // One stat for each artifact. For a regular file, the stat without
+        // symbolic links is the stat after them: both come from the same
+        // inode. Only a symbolic link needs a second stat, of its target.
         match fs::symlink_metadata(artifact) {
             Ok(meta) if is_plain(&meta) => group.push(Entry {
                 kind: kind::ARTIFACT,
+                stat: Some(Stat::from_meta(&meta)),
+                path: artifact.to_owned(),
+            }),
+            // A file with more than one link, for example from the artifact
+            // cache of Lake, can change through another link, which changes
+            // its ctime and not its directory. zan stats it on its own.
+            Ok(meta) if meta.is_file() => list.push(Entry {
+                kind: kind::FILE,
                 stat: Some(Stat::from_meta(&meta)),
                 path: artifact.to_owned(),
             }),
@@ -1339,6 +1348,50 @@ mod tests {
         let bytes = record_of(&root, &files);
         append(&root.join("A.olean"));
         assert_eq!(check_now(&bytes), None, "the other link");
+    }
+
+    /// With the artifact cache of Lake, each artifact of a dependency is a
+    /// hard link of a file in the cache. zan stats each one on its own, and
+    /// sees a change through the link in the cache.
+    #[test]
+    fn artifacts_with_two_links_keep_their_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        let cache = root.join("cache");
+        fs::create_dir(&cache).unwrap();
+        for name in ["A.olean", "A.ilean"] {
+            fs::hard_link(lib.join(name), cache.join(name)).unwrap();
+        }
+        backdate(&lib);
+        let builds = [root.join(".lake/build")];
+        let entries = entries(&files, &builds, None, SystemTime::now()).unwrap();
+        // The same record as with a stat that follows symbolic links.
+        let want: Vec<Entry<PathBuf>> = entries
+            .iter()
+            .map(|entry| Entry {
+                kind: kind::FILE,
+                stat: Stat::of(&entry.path),
+                path: entry.path.clone(),
+            })
+            .collect();
+        let bytes = Record::to_bytes(b"k", b"{}\n", &entries).unwrap();
+        assert_eq!(bytes, Record::to_bytes(b"k", b"{}\n", &want).unwrap());
+        assert_eq!(kinds(&bytes), b"ffff");
+        assert_eq!(check_now(&bytes).unwrap(), bytes);
+
+        // A change in place through the link in the cache.
+        append(&cache.join("A.olean"));
+        assert_eq!(check_now(&bytes), None, "the content");
+        let bytes = record_of(&root, &files);
+        assert_eq!(check_now(&bytes).unwrap(), bytes);
+        // The file times of Linux move in steps of a clock tick, so a
+        // change just after the stat can keep the same ctime.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut perms = fs::metadata(cache.join("A.ilean")).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(cache.join("A.ilean"), perms).unwrap();
+        assert_eq!(check_now(&bytes), None, "the ctime only");
     }
 
     #[test]
