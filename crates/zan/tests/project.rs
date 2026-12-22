@@ -9,6 +9,8 @@ use std::process::{Command, Output};
 
 mod common;
 
+use common::recorded;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
 struct Home {
@@ -322,4 +324,38 @@ fn an_old_release_runs_lake_init() {
     );
     // Lake wrote the files, so zan wrote none.
     assert!(!dir.join("lakefile.toml").exists());
+}
+
+// `zan gc` keeps the toolchain of a recorded project. Before the first
+// `lake` in it, only `zan new` and `zan init` can record the project. The
+// toolchain need not be installed.
+#[test]
+fn new_and_init_record_the_project() {
+    let home = Home::new();
+    let v36 = "leanprover/lean4:v4.36.0";
+    ok(&home.run(&home.root, &["+v4.36.0", "--offline", "new", "made"]));
+    let made = home.root.join("made");
+    assert_eq!(
+        recorded(&home.root.join("data")),
+        [(made.clone(), v36.to_owned())]
+    );
+
+    let dir = home.dir("pkg");
+    ok(&home.run(&dir, &["+v4.36.0", "--offline", "init"]));
+    let both = [(made, v36.to_owned()), (dir.clone(), v36.to_owned())];
+    assert_eq!(recorded(&home.root.join("data")), both);
+
+    // A failed command records nothing.
+    let out = home.run(&dir, &["+v4.36.0", "--offline", "init"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(recorded(&home.root.join("data")), both);
+}
+
+// A record that zan cannot write does not stop the command.
+#[test]
+fn new_works_when_the_record_cannot_be_written() {
+    let home = Home::new();
+    fs::write(home.root.join("data"), "a file, not a directory").unwrap();
+    ok(&home.run(&home.root, &["+v4.36.0", "--offline", "new", "made"]));
+    assert!(home.root.join("made/lakefile.toml").is_file());
 }

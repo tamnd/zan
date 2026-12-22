@@ -340,6 +340,7 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
         if to_update.is_empty() {
             write_files(&ws, &[plan.new_lakefile()]).map_err(|e| changed(&ws, e))?;
             show_lines(&plan.lines, out);
+            crate::proxy::note_project(session.cx, &ws, &opened.active.name.to_string());
             return Ok(Ended::Done);
         }
         let job = Job {

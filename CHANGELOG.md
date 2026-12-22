@@ -2,11 +2,15 @@
 
 All notable changes to zan are in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). zan uses [Semantic Versioning](https://semver.org/). Before 1.0, a minor release can contain breaking changes. We list each breaking change under "Breaking".
 
-## Unreleased
+## 0.0.8 - 2026-12-23
+
+This release corrects two faults of 0.0.7. The editor could keep an old answer for a file and then show no error where `lake build` fails, and `zan gc` could remove the toolchain of a new project. Update with `zan self update`. You do not have to change your projects.
 
 ### Fixed
 
-- The editor no longer loses the Lean options of a library after a file was missing for a short time. When the language server asked `lake setup-file` for a file that was not on disk, for example during a `git switch` to a branch without the file, Lake answered for a file outside the workspace, and zan recorded that answer. When the file came back, zan gave the recorded answer again. So the options of the library (`leanOptions` of a `lean_lib`, such as `autoImplicit = false`) were lost, and the editor could show no error where `lake build` fails. zan now gives a new answer when the file is added, removed or is a symbolic link that points to another file. Records of older versions give a new answer once. You do not have to do anything.
+- The editor no longer loses the Lean options of a library after a file was missing for a short time, for example during a `git switch` to a branch without the file. zan recorded the answer that Lake gave for the missing file, and gave it again after the file came back. Options such as `autoImplicit = false` were then lost, so the editor could show no error where `lake build` fails. Now zan asks Lake again when the file is added, removed, or a symbolic link to another file.
+- `zan gc` keeps the toolchain of the current directory, also when the project is not in the record of zan. Before, `zan gc --keep-days 0` after `zan new` could remove the toolchain of the new project.
+- `zan new`, `zan init`, `zan toolchain pin`, `zan add`, `zan remove` and `zan update --lake-compat` put the project in the record of zan, so that `zan gc` keeps its toolchain from any directory. Before, only `lean`, `lake` and `zan cache get` did this.
 
 ## 0.0.7 - 2026-12-23
 

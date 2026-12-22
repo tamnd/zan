@@ -33,9 +33,13 @@ impl Home {
     }
 
     fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.run_in(&self.root, args, env)
+    }
+
+    fn run_in(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new(BIN)
             .args(args)
-            .current_dir(&self.root)
+            .current_dir(cwd)
             .env_remove("ZAN_JSON")
             .env_remove("ZAN_COLOR")
             .env_remove("ZAN_TOOLCHAIN")
@@ -446,6 +450,52 @@ fn gc_dry_run_shows_the_plan_and_gc_removes_unused_toolchains() {
     assert!(kept.join("bin/lean").is_file());
     let kept_tree: TreeId = zan_toolchain::Receipt::read(&kept).unwrap().unwrap().tree;
     assert!(store.has_tree(&kept_tree));
+}
+
+// The project in the current directory is not in the record, for example
+// because the user made it with git. gc keeps its toolchain, and finds it
+// from a subdirectory too. In another directory gc removes the toolchain.
+#[test]
+fn gc_keeps_the_toolchain_of_the_project_in_the_current_directory() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    let old = install(&store, OLD, 90);
+    let kept = install(&store, KEPT, 90);
+    let project = home.root.join("proj");
+    let deep = project.join("Proj").join("Basic");
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(project.join("lean-toolchain"), format!("{KEPT}\n")).unwrap();
+
+    for cwd in [&project, &deep] {
+        let out = home.run_in(cwd, &["gc", "--keep-days", "0", "--dry-run"], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = stdout(&out);
+        let line = text
+            .lines()
+            .skip_while(|line| *line != "Keeping:")
+            .find(|line| line.contains(KEPT))
+            .unwrap_or_else(|| panic!("gc does not keep the toolchain:\n{text}"));
+        assert!(
+            line.contains("used by the current directory (") && line.contains("lean-toolchain)"),
+            "{line}"
+        );
+    }
+
+    // Another toolchain for this run does not release the one of the
+    // project.
+    let args = ["--toolchain", OLD, "gc", "--keep-days", "0"];
+    let out = home.run_in(&deep, &args, &[("ZAN_TOOLCHAIN", OLD)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(kept.is_dir() && old.is_dir(), "{}", stderr(&out));
+
+    let out = home.run_in(&deep, &["gc", "--keep-days", "0"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(kept.is_dir(), "{}", stderr(&out));
+    assert!(!old.exists(), "{}", stderr(&out));
+
+    let out = home.run(&["gc", "--keep-days", "0"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!kept.exists(), "{}", stderr(&out));
 }
 
 fn events_of(out: &Output) -> Vec<serde_json::Value> {

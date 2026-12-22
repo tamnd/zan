@@ -491,3 +491,50 @@ fn a_toolchain_with_an_open_file_stays_whole() {
     zan_toolchain::uninstall(&store, &home.dirs, &remote).unwrap();
     assert!(!path.exists() && !stamp(&path).exists());
 }
+
+#[test]
+fn the_toolchain_of_the_current_directory_is_a_root() {
+    let home = Home::new();
+    home.toolchain(OLD, 90);
+    let project = home.root.join("proj");
+    let file = project.join("lean-toolchain");
+    let deep = project.join("Proj");
+    fs::create_dir_all(&deep).unwrap();
+    write_file(&file, &format!("{OLD}\n"));
+    let current = Decision::InUse(vec![RootKind::Current(file.clone())]);
+
+    // The walk goes up, and an argument or a variable does not hide the
+    // project.
+    let mut request = home.request(0);
+    assert_eq!(home.decision(&request, OLD), Decision::Remove);
+    request.cwd = &project;
+    assert_eq!(home.decision(&request, OLD), current);
+    request.cwd = &deep;
+    request.argument = Some(NEW);
+    request.zan_toolchain = Some(NEW);
+    assert_eq!(home.decision(&request, OLD), current);
+
+    // The project is one root, also when elan knows it.
+    write_file(
+        &home.root.join("elan").join("known-projects"),
+        &format!("{}\n", project.display()),
+    );
+    assert_eq!(home.decision(&request, OLD), current);
+
+    // An override wins over the file, as it does for a proxy.
+    write_file(
+        &home.dirs.config.join("overrides.toml"),
+        &format!("[overrides]\n'{}' = \"{NEW}\"\n", project.display()),
+    );
+    fs::remove_file(home.root.join("elan").join("known-projects")).unwrap();
+    assert_eq!(home.decision(&request, OLD), Decision::Remove);
+
+    // A directory in a toolchain keeps that toolchain.
+    let inside = home.toolchain(OLD, 90);
+    let bin = inside.join("bin");
+    request.cwd = &bin;
+    assert_eq!(
+        home.decision(&request, OLD),
+        Decision::InUse(vec![RootKind::Current(inside.clone())])
+    );
+}

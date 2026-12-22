@@ -829,6 +829,7 @@ fn user(cx: &Context, kind: &RootKind) -> String {
             dir,
             owner: Owner::Elan,
         } => format!("the elan override for {}", show(cx, dir)),
+        RootKind::Current(path) => format!("the current directory ({})", show(cx, path)),
         RootKind::Project(dir) => show(cx, dir),
         RootKind::MissingProject(dir) => format!("{} (directory missing)", show(cx, dir)),
         RootKind::Link(link) => format!("the elan link {}", show(cx, link)),

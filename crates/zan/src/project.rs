@@ -158,6 +158,7 @@ fn create(
         )?)
     };
 
+    proxy::note_project(&cx, &dir, &toolchain);
     let shown = shown_path(request, &dir, &cx.cwd);
     let installed = chosen.dir.is_some();
     out.event(

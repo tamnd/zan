@@ -573,6 +573,9 @@ impl Session<'_> {
                         hooks: &round.hooks,
                     };
                     finish(&last, &mut self.git)?;
+                    if !job.dry_run {
+                        crate::proxy::note_project(self.cx, &ws, last.toolchain);
+                    }
                     return Ok(Rounds::Done);
                 }
                 Outcome::Restart { toolchain, steps } => {

@@ -2,7 +2,8 @@
 //!
 //! A toolchain is in use if a root names it: the default of zan or elan, an
 //! override of zan or elan, `ZAN_TOOLCHAIN`, `ELAN_TOOLCHAIN`, the
-//! `--toolchain` argument, the `lean-toolchain` file of a project in the
+//! `--toolchain` argument, the file that chooses the toolchain of the
+//! current directory, the `lean-toolchain` file of a project in the
 //! record of zan (see [`crate::projects`]) or of a known project of elan,
 //! the last toolchain of a recorded project whose directory is missing, or
 //! a linked toolchain of elan that points to it. zan removes a
@@ -24,6 +25,7 @@ use zan_fs::{LockError, LockOptions};
 use zan_store::{Store, StoreLock};
 use zan_version::ToolchainName;
 
+use crate::active::{Reason, Request, active};
 use crate::projects::Project;
 use crate::resolve::{parse, resolve_channel};
 use crate::settings::{Owner, Settings};
@@ -103,6 +105,10 @@ pub enum RootKind {
         /// The tool that set the override.
         owner: Owner,
     },
+    /// The `lean-toolchain` or `leanpkg.toml` file that chooses the
+    /// toolchain of the current directory, or the toolchain directory that
+    /// the current directory is in. The project need not be in a record.
+    Current(PathBuf),
     /// The `lean-toolchain` file of a project in the record of zan or of a
     /// known project of elan.
     Project(PathBuf),
@@ -136,7 +142,8 @@ pub struct GcRequest<'a> {
     pub zan_toolchain: Option<&'a str>,
     /// The value of `ELAN_TOOLCHAIN`.
     pub elan_toolchain: Option<&'a str>,
-    /// The current directory, for relative names.
+    /// The current directory: its toolchain is a root, and it is the base
+    /// of relative names.
     pub cwd: &'a Path,
     /// Keep a toolchain that was used in this period.
     pub keep: Duration,
@@ -209,9 +216,9 @@ impl Plan {
     }
 }
 
-/// Collect the roots: the settings, the environment, the projects in the
-/// record of zan, the known projects of elan and the links of elan into
-/// `toolchains-v1`.
+/// Collect the roots: the settings, the environment, the toolchain of the
+/// current directory, the projects in the record of zan, the known projects
+/// of elan and the links of elan into `toolchains-v1`.
 ///
 /// A known project of elan is a root only if its directory and its
 /// `lean-toolchain` file still exist. A recorded project whose file is
@@ -258,8 +265,22 @@ pub fn roots(
             texts.push((kind, text.clone(), dir));
         }
     }
+    let current = current(dirs, settings, request.cwd);
+    // The project of the current directory is one root, also when it is in a
+    // record.
+    let is_current = |project: &Path| {
+        let file = project.join("lean-toolchain");
+        current.as_ref().is_some_and(|(path, _)| *path == file)
+    };
+    if let Some((path, text)) = &current {
+        let base = path.parent().unwrap_or(path).to_path_buf();
+        texts.push((RootKind::Current(path.clone()), text.clone(), base));
+    }
     let recorded: Vec<&Path> = request.projects.iter().map(|p| p.path.as_path()).collect();
     for project in request.projects {
+        if is_current(&project.path) {
+            continue;
+        }
         match toolchain_file(&project.path) {
             Some(text) => {
                 texts.push((
@@ -277,7 +298,7 @@ pub fn roots(
         }
     }
     for project in known_projects(dirs) {
-        if recorded.contains(&project.as_path()) {
+        if recorded.contains(&project.as_path()) || is_current(&project) {
             continue;
         }
         if let Some(text) = toolchain_file(&project) {
@@ -301,6 +322,30 @@ pub fn roots(
         }
     }
     roots
+}
+
+/// The file or the directory that chooses the toolchain of `cwd`, and the
+/// name of the toolchain. This is the walk of [`crate::active()`] with no
+/// argument and no environment, so that `--toolchain` does not hide the
+/// project. An override and a default are roots of their own. A file that
+/// zan cannot read keeps nothing, as for the other projects.
+fn current(dirs: &Dirs, settings: &Settings, cwd: &Path) -> Option<(PathBuf, String)> {
+    let request = Request {
+        argument: None,
+        zan_toolchain: None,
+        elan_toolchain: None,
+        cwd,
+    };
+    let active = active(&request, dirs, settings).ok()?.active;
+    match active.reason {
+        Reason::ToolchainFile(path)
+        | Reason::LeanpkgFile(path)
+        | Reason::InToolchainDirectory(path) => Some((path, active.text)),
+        Reason::Argument
+        | Reason::Environment(_)
+        | Reason::Override { .. }
+        | Reason::Default(_) => None,
+    }
 }
 
 /// The first line of the `lean-toolchain` file of a project, if the file
