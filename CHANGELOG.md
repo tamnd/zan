@@ -4,6 +4,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### For zan developers
+
+- `zan-manifest` now writes `lake-manifest.json` with the bytes that Lake writes, in each format from version `7` to `1.3.0`. For example, `manifest.to_text(Format::V1_1)` gives the file that Lake of Lean v4.10 to v4.29 writes. `Format::of_toolchain` gives the format that the Lake of a toolchain writes, and `unknown_fields` lists the fields that Lake drops when it writes. No command writes manifests yet.
+- `zan-dev manifest-corpus DIR` reads each `lake-manifest.json` under `DIR`, writes it again in the format of its own version, and prints each file whose bytes change, with the cause. With `--as VERSION --expect DIR` it compares with the files that real Lake wrote. On the 967 manifests of the 1016 Reservoir packages, 873 keep their bytes. Lake of Lean v4.36 and zan write the same bytes for all 947 manifests that Lake reads.
+
 ## 0.0.5 - 2026-12-22
 
 This release is for macOS users above all. With zan 0.0.4 and older, `lake build` and other `lake` commands failed at times with "Library not loaded" after a toolchain install. The release also adds `ZAN_LOCK_TIMEOUT`, checks each download host with `zan doctor --network`, and unpacks the Mathlib cache on more cores. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`.
@@ -40,8 +45,6 @@ This release is for macOS users above all. With zan 0.0.4 and older, `lake build
 
 ### For zan developers
 
-- `zan-manifest` now writes `lake-manifest.json` with the bytes that Lake writes, in each format from version `7` to `1.3.0`. For example, `manifest.to_text(Format::V1_1)` gives the file that Lake of Lean v4.10 to v4.29 writes. `Format::of_toolchain` gives the format that the Lake of a toolchain writes, and `unknown_fields` lists the fields that Lake drops when it writes. No command writes manifests yet.
-- `zan-dev manifest-corpus DIR` reads each `lake-manifest.json` under `DIR`, writes it again in the format of its own version, and prints each file whose bytes change, with the cause. With `--as VERSION --expect DIR` it compares with the files that real Lake wrote. On the 967 manifests of the 1016 Reservoir packages, 873 keep their bytes. Lake of Lean v4.36 and zan write the same bytes for all 947 manifests that Lake reads.
 - `installer/dyld-test.sh` checks the programs and libraries of a toolchain on macOS. zan installs a toolchain, and no program or library may have a second name. `lake build` runs 5 times. Then a test installs the real `bin/lake` and its libraries 50 times with the steps of an install and runs `lake --version` two times after each install. Last, zan 0.0.4 installs the toolchain with hard links, and one run of `lake --version` through the proxy must repair it. CI runs the script on `macos-26` for each pull request.
 - `installer/release-check.sh` and `installer/release-check.ps1` check a published release as a new user gets it. They take each install command from the install page of the docs: `curl | sh`, the link with a version, `zan self update`, the Docker image, Homebrew, `irm | iex` and Scoop. Each way installs zan in a new home and then runs `zan --version`, `zan new demo`, `lake build` and `lake exe demo` in a new terminal. The workflow `release-check.yml` runs the Windows ways on `windows-latest`, the image and `curl | sh` on `ubuntu-24.04-arm`, and `curl | sh` on `macos-latest`.
 
