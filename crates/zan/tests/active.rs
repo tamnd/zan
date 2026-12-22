@@ -400,3 +400,26 @@ fn default_writes_zan_toml() {
         text(&out.stdout)
     );
 }
+
+// `zan gc` keeps the toolchain of a recorded project, so `pin` records it.
+// The commands that only read record nothing.
+#[test]
+fn pin_records_the_project() {
+    let home = Home::new();
+    home.installed("v4.37.1");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.file("p/lean-toolchain", "leanprover/lean4:v4.37.1\n");
+    let deep = home.dir("p/Foo");
+    let journal = home.path("data/projects.journal");
+    ok(&home.run(&deep, &["toolchain", "show"]));
+    ok(&home.run(&deep, &["toolchain", "which", "lean"]));
+    ok(&home.run(&deep, &["toolchain", "list"]));
+    assert!(!journal.exists());
+
+    ok(&home.run(&deep, &["toolchain", "pin", "v4.37.1"]));
+    let text = fs::read_to_string(&journal).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let used: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(used["path"], home.path("p").display().to_string());
+    assert_eq!(used["toolchain"], "leanprover/lean4:v4.37.1");
+}

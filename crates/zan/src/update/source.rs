@@ -228,6 +228,12 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
         self.refs.extend(found);
     }
 
+    /// Use `refs` as the refs of the remote `url`, so that zan does not
+    /// ask the remote for them.
+    pub(crate) fn know_refs(&mut self, url: &str, refs: Refs) {
+        self.refs.insert(url.to_owned(), refs);
+    }
+
     /// The path of a workspace location on the disk.
     fn disk(&self, path: &str) -> PathBuf {
         if path == "." {

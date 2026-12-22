@@ -318,6 +318,85 @@ impl Repo<'_> {
         Ok(RemoteRefs::parse(&String::from_utf8_lossy(&output.stdout)))
     }
 
+    /// The tag `tag` as the store has it, for example `v4.36.0`, in the
+    /// form that [`Repo::ls_remote`] gives: the name is `refs/tags/<tag>`,
+    /// and `peeled` is the commit of an annotated tag. Each fetch into the
+    /// store also gets the tags of the remote, so the store has the tags
+    /// that the remote had at the last fetch.
+    ///
+    /// This uses no network and does not take the lock: git only reads.
+    /// Gives `None` if the repository or the tag is missing, if the tag
+    /// does not point to a commit, or if `tag` is not a simple tag name.
+    ///
+    /// # Errors
+    ///
+    /// git cannot start or fails.
+    pub fn local_tag(&self, tag: &str) -> Result<Option<RemoteRef>, Error> {
+        if !simple_tag(tag) || !self.path.is_dir() {
+            return Ok(None);
+        }
+        let name = format!("refs/tags/{tag}");
+        let git = &self.store.git;
+        let mut cmd = git.local();
+        cmd.arg("--git-dir").arg(&self.path).args([
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(objecttype)",
+            &name,
+        ]);
+        let out = git.run(cmd, "for-each-ref", None)?.stdout;
+        let text = String::from_utf8_lossy(&out);
+        // The pattern also matches the refs below `refs/tags/<tag>/`.
+        let Some((oid, kind)) = text.lines().find_map(|line| {
+            let (refname, rest) = line.split_once(' ')?;
+            (refname == name).then_some(rest)?.split_once(' ')
+        }) else {
+            return Ok(None);
+        };
+        let Ok(oid) = Rev::parse(oid) else {
+            return Ok(None);
+        };
+        let peeled = match kind {
+            "commit" => None,
+            "tag" => match self.peel(&oid)? {
+                Some(commit) => Some(commit.as_str().to_owned()),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(RemoteRef {
+            name,
+            oid: oid.as_str().to_owned(),
+            peeled,
+        }))
+    }
+
+    /// The commit that the tag object `oid` points to, through tags of
+    /// tags. `None` if it points to another kind of object or the store
+    /// does not have it. This uses no network.
+    fn peel(&self, oid: &Rev) -> Result<Option<Rev>, Error> {
+        let git = &self.store.git;
+        let mut cmd = git.local();
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .arg("--git-dir")
+            .arg(&self.path)
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{oid}^{{commit}}"),
+            ])
+            .stdin(std::process::Stdio::null());
+        let output = cmd.output().map_err(|source| Error::GitMissing {
+            program: git.program().to_path_buf(),
+            source,
+        })?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(Rev::parse(String::from_utf8_lossy(&output.stdout).trim()).ok())
+    }
+
     /// Checks out the commit `rev` into the new directory `dir`, as
     /// `.lake/packages/<name>` of a project. `manifest_url` is the URL of
     /// the package in `lake-manifest.json`, exactly. `from` is the URL to
@@ -839,6 +918,26 @@ pub(crate) fn check_path(path: &str) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// Whether `tag` is a tag name that zan gives to git: ASCII letters,
+/// digits and `._+-/`, in parts that are not empty and do not start with
+/// `.` or `-` and do not end in `.lock` (in any case). It has no pattern
+/// character, so `for-each-ref` matches it as a name.
+fn simple_tag(tag: &str) -> bool {
+    let lock =
+        |part: &[u8]| part.len() >= 5 && part[part.len() - 5..].eq_ignore_ascii_case(b".lock");
+    tag.len() <= 255
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-/".contains(&b))
+        && tag.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.starts_with('-')
+                && !lock(part.as_bytes())
+        })
+        && !tag.contains("..")
 }
 
 /// One entry of `git ls-tree -z`: `<mode> <type> <id>\t<path>`.

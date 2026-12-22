@@ -70,6 +70,45 @@ fn commit_of_peels_tags_and_gives_none_for_a_missing_object() {
 }
 
 #[test]
+fn local_tag_reads_the_tags_of_the_store_with_no_remote() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    // No repository yet.
+    assert_eq!(repo.local_tag("v1").unwrap(), None);
+    let [c0, c1] = [&fx.revs[0], &fx.revs[1]];
+    // A fetch also gets the tags.
+    repo.fetch(&fx.revs[2], &remote).unwrap();
+    fx.go_offline();
+    let listed = repo.local_tag("v0").unwrap().unwrap();
+    assert_eq!(listed.name, "refs/tags/v0");
+    assert_eq!(listed.oid, c0.as_str());
+    assert_eq!(listed.peeled, None);
+    let v1 = repo.local_tag("v1").unwrap().unwrap();
+    assert_ne!(v1.oid, c1.as_str());
+    assert_eq!(v1.peeled.as_deref(), Some(c1.as_str()));
+    // A tag of a tag goes to the commit, as with `ls-remote`.
+    let again = repo.local_tag("v1-again").unwrap().unwrap();
+    assert_eq!(again.peeled.as_deref(), Some(c1.as_str()));
+    // A tag of a file is not a commit.
+    assert_eq!(repo.local_tag("blob").unwrap(), None);
+    for name in [
+        "none",
+        "v*",
+        "-v1",
+        "refs/tags/v1",
+        "v1/../v0",
+        "v1.lock",
+        "v1.LOCK/x",
+        "",
+    ] {
+        assert_eq!(repo.local_tag(name).unwrap(), None, "{name}");
+    }
+}
+
+#[test]
 fn exists_sees_files_and_directories() {
     let fx = Fixture::new();
     let store = fx.store("store");

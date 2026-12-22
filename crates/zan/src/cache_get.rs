@@ -92,7 +92,33 @@ pub(crate) fn get(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<(), Diagnostic> {
-    let cx = Context::new(global)?;
+    get_with(&Context::new(global)?, args, None, global, out)
+}
+
+/// `zan cache get` in the project in `dir`. `zan new` and `zan init` use
+/// it for a Mathlib project. `running` is the name and the install of a
+/// toolchain that the caller installs now. If the project has that
+/// toolchain, the get uses that install and does not start one.
+pub(crate) fn get_in(
+    dir: &Path,
+    args: &CacheGetArgs,
+    running: Option<(&str, &Install<'_>)>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let mut cx = Context::new(global)?;
+    cx.cwd = dir.to_path_buf();
+    get_with(&cx, args, running, global, out)
+}
+
+/// `zan cache get` in `cx.cwd`.
+fn get_with(
+    cx: &Context,
+    args: &CacheGetArgs,
+    running: Option<(&str, &Install<'_>)>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(), Diagnostic> {
     match Backend::choose(args, &cx.cwd)? {
         Backend::Mathlib => {
             if args.service.is_some() || args.rev.is_some() {
@@ -110,7 +136,7 @@ pub(crate) fn get(
                 repo: None,
             };
             let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
-            let found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
+            let found = active::find(cx, global.toolchain.as_deref(), &settings)?;
             let name = found.name.to_string();
             if let Some((dir, _)) = &found.location {
                 let toolchain = Toolchain::Ready(dir);
@@ -124,10 +150,24 @@ pub(crate) fn get(
                     out,
                 );
             }
+            if let Some((running, install)) = running
+                && running == name
+            {
+                let toolchain = Toolchain::Installing(install);
+                return mathlib(
+                    &cx.cwd,
+                    &toolchain,
+                    &name,
+                    &cx.dirs.cache,
+                    &options,
+                    global,
+                    out,
+                );
+            }
             // Only the unpack needs the toolchain. zan installs it while it
             // clones the packages, hashes and downloads.
             thread::scope(|scope| {
-                let install = Install::start(scope, &cx, global, &found);
+                let install = Install::start(scope, cx, global, &found);
                 let toolchain = Toolchain::Installing(&install);
                 let result = mathlib(
                     &cx.cwd,
@@ -207,7 +247,7 @@ fn leantar_in(dir: &Path) -> PathBuf {
 }
 
 /// The install of a toolchain on another thread.
-struct Install<'s> {
+pub(crate) struct Install<'s> {
     handle: Mutex<Option<ScopedJoinHandle<'s, Result<PathBuf, Diagnostic>>>>,
     result: OnceLock<Result<PathBuf, Diagnostic>>,
     /// The thread of the install has ended, so a join does not wait.
@@ -242,7 +282,7 @@ impl<'s> Install<'s> {
     }
 
     /// Run `install` on another thread.
-    fn spawn<'e>(
+    pub(crate) fn spawn<'e>(
         scope: &'s thread::Scope<'s, 'e>,
         install: impl FnOnce() -> Result<PathBuf, Diagnostic> + Send + 's,
     ) -> Self {
@@ -260,7 +300,7 @@ impl<'s> Install<'s> {
     }
 
     /// The result, if the install is over. This does not wait.
-    fn poll(&self) -> Option<&Result<PathBuf, Diagnostic>> {
+    pub(crate) fn poll(&self) -> Option<&Result<PathBuf, Diagnostic>> {
         if self.result.get().is_none() && !self.finished.load(Ordering::Acquire) {
             return None;
         }
@@ -273,7 +313,7 @@ impl<'s> Install<'s> {
     }
 
     /// Wait for the install, and give its result.
-    fn wait(&self) -> &Result<PathBuf, Diagnostic> {
+    pub(crate) fn wait(&self) -> &Result<PathBuf, Diagnostic> {
         self.result.get_or_init(|| {
             let handle = self
                 .handle

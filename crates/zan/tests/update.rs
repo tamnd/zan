@@ -6,8 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[cfg(unix)]
 mod common;
+
+use common::recorded;
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
@@ -80,6 +81,7 @@ impl Home {
             .env_remove("LAKE_INADVISABLY_NO_SANDBOX")
             .env("NO_COLOR", "1")
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
+            .env("ZAN_HOME", self.root.join("data"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ELAN_HOME", self.root.join("elan"))
             // No test may reach Reservoir.
@@ -1087,4 +1089,22 @@ fn plain_update_keeps_the_newline_of_lean_toolchain() {
         fs::read_to_string(ws.join("lean-toolchain")).unwrap(),
         format!("{V38}\n")
     );
+}
+
+// `zan gc` keeps the toolchain of a recorded project. The record has the
+// toolchain after the update, and a dry run writes nothing.
+#[test]
+fn an_update_records_the_project() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, url) = home.package("dep", V38);
+    let ws = home.workspace("leanprover/lean4:v4.37.0", &url);
+    let data = home.root.join("data");
+    ok(&home.zan(&ws, &["update", "--dry-run"]));
+    ok(&home.zan(&ws, &["update", "--lake-compat", "--dry-run"]));
+    assert_eq!(recorded(&data), []);
+    ok(&home.zan(&ws, &["update"]));
+    assert_eq!(recorded(&data), [(ws, V38.to_owned())]);
 }
