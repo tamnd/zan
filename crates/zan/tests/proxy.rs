@@ -950,16 +950,14 @@ fn lake_env_without_a_workspace_runs_lake() {
     assert!(!project.join(".lake").exists());
 }
 
-/// Give `file` a time of one hour ago, so that it did not change while
-/// Lake ran.
+/// Give `file`, a file or a directory, a time of one hour ago, so that it
+/// did not change while Lake ran.
 fn backdate(file: &Path) {
-    let hour_ago = SystemTime::now() - Duration::from_secs(3600);
-    fs::File::options()
-        .write(true)
-        .open(file)
-        .unwrap()
-        .set_modified(hour_ago)
-        .unwrap();
+    set_time(file, SystemTime::now() - Duration::from_secs(3600));
+}
+
+fn set_time(file: &Path, time: SystemTime) {
+    fs::File::open(file).unwrap().set_modified(time).unwrap();
 }
 
 /// A project with the built module `A`, and the answer of Lake for a file
@@ -1059,8 +1057,11 @@ fn lake_setup_file_is_recorded() {
     assert_eq!(calls(&home), 3);
 
     // A change to an artifact, a trace, a source or the configuration runs
-    // Lake again, also for the module C that A imports.
+    // Lake again, also for the module C that A imports. The directory of
+    // the artifacts has a time in the future, so it is always recent, and
+    // zan stats each artifact in it.
     let lib = project.join(".lake/build/lib/lean");
+    set_time(&lib, SystemTime::now() + Duration::from_secs(3600));
     let mut expected = 3;
     for file in [
         lib.join("A.olean"),
@@ -1085,6 +1086,65 @@ fn lake_setup_file_is_recorded() {
     fs::remove_file(lib.join("A.ilean")).unwrap();
     run(HEADER, &[]);
     assert_eq!(calls(&home), expected + 1);
+}
+
+/// The record of `lake setup-file` in `project`.
+fn setup_record(project: &Path) -> Vec<u8> {
+    let dir = project.join(".lake/zan/setup-file-v2");
+    let mut records = fs::read_dir(dir).unwrap();
+    let record = records.next().unwrap().unwrap().path();
+    assert!(records.next().is_none());
+    fs::read(record).unwrap()
+}
+
+#[test]
+fn lake_setup_file_with_an_old_build_directory() {
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    let lib = project.join(".lake/build/lib/lean");
+    backdate(&lib);
+    let run = || ok(&setup_file(&home, &project, &lake, &answer, HEADER, &[]));
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 1);
+    let record = setup_record(&project);
+
+    // Lake builds another module in the same directory. The artifacts of
+    // A and C are the same, so zan gives the recorded answer, and keeps the
+    // new time of the directory in the record.
+    home.file("p/.lake/build/lib/lean/D.olean", "olean");
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(setup_record(&project), record, "the directory is recent");
+    backdate(&lib);
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 1);
+    assert_ne!(setup_record(&project), record);
+
+    // A change in place of an artifact, with no change to its directory,
+    // its trace or its source: Lake does not build again and gives the
+    // same answer, and zan gives the recorded answer.
+    let mut olean = fs::OpenOptions::new()
+        .append(true)
+        .open(lib.join("A.olean"))
+        .unwrap();
+    olean.write_all(b" ").unwrap();
+    drop(olean);
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 1);
+    // When the directory changes again, zan stats the artifacts and sees
+    // the change.
+    home.file("p/.lake/build/lib/lean/E.olean", "olean");
+    run();
+    assert_eq!(calls(&home), 2);
+
+    // A removed artifact changes the directory, and Lake runs.
+    backdate(&lib);
+    assert_eq!(run(), format!("{answer}\n"));
+    assert_eq!(calls(&home), 2);
+    fs::remove_file(lib.join("A.ilean")).unwrap();
+    backdate(&lib);
+    run();
+    assert_eq!(calls(&home), 3);
 }
 
 #[test]
