@@ -558,21 +558,21 @@ impl Stat {
         }
     }
 
-    /// The stat in `bytes`, which has [`Stat::LEN`] bytes. `Some(None)` for
-    /// a file that did not exist, and `None` if the bytes are not a stat.
-    fn decode(bytes: &[u8]) -> Option<Option<Self>> {
-        let (&exists, numbers) = bytes.split_first()?;
+    /// The stat in `bytes`, which has [`Stat::LEN`] bytes. `Ok(None)` for a
+    /// file that did not exist.
+    fn decode(bytes: &[u8]) -> Result<Option<Self>, Damaged> {
+        let (&exists, numbers) = bytes.split_first().ok_or(Damaged)?;
         let words: Vec<[u8; 8]> = numbers
             .chunks(8)
             .map(<[u8; 8]>::try_from)
             .collect::<Result<_, _>>()
-            .ok()?;
+            .map_err(|_| Damaged)?;
         let &[size, dev, ino, mtime, mtime_nsec, ctime, ctime_nsec] = words.as_slice() else {
-            return None;
+            return Err(Damaged);
         };
         match exists {
-            0 => numbers.iter().all(|&byte| byte == 0).then_some(None),
-            1 => Some(Some(Self {
+            0 if numbers.iter().all(|&byte| byte == 0) => Ok(None),
+            1 => Ok(Some(Self {
                 size: u64::from_le_bytes(size),
                 mtime: i64::from_le_bytes(mtime),
                 mtime_nsec: i64::from_le_bytes(mtime_nsec),
@@ -581,9 +581,24 @@ impl Stat {
                 dev: u64::from_le_bytes(dev),
                 ino: u64::from_le_bytes(ino),
             })),
-            _ => None,
+            _ => Err(Damaged),
         }
     }
+}
+
+/// The bytes of a record are not a record.
+#[derive(Debug)]
+struct Damaged;
+
+/// What zan sees when it checks a unit of a record.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    /// A file changed.
+    Change,
+    /// No file changed.
+    Same,
+    /// No file changed, and zan can keep this new stat of the directory.
+    NewDir(Stat),
 }
 
 /// The kinds of entries in a record.
@@ -673,23 +688,28 @@ fn is_grouped(file: &Path, builds: &[PathBuf], cache: Option<&Path>) -> bool {
 }
 
 /// Check the entries `unit`: a file, or a directory and its artifacts.
-/// `None` if a file changed. Else the new stat of the directory, if zan can
-/// keep it in the record: when the directory changed and its artifacts did
-/// not, and the change was [`RACY`] or more before `now`.
-fn check_unit(unit: &[Entry<&Path>], now: SystemTime) -> Option<Option<Stat>> {
-    let (first, artifacts) = unit.split_first()?;
+/// zan can keep a new stat of the directory when the directory changed and
+/// its artifacts did not, and the change was [`RACY`] or more before `now`.
+fn check_unit(unit: &[Entry<&Path>], now: SystemTime) -> Seen {
+    let Some((first, artifacts)) = unit.split_first() else {
+        return Seen::Same;
+    };
     // The stat of the directory comes first, as in the record.
     let stat = Stat::of(first.path);
     if stat == first.stat && first.kind != kind::RECENT_DIR {
-        return Some(None);
+        return Seen::Same;
     }
-    if first.kind == kind::FILE {
-        return None;
+    if first.kind == kind::FILE
+        || !artifacts
+            .iter()
+            .all(|artifact| Stat::of(artifact.path) == artifact.stat)
+    {
+        return Seen::Change;
     }
-    artifacts
-        .iter()
-        .all(|artifact| Stat::of(artifact.path) == artifact.stat)
-        .then(|| stat.filter(|stat| !stat.is_recent(now)))
+    match stat {
+        Some(stat) if !stat.is_recent(now) => Seen::NewDir(stat),
+        _ => Seen::Same,
+    }
 }
 
 /// A recorded answer. On disk, it is the line [`MAGIC`], a line with the
@@ -724,7 +744,7 @@ impl<'a> Record<'a> {
             let &[kind] = cursor.take(1)? else {
                 return None;
             };
-            let stat = Stat::decode(cursor.take(Stat::LEN)?)?;
+            let stat = Stat::decode(cursor.take(Stat::LEN)?).ok()?;
             let len = u32::from_le_bytes(cursor.take(4)?.try_into().ok()?);
             let path = Path::new(OsStr::from_bytes(
                 cursor.take(usize::try_from(len).ok()?)?,
@@ -807,8 +827,10 @@ impl<'a> Record<'a> {
         let run = |units: &[Range<usize>]| {
             let mut refresh = Vec::new();
             for unit in units {
-                if let Some(stat) = check_unit(&self.entries[unit.clone()], now)? {
-                    refresh.push((self.starts[unit.start], stat));
+                match check_unit(&self.entries[unit.clone()], now) {
+                    Seen::Change => return None,
+                    Seen::Same => {}
+                    Seen::NewDir(stat) => refresh.push((self.starts[unit.start], stat)),
                 }
             }
             Some(refresh)
