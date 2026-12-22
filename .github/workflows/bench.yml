@@ -3,6 +3,11 @@ name: Bench
 # Time zan against elan and Lake on a Mathlib project (spec 13). Both tools
 # use the same project and the same Lean release. The job writes the table to
 # the job summary and uploads the JSON of `zan-dev bench`.
+#
+# The `repeat` job sends `lake setup-file` requests with Mathlib imports to the
+# proxy many times, `import Mathlib.Data.Real.Basic` and `import Mathlib`,
+# with `/bin/true` in the same loop as the floor. Set
+# `runs` to 0 to run only this job, and `repeats` to 0 to skip it.
 
 on:
   workflow_dispatch:
@@ -16,9 +21,13 @@ on:
         required: false
         default: "v4.37.1"
       runs:
-        description: "Measured runs for each scenario."
+        description: "Measured runs for each scenario. 0: no bench job."
         required: false
         default: "20"
+      repeats:
+        description: "Repeats of each setup-file request in the repeat job. 0: no repeat job."
+        required: false
+        default: "200"
       warmup:
         description: "Warm-up runs for each scenario."
         required: false
@@ -52,6 +61,7 @@ env:
 jobs:
   bench:
     name: Bench
+    if: ${{ inputs.runs != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -188,8 +198,13 @@ jobs:
         run: |
           limit=$(awk -v cores="$(nproc)" 'BEGIN { print cores / 4 }')
           for _ in $(seq 60); do
-            read -r load _ < /proc/loadavg
-            awk -v load="$load" -v limit="$limit" 'BEGIN { exit !(load < limit) }' && break
+            read -r now _ < /proc/loadavg
+            # gawk has a builtin `load`, so the variable has another name.
+            # awk exits 1 when the load is too high, and 2 on an error.
+            rc=0
+            awk -v now="$now" -v limit="$limit" 'BEGIN { exit !(now < limit) }' || rc=$?
+            [ "$rc" -eq 0 ] && break
+            [ "$rc" -eq 1 ] || { echo "::error::awk failed"; exit 1; }
             sleep 5
           done
           cat /proc/loadavg
@@ -299,3 +314,97 @@ jobs:
       - name: Fail if the two sides were not fair
         run: |
           [ "$FAIR" = ok ]
+
+  repeat:
+    name: Repeat setup-file requests
+    if: ${{ inputs.repeats != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        env:
+          ZAN_VERSION: ${{ inputs.zan-version }}
+          LEAN: ${{ inputs.lean }}
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          [[ -z "$ZAN_VERSION" || "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
+          [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
+          [[ "$REPEATS" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "bad repeats"; exit 1; }
+          {
+            echo "ZAN_BIN=$RUNNER_TEMP/zan-bin"
+            echo "PROJECT=$RUNNER_TEMP/bench"
+            echo "TOOLCHAIN=leanprover/lean4:$LEAN"
+          } >> "$GITHUB_ENV"
+
+      - name: Get zan, released or built from the ref
+        env:
+          ZAN_VERSION: ${{ inputs.zan-version }}
+        run: |
+          mkdir -p "$ZAN_BIN"
+          if [ -z "$ZAN_VERSION" ]; then
+            cargo build --release --locked -p zan
+            cp target/release/zan "$ZAN_BIN/zan"
+            rm -rf target
+          else
+            ZAN_UNMANAGED_INSTALL="$RUNNER_TEMP/zan-install" sh installer/install.sh --version "$ZAN_VERSION" --no-proxies -y
+            cp "$RUNNER_TEMP/zan-install/zan" "$ZAN_BIN/zan"
+          fi
+          for proxy in lean lake elan; do ln -s zan "$ZAN_BIN/$proxy"; done
+          "$ZAN_BIN/zan" --version
+
+      - name: Make the Mathlib project and get the cache with zan
+        env:
+          LEAN: ${{ inputs.lean }}
+        run: |
+          cd "$RUNNER_TEMP"
+          "$ZAN_BIN/zan" toolchain install "$TOOLCHAIN"
+          PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" new bench --mathlib="$LEAN"
+          cd "$PROJECT"
+          printf 'import Mathlib.Data.Real.Basic\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/Real.lean
+          printf 'import Mathlib\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/All.lean
+          PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" cache get
+          du -sh "$PROJECT"
+
+      - name: Warm the page cache
+        run: |
+          zan_root=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lean)
+          find -L "$PROJECT" "${zan_root%/bin/lean}" "$ZAN_BIN" -type f -print0 2>/dev/null \
+            | xargs -0 cat > /dev/null
+          cat /proc/loadavg
+
+      - name: Wait until the load falls
+        run: |
+          limit=$(awk -v cores="$(nproc)" 'BEGIN { print cores / 4 }')
+          for _ in $(seq 60); do
+            read -r now _ < /proc/loadavg
+            # gawk has a builtin `load`, so the variable has another name.
+            # awk exits 1 when the load is too high, and 2 on an error.
+            rc=0
+            awk -v now="$now" -v limit="$limit" 'BEGIN { exit !(now < limit) }' || rc=$?
+            [ "$rc" -eq 0 ] && break
+            [ "$rc" -eq 1 ] || { echo "::error::awk failed"; exit 1; }
+            sleep 5
+          done
+          cat /proc/loadavg
+
+      - name: Repeat the requests
+        env:
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          set -o pipefail
+          real_lake=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lake)
+          PATH="$ZAN_BIN:$PATH" python3 -I .github/scripts/repeat-setup-file.py --zan "$ZAN_BIN/zan" \
+            --lake "$ZAN_BIN/lake" --real-lake "$real_lake" --project "$PROJECT" \
+            --request Bench/Real.lean=Mathlib.Data.Real.Basic --request Bench/All.lean=Mathlib \
+            --repeats "$REPEATS" --out "$RUNNER_TEMP/repeat.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: repeat
+          path: ${{ runner.temp }}/repeat.json
