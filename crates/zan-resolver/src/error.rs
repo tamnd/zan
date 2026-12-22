@@ -1,0 +1,318 @@
+//! The errors of the resolver.
+
+use std::fmt;
+
+use zan_errors::{Code, Diagnostic};
+
+use crate::require::lean_repr;
+use crate::{InputVer, SourceError};
+
+/// A failure of the resolver.
+///
+/// `Display` gives the text of Lake for the same failure, with paths
+/// relative to the workspace directory. When the resolver fails, Lake
+/// does not write the manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// `lake update NAME` names a package that is not a `require` of the
+    /// root and not an entry of the manifest.
+    UnknownPackage {
+        /// The name, as the user gave it.
+        name: String,
+    },
+    /// Lake cannot read the manifest of the workspace, and the command
+    /// names packages to update.
+    ManifestUnreadable {
+        /// The manifest.
+        file: String,
+        /// Why Lake cannot read it.
+        reason: String,
+    },
+    /// The Git remote does not have the revision.
+    FetchFailed {
+        /// The package.
+        name: String,
+        /// The revision.
+        rev: String,
+        /// The remote.
+        url: String,
+        /// The failure of the source, if the remote did not answer.
+        cause: Option<SourceError>,
+    },
+    /// A new clone (before Lean v4.35) has no ref and no commit with the
+    /// name.
+    RevisionNotFound {
+        /// The directory of the clone.
+        dir: String,
+        /// The revision.
+        rev: String,
+    },
+    /// A new clone (before Lean v4.35) failed.
+    CloneFailed {
+        /// The package.
+        name: String,
+        /// The remote.
+        url: String,
+        /// The failure of the source.
+        cause: SourceError,
+    },
+    /// The `HEAD` of a new clone (before Lean v4.35) is not a commit.
+    NoHead {
+        /// The directory of the clone.
+        dir: String,
+    },
+    /// A `require` with no source and no scope.
+    MissingSource {
+        /// The package.
+        name: String,
+    },
+    /// Reservoir does not have the package.
+    NotIndexed {
+        /// The scope.
+        scope: String,
+        /// The name.
+        name: String,
+        /// The version that the `require` asks for.
+        version: InputVer,
+    },
+    /// The request for a Reservoir package failed.
+    ReservoirFailed {
+        /// The scope and the name.
+        full_name: String,
+        /// The failure.
+        cause: SourceError,
+    },
+    /// The request for the versions of a Reservoir package failed.
+    VersionsFailed {
+        /// The scope and the name.
+        full_name: String,
+        /// The failure.
+        cause: SourceError,
+    },
+    /// No Reservoir version is in the range.
+    VersionNotFound {
+        /// The scope and the name.
+        full_name: String,
+        /// The range.
+        range: String,
+    },
+    /// The Reservoir package has no Git source.
+    NoGitSource {
+        /// The full name that Reservoir gives.
+        full_name: String,
+    },
+    /// The directory of a package is not there.
+    PackageDirNotFound {
+        /// The package.
+        name: String,
+        /// The directory.
+        dir: String,
+    },
+    /// The directory to copy is not there.
+    NoSuchFile {
+        /// The directory.
+        file: String,
+    },
+    /// The configuration file of an entry is not there.
+    ConfigNotFound {
+        /// The package.
+        name: String,
+        /// The file.
+        file: String,
+    },
+    /// The configuration file of an entry is not `.lean` or `.toml`.
+    ConfigExtension {
+        /// The package.
+        name: String,
+        /// The file.
+        file: String,
+    },
+    /// A package has no lakefile.
+    NoConfig {
+        /// The package.
+        name: String,
+        /// The Lean file that is not there.
+        lean: String,
+        /// The TOML file that is not there.
+        toml: String,
+    },
+    /// The lakefile of a package cannot be read.
+    Config {
+        /// The package.
+        name: String,
+        /// The lakefile.
+        file: String,
+        /// The message of the lakefile reader.
+        cause: SourceError,
+    },
+    /// The source cannot read a file.
+    Read {
+        /// The file.
+        file: String,
+        /// The failure.
+        cause: SourceError,
+    },
+}
+
+impl Error {
+    /// The zan code of the error.
+    pub fn code(&self) -> Code {
+        match self {
+            Error::UnknownPackage { .. } | Error::NotIndexed { .. } => Code::UnknownPackage,
+            Error::ManifestUnreadable { .. } => Code::ManifestUnreadable,
+            Error::FetchFailed { cause: Some(c), .. } => c.code,
+            Error::FetchFailed { cause: None, .. } | Error::RevisionNotFound { .. } => {
+                Code::GitNotFound
+            }
+            Error::CloneFailed { cause, .. }
+            | Error::ReservoirFailed { cause, .. }
+            | Error::VersionsFailed { cause, .. }
+            | Error::Read { cause, .. } => cause.code,
+            Error::VersionNotFound { .. } => Code::VersionNotFound,
+            Error::NoHead { .. }
+            | Error::NoGitSource { .. }
+            | Error::PackageDirNotFound { .. }
+            | Error::NoSuchFile { .. }
+            | Error::MissingSource { .. }
+            | Error::ConfigNotFound { .. }
+            | Error::ConfigExtension { .. }
+            | Error::NoConfig { .. }
+            | Error::Config { .. } => Code::LakefileInvalid,
+        }
+    }
+
+    /// Make a diagnostic for the error.
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let diagnostic = Diagnostic::new(self.code(), self.to_string());
+        match self {
+            Error::FetchFailed { cause: Some(c), .. }
+            | Error::CloneFailed { cause: c, .. }
+            | Error::ReservoirFailed { cause: c, .. }
+            | Error::VersionsFailed { cause: c, .. }
+            | Error::Config { cause: c, .. }
+            | Error::Read { cause: c, .. } => diagnostic.cause(c.message.clone()),
+            Error::UnknownPackage { .. } => {
+                diagnostic.hint("Give the name of a `require` of the root or of a manifest entry")
+            }
+            Error::ManifestUnreadable { .. } => {
+                diagnostic.hint("Run `lake update` with no package names to write a new manifest")
+            }
+            Error::VersionNotFound { .. } => {
+                diagnostic.hint("Change the version range of the `require`")
+            }
+            _ => diagnostic,
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::UnknownPackage { name } => write!(f, "unknown package `{name}`"),
+            Error::ManifestUnreadable { file, reason } => write!(f, "{file}: {reason}"),
+            Error::FetchFailed { name, rev, url, .. } => write!(
+                f,
+                "{name}: failed to fetch the package revision\n  {rev}\nfrom the Git repository at\n  {url}"
+            ),
+            Error::RevisionNotFound { dir, rev } => {
+                write!(f, "{dir}: revision not found '{rev}'")
+            }
+            Error::CloneFailed { name, url, cause } => {
+                write!(f, "{name}: could not clone {url}: {cause}")
+            }
+            Error::NoHead { dir } => write!(
+                f,
+                "{dir}: could not resolve 'HEAD' to a commit; the repository may be corrupt, \
+                 so you may need to remove it and try again"
+            ),
+            Error::MissingSource { name } => write!(
+                f,
+                "{name}: ill-formed dependency: dependency is missing a source and is missing \
+                 a scope for Reservoir"
+            ),
+            Error::NotIndexed {
+                scope,
+                name,
+                version,
+            } => {
+                let (lean, toml) = match version {
+                    InputVer::None => (String::new(), String::new()),
+                    InputVer::Git(rev) => (
+                        format!(" @ {}", lean_repr(rev)),
+                        format!("\n    rev = {}", lean_repr(rev)),
+                    ),
+                    InputVer::Ver(range) => {
+                        let text = lean_repr(&range.to_string());
+                        (format!(" @ {text}"), format!("\n    version = {text}"))
+                    }
+                };
+                write!(
+                    f,
+                    "{scope}/{name}: package not found on Reservoir.\n\n  \
+                     If the package is on GitHub, you can add a Git source. For example:\n\n    \
+                     require ...\n      \
+                     from git \"https://github.com/{scope}/{name}\"{lean}\n\n  \
+                     or, if using TOML:\n\n    \
+                     [[require]]\n    \
+                     git = \"https://github.com/{scope}/{name}\"{toml}\n    \
+                     ...\n"
+                )
+            }
+            Error::ReservoirFailed { full_name, .. } => write!(
+                f,
+                "{full_name}: could not materialize package: this may be a transient error \
+                 or a bug in Lake or Reservoir"
+            ),
+            Error::VersionsFailed { full_name, .. } => write!(
+                f,
+                "{full_name}: could not fetch package versions: this may be a transient error \
+                 or a bug in Lake or Reservoir"
+            ),
+            Error::VersionNotFound { full_name, range } => {
+                write!(f, "{full_name}: version `{range}` not found on Reservoir")
+            }
+            Error::NoGitSource { full_name } => {
+                write!(f, "{full_name}: Git source not found on Reservoir")
+            }
+            Error::PackageDirNotFound { name, dir } => {
+                write!(f, "{name}: package directory not found: {dir}")
+            }
+            Error::NoSuchFile { file } => {
+                write!(
+                    f,
+                    "no such file or directory (error code: 2)\n  file: {file}"
+                )
+            }
+            Error::ConfigNotFound { name, file } => {
+                write!(f, "{name}: configuration file not found: {file}")
+            }
+            Error::ConfigExtension { name, file } => {
+                write!(
+                    f,
+                    "{name}: configuration has unsupported file extension: {file}"
+                )
+            }
+            Error::NoConfig { name, lean, toml } => write!(
+                f,
+                "{name}: no configuration file with a supported extension:\n{lean}\n{toml}"
+            ),
+            Error::Config { file, cause, .. } | Error::Read { file, cause } => {
+                write!(f, "{file}: {cause}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::FetchFailed { cause: Some(c), .. }
+            | Error::CloneFailed { cause: c, .. }
+            | Error::ReservoirFailed { cause: c, .. }
+            | Error::VersionsFailed { cause: c, .. }
+            | Error::Config { cause: c, .. }
+            | Error::Read { cause: c, .. } => Some(c),
+            _ => None,
+        }
+    }
+}

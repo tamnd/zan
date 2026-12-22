@@ -1,0 +1,44 @@
+{
+ "args": [],
+ "env": {},
+ "lake": "4.32.0",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.32.0/fixed/a": {
+   "commits": {
+    "c03b51b119cfb31a5ef7802f6e0a4bdab30c860e": {
+     ".gitignore": ".lake\n",
+     "lake-manifest.json": "{\"version\": \"1.2.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"a\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n",
+     "lakefile.toml": "name = \"a\"\nfixedToolchain = true\n",
+     "lean-toolchain": "leanprover/lean4:v4.1.0\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "c03b51b119cfb31a5ef7802f6e0a4bdab30c860e",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": null,
+ "result": {
+  "clones": {
+   "a": "c03b51b119cfb31a5ef7802f6e0a4bdab30c860e"
+  },
+  "exit": 0,
+  "manifest": "{\"version\": \"1.2.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"url\": \"file:///root/zan-resolver/g/v4.32.0/fixed/a\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"c03b51b119cfb31a5ef7802f6e0a4bdab30c860e\",\n   \"name\": \"a\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"root\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+  "stderr": "info: root: no previous manifest, creating one from scratch\ninfo: a: cloning file:///root/zan-resolver/g/v4.32.0/fixed/a\nwarning: toolchain not updated; multiple toolchain candidates:\n  leanprover/lean4:v4.32.0\n    from root\n  leanprover/lean4:v4.1.0\n    from a (fixed toolchain)\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.32.0\n"
+ },
+ "root": {
+  "clones": {},
+  "files": {
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"a\"\ngit = \"file:///root/zan-resolver/g/v4.32.0/fixed/a\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.32.0\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.32.0/fixed"
+}

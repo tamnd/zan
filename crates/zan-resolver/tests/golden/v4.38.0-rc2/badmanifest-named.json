@@ -1,0 +1,48 @@
+{
+ "args": [
+  "c"
+ ],
+ "env": {},
+ "lake": "4.38.0-rc2",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.38.0-rc2/badmanifest/c": {
+   "commits": {
+    "d2407e423d901422b40c2c077a92e9545864c76a": {
+     ".gitignore": ".lake\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "d2407e423d901422b40c2c077a92e9545864c76a",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": null,
+ "result": {
+  "clones": {
+   "c": "d2407e423d901422b40c2c077a92e9545864c76a"
+  },
+  "exit": 1,
+  "manifest": "{\"version\": \"9.9.9\", \"packages\": []}\n",
+  "stderr": "error: /root/zan-resolver/g/v4.38.0-rc2/badmanifest/root/lake-manifest.json: schema version '9.9.9' is of a higher major version than this Lake's '1.3.0'; you may need to update your 'lean-toolchain'\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+ },
+ "root": {
+  "clones": {
+   "c": "d2407e423d901422b40c2c077a92e9545864c76a"
+  },
+  "files": {
+   "lake-manifest.json": "{\"version\": \"9.9.9\", \"packages\": []}\n",
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"c\"\ngit = \"file:///root/zan-resolver/g/v4.38.0-rc2/badmanifest/c\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.38.0-rc2/badmanifest"
+}

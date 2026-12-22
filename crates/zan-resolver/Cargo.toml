@@ -1,0 +1,26 @@
+[package]
+name = "zan-resolver"
+description = "Choose the dependencies of a Lean workspace as `lake update` does."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../INTERNAL.md"
+exclude = ["tests/**"]
+
+[dependencies]
+zan-errors.workspace = true
+zan-imports.workspace = true
+zan-manifest.workspace = true
+zan-reservoir.workspace = true
+zan-version.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+toml_edit.workspace = true
+
+[lints]
+workspace = true

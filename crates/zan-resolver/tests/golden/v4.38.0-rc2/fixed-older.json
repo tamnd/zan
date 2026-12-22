@@ -1,0 +1,44 @@
+{
+ "args": [],
+ "env": {},
+ "lake": "4.38.0-rc2",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.38.0-rc2/fixed/a": {
+   "commits": {
+    "244867f4b52476e418b3b16d4d9b0ad2302ffe2f": {
+     ".gitignore": ".lake\n",
+     "lake-manifest.json": "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"a\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n",
+     "lakefile.toml": "name = \"a\"\nfixedToolchain = true\n",
+     "lean-toolchain": "leanprover/lean4:v4.1.0\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "244867f4b52476e418b3b16d4d9b0ad2302ffe2f",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": null,
+ "result": {
+  "clones": {
+   "a": "244867f4b52476e418b3b16d4d9b0ad2302ffe2f"
+  },
+  "exit": 0,
+  "manifest": "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"url\": \"file:///root/zan-resolver/g/v4.38.0-rc2/fixed/a\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"244867f4b52476e418b3b16d4d9b0ad2302ffe2f\",\n   \"name\": \"a\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"root\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+  "stderr": "info: root: no previous manifest, creating one from scratch\ninfo: a: materializing new dependency\ninfo: a: fetching revision 'master' from file:///root/zan-resolver/g/v4.38.0-rc2/fixed/a\ninfo: a: checking out revision '244867f4b52476e418b3b16d4d9b0ad2302ffe2f'\nwarning: toolchain not updated; multiple toolchain candidates:\n  leanprover/lean4:v4.38.0-rc2\n    from root\n  leanprover/lean4:v4.1.0\n    from a (fixed toolchain)\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+ },
+ "root": {
+  "clones": {},
+  "files": {
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"a\"\ngit = \"file:///root/zan-resolver/g/v4.38.0-rc2/fixed/a\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.38.0-rc2/fixed"
+}

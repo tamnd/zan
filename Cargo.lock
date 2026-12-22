@@ -2028,6 +2028,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zan-resolver"
+version = "0.0.5"
+dependencies = [
+ "serde_json",
+ "toml_edit",
+ "zan-errors",
+ "zan-imports",
+ "zan-manifest",
+ "zan-reservoir",
+ "zan-version",
+]
+
+[[package]]
 name = "zan-self"
 version = "0.0.5"
 dependencies = [

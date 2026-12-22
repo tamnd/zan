@@ -1,0 +1,56 @@
+{
+ "args": [
+  "--keep-toolchain"
+ ],
+ "env": {},
+ "lake": "4.38.0-rc2",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.38.0-rc2/duplicate/c": {
+   "commits": {
+    "3303cd7d037a9bf0776a206bbb107161d2f9cd62": {
+     ".gitignore": ".lake\n",
+     "NOTES": "c2\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+    },
+    "33471d1b0016cb1869ae38ac2e4f74f305ef7f1d": {
+     ".gitignore": ".lake\n",
+     "lakefile.toml": "name = \"c\"\n",
+     "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "3303cd7d037a9bf0776a206bbb107161d2f9cd62",
+     "peeled": null
+    },
+    {
+     "name": "refs/tags/v1",
+     "oid": "33471d1b0016cb1869ae38ac2e4f74f305ef7f1d",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": null,
+ "result": {
+  "clones": {
+   "c": "3303cd7d037a9bf0776a206bbb107161d2f9cd62"
+  },
+  "exit": 0,
+  "manifest": "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"url\": \"file:///root/zan-resolver/g/v4.38.0-rc2/duplicate/c\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"3303cd7d037a9bf0776a206bbb107161d2f9cd62\",\n   \"name\": \"c\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"},\n  {\"url\": \"file:///root/zan-resolver/g/v4.38.0-rc2/duplicate/c\",\n   \"type\": \"git\",\n   \"subDir\": null,\n   \"scope\": \"\",\n   \"rev\": \"3303cd7d037a9bf0776a206bbb107161d2f9cd62\",\n   \"name\": \"c\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inputRev\": null,\n   \"inherited\": false,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"root\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+  "stderr": "info: root: no previous manifest, creating one from scratch\ninfo: c: materializing new dependency\ninfo: c: fetching revision 'master' from file:///root/zan-resolver/g/v4.38.0-rc2/duplicate/c\ninfo: c: checking out revision '3303cd7d037a9bf0776a206bbb107161d2f9cd62'\nwarning: c: ignoring missing manifest:\n  /root/zan-resolver/g/v4.38.0-rc2/duplicate/root/.lake/packages/c/lake-manifest.json\nwarning: c: ignoring missing manifest:\n  /root/zan-resolver/g/v4.38.0-rc2/duplicate/root/.lake/packages/c/lake-manifest.json\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+ },
+ "root": {
+  "clones": {},
+  "files": {
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"c\"\ngit = \"file:///root/zan-resolver/g/v4.38.0-rc2/duplicate/c\"\nrev = \"v1\"\n\n[[require]]\nname = \"c\"\ngit = \"file:///root/zan-resolver/g/v4.38.0-rc2/duplicate/c\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.38.0-rc2/duplicate"
+}

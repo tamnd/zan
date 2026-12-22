@@ -1,0 +1,49 @@
+{
+ "args": [],
+ "env": {},
+ "lake": "4.38.0-rc2",
+ "repos": {
+  "file:///root/zan-resolver/g/v4.38.0-rc2/copy/a": {
+   "commits": {
+    "826da2f425d3beff1081dd04f2fc900086d80f7c": {
+     ".gitignore": ".lake\n",
+     "lake-manifest.json": "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{\"type\": \"path\",\n   \"scope\": \"\",\n   \"name\": \"asub\",\n   \"manifestFile\": \"lake-manifest.json\",\n   \"inherited\": false,\n   \"dir\": \"sub\",\n   \"copy\": true,\n   \"configFile\": \"lakefile.toml\"}],\n \"name\": \"a\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+     "lakefile.toml": "name = \"a\"\n\n[[require]]\nname = \"asub\"\npath = \"sub\"\ncopy = true\n",
+     "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n",
+     "sub/lakefile.toml": "name = \"asub\"\n"
+    }
+   },
+   "head": "refs/heads/master",
+   "refs": [
+    {
+     "name": "refs/heads/master",
+     "oid": "826da2f425d3beff1081dd04f2fc900086d80f7c",
+     "peeled": null
+    }
+   ]
+  }
+ },
+ "reservoir": null,
+ "result": {
+  "clones": {
+   "a": "826da2f425d3beff1081dd04f2fc900086d80f7c",
+   "asub": null,
+   "p": null
+  },
+  "exit": 1,
+  "manifest": null,
+  "stderr": "info: root: no previous manifest, creating one from scratch\ninfo: a: materializing new dependency\ninfo: a: fetching revision 'master' from file:///root/zan-resolver/g/v4.38.0-rc2/copy/a\ninfo: a: checking out revision '826da2f425d3beff1081dd04f2fc900086d80f7c'\ninfo: toolchain not updated; already up-to-date\nwarning: p: ignoring missing manifest:\n  /root/zan-resolver/g/v4.38.0-rc2/copy/root/.lake/packages/p/lake-manifest.json\nerror: no such file or directory (error code: 2)\n  file: /root/zan-resolver/g/v4.38.0-rc2/copy/root/sub\n",
+  "stdout": "",
+  "toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+ },
+ "root": {
+  "clones": {},
+  "files": {
+   "deps/p/lakefile.toml": "name = \"p\"\n",
+   "deps/p/lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n",
+   "lakefile.toml": "name = \"root\"\n\n[[require]]\nname = \"p\"\npath = \"deps/p\"\ncopy = true\n\n[[require]]\nname = \"a\"\ngit = \"file:///root/zan-resolver/g/v4.38.0-rc2/copy/a\"\n",
+   "lean-toolchain": "leanprover/lean4:v4.38.0-rc2\n"
+  }
+ },
+ "work": "/root/zan-resolver/g/v4.38.0-rc2/copy"
+}
