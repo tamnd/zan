@@ -2101,6 +2101,7 @@ dependencies = [
  "zan-errors",
  "zan-fetch",
  "zan-fs",
+ "zan-hash",
  "zan-http",
  "zan-store",
  "zan-version",

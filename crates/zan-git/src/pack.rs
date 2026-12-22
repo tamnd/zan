@@ -10,10 +10,11 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use zan_fs::{LinkMode, LockFile};
+use zan_fs::{LinkMode, LockFile, LockOptions};
+use zan_store::Store;
 
 use crate::error::Error;
-use crate::repo::{GitStore, Repo, unique};
+use crate::repo::{BUCKET, GitStore, Repo, unique};
 use crate::rev::Rev;
 
 /// The directory of the packs in a store repository.
@@ -43,7 +44,7 @@ pub(crate) struct RevPack {
     name: String,
 }
 
-/// What [`GitStore::remove_unused_packs`] removed.
+/// What [`remove_unused_packs`] removed, or would remove in a dry run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RemovedPacks {
     /// The number of packs.
@@ -252,36 +253,57 @@ impl Repo<'_> {
 
 impl GitStore {
     /// Removes each pack in `git-v1/*/zan-packs/` that no package links.
-    /// A package with a copy of the pack does not need it either, so the
-    /// removal never breaks a package. The next checkout of the revision
-    /// makes the pack again.
-    ///
-    /// On Unix a pack is unused when its link count is 1. Other systems
-    /// give no link count, and there zan removes all packs. zan takes the
-    /// lock of each repository, so a checkout that runs at the same time
-    /// keeps its pack.
+    /// See [`remove_unused_packs`].
     pub fn remove_unused_packs(&self) -> Result<RemovedPacks, Error> {
-        let mut removed = RemovedPacks::default();
-        let iter = match fs::read_dir(self.dir()) {
-            Ok(iter) => iter,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
-            Err(e) => return Err(Error::io("read directory", self.dir())(e)),
-        };
-        for entry in iter.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-                continue;
-            }
-            let _lock: LockFile = self.lock_repo(&name)?;
-            remove_unused_in(&entry.path().join(PACKS), &mut removed)?;
-        }
-        Ok(removed)
+        unused_packs(self.dir(), self.lock, false)
     }
+}
+
+/// Removes each pack in `git-v1/*/zan-packs/` of `store` that no package
+/// links. A package with a copy of the pack does not need it either, so
+/// the removal never breaks a package. The next checkout of the revision
+/// makes the pack again. With `dry_run`, zan only counts the packs and
+/// their bytes, and takes no lock. This needs no git program, so
+/// `zan gc` can run it on a computer without git.
+///
+/// On Unix a pack is unused when its link count is 1. Other systems
+/// give no link count, and there zan removes all packs. zan takes the
+/// lock of each repository, so a checkout that runs at the same time
+/// keeps its pack.
+pub fn remove_unused_packs(store: &Store, dry_run: bool) -> Result<RemovedPacks, Error> {
+    unused_packs(
+        &store.root().join(BUCKET),
+        LockOptions::exclusive(),
+        dry_run,
+    )
+}
+
+/// Removes or counts the unused packs of the repositories in `bucket`.
+fn unused_packs(bucket: &Path, lock: LockOptions, dry_run: bool) -> Result<RemovedPacks, Error> {
+    let mut removed = RemovedPacks::default();
+    let iter = match fs::read_dir(bucket) {
+        Ok(iter) => iter,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
+        Err(e) => return Err(Error::io("read directory", bucket)(e)),
+    };
+    for entry in iter.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.len() != 16 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let _lock: Option<LockFile> = if dry_run {
+            None
+        } else {
+            Some(lock.lock(&bucket.join(format!("{name}.lock")), |_| {})?)
+        };
+        remove_unused_in(&entry.path().join(PACKS), dry_run, &mut removed)?;
+    }
+    Ok(removed)
 }
 
 /// Removes the unused packs in `dir`, and the files of packs that a crash
 /// left incomplete.
-fn remove_unused_in(dir: &Path, removed: &mut RemovedPacks) -> Result<(), Error> {
+fn remove_unused_in(dir: &Path, dry_run: bool, removed: &mut RemovedPacks) -> Result<(), Error> {
     let iter = match fs::read_dir(dir) {
         Ok(iter) => iter,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -306,7 +328,9 @@ fn remove_unused_in(dir: &Path, removed: &mut RemovedPacks) -> Result<(), Error>
             continue;
         }
         for (file, meta) in files.iter().zip(&metas) {
-            zan_store::remove_tree(file).map_err(Error::io("remove", file))?;
+            if !dry_run {
+                zan_store::remove_tree(file).map_err(Error::io("remove", file))?;
+            }
             removed.bytes += meta.as_ref().map_or(0, zan_store::disk_bytes);
         }
         if complete {

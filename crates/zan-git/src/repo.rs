@@ -48,7 +48,7 @@ pub struct GitStore {
     git: Git,
     dir: PathBuf,
     tmp: PathBuf,
-    lock: LockOptions,
+    pub(crate) lock: LockOptions,
     link: LinkMode,
 }
 

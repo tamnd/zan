@@ -115,6 +115,7 @@ impl Home {
             .env_remove("XDG_CONFIG_HOME")
             .env("HOME", self.root.join("home"))
             .env("NO_COLOR", "1")
+            .env("ZAN_HOME", self.root.join("data"))
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ELAN_HOME", self.root.join("elan"))

@@ -2,8 +2,10 @@
 //!
 //! A toolchain is in use if a root names it: the default of zan or elan, an
 //! override of zan or elan, `ZAN_TOOLCHAIN`, `ELAN_TOOLCHAIN`, the
-//! `--toolchain` argument, the `lean-toolchain` file of a known project of
-//! elan, or a linked toolchain of elan that points to it. zan removes a
+//! `--toolchain` argument, the `lean-toolchain` file of a project in the
+//! record of zan (see [`crate::projects`]) or of a known project of elan,
+//! the last toolchain of a recorded project whose directory is missing, or
+//! a linked toolchain of elan that points to it. zan removes a
 //! toolchain only if it is not in use and nobody used it in the last
 //! `--keep-days` days.
 //!
@@ -22,6 +24,7 @@ use zan_fs::{LockError, LockOptions};
 use zan_store::{Store, StoreLock};
 use zan_version::ToolchainName;
 
+use crate::projects::Project;
 use crate::resolve::{parse, resolve_channel};
 use crate::settings::{Owner, Settings};
 use crate::{Dirs, Error, InstalledToolchain, Receipt, Source, TOOLCHAINS, installed};
@@ -100,8 +103,13 @@ pub enum RootKind {
         /// The tool that set the override.
         owner: Owner,
     },
-    /// The `lean-toolchain` file of a known project of elan.
+    /// The `lean-toolchain` file of a project in the record of zan or of a
+    /// known project of elan.
     Project(PathBuf),
+    /// A project in the record of zan whose directory or `lean-toolchain`
+    /// file is missing now, for example on a disk that is not mounted. Its
+    /// root is the toolchain of its last use, until the record drops it.
+    MissingProject(PathBuf),
     /// A linked toolchain of elan whose target is in `toolchains-v1`. The
     /// value is the link.
     Link(PathBuf),
@@ -134,6 +142,9 @@ pub struct GcRequest<'a> {
     pub keep: Duration,
     /// The time from which the ages are measured.
     pub now: SystemTime,
+    /// The projects in the record of zan, from [`crate::projects::load`]
+    /// or [`crate::projects::update`].
+    pub projects: &'a [Project],
 }
 
 impl GcRequest<'_> {
@@ -198,12 +209,15 @@ impl Plan {
     }
 }
 
-/// Collect the roots: the settings, the environment, the known projects
-/// of elan and the links of elan into `toolchains-v1`.
+/// Collect the roots: the settings, the environment, the projects in the
+/// record of zan, the known projects of elan and the links of elan into
+/// `toolchains-v1`.
 ///
-/// A known project is a root only if its directory and its
-/// `lean-toolchain` file still exist. A name that zan cannot parse or
-/// resolve is a root without a directory name, so it keeps nothing.
+/// A known project of elan is a root only if its directory and its
+/// `lean-toolchain` file still exist. A recorded project whose file is
+/// missing keeps the toolchain of its last use. A name that zan cannot
+/// parse or resolve is a root without a directory name, so it keeps
+/// nothing.
 pub fn roots(
     dirs: &Dirs,
     settings: &Settings,
@@ -244,12 +258,29 @@ pub fn roots(
             texts.push((kind, text.clone(), dir));
         }
     }
+    let recorded: Vec<&Path> = request.projects.iter().map(|p| p.path.as_path()).collect();
+    for project in request.projects {
+        match toolchain_file(&project.path) {
+            Some(text) => {
+                texts.push((
+                    RootKind::Project(project.path.clone()),
+                    text,
+                    project.path.clone(),
+                ));
+            }
+            None if !project.present() => texts.push((
+                RootKind::MissingProject(project.path.clone()),
+                project.toolchain.clone(),
+                project.path.clone(),
+            )),
+            None => {}
+        }
+    }
     for project in known_projects(dirs) {
-        let Ok(text) = fs::read_to_string(project.join("lean-toolchain")) else {
+        if recorded.contains(&project.as_path()) {
             continue;
-        };
-        let text = text.lines().next().unwrap_or("").trim().to_owned();
-        if !text.is_empty() {
+        }
+        if let Some(text) = toolchain_file(&project) {
             texts.push((RootKind::Project(project.clone()), text, project));
         }
     }
@@ -272,6 +303,14 @@ pub fn roots(
     roots
 }
 
+/// The first line of the `lean-toolchain` file of a project, if the file
+/// exists and the line is not empty.
+fn toolchain_file(project: &Path) -> Option<String> {
+    let text = fs::read_to_string(project.join("lean-toolchain")).ok()?;
+    let line = text.lines().next().unwrap_or("").trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
 /// The directory name of a release in `toolchains-v1`, or `None` if the
 /// name is not a release that zan knows.
 fn dir_name(text: &str, base: &Path, catalogue: &Catalogue) -> Option<String> {
@@ -283,7 +322,7 @@ fn dir_name(text: &str, base: &Path, catalogue: &Catalogue) -> Option<String> {
 
 /// The directories in `$ELAN_HOME/known-projects` that still exist. The
 /// file has one path on each line.
-fn known_projects(dirs: &Dirs) -> Vec<PathBuf> {
+pub fn known_projects(dirs: &Dirs) -> Vec<PathBuf> {
     let Some(file) = dirs
         .elan_home
         .as_deref()

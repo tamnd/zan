@@ -392,7 +392,7 @@ pub fn canonical_dir(dir: &Path) -> PathBuf {
 
 /// On Windows, remove the `\\?\` prefix of a path with a drive letter, as
 /// the `dunce` crate does. Other paths do not change.
-fn simplify(path: PathBuf) -> PathBuf {
+pub(crate) fn simplify(path: PathBuf) -> PathBuf {
     if cfg!(windows)
         && let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
         && rest.as_bytes().get(1) == Some(&b':')

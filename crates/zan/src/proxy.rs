@@ -21,12 +21,13 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
+use std::time::SystemTime;
 
 use zan_cli::OverrideError;
 use zan_cli::args::GlobalArgs;
 use zan_errors::Diagnostic;
 use zan_output::{Painter, Style};
-use zan_toolchain::{Owner, Reason, Settings, Source};
+use zan_toolchain::{Owner, Reason, Settings, Source, projects};
 use zan_version::ToolchainName;
 
 use crate::active::{self, Found};
@@ -207,6 +208,33 @@ pub(crate) struct Prepared {
     pub(crate) proxies: Option<PathBuf>,
 }
 
+/// The project directory, if a `lean-toolchain` file chose the toolchain.
+/// For a toolchain of elan, zan adds the project to the known projects of
+/// elan, as elan does.
+fn project_of(cx: &Context, found: &Found) -> Option<PathBuf> {
+    let Reason::ToolchainFile(file) = &found.resolution.active.reason else {
+        return None;
+    };
+    let project = file.parent()?;
+    if let Some((_, Source::Elan)) = &found.location {
+        zan_toolchain::elan::add_known_project(&cx.dirs, project);
+    }
+    Some(project.to_path_buf())
+}
+
+/// Record in `$ZAN_HOME` that `project` used `toolchain`, so that
+/// `zan gc` keeps its data. This is fast and never fails.
+fn note_use(cx: &Context, project: Option<&Path>, toolchain: &str) {
+    if let (Some(project), Some(home)) = (project, &cx.home) {
+        let used = projects::Use {
+            project,
+            toolchain,
+            now: SystemTime::now(),
+        };
+        projects::note_use(home, used);
+    }
+}
+
 /// Make the command for `program`, with its environment. `args` is the
 /// command line of the proxy: the proxy looks at it, but does not add it.
 fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prepared, Diagnostic> {
@@ -216,12 +244,7 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
     let mut found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
     override_notice(&found);
     offline_note(&found);
-    if let Reason::ToolchainFile(file) = &found.resolution.active.reason
-        && let Some((_, Source::Elan)) = &found.location
-        && let Some(project) = file.parent()
-    {
-        zan_toolchain::elan::add_known_project(&cx.dirs, project);
-    }
+    let project = project_of(&cx, &found);
 
     let exe = format!("{program}{}", std::env::consts::EXE_SUFFIX);
     let mut count = recursion_count();
@@ -245,6 +268,7 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
     let dir = toolchain_dir(&cx, global, &found)?;
     zan_toolchain::mark_used(&cx.dirs, &dir);
     let name = found.name.to_string();
+    note_use(&cx, project.as_deref(), &name);
     let bin = dir.join("bin");
     let proxies = proxy_dir(argv0, &cx.cwd);
 

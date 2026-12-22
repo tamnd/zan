@@ -74,6 +74,7 @@ impl Home {
             .env("NO_COLOR", "1")
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
+            .env("ZAN_HOME", self.root.join("data"))
             .env("ELAN_HOME", self.root.join("elan"))
             // No test may reach Reservoir.
             .env("RESERVOIR_API_URL", "http://127.0.0.1:9/api/v1");

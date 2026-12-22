@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::server::{Reply, Server};
 use zan_cache_mathlib::hash::{content_hash, file_hash, ltar_name, path_hash, root_hash};
 use zan_cache_mathlib::location::{CANONICAL_REPO, Settings};
-use zan_cache_mathlib::{Context, Error, Event, Options, Project, Summary, fresh, get};
+use zan_cache_mathlib::{Context, Error, Event, Options, Project, Summary, archives, fresh, get};
 use zan_errors::Code;
 use zan_http::{Client, Config};
 use zan_imports::Name;
@@ -549,4 +549,42 @@ fn a_get_with_missing_files_keeps_no_record() {
     let (result, _) = fx.run(&server, &options(), config());
     assert_eq!(result.unwrap().missing, 1);
     assert_eq!(fx.fresh(&options()), None);
+}
+
+// zan 0.0.6 wrote a record but no list of archives. A `get` of one module
+// then writes no list, so the next full `get` runs and writes the full
+// list.
+#[test]
+fn a_get_of_one_module_leaves_the_full_list_to_a_full_get() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = server(&hashes.values().copied().collect::<Vec<_>>());
+    fx.write_traces(&hashes);
+    let full = |fx: &Fixture| {
+        settle();
+        let (result, _) = fx.run(&server, &options(), config());
+        result.unwrap()
+    };
+    full(&fx);
+    full(&fx);
+    assert!(fx.fresh(&options()).is_some());
+    let list = fx.root.join(archives::FILE);
+    fs::remove_file(&list).unwrap();
+    assert_eq!(fx.fresh(&options()), None);
+
+    let one = Options {
+        items: vec!["Mathlib.A".to_owned()],
+        ..options()
+    };
+    settle();
+    let (result, _) = fx.run(&server, &one, config());
+    assert_eq!(result.unwrap().modules, 2);
+    assert!(!list.exists());
+    assert_eq!(fx.fresh(&options()), None);
+
+    full(&fx);
+    let mut want: Vec<String> = hashes.values().map(|h| ltar_name(*h)).collect();
+    want.sort();
+    assert_eq!(archives::read(&fx.root), want);
+    assert!(fx.fresh(&options()).is_some());
 }

@@ -549,6 +549,7 @@ impl Home {
             )
             .env("HOME", self.path("home"))
             .env("ELAN_HOME", self.path("elan"))
+            .env("ZAN_HOME", self.path("data"))
             .env("ZAN_CACHE_DIR", self.path("cache"))
             .env("ZAN_CONFIG_DIR", self.path("config"))
             .env("ZAN_OFFLINE", "1")

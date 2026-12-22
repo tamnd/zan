@@ -43,6 +43,7 @@ mod install;
 mod link;
 mod list;
 mod pin;
+pub mod projects;
 mod receipt;
 mod repair;
 mod resolve;
@@ -53,8 +54,8 @@ pub use active::{Active, Check, Reason, Request, Resolution, active, canonical_d
 pub use dirs::Dirs;
 pub use error::Error;
 pub use gc::{
-    Candidate, Decision, GcRequest, KEEP_DAYS, Plan, Root, RootKind, USED, last_used, mark_used,
-    plan, remove, remove_stale_stamps, roots,
+    Candidate, Decision, GcRequest, KEEP_DAYS, Plan, Root, RootKind, USED, known_projects,
+    last_used, mark_used, plan, remove, remove_stale_stamps, roots,
 };
 pub use install::{Event, Installed, Outcome, install};
 pub use link::{ElanLink, elan_links, links_to, not_found};

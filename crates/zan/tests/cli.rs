@@ -158,6 +158,7 @@ fn zan_env(home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .env_remove("ZAN_CA_BUNDLE")
         .env_remove("SSL_CERT_FILE")
         .env("NO_COLOR", "1")
+        .env("ZAN_HOME", home.join("data"))
         .env("ZAN_CACHE_DIR", home.join("cache"))
         .env("ELAN_HOME", home.join("elan"));
     for (name, value) in env {
