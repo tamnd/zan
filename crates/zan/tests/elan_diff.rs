@@ -37,9 +37,11 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+mod common;
 
 use serde_json::Value;
 
@@ -410,12 +412,9 @@ struct Home {
 }
 
 /// The programs that the cases run: the tool as `elan` and `lean`, and the
-/// script of each toolchain. The test writes them once, before the cases
-/// start on threads, and each case only makes hard links to them. A case
-/// must not write a program itself: while the file is open for writing,
-/// another thread can fork, and the child keeps the file open until it
-/// runs its own program. A run of the file in that time fails with "Text
-/// file busy".
+/// script of each toolchain. The test makes them once, and each case only
+/// makes hard links to them. The `common` module tells why the test
+/// process must not write a program itself.
 struct Programs {
     _dir: tempfile::TempDir,
     tool: PathBuf,
@@ -426,8 +425,7 @@ impl Programs {
     fn new(tool: &Path) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("lean");
-        fs::write(&script, SCRIPT).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_program(&script, SCRIPT);
         // The cases link to this file, so it must be on their file system.
         let copy = dir.path().join("tool");
         place(tool, &copy);
@@ -441,9 +439,7 @@ impl Programs {
 
 /// Put `program` at `dest`, as a hard link if it can.
 fn place(program: &Path, dest: &Path) {
-    if fs::hard_link(program, dest).is_err() {
-        fs::copy(program, dest).unwrap();
-    }
+    common::place(program, dest);
 }
 
 /// The script of each toolchain.

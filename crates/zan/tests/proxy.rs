@@ -7,11 +7,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
+
+mod common;
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
@@ -54,10 +55,17 @@ impl Home {
         path
     }
 
-    fn script(&self, rel: &str) -> PathBuf {
-        let path = self.file(rel, SCRIPT);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    /// Write the program `text` at `rel`. See the `common` module for why
+    /// the test process must not write it itself.
+    fn program_file(&self, rel: &str, text: &str) -> PathBuf {
+        let path = self.root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        common::write_program(&path, text);
         path
+    }
+
+    fn script(&self, rel: &str) -> PathBuf {
+        self.program_file(rel, SCRIPT)
     }
 
     /// Make an installed toolchain of zan whose `lean` is the script.
@@ -72,19 +80,16 @@ impl Home {
     fn program(&self, release: &str, program: &str, body: &str) {
         self.installed(release);
         let dir = format!("cache/toolchains-v1/leanprover--lean4---{release}");
-        let path = self.file(
+        self.program_file(
             &format!("{dir}/bin/{program}"),
             &format!("#!/bin/sh\n{body}"),
         );
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// Put zan in `dir` with the name `name`.
     fn proxy(&self, dir: &str, name: &str) -> PathBuf {
         let path = self.dir(dir).join(name);
-        if fs::hard_link(BIN, &path).is_err() {
-            fs::copy(BIN, &path).unwrap();
-        }
+        common::place(Path::new(BIN), &path);
         path
     }
 
@@ -618,9 +623,7 @@ fn lake_makes_no_cache_in_a_toolchain() {
     home.program("v4.37.1", "lake", CACHE_LAKE);
     let elan_dir = home.dir("elan/toolchains/leanprover--lean4---v4.36.0/bin");
     for (program, body) in [("lean", ""), ("lake", CACHE_LAKE)] {
-        let path = elan_dir.join(program);
-        fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_program(&elan_dir.join(program), &format!("#!/bin/sh\n{body}"));
     }
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();

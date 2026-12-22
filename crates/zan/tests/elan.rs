@@ -25,9 +25,11 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+mod common;
 
 use serde_json::Value;
 
@@ -85,8 +87,7 @@ impl Home {
     fn lean_script(&self, rel: &str, body: &str) {
         let lean = self.path(rel).join("bin/lean");
         fs::create_dir_all(lean.parent().unwrap()).unwrap();
-        fs::write(&lean, format!("#!/bin/sh\n{body}")).unwrap();
-        fs::set_permissions(&lean, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_program(&lean, &format!("#!/bin/sh\n{body}"));
     }
 
     /// The toolchain `mytc`, linked into elan's toolchains as `name`.
@@ -123,8 +124,8 @@ impl Home {
     /// `env`.
     fn run(&self, program: &Path, cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Output {
         let elan = self.path("bin/elan");
-        if !elan.exists() && fs::hard_link(program, &elan).is_err() {
-            fs::copy(program, &elan).unwrap();
+        if !elan.exists() {
+            common::place(program, &elan);
         }
         let mut command = Command::new(&elan);
         command
