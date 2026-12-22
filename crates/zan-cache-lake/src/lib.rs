@@ -41,7 +41,7 @@ pub use get::{Downloaded, Fetched, Getter, RevisionQuery};
 pub use layout::LakeCache;
 pub use map::{CacheMap, Loaded};
 pub use profile::{ContentHash, LakeCacheProfile};
-pub use service::{
-    DEFAULT_RESERVOIR_API, Endpoints, RESERVOIR_HEADERS, Scope, Service, host_platform,
-    toolchain_dir, uri_encode,
+pub use service::{Endpoints, Scope, Service, host_platform, toolchain_dir};
+pub use zan_reservoir::{
+    DEFAULT_API as DEFAULT_RESERVOIR_API, HEADERS as RESERVOIR_HEADERS, uri_encode,
 };

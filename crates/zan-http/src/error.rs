@@ -48,6 +48,10 @@ pub enum ErrorKind {
     Changed,
     /// The server sent a `Content-Range` that does not match the request.
     BadRange,
+    /// The server answered 304: the copy that the request named with
+    /// `If-None-Match` or `If-Modified-Since` is still current. This is not
+    /// a failure, but the response has no body.
+    NotModified,
     /// A setting is not valid.
     Setting {
         /// The name of the setting.
@@ -229,6 +233,7 @@ impl fmt::Display for Error {
                 "the file at {url} changed on the server during the download"
             ),
             ErrorKind::BadRange => write!(f, "the server sent a wrong range for {url}"),
+            ErrorKind::NotModified => write!(f, "{url} did not change (HTTP 304)"),
             ErrorKind::Setting { name, value, want } => {
                 write!(f, "the value `{value}` of {name} is not valid; use {want}")
             }

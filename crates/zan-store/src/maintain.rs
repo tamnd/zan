@@ -41,7 +41,7 @@ use crate::error::Error;
 use crate::id::{ObjectId, TreeId};
 use crate::store::Store;
 use crate::tree::Node;
-use crate::{LAKE, LAKE_PROXY, MATHLIB, OBJECTS, PRUNE_LOCK, TMP, TOOLCHAINS, TREES};
+use crate::{INDEX, LAKE, LAKE_PROXY, MATHLIB, OBJECTS, PRUNE_LOCK, TMP, TOOLCHAINS, TREES};
 
 /// The buckets of the current layout: each directory that zan can make at
 /// the top level of the store. Each name ends with the version of the
@@ -50,7 +50,7 @@ pub const BUCKETS: [&str; 13] = [
     "builds-v1",
     "catalogue-v1",
     "git-v1",
-    "index-v1",
+    INDEX,
     LAKE_PROXY,
     LAKE,
     MATHLIB,

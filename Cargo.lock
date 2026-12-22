@@ -1864,6 +1864,7 @@ dependencies = [
  "zan-hash",
  "zan-http",
  "zan-manifest",
+ "zan-reservoir",
  "zan-store",
 ]
 
@@ -1999,6 +2000,19 @@ version = "0.0.5"
 dependencies = [
  "serde_json",
  "zan-errors",
+]
+
+[[package]]
+name = "zan-reservoir"
+version = "0.0.5"
+dependencies = [
+ "blake3",
+ "tempfile",
+ "zan-errors",
+ "zan-fs",
+ "zan-http",
+ "zan-manifest",
+ "zan-store",
 ]
 
 [[package]]

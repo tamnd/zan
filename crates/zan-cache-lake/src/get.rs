@@ -10,7 +10,7 @@ use std::thread;
 
 use zan_fs::{LinkMode, Linker};
 use zan_hash::Hash;
-use zan_http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
+use zan_http::header::{CONTENT_TYPE, HeaderValue};
 use zan_http::{Client, ErrorKind};
 use zan_manifest::json::{self, Value};
 use zan_store::{ObjectId, Store};
@@ -20,7 +20,7 @@ use crate::error::Error;
 use crate::layout::LakeCache;
 use crate::map::{CacheMap, Loaded};
 use crate::profile::LakeCacheProfile;
-use crate::service::{RESERVOIR_HEADERS, Scope, Service};
+use crate::service::{Scope, Service};
 
 /// The largest mappings file that zan reads. Mathlib's file is about 400 KB.
 const REVISION_LIMIT: u64 = 256 << 20;
@@ -197,7 +197,7 @@ impl<'a> Getter<'a> {
         let url = service.revision_url(&query.rev, &query.scope, &query.platform, &query.toolchain);
         let mut request = self.client.get(&url).limit(REVISION_LIMIT);
         if service.is_reservoir() {
-            request = reservoir_headers(request);
+            request = zan_reservoir::with_headers(request);
         }
         let bytes = match request.bytes() {
             Ok(bytes) => bytes,
@@ -496,7 +496,7 @@ impl<'a> Getter<'a> {
             .post(endpoint, body)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
             .limit(URLS_LIMIT);
-        let bytes = reservoir_headers(request).bytes()?;
+        let bytes = zan_reservoir::with_headers(request).bytes()?;
         let text = utf8(endpoint, bytes)?;
         let value = json::parse(&text)
             .map_err(|e| Error::bad_data(endpoint, format!("invalid JSON: {e}")))?;
@@ -520,38 +520,9 @@ impl<'a> Getter<'a> {
     }
 }
 
-/// Lake's `ReservoirResp`: `{"error": {"status", "message"}}`, or
-/// `{"data": ...}`, or the data with no object around it.
+/// Lake's `ReservoirResp`, with the error as bad data from `endpoint`.
 fn reservoir_data(endpoint: &str, value: Value) -> Result<Value, Error> {
-    let Value::Object(mut object) = value else {
-        return Ok(value);
-    };
-    if let Some(error) = object.get("error") {
-        let field = |name: &str| match error {
-            Value::Object(e) => e.get(name).map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.render(),
-            }),
-            _ => None,
-        };
-        let status = field("status").unwrap_or_else(|| "unknown".to_owned());
-        let message = field("message").unwrap_or_else(|| error.render());
-        return Err(Error::bad_data(
-            endpoint,
-            format!("Reservoir error (status code: {status}): {message}"),
-        ));
-    }
-    Ok(object.remove("data").unwrap_or(Value::Object(object)))
-}
-
-fn reservoir_headers(mut request: zan_http::Get<'_>) -> zan_http::Get<'_> {
-    for (name, value) in RESERVOIR_HEADERS {
-        request = request.header(
-            HeaderName::from_static(name),
-            HeaderValue::from_static(value),
-        );
-    }
-    request
+    zan_reservoir::response_data(value).map_err(|e| Error::bad_data(endpoint, e.to_string()))
 }
 
 fn utf8(source: &str, bytes: Vec<u8>) -> Result<String, Error> {

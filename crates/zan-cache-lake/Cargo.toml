@@ -18,6 +18,7 @@ zan-fs.workspace = true
 zan-hash.workspace = true
 zan-http.workspace = true
 zan-manifest.workspace = true
+zan-reservoir.workspace = true
 zan-store.workspace = true
 
 [dev-dependencies]

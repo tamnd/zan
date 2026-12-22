@@ -23,7 +23,6 @@ pub use error::{Error, ErrorKind};
 pub use reqwest::header;
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
@@ -206,14 +205,6 @@ impl<'c> Get<'c> {
 
     /// Send the request and read the whole body.
     pub fn bytes(self) -> Result<Vec<u8>, Error> {
-        let mut body = self.send()?;
-        let capacity = body.total().unwrap_or(0).min(1 << 26);
-        let mut out = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
-        body.read_to_end(&mut out).map_err(|e| {
-            Error::from_io(e).unwrap_or_else(|e| {
-                Error::new(ErrorKind::Transport, body.url().to_owned()).with_source(e)
-            })
-        })?;
-        Ok(out)
+        self.send()?.read_all()
     }
 }

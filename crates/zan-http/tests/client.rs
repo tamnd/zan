@@ -538,3 +538,31 @@ fn post_retries_a_transient_status_with_the_same_body() {
             .all(|r| r.method == "POST" && r.body == b"abc")
     );
 }
+
+#[test]
+fn etag_and_not_modified() {
+    let server = Server::start(|_, req| {
+        if req.header("if-none-match") == Some("W/\"v2\"") {
+            Reply::status(304)
+        } else {
+            Reply::ok(b"data").header("ETag", "W/\"v2\"")
+        }
+    });
+    let client = client();
+    let mut body = client.get(&server.url("/i")).send().unwrap();
+    assert_eq!(body.etag(), Some("W/\"v2\""));
+    let mut out = Vec::new();
+    body.read_to_end(&mut out).unwrap();
+    assert_eq!(out, b"data");
+    let e = client
+        .get(&server.url("/i"))
+        .header(
+            zan_http::header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"v2\""),
+        )
+        .send()
+        .unwrap_err();
+    assert_eq!(e.kind(), &ErrorKind::NotModified);
+    // A 304 is an answer, so zan does not send the request again.
+    assert_eq!(server.requests().len(), 2);
+}

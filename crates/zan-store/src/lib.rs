@@ -85,6 +85,10 @@ pub const LAKE: &str = "lake-v1";
 /// output of `lake --version` for each toolchain.
 pub const LAKE_PROXY: &str = "lake-proxy-v1";
 
+/// The directory of small indexes and cached answers, for example the
+/// answers of the Reservoir API in `index-v1/reservoir/`.
+pub const INDEX: &str = "index-v1";
+
 /// The lock file that a prune holds exclusively while it deletes objects
 /// and trees. Writers hold it shared while they use an object or a tree
 /// that is in the store.
