@@ -222,19 +222,25 @@ pub fn sync_filesystem(path: &Path) -> Result<bool> {
     }
 }
 
-/// Ask the kernel to start to write the data of `file` to the disk, and do
-/// not wait for it.
+/// Ask the kernel to start to write the data of the file at `path` to the
+/// disk, and do not wait for it.
 ///
 /// A program that writes many files and then syncs the file system, as a
 /// toolchain install does, otherwise waits for most of the data at the
 /// sync: the kernel starts the write-back late. On Linux one background
 /// thread calls `sync_file_range` with `SYNC_FILE_RANGE_WRITE` for each
 /// file. That call can block when the queue of the disk is full, so the
-/// caller only gives a copy of the descriptor to the thread. When the
-/// thread is behind, zan drops the request. This is only a hint: it does
-/// not make the data durable, and errors are ignored. On other platforms
-/// it does nothing.
-pub fn start_write(file: &File) {
+/// caller does not make it. This is only a hint: it does not make the data
+/// durable, and errors are ignored. On other platforms it does nothing.
+///
+/// The caller must close its own descriptor of the file first. zan opens
+/// the file again read-only and gives that descriptor to the thread. While
+/// a writable descriptor of a file is open, Linux refuses to run the file
+/// ("Text file busy"), and the thread can be behind: a proxy that installs
+/// a toolchain and then runs `lean` at once must not see that error. Up to
+/// 256 descriptors wait for the thread. When the queue is full, or the
+/// file does not open, zan drops the request.
+pub fn start_write(path: &Path) {
     #[cfg(target_os = "linux")]
     {
         use std::sync::OnceLock;
@@ -252,12 +258,14 @@ pub fn start_write(file: &File) {
                 .ok()
                 .map(|_| tx)
         });
-        if let (Some(queue), Ok(copy)) = (queue, file.try_clone()) {
-            let _ = queue.try_send(copy);
+        if let Some(queue) = queue
+            && let Ok(file) = File::open(path)
+        {
+            let _ = queue.try_send(file);
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = file;
+    let _ = path;
 }
 
 /// Start the write-back of all of `file`.

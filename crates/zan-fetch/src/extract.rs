@@ -196,7 +196,7 @@ pub(crate) fn extract_into<R: Read>(
                     read_only: options.read_only,
                 };
                 let offset = reader.offset();
-                let (digest, file) = write_file(
+                let digest = write_file(
                     &mut reader,
                     header.size,
                     &path,
@@ -205,10 +205,11 @@ pub(crate) fn extract_into<R: Read>(
                     mode,
                     offset,
                 )?;
+                // `write_file` closed its writable descriptor, so the file
+                // can run at once (see `zan_fs::start_write`).
                 if options.start_write {
-                    zan_fs::start_write(&file);
+                    zan_fs::start_write(&path);
                 }
-                drop(file);
                 summary.blake3.push((rel, digest));
                 summary.files += 1;
                 summary.unpacked_size += header.size;
@@ -245,7 +246,7 @@ fn write_file<R: Read>(
     mtime: SystemTime,
     mode: Mode,
     offset: u64,
-) -> Result<([u8; 32], File), Error> {
+) -> Result<[u8; 32], Error> {
     let mut hasher = blake3::Hasher::new();
     let mut file = File::options()
         .write(true)
@@ -271,7 +272,7 @@ fn write_file<R: Read>(
     file.set_modified(mtime)
         .map_err(io_error("set the time of", path))?;
     set_mode(&file, mode).map_err(io_error("set the permissions of", path))?;
-    Ok((*hasher.finalize().as_bytes(), file))
+    Ok(*hasher.finalize().as_bytes())
 }
 
 #[cfg(unix)]
