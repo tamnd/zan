@@ -26,9 +26,16 @@
 //! or a copy must be strictly inside the packages directory. `subDir`,
 //! `configFile` and `manifestFile` must stay inside the package
 //! directory. The old packages directory must be strictly inside the
-//! workspace. A name with `/` that stays inside, such as `«a/b»`, works
-//! as in Lake. See [`path::is_inside`] for the rules, and [`Step`] for
-//! the checks that the code that runs the steps must add.
+//! workspace. Each part of these paths must be a plain name on Windows
+//! and on Unix: no `\`, `:`, `<`, `>`, `"`, `|`, `?`, `*` or control
+//! characters, no dot or space at the end, and no device name such as
+//! `CON` or `com1.txt`. A clone or a copy also must not have a `.git` part,
+//! so that no package writes in the Git directory of another one
+//! (`«a/.git/hooks»`). A name with `/` that stays inside, such as `«a/b»`,
+//! works as in Lake. No package name in Reservoir and no path in the
+//! recorded runs of Lake breaks these rules. See [`path::check_inside`]
+//! and [`path::check_target`] for the rules, and [`Step`] for the checks
+//! that the code that runs the steps must add.
 //!
 //! The crate translates parts of Lake (`src/lake/Lake/Load/Resolve.lean`,
 //! `Materialize.lean`, `Package.lean` and `Lake/Util/Git.lean`), from

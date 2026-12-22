@@ -41,7 +41,8 @@ use zan_errors::{Code, Diagnostic};
 use zan_reservoir::Version;
 use zan_version::lake::{StdVer, ToolchainVer};
 
-use crate::path::{is_inside, join, normalize};
+use crate::error::Shown;
+use crate::path::{Refusal, check_inside, join, normalize};
 use crate::source::{Location, Ref, Refs, Source, SourceError};
 
 /// The number of other tags that rule 3 reads.
@@ -236,6 +237,8 @@ pub enum SelectError {
         name: String,
         /// The `subDir`.
         sub_dir: String,
+        /// Why it is refused.
+        refusal: Refusal,
     },
     /// The source failed.
     Source {
@@ -301,11 +304,25 @@ impl fmt::Display for SelectError {
             SelectError::NoDefaultBranch { name, url } => {
                 write!(f, "{name}: the repository {url} has no default branch")
             }
-            SelectError::UnsafeSubDir { name, sub_dir } => {
-                write!(
-                    f,
-                    "{name}: `subDir` `{sub_dir}` is not inside the repository"
-                )
+            SelectError::UnsafeSubDir {
+                name,
+                sub_dir,
+                refusal,
+            } => {
+                let (name, sub_dir) = (Shown(name), Shown(sub_dir));
+                match refusal {
+                    Refusal::Outside => {
+                        write!(
+                            f,
+                            "{name}: `subDir` `{sub_dir}` is not inside the repository"
+                        )
+                    }
+                    Refusal::Part { part, problem } => write!(
+                        f,
+                        "{name}: `subDir` `{sub_dir}`: the part `{}` {problem}",
+                        Shown(part)
+                    ),
+                }
             }
             SelectError::Source { name, cause } => write!(f, "{name}: {cause}"),
         }
@@ -334,13 +351,16 @@ pub fn select(
     source: &mut dyn Source,
 ) -> Result<Choice, SelectError> {
     let lean_toolchain = match wanted.sub_dir {
-        Some(sub) if !is_inside(&join("repo", sub), "repo", false) => {
-            return Err(SelectError::UnsafeSubDir {
-                name: wanted.name.to_owned(),
-                sub_dir: sub.to_owned(),
-            });
+        Some(sub) => {
+            check_inside(&join("repo", sub), "repo", false).map_err(|refusal| {
+                SelectError::UnsafeSubDir {
+                    name: wanted.name.to_owned(),
+                    sub_dir: sub.to_owned(),
+                    refusal,
+                }
+            })?;
+            normalize(&join(sub, "lean-toolchain"))
         }
-        Some(sub) => normalize(&join(sub, "lean-toolchain")),
         None => "lean-toolchain".to_owned(),
     };
     let refs = source

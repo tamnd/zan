@@ -19,7 +19,7 @@ use zan_version::lake::{StdVer, ToolchainVer, VerRange};
 use crate::error::{Error, PathKind};
 use crate::event::{Candidate, Event};
 use crate::git::{self, Checkout, ExistingClone};
-use crate::path::{extension, is_inside, join, normalize, strip_dir};
+use crate::path::{check_inside, check_target, extension, join, normalize, strip_dir};
 use crate::source::{ConfigLang, Location, Source, SourceError};
 use crate::{InputVer, Require, RequireSource, UpdateEpoch};
 
@@ -81,9 +81,11 @@ pub struct Input {
 /// A change to the disk that `lake update` makes, in order.
 ///
 /// The resolver checks the paths of the steps as text (see
-/// [`crate::path::is_inside`]): the target of [`Step::Checkout`] and of
-/// [`Step::Copy`] is strictly inside the packages directory, and the
-/// `from` of [`Step::MovePackagesDir`] is strictly inside the workspace.
+/// [`crate::path::check_target`] and [`crate::path::check_inside`]): the
+/// target of [`Step::Checkout`] and of [`Step::Copy`] is strictly inside
+/// the packages directory and has no `.git` part, and the `from` of
+/// [`Step::MovePackagesDir`] is strictly inside the workspace. Each part
+/// under these directories is a plain name on Windows and on Unix.
 /// The text check cannot see symbolic links. A link in the packages
 /// directory can point anywhere. So the code that runs the steps must
 /// check again on the disk: it must open each part of the path with
@@ -1011,16 +1013,18 @@ impl Resolver<'_> {
 
 /// Refuse a path that leaves `dir`, before a step uses it.
 fn guard(name: &str, kind: PathKind, path: &str, dir: &str) -> Result<(), Error> {
-    if is_inside(path, dir, kind.strict()) {
-        Ok(())
+    let checked = if kind.target() {
+        check_target(path, dir)
     } else {
-        Err(Error::UnsafePath {
-            name: name.to_owned(),
-            kind,
-            path: path.to_owned(),
-            dir: dir.to_owned(),
-        })
-    }
+        check_inside(path, dir, kind.strict())
+    };
+    checked.map_err(|refusal| Error::UnsafePath {
+        name: name.to_owned(),
+        kind,
+        path: path.to_owned(),
+        dir: dir.to_owned(),
+        refusal,
+    })
 }
 
 /// The directory of a Git package: the clone, or `subDir` in the clone.

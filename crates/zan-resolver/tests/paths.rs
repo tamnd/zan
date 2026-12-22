@@ -202,6 +202,83 @@ fn names_with_a_slash_that_stay_inside_work() {
     }
 }
 
+/// Names that stay inside but mean another thing on Windows, or reach the
+/// Git directory of another package.
+#[test]
+fn names_that_are_not_plain_are_refused() {
+    let copy = Some(RequireSource::Path {
+        dir: "dep".to_owned(),
+        copy: true,
+    });
+    let table = Table {
+        files: vec!["dep/lakefile.toml".to_owned()],
+        reservoir: None,
+    };
+    for name in [
+        ".. ",
+        ".. .",
+        "a.",
+        "a/b ",
+        "ab:c",
+        "a\0b",
+        "a\u{1b}[2J",
+        "a<b",
+        "a?b",
+        "a*b",
+        "a|b",
+        "a\"b",
+        "con",
+        "Nul.lean",
+        "com1",
+        "LPT9.txt",
+        "a/.git/hooks",
+        "a/.GIT",
+        "a/git~1/hooks",
+    ] {
+        let (kind, _) = unsafe_path(run(
+            &input(vec![require(name, Some(git(None)))]),
+            &Table::default(),
+        ));
+        assert_eq!(kind, PathKind::Clone, "{name:?}");
+        let (kind, _) = unsafe_path(run(&input(vec![require(name, copy.clone())]), &table));
+        assert_eq!(kind, PathKind::Copy, "{name:?}");
+    }
+    let message = |name: &str| {
+        unsafe_path(run(
+            &input(vec![require(name, Some(git(None)))]),
+            &Table::default(),
+        ))
+        .1
+    };
+    assert_eq!(
+        message("con"),
+        "con: package directory `.lake/packages/con`: the part `con` is a device name on Windows"
+    );
+    assert_eq!(
+        message("a/.git/hooks"),
+        "a/.git/hooks: package directory `.lake/packages/a/.git/hooks`: the part `.git` \
+         can name the Git directory of a package"
+    );
+    assert_eq!(
+        message(".. "),
+        ".. : package directory `.lake/packages/.. `: the part `.. ` ends with a space"
+    );
+    // A control character in the message cannot change the terminal.
+    assert_eq!(
+        message("a\u{1b}[2J"),
+        "a\\u{1b}[2J: package directory `.lake/packages/a\\u{1b}[2J`: the part \
+         `a\\u{1b}[2J` has the control character U+001B"
+    );
+    // These names are plain on every host.
+    for name in ["console", ".github", "a.b", "a b", "COM10"] {
+        run(
+            &input(vec![require(name, Some(git(None)))]),
+            &Table::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
 #[test]
 fn copies_stay_in_the_packages_directory() {
     let copy = Some(RequireSource::Path {
@@ -247,7 +324,17 @@ fn path_dependencies_outside_the_workspace_still_work() {
 
 #[test]
 fn sub_dirs_stay_in_the_clone() {
-    for sub in ["../x", "../../x", "/x", "a\\..\\..\\x", "C:\\x"] {
+    for sub in [
+        "../x",
+        "../../x",
+        "/x",
+        "a\\..\\..\\x",
+        "C:\\x",
+        "sub.",
+        "sub ",
+        "aux",
+        "a:b",
+    ] {
         let result = run(
             &input(vec![require("a", Some(git(Some(sub))))]),
             &Table::default(),
@@ -383,12 +470,19 @@ fn entry_files_stay_in_the_package_directory() {
     let ok = manifest(".lake/packages", "lakefile.toml", "lake-manifest.json");
     run_with_manifest(&ok, &[]).expect("a safe manifest");
 
-    for config in ["../../evil.lean", "/etc/evil.lean", "..\\evil.lean", "."] {
+    for config in [
+        "../../evil.lean",
+        "/etc/evil.lean",
+        "..\\evil.lean",
+        ".",
+        "lakefile.lean.",
+        "nul.lean",
+    ] {
         let text = manifest(".lake/packages", config, "lake-manifest.json");
         let (kind, _) = unsafe_path(run_with_manifest(&text, &[]));
         assert_eq!(kind, PathKind::ConfigFile, "{config}");
     }
-    for file in ["../m.json", "/m.json", "C:\\m.json"] {
+    for file in ["../m.json", "/m.json", "C:\\m.json", "m.json ", "prn.json"] {
         let text = manifest(".lake/packages", "lakefile.toml", file);
         let (kind, _) = unsafe_path(run_with_manifest(&text, &[]));
         assert_eq!(kind, PathKind::ManifestFile, "{file}");

@@ -4,6 +4,7 @@ use std::fmt;
 
 use zan_errors::{Code, Diagnostic};
 
+use crate::path::Refusal;
 use crate::require::lean_repr;
 use crate::{InputVer, SourceError};
 
@@ -166,6 +167,8 @@ pub enum Error {
         path: String,
         /// The directory that must hold the path.
         dir: String,
+        /// Why the path is refused.
+        refusal: Refusal,
     },
 }
 
@@ -195,6 +198,12 @@ impl PathKind {
     /// Whether the path must not be the directory itself.
     pub(crate) fn strict(self) -> bool {
         !matches!(self, PathKind::SubDir)
+    }
+
+    /// Whether the resolver writes at the path, so that it must not reach
+    /// a `.git` directory.
+    pub(crate) fn target(self) -> bool {
+        matches!(self, PathKind::Clone | PathKind::Copy)
     }
 }
 
@@ -259,8 +268,8 @@ impl Error {
                 diagnostic.hint("Change the version range of the `require`")
             }
             Error::UnsafePath { .. } => diagnostic.hint(
-                "Change the name or the path. zan refuses `..` that goes up, `\\` and drive \
-                 letters, also where Lake accepts them",
+                "Change the name or the path. zan accepts only paths that stay inside and \
+                 parts that mean the same on Windows and on Unix, also where Lake accepts more",
             ),
             _ => diagnostic,
         }
@@ -343,12 +352,23 @@ impl fmt::Display for Error {
                 kind,
                 path,
                 dir,
+                refusal,
             } => {
-                write!(f, "{name}: {kind} `{path}` is not inside ")?;
-                if dir == "." {
-                    f.write_str("the workspace")
-                } else {
-                    write!(f, "`{dir}`")
+                let (name, path) = (Shown(name), Shown(path));
+                match refusal {
+                    Refusal::Outside => {
+                        write!(f, "{name}: {kind} `{path}` is not inside ")?;
+                        if dir == "." {
+                            f.write_str("the workspace")
+                        } else {
+                            write!(f, "`{dir}`")
+                        }
+                    }
+                    Refusal::Part { part, problem } => write!(
+                        f,
+                        "{name}: {kind} `{path}`: the part `{}` {problem}",
+                        Shown(part)
+                    ),
                 }
             }
         }
@@ -397,5 +417,22 @@ impl std::error::Error for Error {
             | Error::Read { cause: c, .. } => Some(c),
             _ => None,
         }
+    }
+}
+
+/// Text from other people in a message, with each control character
+/// written as `\u{..}`, so that it cannot change the terminal.
+pub(crate) struct Shown<'a>(pub(crate) &'a str);
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in self.0.chars() {
+            if c.is_control() {
+                write!(f, "{}", c.escape_unicode())?;
+            } else {
+                fmt::Write::write_char(f, c)?;
+            }
+        }
+        Ok(())
     }
 }
