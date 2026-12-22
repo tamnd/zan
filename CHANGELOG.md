@@ -10,6 +10,13 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - The flags that an environment variable sets (`ZAN_OFFLINE`, `ZAN_JSON`, `ZAN_NO_PROGRESS`, `ZAN_NATIVE_TLS` and the others) accepted only `true` and `false` in zan commands, so `ZAN_OFFLINE=1 zan toolchain list` was a usage error. The commands and the proxies now use one rule: the empty value and `0`, `false`, `no` and `off` in any case turn a flag off, and all other values turn it on.
 - `zan generate-shell-completion bash | head -3` panicked when `head` closed the pipe. zan now stops without an error.
 - `--cert` and `ZAN_CA_BUNDLE` had no effect, and `--native-tls` worked only as `ZAN_NATIVE_TLS`. All commands that use the network now give them to the HTTP client, and the proxies read `ZAN_CA_BUNDLE` and `ZAN_NATIVE_TLS` when they install a toolchain. `--cert` and `ZAN_CA_BUNDLE` come before `SSL_CERT_FILE`.
+- The installers and `zan self update` accept a checksum line with a directory before the archive name, as in the `sha256.sum` of zan 0.0.2. Before, `install.ps1` could not install 0.0.2.
+- A second run of `install.sh` or `install.ps1` kept the PATH changes of the first run out of the receipt when the install directory was on `PATH` already, so `zan self uninstall` left the lines in the profiles. The receipt now lists the `# zan` lines that the profiles have, and the changes of the earlier receipt that are still there. On Windows, the receipt claims a `Path` entry only if zan added it, and never an entry that the user had before.
+- A second run of `install.sh` in a shell without the new `PATH` said that the directory is not on `PATH`. It now says that the profiles have the lines and that a new shell has the new `PATH`.
+- `install.sh` runs nothing when `curl | sh` gets only a part of it. The script is one `main` function, and the last line calls it.
+- `install.ps1` and `zan self uninstall` read and write the user `Path` in the registry as it is. Before, they wrote an entry such as `%USERPROFILE%\bin` back expanded, and the value lost the `REG_EXPAND_SZ` kind.
+- `install.sh --as-elan` and `install.ps1 -AsElan` ran a command that does not exist. The options are gone until `zan self install --as-elan` exists.
+- CI runs `install.sh` on Linux and macOS and `install.ps1` on Windows. The job installs zan 0.0.2, installs it again, and removes it with the `zan self uninstall` of the tree. On Windows it runs the installer with Windows PowerShell 5.1, with `pwsh` and through `iex`, and checks the user `Path` in the registry before and after.
 
 ### Added
 
