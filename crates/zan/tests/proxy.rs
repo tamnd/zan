@@ -963,17 +963,26 @@ fn backdate(file: &Path) {
 /// that imports it.
 fn setup_project(home: &Home) -> (PathBuf, PathBuf, String) {
     let (project, lake) = fake_lake(home);
-    let source = home.file("p/A.lean", "def a := 1\n");
+    let source = home.file("p/A.lean", "import C\ndef a := 1\n");
     let lib = project.join(".lake/build/lib/lean");
     let olean = home.file("p/.lake/build/lib/lean/A.olean", "olean");
     home.file("p/.lake/build/lib/lean/A.ilean", "ilean");
     let trace = format!(r#"{{"inputs": [["{}", "0123"]]}}"#, source.display());
     fs::write(lib.join("A.trace"), trace).unwrap();
+    // A imports C, and the answer does not name C.
+    let imported = home.file("p/C.lean", "def c := 1\n");
+    home.file("p/.lake/build/lib/lean/C.olean", "olean");
+    home.file("p/.lake/build/lib/lean/C.trace", r#"{"depHash": "00"}"#);
     let toolchain = home
         .root
         .join("cache/toolchains-v1/leanprover--lean4---v4.37.1");
+    home.file(
+        "cache/toolchains-v1/leanprover--lean4---v4.37.1/lib/lean/Init.olean",
+        "olean",
+    );
     for file in [
         source,
+        imported,
         project.join("lakefile.toml"),
         project.join("lean-toolchain"),
         toolchain.join("bin/lake"),
@@ -1047,7 +1056,7 @@ fn lake_setup_file_is_recorded() {
     assert_eq!(calls(&home), 3);
 
     // A change to an artifact, a trace, a source or the configuration runs
-    // Lake again.
+    // Lake again, also for the module C that A imports.
     let lib = project.join(".lake/build/lib/lean");
     let mut expected = 3;
     for file in [
@@ -1055,6 +1064,9 @@ fn lake_setup_file_is_recorded() {
         lib.join("A.ilean"),
         lib.join("A.trace"),
         project.join("A.lean"),
+        lib.join("C.olean"),
+        lib.join("C.trace"),
+        project.join("C.lean"),
         project.join("lakefile.toml"),
     ] {
         let mut text = fs::read(&file).unwrap();

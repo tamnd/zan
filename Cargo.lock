@@ -1843,6 +1843,7 @@ dependencies = [
  "zan-fetch",
  "zan-fs",
  "zan-http",
+ "zan-imports",
  "zan-lakefile",
  "zan-manifest",
  "zan-output",
