@@ -7,6 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
 struct Home {
@@ -69,14 +71,10 @@ impl Home {
     /// toolchain to `lake-args.txt` in the current directory.
     #[cfg(unix)]
     fn fake_lake(&self, release: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
-        let lake = self.installed(release).join("bin/lake");
-        fs::write(
-            &lake,
+        common::write_program(
+            &self.installed(release).join("bin/lake"),
             "#!/bin/sh\necho \"$@\" >> lake-args.txt\necho \"$ELAN_TOOLCHAIN\" >> lake-args.txt\n",
-        )
-        .unwrap();
-        fs::set_permissions(&lake, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 }
 

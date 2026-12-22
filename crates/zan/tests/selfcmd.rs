@@ -6,6 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 
@@ -71,13 +73,13 @@ fn update_rejects_a_bad_version() {
     assert!(err.contains("`one` is not a zan version"), "{err}");
 }
 
-/// Copy the binary into `<root>/bin` with a proxy, and write a receipt.
+/// Put the binary into `<root>/bin` with a proxy, and write a receipt.
 fn install(root: &Path) -> std::path::PathBuf {
     let exe = if cfg!(windows) { "zan.exe" } else { "zan" };
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let zan = bin.join(exe);
-    fs::copy(BIN, &zan).unwrap();
+    common::place_copy(Path::new(BIN), &zan);
     let lean = bin.join(if cfg!(windows) { "lean.exe" } else { "lean" });
     fs::hard_link(&zan, &lean).unwrap();
     let profile = root.join(".profile");
@@ -154,11 +156,11 @@ fn uninstall_purge_with_yes() {
     assert!(root.join(".elan/bin").is_dir());
 }
 
-/// Copy the binary to `dir`, as `cargo install` does, with no receipt.
+/// Put the binary in `dir`, as `cargo install` does, with no receipt.
 fn copy_zan(dir: &Path) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     let zan = dir.join(format!("zan{EXE}"));
-    fs::copy(BIN, &zan).unwrap();
+    common::place_copy(Path::new(BIN), &zan);
     zan
 }
 
@@ -191,9 +193,7 @@ fn the_new_binary_of_an_update_gives_its_version() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let new = root.join(format!(".zan-new-4242{EXE}"));
-    if fs::hard_link(BIN, &new).is_err() {
-        fs::copy(BIN, &new).unwrap();
-    }
+    common::place(Path::new(BIN), &new);
     let out = run(&new, root, &["--version"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert_eq!(

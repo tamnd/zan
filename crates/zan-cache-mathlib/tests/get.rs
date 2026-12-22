@@ -7,7 +7,6 @@ mod common;
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -40,6 +39,27 @@ fn manifest(name: &str, packages: &[String]) -> String {
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
+}
+
+/// Write the program `text` at `path` with mode 0755, in a child process.
+///
+/// The tests run on threads of one process, and `get` in another test can
+/// fork at any time. A child of that fork keeps a copy of each open file
+/// descriptor until it runs its own program. If the test process wrote the
+/// program itself, the child could hold it open for writing, and Linux
+/// then does not run it: the run of `leantar` fails with "Text file busy".
+fn write_program(path: &Path, text: &str) {
+    let status = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+            "sh",
+        ])
+        .arg(path)
+        .arg(text)
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not write {}", path.display());
 }
 
 /// Write a file to a new name and rename it, as Lean, `leantar` and `git`
@@ -94,14 +114,13 @@ impl Fixture {
 
         let log = dir.path().join("leantar.log");
         let leantar = dir.path().join("leantar");
-        write(
+        write_program(
             &leantar,
             &format!(
                 "#!/bin/sh\necho \"args: $*\" >> '{log}'\ncat >> '{log}'\necho >> '{log}'\n",
                 log = log.display()
             ),
         );
-        fs::set_permissions(&leantar, fs::Permissions::from_mode(0o755)).unwrap();
         let cache = dir.path().join("cache");
         Fixture {
             root,

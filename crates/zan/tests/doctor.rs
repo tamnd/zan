@@ -5,6 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 
@@ -26,9 +28,7 @@ impl Home {
         let home = Self { _tmp: tmp, root };
         for name in ["zan", "lean", "lake"] {
             let path = home.dir("bin").join(format!("{name}{EXE}"));
-            if fs::hard_link(BIN, &path).is_err() {
-                fs::copy(BIN, &path).unwrap();
-            }
+            common::place(Path::new(BIN), &path);
         }
         let receipt = serde_json::json!({
             "schema": 1,
