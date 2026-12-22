@@ -121,6 +121,8 @@ pub(crate) struct Runner<'s, 'a> {
     /// they are: at their commit with changes, or, with
     /// [`Runner::keep_in_place`], at another commit.
     pub(crate) kept: Vec<String>,
+    /// The part of [`Runner::kept`] that is not at its commit.
+    pub(crate) away: Vec<String>,
 }
 
 impl<'s, 'a> Runner<'s, 'a> {
@@ -142,6 +144,7 @@ impl<'s, 'a> Runner<'s, 'a> {
             changed: 0,
             keep_in_place: false,
             kept: Vec::new(),
+            away: Vec::new(),
         }
     }
 
@@ -231,6 +234,7 @@ impl<'s, 'a> Runner<'s, 'a> {
         };
         if changed && self.keep_in_place {
             self.kept.push(dir.to_owned());
+            self.away.push(dir.to_owned());
             let why = if old.is_some() {
                 "has changes or commits that a new checkout would lose"
             } else {

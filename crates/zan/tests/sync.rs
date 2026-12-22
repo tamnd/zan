@@ -1,22 +1,29 @@
 //! `zan sync` and `zan sync --check` on a workspace whose root `app`
 //! requires `a` from a Git repository on the disk. `LAKE_PKG_URL_MAP` has
-//! its `file://` URL. The toolchain is not installed, so each run has
-//! `--no-toolchain`. No test uses Lean or the network.
+//! its `file://` URL. The toolchain is not installed, so most runs have
+//! `--no-toolchain`. No test uses Lean or the network: the test of the
+//! Mathlib cache has a fake toolchain and a cache server in the test.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
 const V38: &str = "leanprover/lean4:v4.38.0";
+#[cfg(unix)]
+const V36: &str = "leanprover/lean4:v4.36.0";
 
 struct Repos {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     /// `LAKE_PKG_URL_MAP`.
     urls: BTreeMap<String, String>,
+    /// More variables for each run of zan.
+    vars: Vec<(&'static str, String)>,
 }
 
 impl Repos {
@@ -44,6 +51,7 @@ impl Repos {
             _tmp: tmp,
             root,
             urls: BTreeMap::new(),
+            vars: Vec::new(),
         }
     }
 
@@ -117,6 +125,10 @@ impl Repos {
             .env_remove("MATHLIB_CACHE_DIR")
             .env_remove("LAKE_SANDBOX")
             .env_remove("LAKE_INADVISABLY_NO_SANDBOX")
+            .env_remove("MATHLIB_CACHE_BASE_URL")
+            .env_remove("MATHLIB_CACHE_GET_URL")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
             .env("NO_COLOR", "1")
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
@@ -128,6 +140,7 @@ impl Repos {
                 serde_json::to_string(&self.urls).unwrap(),
             );
         self.env(&mut command);
+        command.envs(self.vars.iter().map(|(k, v)| (k, v)));
         command.output().unwrap()
     }
 
@@ -468,4 +481,150 @@ fn mathlib_with_no_toolchain_gets_no_cache() {
     );
     let text = r.ok(&ws, &["sync", "--no-toolchain", "--no-artifacts"]);
     assert!(!text.contains("Mathlib cache"), "{text}");
+}
+
+#[test]
+fn locked_fails_for_a_clone_that_is_not_at_its_pin() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let new = r.advance("a", "second\n");
+    set_pin(&ws, "a", &new);
+    let dir = clone(&ws, "a");
+    fs::write(dir.join("README"), "mine\n").unwrap();
+    r.git(&dir, &["commit", "-q", "-a", "-m", "mine"]);
+    let mine = r.head(&ws, "a");
+    let out = r.zan(&ws, &["sync", "--locked", "--no-toolchain"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("Z0311"), "{text}");
+    assert!(
+        text.contains(
+            "a is not at its pin in lake-manifest.json, and --locked needs each clone at its pin"
+        ),
+        "{text}"
+    );
+    assert_eq!(r.head(&ws, "a"), mine, "{text}");
+}
+
+#[test]
+fn locked_warns_for_a_changed_file_at_the_pin() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let old = pin(&ws, "a");
+    fs::write(clone(&ws, "a").join("README"), "mine\n").unwrap();
+    let text = r.ok(&ws, &["sync", "--locked", "--no-toolchain"]);
+    assert!(text.contains("Z0311"), "{text}");
+    assert!(last(&text).contains("zan left a as it is"), "{text}");
+    assert_eq!(r.head(&ws, "a"), old, "{text}");
+    assert_eq!(
+        fs::read_to_string(clone(&ws, "a").join("README")).unwrap(),
+        "mine\n"
+    );
+}
+
+/// The file in which [`Repos::mathlib`] saves the configuration of
+/// Mathlib as TOML, for the fake `lake translate-config`.
+#[cfg(unix)]
+const MATHLIB_TOML: &str = "mathlib-config.toml";
+
+#[cfg(unix)]
+impl Repos {
+    /// A Mathlib with a `lakefile.lean` and one module, and the toolchain
+    /// v4.36.0 for it. Its `leantar` writes each run to `leantar.log`.
+    fn mathlib(&mut self) -> String {
+        let dir = self.up("mathlib");
+        fs::create_dir_all(&dir).unwrap();
+        self.git(&dir, &["init", "-q"]);
+        fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\n\npackage mathlib\n",
+        )
+        .unwrap();
+        fs::write(self.root.join(MATHLIB_TOML), "name = \"mathlib\"\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), format!("{V36}\n")).unwrap();
+        fs::write(dir.join(".gitignore"), "/.lake\n").unwrap();
+        fs::write(dir.join("Mathlib.lean"), "").unwrap();
+        // The cache step reads the manifest of Mathlib.
+        fs::write(
+            dir.join("lake-manifest.json"),
+            "{\"version\": \"1.1.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"mathlib\",\n \"lakeDir\": \".lake\"}\n",
+        )
+        .unwrap();
+        self.git(&dir, &["add", "-A"]);
+        self.git(&dir, &["commit", "-q", "-m", "first"]);
+        let url = file_url(&dir);
+        self.urls.insert("mathlib".to_owned(), url.clone());
+
+        let toolchain = self
+            .root
+            .join("cache/toolchains-v1/leanprover--lean4---v4.36.0");
+        fs::create_dir_all(toolchain.join("bin")).unwrap();
+        fs::write(toolchain.join("bin/lean"), "").unwrap();
+        common::mathlib_toolchain(
+            &toolchain,
+            &self.root.join(MATHLIB_TOML),
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\necho \"$*\" >> '{}'\n",
+                self.root.join("leantar.log").display()
+            ),
+        );
+        url
+    }
+
+    /// The number of runs of `leantar`.
+    fn unpacks(&self) -> usize {
+        fs::read_to_string(self.root.join("leantar.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_gets_the_mathlib_cache_and_then_does_nothing() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let url = r.mathlib();
+    let ws = r.workspace("mathlib", &url);
+    fs::write(ws.join("lean-toolchain"), format!("{V36}\n")).unwrap();
+    let server = common::CacheServer::start();
+    // Each request to another computer goes to a proxy on port 9, where
+    // nothing listens.
+    r.vars = vec![
+        ("MATHLIB_CACHE_GET_URL", server.url.clone()),
+        ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("HTTP_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ALL_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ZAN_HTTP_TIMEOUT", "5".to_owned()),
+    ];
+    let text = r.ok(&ws, &["sync"]);
+    assert_eq!(server.requests(), 1, "{text}");
+    assert_eq!(r.unpacks(), 1, "{text}");
+    assert_eq!(
+        last(&text),
+        "Synced 1 package with lake-manifest.json: wrote lake-manifest.json, checked out 1 package",
+        "{text}"
+    );
+    let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+    let text = r.ok(&ws, &["sync"]);
+    assert_eq!(server.requests(), 1, "{text}");
+    assert_eq!(r.unpacks(), 1, "{text}");
+    assert_eq!(
+        last(&text),
+        "Synced 1 package with lake-manifest.json: it was in place already",
+        "{text}"
+    );
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
+    let text = r.ok(&ws, &["sync", "--check"]);
+    assert!(
+        last(&text).starts_with("This machine has what zan sync --offline needs: the toolchain"),
+        "{text}"
+    );
 }
