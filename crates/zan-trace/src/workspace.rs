@@ -19,7 +19,7 @@
 mod indexed;
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -157,6 +157,12 @@ impl Library {
             && *checkout == other.checkout
     }
 
+    /// Whether a build of a module of this library, or of an importer of
+    /// it, can also build modules that nothing imports.
+    pub fn brings_modules(&self) -> bool {
+        self.precompile_imports || self.should_precompile
+    }
+
     /// `LeanLibConfig.isBuildableModule`.
     pub fn is_buildable(&self, module: &Name) -> bool {
         self.globs.iter().any(|g| g.matches(module))
@@ -208,6 +214,13 @@ pub struct Package {
 }
 
 impl Package {
+    /// [`Library::brings_modules`] for a library or an executable of the
+    /// package.
+    pub fn brings_modules(&self) -> bool {
+        let exes = self.exes.iter().map(|e| &e.lib);
+        self.libs.iter().chain(exes).any(Library::brings_modules)
+    }
+
     fn library(&self, id: LibId) -> &Library {
         match id {
             LibId::Lib(l) => &self.libs[l],
@@ -556,36 +569,20 @@ fn find(ws: &Workspace, module: &Name) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The modules of the libraries and all their imports in the workspace.
+/// The modules of the libraries, all their imports in the workspace, and
+/// the modules of the libraries whose shared library Lake builds for them.
 fn graph(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Node> {
     let mut ids: HashMap<Name, usize> = HashMap::new();
     let mut nodes: Vec<Node> = Vec::new();
     let mut queue = VecDeque::new();
     for (p, pkg) in ws.packages.iter().enumerate() {
-        for (l, lib) in pkg.libs.iter().enumerate() {
+        for l in 0..pkg.libs.len() {
             let target = Target::Library(p, l);
             if ws.targets.as_ref().is_some_and(|t| !t.contains(&target)) {
                 continue;
             }
-            let mut names = Vec::new();
-            for (g, glob) in lib.globs.iter().enumerate() {
-                match session.as_deref_mut() {
-                    Some(s) if !matches!(glob, Glob::One(_)) => {
-                        s.modules((p, l, g), glob, &lib.src_dir, &mut names);
-                    }
-                    _ => glob.modules(&lib.src_dir, &mut names),
-                }
-            }
-            for name in names {
-                let id = intern(ws, &mut ids, &mut nodes, &mut queue, name);
-                let node = &mut nodes[id];
-                if let Some((op, ol)) = node.owner.filter(|&o| o != (p, LibId::Lib(l))) {
-                    let other = &ws.packages[op].library(ol).name;
-                    let why =
-                        Unknown::Ambiguous(format!("two libraries: {other} and {}", lib.name));
-                    node.problem.get_or_insert(why);
-                }
-            }
+            let session = session.as_deref_mut();
+            library_modules(ws, session, &mut ids, &mut nodes, &mut queue, (p, l));
         }
     }
     for target in ws.targets.iter().flatten() {
@@ -597,16 +594,65 @@ fn graph(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Node> {
             Target::Library(..) => {}
         }
     }
+    let mut shared = HashSet::new();
+    loop {
+        let old = session.as_deref().and_then(Session::old);
+        load_imports(ws, old, &mut ids, &mut nodes, &mut queue);
+        let more = shared_libs(ws, &nodes, &mut shared);
+        if more.is_empty() {
+            return nodes;
+        }
+        for id in more {
+            let session = session.as_deref_mut();
+            library_modules(ws, session, &mut ids, &mut nodes, &mut queue, id);
+        }
+    }
+}
+
+/// Add the modules of the globs of the library `l` of the package `p`.
+fn library_modules(
+    ws: &Workspace,
+    mut session: Option<&mut Session<'_>>,
+    ids: &mut HashMap<Name, usize>,
+    nodes: &mut Vec<Node>,
+    queue: &mut VecDeque<usize>,
+    (p, l): (usize, usize),
+) {
+    let lib = &ws.packages[p].libs[l];
+    let mut names = Vec::new();
+    for (g, glob) in lib.globs.iter().enumerate() {
+        match session.as_deref_mut() {
+            Some(s) if !matches!(glob, Glob::One(_)) => {
+                s.modules((p, l, g), glob, &lib.src_dir, &mut names);
+            }
+            _ => glob.modules(&lib.src_dir, &mut names),
+        }
+    }
+    for name in names {
+        let id = intern(ws, ids, nodes, queue, name);
+        let node = &mut nodes[id];
+        if let Some((op, ol)) = node.owner.filter(|&o| o != (p, LibId::Lib(l))) {
+            let other = &ws.packages[op].library(ol).name;
+            let why = Unknown::Ambiguous(format!("two libraries: {other} and {}", lib.name));
+            node.problem.get_or_insert(why);
+        }
+    }
+}
+
+/// Read the headers of the modules in the queue, and add their imports in
+/// the workspace.
+fn load_imports(
+    ws: &Workspace,
+    index: Option<&Index>,
+    ids: &mut HashMap<Name, usize>,
+    nodes: &mut Vec<Node>,
+    queue: &mut VecDeque<usize>,
+) {
     // One level of the search at a time, so that the sources of a level
     // are read together. The nodes get the same ids as one by one.
     while !queue.is_empty() {
         let level: Vec<usize> = queue.drain(..).collect();
-        load_level(
-            ws,
-            &mut nodes,
-            &level,
-            session.as_deref().and_then(Session::old),
-        );
+        load_level(ws, nodes, &level, index);
         for id in level {
             let names: Vec<Name> = nodes[id]
                 .header
@@ -622,13 +668,61 @@ fn graph(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Node> {
                 } else if find(ws, &name).is_empty() {
                     imports.push(None);
                 } else {
-                    imports.push(Some(intern(ws, &mut ids, &mut nodes, &mut queue, name)));
+                    imports.push(Some(intern(ws, ids, nodes, queue, name)));
                 }
             }
             nodes[id].imports = imports;
         }
     }
-    nodes
+}
+
+/// The libraries whose shared library Lake builds for the modules `nodes`,
+/// if they are not in `shared` yet. The function adds them to `shared`.
+///
+/// Lake links a shared library from all modules of the library, so it also
+/// builds the modules that nothing imports. `Module.fetchImportLibs` asks
+/// for the shared library of an import from another library if the library
+/// of the importer precompiles its imports, or if the library of the
+/// import is precompiled. `LeanLib.recBuildShared` then asks for the shared
+/// library of each other library that these modules import, also when that
+/// library is not precompiled. Lake looks at all transitive imports. To
+/// follow the direct imports of each library gives the same libraries.
+fn shared_libs(
+    ws: &Workspace,
+    nodes: &[Node],
+    shared: &mut HashSet<(usize, usize)>,
+) -> Vec<(usize, usize)> {
+    let mut new = Vec::new();
+    if !ws.packages.iter().any(Package::brings_modules) {
+        return new;
+    }
+    loop {
+        let before = new.len();
+        for node in nodes {
+            let Some((ap, a)) = node.owner else {
+                continue;
+            };
+            let importer = ws.packages[ap].library(a);
+            for &imp in node.imports.iter().flatten() {
+                let Some((p, LibId::Lib(l))) = nodes[imp].owner else {
+                    continue;
+                };
+                let lib = &ws.packages[p].libs[l];
+                // Lake compares the libraries by name.
+                if lib.name != importer.name
+                    && (importer.precompile_imports
+                        || lib.should_precompile
+                        || matches!(a, LibId::Lib(a) if shared.contains(&(ap, a))))
+                    && shared.insert((p, l))
+                {
+                    new.push((p, l));
+                }
+            }
+        }
+        if new.len() == before {
+            return new;
+        }
+    }
 }
 
 /// The node of a module, made if it is new.

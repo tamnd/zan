@@ -738,7 +738,9 @@ fn objects(
 /// and the imports of each reached module whose file does not change.
 /// zan reads the imports from the files on the disk, which are the files
 /// of the new commit for a module that does not change. The second value
-/// is `false` if zan could not read the imports of a reached module.
+/// is `false` if zan could not read the imports of a reached module, or if
+/// Lake also builds modules that nothing imports, such as for a precompiled
+/// library.
 fn reach(
     project: &Project,
     reports: &[Report],
@@ -776,7 +778,11 @@ fn reach(
         }
     };
     let mut reached: HashSet<usize> = HashSet::new();
-    let mut complete = true;
+    let mut complete = !ws
+        .packages
+        .iter()
+        .filter(|p| reports.iter().any(|r| r.package.as_ref() == Some(&p.name)))
+        .any(zan_trace::Package::brings_modules);
     let mut queue: VecDeque<usize> = VecDeque::new();
     for (i, r) in reports.iter().enumerate() {
         if is_target(r) && reached.insert(i) {
