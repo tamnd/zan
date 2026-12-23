@@ -2308,8 +2308,9 @@ mod tests {
         backdate(&lib);
         let file = root.join("record");
         for answer in [b"{}\n".to_vec(), large_answer()] {
-            let bytes = record_with(&root, &files, &answer);
-            let other = record_with(&root, &files, &other_answer(&answer));
+            let ended = SystemTime::now();
+            let bytes = record_at(&root, &files, &answer, ended);
+            let other = record_at(&root, &files, &other_answer(&answer), ended);
             assert_eq!(bytes.len(), other.len());
             for what in ["rename", "cut", "rewrite", "rewrite same"] {
                 let change = |file: &Path| match what {
@@ -2345,8 +2346,9 @@ mod tests {
         backdate(&lib);
         let file = root.join("record");
         let answer = large_answer();
-        let bytes = record_with(&root, &files, &answer);
-        let other = record_with(&root, &files, &other_answer(&answer));
+        let ended = SystemTime::now();
+        let bytes = record_at(&root, &files, &answer, ended);
+        let other = record_at(&root, &files, &other_answer(&answer), ended);
         for what in ["rename", "cut", "rewrite"] {
             let (mut reader, mut writer) = io::pipe().unwrap();
             let (changed, other_now, half) = (file.clone(), other.clone(), bytes.len() / 2);
@@ -2525,8 +2527,15 @@ mod tests {
     }
 
     fn record_with(root: &Path, files: &[PathBuf], stdout: &[u8]) -> Vec<u8> {
+        record_at(root, files, stdout, SystemTime::now())
+    }
+
+    /// [`record_with`] for a Lake that ended at `ended`. Two records have
+    /// the same length only with the same time, because a record has the
+    /// hash of each file that is recent at that time.
+    fn record_at(root: &Path, files: &[PathBuf], stdout: &[u8], ended: SystemTime) -> Vec<u8> {
         let builds = [root.join(".lake/build")];
-        let entries = entries(files, &builds, None, SystemTime::now()).unwrap();
+        let entries = entries(files, &builds, None, ended).unwrap();
         Record::to_bytes(b"k", stdout, &entries).unwrap()
     }
 
