@@ -714,6 +714,7 @@ pub enum CacheCommand {
 }
 
 /// Arguments of `zan cache get`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 pub struct CacheGetArgs {
     /// Packages, files or modules. The default is the full workspace.
@@ -733,6 +734,12 @@ pub struct CacheGetArgs {
     /// Download again, also when the artifacts are in the store.
     #[arg(long)]
     pub force: bool,
+    /// Get only the Mathlib modules that the files of the project import,
+    /// with their imports. This is for CI: after it, an import of a module
+    /// that zan did not get makes `lake build` build that part of Mathlib
+    /// from source. Run `zan cache get` to get all.
+    #[arg(long, conflicts_with_all = ["items", "lake"])]
+    pub needed: bool,
 }
 
 /// Arguments of `zan gc`.

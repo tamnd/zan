@@ -369,6 +369,7 @@ fn mathlib_steps(
         mathlib: true,
         lake: false,
         force: false,
+        needed: false,
     };
     // The get clones, hashes and downloads while the install goes on.
     let running = install.map(|install| (mathlib.toolchain, install));

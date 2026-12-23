@@ -671,6 +671,7 @@ impl Upgrading<'_> {
                 mathlib: true,
                 lake: false,
                 force: false,
+                needed: false,
             };
             crate::cache_get::get_in(ws, &args, None, global, out).map_err(Failure::Step)?;
         }
