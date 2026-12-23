@@ -64,6 +64,18 @@ zan new --mathlib my-project
 
 Read the [documentation](https://zan.tamnd.com/docs/) for the rest, and the [roadmap](https://zan.tamnd.com/roadmap) for what comes next.
 
+## Long paths on Windows
+
+On Windows, keep your projects in a short directory. Lean and Lake fail on a path over 260 characters, and the Windows setting `LongPathsEnabled` does not change that. `zan doctor` gives a warning if the directory of your project is too long. This is the result of a test with Lean v4.37.1, with the setting on and off:
+
+| Program | A path over 260 characters |
+| --- | --- |
+| `lean` | fails |
+| `lake` | fails |
+| clang, which compiles the C files of Lean | works |
+| git, when zan runs it | works |
+| git, when Lake runs it | works only after `git config --global core.longpaths true` |
+
 ## Contributing
 
 Read [CONTRIBUTING.md](https://github.com/tamnd/zan/blob/main/CONTRIBUTING.md) before you open a pull request.

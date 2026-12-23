@@ -94,3 +94,55 @@ fn clone_files_keeps_line_ends_and_runs_no_filter() {
     assert_eq!(files.filters, ["evil"]);
     assert!(!marker.exists());
 }
+
+/// git for Windows refuses a path over 260 characters without
+/// `core.longpaths`. zan gives the setting to its own git commands and
+/// writes it in no config.
+#[test]
+fn a_package_with_paths_over_260_characters() {
+    let fx = Fixture::new();
+    let up = fx.path("up");
+    let source = fx.path("long-source");
+    fs::write(&source, "def long := 1\n").unwrap();
+    let blob = fx.git(&up, &["hash-object", "-w", &source.to_string_lossy()]);
+    // Only the index has the file, because the git of the test cannot
+    // write it on Windows.
+    let name = format!("{0}/{0}/{0}/Long.lean", "d".repeat(90));
+    let info = format!("100644,{},{name}", blob.trim());
+    fx.git(&up, &["update-index", "--add", "--cacheinfo", &info]);
+    let tree = fx.git(&up, &["write-tree"]);
+    let commit = ["commit-tree", "-m", "long", "-p", "HEAD", tree.trim()];
+    let commit = fx.git(&up, &commit);
+    let bare = fx.bare.to_string_lossy().into_owned();
+    let to_main = format!("{}:refs/heads/main", commit.trim());
+    fx.git(&up, &["push", "-q", &bare, &to_main]);
+    let rev = commit.trim().parse().unwrap();
+
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let git = fx.zan_git();
+    let dir = fx.path("work/pkg");
+    fx.checkout(&repos, &rev, &dir);
+    let file = dir.join(&name);
+    assert!(file.as_os_str().len() > 260);
+    assert_eq!(fs::read(&file).unwrap(), b"def long := 1\n");
+    assert!(!git.clone_changed(&dir).unwrap());
+    assert_eq!(git.clone_files(&dir, &rev).unwrap(), Files::default());
+    fs::write(&file, "def long := 22\n").unwrap();
+    assert!(git.clone_changed(&dir).unwrap());
+    assert_eq!(git.clone_files(&dir, &rev).unwrap().changed, [name]);
+
+    for config in [dir.join(".git/config"), fx.path("home/.gitconfig")] {
+        let text = fs::read_to_string(config).unwrap().to_lowercase();
+        assert!(!text.contains("longpaths"), "{text}");
+    }
+    // The git of the user has no such setting here, so it stops. This
+    // shows that the test needs the setting.
+    #[cfg(windows)]
+    {
+        let out = fx.git_output(fx.root.path(), &["clone", "-q", &fx.url, "plain"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(stderr.contains("Filename too long"), "{stderr}");
+    }
+}

@@ -248,6 +248,37 @@ fn a_channel_in_lean_toolchain_is_a_warning() {
 }
 
 #[test]
+#[cfg(windows)]
+fn a_long_project_path_is_a_warning() {
+    let home = Home::new();
+    let bin = [home.root.join("bin")];
+    let stdout = text(&home.run(&[], &[]).stdout);
+    assert!(
+        stdout.contains("  ✓ Windows: current directory: "),
+        "{stdout}"
+    );
+
+    // A path of about 200 characters: Windows starts programs in it, but
+    // the build files of Mathlib do not fit.
+    let used = home.root.as_os_str().len();
+    let long = "d".repeat(200_usize.saturating_sub(used).max(1));
+    home.file(&format!("{long}/lakefile.toml"), "name = \"demo\"\n");
+    let dir = home.root.join(long);
+    let stdout = text(&home.doctor(&dir, &bin, &[], &[]).stdout);
+    assert!(
+        stdout.contains("  ! Windows: the project path has "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("fix: move the project to a shorter directory"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("LongPathsEnabled"), "{stdout}");
+    let json = text(&home.doctor(&dir, &bin, &["--json"], &[]).stdout);
+    assert!(json.contains("\"long_paths_enabled\":"), "{json}");
+}
+
+#[test]
 fn a_bad_manifest_is_a_problem() {
     let home = Home::new();
     home.file("proj/lakefile.lean", "import Lake\n");
