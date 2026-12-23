@@ -749,6 +749,67 @@ fn a_pack_with_a_damaged_middle_is_made_again() {
     assert_works_alone(&fx, &fx.path("c/dep"), c2);
 }
 
+/// `verify_packs` hashes each pack and compares it with the checksum at
+/// its end. It names a damaged pack and changes nothing.
+#[test]
+fn verify_packs_finds_a_changed_pack() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let c0 = &fx.revs[0];
+    let c2 = &fx.revs[2];
+    fx.checkout(&repos, c0, &fx.path("a/dep"));
+    fx.checkout(&repos, c2, &fx.path("b/dep"));
+    let found = zan_git::verify_packs(&store).unwrap();
+    assert_eq!((found.packs, found.damaged.len()), (2, 0));
+    assert_eq!(found.unreadable, []);
+
+    // A changed byte in the middle of a pack that no package links.
+    let pack = store_pack(&repos, &fx, c2);
+    let mut bad = fs::read(&pack).unwrap();
+    let middle = bad.len() / 2;
+    bad[middle] ^= 0x01;
+    zan_store::remove_tree(&pack).unwrap();
+    fs::write(&pack, &bad).unwrap();
+    let found = zan_git::verify_packs(&store).unwrap();
+    assert_eq!(found.packs, 2);
+    assert_eq!(found.damaged.len(), 1);
+    let damaged = &found.damaged[0];
+    assert_eq!(damaged.rev, c2.as_str());
+    assert_eq!(damaged.path, pack);
+    assert!(!damaged.linked);
+    assert_eq!(fs::read(&pack).unwrap(), bad);
+}
+
+/// A damaged pack that a package links has the same bytes in the package.
+#[cfg(unix)]
+#[test]
+fn verify_packs_tells_a_linked_pack() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let c0 = &fx.revs[0];
+    let pkg = fx.path("a/dep");
+    fx.checkout(&repos, c0, &pkg);
+    let pack = store_pack(&repos, &fx, c0);
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut bytes = fs::read(&pack).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x01;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&pack)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))
+        .unwrap();
+    let found = zan_git::verify_packs(&store).unwrap();
+    assert_eq!(found.damaged.len(), 1);
+    let damaged = &found.damaged[0];
+    assert!(damaged.linked);
+    let meta = fs::metadata(package_pack(&pkg)).unwrap();
+    assert_eq!(damaged.file_id, Some((meta.dev(), meta.ino())));
+}
+
 /// With `LinkMode::Copy` the package gets its own copy of the pack.
 #[test]
 fn a_copy_of_the_pack_is_a_file_of_its_own() {

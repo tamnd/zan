@@ -66,7 +66,10 @@ pub use clone::CloneState;
 pub use error::{Error, NotInStore};
 pub use files::Files;
 pub use git::{Git, GitVersion, MIN_VERSION};
-pub use pack::{PACK_THREADS, PACKS, RemovedPacks, TREES, remove_unused_packs};
+pub use pack::{
+    DamagedPack, PACK_THREADS, PACKS, RemovedPacks, TREES, UnreadablePack, VerifiedPacks,
+    remove_unused_packs, verify_packs,
+};
 pub use peek::{PEEK_FILTER, Peek};
 pub use repo::{BUCKET, FILTER, GitStore, RemoteRef, RemoteRefs, Repo};
 pub use rev::Rev;

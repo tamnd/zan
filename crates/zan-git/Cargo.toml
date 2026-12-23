@@ -13,12 +13,11 @@ exclude = ["tests/**"]
 
 [dependencies]
 blake3.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 zan-errors.workspace = true
 zan-fs.workspace = true
 zan-store.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-sha1.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

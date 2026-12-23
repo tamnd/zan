@@ -301,6 +301,91 @@ fn the_store_is_checked() {
     assert!(problems(&stdout)[0].starts_with("  ✗ store: "), "{stdout}");
 }
 
+/// A pack in the store whose checksum at the end is not the hash of its
+/// bytes.
+fn damaged_pack(home: &Home, rev: &str) -> PathBuf {
+    let mut bytes = b"PACK\0\0\0\x02\0\0\0\0".to_vec();
+    bytes.extend([0; 20]);
+    let dir = home.dir("cache/git-v1/0123456789abcdef/zan-packs");
+    let pack = dir.join(format!("{rev}.pack"));
+    fs::write(&pack, &bytes).unwrap();
+    pack
+}
+
+#[test]
+fn a_changed_pack_is_found_with_deep() {
+    let home = Home::new();
+    home.store();
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let pack = damaged_pack(&home, rev);
+
+    let out = home.run(&[], &[]);
+    let stdout = text(&out.stdout);
+    assert!(!stdout.contains("package pack"), "{stdout}");
+
+    let out = home.run(&["--deep"], &[]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "  ✗ store: 1 of 1 package packs have changed bytes: {rev}"
+        )),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("{rev}.pack with the .idx and .tags files")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("then run `zan sync` in each project"),
+        "{stdout}"
+    );
+    // `zan doctor` changes nothing.
+    assert!(pack.exists());
+}
+
+/// A package with a hard link of a damaged pack has the same bytes, so
+/// the fix names the package too.
+#[cfg(unix)]
+#[test]
+fn a_changed_pack_names_the_packages_that_link_it() {
+    let home = Home::new();
+    home.store();
+    let rev = "89abcdef0123456789abcdef0123456789abcdef";
+    let pack = damaged_pack(&home, rev);
+    let project = home.dir("proj");
+    home.file("proj/lean-toolchain", "leanprover/lean4:v4.37.1\n");
+    let objects = home.dir("proj/.lake/packages/batteries/.git/objects/pack");
+    fs::hard_link(&pack, objects.join("pack-00.pack")).unwrap();
+    home.dir("proj/.lake/packages/aesop/.git/objects/pack");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let record = serde_json::json!({"version": 1, "projects": [{
+        "path": project.display().to_string(),
+        "toolchain": "leanprover/lean4:v4.37.1",
+        "last_used": now,
+    }]});
+    home.file("data/projects.json", &record.to_string());
+
+    let out = home.run(&["--deep"], &[]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains(&format!("package packs have changed bytes: {rev}; these packages have a damaged pack as a hard link: ")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("proj/.lake/packages/batteries"), "{stdout}");
+    assert!(!stdout.contains("aesop"), "{stdout}");
+    assert!(stdout.contains(", remove "), "{stdout}");
+    assert!(
+        stdout.contains("(save your own changes in each package first)"),
+        "{stdout}"
+    );
+    assert!(pack.exists());
+}
+
 #[test]
 fn missing_completions_are_a_warning() {
     let home = Home::new();
