@@ -2088,11 +2088,11 @@ mod tests {
     /// Check the damaged record `damaged`. It must be a miss, or have the
     /// entries `entries` of the record before the damage. Only the stat of
     /// a directory can be other: zan then compared the artifacts.
-    fn check_damaged(damaged: &[u8], entries: &[Entry<PathBuf>], what: &str) {
+    fn check_damaged(damaged: &[u8], entries: &[Entry<PathBuf>], at: SystemTime, what: &str) {
         let Some(record) = Record::parse(damaged) else {
             return;
         };
-        let Some(refresh) = record.check(SystemTime::now()) else {
+        let Some(refresh) = record.check(at) else {
             return;
         };
         let without_dirs = |entries: &[Entry<PathBuf>]| -> Vec<Entry<PathBuf>> {
@@ -2119,11 +2119,12 @@ mod tests {
     /// before it writes the first byte, so a cut is a miss.
     #[test]
     fn an_answer_that_zan_cannot_write_in_full() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
         backdate(&lib);
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         let stdout = Record::parse(&bytes).unwrap().sections[section::STDOUT].clone();
         assert_eq!(&bytes[stdout.clone()], b"{}\n");
         let file = root.join("record");
@@ -2392,13 +2393,14 @@ mod tests {
 
     #[test]
     fn a_damaged_record_is_a_miss() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
         backdate(&lib);
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         assert_eq!(kinds(&bytes), b"hfdaa");
-        assert!(check_now(&bytes).is_some(), "a hit");
+        assert!(check_at(&bytes, now).is_some(), "a hit");
         let record = Record::parse(&bytes).unwrap();
         let entries = record.entries(&[]).unwrap();
         let sections = record.sections.clone();
@@ -2448,7 +2450,7 @@ mod tests {
             for change in [0x01, 0x80, 0xff] {
                 let mut damaged = bytes.clone();
                 damaged[at] ^= change;
-                check_damaged(&damaged, &entries, &format!("{at} {change}"));
+                check_damaged(&damaged, &entries, now, &format!("{at} {change}"));
             }
         }
         // Each changed byte of the head: none can panic, and none gives
@@ -2457,7 +2459,7 @@ mod tests {
             for change in [0x01, 0x80, 0xff] {
                 let mut damaged = bytes.clone();
                 damaged[at] ^= change;
-                check_damaged(&damaged, &entries, &format!("{at} {change}"));
+                check_damaged(&damaged, &entries, now, &format!("{at} {change}"));
             }
         }
         // zan reads the artifacts only when their directory changed. Then
@@ -2465,13 +2467,15 @@ mod tests {
         // not seen.
         fs::write(lib.join("B.olean"), "b").unwrap();
         backdate(&lib);
-        assert!(check_now(&bytes).is_some(), "the artifacts are the same");
+        assert!(
+            check_at(&bytes, now).is_some(),
+            "the artifacts are the same"
+        );
         for at in sections[section::ARTIFACTS].start..sections[section::STDOUT].start {
             for change in [0x01, 0x80, 0xff] {
                 let mut damaged = bytes.clone();
                 damaged[at] ^= change;
-                let seen =
-                    Record::parse(&damaged).and_then(|record| record.check(SystemTime::now()));
+                let seen = Record::parse(&damaged).and_then(|record| record.check(now));
                 assert!(seen.is_none(), "{at} {change}");
             }
         }
@@ -2520,10 +2524,12 @@ mod tests {
         (lib, files)
     }
 
-    /// The record of `files` below the build directory of `root`, made
-    /// now.
-    fn record_of(root: &Path, files: &[PathBuf]) -> Vec<u8> {
-        record_with(root, files, b"{}\n")
+    /// The record of `files` below the build directory of `root`, for a Lake
+    /// that ended at `ended`. A test takes one time before it writes the
+    /// files, and uses it for the record and for each check. Then a new
+    /// trace stays racy, also when the test takes longer than [`RACY`].
+    fn record_of(root: &Path, files: &[PathBuf], ended: SystemTime) -> Vec<u8> {
+        record_at(root, files, b"{}\n", ended)
     }
 
     fn record_with(root: &Path, files: &[PathBuf], stdout: &[u8]) -> Vec<u8> {
@@ -2638,11 +2644,6 @@ mod tests {
         Some(record.refreshed(&refresh).unwrap())
     }
 
-    /// Check the record `bytes` now.
-    fn check_now(bytes: &[u8]) -> Option<Vec<u8>> {
-        check_at(bytes, SystemTime::now())
-    }
-
     fn kinds(bytes: &[u8]) -> Vec<u8> {
         let record = Record::parse(bytes).unwrap();
         let entries = record.entries(&[]).unwrap();
@@ -2651,29 +2652,30 @@ mod tests {
 
     #[test]
     fn a_build_of_another_module_keeps_the_record() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
         backdate(&lib);
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         // The trace, which is new, so it is racy, and the source, then the
         // directory with the ilean and the olean.
         assert_eq!(kinds(&bytes), b"hfdaa");
-        assert_eq!(check_now(&bytes).unwrap(), bytes);
+        assert_eq!(check_at(&bytes, now).unwrap(), bytes);
 
         // Lake builds the module B in the same directory. The directory
         // changed, but the artifacts of A did not, so it is a hit. The
         // directory changed just now, so zan does not keep its stat.
         fs::write(lib.join("B.olean.tmp"), "b").unwrap();
         fs::rename(lib.join("B.olean.tmp"), lib.join("B.olean")).unwrap();
-        assert_eq!(check_now(&bytes).unwrap(), bytes);
+        assert_eq!(check_at(&bytes, now).unwrap(), bytes);
         // When the change is older, zan keeps the new stat of the
         // directory, and the next check does not stat the artifacts.
         backdate(&lib);
-        let refreshed = check_now(&bytes).unwrap();
+        let refreshed = check_at(&bytes, now).unwrap();
         assert_ne!(refreshed, bytes);
         assert_eq!(kinds(&refreshed), b"hfdaa");
-        assert_eq!(check_now(&refreshed).unwrap(), refreshed);
+        assert_eq!(check_at(&refreshed, now).unwrap(), refreshed);
         let record = Record::parse(&refreshed).unwrap();
         assert_eq!(record.entries(&[]).unwrap()[2].stat, Stat::of(&lib));
 
@@ -2681,15 +2683,15 @@ mod tests {
         // sees it.
         fs::rename(lib.join("A.ilean"), lib.join("A.ilean.old")).unwrap();
         backdate(&lib);
-        assert_eq!(check_now(&refreshed), None);
+        assert_eq!(check_at(&refreshed, now), None);
         fs::rename(lib.join("A.ilean.old"), lib.join("A.ilean")).unwrap();
         backdate(&lib);
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         assert_eq!(kinds(&bytes), b"hfdaa");
         fs::write(lib.join("A.olean.tmp"), "x").unwrap();
         fs::rename(lib.join("A.olean.tmp"), lib.join("A.olean")).unwrap();
         backdate(&lib);
-        assert_eq!(check_now(&bytes), None, "a new inode");
+        assert_eq!(check_at(&bytes, now), None, "a new inode");
     }
 
     /// zan does not see an artifact that changes in place when its
@@ -2697,34 +2699,35 @@ mod tests {
     /// not see it either: it gives the same answer and builds nothing.
     #[test]
     fn an_artifact_changed_in_place_is_not_seen() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
         backdate(&lib);
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         append(&lib.join("A.olean"));
         append(&lib.join("A.ilean"));
-        assert_eq!(check_now(&bytes).unwrap(), bytes, "a hit");
+        assert_eq!(check_at(&bytes, now).unwrap(), bytes, "a hit");
 
         // A change of the trace or the source in place is a miss.
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         append(&lib.join("A.trace"));
-        assert_eq!(check_now(&bytes), None);
-        let bytes = record_of(&root, &files);
+        assert_eq!(check_at(&bytes, now), None);
+        let bytes = record_of(&root, &files, now);
         append(&root.join("A.lean"));
-        assert_eq!(check_now(&bytes), None);
+        assert_eq!(check_at(&bytes, now), None);
 
         // In a directory that changed just before the record, zan stats
         // each artifact, and sees the change.
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         fs::write(lib.join("B.olean"), "b").unwrap();
-        let recent = record_of(&root, &files);
+        let recent = record_of(&root, &files, now);
         assert_eq!(kinds(&recent), b"hfraa");
         append(&lib.join("A.olean"));
-        assert_eq!(check_now(&recent), None);
+        assert_eq!(check_at(&recent, now), None);
         // The older record has the old stat of the directory, so zan stats
         // each artifact too.
-        assert_eq!(check_now(&bytes), None);
+        assert_eq!(check_at(&bytes, now), None);
     }
 
     /// A source or a trace that a program writes again in place with the
@@ -2733,6 +2736,7 @@ mod tests {
     /// artifacts of the record.
     #[test]
     fn same_size_edits_in_place_are_seen() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
@@ -2742,12 +2746,12 @@ mod tests {
                 fs::write(&file, "x").unwrap();
                 let _ = fs::remove_file(&other);
                 backdate(&lib);
-                let bytes = record_of(&root, &files);
-                assert!(check_now(&bytes).is_some(), "{}", file.display());
+                let bytes = record_of(&root, &files, now);
+                assert!(check_at(&bytes, now).is_some(), "{}", file.display());
                 if build_other {
                     fs::write(&other, "b").unwrap();
                     backdate(&lib);
-                    assert!(check_now(&bytes).is_some(), "{}", file.display());
+                    assert!(check_at(&bytes, now).is_some(), "{}", file.display());
                 }
                 let modified = fs::metadata(&file).unwrap().modified().unwrap();
                 // A source is not racy here, so only its ctime shows the
@@ -2756,28 +2760,34 @@ mod tests {
                 fs::write(&file, "y").unwrap();
                 set_mtime(&file, modified);
                 assert_eq!(fs::metadata(&file).unwrap().len(), 1);
-                assert_eq!(check_now(&bytes), None, "{} {build_other}", file.display());
+                assert_eq!(
+                    check_at(&bytes, now),
+                    None,
+                    "{} {build_other}",
+                    file.display()
+                );
             }
         }
     }
 
     #[test]
     fn a_recent_directory_becomes_a_directory() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         assert_eq!(kinds(&bytes), b"hfraa");
         // The directory is still recent: zan stats each artifact and does
         // not change the record.
-        assert_eq!(check_now(&bytes).unwrap(), bytes);
+        assert_eq!(check_at(&bytes, now).unwrap(), bytes);
         backdate(&lib);
-        let refreshed = check_now(&bytes).unwrap();
+        let refreshed = check_at(&bytes, now).unwrap();
         assert_eq!(kinds(&refreshed), b"hfdaa");
-        assert_eq!(check_now(&refreshed).unwrap(), refreshed);
+        assert_eq!(check_at(&refreshed, now).unwrap(), refreshed);
         fs::remove_file(lib.join("A.olean")).unwrap();
-        assert_eq!(check_now(&bytes), None);
-        assert_eq!(check_now(&refreshed), None);
+        assert_eq!(check_at(&bytes, now), None);
+        assert_eq!(check_at(&refreshed, now), None);
     }
 
     /// `true` if a record groups `file` by its directory.
@@ -2858,6 +2868,7 @@ mod tests {
 
     #[test]
     fn artifacts_that_zan_stats_one_by_one() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, _) = build(&root);
@@ -2882,13 +2893,13 @@ mod tests {
 
         backdate(&lib);
         let files = [olean.clone(), lib.join("B.olean"), lib.join("A.ilean")];
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         assert_eq!(kinds(&bytes), b"ffda");
         append(&target);
-        assert_eq!(check_now(&bytes), None, "the target of the link");
-        let bytes = record_of(&root, &files);
+        assert_eq!(check_at(&bytes, now), None, "the target of the link");
+        let bytes = record_of(&root, &files, now);
         append(&root.join("A.olean"));
-        assert_eq!(check_now(&bytes), None, "the other link");
+        assert_eq!(check_at(&bytes, now), None, "the other link");
     }
 
     /// With the artifact cache of Lake, each artifact of a dependency is a
@@ -2896,6 +2907,7 @@ mod tests {
     /// sees a change through the link in the cache.
     #[test]
     fn artifacts_with_two_links_keep_their_record() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
@@ -2906,7 +2918,7 @@ mod tests {
         }
         backdate(&lib);
         let builds = [root.join(".lake/build")];
-        let entries = entries(&files, &builds, None, SystemTime::now()).unwrap();
+        let entries = entries(&files, &builds, None, now).unwrap();
         // The same record as with a stat that follows symbolic links.
         let want: Vec<Entry<PathBuf>> = entries
             .iter()
@@ -2918,13 +2930,13 @@ mod tests {
         let bytes = Record::to_bytes(b"k", b"{}\n", &entries).unwrap();
         assert_eq!(bytes, Record::to_bytes(b"k", b"{}\n", &want).unwrap());
         assert_eq!(kinds(&bytes), b"hfff");
-        assert_eq!(check_now(&bytes).unwrap(), bytes);
+        assert_eq!(check_at(&bytes, now).unwrap(), bytes);
 
         // A change in place through the link in the cache.
         append(&cache.join("A.olean"));
-        assert_eq!(check_now(&bytes), None, "the content");
-        let bytes = record_of(&root, &files);
-        assert_eq!(check_now(&bytes).unwrap(), bytes);
+        assert_eq!(check_at(&bytes, now), None, "the content");
+        let bytes = record_of(&root, &files, now);
+        assert_eq!(check_at(&bytes, now).unwrap(), bytes);
         // The file times of Linux move in steps of a clock tick, so a
         // change just after the stat can keep the same ctime. zan does not
         // read a linked artifact again, as Lake does not (see
@@ -2933,7 +2945,7 @@ mod tests {
         let mut perms = fs::metadata(cache.join("A.ilean")).unwrap().permissions();
         perms.set_readonly(true);
         fs::set_permissions(cache.join("A.ilean"), perms).unwrap();
-        assert_eq!(check_now(&bytes), None, "the ctime only");
+        assert_eq!(check_at(&bytes, now), None, "the ctime only");
     }
 
     /// Wait until a change gives a file another ctime than the ctime of
@@ -2965,29 +2977,31 @@ mod tests {
     /// the same, but the hash of the bytes is not. No sleep.
     #[test]
     fn a_trace_rewritten_with_the_same_stat_is_seen() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
         backdate(&lib);
         let trace = lib.join("A.trace");
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         assert_eq!(kinds(&bytes), b"hfdaa");
-        assert_eq!(check_now(&bytes).unwrap(), bytes, "the same bytes");
+        assert_eq!(check_at(&bytes, now).unwrap(), bytes, "the same bytes");
         let modified = fs::metadata(&trace).unwrap().modified().unwrap();
         fs::write(&trace, "y").unwrap();
         set_mtime(&trace, modified);
-        assert_eq!(check_now(&bytes), None);
+        assert_eq!(check_at(&bytes, now), None);
     }
 
     #[test]
     fn a_racy_trace_becomes_a_file_when_it_is_old() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, files) = build(&root);
         backdate(&lib);
         let trace = lib.join("A.trace");
         let builds = [root.join(".lake/build")];
-        let later = SystemTime::now() + RACY + Duration::from_secs(1);
+        let later = now + Duration::from_secs(3600);
         // A trace that is old at the record is a plain file.
         let entries = entries(&files, &builds, None, later).unwrap();
         let old = Record::to_bytes(b"k", b"{}\n", &entries).unwrap();
@@ -2995,7 +3009,7 @@ mod tests {
 
         // A racy trace with the same bytes becomes a plain file when it is
         // old, and then zan does not read it again.
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         assert_eq!(kinds(&bytes), b"hfdaa");
         let settled = check_at(&bytes, later).unwrap();
         assert_eq!(kinds(&settled), b"ffdaa");
@@ -3012,6 +3026,7 @@ mod tests {
 
     #[test]
     fn many_stats_see_each_change() {
+        let now = SystemTime::now();
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let (lib, mut files) = build(&root);
@@ -3023,21 +3038,21 @@ mod tests {
         }
         files.extend(sources.iter().cloned());
         backdate(&lib);
-        let bytes = record_of(&root, &files);
+        let bytes = record_of(&root, &files, now);
         assert!(Record::parse(&bytes).unwrap().unit_count() >= PARALLEL_FROM);
-        assert_eq!(check_now(&bytes).unwrap(), bytes);
+        assert_eq!(check_at(&bytes, now).unwrap(), bytes);
         fs::write(lib.join("B.olean"), "b").unwrap();
         backdate(&lib);
-        let refreshed = check_now(&bytes).unwrap();
+        let refreshed = check_at(&bytes, now).unwrap();
         assert_ne!(refreshed, bytes);
-        assert_eq!(check_now(&refreshed).unwrap(), refreshed);
+        assert_eq!(check_at(&refreshed, now).unwrap(), refreshed);
         for file in [&sources[PARALLEL_FROM], &sources[0], &lib.join("A.olean")] {
             backdate(&lib);
-            let bytes = record_of(&root, &files);
-            assert_eq!(check_now(&bytes).unwrap(), bytes);
+            let bytes = record_of(&root, &files, now);
+            assert_eq!(check_at(&bytes, now).unwrap(), bytes);
             let old = fs::read(file).unwrap();
             fs::remove_file(file).unwrap();
-            assert_eq!(check_now(&bytes), None, "{}", file.display());
+            assert_eq!(check_at(&bytes, now), None, "{}", file.display());
             fs::write(file, old).unwrap();
         }
     }
