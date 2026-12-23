@@ -529,6 +529,9 @@ impl Probe {
         } else {
             cmd.env("LEAN_PATH", lean_path(&req.lean_path)?);
         }
+        if let Some(path) = toolchain.path_env() {
+            cmd.env("PATH", path);
+        }
 
         let slow = &mut || progress(Step::Slow { file: &config_file });
         let finished = run::run(cmd, self.limits, slow)
