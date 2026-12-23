@@ -42,6 +42,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - After a kill of zan, its git can run on for a moment. The next `zan update`, `zan upgrade` or `zan sync` now waits until that git ends, and no longer stops with "Directory not empty" (Z0901). If zan cannot remove an old temporary copy of a package, it gives a warning (Z0513) and goes on.
 - On Windows, zan checks out a package that has files with a path over 260 characters. Before, git stopped with "Filename too long". Lean and Lake still fail on such a path, so keep your projects in a short directory.
 - On Windows, `zan doctor` no longer tells you to turn on `LongPathsEnabled`, because the setting does not help Lean or Lake. It now gives a warning if the build files of your project can have paths over 260 characters. The hint gives the longest project path that works.
+- `zan doctor --network` now checks the hosts that the other commands ask with the same `--mirror`, `ZAN_MIRROR` and `--offline` settings, and each line names the mirror. It does not check an ssh or a file mirror, and says "not checked". With a mirror of github.com, the release check gives a note in place of a problem, because `zan self update` cannot use that mirror (Z0309). Doctor no longer asks `release.lean-lang.org`, because no command of zan asks it.
 
 ## 0.0.9 - 2026-12-23
 
