@@ -600,6 +600,13 @@ pub struct BuildArgs {
 pub struct TargetsArgs {
     /// The targets.
     pub targets: Vec<String>,
+
+    /// Do not use the trace index in `.lake/zan-trace-index`. Compute the
+    /// trace of each module from its files.
+    ///
+    /// The index is used only when `ZAN_TRACE_INDEX=1`.
+    #[arg(long)]
+    pub no_index: bool,
 }
 
 /// Arguments of `zan why-rebuild`.

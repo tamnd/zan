@@ -15,11 +15,15 @@ exclude = ["tests/**"]
 serde_json.workspace = true
 sha2.workspace = true
 zan-errors.workspace = true
+zan-fs.workspace = true
 zan-hash.workspace = true
 zan-imports.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true

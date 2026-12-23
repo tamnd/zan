@@ -59,7 +59,6 @@
 //! `.ir.sig` and `.ir` files. zan assumes a toolchain without the LLVM
 //! back end, so there are no `.bc` files.
 
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +71,7 @@ use crate::epoch::Epoch;
 use crate::file::{TraceFile, parse_hash, read_hash_file};
 use crate::import::ModuleArtifacts;
 use crate::module::Unknown;
+use crate::probe;
 use crate::workspace::{Package, module_path};
 
 /// What `lake build` does with a module.
@@ -235,7 +235,7 @@ pub(crate) fn fetch(
     let why = if hash_ok {
         match missing(m) {
             None => return up_to_date(m, saved),
-            Some(_) if m.ltar().exists() => {
+            Some(_) if probe::exists(&m.ltar()) => {
                 let archive = Restore::Archive(m.ltar(), Shown::Replayed);
                 return Ok(Fetched::of(Action::Restores(archive)));
             }
@@ -310,14 +310,14 @@ impl Item<'_> {
 
 /// The first artifact of `Module.checkArtifactsExist` that is not there.
 fn missing(m: &Item<'_>) -> Option<PathBuf> {
-    m.required().into_iter().find(|f| !f.exists())
+    m.required().into_iter().find(|f| !probe::exists(f))
 }
 
 /// Why the module is not up to date whatever its input hash is: an
 /// artifact is missing and there is no `.ltar` archive to unpack.
 pub(crate) fn stale(m: &Item<'_>) -> Option<String> {
     let file = missing(m)?;
-    (!m.ltar().exists()).then(|| format!("{} is missing", file.display()))
+    (!probe::exists(&m.ltar())).then(|| format!("{} is missing", file.display()))
 }
 
 /// An up-to-date module: the hashes come from `fetchFileHash`, or from
@@ -375,7 +375,7 @@ fn up_to_date(m: &Item<'_>, saved: &Saved) -> Result<Fetched, Unknown> {
 fn file_hash(file: &Path, trust: bool) -> Result<(Hash, bool), Unknown> {
     if trust {
         // `Hash.load?` gives `none` on any error.
-        if let Some(hash) = fs::read(hash_file(file))
+        if let Some(hash) = probe::read(&hash_file(file))
             .ok()
             .and_then(|b| read_hash_file(&b))
         {
@@ -383,7 +383,7 @@ fn file_hash(file: &Path, trust: bool) -> Result<(Hash, bool), Unknown> {
         }
     }
     let bytes =
-        fs::read(file).map_err(|e| Unknown::Artifact(format!("{}: {e}", file.display())))?;
+        probe::read(file).map_err(|e| Unknown::Artifact(format!("{}: {e}", file.display())))?;
     Ok((Hash::of_bytes(&bytes), false))
 }
 
@@ -467,7 +467,7 @@ fn lookup(
         .join("outputs")
         .join(m.pkg.name.to_string_unescaped())
         .join(format!("{input_hash}.json"));
-    let bytes = match fs::read(&file) {
+    let bytes = match probe::read(&file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Unknown::Artifact(format!("{}: {e}", file.display()))),
@@ -558,8 +558,8 @@ fn resolve(cache: &Path, descr: &(Hash, String), service: bool) -> Result<PathBu
         format!("{hash}.{ext}")
     };
     let path = cache.join("artifacts").join(name);
-    match fs::metadata(&path) {
-        Ok(_) => Ok(path),
+    match probe::look(&path) {
+        Ok(()) => Ok(path),
         Err(e) if e.kind() == ErrorKind::NotFound && service => Err(Miss::Unknown(
             Unknown::CacheService(path.display().to_string()),
         )),
@@ -668,6 +668,7 @@ fn optional(obj: &Map<String, Value>, key: &str) -> Result<Option<(Hash, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_descr_is_a_hash_and_the_rest_after_the_first_dot() {

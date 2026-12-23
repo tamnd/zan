@@ -159,9 +159,14 @@ fn read_ahead(count: usize, job: &(impl Fn(usize) -> Files + Sync), progress: &P
 /// threads, this one included. With few paths, or if the system cannot
 /// make a thread, this thread does them all.
 pub(crate) fn map<T: Send>(paths: &[PathBuf], f: impl Fn(&Path) -> T + Sync) -> Vec<T> {
+    map_each(paths, |path| f(path))
+}
+
+/// `f` of each item, in the order of the items, as [`map`] does it.
+pub(crate) fn map_each<I: Sync, T: Send>(paths: &[I], f: impl Fn(&I) -> T + Sync) -> Vec<T> {
     let threads = THREADS.min(paths.len().div_ceil(MIN_PER_THREAD));
     if threads <= 1 {
-        return paths.iter().map(|path| f(path)).collect();
+        return paths.iter().map(&f).collect();
     }
     let next = AtomicUsize::new(0);
     let work = || {

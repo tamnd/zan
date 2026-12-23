@@ -49,7 +49,6 @@
 //! is not UTF-8, if a file cannot be read, or if zan-trace did not test
 //! the Lake version.
 
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -58,6 +57,7 @@ use zan_hash::{Hash, bool_hash};
 
 use crate::epoch::Epoch;
 use crate::file::{TraceFile, read_hash_file};
+use crate::probe;
 
 /// The ProofWidgets lakefiles whose `widgetJsAll` job zan computes: the
 /// SHA-256 of the text with LF line ends, and the ProofWidgets4 commits
@@ -204,7 +204,7 @@ fn package_lock(widget: &Path) -> Result<Hash, String> {
     let dep_hash = Hash::NIL
         .mix(text_hash(&widget.join("package.json"))?)
         .mix(Hash::NIL);
-    if saved_dep_hash(&trace)? != Some(dep_hash) || !file.exists() {
+    if saved_dep_hash(&trace)? != Some(dep_hash) || !probe::exists(&file) {
         return Err(format!(
             "{} does not match {}, so Lake runs `npm install`",
             trace.display(),
@@ -214,7 +214,10 @@ fn package_lock(widget: &Path) -> Result<Hash, String> {
     let mut hash_file = file.as_os_str().to_owned();
     hash_file.push(".hash");
     // `Hash.load?` gives `none` on any error.
-    if let Some(hash) = fs::read(&hash_file).ok().and_then(|b| read_hash_file(&b)) {
+    if let Some(hash) = probe::read(Path::new(&hash_file))
+        .ok()
+        .and_then(|b| read_hash_file(&b))
+    {
         return Ok(hash);
     }
     text_hash(&file)
@@ -223,7 +226,7 @@ fn package_lock(widget: &Path) -> Result<Hash, String> {
 /// The `depHash` of a trace file, or `None` if it is not there or Lake
 /// cannot parse it: Lake then runs the build.
 fn saved_dep_hash(path: &Path) -> Result<Option<Hash>, String> {
-    match fs::read(path) {
+    match probe::read(path) {
         Ok(bytes) => Ok(TraceFile::parse(&bytes).ok().map(|f| f.dep_hash)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
@@ -232,7 +235,7 @@ fn saved_dep_hash(path: &Path) -> Result<Option<Hash>, String> {
 
 /// `computeTextFileHash`: the file must be UTF-8.
 fn text_hash(path: &Path) -> Result<Hash, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = probe::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if std::str::from_utf8(&bytes).is_err() {
         return Err(format!("{} is not UTF-8", path.display()));
     }
@@ -243,10 +246,10 @@ fn text_hash(path: &Path) -> Result<Hash, String> {
 /// text, as Lake sorts them.
 fn sources(dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
     let err = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    for entry in fs::read_dir(dir).map_err(|e| err(dir, e))? {
+    for entry in probe::read_dir(dir).map_err(|e| err(dir, e))? {
         let entry = entry.map_err(|e| err(dir, e))?;
         let path = entry.path();
-        let kind = entry.file_type().map_err(|e| err(&path, e))?;
+        let kind = probe::file_type(&entry).map_err(|e| err(&path, e))?;
         if kind.is_symlink() {
             return Err(format!("{} is a symbolic link", path.display()));
         }
@@ -277,6 +280,7 @@ fn extension(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     /// The hashes come from an independent script (Python), not from
     /// zan.
