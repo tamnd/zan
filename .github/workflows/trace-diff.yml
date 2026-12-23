@@ -28,6 +28,11 @@ name: trace_diff
 # with no npm, and checks that Lake replays the job of widgetJsAll and that
 # zan computes the same traces.
 #
+# The `tag` job checks each tested tag of zan-trace that a Mathlib release
+# uses, other than v4.36.0 of the `cache` job: after `zan cache get`, the
+# traces of all of Mathlib, `zan plan`, `zan why-rebuild` and the build gate
+# of `zan build`.
+#
 # Each week, the `newest` job plans all of Mathlib at its newest tag, after
 # `zan cache get`. It fails if the plan is not exact, for example for a
 # ProofWidgets lakefile that zan does not know yet, and prints its digest.
@@ -688,10 +693,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # zan computes the job of widgetJsAll for v4.36.0, v4.37.0 and
-        # v4.38.0-rc2. zan-trace has no epoch for v4.35.0, so there the job
-        # checks only that Lake replays widgetJsAll.
-        lean: [v4.35.0, v4.36.0, v4.37.0, v4.38.0-rc2]
+        # zan computes the job of widgetJsAll for v4.36.0, v4.37.0, v4.37.1
+        # and v4.38.0-rc2. zan-trace has no epoch for v4.35.0, so there the
+        # job checks only that Lake replays widgetJsAll.
+        lean: [v4.35.0, v4.36.0, v4.37.0, v4.37.1, v4.38.0-rc2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -761,6 +766,121 @@ jobs:
           [ "$(jq '.counts.differs + .counts.mismatch + .counts.recorded_differs' "$out")" = 0 ] \
             || { echo "::error::some traces differ or have a mismatch"; status=1; }
           exit "$status"
+
+  tag:
+    name: Mathlib ${{ matrix.tag }} from the cache
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v4.37.1]
+    env:
+      TAG: ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Build zan and zan-dev
+        run: |
+          cargo build --release --locked -p zan -p zan-dev
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cp target/release/zan target/release/zan-dev "$bin/"
+          for proxy in lean lake; do ln -s zan "$bin/$proxy"; done
+          rm -rf target
+          echo "LAKE_CACHE_DIR=$RUNNER_TEMP/lake-cache" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Make a project that imports Mathlib.Order.Basic, and get the cache
+        run: |
+          cd "$RUNNER_TEMP"
+          zan new tagproj --mathlib="$TAG" --no-artifacts
+          printf 'import Mathlib.Order.Basic\n\ndef hello := "world"\n' > tagproj/Tagproj/Basic.lean
+          cd tagproj
+          grep -qx "leanprover/lean4:$TAG" lean-toolchain || { echo "::error::the toolchain is not $TAG: $(cat lean-toolchain)"; exit 1; }
+          zan cache get
+          root=$(zan toolchain which lean)
+          echo "TOOLCHAIN=${root%/bin/lean}" >> "$GITHUB_ENV"
+      - name: Check the traces, the plan, why-rebuild and the gate
+        working-directory: ${{ runner.temp }}/tagproj
+        run: |
+          out="$RUNNER_TEMP/tag"
+          mkdir -p "$out"
+          status=0
+          fail() { echo "::error::$TAG: $1"; status=1; }
+          # result FILE ARGS...: the data of the result event of `zan --json ARGS...`.
+          result() {
+            local file=$1
+            shift
+            zan --json "$@" | jq -c 'select(.type == "result") | .data' > "$out/$file.json" \
+              || fail "zan $* failed"
+          }
+
+          # The traces of all modules of the workspace. Those of the cache
+          # have only the depHash, and each must be the same.
+          zan-dev trace-diff . --toolchain "$TOOLCHAIN" --tools "$RUNNER_TEMP/probe-tools" \
+            > "$out/trace-diff.txt" || true
+          zan-dev trace-diff . --toolchain "$TOOLCHAIN" --tools "$RUNNER_TEMP/probe-tools" \
+            --json > "$out/trace-diff.json" || true
+          head -20 "$out/trace-diff.txt"
+          jq -c '.counts' "$out/trace-diff.json"
+          jq -e --arg t "$TAG" '.tag == $t' "$out/trace-diff.json" > /dev/null || fail "trace-diff: the tag is not $TAG"
+          jq -e '.counts | .differs == 0 and .mismatch == 0 and .recorded_differs == 0 and .unknown == 0' \
+            "$out/trace-diff.json" > /dev/null || fail "trace-diff: some traces differ or are unknown"
+          jq -e '.counts.same_dep_hash > 5000' "$out/trace-diff.json" > /dev/null \
+            || fail "trace-diff: fewer than 5000 modules have the depHash of the cache"
+
+          # All of Mathlib is up to date, and the plan agrees with Lake.
+          result plan-mathlib plan Mathlib
+          jq -c '{counts, why_not_exact}' "$out/plan-mathlib.json"
+          jq -e '.exact and (.builds | length) == 0 and .counts.up_to_date > 5000' "$out/plan-mathlib.json" > /dev/null \
+            || fail "plan: the plan of Mathlib is not exact with all modules up to date"
+          if ! lake build -v Mathlib > "$out/plan-mathlib.log" 2>&1; then
+            tail -40 "$out/plan-mathlib.log"
+            fail "lake build Mathlib failed"
+          fi
+          zan-dev plan-check "$out/plan-mathlib.json" "$out/plan-mathlib.log" \
+            || fail "plan: the plan of Mathlib does not match the build"
+
+          # The gate lets Lake build the root of the project.
+          zan build Tagproj.Basic > /dev/null 2> "$out/root.err" \
+            || fail "root: zan build failed: $(tail -20 "$out/root.err")"
+          ! grep -qF Z0201 "$out/root.err" || fail "root: the gate stopped"
+          result built why-rebuild Tagproj.Basic
+          jq -e '.verdict == "up-to-date"' "$out/built.json" > /dev/null \
+            || fail "why-rebuild: Tagproj.Basic is not up to date: $(cat "$out/built.json")"
+
+          # An edited dependency: why-rebuild names it, and the gate stops.
+          src=.lake/packages/mathlib/Mathlib/Order/Notation.lean
+          cp "$src" "$out/Notation.lean"
+          printf '\n-- zan\n' >> "$src"
+          result edit why-rebuild Mathlib.Order.Notation
+          jq -e '.cause.kind == "dep-hash"' "$out/edit.json" > /dev/null \
+            || fail "why-rebuild: the cause is not the depHash: $(cat "$out/edit.json")"
+          got=0
+          zan build Tagproj.Basic > /dev/null 2> "$out/edit.err" || got=$?
+          [ "$got" = 1 ] || fail "gate: zan build exited with $got, not 1: $(tail -20 "$out/edit.err")"
+          grep -qF "Mathlib.Order.Notation compiles because" "$out/edit.err" \
+            || fail "gate: the error does not name Mathlib.Order.Notation: $(cat "$out/edit.err")"
+          cp "$out/Notation.lean" "$src"
+          zan build Tagproj.Basic > /dev/null 2> "$out/back.err" \
+            || fail "back: zan build failed: $(tail -20 "$out/back.err")"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trace-diff-tag-${{ matrix.tag }}
+          path: ${{ runner.temp }}/tag
+          if-no-files-found: warn
+          retention-days: 14
 
   newest:
     name: Mathlib at its newest tag

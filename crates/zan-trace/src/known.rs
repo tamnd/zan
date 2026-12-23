@@ -16,7 +16,7 @@
 //! `Build/InputFile.lean`, and `inputDir`, `inputTextFile`,
 //! `buildFileAfterDep`, `buildArtifactUnlessUpToDate`, `fetchFileHash`
 //! and `buildUnlessUpToDate` in `Build/Common.lean`. They are the same in
-//! v4.36.0, v4.37.0 and v4.38.0-rc2.
+//! v4.36.0, v4.37.0, v4.37.1 and v4.38.0-rc2.
 //!
 //! 1. `widgetJsSrcs`: each file under `widget/src` whose extension is
 //!    `ts`, `tsx`, `js` or `jsx`, in the order of the full path. The trace
@@ -157,7 +157,8 @@ impl KnownDep {
         let KnownDep::WidgetJsAll(dir) = self;
         if !epoch.is_some_and(|e| WIDGET_EPOCHS.contains(&e)) {
             return Err(
-                "zan follows its job only for Lake v4.36.0, v4.37.0 and v4.38.0-rc2".to_owned(),
+                "zan follows its job only for Lake v4.36.0, v4.37.0, v4.37.1 and v4.38.0-rc2"
+                    .to_owned(),
             );
         }
         if cache_write {

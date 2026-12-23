@@ -39,7 +39,9 @@ The fixtures came from the GitHub workflow below, on the temporary branch
    epochs in `src/epoch.rs` only if its traces fit an epoch.
 
 The fixtures of v4.32.0, v4.36.0 and v4.38.0-rc2 come from run
-51226134623, and those of v4.37.0 from run 51229267036.
+51226134623, those of v4.37.0 from run 51229267036, and those of v4.37.1
+from run 51321911472. That run also built v4.37.0 again, and its traces
+had the same bytes as the fixtures here.
 
 ### `.github/workflows/tracefix.yml`
 
