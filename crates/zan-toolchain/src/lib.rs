@@ -60,7 +60,7 @@ pub use gc::{
 pub use install::{Event, Installed, Outcome, install};
 pub use link::{ElanLink, elan_links, links_to, not_found};
 pub use list::{InstalledToolchain, Source, installed};
-pub use pin::{Pinned, pin, project_root};
+pub use pin::{Pinned, check_pin, pin, project_root};
 pub use receipt::{RECEIPT, Receipt};
 pub use repair::{Repaired, hard_linked, repair_links};
 pub use resolve::{Target, canonical, parse, parse_in, resolve, resolve_channel};

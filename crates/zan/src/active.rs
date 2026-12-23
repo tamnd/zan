@@ -12,6 +12,7 @@ use zan_toolchain::{Owner, Reason, Receipt, Request, Resolution, Settings, Sourc
 use zan_version::{Channel, Remote, ToolchainName};
 
 use crate::Output;
+use crate::pinned::Hold;
 use crate::toolchain::{Context, Installer, source_name};
 
 /// The active toolchain after channels are resolved.
@@ -403,6 +404,18 @@ pub(crate) fn pin(args: &PinArgs<'_>, global: &GlobalArgs, out: &Output) -> Resu
     let root = zan_toolchain::project_root(&cx.cwd).map_err(|e| e.to_diagnostic())?;
     let given = args.toolchain.unwrap_or_default();
     let write = release(given, args.channel, &cx)?;
+    if let Some(hold) = Hold::of(global) {
+        let pinned = zan_toolchain::check_pin(&root, &write.text).map_err(|e| e.to_diagnostic())?;
+        if pinned.changed {
+            return Err(hold
+                .diagnostic(&format!(
+                    "`zan toolchain pin` writes {} in {}",
+                    write.text,
+                    pinned.path.display()
+                ))
+                .hint(hold.run_without("`zan toolchain pin`")));
+        }
+    }
     install_if_missing(&write.resolved, &cx, global, out)?;
     let pinned = zan_toolchain::pin(&root, &write.text).map_err(|e| e.to_diagnostic())?;
     crate::proxy::note_project(&cx, &root, &write.resolved.to_string());

@@ -35,6 +35,20 @@ pub fn project_root(start: &Path) -> Result<PathBuf, Error> {
 /// An existing file keeps its line ending: `\n`, `\r\n` or none. A new file
 /// gets `\n`. elan and Lake accept all three.
 pub fn pin(root: &Path, name: &str) -> Result<Pinned, Error> {
+    let (pinned, text) = plan(root, name)?;
+    if pinned.changed {
+        zan_fs::write_atomic(&pinned.path, text.as_bytes())?;
+    }
+    Ok(pinned)
+}
+
+/// Tell what [`pin`] would do, and write nothing.
+pub fn check_pin(root: &Path, name: &str) -> Result<Pinned, Error> {
+    plan(root, name).map(|(pinned, _)| pinned)
+}
+
+/// The result of [`pin`] and the new content of the file.
+fn plan(root: &Path, name: &str) -> Result<(Pinned, String), Error> {
     let path = root.join("lean-toolchain");
     let old = match fs::read(&path) {
         Ok(bytes) => Some(bytes),
@@ -49,9 +63,6 @@ pub fn pin(root: &Path, name: &str) -> Result<Pinned, Error> {
     };
     let text = format!("{name}{ending}");
     let changed = old.as_deref() != Some(text.as_bytes());
-    if changed {
-        zan_fs::write_atomic(&path, text.as_bytes())?;
-    }
     let old = old.map(|bytes| {
         String::from_utf8_lossy(&bytes)
             .lines()
@@ -60,7 +71,7 @@ pub fn pin(root: &Path, name: &str) -> Result<Pinned, Error> {
             .trim()
             .to_owned()
     });
-    Ok(Pinned { path, old, changed })
+    Ok((Pinned { path, old, changed }, text))
 }
 
 #[cfg(test)]
@@ -91,7 +102,10 @@ mod tests {
             ("v4.0.0\n\n# a comment\n", "leanprover/lean4:v4.2.0\n"),
         ] {
             fs::write(&file, before).unwrap();
+            let check = check_pin(root, "leanprover/lean4:v4.2.0").unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), before);
             let pinned = pin(root, "leanprover/lean4:v4.2.0").unwrap();
+            assert_eq!(pinned, check);
             assert_eq!(pinned.old.as_deref(), Some("v4.0.0"));
             assert_eq!(fs::read_to_string(&file).unwrap(), after);
         }

@@ -27,6 +27,7 @@ use zan_toolchain::{Request as ActiveRequest, Settings};
 use zan_version::{LeanRelease, ToolchainName};
 
 use crate::cache_get::Install;
+use crate::pinned::Hold;
 use crate::toolchain::{Context, Installer};
 use crate::update::{self, Ended};
 use crate::{Output, proxy};
@@ -135,6 +136,12 @@ fn create(
     // `lake update` after it.
     let delegated = rev.is_none() && needs_lake(&chosen.name);
     let mathlib_next = template.is_math() && !global.offline && !delegated;
+    let writes = Writes {
+        toolchain: &chosen.name.to_string(),
+        mathlib: template.is_math() && (delegated || !global.offline),
+        moves: delegated || rev.is_some_and(|rev| !is_release_tag(rev)),
+    };
+    keeps_files(&dir, &writes, request, global)?;
     let install_later = install(&cx, &mut chosen, mathlib_next, global, out)?;
     let toolchain = chosen.name.to_string();
     fs::create_dir_all(&dir).map_err(io_error("create directory", &dir))?;
@@ -389,6 +396,54 @@ fn no_build_files(dir: &Path) -> String {
         "Run `zan cache get` in {} before `lake build`. Without the build files of Mathlib, Lake builds Mathlib from source, and that takes hours",
         dir.display()
     )
+}
+
+/// What `zan new` or `zan init` writes in `lake-manifest.json` and
+/// `lean-toolchain`.
+struct Writes<'a> {
+    /// The toolchain of the new project.
+    toolchain: &'a str,
+    /// zan or Lake gets Mathlib, and then writes the manifest.
+    mathlib: bool,
+    /// With Mathlib, `lean-toolchain` can take the toolchain of Mathlib.
+    moves: bool,
+}
+
+/// With `--locked` or `--frozen`, refuse a directory that has one of the
+/// two files, if zan would change it. A new file in it is not a change of
+/// a project, because the directory has no lakefile.
+fn keeps_files(
+    dir: &Path,
+    writes: &Writes<'_>,
+    request: &Request<'_>,
+    global: &GlobalArgs,
+) -> Result<(), Diagnostic> {
+    let Some(hold) = Hold::of(global) else {
+        return Ok(());
+    };
+    let command = if request.new {
+        "`zan new`"
+    } else {
+        "`zan init`"
+    };
+    let manifest = dir.join(zan_manifest::DEFAULT_MANIFEST_FILE);
+    let toolchain = dir.join("lean-toolchain");
+    let change = if writes.mathlib && manifest.exists() {
+        format!("{command} changes {}", manifest.display())
+    } else if !toolchain.exists() {
+        return Ok(());
+    } else if writes.mathlib && writes.moves {
+        format!("{command} can change {}", toolchain.display())
+    } else if fs::read(&toolchain).ok() != Some(format!("{}\n", writes.toolchain).into_bytes()) {
+        format!(
+            "{command} writes {} in {}",
+            writes.toolchain,
+            toolchain.display()
+        )
+    } else {
+        return Ok(());
+    };
+    Err(hold.diagnostic(&change).hint(hold.run_without(command)))
 }
 
 /// Refuse a directory that has a lakefile, as Lake does.

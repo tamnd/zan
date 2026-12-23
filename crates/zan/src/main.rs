@@ -24,6 +24,7 @@ mod maintain;
 mod mirror;
 mod net;
 mod outdated;
+mod pinned;
 mod plan;
 mod project;
 mod proxy;
