@@ -53,7 +53,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### For zan developers
 
-- The new crate `zan-trace` reads and writes Lake's `.trace` and `.hash` files with the same bytes as Lake v4.36.0. No command uses it yet.
+- The new crate `zan-trace` reads and writes Lake's `.trace` and `.hash` files with the same bytes as Lake v4.36.0.
 - `zan_store::store_usage` measures the store, and `StoreUsage::measure` then measures a list of directories against it. For each directory it gives the bytes that only the directory uses and the bytes of files that it shares with the store.
 - The test `an_old_git_is_a_clear_error` of `zan-git` no longer fails now and then with "Text file busy" on Linux. A child that another test thread started at the same moment could hold the write handle of the fake `git` script. Now a separate shell writes the script.
 - `cargo doc` with `-D warnings` no longer fails on links to private functions in the docs of `zan-self` and `zan-store`.
@@ -61,6 +61,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan_git::Peek` reads small files at a few commits of a remote with `--depth=1`, so it fetches no history. `zan_resolver::select::newest` gives the newest revision of a package in zan's order.
 - `Repo::local_tag` in `zan-git` reads a tag of a store repository with no network, in the form that `Repo::ls_remote` gives.
 - `Repo::make_pack` in `zan-git` fetches the trees and files of a revision and makes its pack in the store, with no checkout. A later `Repo::checkout` of the revision then uses no network. `Git::unattended` gives a git that asks for no password and that zan kills when a flag is set.
+- The check of the Mathlib cache in `zan-cache-mathlib` reads the artifact names and `.hash` files of a trace with `zan_trace::output_artifacts` and `zan_trace::read_hash_file`. It has no parser of its own now. The behaviour does not change.
 
 ## 0.0.8 - 2026-12-23
 

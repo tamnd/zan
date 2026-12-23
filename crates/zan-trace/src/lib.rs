@@ -41,6 +41,6 @@ pub mod json;
 
 pub use error::Error;
 pub use file::{
-    Artifact, Form, Input, InputValue, SCHEMA_VERSION, TraceFile, parse_hash, read_hash_file,
-    write_hash_file,
+    Artifact, Form, Input, InputValue, SCHEMA_VERSION, TraceFile, output_artifacts, parse_hash,
+    read_hash_file, write_hash_file,
 };
