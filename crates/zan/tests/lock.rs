@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -456,23 +457,94 @@ fn a_sub_dir_that_zan_cannot_compare_does_not_hide_a_new_revision() {
     );
 }
 
+/// The root lakefile with `mathlib` from the Reservoir scope `scope`, and
+/// the line `version`.
+fn reservoir_root(scope: &str, version: &str) -> String {
+    format!("name = \"app\"\n\n[[require]]\nname = \"mathlib\"\nscope = \"{scope}\"\n{version}\n")
+}
+
 #[test]
-fn a_reservoir_require_is_named_when_zan_did_not_check_it() {
+fn a_new_revision_of_a_reservoir_require_is_drift() {
     let ws = Ws::new();
     ws.write(
         "lakefile.toml",
-        "name = \"app\"\n\n[[require]]\nname = \"mathlib\"\nscope = \"leanprover-community\"\nrev = \"v2\"\n",
+        &reservoir_root("leanprover-community", "rev = \"v1\""),
     );
     let (code, text) = ws.check(&[]);
     assert_eq!(code, 0, "{text}");
+    ws.write(
+        "lakefile.toml",
+        &reservoir_root("leanprover-community", "rev = \"v2\""),
+    );
+    let (code, text) = ws.check(&[]);
+    assert_eq!(code, 1, "{text}");
     assert!(
-        text.contains("mathlib: it asks Reservoir for the revision v2, and the manifest has v1"),
+        text.contains(
+            "error[Z0308]: lake-manifest.json pins mathlib at 1111111 from v1, but lakefile.toml asks for v2"
+        ),
         "{text}"
     );
     assert!(
-        text.contains("lake-manifest.json matches lakefile.toml in each part that zan checked"),
+        text.contains("Run `zan lock` to move mathlib to v2"),
         "{text}"
     );
+}
+
+#[test]
+fn a_new_scope_of_a_reservoir_require_is_drift() {
+    let ws = Ws::new();
+    let manifest = good_manifest().replacen("\"scope\": \"\"", "\"scope\": \"old\"", 1);
+    ws.write("lake-manifest.json", &manifest);
+    ws.write("lakefile.toml", &reservoir_root("old", "rev = \"v1\""));
+    let (code, text) = ws.check(&[]);
+    assert_eq!(code, 0, "{text}");
+    ws.write("lakefile.toml", &reservoir_root("new", "rev = \"v1\""));
+    let (code, text) = ws.check(&[]);
+    assert_eq!(code, 1, "{text}");
+    assert!(
+        text.contains(
+            "lake-manifest.json has mathlib from the Reservoir scope old, but lakefile.toml gives new"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_reservoir_require_is_named_when_zan_did_not_check_it() {
+    let ws = Ws::new();
+    let no_input_rev = good_manifest().replacen("\"inputRev\": \"v1\"", "\"inputRev\": null", 1);
+    let directory = manifest(&[path_entry("mathlib", "libs/mathlib")]);
+    ws.write("libs/mathlib/lakefile.toml", "name = \"mathlib\"\n");
+    for (version, manifest, note) in [
+        (
+            "rev = \"v2\"",
+            no_input_rev,
+            "mathlib: it asks Reservoir for the revision v2, and the manifest has no input revision",
+        ),
+        (
+            "version = \"^1.0\"",
+            good_manifest(),
+            "and zan needs the network to find its revision",
+        ),
+        (
+            "rev = \"v2\"",
+            directory,
+            "mathlib: it comes from Reservoir, but its entry is a directory",
+        ),
+    ] {
+        ws.write("lake-manifest.json", &manifest);
+        ws.write(
+            "lakefile.toml",
+            &reservoir_root("leanprover-community", version),
+        );
+        let (code, text) = ws.check(&[]);
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains(note), "{text}");
+        assert!(
+            text.contains("lake-manifest.json matches lakefile.toml in each part that zan checked"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -631,6 +703,8 @@ struct Repos {
     root: PathBuf,
     /// `LAKE_PKG_URL_MAP`.
     urls: BTreeMap<String, String>,
+    /// The Reservoir. Without it, no Reservoir answers.
+    reservoir: Option<String>,
 }
 
 impl Repos {
@@ -658,6 +732,7 @@ impl Repos {
             _tmp: tmp,
             root,
             urls: BTreeMap::new(),
+            reservoir: None,
         }
     }
 
@@ -732,7 +807,12 @@ impl Repos {
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ELAN_HOME", self.root.join("elan"))
-            .env("RESERVOIR_API_URL", "http://127.0.0.1:9/api/v1")
+            .env(
+                "RESERVOIR_API_URL",
+                self.reservoir
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:9/api/v1"),
+            )
             .env(
                 "LAKE_PKG_URL_MAP",
                 serde_json::to_string(&self.urls).unwrap(),
@@ -792,7 +872,9 @@ impl Repos {
     /// Add a commit to the branch `main` of the repository `name`.
     fn advance(&self, name: &str) {
         let dir = self.root.join("up").join(name);
-        fs::write(dir.join("NEWS"), "new\n").unwrap();
+        let mut news = fs::read_to_string(dir.join("NEWS")).unwrap_or_default();
+        news.push_str("new\n");
+        fs::write(dir.join("NEWS"), news).unwrap();
         self.git(&dir, &["add", "-A"]);
         self.git(&dir, &["commit", "-q", "-m", "new"]);
     }
@@ -962,6 +1044,107 @@ fn zan_lock_repairs_a_new_url_and_a_new_revision() {
     .unwrap();
     r.repair(&ws, "but lakefile.toml asks for v1");
     assert_eq!(pins(&ws)["a"]["inputRev"], "v1");
+    assert_eq!(pins(&ws)["b"], b_pin);
+}
+
+/// A Reservoir that knows each package, and gives the branch `main`. The
+/// test gives the real URL of a package in `LAKE_PKG_URL_MAP`.
+fn reservoir() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let request = lines.next().unwrap().unwrap();
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            let path = request.split(' ').nth(1).unwrap();
+            let full = path.strip_prefix("/api/v1/packages/").unwrap();
+            let (_, name) = full.split_once('/').unwrap();
+            let body = format!(
+                r#"{{"data": {{"name": "{name}", "fullName": "{full}", "sources": [{{"type": "git",
+                "host": "github", "repoUrl": "https://example.invalid/{full}",
+                "gitUrl": "https://example.invalid/{full}", "defaultBranch": "main"}}]}}}}"#
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+#[test]
+fn zan_lock_repairs_a_new_revision_and_a_new_scope_from_reservoir() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    r.repo("a", ".", "");
+    r.repo("b", ".", "");
+    for name in ["a", "b"] {
+        r.git(&r.root.join("up").join(name), &["tag", "v1"]);
+        r.advance(name);
+        r.git(&r.root.join("up").join(name), &["tag", "v2"]);
+    }
+    let requires = |scope: &str, a: &str| {
+        format!(
+            "name = \"app\"\n\n[[require]]\nname = \"a\"\nscope = \"{scope}\"\nrev = \"{a}\"\n\
+             \n[[require]]\nname = \"b\"\nscope = \"org\"\nrev = \"main\"\n"
+        )
+    };
+    let ws = r.workspace("");
+    let lakefile = ws.join("lakefile.toml");
+    fs::write(&lakefile, requires("org", "v1")).unwrap();
+    r.reservoir = Some(reservoir());
+    r.update(&ws);
+    let b_pin = pins(&ws)["b"].clone();
+    r.advance("b");
+
+    // Reservoir does not answer, and zan uses the URL of the manifest.
+    r.reservoir = None;
+    fs::write(&lakefile, requires("org", "v2")).unwrap();
+    let drift = "but lakefile.toml asks for v2";
+    let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+    for (args, code, message) in [
+        (["sync", "--locked"], "Z0308", "--locked does not allow"),
+        (["sync", "--offline"], "Z0101", "zan needs the network"),
+    ] {
+        let out = r.zan(&ws, &args);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
+        for part in [drift, code, message] {
+            assert!(text.contains(part), "{args:?}: {text}");
+        }
+        assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
+    }
+    r.repair(&ws, drift);
+    let a = pins(&ws)["a"].clone();
+    assert_eq!(a["inputRev"], "v2");
+    assert_eq!(a["rev"], r.git(&r.root.join("up/a"), &["rev-parse", "v2"]));
+    assert_eq!(a["scope"], "org");
+    assert_eq!(pins(&ws)["b"], b_pin);
+
+    // `zan sync` writes the same manifest, and checks out the pins.
+    let locked = fs::read(ws.join("lake-manifest.json")).unwrap();
+    fs::write(ws.join("lake-manifest.json"), &manifest).unwrap();
+    let out = r.zan(&ws, &["sync", "--no-toolchain"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), locked);
+    let clone = ws.join(".lake/packages/a");
+    assert_eq!(a["rev"], r.git(&clone, &["rev-parse", "HEAD"]));
+
+    // Another scope can be another repository, so zan asks Reservoir.
+    r.reservoir = Some(reservoir());
+    fs::write(&lakefile, requires("fork", "v2")).unwrap();
+    r.repair(
+        &ws,
+        "lake-manifest.json has a from the Reservoir scope org, but lakefile.toml gives fork",
+    );
+    assert_eq!(pins(&ws)["a"]["scope"], "fork");
     assert_eq!(pins(&ws)["b"], b_pin);
 }
 

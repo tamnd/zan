@@ -74,6 +74,10 @@ pub struct Input {
     /// `to_update`, also when `to_update` is empty. `zan lock` sets it,
     /// so that only the packages that differ from the lakefiles change.
     /// With a name in `to_update`, `lake update` keeps the same entries.
+    ///
+    /// The resolver then also takes the URL of a `require` from Reservoir
+    /// with a revision from the old entry with the same name and scope. So
+    /// `zan lock` can move such a package when Reservoir does not answer.
     pub keep_pins: bool,
     /// Update `lean-toolchain` from the dependencies. `--keep-toolchain`
     /// makes this false.
@@ -276,6 +280,9 @@ struct Resolver<'a> {
     pkgs_dir: String,
     /// The entries of the update (`UpdateT` state).
     locked: BTreeMap<Name, PackageEntry>,
+    /// The entries of the old manifest that are not in `locked`, with
+    /// [`Input::keep_pins`].
+    old: BTreeMap<Name, PackageEntry>,
     /// Where each entry of `locked` came from.
     origins: BTreeMap<Name, Origin>,
     /// The dependencies whose manifest has an entry for each package, with
@@ -311,6 +318,7 @@ impl<'a> Resolver<'a> {
             events,
             pkgs_dir: input.root.packages_dir.clone(),
             locked: BTreeMap::new(),
+            old: BTreeMap::new(),
             origins: BTreeMap::new(),
             pinned_by: BTreeMap::new(),
             packages: vec![root],
@@ -408,6 +416,8 @@ impl<'a> Resolver<'a> {
                             self.origins
                                 .insert(entry.name.clone(), Origin::Require(root));
                             self.locked.insert(entry.name.clone(), entry);
+                        } else if self.input.keep_pins {
+                            self.old.insert(entry.name.clone(), entry);
                         }
                     }
                 }
@@ -529,6 +539,9 @@ impl<'a> Resolver<'a> {
         dep: &Require,
         entry: impl FnOnce(zan_manifest::Source) -> PackageEntry,
     ) -> Result<Materialized, Error> {
+        if let Some(git) = self.old_source(dep) {
+            return self.materialize_git(git, entry);
+        }
         let full_name = dep.full_name();
         let (pkg, source) = reservoir_source(self.source, dep)?;
         let input_rev = match &dep.version {
@@ -566,6 +579,30 @@ impl<'a> Resolver<'a> {
             sub_dir: source.sub_dir,
         };
         self.materialize_git(git, entry)
+    }
+
+    /// The Git source of a `require` from Reservoir with a revision, from
+    /// the old entry with the same name and scope. `None` if there is no
+    /// such entry: then the source comes from Reservoir.
+    fn old_source(&self, dep: &Require) -> Option<GitDep> {
+        let InputVer::Git(rev) = &dep.version else {
+            return None;
+        };
+        let old = self.old.get(&dep.name)?;
+        if dep.scope.is_empty() || old.scope != dep.scope {
+            return None;
+        }
+        let zan_manifest::Source::Git { url, sub_dir, .. } = &old.source else {
+            return None;
+        };
+        let name = dep.pretty_name();
+        Some(GitDep {
+            dir: join(&self.pkgs_dir, &name),
+            name,
+            url: url.clone(),
+            input_rev: Some(rev.clone()),
+            sub_dir: sub_dir.clone(),
+        })
     }
 
     /// `materializeGit` of `Dependency.materialize`. The URL of

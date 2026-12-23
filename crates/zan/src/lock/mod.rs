@@ -7,6 +7,11 @@
 //! directory is the one of the workspace. A branch that moved upstream is
 //! not drift, because the manifest pins a commit.
 //!
+//! For a `require` from Reservoir, the check compares the scope and the
+//! revision. Lake does not check such a `require`, so a new revision in
+//! the lakefile has no effect there until `lake update`. zan says so. A
+//! version range needs the versions of Reservoir, so it is only a note.
+//!
 //! The URL that a `require` must have is the one of `LAKE_PKG_URL_MAP`, if
 //! the map has the package, because `lake update` writes that URL into the
 //! manifest. `.lake/package-overrides.json` has no part in the check, as in
@@ -97,6 +102,15 @@ pub(crate) enum Drift {
         old: Option<String>,
         /// The revision of the `require`.
         new: Option<String>,
+    },
+    /// The Reservoir scope of an entry is not the one of its `require`.
+    Scope {
+        /// The package.
+        name: Name,
+        /// The scope in the manifest.
+        old: String,
+        /// The scope of the `require`.
+        new: String,
     },
     /// The directory of a path `require` is not the one of its entry.
     Path {
@@ -220,6 +234,13 @@ impl Drift {
                 old,
                 new,
             } => rev_diagnostic(files, name, commit, old.as_deref(), new.as_deref()),
+            Drift::Scope { name, old, new } => error(format!(
+                "{manifest} has {} from the Reservoir scope {}, but {lakefile} gives {}",
+                shown(name),
+                clean(old),
+                clean(new)
+            ))
+            .hint(run("use the new scope")),
             Drift::Path { name, old, new } => error(format!(
                 "{manifest} gets {} from the directory {}, but {lakefile} gives {}",
                 shown(name),
@@ -503,14 +524,11 @@ struct Checked {
 /// `validateManifest` compares the source kind, the URL and the input
 /// revision. zan also compares the directory of a path `require` and the
 /// `subDir` of a Git `require`, because Lake builds from the place in the
-/// manifest. A `require` from Reservoir has no source, and Lake does not
-/// check it.
+/// manifest. Lake does not check a `require` from Reservoir, but zan does:
+/// see [`reservoir_drift`].
 fn require_drift(require: &Require, entry: &PackageEntry, want: &Want<'_>) -> Checked {
     let Some(source) = require.source.as_ref() else {
-        return Checked {
-            drift: Vec::new(),
-            unsure: reservoir_check(require, entry),
-        };
+        return reservoir_drift(require, entry);
     };
     let name = require.name.clone();
     let mut drift = Vec::new();
@@ -606,30 +624,58 @@ fn unsure_dir(old: &str, new: &str) -> String {
     )
 }
 
-/// Why zan cannot check a `require` from Reservoir with no network, or
-/// `None` if it matches. It is never drift, as Lake does not check such
-/// a `require`. A `require` with no version uses the default branch,
-/// which is not drift. A version range needs the versions of Reservoir.
-fn reservoir_check(require: &Require, entry: &PackageEntry) -> Option<String> {
-    let input_rev = match &entry.source {
-        Source::Git { input_rev, .. } => input_rev.as_deref(),
-        Source::Path { .. } => {
-            return Some("it comes from Reservoir, but its entry is a directory".to_owned());
-        }
+/// The differences between a root `require` from Reservoir and its entry,
+/// with no network. `lake update` writes the scope and the revision of the
+/// `require` into the entry, so another scope or revision there is drift.
+///
+/// A `require` with no version uses the default branch, which is not
+/// drift. zan cannot compare a version range, because it needs the
+/// versions of Reservoir. An entry with no scope or no input revision, or
+/// a directory, does not say what the `require` was.
+fn reservoir_drift(require: &Require, entry: &PackageEntry) -> Checked {
+    let Source::Git {
+        rev: commit,
+        input_rev,
+        ..
+    } = &entry.source
+    else {
+        return Checked {
+            drift: Vec::new(),
+            unsure: Some("it comes from Reservoir, but its entry is a directory".to_owned()),
+        };
     };
-    match &require.version {
-        InputVer::None | InputVer::Unsupported(_) => None,
-        InputVer::Git(rev) if input_rev == Some(rev.as_str()) => None,
-        InputVer::Git(rev) => Some(format!(
-            "it asks Reservoir for the revision {}, and the manifest has {}",
-            clean(rev),
-            input_rev.map_or_else(|| "no input revision".to_owned(), clean)
-        )),
-        InputVer::Ver(range) => Some(format!(
-            "it asks Reservoir for the version {}, and zan needs the network to find its revision",
-            clean(&range.to_string())
-        )),
+    let name = &require.name;
+    let mut checked = Checked::default();
+    if !entry.scope.is_empty() && !require.scope.is_empty() && entry.scope != require.scope {
+        checked.drift.push(Drift::Scope {
+            name: name.clone(),
+            old: entry.scope.clone(),
+            new: require.scope.clone(),
+        });
     }
+    match (&require.version, input_rev) {
+        (InputVer::None | InputVer::Unsupported(_), _) => {}
+        (InputVer::Git(rev), Some(old)) if rev == old => {}
+        (InputVer::Git(rev), Some(old)) => checked.drift.push(Drift::Rev {
+            name: name.clone(),
+            commit: commit.clone(),
+            old: Some(old.clone()),
+            new: Some(rev.clone()),
+        }),
+        (InputVer::Git(rev), None) => {
+            checked.unsure = Some(format!(
+                "it asks Reservoir for the revision {}, and the manifest has no input revision",
+                clean(rev)
+            ));
+        }
+        (InputVer::Ver(range), _) => {
+            checked.unsure = Some(format!(
+                "it asks Reservoir for the version {}, and zan needs the network to find its revision",
+                clean(&range.to_string())
+            ));
+        }
+    }
+    checked
 }
 
 /// The commit of the `HEAD` of the clone in `dir`, read from the files of
@@ -1328,27 +1374,47 @@ mod tests {
     }
 
     #[test]
-    fn a_reservoir_require_with_another_revision_is_not_checked() {
-        let m = manifest(vec![git_entry("a", A, "main", false)]);
+    fn a_reservoir_require_with_another_revision_or_scope_is_drift() {
+        let mut entry = git_entry("a", A, "main", false);
+        "org".clone_into(&mut entry.scope);
         let mut require = git_require("a", A, None);
         require.source = None;
+        "org".clone_into(&mut require.scope);
+        let check = |require: &Require, entry: &PackageEntry| {
+            let deps: &[(&str, &[&str])] = &[("a", &[])];
+            run(
+                std::slice::from_ref(require),
+                &manifest(vec![entry.clone()]),
+                &[],
+                deps,
+            )
+        };
         require.version = InputVer::Git("main".to_owned());
-        let report = run(&[require.clone()], &m, &[], &[("a", &[])]);
-        assert_eq!(report, Report::default());
+        assert_eq!(check(&require, &entry), Report::default());
         require.version = InputVer::Git("v2".to_owned());
-        let report = run(&[require.clone()], &m, &[], &[("a", &[])]);
-        assert_eq!(report.drift, []);
-        assert_eq!(
-            report.unchecked,
-            [(
-                name("a"),
-                "it asks Reservoir for the revision v2, and the manifest has main".to_owned()
-            )]
+        let report = check(&require, &entry);
+        assert!(
+            matches!(report.drift[..], [Drift::Rev { .. }]),
+            "{report:?}"
         );
+        assert_eq!(report.unchecked, []);
+        "fork".clone_into(&mut require.scope);
+        let report = check(&require, &entry);
+        assert!(
+            matches!(report.drift[..], [Drift::Scope { .. }, Drift::Rev { .. }]),
+            "{report:?}"
+        );
+        // Another part that zan cannot compare does not hide the scope.
         require.version = InputVer::parse("^1.0").unwrap();
-        let report = run(&[require], &m, &[], &[("a", &[])]);
-        assert_eq!(report.drift, []);
+        let report = check(&require, &entry);
+        assert!(
+            matches!(report.drift[..], [Drift::Scope { .. }]),
+            "{report:?}"
+        );
         assert_eq!(report.unchecked.len(), 1);
+        // An entry of an old manifest can have no scope.
+        entry.scope.clear();
+        assert_eq!(check(&require, &entry).drift, []);
     }
 
     fn path_require(n: &str, dir: &str, copy: bool) -> Require {
