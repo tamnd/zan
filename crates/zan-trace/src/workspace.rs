@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use zan_imports::{Header, Name, Part};
 
+use crate::ahead::{self, Files};
 use crate::epoch::Epoch;
 use crate::fetch::{self, Action, Fetched, Restore, Saved};
 use crate::file::{Input, InputValue, TraceFile};
@@ -319,10 +320,16 @@ pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
         restorable: vec![OnceCell::new(); ws.packages.len()],
         jobs: vec![OnceCell::new(); ws.packages.len()],
     };
+    let order = order(&nodes);
+    let epoch = cx.epoch;
+    let job = |i: usize| files(ws, epoch, &nodes[order[i]]);
     let mut done: Vec<Option<Done>> = vec![None; nodes.len()];
-    for id in order(&nodes) {
-        done[id] = Some(evaluate(&cx, id, &done));
-    }
+    ahead::ahead(order.len(), job, |progress| {
+        for (i, &id) in order.iter().enumerate() {
+            progress.start(i);
+            done[id] = Some(evaluate(&cx, id, &done));
+        }
+    });
     let mut reports: Vec<(usize, Report)> = nodes
         .iter()
         .zip(done)
@@ -624,6 +631,23 @@ fn load(ws: &Workspace, node: &mut Node) {
         }
     }
     node.source = source;
+}
+
+/// The files that [`evaluate`] reads for a module, to read them ahead.
+fn files(ws: &Workspace, epoch: Option<Epoch>, node: &Node) -> Files {
+    let Some((p, _)) = node.owner else {
+        return Files::default();
+    };
+    let pkg = &ws.packages[p];
+    let trace = module_path(&pkg.lib_dir, &node.name, Some("trace"));
+    let item = fetch::Item {
+        name: &node.name,
+        is_module: node.header.is_module,
+        pkg,
+        epoch: epoch.unwrap_or(Epoch::V4_36),
+        trace: &trace,
+    };
+    item.files()
 }
 
 /// The modules with their imports first. A module in an import cycle, or
