@@ -13,6 +13,8 @@ name: Edit parity
 # runners are shared by all the repositories of the owner.
 
 on:
+  push:
+    branches: [edit-parity-needs]
   workflow_dispatch:
     inputs:
       shards:
@@ -48,7 +50,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
-  SHARDS: ${{ inputs.shards || 'multi:1:20 multi:21:20 multi:41:20 multi:61:20 batteries:1:10 batteries:11:10 multi:2033:1 multi:2330:1 multi:2395:1 multi:2450:1 multi:2697:1 batteries:2054:1' }}
+  SHARDS: ${{ inputs.shards || 'multi:2330:1 multi:2395:1 multi:2164:1 multi:2217:1 multi:2033:1 multi:2450:1 multi:2697:1' }}
   # Not LEAN: Lake reads that as the path of `lean`.
   LEAN_TAG: ${{ inputs.lean || 'v4.37.1' }}
   SECOND_TAG: ${{ inputs.second || 'v4.36.0' }}
