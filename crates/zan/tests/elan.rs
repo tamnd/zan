@@ -658,7 +658,22 @@ fn write_goldens() {
 fn output_is_the_output_of_elan() {
     for case in CASES {
         let golden = fs::read_to_string(golden_path(case)).unwrap();
-        let expected = golden.replace(ELAN_NEWEST, ZAN_NEWEST);
+        let mut expected = golden.replace(ELAN_NEWEST, ZAN_NEWEST);
+        if case.name == "gc" {
+            // elan finds only the newest installed toolchain of the default
+            // `stable`, with any origin. zan also lists the release that it
+            // runs for `stable`.
+            let user = |toolchain: &str| {
+                format!(
+                    "    {{\n      \"user\": \"default toolchain\",\n      \
+                     \"toolchain\": \"{toolchain}\"\n    }},\n"
+                )
+            };
+            let fork = user("other/fork:v4.40.0");
+            assert!(expected.contains(&fork), "{expected}");
+            let both = format!("{fork}{}", user("leanprover/lean4:v4.37.1"));
+            expected = expected.replace(&fork, &both);
+        }
         let actual = run_case(case, Path::new(BIN));
         assert_eq!(actual, expected, "case {}", case.name);
     }
@@ -758,6 +773,100 @@ fn zan_copy_wins() {
     );
 }
 
+/// The JSON of `elan toolchain gc --json`, checked against the schema.
+fn gc_json(home: &Home) -> Value {
+    let output = home.run(Path::new(BIN), "", GC, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    check_gc(&value).unwrap();
+    value
+}
+
+#[test]
+fn a_project_that_zan_ran_uses_its_toolchain_with_no_elan() {
+    // What VS Code runs in a project, as the name of the proxy and its
+    // arguments. Each one alone puts the project in the record of zan.
+    let cases: &[(&str, &[&str])] = &[
+        ("lake", &["serve", "--"]),
+        ("lean", &["--server"]),
+        ("lean", &["--version"]),
+        ("elan", DUMP),
+        ("elan", &["show"]),
+    ];
+    for (program, args) in cases {
+        let home = Home::new();
+        fs::remove_dir_all(home.path("elan")).unwrap();
+        for dir in [V4_36, V4_37] {
+            home.toolchain_at(&format!("cache/toolchains-v1/{dir}"));
+            let bin = home.path(&format!("cache/toolchains-v1/{dir}/bin"));
+            common::write_program(&bin.join("lake"), "#!/bin/sh\nexit 0\n");
+        }
+        home.write("proj/lean-toolchain", "leanprover/lean4:v4.37.1\n");
+        let before = gc_json(&home);
+        assert_eq!(
+            before["unused_toolchains"],
+            serde_json::json!(["leanprover/lean4:v4.36.0", "leanprover/lean4:v4.37.1"]),
+            "elan does not know a project before the first run"
+        );
+
+        fs::create_dir_all(home.path("proxies")).unwrap();
+        common::place(Path::new(BIN), &home.path("proxies").join(program));
+        let output = Command::new(home.path("proxies").join(program))
+            .args(*args)
+            .current_dir(home.path("proj"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path("home"))
+            .env("ZAN_HOME", home.path("data"))
+            .env("ZAN_CACHE_DIR", home.path("cache"))
+            .env("ZAN_CONFIG_DIR", home.path("config"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{program} {args:?}: {output:?}");
+
+        let project = home.path("proj").display().to_string();
+        assert_eq!(
+            gc_json(&home),
+            serde_json::json!({
+                "unused_toolchains": ["leanprover/lean4:v4.36.0"],
+                "used_toolchains": [
+                    {"user": project, "toolchain": "leanprover/lean4:v4.37.1"}
+                ],
+            }),
+            "{program} {args:?}"
+        );
+        let output = home.run(Path::new(BIN), "", &["toolchain", "gc"], &[]);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("\n- leanprover/lean4:v4.36.0\n"), "{text}");
+        let known = format!("Known projects:\n- {project}: leanprover/lean4:v4.37.1\n");
+        assert!(text.ends_with(&known), "{text}");
+        assert!(!home.path("elan").exists());
+    }
+}
+
+#[test]
+fn gc_fails_when_zan_cannot_read_a_record() {
+    let home = Home::new();
+    home.elan_toolchains(&[V4_37]);
+    home.write("data/projects.json", "{\"projects\": [");
+    for args in [GC, &["toolchain", "gc"]] {
+        let output = home.run(Path::new(BIN), "", args, &[]);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("projects.json"), "{stderr}");
+        assert!(stderr.contains("no toolchain is unused"), "{stderr}");
+    }
+    fs::remove_file(home.path("data/projects.json")).unwrap();
+    fs::create_dir(home.path("elan/known-projects")).unwrap();
+    let output = home.run(Path::new(BIN), "", GC, &[]);
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("known-projects"), "{stderr}");
+}
+
 #[test]
 fn channel_resolves_from_the_catalogue_without_no_net() {
     let home = Home::new();
@@ -791,11 +900,8 @@ fn other_commands_fail_with_a_hint() {
     let home = Home::new();
     let cases: &[(&[&str], &str)] = &[
         (&["toolchain", "link", "x", "/y"], "zan --help"),
-        (&["toolchain", "gc"], "elan toolchain gc --json"),
-        (
-            &["toolchain", "gc", "--json", "--delete"],
-            "elan toolchain gc --json",
-        ),
+        (&["toolchain", "gc", "--delete"], "elan toolchain gc`"),
+        (&["toolchain", "gc", "--json", "--delete"], "uninstall"),
         (&["run", "stable", "lean"], "zan --help"),
         (&["completions", "bash"], "zan --help"),
         (&["self", "frobnicate"], "zan --help"),

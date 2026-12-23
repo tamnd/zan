@@ -113,12 +113,7 @@ impl Context {
     /// `origin`. One command downloads each file once.
     pub(crate) fn channel_file(&self, origin: &str) -> Result<String, Error> {
         if self.offline {
-            let remote = Remote {
-                origin: origin.to_owned(),
-                release: Channel::LeanToolchain.to_string(),
-                channel: Some(Channel::LeanToolchain),
-            };
-            return Err(active::offline_error(self, &remote));
+            return Err(self.no_channel_file(origin));
         }
         let mut files = self
             .channel_files
@@ -133,6 +128,17 @@ impl Context {
         let text = zan_toolchain::channel_file(&client, origin, &github)?;
         files.insert(origin.to_owned(), text.clone());
         Ok(text)
+    }
+
+    /// The error for the `lean-toolchain` file of `origin` when zan does not
+    /// use the network.
+    pub(crate) fn no_channel_file(&self, origin: &str) -> Error {
+        let remote = Remote {
+            origin: origin.to_owned(),
+            release: Channel::LeanToolchain.to_string(),
+            channel: Some(Channel::LeanToolchain),
+        };
+        active::offline_error(self, &remote)
     }
 }
 

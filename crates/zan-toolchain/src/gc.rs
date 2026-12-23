@@ -15,19 +15,20 @@
 //! the stamp, at most one time in an hour. The toolchains of elan are never
 //! removed.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use zan_catalogue::Catalogue;
 use zan_fs::{LockError, LockOptions};
 use zan_store::{Store, StoreLock};
 use zan_version::ToolchainName;
 
-use crate::active::{Reason, Request, active};
+use crate::active::{Reason, Request, active, canonical_dir};
+use crate::elan::{Channels, Net};
 use crate::projects::Project;
-use crate::resolve::{parse, resolve_channel};
+use crate::resolve::parse_in;
 use crate::settings::{Owner, Settings};
 use crate::{Dirs, Error, InstalledToolchain, Receipt, Source, TOOLCHAINS, installed};
 
@@ -129,7 +130,8 @@ pub struct Root {
     /// The name as the source wrote it.
     pub text: String,
     /// The directory name in `toolchains-v1`, if the name is a release that
-    /// zan can install. A channel is resolved with the catalogue.
+    /// zan can install. For a channel, this is the release that zan uses
+    /// for it now.
     pub dir: Option<String>,
 }
 
@@ -149,6 +151,8 @@ pub struct GcRequest<'a> {
     pub keep: Duration,
     /// The time from which the ages are measured.
     pub now: SystemTime,
+    /// zan is offline, so a channel is its newest installed toolchain.
+    pub offline: bool,
     /// The projects in the record of zan, from [`crate::projects::load`]
     /// or [`crate::projects::update`].
     pub projects: &'a [Project],
@@ -216,21 +220,145 @@ impl Plan {
     }
 }
 
-/// Collect the roots: the settings, the environment, the toolchain of the
-/// current directory, the projects in the record of zan, the known projects
-/// of elan and the links of elan into `toolchains-v1`.
+/// A project that zan or elan knows, and the toolchain that it uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownProject {
+    /// The path as elan wrote it, or as zan wrote it if elan does not know
+    /// the project.
+    pub user: String,
+    /// The canonical path.
+    pub path: PathBuf,
+    /// The first line of the `lean-toolchain` file, or the toolchain of the
+    /// last use if zan cannot read the file.
+    pub text: String,
+    /// The name of the toolchain that `text` means now, if zan knows it.
+    pub toolchain: Option<String>,
+    /// zan cannot read the file now, for example because the directory is on
+    /// a disk that is not mounted.
+    pub missing: bool,
+}
+
+/// The projects in elan's `known-projects` and in the record of zan
+/// (`recorded`), and the toolchain that each one uses. `installed` has the
+/// names of the installed toolchains.
 ///
-/// A known project of elan is a root only if its directory and its
-/// `lean-toolchain` file still exist. A recorded project whose file is
-/// missing keeps the toolchain of its last use. A name that zan cannot
-/// parse or resolve is a root without a directory name, so it keeps
-/// nothing.
+/// `zan gc`, `zan doctor` and `elan toolchain gc` all use this function, so
+/// that they give the same answer. A project in both records is there one
+/// time, also when the two paths differ only by a link or, on Windows, by
+/// the case.
+///
+/// As elan does, zan reads each `lean-toolchain` file now, and a file with
+/// no valid name uses nothing. If zan cannot read the file, the project uses
+/// the toolchain of its last use, for as long as the project is in the
+/// record of zan. elan does not know that toolchain, so a project that only
+/// elan knows uses nothing then.
+///
+/// An error means that zan cannot tell which projects exist. No toolchain is
+/// unused then.
+pub fn project_users(
+    dirs: &Dirs,
+    recorded: &[Project],
+    installed: &[&str],
+    channels: Channels<'_>,
+    offline: bool,
+) -> Result<Vec<KnownProject>, Error> {
+    let last: HashMap<PathBuf, &Project> =
+        recorded.iter().map(|p| (path_key(&p.path), p)).collect();
+    let net = Net {
+        no_net: false,
+        offline,
+    };
+    let users = known_projects(dirs)?
+        .into_iter()
+        .chain(recorded.iter().map(|p| p.path.display().to_string()));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for user in users {
+        let path = canonical_dir(Path::new(&user));
+        let key = path_key(&path);
+        let last = last.get(&key).map(|p| p.toolchain.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path.join("lean-toolchain")) else {
+            if let Some(last) = last {
+                out.push(KnownProject {
+                    user,
+                    path,
+                    text: last.clone(),
+                    toolchain: Some(last),
+                    missing: true,
+                });
+            }
+            continue;
+        };
+        let text = text.lines().next().unwrap_or("").trim().to_owned();
+        let Ok(name) = parse_in(&text, &path, dirs) else {
+            continue;
+        };
+        let resolved = crate::elan::resolve(&name, installed, channels, net);
+        // An offline zan runs the newest installed toolchain of a channel.
+        // Else the last use says more than elan's guess, which does not look
+        // at the origin.
+        let toolchain = resolved.live.ok().or(if offline {
+            resolved.cached.or(last)
+        } else {
+            last.or(resolved.cached)
+        });
+        out.push(KnownProject {
+            user,
+            path,
+            text,
+            toolchain,
+            missing: false,
+        });
+    }
+    Ok(out)
+}
+
+/// The key that finds a canonical path in the two records. Windows does not
+/// look at the case of a path.
+fn path_key(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) if cfg!(windows) => PathBuf::from(text.to_lowercase()),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// The lines of elan's `known-projects`, one directory on each line. A
+/// missing file has no lines.
+pub fn known_projects(dirs: &Dirs) -> Result<Vec<String>, Error> {
+    let Some(home) = &dirs.elan_home else {
+        return Ok(Vec::new());
+    };
+    let path = home.join(crate::elan::KNOWN_PROJECTS);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(Error::io("read", path)(e)),
+    }
+}
+
+/// Collect the roots: the settings, the environment, the toolchain of the
+/// current directory, the projects that zan or elan knows (see
+/// [`project_users`]) and the links of elan into `toolchains-v1`.
+///
+/// A name that zan cannot parse or resolve is a root without a directory
+/// name, so it keeps nothing. An error means that zan cannot tell which
+/// toolchains are in use.
 pub fn roots(
     dirs: &Dirs,
     settings: &Settings,
-    catalogue: &Catalogue,
+    channels: Channels<'_>,
     request: &GcRequest<'_>,
-) -> Vec<Root> {
+) -> Result<Vec<Root>, Error> {
+    let installed = installed(dirs)?;
+    let names: Vec<&str> = installed.iter().map(|t| t.name.as_str()).collect();
+    let known = project_users(dirs, request.projects, &names, channels, request.offline)?;
     let mut texts: Vec<(RootKind, String, PathBuf)> = Vec::new();
     let cwd = request.cwd.to_path_buf();
     if let Some(text) = request.argument {
@@ -265,53 +393,52 @@ pub fn roots(
             texts.push((kind, text.clone(), dir));
         }
     }
-    let current = current(dirs, settings, request.cwd);
-    // The project of the current directory is one root, also when it is in a
-    // record.
-    let is_current = |project: &Path| {
-        let file = project.join("lean-toolchain");
-        current.as_ref().is_some_and(|(path, _)| *path == file)
+    let net = Net {
+        no_net: false,
+        offline: request.offline,
     };
-    if let Some((path, text)) = &current {
-        let base = path.parent().unwrap_or(path).to_path_buf();
-        texts.push((RootKind::Current(path.clone()), text.clone(), base));
-    }
-    let recorded: Vec<&Path> = request.projects.iter().map(|p| p.path.as_path()).collect();
-    for project in request.projects {
-        if is_current(&project.path) {
-            continue;
-        }
-        match toolchain_file(&project.path) {
-            Some(text) => {
-                texts.push((
-                    RootKind::Project(project.path.clone()),
-                    text,
-                    project.path.clone(),
-                ));
-            }
-            None if !project.present() => texts.push((
-                RootKind::MissingProject(project.path.clone()),
-                project.toolchain.clone(),
-                project.path.clone(),
-            )),
-            None => {}
-        }
-    }
-    for project in known_projects(dirs) {
-        if recorded.contains(&project.as_path()) || is_current(&project) {
-            continue;
-        }
-        if let Some(text) = toolchain_file(&project) {
-            texts.push((RootKind::Project(project.clone()), text, project));
-        }
-    }
+    let resolve = |text: &str, base: &Path| {
+        let name = parse_in(text, base, dirs).ok()?;
+        let resolved = crate::elan::resolve(&name, &names, channels, net);
+        resolved.live.ok().or(resolved.cached)
+    };
     let mut roots: Vec<Root> = texts
         .into_iter()
         .map(|(kind, text, base)| {
-            let dir = dir_name(&text, &base, catalogue);
+            let dir = resolve(&text, &base).as_deref().and_then(dir_name);
             Root { kind, text, dir }
         })
         .collect();
+    // The project of the current directory is one root, also when it is in a
+    // record.
+    let current = current(dirs, settings, request.cwd);
+    let is_current = |project: &KnownProject| {
+        let file = project.path.join("lean-toolchain");
+        current.as_ref().is_some_and(|(path, _)| *path == file)
+    };
+    if let Some((path, text)) = &current {
+        let toolchain = match known.iter().find(|p| is_current(p)) {
+            Some(project) => project.toolchain.clone(),
+            None => resolve(text, path.parent().unwrap_or(path)),
+        };
+        roots.push(Root {
+            kind: RootKind::Current(path.clone()),
+            text: text.clone(),
+            dir: toolchain.as_deref().and_then(dir_name),
+        });
+    }
+    for project in known.iter().filter(|p| !is_current(p)) {
+        let path = project.path.clone();
+        roots.push(Root {
+            kind: if project.missing {
+                RootKind::MissingProject(path)
+            } else {
+                RootKind::Project(path)
+            },
+            text: project.text.clone(),
+            dir: project.toolchain.as_deref().and_then(dir_name),
+        });
+    }
     for link in crate::elan_links(dirs) {
         if let Some(dir) = crate::link::store_dir(dirs, &link) {
             roots.push(Root {
@@ -321,7 +448,7 @@ pub fn roots(
             });
         }
     }
-    roots
+    Ok(roots)
 }
 
 /// The file or the directory that chooses the toolchain of `cwd`, and the
@@ -348,56 +475,23 @@ fn current(dirs: &Dirs, settings: &Settings, cwd: &Path) -> Option<(PathBuf, Str
     }
 }
 
-/// The first line of the `lean-toolchain` file of a project, if the file
-/// exists and the line is not empty.
-fn toolchain_file(project: &Path) -> Option<String> {
-    let text = fs::read_to_string(project.join("lean-toolchain")).ok()?;
-    let line = text.lines().next().unwrap_or("").trim();
-    (!line.is_empty()).then(|| line.to_owned())
-}
-
-/// The directory name of a release in `toolchains-v1`, or `None` if the
-/// name is not a release that zan knows.
-fn dir_name(text: &str, base: &Path, catalogue: &Catalogue) -> Option<String> {
-    match parse(text, base).ok()? {
-        ToolchainName::Remote(remote) => Some(resolve_channel(remote, catalogue).ok()?.dir_name()),
+/// The directory name in `toolchains-v1` of a resolved name, or `None` if
+/// the name is not a release.
+fn dir_name(name: &str) -> Option<String> {
+    match zan_version::parse_resolved(name).ok()? {
+        ToolchainName::Remote(remote) => Some(remote.dir_name()),
         ToolchainName::Local(_) | ToolchainName::Path(_) => None,
     }
-}
-
-/// The directories in `$ELAN_HOME/known-projects` that still exist. The
-/// file has one path on each line.
-pub fn known_projects(dirs: &Dirs) -> Vec<PathBuf> {
-    let Some(file) = dirs
-        .elan_home
-        .as_deref()
-        .map(|h| h.join(crate::elan::KNOWN_PROJECTS))
-    else {
-        return Vec::new();
-    };
-    let Ok(text) = fs::read_to_string(file) else {
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_dir())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
 }
 
 /// Decide which toolchains of zan to remove.
 pub fn plan(
     dirs: &Dirs,
     settings: &Settings,
-    catalogue: &Catalogue,
+    channels: Channels<'_>,
     request: &GcRequest<'_>,
 ) -> Result<Plan, Error> {
-    let roots = roots(dirs, settings, catalogue, request);
+    let roots = roots(dirs, settings, channels, request)?;
     let mut toolchains = Vec::new();
     let mut external = Vec::new();
     for toolchain in installed(dirs)? {

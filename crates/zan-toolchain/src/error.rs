@@ -260,8 +260,8 @@ impl Error {
             }
             Error::Setting { .. } => diagnostic.hint("Correct the file, or remove it"),
             Error::Projects { .. } => diagnostic
-                .cause("zan gc removes nothing while it cannot tell which projects use the store")
-                .hint("Correct the file, or remove it. zan records each project again when you next use it"),
+                .cause("zan cannot tell which projects use which toolchain, so no toolchain is unused, and `zan gc` removes nothing")
+                .hint("Correct the file, or remove it and the directory `projects-used` next to it. zan records each project again when you next use it"),
             Error::Offline { url, installed, .. } => {
                 if let Some(url) = url {
                     diagnostic = diagnostic.detail(format!("zan would download it from {url}"));

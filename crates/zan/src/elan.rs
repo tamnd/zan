@@ -21,16 +21,17 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use zan_cli::args::GlobalArgs;
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_output::Style;
 use zan_toolchain::elan::settings::{ElanSettings, override_key};
 use zan_toolchain::elan::{ELAN_COMPAT_VERSION, Gc, Net, StateDump};
-use zan_toolchain::{Error, Request, Settings};
+use zan_toolchain::{Error, GcRequest, Reason, Request, Settings, projects};
 
 use crate::toolchain::Context;
-use crate::{Output, VERSION, active, selfcmd, toolchain, usage_error};
+use crate::{Output, VERSION, active, proxy, selfcmd, toolchain, usage_error};
 
 const HELP: &str = "\
 zan's elan proxy
@@ -46,7 +47,7 @@ Commands:
   toolchain install <TOOLCHAIN>...  Install toolchains into the store of zan
   toolchain uninstall <TOOLCHAIN>...
                                     Remove toolchains from the store of zan
-  toolchain gc --json               Write the used and unused toolchains as JSON
+  toolchain gc [--json]             Show the used and unused toolchains
   override list                     Write the directory overrides of elan
   override set <TOOLCHAIN>          Set the override for the current directory
   override unset                    Remove the override for the current directory
@@ -100,7 +101,10 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
                 settings,
                 cx.channels(&|origin| cx.channel_file(origin)),
             )
-            .map(Reply::text)
+            .map(|text| {
+                note_project(cx, request, settings);
+                Reply::text(text)
+            })
             .map_err(|e| e.to_diagnostic())
         }),
         ["show", flag, ..] => unexpected("show", flag),
@@ -287,34 +291,71 @@ fn dump_state(no_net: bool) -> ExitCode {
             cx.channels(&|origin| cx.channel_file(origin)),
             net,
         )
-        .map(|d| Reply::text(d.to_text()))
+        .map(|d| {
+            note_project(cx, request, settings);
+            Reply::text(d.to_text())
+        })
         .map_err(|e| e.to_diagnostic())
     })
 }
 
-/// `elan toolchain gc --json`: the used and unused toolchains.
+/// `elan toolchain gc [--json]`: the used and unused toolchains.
 fn gc(args: &[&str]) -> ExitCode {
     if let Some(flag) = args.iter().find(|w| !matches!(**w, "--json" | "--delete")) {
         return unexpected("toolchain gc", flag);
     }
-    if args.contains(&"--delete") || !args.contains(&"--json") {
+    if args.contains(&"--delete") {
         return not_handled(
-            "toolchain gc",
-            "run `elan toolchain gc --json` to see the unused toolchains, \
-             then `zan toolchain uninstall <toolchain>`",
+            "toolchain gc --delete",
+            "run `elan toolchain gc` to see the unused toolchains, \
+             then `elan toolchain uninstall <toolchain>`",
         );
     }
+    let json = args.contains(&"--json");
     command(|cx, request, settings| {
+        // If zan cannot read its record, this is an error, because no
+        // toolchain is unused for sure then.
+        let recorded = match &cx.home {
+            Some(home) => projects::load(
+                home,
+                GcRequest::days(zan_toolchain::KEEP_DAYS),
+                SystemTime::now(),
+            )
+            .map_err(|e| e.to_diagnostic())?,
+            None => Vec::new(),
+        };
         Gc::new(
             request,
             &cx.dirs,
             settings,
+            &recorded,
             cx.channels(&|origin| cx.channel_file(origin)),
             cx.offline,
         )
-        .map(|gc| Reply::text(gc.to_text()))
+        .map(|gc| Reply::text(if json { gc.to_text() } else { gc.to_list() }))
         .map_err(|e| e.to_diagnostic())
     })
+}
+
+/// Put the project of the current directory in the record of zan, as elan
+/// puts it in `known-projects` for the same commands. This never fails.
+fn note_project(cx: &Context, request: &Request<'_>, settings: &Settings) {
+    let Ok(resolution) = zan_toolchain::active(request, &cx.dirs, settings) else {
+        return;
+    };
+    let Reason::ToolchainFile(file) = &resolution.active.reason else {
+        return;
+    };
+    // Only the network knows the release of `<origin>:lean-toolchain`.
+    // `lake` and `lean` record it when they run it.
+    let name = zan_toolchain::elan::without_network(
+        &cx.dirs,
+        &resolution.active.name,
+        cx.channels(&|origin| Err(cx.no_channel_file(origin))),
+    );
+    if let (Some(project), Ok(Some(name))) = (file.parent(), name) {
+        proxy::note_project(cx, project, &name);
+    }
 }
 
 /// What a command writes: the text for stdout, then the `info:` lines and
