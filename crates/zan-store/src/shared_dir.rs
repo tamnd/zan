@@ -472,7 +472,7 @@ fn set_mode(path: &Path, dir: bool) -> Result<(), Error> {
 
 /// Remove a file. A file that is not there is not an error.
 fn remove_file(path: &Path) -> Result<(), Error> {
-    match fs::remove_file(path) {
+    match zan_fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("remove", path)(e)),
         _ => Ok(()),
     }

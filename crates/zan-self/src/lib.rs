@@ -11,6 +11,8 @@
 //! the package manager, and [`uninstall`] keeps the binary. `cargo install`
 //! gives only the binary, so [`link_proxies`] makes the proxies next to it.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod archive;
 mod error;
 mod proxies;

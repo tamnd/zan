@@ -4,12 +4,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, NotInStore};
 use crate::git::Git;
 use crate::refs::SavedRefs;
-use crate::repo::{GitStore, RemoteRefs, Repo, check_path, read_blob, saved_or_offline};
+use crate::repo::{GitStore, RemoteRefs, Repo, check_path, read_blob, saved_or_offline, unique};
 use crate::rev::Rev;
 use crate::toolchain_file::SavedFile;
 use crate::url::RemoteUrl;
@@ -60,16 +59,12 @@ impl GitStore {
     /// Offline mode is on and the repository of the store cannot be
     /// opened.
     pub fn peek(&self, from: &RemoteUrl) -> Result<Peek<'_>, Error> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let stored = if self.git().can_ask(from) {
             None
         } else {
             Some(self.open(from)?)
         };
-        let dir = self
-            .tmp_dir()
-            .join(format!("peek-{}-{n}", std::process::id()));
+        let dir = self.tmp_dir().join(format!("peek-{}", unique()));
         Ok(Peek {
             git: self.git(),
             store: self,
@@ -152,10 +147,6 @@ impl Peek<'_> {
         }
         let tmp = self.store.tmp_dir();
         fs::create_dir_all(tmp).map_err(Error::io("create directory", tmp))?;
-        // A directory that an earlier process with the same id left.
-        if self.dir.exists() {
-            fs::remove_dir_all(&self.dir).map_err(Error::io("remove", &self.dir))?;
-        }
         let mut init = self.git.local();
         init.args(["init", "--quiet", "--bare", "--template="])
             .arg(&self.dir);
@@ -243,7 +234,7 @@ impl Peek<'_> {
             return repo.read_file(rev, path, &self.from);
         }
         self.fetch(std::slice::from_ref(rev))?;
-        let bytes = read_blob(self.git, &self.dir, rev, path, &self.from)?;
+        let bytes = read_blob(self.git, &self.dir, rev, path, &self.from, None)?;
         self.store
             .save_file(&self.from, rev, path, bytes.as_deref());
         Ok(bytes)
@@ -312,6 +303,6 @@ impl Peek<'_> {
 
 impl Drop for Peek<'_> {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        zan_fs::clean_dir(&self.dir);
     }
 }

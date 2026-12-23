@@ -22,6 +22,8 @@
 //! prefix. Then zan asks only the mirror, and gives it no credentials of
 //! the upstream server.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod body;
 mod config;
 mod error;

@@ -407,6 +407,39 @@ fn what_a_stopped_run_left_is_removed() {
     fx.git(path, &["fsck", "--no-progress"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_checkout_goes_on_when_an_old_one_stays() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    let old = fx.path("pkgs/.dep.zan-1-2-3");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("f"), b"x").unwrap();
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(old.join("probe"), b"").is_ok() {
+        // Root can write in each directory.
+        return;
+    }
+
+    let pkg = fx.path("pkgs/dep");
+    let left = repo.checkout(&fx.revs[1], &pkg, &fx.url, &remote).unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].path, old);
+    assert_eq!(fx.git(&pkg, &["status", "--porcelain"]), "");
+
+    // The next checkout removes it.
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&pkg).unwrap();
+    let left = repo.checkout(&fx.revs[1], &pkg, &fx.url, &remote).unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(!old.exists());
+}
+
 /// A git that outlives its zan can make the directories of a removed
 /// repository again, without `config`. A power loss can leave `config`
 /// empty. zan makes such a repository again.

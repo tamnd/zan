@@ -842,14 +842,10 @@ fn read_error(e: &ReadError) -> SourceError {
 }
 
 fn io_error(op: &str, path: &Path, e: &io::Error) -> SourceError {
-    let code = match e.kind() {
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-            Code::PermissionDenied
-        }
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-        _ => Code::Internal,
-    };
-    SourceError::new(code, format!("cannot {op} {}: {e}", path.display()))
+    SourceError::new(
+        Code::of_io(e),
+        format!("cannot {op} {}: {e}", path.display()),
+    )
 }
 
 #[cfg(test)]

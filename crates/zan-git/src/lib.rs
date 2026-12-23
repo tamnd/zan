@@ -45,6 +45,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod clone;
 mod config;
 mod error;
@@ -72,7 +74,7 @@ pub use pack::{
     remove_unused_packs, verify_packs,
 };
 pub use peek::{PEEK_FILTER, Peek};
-pub use repo::{BUCKET, FILTER, GitStore, RemoteRef, RemoteRefs, Repo};
+pub use repo::{BUCKET, FILTER, GitStore, NotRemoved, RemoteRef, RemoteRefs, Repo};
 pub use rev::Rev;
 pub use toolchain_file::{SavedFile, TOOLCHAIN_FILES};
 #[cfg(unix)]

@@ -46,6 +46,8 @@
 //! Lean 4 (Copyright (c) 2017 Microsoft Corporation, 2022 Mac Malone,
 //! Apache-2.0).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod epoch;
 mod error;
 mod event;

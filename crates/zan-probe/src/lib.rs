@@ -33,6 +33,8 @@
 //! With `LAKE_SANDBOX=1`, zan does not run the code of a `lakefile.lean`
 //! at all: it has no sandbox. See [`check_unsandboxed`].
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod cache;
 mod compile;
 mod epoch;
@@ -588,7 +590,7 @@ pub(crate) struct RunFile(pub(crate) PathBuf);
 
 impl Drop for RunFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        zan_fs::clean_file(&self.0);
     }
 }
 

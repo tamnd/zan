@@ -342,7 +342,7 @@ impl Store {
             fs::set_permissions(path, permissions)
                 .map_err(Error::io("set the permissions of", path))?;
         }
-        fs::rename(&temp, path).map_err(Error::io("rename", &temp))?;
+        zan_fs::rename(&temp, path).map_err(Error::io("rename", &temp))?;
         guard.0 = None;
         if outcome == Outcome::Copied {
             set_read_only_path(path, exec)?;

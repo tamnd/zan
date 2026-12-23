@@ -67,6 +67,8 @@
 //! that Lake gives them: from the `.hash` files, from the bytes of the
 //! artifacts, or from the cache. The rules are in the `fetch` module.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod epoch;
 mod error;
 mod fetch;

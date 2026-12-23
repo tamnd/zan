@@ -1,1 +1,6 @@
 doc-valid-idents = ["MurmurHash64A", "BLAKE3", "SHA-256", "GitHub", "macOS", "ProofWidgets", "ProofWidgets4", ".."]
+disallowed-methods = [
+    { path = "std::fs::rename", reason = "On Windows it fails while another process has the file open", replacement = "zan_fs::rename" },
+    { path = "std::fs::remove_file", reason = "On Windows it fails while another process has the file open. For a temporary file, use `zan_fs::clean_file`", replacement = "zan_fs::remove_file" },
+    { path = "std::fs::remove_dir_all", reason = "On Windows it fails while another process has the file open. For a temporary directory, use `zan_fs::clean_dir`", replacement = "zan_fs::remove_dir_all" },
+]

@@ -133,7 +133,7 @@ impl ReadError {
         match self {
             ReadError::Probe(e) => e.code(),
             ReadError::Lakefile(e) => e.code(),
-            ReadError::Io(e) => crate::error::io_code(e.kind()),
+            ReadError::Io(e) => Code::of_io(e),
             ReadError::Unsupported { .. } => Code::Internal,
             ReadError::Invalid { .. } | ReadError::OldLake { .. } => Code::LakefileInvalid,
         }

@@ -208,14 +208,14 @@ fn build(dir: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Result<(), Error> 
     let result = build_in(&staging, epoch, toolchain).and_then(|()| {
         // A probe from another source is in the way of the rename.
         if dir.exists() {
-            fs::remove_dir_all(dir).map_err(Error::io("remove", dir))?;
+            zan_fs::remove_dir_all(dir).map_err(Error::io("remove", dir))?;
         }
-        fs::rename(&staging, dir).map_err(Error::io("rename", &staging))
+        zan_fs::rename(&staging, dir).map_err(Error::io("rename", &staging))
     });
     if staging.exists() {
         // The staging directory is only left after a failure. A failed
         // removal leaves garbage, not a wrong probe.
-        let _ = fs::remove_dir_all(&staging);
+        zan_fs::clean_dir(&staging);
     }
     result
 }
@@ -230,8 +230,8 @@ fn link_lib(dir: &Path, lib: &Path) -> Result<(), Error> {
     }
     let temp = dir.join(temp_name(".lib"));
     symlink_dir(lib, &temp).map_err(Error::io("link", &temp))?;
-    fs::rename(&temp, &link).map_err(|e| {
-        let _ = fs::remove_file(&temp);
+    zan_fs::rename(&temp, &link).map_err(|e| {
+        zan_fs::clean_file(&temp);
         Error::io("rename", &temp)(e)
     })
 }
@@ -283,7 +283,7 @@ fn build_in(staging: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Result<(), 
     )?;
 
     for tmp in ["Main.lean", "Main.c", "Main.o"] {
-        let _ = fs::remove_file(staging.join(tmp));
+        zan_fs::clean_file(staging.join(tmp));
     }
     let stamp = staging.join(STAMP);
     fs::write(&stamp, epoch.source_hash().to_hex().as_bytes()).map_err(Error::io("write", &stamp))

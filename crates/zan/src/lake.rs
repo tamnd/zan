@@ -332,7 +332,7 @@ fn record_spawn(
     }
     let status = wait(command)?;
     let dumped = fs::read(&dump);
-    let _ = fs::remove_file(&dump);
+    zan_fs::clean_file(&dump);
     let Ok(dumped) = dumped else {
         // Lake did not start the program.
         return Ok(Ran::Lake(status));

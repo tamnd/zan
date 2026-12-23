@@ -4,6 +4,8 @@
 //! Library crates do not print. They return values and diagnostics, and the
 //! binary uses this crate to show them.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod color;
 pub mod format;
 pub mod json;

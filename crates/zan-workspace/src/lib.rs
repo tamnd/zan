@@ -41,6 +41,8 @@
 //! The crate prints nothing and reads no environment variables. The
 //! caller gets the notes for the user as values.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod config;
 mod error;
 mod load;

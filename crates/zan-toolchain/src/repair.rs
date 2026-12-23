@@ -77,7 +77,7 @@ pub fn repair_links(dirs: &Dirs, dir: &Path, last: &Path) -> Repaired {
     // No other repair runs, so a temporary file is from a repair that
     // stopped.
     walk(dir, &mut files, &mut |temp| {
-        let _ = fs::remove_file(temp);
+        zan_fs::clean_file(temp);
     });
     let bin = dir.join("bin");
     files.sort_by(|a, b| {
@@ -101,10 +101,10 @@ fn replace(file: &Path) -> bool {
         return false;
     };
     let temp = file.with_file_name(format!("{TEMP}{}-{name}", std::process::id()));
-    let _ = fs::remove_file(&temp);
-    let done = clone_or_copy(file, &temp).is_ok() && fs::rename(&temp, file).is_ok();
+    zan_fs::clean_file(&temp);
+    let done = clone_or_copy(file, &temp).is_ok() && zan_fs::rename(&temp, file).is_ok();
     if !done {
-        let _ = fs::remove_file(&temp);
+        zan_fs::clean_file(&temp);
     }
     done
 }

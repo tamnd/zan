@@ -12,6 +12,8 @@
 //! The code is a translation of Lean 4 sources (Apache-2.0). Each file says
 //! which Lean file it comes from.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod chars;
 mod name;
 mod parse;

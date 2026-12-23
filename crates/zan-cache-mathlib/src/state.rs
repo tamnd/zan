@@ -82,7 +82,7 @@ pub(crate) fn save(root: &Path, key: &[u8], modules: u64, mut entries: Vec<Entry
 
 /// Remove the record, so that the next `get` does the full work.
 pub(crate) fn forget(root: &Path) {
-    let _ = fs::remove_file(root.join(FILE));
+    zan_fs::clean_file(root.join(FILE));
 }
 
 /// The fewest stats for one thread. A thread costs about as much to start

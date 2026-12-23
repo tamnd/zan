@@ -14,6 +14,8 @@
 //! `RESERVOIR_API_BASE_URL` as Lake does. `zan-cache-lake` uses the same
 //! function for the Reservoir cache service.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod api;
 mod cache;
 pub mod check;

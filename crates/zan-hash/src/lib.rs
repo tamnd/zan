@@ -7,6 +7,8 @@
 //! The values in this crate were checked against `.hash` and `.trace` files
 //! that Lake wrote. See `tests/lake_golden.rs`.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod murmur;
 
 pub use murmur::{

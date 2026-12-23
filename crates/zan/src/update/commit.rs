@@ -130,7 +130,7 @@ fn write_together(ws: &Path, files: &[Change<'_, '_>]) -> Result<(), Error> {
         .try_for_each(|(change, tmp)| write_synced(tmp, change.file.bytes));
     if let Err(e) = written {
         for tmp in &temps {
-            let _ = fs::remove_file(tmp);
+            zan_fs::clean_file(tmp);
         }
         return Err(e);
     }
@@ -148,7 +148,7 @@ fn write_together(ws: &Path, files: &[Change<'_, '_>]) -> Result<(), Error> {
     .and_then(|()| zan_fs::write_atomic(&plan_path, plan.as_bytes()).map_err(|e| fs_error(&e)));
     if let Err(e) = committed {
         for tmp in &temps {
-            let _ = fs::remove_file(tmp);
+            zan_fs::clean_file(tmp);
         }
         return Err(e);
     }
@@ -200,7 +200,7 @@ pub(crate) fn recover(ws: &Path) -> Result<Vec<String>, Error> {
         let now = now.as_deref().map(hash);
         if now.as_deref() == Some(line.new) {
             // An earlier run renamed it.
-            let _ = fs::remove_file(&tmp);
+            zan_fs::clean_file(&tmp);
             continue;
         }
         if now.as_deref() != line.old {
@@ -254,7 +254,7 @@ fn parse_plan(text: &str) -> Result<Vec<PlanLine<'_>>, String> {
 /// Rename the temporary file of `path` into place.
 fn rename_into_place(path: &Path) -> Result<(), Error> {
     let tmp = temp_of(path);
-    fs::rename(&tmp, path).map_err(io_error("rename", &tmp))?;
+    zan_fs::rename(&tmp, path).map_err(io_error("rename", &tmp))?;
     if let Some(dir) = path.parent() {
         zan_fs::sync_dir(dir).map_err(|e| fs_error(&e))?;
     }
@@ -262,7 +262,7 @@ fn rename_into_place(path: &Path) -> Result<(), Error> {
 }
 
 fn remove_plan(plan: &Path) -> Result<(), Error> {
-    match fs::remove_file(plan) {
+    match zan_fs::remove_file(plan) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_error("remove", plan)(e)),
@@ -350,7 +350,10 @@ pub(crate) fn fs_error(e: &zan_fs::Error) -> Error {
     Error::Io {
         op: e.op(),
         path: e.path().to_path_buf(),
-        source: io::Error::new(e.kind(), e.io().to_string()),
+        source: match e.io().raw_os_error() {
+            Some(raw) => io::Error::from_raw_os_error(raw),
+            None => io::Error::new(e.kind(), e.io().to_string()),
+        },
     }
 }
 

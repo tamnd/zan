@@ -246,7 +246,8 @@ codes! {
     PathShadowed = ("0511", Warning, "Another toolchain manager comes before zan on PATH"),
     /// An unmanaged toolchain is in use.
     UnmanagedToolchain = ("0512", Warning, "An unmanaged toolchain is in use"),
-    /// On Windows, old files were in use during a tree swap.
+    /// Old files were in use, so zan could not remove them. A later run
+    /// removes them.
     FilesInUse = ("0513", Warning, "Old files were in use during a tree swap"),
     /// A linked toolchain of elan points to a directory that is missing or
     /// has no `bin/lean`.

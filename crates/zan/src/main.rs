@@ -4,6 +4,8 @@
 //! it parses the arguments, reads the environment one time and runs the
 //! command.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;

@@ -69,7 +69,7 @@ impl Error {
     pub fn code(&self) -> Code {
         match self {
             Error::NoProject { .. } | Error::NotAProject { .. } => Code::NoProject,
-            Error::Io { source, .. } => io_code(source.kind()),
+            Error::Io { source, .. } => Code::of_io(source),
             Error::Manifest { source, .. } => source.code(),
             Error::Config { source, .. } => source.code(),
             Error::UnsafePath(e) => e.code(),
@@ -112,17 +112,6 @@ impl Error {
             }
             Error::UnsafePath(e) => e.to_diagnostic(),
         }
-    }
-}
-
-/// The code of an I/O error.
-pub(crate) fn io_code(kind: io::ErrorKind) -> Code {
-    match kind {
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-            Code::PermissionDenied
-        }
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-        _ => Code::Internal,
     }
 }
 

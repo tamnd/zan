@@ -191,9 +191,9 @@ fn probe(store: &Store, project: &Project) -> Result<(), String> {
     } else if let Err(e) = fs::create_dir_all(&target_dir) {
         format!("zan cannot write {}: {e}", target_dir.display())
     } else {
-        let _ = fs::remove_file(&target);
+        zan_fs::clean_file(&target);
         let linked = fs::hard_link(&source, &target);
-        let _ = fs::remove_file(&target);
+        zan_fs::clean_file(&target);
         match linked {
             Ok(()) => return Ok(()),
             Err(e) => match e.kind() {
@@ -457,7 +457,7 @@ fn link_file(
 ) -> Result<(), Error> {
     let linked = match hard_link(from, to) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(to);
+            let _ = zan_fs::remove_file(to);
             hard_link(from, to)
         }
         result => result,
@@ -486,7 +486,7 @@ fn copy_private(from: &Path, to: &Path, keep_time: bool) -> Result<(), Error> {
     let mut temp = to.as_os_str().to_owned();
     temp.push(format!(".zan-{}", std::process::id()));
     let temp = PathBuf::from(temp);
-    let _ = fs::remove_file(&temp);
+    zan_fs::clean_file(&temp);
     let copied = fs::copy(from, &temp)
         .and_then(|_| set_writable(&temp))
         .and_then(|()| {
@@ -499,9 +499,9 @@ fn copy_private(from: &Path, to: &Path, keep_time: bool) -> Result<(), Error> {
             }
             Ok(())
         })
-        .and_then(|()| fs::rename(&temp, to));
+        .and_then(|()| zan_fs::rename(&temp, to));
     if let Err(e) = copied {
-        let _ = fs::remove_file(&temp);
+        zan_fs::clean_file(&temp);
         return Err(Error::io("copy", to, e));
     }
     Ok(())
@@ -523,7 +523,7 @@ fn copy_hash(from: &Path, to: &Path) -> Result<(), Error> {
     };
     let file = match create() {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            fs::remove_file(to).map_err(|e| Error::io("remove", to, e))?;
+            zan_fs::remove_file(to).map_err(|e| Error::io("remove", to, e))?;
             create()
         }
         result => result,
@@ -573,7 +573,7 @@ pub(crate) fn forget(root: &Path) -> Result<(), Error> {
     {
         return Ok(());
     }
-    match fs::remove_file(&path) {
+    match zan_fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io("remove", &path, e)),
@@ -610,7 +610,7 @@ pub fn unshare(root: &Path) -> Result<usize, Error> {
         copy_private(path, path, true)?;
     }
     let record = root.join(RECORD);
-    match fs::remove_file(&record) {
+    match zan_fs::remove_file(&record) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("remove", &record, e)),
         _ => Ok(files.len()),
     }

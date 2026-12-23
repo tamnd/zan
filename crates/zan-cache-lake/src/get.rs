@@ -296,7 +296,7 @@ impl<'a> Getter<'a> {
             let path = self.cache.artifact_path(descr);
             let group = groups.entry(descr.hash).or_default();
             if self.force {
-                match fs::remove_file(&path) {
+                match zan_fs::remove_file(&path) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(Error::io("remove", &path)(e)),

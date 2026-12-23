@@ -98,8 +98,8 @@ impl Error {
         match self {
             Error::Http(e) => e.code(),
             Error::Store(e) => e.code(),
-            Error::Fs(e) => io_code(e.kind()),
-            Error::Io { source, .. } => io_code(source.kind()),
+            Error::Fs(e) => Code::of_io(e.io()),
+            Error::Io { source, .. } => Code::of_io(source),
             Error::Config { .. } | Error::UnknownService { .. } | Error::UnsafeName { .. } => {
                 Code::SettingInvalid
             }
@@ -149,18 +149,10 @@ impl Error {
                 }
                 diagnostic.hint("Run the command again to download the missing artifacts")
             }
+            Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
-    }
-}
-
-fn io_code(kind: io::ErrorKind) -> Code {
-    match kind {
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-            Code::PermissionDenied
-        }
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-        _ => Code::Internal,
     }
 }
 

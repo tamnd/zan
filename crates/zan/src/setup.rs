@@ -373,7 +373,7 @@ fn record(
     // An older zan then runs Lake once and records the answer again.
     if let Some(records) = file.parent().and_then(Path::parent) {
         for old in OLD_RECORDS {
-            let _ = fs::remove_dir_all(records.join(old));
+            zan_fs::clean_dir(records.join(old));
         }
     }
     lake::save(file, &bytes);

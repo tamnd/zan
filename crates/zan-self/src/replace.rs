@@ -80,7 +80,7 @@ pub fn cleanup_old(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name.to_string_lossy().contains(".exe.old-") {
-            let _ = fs::remove_file(entry.path());
+            zan_fs::clean_file(entry.path());
         }
     }
 }
@@ -101,7 +101,7 @@ impl Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
+            zan_fs::clean_file(path);
         }
     }
 }
@@ -179,28 +179,27 @@ fn check_version(path: &Path, version: &Version) -> Result<(), Error> {
 /// Another process can hold a file open for a short time without
 /// `FILE_SHARE_DELETE`, for example a virus scanner. Then a rename fails, so
 /// zan tries each rename again for a short time (see
-/// [`zan_fs::retry_busy`]).
+/// [`zan_fs::rename`]).
 fn put(from: &Path, to: &Path) -> Result<(), Error> {
-    use zan_fs::retry_busy;
     if cfg!(windows) && to.exists() {
         let mut aside = to.as_os_str().to_owned();
         aside.push(format!(".old-{}", std::process::id()));
         let aside = PathBuf::from(aside);
-        let _ = fs::remove_file(&aside);
-        retry_busy(|| fs::rename(to, &aside)).map_err(Error::io("rename", to))?;
-        if let Err(e) = retry_busy(|| fs::rename(from, to)) {
-            let _ = retry_busy(|| fs::rename(&aside, to));
+        zan_fs::clean_file(&aside);
+        zan_fs::rename(to, &aside).map_err(Error::io("rename", to))?;
+        if let Err(e) = zan_fs::rename(from, to) {
+            let _ = zan_fs::rename(&aside, to);
             return Err(Error::io("rename", from)(e));
         }
-        let _ = fs::remove_file(&aside);
+        zan_fs::clean_file(&aside);
         return Ok(());
     }
-    retry_busy(|| fs::rename(from, to)).map_err(Error::io("rename", from))
+    zan_fs::rename(from, to).map_err(Error::io("rename", from))
 }
 
 /// Make `link` a hard link to `binary`, or a copy if hard links fail.
 pub(crate) fn relink(binary: &Path, link: &Path, temp: &Path) -> Result<(), Error> {
-    let _ = fs::remove_file(temp);
+    zan_fs::clean_file(temp);
     let guard = Temp(Some(temp.to_owned()));
     if fs::hard_link(binary, temp).is_err() {
         fs::copy(binary, temp).map_err(Error::io("copy", binary))?;

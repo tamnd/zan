@@ -237,24 +237,12 @@ impl Error {
                 Code::SettingInvalid
             }
             Error::UnknownPackage { .. } => Code::UnknownPackage,
-            Error::Io { source, .. } => match source.kind() {
-                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                    Code::PermissionDenied
-                }
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-                _ => Code::Internal,
-            },
+            Error::Io { source, .. } => Code::of_io(source),
             Error::Unsafe { .. } | Error::Outside { .. } => Code::UnsafePackagePath,
             Error::Git(e) => e.code(),
             Error::TooManyRestarts { .. } | Error::NewToolchain { .. } => Code::ToolchainConflict,
             Error::Plan { .. } | Error::Changed { .. } => Code::Invariant,
-            Error::Lock(LockError::Io(e)) => match e.kind() {
-                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                    Code::PermissionDenied
-                }
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-                _ => Code::Internal,
-            },
+            Error::Lock(LockError::Io(e)) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
         }
     }
@@ -270,9 +258,9 @@ impl Error {
                     None => d.hint("Run `zan tree` to see the dependencies"),
                 }
             }
-            Error::Io { source, .. } => {
-                Diagnostic::new(self.code(), self.to_string()).cause(source.to_string())
-            }
+            Error::Io { path, source, .. } => Diagnostic::new(self.code(), self.to_string())
+                .cause(source.to_string())
+                .in_use_hint(path, source),
             Error::DryRunDelegated { .. } => Diagnostic::new(self.code(), self.to_string())
                 .hint("Run `zan update` with no `--dry-run`"),
             Error::NoRules { .. } => Diagnostic::new(self.code(), self.to_string())

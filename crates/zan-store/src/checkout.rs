@@ -71,7 +71,7 @@ impl Store {
             symlink(target, &path).map_err(Error::io("create symlink", &path))?;
         }
         sync_tree(root)?;
-        match fs::rename(root, dest) {
+        match zan_fs::rename(root, dest) {
             Ok(()) => {
                 staging.keep();
                 zan_fs::sync_dir(&parent)?;

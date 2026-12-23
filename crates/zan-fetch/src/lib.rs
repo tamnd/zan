@@ -14,6 +14,8 @@
 //! through `zan-http`, which retries and resumes, and it downloads the
 //! archive one more time if the first copy fails verification.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod error;
 mod extract;
 pub mod rules;
@@ -27,7 +29,6 @@ pub use verify::{
     HashingReader, ParseSha256Error, SNIFF_SIZE, Sha256, WINDOW_LOG_MAX, ZSTD_MAGIC, sniff,
 };
 
-use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
@@ -167,5 +168,5 @@ fn decode<R: Read>(
 
 fn remove(dest: &Path) {
     // The error is not useful to the caller, who has a better one.
-    let _ = fs::remove_dir_all(dest);
+    zan_fs::clean_dir(dest);
 }

@@ -1,11 +1,25 @@
-//! Retries for a file that another process holds open on Windows.
+//! Renames and deletes that wait for a file that another process holds
+//! open on Windows.
 
+use std::fs;
 use std::io;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// About how long [`retry_busy`] waits in total before it gives up.
-pub const BUSY_WAIT: Duration = Duration::from_secs(2);
+/// About how long one operation waits for a busy file before it gives up.
+pub const BUSY_WAIT: Duration = Duration::from_secs(5);
+
+/// About how long all operations that give up wait together. After that, a
+/// busy file is an error at once, until no operation gave up for one
+/// minute. So a tree with many files that Windows never lets go costs this
+/// time once, and not [`BUSY_WAIT`] for each file.
+pub const BUSY_LIMIT: Duration = Duration::from_secs(10);
+
+/// The time without a failure after which [`BUSY_LIMIT`] starts again. A
+/// process that runs for hours needs this, for example `zan serve`.
+const QUIET: Duration = Duration::from_mins(1);
 
 /// Whether the error says that another process holds the file, or a file
 /// in the directory, open.
@@ -19,28 +33,211 @@ pub fn is_busy(e: &io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// The waits between the tries of one operation on a busy file.
+///
+/// The first wait is 10 ms, and each wait is two times the one before, up
+/// to 500 ms, for about [`BUSY_WAIT`] in total. All operations of the
+/// process share [`BUSY_LIMIT`]. A wait that ends in success does not
+/// count, because the work goes on.
+#[derive(Debug)]
+pub struct BusyWait {
+    failed: &'static Failed,
+    next: Duration,
+    waited: Duration,
+}
+
+impl BusyWait {
+    /// The waits of a new operation.
+    pub fn new() -> Self {
+        static FAILED: Failed = Failed::new();
+        Self::with(&FAILED)
+    }
+
+    fn with(failed: &'static Failed) -> Self {
+        Self {
+            failed,
+            next: Duration::from_millis(10),
+            waited: Duration::ZERO,
+        }
+    }
+
+    /// Wait before the next try. The result is `false`, with no wait, if
+    /// the operation must give up. Do not call this again after `false`.
+    pub fn wait(&mut self) -> bool {
+        let Some(wait) = self.step(Instant::now()) else {
+            return false;
+        };
+        thread::sleep(wait);
+        true
+    }
+
+    /// The time of the next wait, or `None` to give up.
+    fn step(&mut self, now: Instant) -> Option<Duration> {
+        if self.waited >= BUSY_WAIT || self.waited + self.failed.time(now) >= BUSY_LIMIT {
+            self.failed.add(self.waited, now);
+            return None;
+        }
+        let wait = self.next;
+        self.waited += wait;
+        self.next = (wait * 2).min(Duration::from_millis(500));
+        Some(wait)
+    }
+}
+
+impl Default for BusyWait {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The time of the waits that ended in a failure, and when the last one
+/// ended.
+#[derive(Debug)]
+struct Failed(Mutex<(Duration, Option<Instant>)>);
+
+impl Failed {
+    const fn new() -> Self {
+        Self(Mutex::new((Duration::ZERO, None)))
+    }
+
+    fn time(&self, now: Instant) -> Duration {
+        let (time, last) = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match last {
+            Some(last) if now.saturating_duration_since(last) < QUIET => time,
+            _ => Duration::ZERO,
+        }
+    }
+
+    fn add(&self, waited: Duration, now: Instant) {
+        let time = self.time(now) + waited;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (time, Some(now));
+    }
+}
+
 /// Run `op`, and run it again while it fails with a busy error (see
-/// [`is_busy`]). The first wait is 10 ms, and each wait is two times the
-/// one before, up to 500 ms, for about [`BUSY_WAIT`] in total. The result
-/// is the last result of `op`.
-pub fn retry_busy<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let mut wait = Duration::from_millis(10);
-    let mut waited = Duration::ZERO;
+/// [`is_busy`]). [`BusyWait`] gives the waits. The result is the last
+/// result of `op`.
+pub fn retry_busy<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry(BusyWait::new(), op, is_busy)
+}
+
+fn retry<T>(
+    mut waits: BusyWait,
+    mut op: impl FnMut() -> io::Result<T>,
+    again: impl Fn(&io::Error) -> bool,
+) -> io::Result<T> {
     loop {
         match op() {
-            Err(e) if is_busy(&e) && waited < BUSY_WAIT => {
-                thread::sleep(wait);
-                waited += wait;
-                wait = (wait * 2).min(Duration::from_millis(500));
-            }
+            Err(e) if again(&e) && waits.wait() => {}
             result => return result,
         }
     }
 }
 
+/// Rename a file or a directory, as [`std::fs::rename`] does.
+///
+/// On Windows zan tries again while another process has the file, or a
+/// file in the directory, open (see [`BusyWait`]). If `to` is a directory
+/// or a read-only file, Windows never does the rename, so the error comes
+/// back at once.
+#[allow(clippy::disallowed_methods, reason = "this adds the waits")]
+pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    retry(
+        BusyWait::new(),
+        || fs::rename(from, to),
+        |e| is_busy(e) && !refused(e, to),
+    )
+}
+
+/// Remove a file, as [`std::fs::remove_file`] does.
+///
+/// On Windows zan tries again while another process has the file open (see
+/// [`BusyWait`]). If `path` is a directory, or a read-only file that
+/// Windows does not delete, the error comes back at once.
+#[allow(clippy::disallowed_methods, reason = "this adds the waits")]
+pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
+    let path = path.as_ref();
+    retry(
+        BusyWait::new(),
+        || fs::remove_file(path),
+        |e| is_busy(e) && !refused(e, path),
+    )
+}
+
+/// Remove a directory and all under it, as [`std::fs::remove_dir_all`]
+/// does.
+///
+/// zan tries again (see [`BusyWait`]) while another process makes files in
+/// the directory, for example a git that outlives a killed zan. On Windows
+/// it also tries again while another process has a file in it open. The
+/// delete stops at the first such file, so a tree with many of them waits
+/// once.
+#[allow(clippy::disallowed_methods, reason = "this adds the waits")]
+pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
+    let path = path.as_ref();
+    retry(
+        BusyWait::new(),
+        || fs::remove_dir_all(path),
+        // The delete removes each file that it sees, so a directory that
+        // is not empty got a new one. On Windows, a file that is "delete
+        // pending" is still in its directory too.
+        |e| is_busy(e) || e.kind() == io::ErrorKind::DirectoryNotEmpty,
+    )
+}
+
+/// Remove a temporary file with one try and no error. This is for work
+/// that is complete, or that failed with another error. If the file is in
+/// use, it stays, and the next zan or `zan gc` removes it.
+#[allow(clippy::disallowed_methods, reason = "this does not wait")]
+pub fn clean_file(path: impl AsRef<Path>) {
+    let _ = fs::remove_file(path);
+}
+
+/// Remove a temporary directory as [`clean_file`] removes a file.
+#[allow(clippy::disallowed_methods, reason = "this does not wait")]
+pub fn clean_dir(path: impl AsRef<Path>) {
+    let _ = fs::remove_dir_all(path);
+}
+
+/// Whether "access denied" comes from `path` itself and not from another
+/// process: Windows never replaces or deletes a directory or a read-only
+/// file this way. For a missing permission the result is `false`, because
+/// Windows gives no other error for it.
+fn refused(e: &io::Error, path: &Path) -> bool {
+    e.raw_os_error() == Some(5)
+        && fs::symlink_metadata(path)
+            .is_ok_and(|meta| is_directory(&meta) || meta.permissions().readonly())
+}
+
+/// Whether Windows sees a directory. A symlink to a directory and a
+/// junction are directories too.
+#[cfg(windows)]
+fn is_directory(meta: &fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    std::os::windows::fs::MetadataExt::file_attributes(meta) & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+#[cfg(not(windows))]
+fn is_directory(meta: &fs::Metadata) -> bool {
+    meta.is_dir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared time of one test.
+    fn failed() -> &'static Failed {
+        Box::leak(Box::new(Failed::new()))
+    }
+
+    /// The time that an operation waits before it gives up at `now`.
+    fn give_up(failed: &'static Failed, now: Instant) -> Duration {
+        let mut waits = BusyWait::with(failed);
+        while waits.step(now).is_some() {}
+        waits.waited
+    }
 
     #[test]
     fn an_error_that_is_not_busy_returns_at_once() {
@@ -71,26 +268,191 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn a_delete_waits_for_a_handle_without_share_delete() {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_SHARE_READ: u32 = 1;
+    fn many_busy_files_share_one_limit() {
+        let failed = failed();
+        let now = Instant::now();
+        let step = Duration::from_millis(500);
+        let first = give_up(failed, now);
+        assert!(first >= BUSY_WAIT && first <= BUSY_WAIT + step, "{first:?}");
+        let rest: Duration = (0..10_000).map(|_| give_up(failed, now)).sum();
+        let total = first + rest;
+        assert!(
+            total >= BUSY_LIMIT && total <= BUSY_LIMIT + step,
+            "{total:?}"
+        );
+        assert_eq!(give_up(failed, now), Duration::ZERO);
+        // The limit starts again after a time with no failure.
+        assert_eq!(give_up(failed, now + QUIET), first);
+    }
+
+    #[test]
+    fn a_wait_that_ends_in_success_does_not_count() {
+        let failed = failed();
+        let now = Instant::now();
+        for _ in 0..100 {
+            let mut waits = BusyWait::with(failed);
+            for _ in 0..5 {
+                assert!(waits.step(now).is_some());
+            }
+        }
+        assert_eq!(failed.time(now), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_operations_work_as_in_the_standard_library() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("held");
-        std::fs::write(&path, b"x").unwrap();
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&path)
-            .unwrap();
-        assert!(is_busy(&std::fs::remove_file(&path).unwrap_err()));
-        let closer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(200));
-            drop(file);
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&a, b"x").unwrap();
+        rename(&a, &b).unwrap();
+        assert_eq!(rename(&a, &b).unwrap_err().kind(), io::ErrorKind::NotFound);
+        remove_file(&b).unwrap();
+        assert_eq!(remove_file(&b).unwrap_err().kind(), io::ErrorKind::NotFound);
+        fs::create_dir_all(a.join("c")).unwrap();
+        fs::write(a.join("c/d"), b"x").unwrap();
+        remove_dir_all(&a).unwrap();
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn a_directory_that_gets_new_files_is_removed_when_they_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy");
+        fs::create_dir(&path).unwrap();
+        let (started, first) = std::sync::mpsc::channel();
+        let writer = thread::spawn({
+            let path = path.clone();
+            move || {
+                let start = Instant::now();
+                // The write fails after the delete of the directory.
+                for n in 0.. {
+                    let done = fs::write(path.join(format!("f{}", n % 500)), b"");
+                    let _ = started.send(());
+                    if done.is_err() && !path.exists()
+                        || start.elapsed() > Duration::from_millis(300)
+                    {
+                        break;
+                    }
+                }
+            }
         });
-        retry_busy(|| std::fs::remove_file(&path)).unwrap();
-        closer.join().unwrap();
+        first.recv().unwrap();
+        remove_dir_all(&path).unwrap();
+        writer.join().unwrap();
         assert!(!path.exists());
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 1;
+
+        /// Make a file and hold it open, so that no process may delete it.
+        fn held(path: &Path) -> fs::File {
+            fs::write(path, b"x").unwrap();
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(path)
+                .unwrap()
+        }
+
+        /// Close the file after a short time, as a virus scanner does.
+        fn close_later(file: fs::File) -> thread::JoinHandle<()> {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                drop(file);
+            })
+        }
+
+        #[test]
+        fn a_delete_waits_for_the_other_process() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("held");
+            let file = held(&path);
+            assert!(is_busy(&fs::remove_file(&path).unwrap_err()));
+            let closer = close_later(file);
+            remove_file(&path).unwrap();
+            closer.join().unwrap();
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn a_rename_waits_for_the_other_process() {
+            let dir = tempfile::tempdir().unwrap();
+            let (new, path) = (dir.path().join("new"), dir.path().join("held"));
+            let file = held(&path);
+            fs::write(&new, b"new").unwrap();
+            assert!(is_busy(&fs::rename(&new, &path).unwrap_err()));
+            let closer = close_later(file);
+            rename(&new, &path).unwrap();
+            closer.join().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+
+        #[test]
+        fn a_directory_waits_for_the_file_in_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+            fs::create_dir(&from).unwrap();
+            let file = held(&from.join("held"));
+            assert!(is_busy(&fs::rename(&from, &to).unwrap_err()));
+            let closer = close_later(file);
+            rename(&from, &to).unwrap();
+            closer.join().unwrap();
+
+            let closer = close_later(held(&to.join("held")));
+            remove_dir_all(&to).unwrap();
+            closer.join().unwrap();
+            assert!(!to.exists());
+        }
+
+        /// The files stay open for the whole test. Each delete fails, and
+        /// all of them together stay near [`BUSY_LIMIT`]. The test has its
+        /// own limit, so it does not use up the one of the other tests.
+        #[test]
+        fn a_tree_with_many_busy_files_waits_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let files: Vec<_> = (0..200)
+                .map(|n| {
+                    let path = dir.path().join(format!("f{n}"));
+                    (held(&path), path)
+                })
+                .collect();
+            let failed = failed();
+            let start = Instant::now();
+            for (_, path) in &files {
+                let waits = BusyWait::with(failed);
+                let e = retry(waits, || fs::remove_file(path), is_busy).unwrap_err();
+                assert!(is_busy(&e), "{e:?}");
+            }
+            let time = start.elapsed();
+            assert!(time < BUSY_LIMIT * 2, "{time:?}");
+            assert!(files.iter().all(|(_, path)| path.exists()));
+        }
+
+        #[test]
+        fn a_refused_rename_fails_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let new = dir.path().join("new");
+            fs::write(&new, b"new").unwrap();
+            let sub = dir.path().join("sub");
+            fs::create_dir(&sub).unwrap();
+            let file = dir.path().join("file");
+            fs::write(&file, b"old").unwrap();
+            let mut permissions = fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&file, permissions).unwrap();
+
+            let start = Instant::now();
+            for to in [&sub, &file] {
+                let e = rename(&new, to).unwrap_err();
+                assert_eq!(e.raw_os_error(), Some(5), "{e:?}");
+            }
+            let time = start.elapsed();
+            assert!(time < Duration::from_secs(1), "{time:?}");
+        }
     }
 }

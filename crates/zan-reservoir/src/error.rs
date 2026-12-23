@@ -67,8 +67,8 @@ impl Error {
             Error::Offline { .. } => Code::OfflineMissing,
             Error::Api { .. } => Code::RequestFailed,
             Error::BadData { .. } => Code::VerifyFailed,
-            Error::Fs(e) => io_code(e.kind()),
-            Error::Io { source, .. } => io_code(source.kind()),
+            Error::Fs(e) => Code::of_io(e.io()),
+            Error::Io { source, .. } => Code::of_io(source),
         }
     }
 
@@ -91,18 +91,10 @@ impl Error {
             Error::BadData { .. } => diagnostic.hint(
                 "Run the command again later. If the error stays, report it to the Reservoir maintainers",
             ),
+            Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
-    }
-}
-
-fn io_code(kind: io::ErrorKind) -> Code {
-    match kind {
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-            Code::PermissionDenied
-        }
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-        _ => Code::Internal,
     }
 }
 

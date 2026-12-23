@@ -117,13 +117,18 @@ impl Repo<'_> {
     /// and renames them into place: the tags, the pack, then the index. A
     /// crash leaves no index or an index that does not match the pack, and
     /// [`Repo::rev_pack`] does not take that as a pack.
-    pub(crate) fn build_pack(&self, rev: &Rev, history: &[u8]) -> Result<RevPack, Error> {
+    pub(crate) fn build_pack(
+        &self,
+        rev: &Rev,
+        history: &[u8],
+        lock: &LockFile,
+    ) -> Result<RevPack, Error> {
         let staging = self
             .store()
             .tmp_dir()
             .join(format!("git-{}-pack-{}", self.id(), unique()));
         fs::create_dir_all(&staging).map_err(Error::io("create directory", &staging))?;
-        let result = self.build_pack_in(rev, history, &staging);
+        let result = self.build_pack_in(rev, history, &staging, lock);
         let _ = zan_store::remove_tree(&staging);
         result
     }
@@ -139,7 +144,13 @@ impl Repo<'_> {
         Ok(())
     }
 
-    fn build_pack_in(&self, rev: &Rev, history: &[u8], staging: &Path) -> Result<RevPack, Error> {
+    fn build_pack_in(
+        &self,
+        rev: &Rev,
+        history: &[u8],
+        staging: &Path,
+        lock: &LockFile,
+    ) -> Result<RevPack, Error> {
         let git = self.store().git();
         // The HEAD of the store names a branch that does not exist. With
         // such a HEAD, git pack-objects looks for the name `HEAD` in all
@@ -154,7 +165,7 @@ impl Repo<'_> {
             "HEAD",
             rev.as_str(),
         ]);
-        git.run(head, "update-ref", None)?;
+        git.run_locked(head, "update-ref", None, lock)?;
         // The objects of the commit, with their paths, which help git find
         // deltas. Then all commits of the history, with no trees.
         let mut cmd = git.local();
@@ -199,7 +210,7 @@ impl Repo<'_> {
         self.remove_rev_pack(rev)?;
         for (from, to) in [(&new_tags, &tag_file), (&new_pack, &pack), (&new_idx, &idx)] {
             sync_read_only(from)?;
-            fs::rename(from, to).map_err(Error::io("rename", from))?;
+            zan_fs::rename(from, to).map_err(Error::io("rename", from))?;
         }
         zan_fs::sync_dir(&dir)?;
         Ok(RevPack {

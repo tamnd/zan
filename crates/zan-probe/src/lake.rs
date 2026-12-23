@@ -82,7 +82,7 @@ struct RunDir(PathBuf);
 impl Drop for RunDir {
     fn drop(&mut self) {
         // This removes the links, not the files that they point to.
-        let _ = fs::remove_dir_all(&self.0);
+        zan_fs::clean_dir(&self.0);
     }
 }
 

@@ -111,6 +111,8 @@
 //! `Replayed` or `Reused` for the artifacts of the cache
 //! (`replayCachedIfUpToDate`).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod config;
 pub mod env;
 mod plan;

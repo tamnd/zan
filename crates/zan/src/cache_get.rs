@@ -826,7 +826,7 @@ fn remember_workspace(root: &Path, toolchain: &Path, before: Option<String>) {
             let _ = zan_fs::write_atomic(&file, hash.as_bytes());
         }
         None => {
-            let _ = fs::remove_file(&file);
+            zan_fs::clean_file(&file);
         }
     }
 }
