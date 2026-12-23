@@ -1215,7 +1215,7 @@ impl<'a> Session<'a> {
         if let Some(prefetch) = self.prefetch {
             source.prefetch_packages(prefetch);
         }
-        source.prefetch_refs(&refs_wanted(&input));
+        source.prefetch_refs(&refs_wanted(&input, wanted.epoch));
         let result = choose(wanted, &input, &mut source, &mut events, out);
         // zan shows the conflicts of pins of the last round only: each
         // round can meet them again.
@@ -1587,8 +1587,11 @@ fn read_root(
 
 /// The Git URLs of the `require`s of the root whose refs the resolver
 /// asks for: each one that it updates, with a revision that is not a
-/// commit. `LAKE_PKG_URL_MAP` changes the URL, as in the resolver.
-fn refs_wanted(input: &Input) -> Vec<String> {
+/// commit. `LAKE_PKG_URL_MAP` changes the URL, as in the resolver. With
+/// each URL comes whether the branches and tags can be enough, as for
+/// [`zan_resolver::Source::branches_and_tags`]: from Lean v4.35, for a
+/// revision with no `/` that is not `HEAD`.
+fn refs_wanted(input: &Input, epoch: UpdateEpoch) -> Vec<(String, bool)> {
     input
         .root
         .requires
@@ -1599,7 +1602,12 @@ fn refs_wanted(input: &Input) -> Vec<String> {
                 let commit = rev.as_deref().is_some_and(|rev| {
                     rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
                 });
-                (!commit).then(|| input.url_map.get(&r.name).unwrap_or(url).clone())
+                let branches = epoch.fetches_revisions()
+                    && rev
+                        .as_deref()
+                        .is_none_or(|rev| !rev.is_empty() && rev != "HEAD" && !rev.contains('/'));
+                let url = input.url_map.get(&r.name).unwrap_or(url).clone();
+                (!commit).then_some((url, branches))
             }
             _ => None,
         })

@@ -26,8 +26,11 @@
 //! Checkouts that follow each other run in parallel, at most
 //! [`PARALLEL`] at a time, unless the directory of one is inside the
 //! other. Most of their time goes to git, which waits for the network or
-//! writes files. [`Runner::run_all`] keeps the order of the steps for the
-//! warnings, and a failed checkout does not stop the others of its group.
+//! reads and writes files. Most checkouts only check a clone that is at
+//! its commit, and at most [`PARALLEL_CLONES`] of them make a new clone
+//! at the same time. [`Runner::run_all`] keeps the order of the steps for
+//! the warnings, and a failed checkout does not stop the others of its
+//! group.
 //!
 //! A kill in the middle can leave a clone aside as `.zan-aside-*`. The
 //! aside is always at the top of the packages directory, also for a
@@ -41,6 +44,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,7 +65,10 @@ const ASIDE: &str = ".zan-aside-";
 const COPY: &str = ".zan-copy-";
 
 /// How many checkouts run at the same time.
-const PARALLEL: usize = 4;
+const PARALLEL: usize = 8;
+
+/// How many new clones zan makes at the same time.
+const PARALLEL_CLONES: usize = 4;
 
 /// What [`Runner::remove_clone`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +141,55 @@ pub(crate) struct Runner<'s, 'a> {
     pub(crate) kept: Vec<String>,
     /// The part of [`Runner::kept`] that is not at its commit.
     pub(crate) away: Vec<String>,
+    /// The places for new clones, when the runner runs in a group.
+    slots: Option<&'s Slots>,
+}
+
+/// What a runner of a group did, for [`Runner::run_all`].
+struct Outcome {
+    warnings: Vec<Diagnostic>,
+    kept: Vec<String>,
+    away: Vec<String>,
+    changed: usize,
+    result: Result<(), Error>,
+}
+
+/// A number of places that threads take and give back.
+struct Slots {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Slots {
+    fn new(free: usize) -> Self {
+        Slots {
+            free: Mutex::new(free),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Wait for a free place and take it until the guard drops.
+    fn take(&self) -> Slot<'_> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        while *free == 0 {
+            free = self
+                .freed
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= 1;
+        Slot(self)
+    }
+}
+
+/// A place of [`Slots`]. The drop gives it back.
+struct Slot<'s>(&'s Slots);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.freed.notify_one();
+    }
 }
 
 impl<'s, 'a> Runner<'s, 'a> {
@@ -156,6 +212,7 @@ impl<'s, 'a> Runner<'s, 'a> {
             keep_in_place: false,
             kept: Vec::new(),
             away: Vec::new(),
+            slots: None,
         }
     }
 
@@ -186,12 +243,12 @@ impl<'s, 'a> Runner<'s, 'a> {
                 continue;
             }
             let mut failed = None;
-            for (done, result) in self.run_group(group) {
+            for done in self.run_group(group) {
                 self.warnings.extend(done.warnings);
                 self.kept.extend(done.kept);
                 self.away.extend(done.away);
                 self.changed += done.changed;
-                if let Err(e) = result
+                if let Err(e) = done.result
                     && let Some(earlier) = failed.replace(e)
                 {
                     self.warnings.push(earlier.into());
@@ -207,8 +264,9 @@ impl<'s, 'a> Runner<'s, 'a> {
     /// Run the steps of `group` on at most [`PARALLEL`] threads. Each step
     /// gets a runner of its own for its warnings. The result is in the
     /// order of the steps.
-    fn run_group(&self, group: &[Step]) -> Vec<(Runner<'s, 'a>, Result<(), Error>)> {
+    fn run_group(&self, group: &[Step]) -> Vec<Outcome> {
         let next = AtomicUsize::new(0);
+        let slots = Slots::new(PARALLEL_CLONES);
         let mut done: Vec<_> = group.iter().map(|_| None).collect();
         thread::scope(|scope| {
             let workers: Vec<_> = (0..PARALLEL.min(group.len()))
@@ -221,8 +279,18 @@ impl<'s, 'a> Runner<'s, 'a> {
                                 return mine;
                             };
                             let mut runner = self.empty();
+                            runner.slots = Some(&slots);
                             let result = runner.run(step);
-                            mine.push((i, runner, result));
+                            mine.push((
+                                i,
+                                Outcome {
+                                    warnings: runner.warnings,
+                                    kept: runner.kept,
+                                    away: runner.away,
+                                    changed: runner.changed,
+                                    result,
+                                },
+                            ));
                         }
                     })
                 })
@@ -231,8 +299,8 @@ impl<'s, 'a> Runner<'s, 'a> {
                 let mine = worker
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                for (i, runner, result) in mine {
-                    done[i] = Some((runner, result));
+                for (i, outcome) in mine {
+                    done[i] = Some(outcome);
                 }
             }
         });
@@ -240,7 +308,10 @@ impl<'s, 'a> Runner<'s, 'a> {
     }
 
     /// A runner with the same settings and no warnings yet.
-    fn empty(&self) -> Runner<'s, 'a> {
+    fn empty<'x>(&self) -> Runner<'x, 'a>
+    where
+        's: 'x,
+    {
         Runner {
             ws: self.ws,
             packages_dir: self.packages_dir,
@@ -252,6 +323,7 @@ impl<'s, 'a> Runner<'s, 'a> {
             keep_in_place: self.keep_in_place,
             kept: Vec::new(),
             away: Vec::new(),
+            slots: self.slots,
         }
     }
 
@@ -494,6 +566,7 @@ impl<'s, 'a> Runner<'s, 'a> {
 
     /// Make a new clone at `target`, which does not exist.
     fn fresh(&mut self, rev: &Rev, target: &Path, remote: &RemoteUrl) -> Result<(), Error> {
+        let _slot = self.slots.map(Slots::take);
         let repos = self.git.repos().map_err(Error::Git)?;
         let repo = repos.open(remote).map_err(Error::Git)?;
         repo.checkout(rev, target, remote.as_str(), remote)

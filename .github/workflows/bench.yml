@@ -8,6 +8,10 @@ name: Bench
 # proxy many times, `import Mathlib.Data.Real.Basic` and `import Mathlib`,
 # with `/bin/true` in the same loop as the floor. Set
 # `runs` to 0 to run only this job, and `repeats` to 0 to skip it.
+#
+# The `update` job times `zan update` against `lake update`, cold and warm,
+# for each commit in `update-refs`. Each commit can hold one change, so that
+# the job measures each change on its own.
 
 on:
   workflow_dispatch:
@@ -40,6 +44,14 @@ on:
         description: "Runs of a cold `zan cache get` from a mirror on the runner, after the cold runs."
         required: false
         default: "1"
+      update-runs:
+        description: "Rounds of the update job. 0: no update job."
+        required: false
+        default: "0"
+      update-refs:
+        description: "The commits for the update job, separated by spaces. Empty: the ref only."
+        required: false
+        default: ""
       dirty-background-mb:
         description: "An experiment: each zan run also runs once with vm.dirty_background_bytes set to this many MB, in turns with the default. Empty: no such runs."
         required: false
@@ -408,3 +420,80 @@ jobs:
         with:
           name: repeat
           path: ${{ runner.temp }}/repeat.json
+
+  update:
+    name: Update
+    if: ${{ inputs.update-runs != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the inputs
+        env:
+          LEAN: ${{ inputs.lean }}
+          RUNS: ${{ inputs.update-runs }}
+          REFS: ${{ inputs.update-refs }}
+        run: |
+          [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
+          [[ "$RUNS" =~ ^[1-9][0-9]?$ ]] || { echo "bad update-runs"; exit 1; }
+          [[ "$REFS" =~ ^[0-9A-Za-z._/\ -]*$ ]] || { echo "bad update-refs"; exit 1; }
+          {
+            echo "PROJECT=$RUNNER_TEMP/bench"
+            echo "TOOLCHAIN=leanprover/lean4:$LEAN"
+          } >> "$GITHUB_ENV"
+
+      - name: Build zan for each commit
+        env:
+          REFS: ${{ inputs.update-refs }}
+        run: |
+          refs=${REFS:-$GITHUB_SHA}
+          args=()
+          for ref in $refs; do
+            sha=$(git rev-parse --verify "$ref^{commit}")
+            git worktree add -q --detach "$RUNNER_TEMP/src-$sha" "$sha"
+            (cd "$RUNNER_TEMP/src-$sha" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --locked -p zan)
+            cp target/release/zan "$RUNNER_TEMP/zan-$sha"
+            git worktree remove --force "$RUNNER_TEMP/src-$sha"
+            args+=(--zan "${sha:0:9}=$RUNNER_TEMP/zan-$sha")
+          done
+          rm -rf target
+          echo "ZAN=$RUNNER_TEMP/zan-$sha" >> "$GITHUB_ENV"
+          echo "ZAN_ARGS=${args[*]}" >> "$GITHUB_ENV"
+
+      - name: Install elan and the toolchain
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/elan.tar.gz" \
+            "https://github.com/leanprover/elan/releases/download/v${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none --no-modify-path
+          ~/.elan/bin/elan toolchain install "$TOOLCHAIN"
+          "$ZAN" toolchain install "$TOOLCHAIN"
+
+      - name: Make the Mathlib project
+        env:
+          LEAN: ${{ inputs.lean }}
+        run: |
+          cd "$RUNNER_TEMP"
+          "$ZAN" new bench --mathlib="$LEAN" --no-artifacts
+          rm -rf "$PROJECT/.lake"
+          ls -la "$PROJECT"
+
+      - name: Time the updates
+        env:
+          RUNS: ${{ inputs.update-runs }}
+        run: |
+          set -o pipefail
+          # shellcheck disable=SC2086
+          PATH="$HOME/.elan/bin:$PATH" python3 -I .github/scripts/update-bench.py --project "$PROJECT" \
+            --lake "$HOME/.elan/bin/lake" $ZAN_ARGS --runs "$RUNS" --out "$RUNNER_TEMP/update.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: update
+          path: ${{ runner.temp }}/update.json

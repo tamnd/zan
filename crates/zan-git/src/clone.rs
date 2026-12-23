@@ -1,11 +1,15 @@
 //! The clones of packages in a project, as Lake or zan left them.
 //!
 //! zan reads and changes these clones only with local git commands. A
-//! command never fetches: the commands allow no network protocol.
+//! command never fetches: the commands allow no network protocol. Only
+//! [`Git::clone_state`] reads a plain clone from its files, as git reads
+//! them, because it runs for each clone in each `zan sync`.
 
+use std::fs;
 use std::path::Path;
 use std::process::{Output, Stdio};
 
+use crate::config;
 use crate::error::Error;
 use crate::git::{Git, clean_stderr};
 use crate::rev::Rev;
@@ -22,12 +26,23 @@ pub struct CloneState {
 impl Git {
     /// Reads the clone in `dir`. Gives `None` if `dir` has no `.git`.
     ///
+    /// A clone of zan or Lake has the commit in `.git/HEAD` and the URL in
+    /// `.git/config`, and zan then reads the two files with no git. For
+    /// other clones, such as one on a branch or one with an `include` in
+    /// its config, zan asks git.
+    ///
     /// # Errors
     ///
     /// git cannot start, or it cannot read the clone.
     pub fn clone_state(&self, dir: &Path) -> Result<Option<CloneState>, Error> {
-        if std::fs::symlink_metadata(dir.join(".git")).is_err() {
+        let git_dir = dir.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&git_dir) else {
             return Ok(None);
+        };
+        if meta.is_dir()
+            && let Some(state) = plain_state(&git_dir)
+        {
+            return Ok(Some(state));
         }
         let head = self.in_clone(dir, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
         let head = if head.status.success() {
@@ -214,6 +229,58 @@ impl Git {
             source,
         })
     }
+}
+
+/// The settings in the environment that change what `git config` gives.
+const CONFIG_VARS: [&str; 3] = ["GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"];
+
+/// The state of a plain clone with its `.git` directory at `git_dir`, read
+/// from its files. `None` if only git can tell it: `HEAD` is not a commit
+/// hash, a part of the repository is in another place, or the config has
+/// a setting that zan does not read, such as an `include` or an
+/// extension. The local config comes after the global one, so its
+/// `remote.origin.url` is the one that `git config --get` gives.
+fn plain_state(git_dir: &Path) -> Option<CloneState> {
+    if CONFIG_VARS
+        .iter()
+        .any(|var| std::env::var_os(var).is_some())
+    {
+        return None;
+    }
+    // git takes a directory as a repository only with these.
+    if !git_dir.join("objects").is_dir() || !git_dir.join("refs").is_dir() {
+        return None;
+    }
+    if fs::symlink_metadata(git_dir.join("commondir")).is_ok() {
+        return None;
+    }
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.strip_suffix('\n').unwrap_or(&head);
+    if head.len() != 40 {
+        return None;
+    }
+    let head = Rev::parse(head).ok()?;
+    let text = fs::read_to_string(git_dir.join("config")).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        // A value that goes on in the next line, or a section of the old
+        // form `[remote.origin]`, which git reads in another way.
+        let old_section = line.starts_with('[') && !line.contains('"') && line.contains('.');
+        if line.ends_with('\\') || old_section {
+            return None;
+        }
+    }
+    let entries = config::parse(&text);
+    let other =
+        |e: &config::Entry| matches!(e.section.as_str(), "include" | "includeif" | "extensions");
+    if entries.iter().any(other) {
+        return None;
+    }
+    let origin = config::get(&entries, "remote", "origin", "url")?;
+    Some(CloneState {
+        head: Some(head),
+        origin: Some(origin),
+    })
 }
 
 /// The error of a local git command that failed.

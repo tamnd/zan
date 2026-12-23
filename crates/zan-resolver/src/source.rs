@@ -160,6 +160,16 @@ pub trait Source {
     /// The refs of the Git remote at `url`.
     fn refs(&mut self, url: &str) -> Result<Refs, SourceError>;
 
+    /// The branches and tags of the Git remote at `url`, with no `HEAD`.
+    /// A remote can have many other refs, such as `refs/pull/*` on
+    /// GitHub, so this answer can be much smaller than that of
+    /// [`Source::refs`]. The answer can also have more refs. The default
+    /// answer is `None`, and the resolver then asks [`Source::refs`].
+    fn branches_and_tags(&mut self, url: &str) -> Result<Option<Refs>, SourceError> {
+        let _ = url;
+        Ok(None)
+    }
+
     /// The commit of the object `oid` in the remote at `url`, if the remote
     /// has the object. `oid` is a full hash. For an annotated tag the
     /// answer is the commit of the tag. Lake fetches a full hash with

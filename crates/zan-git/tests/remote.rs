@@ -126,6 +126,31 @@ fn exists_sees_files_and_directories() {
 }
 
 #[test]
+fn ls_remote_branches_gives_the_branches_and_tags_only() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let c1 = fx.revs[1].as_str();
+    fx.git(&fx.bare, &["update-ref", "refs/pull/1/head", c1]);
+    let repo = repos.open(&remote).unwrap();
+    let all = repo.ls_remote(&remote).unwrap();
+    let some = repo.ls_remote_branches(&remote).unwrap();
+    let names = |refs: &zan_git::RemoteRefs| -> Vec<String> {
+        refs.refs.iter().map(|r| r.name.clone()).collect()
+    };
+    assert!(names(&all).contains(&"refs/pull/1/head".to_owned()));
+    assert_eq!(some.head, None);
+    let kept: Vec<_> = all
+        .refs
+        .iter()
+        .filter(|r| r.name.starts_with("refs/heads/") || r.name.starts_with("refs/tags/"))
+        .cloned()
+        .collect();
+    assert_eq!(some.refs, kept);
+}
+
+#[test]
 fn clone_state_reads_head_and_origin_and_sees_changes() {
     let fx = Fixture::new();
     let store = fx.store("store");
@@ -152,6 +177,64 @@ fn clone_state_reads_head_and_origin_and_sees_changes() {
     git.set_origin(&dir, "https://example.com/other").unwrap();
     let state = git.clone_state(&dir).unwrap().unwrap();
     assert_eq!(state.origin.as_deref(), Some("https://example.com/other"));
+}
+
+/// The state that git gives for the clone in `dir`.
+fn state_of_git(fx: &Fixture, dir: &std::path::Path) -> zan_git::CloneState {
+    let head = fx.git(dir, &["rev-parse", "HEAD"]);
+    let origin = fx.git(dir, &["config", "--get", "remote.origin.url"]);
+    zan_git::CloneState {
+        head: Some(Rev::parse(head.trim()).unwrap()),
+        origin: Some(origin.trim_end().to_owned()),
+    }
+}
+
+#[test]
+fn clone_state_from_the_files_is_the_state_from_git() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let git = fx.zan_git();
+    let config = |dir: &std::path::Path| dir.join(".git").join("config");
+    let add = |dir: &std::path::Path, text: &str| {
+        let mut all = std::fs::read_to_string(config(dir)).unwrap();
+        all.push_str(text);
+        std::fs::write(config(dir), all).unwrap();
+    };
+
+    let zan = fx.path("work/zan");
+    fx.checkout(&repos, &fx.revs[1], &zan);
+    let lake = fx.path("work/lake");
+    fx.lake_clone(&fx.revs[0], &lake);
+    // A clone on a branch, which only git reads.
+    let branch = fx.path("work/branch");
+    fx.lake_clone(&fx.revs[0], &branch);
+    fx.git(&branch, &["checkout", "-q", "main"]);
+    // An include that sets another URL.
+    let include = fx.path("work/include");
+    fx.lake_clone(&fx.revs[0], &include);
+    let other = fx.path("other.config");
+    std::fs::write(
+        &other,
+        "[remote \"origin\"]\n\turl = https://example.com/in\n",
+    )
+    .unwrap();
+    // A `\` in a git config starts an escape, so a Windows path needs `/`.
+    let other = other.display().to_string().replace('\\', "/");
+    add(&include, &format!("[include]\n\tpath = {other}\n"));
+    // A value with quotes and a comment, and a second URL.
+    let quoted = fx.path("work/quoted");
+    fx.lake_clone(&fx.revs[0], &quoted);
+    add(
+        &quoted,
+        "[Remote \"origin\"]\n\tURL = \"https://example.com/a b\" ; note\n",
+    );
+    for dir in [&zan, &lake, &branch, &include, &quoted] {
+        let state = git.clone_state(dir).unwrap().unwrap();
+        assert_eq!(state, state_of_git(&fx, dir), "{}", dir.display());
+    }
+    let state = git.clone_state(&include).unwrap().unwrap();
+    assert_eq!(state.origin.as_deref(), Some("https://example.com/in"));
 }
 
 #[test]

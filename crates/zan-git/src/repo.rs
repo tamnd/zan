@@ -330,6 +330,30 @@ impl Repo<'_> {
         Ok(RemoteRefs::parse(&String::from_utf8_lossy(&output.stdout)))
     }
 
+    /// The branches and tags of the remote `from`, as `git ls-remote
+    /// --heads --tags` gives them, with no `HEAD`. With protocol version
+    /// 2, git asks the server for these refs only. A remote such as
+    /// GitHub has many more refs in `refs/pull`, so the answer is much
+    /// smaller than that of [`Repo::ls_remote`]. With an older protocol,
+    /// the server sends all refs and git keeps these.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Repo::ls_remote`].
+    pub fn ls_remote_branches(&self, from: &RemoteUrl) -> Result<RemoteRefs, Error> {
+        {
+            let _lock = self.lock()?;
+            self.prepare()?;
+        }
+        let git = &self.store.git;
+        let mut cmd = git.remote(from);
+        cmd.arg("--git-dir")
+            .arg(&self.path)
+            .args(["ls-remote", "--heads", "--tags", "origin"]);
+        let output = git.run(cmd, "ls-remote", Some(from))?;
+        Ok(RemoteRefs::parse(&String::from_utf8_lossy(&output.stdout)))
+    }
+
     /// The tag `tag` as the store has it, for example `v4.36.0`, in the
     /// form that [`Repo::ls_remote`] gives: the name is `refs/tags/<tag>`,
     /// and `peeled` is the commit of an annotated tag. Each fetch into the
