@@ -191,7 +191,12 @@ fn check(
                 out.warn_diagnostic(diagnostic);
             }
             if let Some(unsure) = unsure {
-                out.warn(&unsure);
+                out.warn(&unsure.text);
+                if global.verbose > 0
+                    && let Some(why) = &unsure.why
+                {
+                    out.note(why);
+                }
             }
             Ok(project.root)
         }

@@ -363,11 +363,65 @@ pub(crate) enum Verdict {
     Go {
         /// One Z0211 warning for each allowed package that compiles.
         allowed: Vec<Diagnostic>,
-        /// The warning for the cached modules that zan cannot check.
-        unsure: Option<String>,
+        /// What zan says of the cached modules that it cannot check.
+        unsure: Option<Unsure>,
     },
     /// Lake must not run.
     Stop(Diagnostic),
+}
+
+/// What zan says of the cached modules that it cannot check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unsure {
+    /// The text for the user.
+    pub(crate) text: String,
+    /// Whether the text is a warning in each case. A text that is not one
+    /// is a note of `-v` in the proxy.
+    pub(crate) plain: bool,
+    /// Why zan cannot check them, for `-v`.
+    pub(crate) why: Option<String>,
+}
+
+impl Unsure {
+    /// The text for `unsure` cached modules that zan cannot check. In
+    /// `partial`, Lake's `translate-config` read the lakefiles in place of
+    /// the probe. `windows` is true if the reason is that zan has no probe
+    /// on Windows.
+    fn new(unsure: usize, partial: &[Name], windows: bool) -> Self {
+        if partial.is_empty() {
+            return Self {
+                text: format!(
+                    "zan cannot tell if Lake compiles {} of dependencies that should come from the cache. Run `zan plan` to see them",
+                    modules(unsure)
+                ),
+                plain: false,
+                why: None,
+            };
+        }
+        let on = if windows { " on Windows" } else { "" };
+        let cause = if windows {
+            "zan has no probe on Windows"
+        } else {
+            "zan did not use the probe"
+        };
+        let names: Vec<String> = partial.iter().map(|p| format!("`{p}`")).collect();
+        let lakefiles = if names.len() == 1 {
+            "the lakefile of"
+        } else {
+            "the lakefiles of"
+        };
+        Self {
+            text: format!(
+                "zan cannot check this build{on}: it cannot tell if Lake compiles {} that should come from the cache",
+                modules(unsure)
+            ),
+            plain: true,
+            why: Some(format!(
+                "{cause}, so Lake's `translate-config` read {lakefiles} {}. Its output leaves out custom targets, so zan cannot be sure what Lake builds for these packages. Run `zan plan` to see them",
+                names.join(", ")
+            )),
+        }
+    }
 }
 
 /// The cached modules of one package that Lake compiles.
@@ -447,7 +501,8 @@ pub(crate) fn check(
     command: &Command<'_>,
     moving: (&[Mover], &GlobalArgs),
 ) -> Verdict {
-    let (groups, unsure) = sort(plan, &cached_packages(&project.ws), allow);
+    let cached = cached_packages(&project.ws);
+    let (groups, unsure) = sort(plan, &cached, allow);
     let (allowed, refused): (Vec<Group>, Vec<Group>) = groups
         .into_iter()
         .partition(|g| allow.by(&g.package.to_string_unescaped()).is_some());
@@ -467,10 +522,24 @@ pub(crate) fn check(
             })
             .collect();
         let unsure = (unsure > 0).then(|| {
-            format!(
-                "zan cannot tell if Lake compiles {} of dependencies that should come from the cache. Run `zan plan` to see them",
-                modules(unsure)
-            )
+            // The packages that zan cannot check because Lake read their
+            // lakefiles. An allowed package does not count.
+            let mut partial: Vec<Name> = Vec::new();
+            for entry in plan
+                .unknown
+                .iter()
+                .chain(&plan.mismatch)
+                .chain(&plan.may_build)
+            {
+                if let Some(package) = cached_package(&cached, entry)
+                    && project.loaded.partial(package)
+                    && allow.by(&package.to_string_unescaped()).is_none()
+                    && !partial.contains(package)
+                {
+                    partial.push(package.clone());
+                }
+            }
+            Unsure::new(unsure, &partial, cfg!(windows))
         });
         return Verdict::Go { allowed, unsure };
     }
@@ -1248,16 +1317,22 @@ fn lake_build(
         &command,
         (&movers, &global),
     );
+    let mut warnings = Vec::new();
     if let Verdict::Go {
         unsure: Some(unsure),
         ..
     } = &verdict
     {
-        notes.push(unsure.clone());
+        if unsure.plain {
+            warnings.push(unsure.text.clone());
+        } else {
+            notes.push(unsure.text.clone());
+        }
+        notes.extend(unsure.why.clone());
     }
     Proxy::Checked {
         verdict,
-        warnings: Vec::new(),
+        warnings,
         notes,
     }
 }
@@ -1265,6 +1340,45 @@ fn lake_build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_for_modules_that_zan_cannot_check_says_why_with_v() {
+        let mathlib = Name::from_strs(["mathlib"]);
+        let batteries = Name::from_strs(["batteries"]);
+        let usual = Unsure::new(3, &[], true);
+        assert_eq!(
+            usual.text,
+            "zan cannot tell if Lake compiles 3 modules of dependencies that should come from the cache. Run `zan plan` to see them"
+        );
+        assert!(!usual.plain);
+        assert_eq!(usual.why, None);
+
+        let windows = Unsure::new(182, std::slice::from_ref(&mathlib), true);
+        assert_eq!(
+            windows.text,
+            "zan cannot check this build on Windows: it cannot tell if Lake compiles 182 modules that should come from the cache"
+        );
+        assert!(windows.plain);
+        assert_eq!(
+            windows.why.as_deref(),
+            Some(
+                "zan has no probe on Windows, so Lake's `translate-config` read the lakefile of `mathlib`. Its output leaves out custom targets, so zan cannot be sure what Lake builds for these packages. Run `zan plan` to see them"
+            )
+        );
+
+        let other = Unsure::new(1, &[mathlib, batteries], false);
+        assert_eq!(
+            other.text,
+            "zan cannot check this build: it cannot tell if Lake compiles 1 module that should come from the cache"
+        );
+        assert!(other.plain);
+        assert_eq!(
+            other.why.as_deref(),
+            Some(
+                "zan did not use the probe, so Lake's `translate-config` read the lakefiles of `mathlib`, `batteries`. Its output leaves out custom targets, so zan cannot be sure what Lake builds for these packages. Run `zan plan` to see them"
+            )
+        );
+    }
 
     /// An entry of a plan for the module `module` of `package`.
     fn entry(module: &str, package: &str) -> zan_plan::Entry {
