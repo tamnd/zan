@@ -110,6 +110,7 @@ use zan_workspace::{
     ConfigAt, ConfigReader, DEFAULT_PACKAGES_DIR, Lakefiles, PackageConfig, ProbeReader, lake_name,
 };
 
+use self::plain::Conflicts;
 use crate::Output;
 use crate::active::{self, Found as Active};
 use crate::toolchain::Context;
@@ -1022,8 +1023,7 @@ impl<'a> Session<'a> {
             match round.outcome {
                 Outcome::Done(resolution) => {
                     if job.plain() {
-                        let warnings =
-                            plain::pin_conflicts(&round.conflicts, &resolution, job.solves());
+                        let warnings = round.conflicts.warnings(&resolution, job.solves());
                         for warning in warnings {
                             out.warn_diagnostic(&warning);
                         }
@@ -1193,18 +1193,9 @@ impl<'a> Session<'a> {
         let result = choose(wanted, &input, &mut source, &mut events, out);
         // zan shows the conflicts of pins of the last round only: each
         // round can meet them again.
-        let (mut conflicts, events): (Vec<_>, Vec<_>) = events
-            .into_iter()
-            .partition(|e| matches!(e, zan_resolver::Event::PinConflict { .. }));
+        let (mut conflicts, events) = Conflicts::split(events);
         if matches!(result, Ok(Outcome::Done(_))) && wanted.job.plain() && global.verbose == 0 {
-            conflicts.retain(|conflict| {
-                plain::pin_matters(
-                    conflict,
-                    &wanted.job.to_update,
-                    &input.root.requires,
-                    &mut source,
-                )
-            });
+            conflicts.keep_important(&wanted.job.to_update, &input.root.requires, &mut source);
         }
         let mut hooks = std::mem::take(&mut source.hooks);
         if root_hooks != Some(0) {
@@ -1283,7 +1274,7 @@ struct Round {
     outcome: Outcome,
     /// The conflicts of pins that the resolver met. In a plain run with
     /// no `-v`, only the ones that need the user.
-    conflicts: Vec<zan_resolver::Event>,
+    conflicts: Conflicts,
     /// Whether `lake update` gives the same manifest.
     like_lake: bool,
 }

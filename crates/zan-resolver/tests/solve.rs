@@ -415,7 +415,7 @@ fn toolchain_of_the_project() {
     input.update_toolchain = false;
     assert_eq!(
         w.conflict(&input),
-        r"error[Z0403]: `mathlib` does not work with the Lean version of your project
+        r"error[Z0403]: `mathlib` needs another Lean version than your project
   `mathlib` needs Lean `v4.37.0` or newer: see its `lean-toolchain`
   Your project has Lean `v4.36.0`: see `lean-toolchain`
   Your `lakefile.toml` requires `mathlib` at `v4.37.0`
@@ -469,7 +469,7 @@ fn exact_toolchain() {
     let e = w.solve_with(&input, options).unwrap_err();
     assert_eq!(
         text(&e),
-        r"error[Z0403]: `cli` does not work with the Lean version of your project
+        r"error[Z0403]: `cli` needs another Lean version than your project
   `cli` needs Lean `v4.36.0` and no other version: see its `lean-toolchain`
   Your project has Lean `v4.37.0`: see `lean-toolchain`
   Your `lakefile.toml` requires `cli` at `v1`

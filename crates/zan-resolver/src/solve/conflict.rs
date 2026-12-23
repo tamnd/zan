@@ -286,7 +286,7 @@ impl Clash {
             ),
             Some(_) => (
                 Code::ToolchainConflict,
-                format!("{all} does not work with the Lean version of your project"),
+                format!("{all} needs another Lean version than your project"),
             ),
             None => (
                 Code::NoSolution,

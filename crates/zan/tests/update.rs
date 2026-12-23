@@ -1068,6 +1068,12 @@ fn a_pin_that_the_kept_commit_does_not_fit_gets_a_warning() {
     // `d` fits, so it is not in the warning.
     assert!(!stderr.contains("  d: the manifest"), "{stderr}");
     assert!(stderr.contains("`zan update c --promote`"), "{stderr}");
+    assert!(
+        stderr.contains("`zan update --resolver pubgrub`"),
+        "{stderr}"
+    );
+    let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
+    assert!(!stderr.contains("pubgrub"), "{stderr}");
 }
 
 #[test]
@@ -1101,6 +1107,7 @@ fn a_pin_of_mathlib_gets_a_note_about_the_cache() {
     let stderr = ok(&home.zan(&ws, &["update"]));
     assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
     assert!(stderr.contains(note), "{stderr}");
+    assert!(!stderr.contains("pubgrub"), "{stderr}");
     assert!(
         stderr.contains("Lake does not use the pins of Mathlib for c, d,")
             || stderr.contains("Lake does not use the pins of Mathlib for d, c,"),

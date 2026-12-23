@@ -22,6 +22,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Changed
 
+- When Lake keeps a commit that does not fit what a direct dependency needs, the warning Z0408 now also names `zan update --resolver pubgrub`. zan does not run the solver for this.
 - `zan cache get` for Mathlib no longer waits for the toolchain install: it clones the packages, computes the hashes and downloads while the install runs, and only the unpack waits. A failed install stops the downloads at once. In a fresh clone, zan clones the packages from its Git store. Lake still clones them for a manifest older than 1.1.0, a path package, `.lake/package-overrides.json` or `LAKE_PKG_URL_MAP`.
 - `zan new --mathlib` and `zan init --mathlib` no longer run `lake update`. zan gets Mathlib, its packages and its build files itself, and writes the same `lake-manifest.json` as Lake. If zan cannot get the build files, it keeps the project, exits with an error, and says to run `zan cache get` before `lake build`. `--no-artifacts` skips the build files.
 - When the store already has the Mathlib release tag, for example from an earlier project, `zan new --mathlib` takes it from the store and prints its commit. With the packages in the store too, it uses no network to get them.
