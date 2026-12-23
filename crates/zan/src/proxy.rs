@@ -88,61 +88,114 @@ fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> 
     let mut first = prepare("lake", args, global)?;
     let name = first.name.clone();
     #[cfg(unix)]
-    if let Some(fast) = crate::lake::fast(args) {
-        return match crate::lake::run(fast, first, args)? {
-            crate::lake::Ran::Done(code) => Ok(code),
-            crate::lake::Ran::Lake(status) => restart(status, &name, args, global),
-        };
-    }
-    if let Some(dir) = rehash_dir(args) {
-        unshare_hashes(&first.cwd.join(dir));
+    {
+        use crate::lake::Fast;
+        let fast = crate::lake::fast(args);
+        // These read files only, or unpack with new files.
+        if !matches!(fast, Some(Fast::Version | Fast::Print | Fast::CacheGet)) {
+            for dir in project_dirs(args) {
+                keep_tree(&name, &first.cwd.join(dir))?;
+            }
+        }
+        if let Some(fast) = fast {
+            return match crate::lake::run(fast, first, args)? {
+                crate::lake::Ran::Done(code) => Ok(code),
+                crate::lake::Ran::Lake(status) => restart(status, &name, args, global),
+            };
+        }
     }
     first.command.args(args.iter().skip(1));
     let status = wait(first.command)?;
     restart(status, &name, args, global)
 }
 
-/// The project directory of a Lake command with `--rehash` or `-H`, which
-/// makes Lake write the `.hash` files in place. `None` without the option.
-/// `args[0]` is the program.
-fn rehash_dir(args: &[OsString]) -> Option<PathBuf> {
-    let mut dir = PathBuf::from(".");
-    let mut rehash = false;
-    let mut words = args.iter().skip(1);
-    while let Some(word) = words.next() {
-        let Some(text) = word.to_str() else {
+/// Each directory that a Lake command can use as its project: `.` and
+/// each value of `-d` or `--dir`. `args[0]` is the program.
+///
+/// Lake takes `-d p`, `-d=p`, `-dp`, `--dir p` and `--dir=p`, and also
+/// the one word `"-d p"` or `"--dir p"` (src/lake/Lake/Util/Cli.lean).
+/// The list can have more directories than Lake uses, for example when
+/// `-d` is the value of `-K` or comes after `--`. This is safe: zan then
+/// copies the linked files of a project that this Lake does not touch.
+#[cfg(unix)]
+fn project_dirs(args: &[OsString]) -> Vec<PathBuf> {
+    let words: Vec<Option<&str>> = args.iter().skip(1).map(|word| word.to_str()).collect();
+    let mut dirs = vec![PathBuf::from(".")];
+    for (i, word) in words.iter().enumerate() {
+        let Some(word) = word else {
             continue;
         };
-        match text {
-            "--" => break,
-            "--rehash" => rehash = true,
-            "--dir" | "-d" => dir = PathBuf::from(words.next()?),
-            _ if text.starts_with("--dir=") => dir = PathBuf::from(&text["--dir=".len()..]),
-            // A group of short options, such as `-KH`.
-            _ if text.len() > 1
-                && text.starts_with('-')
-                && text[1..].bytes().all(|b| b.is_ascii_alphabetic())
-                && text.contains('H') =>
-            {
-                rehash = true;
+        let value = if let Some(long) = word.strip_prefix("--") {
+            // `--dir=p`, `"--dir p"` or `--dir`, as in `longOption`.
+            let (head, after_eq) = match long.split_once('=') {
+                Some((head, value)) => (head, Some(value)),
+                None => (long, None),
+            };
+            let (name, value) = match head.split_once(' ') {
+                Some((name, value)) => (name, Some(value)),
+                None => (head, after_eq),
+            };
+            if name != "dir" {
+                continue;
             }
-            _ => {}
+            value
+        } else if let Some(rest) = word.strip_prefix("-d") {
+            // `-d`, `-d=p`, `"-d p"` or `-dp`, as in `shortOption`.
+            if rest.is_empty() {
+                None
+            } else if let Some(value) = rest.strip_prefix('=') {
+                Some(value)
+            } else if rest.starts_with(' ') {
+                Some(rest.trim_start())
+            } else {
+                Some(rest)
+            }
+        } else {
+            continue;
+        };
+        match value {
+            Some(value) => dirs.push(PathBuf::from(value)),
+            None => {
+                if let Some(Some(next)) = words.get(i + 1) {
+                    dirs.push(PathBuf::from(next));
+                }
+            }
         }
     }
-    rehash.then_some(dir)
+    dirs.dedup();
+    dirs
 }
 
-/// In a project that links a Mathlib build tree, replace each linked
-/// `.hash` file by a copy, so that Lake cannot change the tree. A failure
-/// is a warning, and Lake runs.
-fn unshare_hashes(root: &Path) {
-    if let Err(e) = zan_cache_mathlib::tree::unshare_hashes(root) {
-        let label = painter().paint(Style::Warning, "warning");
-        let _ = writeln!(
-            io::stderr().lock(),
-            "{label}: zan could not copy the shared `.hash` files in {}: {e}",
-            root.display()
-        );
+/// Before the Lake of the toolchain `name` runs in the project at `root`:
+/// if the project links a Mathlib build tree and this Lake is older than
+/// v4.29.0-rc1, give the project its own copy of each linked file. Such a
+/// Lake writes some build files in place, and as root it would change the
+/// tree. If the copy fails, root gets the error and Lake does not run. A
+/// user gets a warning, because Lake cannot write into the read-only
+/// files of the tree.
+#[cfg(unix)]
+fn keep_tree(name: &str, root: &Path) -> Result<(), Diagnostic> {
+    use zan_cache_mathlib::tree;
+    if crate::cache_get::links_safely(name) || !root.join(tree::RECORD).exists() {
+        return Ok(());
+    }
+    let mut err = io::stderr().lock();
+    let note = painter().paint(Style::Hint, "note");
+    let _ = writeln!(
+        err,
+        "{note}: the Lake of {name} writes some build files in place, so zan copies the files that {} links from a Mathlib build tree",
+        root.display()
+    );
+    match tree::unshare(root) {
+        Ok(_) => Ok(()),
+        Err(e) if crate::cache_get::is_root() => Err(e.to_diagnostic().hint(
+            "zan did not run Lake, because as root it could change the files of other projects",
+        )),
+        Err(e) => {
+            let label = painter().paint(Style::Warning, "warning");
+            let _ = writeln!(err, "{label}: zan could not copy the linked files: {e}");
+            Ok(())
+        }
     }
 }
 
@@ -167,6 +220,10 @@ fn restart(
         io::stderr().lock(),
         "{note}: Lake changed the toolchain from {name} to {new}, so zan runs Lake again"
     );
+    #[cfg(unix)]
+    for dir in project_dirs(args) {
+        keep_tree(&new, &again.cwd.join(dir))?;
+    }
     again.command.args(args.iter().skip(1));
     Ok(exit(wait(again.command)?))
 }
@@ -235,6 +292,8 @@ fn run_lake(
     // `prepare` finds the proxies from `argv[0]`.
     let line = [std::env::args_os().next().unwrap_or_default()];
     let start = |prepared: Prepared| {
+        #[cfg(unix)]
+        keep_tree(&prepared.name, dir)?;
         let mut command = prepared.command;
         command
             .args(args)
@@ -760,28 +819,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rehash_finds_the_project() {
-        let args = |words: &[&str]| -> Vec<OsString> {
-            std::iter::once("lake")
+    fn each_form_of_dir_names_a_project() {
+        let dirs = |words: &[&str]| -> Vec<PathBuf> {
+            let args: Vec<OsString> = std::iter::once("lake")
                 .chain(words.iter().copied())
                 .map(OsString::from)
-                .collect()
+                .collect();
+            project_dirs(&args)
         };
-        assert_eq!(rehash_dir(&args(&["build"])), None);
+        let cwd_and = |dir: &str| vec![PathBuf::from("."), PathBuf::from(dir)];
+        assert_eq!(dirs(&["build"]), vec![PathBuf::from(".")]);
+        assert_eq!(dirs(&["-d", "p", "build", "-K"]), cwd_and("p"));
+        assert_eq!(dirs(&["build", "-d=p"]), cwd_and("p"));
+        assert_eq!(dirs(&["build", "-dp"]), cwd_and("p"));
+        assert_eq!(dirs(&["build", "-d  p"]), cwd_and("p"));
+        assert_eq!(dirs(&["--dir", "p", "build"]), cwd_and("p"));
+        assert_eq!(dirs(&["build", "--dir=p"]), cwd_and("p"));
+        assert_eq!(dirs(&["build", "--dir=a=b"]), cwd_and("a=b"));
+        assert_eq!(dirs(&["build", "--dir p"]), cwd_and("p"));
+        assert_eq!(dirs(&["build", "--dir p=q"]), cwd_and("p"));
+        // `-Rd` is `-R` with the value `d`, and `--dirx` is no option.
+        assert_eq!(dirs(&["-Rd", "p", "--dirx", "q"]), vec![PathBuf::from(".")]);
+        // More directories than Lake uses: the value of `-K`, after `--`.
         assert_eq!(
-            rehash_dir(&args(&["build", "--rehash"])),
-            Some(PathBuf::from("."))
+            dirs(&["-K", "-d", "p", "env", "--", "x", "-d", "q"]),
+            vec![PathBuf::from("."), PathBuf::from("p"), PathBuf::from("q")]
         );
-        assert_eq!(
-            rehash_dir(&args(&["-d", "proj", "build", "-KH"])),
-            Some(PathBuf::from("proj"))
-        );
-        assert_eq!(
-            rehash_dir(&args(&["--dir=p", "build", "-H"])),
-            Some(PathBuf::from("p"))
-        );
-        assert_eq!(rehash_dir(&args(&["env", "--", "x", "-H"])), None);
-        assert_eq!(rehash_dir(&args(&["build", "-Hx1"])), None);
+        assert_eq!(dirs(&["build", "-d"]), vec![PathBuf::from(".")]);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use zan_fs::LockOptions;
 use zan_output::{Event, Mode, Style, format};
 use zan_store::Store;
 use zan_toolchain::{GcRequest, Settings, projects};
+use zan_version::{LeanRelease, Pre, ToolchainName};
 
 use crate::Output;
 use crate::active;
@@ -501,7 +502,9 @@ fn has_mirrors(global: &GlobalArgs) -> bool {
 
 /// The settings to link the build files from a tree in the store, when
 /// the user asks for hard links with `--link-mode hardlink` or
-/// `ZAN_LINK_MODE=hardlink`. Other link modes unpack into the project.
+/// `ZAN_LINK_MODE=hardlink`. Other link modes, and a toolchain whose Lake
+/// may write into the links (see [`links_safely`]), unpack into the
+/// project.
 fn shared<'s>(
     global: &GlobalArgs,
     store: Option<&'s Store>,
@@ -515,6 +518,12 @@ fn shared<'s>(
         display.note("zan links Mathlib build trees only on Linux, so it unpacks into the project");
         return None;
     }
+    if !links_safely(toolchain) {
+        display.note(&format!(
+            "zan links Mathlib build trees only for leanprover/lean4 v4.29.0-rc1 or later, so it unpacks {toolchain} into the project"
+        ));
+        return None;
+    }
     let Some(store) = store else {
         display.note("MATHLIB_CACHE_DIR is set, so the cache is not in the store and zan unpacks into the project");
         return None;
@@ -522,22 +531,37 @@ fn shared<'s>(
     Some(Shared {
         store,
         toolchain: toolchain.to_owned(),
-        private_hashes: is_root(),
     })
+}
+
+/// The Lake of the toolchain `name` leaves linked build files alone: the
+/// name is `leanprover/lean4:vX.Y.Z` or `leanprover/lean4:vX.Y.Z-rcN`
+/// with X.Y at least 4.29. Lake v4.29.0-rc1 and later removes the build
+/// files of a module before Lean writes them. An older Lake writes the
+/// `.ilean` and `.c` files in place. zan does not know what a nightly, a
+/// fork, a linked toolchain or a path gives, so these do not link.
+pub(crate) fn links_safely(name: &str) -> bool {
+    let Ok(ToolchainName::Remote(remote)) = zan_version::parse_resolved(name) else {
+        return false;
+    };
+    if remote.origin != zan_version::DEFAULT_ORIGIN {
+        return false;
+    }
+    match LeanRelease::parse(&remote.release) {
+        LeanRelease::Version {
+            major, minor, pre, ..
+        } => matches!(pre, Pre::Rc(_) | Pre::Release) && (major, minor) >= (4, 29),
+        _ => false,
+    }
 }
 
 /// The process runs as root, which can write into a read-only file.
 #[cfg(unix)]
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     #[allow(unsafe_code, reason = "libc has no safe wrapper for geteuid")]
     // SAFETY: geteuid has no arguments and cannot fail.
     let euid = unsafe { libc::geteuid() };
     euid == 0
-}
-
-#[cfg(not(unix))]
-fn is_root() -> bool {
-    false
 }
 
 /// Print what a `get` did.
@@ -1125,6 +1149,35 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    #[test]
+    fn only_lean_4_29_and_later_links() {
+        for name in [
+            "leanprover/lean4:v4.29.0-rc1",
+            "leanprover/lean4:v4.29.0",
+            "leanprover/lean4:v4.37.1",
+            "leanprover/lean4:v4.100.0",
+            "leanprover/lean4:v5.0.0",
+        ] {
+            assert!(links_safely(name), "{name}");
+        }
+        for name in [
+            "leanprover/lean4:v4.28.1",
+            "leanprover/lean4:v4.24.0",
+            "leanprover/lean4:v4.9.0",
+            "leanprover/lean4:v5.0.0-m1",
+            "leanprover/lean4:nightly-2026-12-20",
+            "leanprover/lean4:pr-release-12345",
+            "leanprover/lean4-nightly:nightly-2026-12-20",
+            "leanprover/lean4-pr-releases:pr-release-12345",
+            "someone/lean4:v4.37.1",
+            "my-local-build",
+            "/opt/lean",
+            "",
+        ] {
+            assert!(!links_safely(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_failed_install_gives_its_error_and_no_leantar() {

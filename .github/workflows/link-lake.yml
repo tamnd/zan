@@ -1,0 +1,122 @@
+name: link_lake
+
+# Check that Lake leaves alone the build files that a project links from a
+# Mathlib build tree (`zan cache get --link-mode hardlink`). The script
+# .github/link-lake/check.sh builds a small project, links its build files
+# into a second project as zan does, and runs Lake there in ten ways: a
+# build after an edit, `--rehash`, `lake clean`, the artifact cache on, and
+# a restore from the artifact cache. The tree must keep its bytes, inodes,
+# modes and times, and each run of Lake must pass.
+#
+# The `lake` job runs the Lake of each release that zan links for, as a
+# user, as root, and as root in a project that a user linked. The `proxy`
+# job runs Lake v4.24.0, which writes some build files in place, through
+# the `lake` proxy of zan, which must copy the linked files first. The
+# workflow runs when the code of the trees changes, and each Monday with
+# the newest Lean release, so that we see it when a new Lake writes its
+# files in a new way.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/zan-cache-mathlib/src/tree.rs
+      - crates/zan/src/proxy.rs
+      - .github/link-lake/**
+      - .github/workflows/link-lake.yml
+  pull_request:
+    paths:
+      - crates/zan-cache-mathlib/src/tree.rs
+      - crates/zan/src/proxy.rs
+      - .github/link-lake/**
+      - .github/workflows/link-lake.yml
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  versions:
+    name: Read the versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The oldest release that zan links for, a stable release, and
+          # the newest release or release candidate.
+          newest=$(gh api 'repos/leanprover/lean4/releases?per_page=20' \
+            --jq '[.[].tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-rc[0-9]+)?$"))][0]')
+          list=$(jq -cn --arg n "${newest#v}" '["4.29.0", "4.37.1", $n] | map(select(. != "")) | unique')
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          echo "Lean versions: $list"
+
+  lake:
+    name: Lake ${{ matrix.lean }}, ${{ matrix.who }}
+    needs: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ${{ fromJSON(needs.versions.outputs.list) }}
+        who: [user, root, root-in-user-project]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Lean
+        env:
+          LEAN: ${{ matrix.lean }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/download" "$RUNNER_TEMP/toolchain"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/download/lean.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v$LEAN/lean-$LEAN-linux.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/download/lean.tar.zst" -C "$RUNNER_TEMP/toolchain"
+          chmod -R a+rX "$RUNNER_TEMP/toolchain"
+      - name: Check
+        env:
+          LEAN: ${{ matrix.lean }}
+          WHO: ${{ matrix.who }}
+        run: |
+          bin="$RUNNER_TEMP/toolchain/lean-$LEAN-linux/bin"
+          PATH="$bin:$PATH" bash .github/link-lake/check.sh "$bin/lake" "$RUNNER_TEMP/work" "$WHO"
+
+  proxy:
+    name: Proxy, Lake 4.24.0, ${{ matrix.who }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        who: [user, root, root-in-user-project]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build -p zan --locked
+      - name: Check
+        env:
+          WHO: ${{ matrix.who }}
+        run: |
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cp target/debug/zan "$bin/lake"
+          cp target/debug/zan "$bin/lean"
+          export ZAN_HOME="$RUNNER_TEMP/zan/home" ZAN_CACHE_DIR="$RUNNER_TEMP/zan/cache"
+          export ZAN_CONFIG_DIR="$RUNNER_TEMP/zan/config" ELAN_HOME="$RUNNER_TEMP/zan/elan"
+          export TOOLCHAIN=leanprover/lean4:v4.24.0 RECORD=1
+          PATH="$bin:$PATH" bash .github/link-lake/check.sh "$bin/lake" "$RUNNER_TEMP/work" "$WHO"

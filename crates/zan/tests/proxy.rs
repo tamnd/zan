@@ -650,6 +650,100 @@ fn lake_uses_the_cache_of_zan_and_no_elan() {
     assert_eq!(out.status.signal(), Some(15), "{:?}", out.status);
 }
 
+/// The Mathlib build directory of a project, as a fake Lake sees it.
+const MATHLIB_LIB: &str = ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib";
+
+// Lake v4.28 and older writes the `.ilean` files in place, as `>` in a
+// shell does. Before such a Lake runs in a project that links a Mathlib
+// build tree, the proxy gives the project its own copy of each linked
+// file, so the tree keeps its bytes. A newer Lake runs with the links.
+#[test]
+fn an_older_lake_gets_copies_of_the_linked_files() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let home = Home::new();
+    let tree = [
+        home.file("tree/A.ilean", "tree"),
+        home.file("tree/A.olean", "olean"),
+    ];
+    for file in &tree {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    let link = |release: &str| {
+        let project = home.dir(&format!("p-{release}"));
+        home.file(
+            &format!("p-{release}/lean-toolchain"),
+            &format!("{release}\n"),
+        );
+        home.file(
+            &format!("p-{release}/.lake/zan/mathlib-tree-v1"),
+            &format!("{}\n", "a".repeat(64)),
+        );
+        let lib = project.join(MATHLIB_LIB);
+        fs::create_dir_all(&lib).unwrap();
+        for file in &tree {
+            fs::hard_link(file, lib.join(file.file_name().unwrap())).unwrap();
+        }
+        (project, lib)
+    };
+
+    let (project, lib) = link("v4.29.0");
+    home.program("v4.29.0", "lake", "echo built\n");
+    let out = home
+        .command(&lake, &project, &[bin])
+        .arg("build")
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out), "built\n");
+    assert_eq!(text(&out.stderr), "");
+    assert_eq!(fs::metadata(lib.join("A.ilean")).unwrap().nlink(), 2);
+    assert!(project.join(".lake/zan/mathlib-tree-v1").is_file());
+
+    let (project, lib) = link("v4.24.0");
+    home.program(
+        "v4.24.0",
+        "lake",
+        &format!("printf new > {MATHLIB_LIB}/A.ilean && echo built\n"),
+    );
+    let out = home
+        .command(&lake, &project, &[bin])
+        .arg("build")
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out), "built\n");
+    assert!(
+        text(&out.stderr).contains("writes some build files in place"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(lib.join("A.ilean")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(&tree[0]).unwrap(), "tree");
+    for file in &tree {
+        let meta = fs::metadata(file).unwrap();
+        assert_eq!((meta.mode() & 0o777, meta.nlink()), (0o444, 2));
+        let mine = fs::metadata(lib.join(file.file_name().unwrap())).unwrap();
+        assert_eq!((mine.mode() & 0o777, mine.nlink()), (0o644, 1));
+    }
+    assert_eq!(
+        fs::metadata(lib.join("A.olean"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        fs::metadata(&tree[1]).unwrap().modified().unwrap()
+    );
+    assert!(!project.join(".lake/zan/mathlib-tree-v1").exists());
+
+    // With no links, the next run copies nothing and prints nothing.
+    let out = home
+        .command(&lake, &project, &[bin])
+        .arg("build")
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out), "built\n");
+    assert_eq!(text(&out.stderr), "");
+}
+
 /// A Lake that finds its cache as `Lake/Config/Env.lean` does, and writes
 /// an artifact there. `LAKE_CACHE_DIR` comes first, and an empty value turns
 /// the cache off. Then, under elan, the cache is in the toolchain directory.
