@@ -956,6 +956,9 @@ def compare(plan, code, log, graph, no_build):
     away = moved(plan)
     # A module that did not run: Lake runs a job only after its imports.
     stopped = {m for m in says if m not in did or did[m] in ("Building", *STOPPED)}
+    # With `precompileModules`, a module also waits for the shared library of
+    # an import, and that job can stop first.
+    stopped |= {job.split(" ", 1)[1].split(":")[0] for job in others(log) if job.startswith("Building ")}
     for m in sorted(set(says) | set(did)):
         name, entry = says.get(m, ("no list", {}))
         # The new files of a package can have a module that zan cannot see.
