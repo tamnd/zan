@@ -126,17 +126,26 @@ pub(crate) fn uninstall(
     let cx = Context::new(global)?;
     let store = open_store(&cx.dirs)?;
     for name in toolchains {
-        let remote = zan_toolchain::canonical(name, &cx.cwd, cx.catalogue())
-            .map_err(|e| e.to_diagnostic())?;
-        let removed =
-            zan_toolchain::uninstall(&store, &cx.dirs, &remote).map_err(|e| e.to_diagnostic())?;
-        out.event(
-            &Event::new("toolchain.removed", out.elapsed_ms())
-                .field("name", remote.to_string())
-                .field("path", removed.path.display().to_string()),
-        );
-        out.summary(&format!("Removed {remote}"));
+        uninstall_one(&store, &cx, name, out).map_err(|e| e.to_diagnostic())?;
     }
+    Ok(())
+}
+
+/// Remove one toolchain from the store, and say so.
+pub(crate) fn uninstall_one(
+    store: &Store,
+    cx: &Context,
+    name: &str,
+    out: &Output,
+) -> Result<(), zan_toolchain::Error> {
+    let remote = zan_toolchain::canonical(name, &cx.cwd, cx.catalogue())?;
+    let removed = zan_toolchain::uninstall(store, &cx.dirs, &remote)?;
+    out.event(
+        &Event::new("toolchain.removed", out.elapsed_ms())
+            .field("name", remote.to_string())
+            .field("path", removed.path.display().to_string()),
+    );
+    out.summary(&format!("Removed {remote}"));
     Ok(())
 }
 
@@ -153,7 +162,7 @@ const NO_SYNC: &str = "ZAN_NO_SYNC";
 /// install does not wait for the disk (see [`Store::sync`]). This is only
 /// for a machine that nobody uses after the job: after a power loss the
 /// store can have damaged files, and `zan doctor --deep` finds them.
-fn open_store(dirs: &Dirs) -> Result<Store, Diagnostic> {
+pub(crate) fn open_store(dirs: &Dirs) -> Result<Store, Diagnostic> {
     let sync = syncs(std::env::var_os(NO_SYNC).as_deref());
     Store::open(&dirs.cache)
         .map(|store| store.sync(sync))

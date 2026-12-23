@@ -790,14 +790,15 @@ fn version() {
 fn other_commands_fail_with_a_hint() {
     let home = Home::new();
     let cases: &[(&[&str], &str)] = &[
-        (&["toolchain", "install", "stable"], "zan toolchain install"),
         (&["toolchain", "link", "x", "/y"], "zan --help"),
         (&["toolchain", "gc"], "elan toolchain gc --json"),
         (
             &["toolchain", "gc", "--json", "--delete"],
             "elan toolchain gc --json",
         ),
-        (&["self", "update"], "zan --help"),
+        (&["run", "stable", "lean"], "zan --help"),
+        (&["completions", "bash"], "zan --help"),
+        (&["self", "frobnicate"], "zan --help"),
     ];
     for (args, hint) in cases {
         let output = home.run(Path::new(BIN), "", args, &[]);
