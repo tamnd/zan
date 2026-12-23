@@ -179,8 +179,31 @@ impl Git {
     /// Runs a local git command in the clone `dir`. git does not look for
     /// a repository above `dir`, because the caller checked that `dir`
     /// has `.git`.
-    fn in_clone(&self, dir: &Path, args: &[&str]) -> Result<Output, Error> {
+    pub(crate) fn in_clone(&self, dir: &Path, args: &[&str]) -> Result<Output, Error> {
+        self.in_clone_env(dir, None, args)
+    }
+
+    /// [`Git::in_clone`] with the index file `index` in place of the index
+    /// of the clone.
+    pub(crate) fn in_clone_with_index(
+        &self,
+        dir: &Path,
+        index: &Path,
+        args: &[&str],
+    ) -> Result<Output, Error> {
+        self.in_clone_env(dir, Some(index), args)
+    }
+
+    fn in_clone_env(
+        &self,
+        dir: &Path,
+        index: Option<&Path>,
+        args: &[&str],
+    ) -> Result<Output, Error> {
         let mut cmd = self.local();
+        if let Some(index) = index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
         cmd.env("GIT_NO_LAZY_FETCH", "1")
             .args(["-c", "core.fsmonitor=false", "-C"])
             .arg(dir)
@@ -194,7 +217,7 @@ impl Git {
 }
 
 /// The error of a local git command that failed.
-fn failed(op: &'static str, output: &Output) -> Error {
+pub(crate) fn failed(op: &'static str, output: &Output) -> Error {
     Error::Git {
         op,
         url: None,

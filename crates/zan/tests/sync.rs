@@ -546,6 +546,115 @@ fn locked_warns_for_a_changed_file_at_the_pin() {
 
 /// The file in which [`Repos::mathlib`] saves the configuration of
 /// Mathlib as TOML, for the fake `lake translate-config`.
+#[test]
+fn check_hashes_compares_each_file_with_the_pin() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let args = ["sync", "--offline", "--check", "--hashes", "--no-toolchain"];
+    let text = r.ok(&ws, &args);
+    assert!(
+        text.contains("zan hashed the files of 1 clone and the build files of 0 modules"),
+        "{text}"
+    );
+    // A file that Lake makes shows only with `-v`.
+    let readme = clone(&ws, "a").join("README");
+    fs::write(clone(&ws, "a").join("extra.txt"), "x").unwrap();
+    let text = r.ok(&ws, &args);
+    assert!(!text.contains("extra.txt"), "{text}");
+    let mut verbose = args.to_vec();
+    verbose.push("-v");
+    let text = r.ok(&ws, &verbose);
+    assert!(
+        text.contains("a has 1 file that git does not track: `extra.txt`"),
+        "{text}"
+    );
+
+    // The same size and the same mtime.
+    let time = fs::metadata(&readme).unwrap().modified().unwrap();
+    fs::write(&readme, "other\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&readme)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let out = r.zan(&ws, &args);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("Z0319"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "1 file of a is not as in its pin {}: `README`",
+            &pin(&ws, "a")[..12]
+        )),
+        "{text}"
+    );
+    let mut json = args.to_vec();
+    json.push("--json");
+    let out = r.zan(&ws, &json);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let result: serde_json::Value = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["type"] == "result")
+        .unwrap_or_else(|| panic!("{text}"));
+    let hashes = &result["data"]["hashes"];
+    assert_eq!(hashes["clones"], 1, "{text}");
+    assert_eq!(
+        hashes["packages"][0]["changed"],
+        serde_json::json!(["README"]),
+        "{text}"
+    );
+    assert_eq!(
+        hashes["packages"][0]["untracked"],
+        serde_json::json!(["extra.txt"]),
+        "{text}"
+    );
+}
+
+#[test]
+fn check_hashes_shows_20_files_and_json_has_all() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    let dir = clone(&ws, "a");
+    for i in 0..25 {
+        fs::write(dir.join(format!("new{i:02}.txt")), "x").unwrap();
+    }
+    let args = [
+        "sync",
+        "--offline",
+        "--check",
+        "--hashes",
+        "--no-toolchain",
+        "-v",
+    ];
+    let text = r.ok(&ws, &args);
+    assert!(
+        text.contains("a has 25 files that git does not track: `new00.txt`"),
+        "{text}"
+    );
+    assert!(text.contains("`new19.txt` and 5 more"), "{text}");
+    assert!(!text.contains("new20.txt"), "{text}");
+    let mut json = args.to_vec();
+    json.push("--json");
+    let out = r.zan(&ws, &json);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("new24.txt"), "{text}");
+}
+
+#[test]
+fn hashes_needs_check() {
+    let (r, ws) = (Repos::new(), PathBuf::from("."));
+    let out = r.zan(&ws, &["sync", "--hashes"]);
+    assert_eq!(out.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("--check"), "{text}");
+}
+
 #[cfg(unix)]
 const MATHLIB_TOML: &str = "mathlib-config.toml";
 
@@ -647,6 +756,33 @@ fn sync_gets_the_mathlib_cache_and_then_does_nothing() {
     );
     assert!(
         text.contains("zan did not check the build of app: `lake build` can need the network for a cloud release of it"),
+        "{text}"
+    );
+
+    // A build file with the hash of its trace, and one with another.
+    let lib = clone(&ws, "mathlib").join(".lake/build/lib/lean");
+    fs::create_dir_all(&lib).unwrap();
+    let hash = zan_hash::Hash::of_bytes(b"olean").0;
+    fs::write(lib.join("Mathlib.olean"), "olean").unwrap();
+    fs::write(
+        lib.join("Mathlib.trace"),
+        format!(r#"{{"depHash": "1", "outputs": {{"o": ["{hash:016x}.olean"], "i": ["{hash:016x}.ilean"]}}}}"#),
+    )
+    .unwrap();
+    let args = ["sync", "--offline", "--check", "--hashes"];
+    let text = r.ok(&ws, &args);
+    assert!(
+        text.contains("zan hashed the files of 1 clone and the build files of 1 module"),
+        "{text}"
+    );
+    fs::write(lib.join("Mathlib.olean"), "other").unwrap();
+    let out = r.zan(&ws, &args);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains(
+            "1 build file of mathlib is not as in its trace: `.lake/build/lib/lean/Mathlib.olean`"
+        ),
         "{text}"
     );
 }

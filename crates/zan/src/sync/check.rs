@@ -9,6 +9,10 @@
 //! - with Mathlib, unless `--no-artifacts`, the store has each `.ltar`
 //!   file that the sources need.
 //!
+//! With `--hashes`, it also hashes the files of the clones and the build
+//! files from the Mathlib cache (see [`super::hashes`]). A file that
+//! differs is an error line (Z0319).
+//!
 //! Each part that is missing is an error line (Z0101), and the exit code
 //! is 1. The check says nothing of the build of the other packages: Lake
 //! can still need the network for a cloud release of one of them.
@@ -27,6 +31,7 @@ use zan_output::{Event, Mode, format};
 use zan_store::Store;
 use zan_toolchain::Settings;
 
+use super::hashes::Hashed;
 use super::{Pin, pins, workspace};
 use crate::Output;
 use crate::active;
@@ -94,6 +99,12 @@ pub(super) fn run(
             );
         }
         checked.unchecked = unchecked(ws, manifest);
+        if args.hashes {
+            let builds = !args.no_artifacts && crate::cache_get::depends_on_mathlib(ws);
+            let verbose = global.verbose > 0;
+            let hashed = super::hashes::check(ws, &pins, &away, builds, verbose, &mut missing, out);
+            checked.hashes = Some(hashed);
+        }
     }
     Ok(show(&missing, &checked, toolchain_dir.is_some(), out))
 }
@@ -119,6 +130,8 @@ struct Checked {
     archives: Option<usize>,
     /// The packages whose build zan did not check.
     unchecked: Vec<String>,
+    /// What `--hashes` hashed.
+    hashes: Option<Hashed>,
 }
 
 /// Check that each pin is the `HEAD` of its clone or in the Git store.
@@ -309,6 +322,7 @@ fn show(missing: &[Diagnostic], checked: &Checked, toolchain: bool, out: &Output
                     "commits": checked.commits,
                     "archives": checked.archives,
                     "not_checked": checked.unchecked,
+                    "hashes": checked.hashes.as_ref().map(Hashed::to_json),
                 }),
             );
         out.event(&event);
@@ -323,6 +337,9 @@ fn show(missing: &[Diagnostic], checked: &Checked, toolchain: bool, out: &Output
             super::and_list(&checked.unchecked),
             if checked.unchecked.len() == 1 { "it" } else { "one of them" }
         ));
+    }
+    if let Some(hashed) = &checked.hashes {
+        hashed.show(out);
     }
     if missing.is_empty() {
         let mut parts = Vec::new();

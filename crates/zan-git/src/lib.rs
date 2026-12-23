@@ -37,6 +37,7 @@
 mod clone;
 mod config;
 mod error;
+mod files;
 mod git;
 mod pack;
 mod peek;
@@ -47,6 +48,7 @@ mod verify;
 
 pub use clone::CloneState;
 pub use error::Error;
+pub use files::Files;
 pub use git::{Git, GitVersion, MIN_VERSION};
 pub use pack::{PACK_THREADS, PACKS, RemovedPacks, remove_unused_packs};
 pub use peek::{PEEK_FILTER, Peek};

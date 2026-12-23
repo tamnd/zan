@@ -433,6 +433,7 @@ pub struct UpgradeArgs {
 }
 
 /// Arguments of `zan sync`.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 pub struct SyncArgs {
     /// Do not download build artifacts.
@@ -445,6 +446,11 @@ pub struct SyncArgs {
     /// not have all that `zan sync --offline` needs.
     #[arg(long)]
     pub check: bool,
+    /// With `--check`, also hash each file of the clones and compare it
+    /// with the pin, and each build file from the Mathlib cache with its
+    /// trace.
+    #[arg(long, requires = "check")]
+    pub hashes: bool,
 }
 
 /// Arguments of `zan lock`.
