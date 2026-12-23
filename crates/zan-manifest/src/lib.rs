@@ -27,6 +27,8 @@
 //! Lake's `Manifest.fromJson?`, and the writer follows `Manifest.save`. Each file says which Lean file it comes
 //! from (Apache-2.0).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod error;
 pub mod json;
 mod model;

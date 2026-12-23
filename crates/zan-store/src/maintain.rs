@@ -499,7 +499,7 @@ impl Store {
         // On Windows a directory with an open file in it does not move. A
         // virus scanner can hold a file for a short time, so zan tries again
         // for some time.
-        match zan_fs::retry_busy(|| fs::rename(path, &trash)) {
+        match zan_fs::rename(path, &trash) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) if zan_fs::is_busy(&source) => {
@@ -614,7 +614,7 @@ impl Store {
     pub(crate) fn discard(&self, path: &Path) -> Result<(), Error> {
         let staging = self.staging(TRASH)?;
         let trash = staging.path().join("entry");
-        match fs::rename(path, &trash) {
+        match zan_fs::rename(path, &trash) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(Error::io("rename", path)(e)),
@@ -951,7 +951,8 @@ fn empty_trash(trash: &Path, freed: &mut u64) -> Result<(), Error> {
 /// Delete each file under `path` that is not one of the `kept` inodes, and
 /// each directory that is empty then. A dry run deletes nothing. The result
 /// is the disk bytes of the directories that stay, or `None` if nothing
-/// stays.
+/// stays. A busy file does not wait here, because the next prune tries
+/// again.
 fn thin(path: &Path, kept: &HashSet<(u64, u64)>, dry_run: bool) -> Result<Option<u64>, Error> {
     let Some(meta) = trash_stat(path)? else {
         return Ok(None);
@@ -961,7 +962,7 @@ fn thin(path: &Path, kept: &HashSet<(u64, u64)>, dry_run: bool) -> Result<Option
             return Ok(Some(0));
         }
         if !dry_run {
-            remove_read_only(path)?;
+            remove_tree_once(path).map_err(Error::io("remove", path))?;
         }
         return Ok(None);
     }
@@ -975,7 +976,7 @@ fn thin(path: &Path, kept: &HashSet<(u64, u64)>, dry_run: bool) -> Result<Option
         return Ok(Some(bytes + disk_bytes(&meta)));
     }
     if !dry_run {
-        remove_tree(path).map_err(Error::io("remove", path))?;
+        remove_tree_once(path).map_err(Error::io("remove", path))?;
     }
     Ok(None)
 }
@@ -1070,12 +1071,12 @@ fn tree_bytes(path: &Path) -> Result<u64, Error> {
 /// Remove a read-only file. Windows refuses to remove a read-only file, so
 /// zan clears the flag and tries again. A missing file is not an error.
 fn remove_read_only(path: &Path) -> Result<(), Error> {
-    match fs::remove_file(path) {
+    match zan_fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
             make_writable(path).map_err(Error::io("change the permissions of", path))?;
-            missing(fs::remove_file(path))
+            missing(zan_fs::remove_file(path))
                 .map(drop)
                 .map_err(Error::io("remove", path))
         }
@@ -1103,15 +1104,10 @@ fn remove_read_only(path: &Path) -> Result<(), Error> {
 /// fails with "access denied". zan then tries again for about
 /// [`zan_fs::BUSY_WAIT`].
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    let mut wait = Duration::from_millis(10);
-    let mut waited = Duration::ZERO;
+    let mut waits = zan_fs::BusyWait::new();
     loop {
         match remove_tree_once(path) {
-            Err(e) if busy_in_trash(&e) && waited < zan_fs::BUSY_WAIT => {
-                std::thread::sleep(wait);
-                waited += wait;
-                wait = (wait * 2).min(Duration::from_millis(500));
-            }
+            Err(e) if busy_in_trash(&e) && waits.wait() => {}
             result => return result,
         }
     }
@@ -1146,6 +1142,10 @@ fn remove_tree_once(path: &Path) -> io::Result<()> {
 /// counts as gone (see [`busy_in_trash`]). Else zan tries again, and each
 /// try removes more. After 100 tries the result is the last error. Other
 /// errors, for example "permission denied", come back at once.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "this has its own rules for the next try"
+)]
 fn remove_shared(path: &Path, dir: bool) -> io::Result<()> {
     let mut tries = 0;
     loop {

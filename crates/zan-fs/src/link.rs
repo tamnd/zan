@@ -259,7 +259,7 @@ fn copy_new(src: &Path, dst: &Path) -> Result<()> {
     match fs::copy(src, dst) {
         Ok(_) => Ok(()),
         Err(err) => {
-            let _ = fs::remove_file(dst);
+            crate::clean_file(dst);
             Err(err).at("copy", src)
         }
     }

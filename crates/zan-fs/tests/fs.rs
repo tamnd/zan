@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -111,6 +111,67 @@ fn exclusive_lock_blocks_a_second_holder() {
     drop(held);
     LockOptions::exclusive().try_lock(&path).unwrap();
     assert!(path.exists(), "the lock file stays");
+}
+
+/// The test starts itself two times: as the holder, which it kills, and as
+/// the child of the holder, which goes on.
+#[test]
+fn a_child_keeps_the_lock_after_a_kill_of_the_holder() {
+    use std::process::{Command, Stdio};
+
+    const NAME: &str = "a_child_keeps_the_lock_after_a_kill_of_the_holder";
+    const ROLE: &str = "ZAN_TEST_LOCK_ROLE";
+    const DIR: &str = "ZAN_TEST_LOCK_DIR";
+    let start = |role: &str, dir: &Path, stdin: Stdio| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact"])
+            .env(ROLE, role)
+            .env(DIR, dir)
+            .stdin(stdin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let tmp = std::env::var_os(DIR)
+        .is_none()
+        .then(|| tempfile::tempdir().unwrap());
+    let dir = tmp.as_ref().map_or_else(
+        || PathBuf::from(std::env::var_os(DIR).unwrap()),
+        |tmp| tmp.path().to_path_buf(),
+    );
+    let (path, ready, ended) = (dir.join("c.lock"), dir.join("ready"), dir.join("ended"));
+    match std::env::var(ROLE).as_deref() {
+        Ok("holder") => {
+            let held = LockOptions::exclusive().try_lock(&path).unwrap();
+            let handle = held.for_child().unwrap();
+            let mut child = start("child", &dir, Stdio::from(handle));
+            child.wait().unwrap();
+            return;
+        }
+        Ok(_) => {
+            fs::write(&ready, b"").unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            fs::write(&ended, b"").unwrap();
+            return;
+        }
+        Err(_) => {}
+    }
+    let mut holder = start("holder", &dir, Stdio::null());
+    while !ready.exists() {
+        assert!(holder.try_wait().unwrap().is_none(), "the holder ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let lock = LockOptions::exclusive()
+        .timeout(Some(Duration::from_mins(1)))
+        .lock(&path, |_| {})
+        .unwrap();
+    assert!(ended.exists(), "the lock was free while the child ran");
+    // The holder frees the lock as before.
+    drop(lock);
+    LockOptions::exclusive().try_lock(&path).unwrap();
 }
 
 #[test]

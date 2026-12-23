@@ -104,13 +104,7 @@ impl Error {
             Error::Unsafe(_) | Error::Limit { .. } => Code::UnsafeArchive,
             Error::Sha256Mismatch { .. } => Code::ChecksumMismatch,
             Error::DestNotEmpty(_) => Code::Internal,
-            Error::Io { source, .. } => match source.kind() {
-                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                    Code::PermissionDenied
-                }
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-                _ => Code::Internal,
-            },
+            Error::Io { source, .. } => Code::of_io(source),
         }
     }
 
@@ -128,6 +122,7 @@ impl Error {
             Error::Sha256Mismatch { .. } | Error::SizeMismatch { .. } | Error::TooLarge { .. } => {
                 diagnostic.hint("Run the command again. If the error stays, report it")
             }
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
     }

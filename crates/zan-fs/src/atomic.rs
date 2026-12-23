@@ -5,7 +5,7 @@
 //! If the process stops before the rename, the temporary file stays behind
 //! with a name that starts with `.` and ends with `.tmp`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -151,7 +151,7 @@ impl AtomicFile {
             set_mode(&file, mode).at("set permissions of", &self.temp)?;
         }
         drop(file);
-        fs::rename(&self.temp, &self.target).at("rename", &self.temp)?;
+        crate::rename(&self.temp, &self.target).at("rename", &self.temp)?;
         self.temp = PathBuf::new();
         if self.options.sync_dir {
             sync_dir(parent(&self.target))?;
@@ -180,7 +180,7 @@ impl Drop for AtomicFile {
     fn drop(&mut self) {
         drop(self.file.take());
         if !self.temp.as_os_str().is_empty() {
-            let _ = fs::remove_file(&self.temp);
+            crate::clean_file(&self.temp);
         }
     }
 }
@@ -358,7 +358,7 @@ fn parent(path: &Path) -> &Path {
 #[cfg(unix)]
 fn set_mode(file: &File, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    file.set_permissions(fs::Permissions::from_mode(mode))
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]

@@ -50,6 +50,8 @@
 //! This crate does no I/O. Each file says which Lean file it comes from
 //! (Apache-2.0).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod decode;
 mod edit;
 mod error;

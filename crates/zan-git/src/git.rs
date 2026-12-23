@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use zan_fs::LockFile;
+
 use crate::error::Error;
 use crate::url::{RemoteUrl, Scheme};
 
@@ -328,6 +330,20 @@ impl Git {
         url: Option<&RemoteUrl>,
     ) -> Result<Output, Error> {
         self.run_with_stdin(cmd, op, url, Stdio::null())
+    }
+
+    /// Like [`Git::run`], for a git that writes what `lock` protects. git
+    /// has a handle of the lock as its standard input, so the lock stays
+    /// held while git runs, also if zan is killed.
+    pub(crate) fn run_locked(
+        &self,
+        cmd: Command,
+        op: &'static str,
+        url: Option<&RemoteUrl>,
+        lock: &LockFile,
+    ) -> Result<Output, Error> {
+        let handle = lock.for_child().map_err(Error::io("open", lock.path()))?;
+        self.run_with_stdin(cmd, op, url, Stdio::from(handle))
     }
 
     /// Like [`Git::run`], and git reads `stdin`, for example a file.

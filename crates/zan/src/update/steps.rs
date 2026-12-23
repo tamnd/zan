@@ -387,7 +387,7 @@ impl<'s, 'a> Runner<'s, 'a> {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).map_err(io_error("create", parent))?;
         }
-        fs::rename(&from, &to).map_err(io_error("rename", &from))
+        zan_fs::rename(&from, &to).map_err(io_error("rename", &from))
     }
 
     /// Put the commit in the clone at `dir`.
@@ -496,9 +496,9 @@ impl<'s, 'a> Runner<'s, 'a> {
         let name = encode_name(&rest);
         let base_dir = native(self.ws, &normalize(self.packages_dir));
         let aside = base_dir.join(format!("{ASIDE}{}-{name}", unique()));
-        fs::rename(target, &aside).map_err(io_error("rename", target))?;
+        zan_fs::rename(target, &aside).map_err(io_error("rename", target))?;
         if let Err(e) = self.fresh(rev, target, remote) {
-            let _ = fs::rename(&aside, target);
+            let _ = zan_fs::rename(&aside, target);
             return Err(e);
         }
         if was_clone {
@@ -506,11 +506,21 @@ impl<'s, 'a> Runner<'s, 'a> {
             if fs::symlink_metadata(&old_lake).is_ok() {
                 // The build files of the old commit. Lake keeps them, and
                 // checks their traces.
-                let _ = fs::rename(&old_lake, target.join(".lake"));
+                let _ = zan_fs::rename(&old_lake, target.join(".lake"));
             }
         }
         if !changed {
-            return fs::remove_dir_all(&aside).map_err(io_error("remove", &aside));
+            // With the name of a copy that is not complete, [`tidy`]
+            // deletes it. It puts an aside back.
+            let old = base_dir.join(format!("{COPY}{}", unique()));
+            let old = match zan_fs::rename(&aside, &old) {
+                Ok(()) => old,
+                Err(_) => aside,
+            };
+            if let Err(e) = zan_fs::remove_dir_all(&old) {
+                self.warnings.push(left_warning(&old, &e));
+            }
+            return Ok(());
         }
         let kept = keep(self.ws, &name, &aside);
         self.warnings.push(kept_warning(
@@ -605,8 +615,8 @@ impl<'s, 'a> Runner<'s, 'a> {
         // under the name of the package. The name is that of a copy that
         // is not complete, so [`tidy`] deletes it after a kill.
         let aside = target.with_file_name(format!("{COPY}{}", unique()));
-        fs::rename(&target, &aside).map_err(io_error("rename", &target))?;
-        match fs::remove_dir_all(&aside) {
+        zan_fs::rename(&target, &aside).map_err(io_error("rename", &target))?;
+        match zan_fs::remove_dir_all(&aside) {
             Ok(()) => Ok(Removal::Removed),
             Err(e) => Ok(Removal::NotDeleted {
                 aside,
@@ -620,8 +630,14 @@ impl<'s, 'a> Runner<'s, 'a> {
         let _slot = self.slots.map(Slots::take);
         let repos = self.git.repos().map_err(Error::Git)?;
         let repo = repos.open(remote).map_err(Error::Git)?;
-        repo.checkout(rev, target, remote.as_str(), remote)
-            .map_err(Error::Git)
+        let left = repo
+            .checkout(rev, target, remote.as_str(), remote)
+            .map_err(Error::Git)?;
+        self.warnings.extend(
+            left.iter()
+                .map(|left| left_warning(&left.path, &left.cause)),
+        );
+        Ok(())
     }
 
     /// Copy a directory, as Lake's `copyDirAll` does after it removes the
@@ -644,18 +660,18 @@ impl<'s, 'a> Runner<'s, 'a> {
             .collect();
         let copied = copy_tree(&src, &tmp, &skip, &mut Vec::new());
         if let Err(e) = copied {
-            let _ = fs::remove_dir_all(&tmp);
+            zan_fs::clean_dir(&tmp);
             return Err(e);
         }
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_dir() => {
-                fs::remove_dir_all(&target).map_err(io_error("remove", &target))?;
+                zan_fs::remove_dir_all(&target).map_err(io_error("remove", &target))?;
             }
             // A link is removed, not followed.
-            Ok(_) => fs::remove_file(&target).map_err(io_error("remove", &target))?,
+            Ok(_) => zan_fs::remove_file(&target).map_err(io_error("remove", &target))?,
             Err(_) => {}
         }
-        fs::rename(&tmp, &target).map_err(io_error("rename", &tmp))
+        zan_fs::rename(&tmp, &target).map_err(io_error("rename", &tmp))
     }
 
     /// Check the target `rel` of a step on the disk, and give its native
@@ -779,7 +795,9 @@ pub(crate) fn tidy(ws: &Path, packages_dir: &str) -> Result<Vec<Diagnostic>, Err
         let path = entry.path();
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
         if file_name.starts_with(COPY) && is_dir {
-            fs::remove_dir_all(&path).map_err(io_error("remove", &path))?;
+            if let Err(e) = zan_fs::remove_dir_all(&path) {
+                warnings.push(left_warning(&path, &e));
+            }
             continue;
         }
         let Some(rest) = file_name.strip_prefix(ASIDE) else {
@@ -791,7 +809,7 @@ pub(crate) fn tidy(ws: &Path, packages_dir: &str) -> Result<Vec<Diagnostic>, Err
         if let Some(rel) = &place {
             let target = native(&dir, rel);
             if fs::symlink_metadata(&target).is_err() {
-                fs::rename(&path, &target).map_err(io_error("rename", &path))?;
+                zan_fs::rename(&path, &target).map_err(io_error("rename", &path))?;
                 continue;
             }
         }
@@ -873,11 +891,22 @@ fn put_back_to(dir: &Path, rel: &str) -> bool {
 fn keep(ws: &Path, name: &str, aside: &Path) -> PathBuf {
     let kept_dir = ws.join(".lake").join("zan").join("kept");
     let kept = kept_dir.join(format!("{name}-{}", unique()));
-    if fs::create_dir_all(&kept_dir).is_ok() && fs::rename(aside, &kept).is_ok() {
+    if fs::create_dir_all(&kept_dir).is_ok() && zan_fs::rename(aside, &kept).is_ok() {
         kept
     } else {
         aside.to_path_buf()
     }
+}
+
+/// The warning about a temporary directory that zan could not remove. Its
+/// name is unique, so it does not stop the command.
+fn left_warning(path: &Path, cause: &io::Error) -> Diagnostic {
+    Diagnostic::new(
+        Code::FilesInUse,
+        format!("could not remove the old files in {}", path.display()),
+    )
+    .detail(cause.to_string())
+    .hint("You can go on. The next zan command that changes the packages removes them")
 }
 
 /// The warning about a clone that zan keeps at `kept`. `what` is the
@@ -1055,6 +1084,64 @@ mod tests {
         assert_eq!(tidy(ws, ".lake/packages").unwrap().len(), 1);
         assert!(!ws.join(".lake/x").exists());
         assert!(!evil.exists());
+    }
+
+    /// Leave a file in `dir` that nobody can remove while the result
+    /// lives, or give `None` if this user can remove each file.
+    #[cfg(unix)]
+    fn stuck(dir: &Path) -> Option<impl Drop> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Open(PathBuf);
+        impl Drop for Open {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("file"), b"").unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let open = Open(dir.to_path_buf());
+        // Root can write in each directory.
+        fs::write(dir.join("probe"), b"").is_err().then_some(open)
+    }
+
+    #[cfg(windows)]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "the function for Unix can give `None`"
+    )]
+    fn stuck(dir: &Path) -> Option<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fs::create_dir_all(dir).unwrap();
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).share_mode(0);
+        Some(options.open(dir.join("file")).unwrap())
+    }
+
+    #[test]
+    fn tidy_goes_on_when_a_copy_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let packages = ws.join(".lake/packages");
+        let copy = packages.join(".zan-copy-1-2-3");
+        let Some(held) = stuck(&copy) else {
+            return;
+        };
+        let aside = packages.join(".zan-aside-1-2-3-a");
+        fs::create_dir_all(&aside).unwrap();
+        let warnings = tidy(ws, ".lake/packages").unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code(), Code::FilesInUse);
+        assert!(warnings[0].message().contains(".zan-copy-1-2-3"));
+        assert!(packages.join("a").is_dir());
+
+        // The next run removes it.
+        drop(held);
+        assert_eq!(tidy(ws, ".lake/packages").unwrap().len(), 0);
+        assert!(!copy.exists());
     }
 
     #[test]

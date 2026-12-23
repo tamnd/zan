@@ -164,8 +164,7 @@ impl Error {
             Error::Changed { .. } => Code::LockTimeout,
             Error::Io { source, .. } => match source.kind() {
                 io::ErrorKind::NotFound => Code::UnknownPackage,
-                io::ErrorKind::PermissionDenied => Code::PermissionDenied,
-                _ => Code::Internal,
+                _ => Code::of_io(source),
             },
             Error::LeanAdd { .. } | Error::LeanRemove { .. } | Error::LeanUpgrade { .. } => {
                 Code::LakefileLean
@@ -182,7 +181,9 @@ impl Error {
                 "Give the scope, as in `zan add leanprover-community/{name}`, or use `--scope`"
             )),
             Error::Changed { .. } => base.hint("Run the command again"),
-            Error::Io { source, .. } => base.cause(source.to_string()),
+            Error::Io { path, source, .. } => {
+                base.cause(source.to_string()).in_use_hint(path, source)
+            }
             Error::LeanAdd { lines, names } => lines
                 .iter()
                 .fold(base, |d, line| d.detail(line.clone()))

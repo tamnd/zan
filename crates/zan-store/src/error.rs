@@ -87,8 +87,8 @@ impl Error {
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self {
-            Error::Io { source, .. } => io_code(source.kind()),
-            Error::Fs(e) | Error::Lock(zan_fs::LockError::Io(e)) => io_code(e.kind()),
+            Error::Io { source, .. } => Code::of_io(source),
+            Error::Fs(e) | Error::Lock(zan_fs::LockError::Io(e)) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
             Error::InUse { .. } => Code::DirInUse,
             Error::NotAStore(_) => Code::SettingInvalid,
@@ -123,25 +123,11 @@ impl Error {
             Error::Lock(_) => diagnostic.hint(
                 "Wait for the other zan process to finish, then run the command again",
             ),
-            // Windows gives "access denied" both for a file that another
-            // process has open and for a missing permission, so the hint
-            // names both.
-            Error::InUse { path, .. } => diagnostic.hint(format!(
-                "Close the editors and Lean servers and run the command again. If it still fails, check that you may change `{}`",
-                path.display()
-            )),
+            Error::InUse { path, .. } => diagnostic.hint(zan_errors::in_use_text(path)),
+            Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
-    }
-}
-
-fn io_code(kind: io::ErrorKind) -> Code {
-    match kind {
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-            Code::PermissionDenied
-        }
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-        _ => Code::Internal,
     }
 }
 

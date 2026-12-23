@@ -30,6 +30,8 @@ $ cargo fmt --all
 $ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+On Windows, a rename or a delete fails while another process has the file open. So clippy refuses `std::fs::rename`, `std::fs::remove_file` and `std::fs::remove_dir_all` outside of tests. Use the functions with the same names in `zan_fs`. To remove a temporary file, use `zan_fs::clean_file`. A new crate needs the line `#![cfg_attr(not(test), warn(clippy::disallowed_methods))]` in its `lib.rs`.
+
 Some tests need a Lean toolchain or network access. These tests are ignored by default. Run them with `cargo test -- --ignored` on a machine that has Lean installed.
 
 ## Snapshot tests

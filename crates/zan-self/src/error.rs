@@ -145,7 +145,7 @@ impl Error {
                 minutes => format!(" It ends in about {minutes} minutes."),
             });
         Some(format!(
-            "GitHub limits the requests without a token for each network address, so other computers with the same address use the same limit.{ends} Run `zan self update <version>`, which needs no release list, or set `ZAN_GITHUB_TOKEN` to a GitHub token to raise the limit"
+            "GitHub limits the requests without a token for each network address, so other computers with the same address use the same limit.{ends} Run `zan self update --version <version>`, which needs no release list, or set `ZAN_GITHUB_TOKEN` to a GitHub token to raise the limit"
         ))
     }
 
@@ -193,8 +193,8 @@ impl Error {
             | Error::Archive { .. }
             | Error::BadBinary { .. } => Code::VerifyFailed,
             Error::Http(e) => e.code(),
-            Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => io_code(e.kind()),
-            Error::Io { source, .. } => io_code(source.kind()),
+            Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => Code::of_io(e.io()),
+            Error::Io { source, .. } => Code::of_io(source),
             Error::Lock(_) => Code::LockTimeout,
         }
     }
@@ -281,15 +281,10 @@ impl Error {
             Error::Lock(zan_fs::LockError::Timeout { .. }) => {
                 diagnostic.hint("Wait for the other zan process to finish")
             }
+            Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
-    }
-}
-
-fn io_code(kind: io::ErrorKind) -> Code {
-    match kind {
-        io::ErrorKind::PermissionDenied => Code::PermissionDenied,
-        _ => Code::Internal,
     }
 }
 

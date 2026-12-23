@@ -33,9 +33,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Fixed
 
-- `zan self update` and `zan doctor` find the newest release from the redirect of https://github.com/tamnd/zan/releases/latest, not from the GitHub API. The API allows 60 requests in an hour for each network address without a token, so in an office or a class `zan self update` could stop with Z0105 (HTTP 403). zan asks the API only if the redirect gives no answer, the running zan is a pre-release, or `ZAN_RELEASES_URL` is set. zan 0.0.9 and older still ask the API: if you get this error, run `zan self update <version>` once.
+- `zan self update` and `zan doctor` find the newest release from the redirect of https://github.com/tamnd/zan/releases/latest, not from the GitHub API. The API allows 60 requests in an hour for each network address without a token, so in an office or a class `zan self update` could stop with Z0105 (HTTP 403). zan asks the API only if the redirect gives no answer, the running zan is a pre-release, or `ZAN_RELEASES_URL` is set. zan 0.0.9 and older still ask the API: if you get this error, run `zan self update --version <version>` once.
 - `zan lock` no longer prints "updating toolchain to" before its error Z0403, because it does not change `lean-toolchain`. With `--dry-run`, `zan update` prints "would update toolchain to" in its place.
 - A download no longer fails with HTTP 416 when the connection breaks after the last byte, as `zan new --mathlib` did once with Z0102. zan now treats a body as complete when it has all the bytes, or when the server answers the request for the rest with a 416 for the same size. Any other 416 to that request makes zan download the file again from the first byte, once.
+- On Windows, zan tries again when a virus scanner, an editor or a running build has a file open that zan must rename or remove. It waits up to 5 seconds for one file. When many files stay in use, it stops the waits after 10 seconds in all. If the file is still in use, the error is Z0508 and names the file.
+- After a kill of zan, its git can run on for a moment. The next `zan update`, `zan upgrade` or `zan sync` now waits until that git ends, and no longer stops with "Directory not empty" (Z0901). If zan cannot remove an old temporary copy of a package, it gives a warning (Z0513) and goes on.
 
 ## 0.0.9 - 2026-12-23
 

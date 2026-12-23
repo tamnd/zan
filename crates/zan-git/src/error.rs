@@ -217,9 +217,9 @@ impl Error {
             Error::NotFetched { .. } | Error::NotAFile { .. } => Code::GitNotFound,
             Error::Exists { .. } | Error::Stopped { .. } => Code::Internal,
             Error::Offline { .. } => Code::OfflineMissing,
-            Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => io_code(e.kind()),
+            Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
-            Error::Io { source, .. } => io_code(source.kind()),
+            Error::Io { source, .. } => Code::of_io(source),
             Error::Store(e) => e.code(),
         }
     }
@@ -281,8 +281,11 @@ impl Error {
                 diagnostic.hint("Run the same command once without --offline")
             }
             Error::Lock(_) => {
-                diagnostic.hint("Another zan process fetches from this repository. Wait for it, or set ZAN_LOCK_TIMEOUT")
+                diagnostic.hint("Another zan process, or a git that a stopped zan left, fetches from this repository. Wait for it, or set ZAN_LOCK_TIMEOUT")
             }
+            Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
+            Error::Store(e) => e.to_diagnostic(),
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
     }
@@ -323,16 +326,6 @@ fn git_code(stderr: &str) -> Code {
         Code::GitNotFound
     } else {
         Code::RequestFailed
-    }
-}
-
-fn io_code(kind: io::ErrorKind) -> Code {
-    match kind {
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-            Code::PermissionDenied
-        }
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-        _ => Code::Internal,
     }
 }
 

@@ -60,6 +60,14 @@ const MISSING_ROUNDS: usize = 4;
 /// repository. A fetch that a crash stopped leaves lock files and
 /// temporary packs of git. The next process that takes the lock removes
 /// them.
+///
+/// A kill of zan does not stop its git. So each git that changes the refs
+/// or fetches into the repository also holds the lock (see
+/// [`LockFile::for_child`]), and the next zan waits for it. Two commands
+/// read a list on their standard input and do not hold the lock: the fetch
+/// of the objects for [`Repo::make_pack`], and `git pack-objects`. They
+/// change no ref, and each file that they make has a new name or the hash
+/// of its content as its name.
 #[derive(Debug, Clone)]
 pub struct GitStore {
     git: Git,
@@ -315,9 +323,9 @@ impl Repo<'_> {
     /// git fails. In offline mode, a commit that the store does not have is
     /// [`Error::Offline`].
     pub fn fetch(&self, rev: &Rev, from: &RemoteUrl) -> Result<bool, Error> {
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         self.prepare()?;
-        self.fetch_locked(rev, from)
+        self.fetch_locked(rev, from, &lock)
     }
 
     /// Reads the file `path` at the commit `rev`, for example
@@ -339,10 +347,10 @@ impl Repo<'_> {
         if let Some(saved) = self.store.saved_file(from, rev, path) {
             return Ok(saved.into_bytes());
         }
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         self.prepare()?;
-        self.fetch_locked(rev, from)?;
-        let bytes = read_blob(&self.store.git, &self.path, rev, path, from)?;
+        self.fetch_locked(rev, from, &lock)?;
+        let bytes = read_blob(&self.store.git, &self.path, rev, path, from, Some(&lock))?;
         self.store.save_file(from, rev, path, bytes.as_deref());
         Ok(bytes)
     }
@@ -354,13 +362,13 @@ impl Repo<'_> {
         if path != "." {
             check_path(path)?;
         }
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         self.prepare()?;
-        self.fetch_locked(rev, from)?;
+        self.fetch_locked(rev, from, &lock)?;
         if path == "." {
             return Ok(true);
         }
-        let listed = self.list(rev, path, from)?;
+        let listed = self.list(rev, path, from, &lock)?;
         Ok(TreeEntry::find(&listed, path).is_some())
     }
 
@@ -395,7 +403,13 @@ impl Repo<'_> {
     /// another code. git reads the path as a pattern, so zan asks for a
     /// literal path, and the caller keeps only the entry with this exact
     /// name.
-    fn list(&self, rev: &Rev, path: &str, from: &RemoteUrl) -> Result<Vec<u8>, Error> {
+    fn list(
+        &self,
+        rev: &Rev,
+        path: &str,
+        from: &RemoteUrl,
+        lock: &LockFile,
+    ) -> Result<Vec<u8>, Error> {
         let git = &self.store.git;
         let mut ls = git.remote(from);
         ls.arg("--literal-pathspecs")
@@ -403,7 +417,7 @@ impl Repo<'_> {
             .arg(&self.path)
             .args(["ls-tree", "-z", "--full-tree", rev.as_str(), "--", path]);
         let output = git
-            .run(ls, "ls-tree", Some(from))
+            .run_locked(ls, "ls-tree", Some(from), lock)
             .map_err(|e| e.or_offline(git, rev, from))?;
         Ok(output.stdout)
     }
@@ -415,9 +429,9 @@ impl Repo<'_> {
     ///
     /// The fetch goes into the store, as with [`Repo::fetch`].
     pub fn commit_of(&self, oid: &Rev, from: &RemoteUrl) -> Result<Option<Rev>, Error> {
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         self.prepare()?;
-        match self.fetch_locked(oid, from) {
+        match self.fetch_locked(oid, from, &lock) {
             Ok(_) => {}
             Err(err) if err.is_missing_object() => return Ok(None),
             Err(err) => return Err(err),
@@ -605,14 +619,17 @@ impl Repo<'_> {
     /// package reads the object, for example in `git log -p`.
     ///
     /// zan makes the checkout in a temporary directory next to `dir` and
-    /// renames it, so `dir` is complete or absent.
+    /// renames it, so `dir` is complete or absent. The result has each
+    /// temporary directory of a stopped checkout of `dir` that zan could
+    /// not remove. That is not an error, because each checkout uses a new
+    /// name. The next checkout tries again to remove them.
     pub fn checkout(
         &self,
         rev: &Rev,
         dir: &Path,
         manifest_url: &str,
         from: &RemoteUrl,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<NotRemoved>, Error> {
         if manifest_url.is_empty() || manifest_url.chars().any(char::is_control) {
             return Err(Error::BadUrl {
                 url: crate::url::redact(manifest_url),
@@ -637,11 +654,11 @@ impl Repo<'_> {
         fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
         let lock = self.lock()?;
         self.prepare()?;
-        self.fetch_locked(rev, from)?;
+        self.fetch_locked(rev, from, &lock)?;
         // A checkout that a crash stopped leaves its temporary directory.
         // Other checkouts of this name wait for the same lock.
         let prefix = format!(".{}.zan-", name.to_string_lossy());
-        remove_dirs_with_prefix(parent, &prefix)?;
+        let left = remove_dirs_with_prefix(parent, &prefix, |p| zan_fs::remove_dir_all(p))?;
         let pack = self.rev_pack(rev);
         let had_pack = pack.is_some();
         let to = Target {
@@ -656,9 +673,11 @@ impl Repo<'_> {
             // the middle shows up only now. git ran with no network, so the
             // pack is the cause. zan makes it again from the store.
             self.remove_rev_pack(rev)?;
-            return self.checkout_once(rev, &to, from, None);
+            self.checkout_once(rev, &to, from, None)?;
+        } else {
+            done?;
         }
-        done
+        Ok(left)
     }
 
     /// Makes the pack of `rev` in the store, as the first
@@ -670,15 +689,15 @@ impl Repo<'_> {
     /// git before 2.29 cannot read a list of objects to fetch, so with it
     /// this fetches only the commit and gives `false`.
     pub fn make_pack(&self, rev: &Rev, from: &RemoteUrl) -> Result<bool, Error> {
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         self.prepare()?;
-        self.fetch_locked(rev, from)?;
+        self.fetch_locked(rev, from, &lock)?;
         if self.rev_pack(rev).is_some() || self.store.git.version() < FETCH_STDIN {
             return Ok(false);
         }
         self.fetch_objects(rev, from)?;
         let history = self.history(rev)?;
-        self.build_pack(rev, &history)?;
+        self.build_pack(rev, &history, &lock)?;
         Ok(true)
     }
 
@@ -743,7 +762,7 @@ impl Repo<'_> {
                         ]);
                     git.run_with_stdin(fetch, "fetch", Some(from), Stdio::from(input))
                 });
-            let _ = fs::remove_file(&file);
+            zan_fs::clean_file(&file);
             fetched?;
         }
         Err(Error::NotFetched {
@@ -766,9 +785,9 @@ impl Repo<'_> {
         let tmp = PathBuf::from(tmp);
         let done = self
             .checkout_into(rev, &tmp, to, from, pack)
-            .and_then(|()| fs::rename(&tmp, to.dir).map_err(Error::io("rename", &tmp)));
+            .and_then(|()| zan_fs::rename(&tmp, to.dir).map_err(Error::io("rename", &tmp)));
         if done.is_err() {
-            let _ = fs::remove_dir_all(&tmp);
+            zan_fs::clean_dir(&tmp);
         }
         done
     }
@@ -817,9 +836,9 @@ impl Repo<'_> {
         }
         if self.path.exists() {
             let old = self.staging();
-            fs::rename(&self.path, &old).map_err(Error::io("rename", &self.path))?;
+            zan_fs::rename(&self.path, &old).map_err(Error::io("rename", &self.path))?;
             // The next call removes what stays.
-            let _ = fs::remove_dir_all(&old);
+            zan_fs::clean_dir(&old);
         }
         self.create()
     }
@@ -832,22 +851,30 @@ impl Repo<'_> {
     /// Makes the repository in `tmp/` and renames it into place.
     fn create(&self) -> Result<(), Error> {
         let staging = self.staging();
-        let result = write_bare(&staging, self.url.normalized())
-            .and_then(|()| fs::rename(&staging, &self.path).map_err(Error::io("rename", &staging)));
+        let result = write_bare(&staging, self.url.normalized()).and_then(|()| {
+            zan_fs::rename(&staging, &self.path).map_err(Error::io("rename", &staging))
+        });
         if result.is_err() {
-            let _ = fs::remove_dir_all(&staging);
+            zan_fs::clean_dir(&staging);
         }
         result
     }
 
-    /// Removes the staging directories of a stopped [`Repo::create`].
+    /// Removes the staging directories of a stopped zan. One that stays is
+    /// not a problem, because the names are unique: the next call and
+    /// `zan gc` try again. So this does not wait for a busy one.
+    #[allow(clippy::disallowed_methods, reason = "this does not wait")]
     fn remove_old_staging(&self) -> Result<(), Error> {
-        remove_dirs_with_prefix(&self.store.tmp, &format!("git-{}-", self.id))
+        let prefix = format!("git-{}-", self.id);
+        remove_dirs_with_prefix(&self.store.tmp, &prefix, |p| fs::remove_dir_all(p))?;
+        Ok(())
     }
 
     /// Removes the lock files and temporary packs that a stopped git left.
-    /// Only zan writes to the store, and the caller holds the lock, so no
-    /// git process uses them.
+    /// Only zan writes to the store, and the caller holds the lock, which
+    /// each git that writes refs also holds (see [`GitStore`]). A git with
+    /// no lock can still write a temporary pack here only if its zan was
+    /// killed. It then fails, and nobody waits for it.
     fn remove_leftovers(&self) -> Result<(), Error> {
         let rules: [(PathBuf, Leftover); 5] = [
             (self.path.clone(), is_lock),
@@ -865,17 +892,19 @@ impl Repo<'_> {
                 continue;
             };
             for entry in iter.flatten() {
-                if !leftover(&entry.file_name().to_string_lossy()) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !leftover(&name) {
                     continue;
                 }
                 let path = entry.path();
                 let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    fs::remove_dir_all(&path)
+                    zan_fs::remove_dir_all(&path)
                 } else {
-                    fs::remove_file(&path)
+                    zan_fs::remove_file(&path)
                 };
+                // Only a lock file stops the next git.
                 match removed {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound && is_lock(&name) => {
                         return Err(Error::io("remove", &path)(e));
                     }
                     _ => {}
@@ -885,7 +914,7 @@ impl Repo<'_> {
         Ok(())
     }
 
-    fn fetch_locked(&self, rev: &Rev, from: &RemoteUrl) -> Result<bool, Error> {
+    fn fetch_locked(&self, rev: &Rev, from: &RemoteUrl, lock: &LockFile) -> Result<bool, Error> {
         if self.has(rev) {
             return Ok(false);
         }
@@ -901,7 +930,7 @@ impl Repo<'_> {
         }
         // git refuses to update a broken ref, so remove it first.
         let ref_file = self.path.join(format!("refs/zan/{rev}"));
-        match fs::remove_file(&ref_file) {
+        match zan_fs::remove_file(&ref_file) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
                 return Err(Error::io("remove", &ref_file)(e));
             }
@@ -914,12 +943,12 @@ impl Repo<'_> {
         // conflicts with a local one, zan fetches the revision alone.
         let rev_spec = format!("+{rev}:refs/zan/{rev}");
         let both = [rev_spec.as_str(), "+refs/tags/*:refs/tags/*"];
-        if let Err(err) = self.fetch_refs(from, &both) {
+        if let Err(err) = self.fetch_refs(from, &both, lock) {
             if matches!(err.code(), Code::AuthRequired | Code::HostUnreachable) {
                 return Err(err);
             }
             if !self.has(rev) {
-                self.fetch_refs(from, &[rev_spec.as_str()])?;
+                self.fetch_refs(from, &[rev_spec.as_str()], lock)?;
             }
         }
         if !self.has(rev) {
@@ -932,7 +961,12 @@ impl Repo<'_> {
     }
 
     /// Fetches `refspecs` from `from` into the store, with commits only.
-    fn fetch_refs(&self, from: &RemoteUrl, refspecs: &[&str]) -> Result<(), Error> {
+    fn fetch_refs(
+        &self,
+        from: &RemoteUrl,
+        refspecs: &[&str],
+        lock: &LockFile,
+    ) -> Result<(), Error> {
         let mut cmd = self.store.git.remote(from);
         cmd.arg("--git-dir").arg(&self.path).args([
             "fetch",
@@ -943,7 +977,7 @@ impl Repo<'_> {
             "origin",
         ]);
         cmd.args(refspecs);
-        self.store.git.run(cmd, "fetch", Some(from))?;
+        self.store.git.run_locked(cmd, "fetch", Some(from), lock)?;
         Ok(())
     }
 
@@ -1005,7 +1039,7 @@ impl Repo<'_> {
             }
             // Only an LFS file needs a download. Each other failure means
             // that the pack is damaged.
-            git.run(cmd, "read-tree", None)
+            git.run_locked(cmd, "read-tree", None, to.lock)
                 .map_err(|e| e.or_lfs_offline(git, rev, from))?;
         } else {
             // The list of commits for the pack needs only the store, so zan
@@ -1013,14 +1047,14 @@ impl Repo<'_> {
             let history = thread::scope(|scope| {
                 let history = scope.spawn(|| self.history(rev));
                 let read = git
-                    .run(cmd, "read-tree", Some(from))
+                    .run_locked(cmd, "read-tree", Some(from), to.lock)
                     .map_err(|e| e.or_offline(git, rev, from));
                 let history = history
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
                 read.and(history)
             })?;
-            let pack = self.build_pack(rev, &history)?;
+            let pack = self.build_pack(rev, &history, to.lock)?;
             self.place_pack(&pack, &git_dir)?;
             #[cfg(unix)]
             self.add_tree(rev, tmp, &probed, to.lock);
@@ -1038,7 +1072,6 @@ struct Target<'a> {
     /// The URL of the package in `lake-manifest.json`.
     manifest_url: &'a str,
     /// The lock of the repository, which the checkout holds.
-    #[cfg_attr(not(unix), allow(dead_code))]
     lock: &'a LockFile,
 }
 
@@ -1226,7 +1259,12 @@ pub(crate) fn read_blob(
     rev: &Rev,
     path: &str,
     from: &RemoteUrl,
+    lock: Option<&LockFile>,
 ) -> Result<Option<Vec<u8>>, Error> {
+    let run = |cmd, op| match lock {
+        Some(lock) => git.run_locked(cmd, op, Some(from), lock),
+        None => git.run(cmd, op, Some(from)),
+    };
     // `ls-tree` exits with 0 and prints nothing if the path is absent.
     // Each other failure, for example of the fetch of a tree, exits with
     // another code. git reads the path as a pattern, so zan asks for a
@@ -1236,8 +1274,7 @@ pub(crate) fn read_blob(
         .arg("--git-dir")
         .arg(git_dir)
         .args(["ls-tree", "-z", "--full-tree", rev.as_str(), "--", path]);
-    let listed = git
-        .run(ls, "ls-tree", Some(from))
+    let listed = run(ls, "ls-tree")
         .map_err(|e| e.or_offline(git, rev, from))?
         .stdout;
     let Some(entry) = TreeEntry::find(&listed, path) else {
@@ -1254,9 +1291,7 @@ pub(crate) fn read_blob(
     cat.arg("--git-dir")
         .arg(git_dir)
         .args(["cat-file", "blob", entry.id]);
-    let output = git
-        .run(cat, "cat-file", Some(from))
-        .map_err(|e| e.or_offline(git, rev, from))?;
+    let output = run(cat, "cat-file").map_err(|e| e.or_offline(git, rev, from))?;
     Ok(Some(output.stdout))
 }
 
@@ -1349,25 +1384,40 @@ fn is_lock(name: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
 }
 
-/// Removes each entry of `dir` whose name starts with `prefix`.
-fn remove_dirs_with_prefix(dir: &Path, prefix: &str) -> Result<(), Error> {
+/// A temporary directory that zan could not remove.
+#[derive(Debug)]
+pub struct NotRemoved {
+    /// The directory.
+    pub path: PathBuf,
+    /// Why zan could not remove it.
+    pub cause: io::Error,
+}
+
+/// Removes each directory of `dir` whose name starts with `prefix`, with
+/// `remove`. Gives the ones that stay.
+fn remove_dirs_with_prefix(
+    dir: &Path,
+    prefix: &str,
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> Result<Vec<NotRemoved>, Error> {
+    let mut left = Vec::new();
     let iter = match fs::read_dir(dir) {
         Ok(iter) => iter,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(left),
         Err(e) => return Err(Error::io("read directory", dir)(e)),
     };
     for entry in iter.flatten() {
         if entry.file_name().to_string_lossy().starts_with(prefix) {
             let path = entry.path();
-            match fs::remove_dir_all(&path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(Error::io("remove", &path)(e));
+            match remove(&path) {
+                Err(cause) if cause.kind() != io::ErrorKind::NotFound => {
+                    left.push(NotRemoved { path, cause });
                 }
                 _ => {}
             }
         }
     }
-    Ok(())
+    Ok(left)
 }
 
 fn write(path: &Path, text: &str) -> Result<(), Error> {

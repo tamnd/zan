@@ -175,13 +175,7 @@ impl Error {
             Error::NotLtar { .. } | Error::Damaged { .. } => Code::VerifyFailed,
             Error::NoLeantar(_) | Error::NoToolchain => Code::ArtifactMissing,
             Error::Leantar { .. } => Code::ToolOutput,
-            Error::Io { source, .. } => match source.kind() {
-                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-                    Code::PermissionDenied
-                }
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-                _ => Code::Internal,
-            },
+            Error::Io { source, .. } => Code::of_io(source),
         }
     }
 
@@ -251,6 +245,7 @@ impl Error {
             ),
             Error::NoLeantar(_) => diagnostic
                 .hint("Use a Lean toolchain from March 2026 or later, which has `leantar`"),
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
     }

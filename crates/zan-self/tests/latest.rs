@@ -298,7 +298,7 @@ fn both_fail() {
     for part in [
         "for each network address",
         "It ends in about 20 minutes",
-        "`zan self update <version>`, which needs no release list",
+        "`zan self update --version <version>`, which needs no release list",
         "`ZAN_GITHUB_TOKEN`",
     ] {
         assert!(hint.contains(part), "{part}: {hint}");

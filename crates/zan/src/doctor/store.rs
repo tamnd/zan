@@ -688,9 +688,9 @@ fn probe(src_dir: &Path, dst_dir: &Path) -> io::Result<Vec<LinkMode>> {
         if mode.link(&src, &dst).is_ok() {
             works.push(mode);
         }
-        let _ = fs::remove_file(&dst);
+        zan_fs::clean_file(&dst);
     }
-    fs::remove_file(&src)?;
+    zan_fs::remove_file(&src)?;
     Ok(works)
 }
 
@@ -871,7 +871,7 @@ fn writable(dir: &Path) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(&path)?;
-    fs::remove_file(&path)
+    zan_fs::remove_file(&path)
 }
 
 #[cfg(test)]

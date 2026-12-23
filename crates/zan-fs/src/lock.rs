@@ -4,8 +4,9 @@
 //! Unix, `LockFileEx` on Windows). The OS releases the lock when the process
 //! stops, so a crash never leaves a stale lock. An exclusive holder writes its
 //! process id into the file, so that a waiting process can say who holds it,
-//! as elan does. zan never deletes a lock file, because a delete can race
-//! with a new holder.
+//! as elan does. A child process with a handle of [`LockFile::for_child`]
+//! keeps the lock when the holder stops before it. zan never deletes a lock
+//! file, because a delete can race with a new holder.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -204,6 +205,7 @@ impl LockFile {
                 LockKind::Shared => file.try_lock_shared(),
             };
             match attempt {
+                Ok(()) if child_has(path) => file.unlock().at("unlock", path)?,
                 Ok(()) => break,
                 Err(TryLockError::Error(err)) => return Err(Error::new("lock", path, err).into()),
                 Err(TryLockError::WouldBlock) => {}
@@ -252,6 +254,38 @@ impl LockFile {
         self.kind
     }
 
+    /// A handle for a child process that writes what the lock protects,
+    /// for example as its standard input. A kill of this process does not
+    /// stop the child. While the child has the handle, no other process
+    /// gets the lock, so the child never writes next to a new holder.
+    ///
+    /// The child must not read or write the handle. Only an exclusive lock
+    /// gives one.
+    ///
+    /// On Unix the child gets the lock itself. A drop of this value frees
+    /// the lock at once, also if the child still runs. On Windows, the
+    /// system frees a lock when its process stops, so there the handle
+    /// does not let others delete the file, and [`LockOptions::lock`]
+    /// looks for such a handle.
+    pub fn for_child(&self) -> io::Result<File> {
+        debug_assert_eq!(self.kind, LockKind::Exclusive);
+        #[cfg(not(windows))]
+        {
+            self.file.try_clone()
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_SHARE_WRITE: u32 = 2;
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&self.path)
+        }
+    }
+
     fn write_holder(&mut self) -> io::Result<()> {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
@@ -263,6 +297,29 @@ impl Drop for LockFile {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
+}
+
+/// Whether a child of an earlier holder still has a handle of
+/// [`LockFile::for_child`]. The caller has the OS lock.
+///
+/// Windows opens a file for a delete only if each open handle lets others
+/// delete it. All other handles of zan do. This deletes nothing.
+#[cfg(windows)]
+fn child_has(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const DELETE: u32 = 0x0001_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .open(path)
+        .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
+/// On Unix, the child of an earlier holder has the OS lock itself.
+#[cfg(not(windows))]
+fn child_has(_: &Path) -> bool {
+    false
 }
 
 /// Reads the process id from a lock file. This works without the lock: the

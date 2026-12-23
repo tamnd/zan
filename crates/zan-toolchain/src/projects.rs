@@ -216,7 +216,7 @@ pub fn update(
             let _lock = LockOptions::exclusive()
                 .lock(&home.join(JOURNAL_LOCK), |_| {})
                 .map_err(Error::Lock)?;
-            fs::rename(&journal, &folding)
+            zan_fs::rename(&journal, &folding)
         };
         match renamed {
             Ok(()) => {
@@ -239,7 +239,7 @@ pub fn update(
         path: file.clone(),
         source: e.into(),
     })?;
-    match fs::remove_file(&folding) {
+    match zan_fs::remove_file(&folding) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(Error::io("remove", &folding)(e)),
@@ -402,7 +402,7 @@ fn remove_old_stamps(dir: &Path, now: SystemTime) {
             .and_then(|m| m.modified())
             .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > STAMP_AGE));
         if old {
-            let _ = fs::remove_file(entry.path());
+            zan_fs::clean_file(entry.path());
         }
     }
 }

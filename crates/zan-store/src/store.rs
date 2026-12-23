@@ -291,12 +291,15 @@ impl Store {
     fn commit_object(&self, file: &Path, id: &ObjectId, exec: bool) -> Result<bool, Error> {
         let target = self.object_path(id, exec);
         let shard = self.shard(&target)?;
-        let mut wait = Duration::from_millis(10);
-        let mut waited = Duration::ZERO;
+        let mut waits = zan_fs::BusyWait::new();
         loop {
             let renamed = {
                 let _lock = self.name_lock()?;
                 hook(Step::Name, &target);
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "this loop waits, but not with the name lock"
+                )]
                 let renamed = fs::rename(file, &target);
                 if renamed.is_ok() {
                     hook(Step::Refresh, &target);
@@ -320,12 +323,9 @@ impl Store {
             // The object is gone. On Windows its name stays until each
             // process that has it open closes it, and a rename onto it then
             // fails. Try again for a short time.
-            if !zan_fs::is_busy(&error) || waited >= zan_fs::BUSY_WAIT {
+            if !zan_fs::is_busy(&error) || !waits.wait() {
                 return Err(Error::io("rename", file)(error));
             }
-            std::thread::sleep(wait);
-            waited += wait;
-            wait = (wait * 2).min(Duration::from_millis(500));
         }
     }
 
@@ -507,7 +507,7 @@ impl Store {
         if fs::symlink_metadata(dest).is_ok() {
             return Err(Error::Exists(dest.to_path_buf()));
         }
-        let renamed = fs::rename(&path, dest);
+        let renamed = zan_fs::rename(&path, dest);
         drop(lock);
         match renamed {
             Ok(()) => {
@@ -639,7 +639,7 @@ impl Staging {
 impl Drop for Staging {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = fs::remove_dir_all(path);
+            zan_fs::clean_dir(path);
         }
     }
 }
@@ -650,7 +650,7 @@ struct Remove(Option<PathBuf>);
 impl Drop for Remove {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
+            zan_fs::clean_file(path);
         }
     }
 }
@@ -761,7 +761,7 @@ pub(crate) fn set_read_only(file: &File, _exec: bool) -> io::Result<()> {
 }
 
 pub(crate) fn remove_file(path: &Path) -> Result<(), Error> {
-    match fs::remove_file(path) {
+    match zan_fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io("remove", path)(e)),

@@ -43,6 +43,8 @@
 //! while it deletes. So a prune never deletes an object that a writer just
 //! found and linked.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod adopt;
 mod checkout;
 mod error;

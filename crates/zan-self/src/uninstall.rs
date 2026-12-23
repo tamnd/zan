@@ -274,7 +274,7 @@ pub fn uninstall(plan: &Plan) -> Result<Removed, Error> {
         remove_file(&plan.receipt_path)?;
     }
     drop(guard);
-    let _ = fs::remove_file(plan.home.join(LOCK));
+    zan_fs::clean_file(plan.home.join(LOCK));
     for (dir, _) in &plan.purge {
         remove_tree(dir).map_err(Error::io("remove", dir))?;
         removed.purged.push(dir.clone());
@@ -298,7 +298,7 @@ fn remove_edit(edit: &PathEdit, removed: &mut Removed) -> Result<(), Error> {
                 removed.path_edits.push(file.clone());
             }
         }
-        PathEdit::File(file) => match fs::remove_file(file) {
+        PathEdit::File(file) => match zan_fs::remove_file(file) {
             Ok(()) => {
                 removed.path_edits.push(file.clone());
                 // The `conf.d` directory of fish, if the installer made it.
@@ -326,6 +326,10 @@ fn remove_edit(edit: &PathEdit, removed: &mut Removed) -> Result<(), Error> {
 /// Windows does not delete a running executable. zan renames it, so that
 /// its name is free at once, and starts a `cmd` process that deletes it
 /// after zan exits.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "zan cannot wait for the end of its own program"
+)]
 pub(crate) fn remove_file(path: &Path) -> Result<bool, Error> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
@@ -361,7 +365,7 @@ fn remove_later(path: &Path) -> Result<(), Error> {
     // and `fsutil file queryFileID` needs an administrator. This case needs
     // a reader that holds the file for two seconds and a new install at
     // the same time, so zan accepts it.
-    let target = match zan_fs::retry_busy(|| fs::rename(path, &aside)) {
+    let target = match zan_fs::rename(path, &aside) {
         Ok(()) => aside,
         Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => path.to_owned(),
         Err(e) => return Err(Error::io("rename", path)(e)),
@@ -408,7 +412,7 @@ fn remove_line(file: &Path, line: &str, created: bool) -> Result<bool, Error> {
     }
     let is_link = fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink());
     if out.is_empty() && created && !is_link {
-        fs::remove_file(file).map_err(Error::io("remove", file))?;
+        zan_fs::remove_file(file).map_err(Error::io("remove", file))?;
         return Ok(true);
     }
     #[allow(unused_mut)]
@@ -549,13 +553,17 @@ fn dir_size(path: &Path, seen: &mut Seen) -> u64 {
         .sum()
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a read-only file fails first, and then zan makes it writable"
+)]
 fn remove_tree(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) if cfg!(windows) => {
             make_writable(path)?;
-            fs::remove_dir_all(path).map_err(|_| e)
+            zan_fs::remove_dir_all(path).map_err(|_| e)
         }
         Err(e) => Err(e),
     }

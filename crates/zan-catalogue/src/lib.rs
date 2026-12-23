@@ -17,6 +17,8 @@
 //! This crate does no I/O. [`upstream`] parses the release index and the
 //! GitHub release API, and [`codec`] reads and writes the binary form.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod codec;
 mod error;
 mod model;

@@ -34,6 +34,8 @@
 //! write the settings of elan: only the `elan` proxy does, when the user
 //! runs `elan default` or `elan override`.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod active;
 mod dirs;
 pub mod elan;

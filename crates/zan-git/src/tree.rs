@@ -308,7 +308,7 @@ impl Repo<'_> {
             .arg("--work-tree")
             .arg(&files)
             .args(["read-tree", "-u", "--reset", rev.as_str()]);
-        git.run(cmd, "read-tree", None)?;
+        git.run_locked(cmd, "read-tree", None, lock)?;
         let bytes = fs::read(&index_path).map_err(Error::io("read", &index_path))?;
         let Some(index) = Index::parse(bytes).filter(is_plain) else {
             return publish_read_tree(build);
@@ -446,7 +446,7 @@ fn use_tree(tree: &Path, dir: &Path, core: &str, fresh: bool) -> Result<Used, Fa
     let tmp = git_dir.join("index.zan-new");
     let target = git_dir.join("index");
     fs::write(&tmp, index.with_stats(&stats)).map_err(Error::io("write", &tmp))?;
-    fs::rename(&tmp, &target).map_err(Error::io("rename", &tmp))?;
+    zan_fs::rename(&tmp, &target).map_err(Error::io("rename", &tmp))?;
     Ok(Used::Copied)
 }
 
@@ -647,7 +647,7 @@ fn clear_work_tree(dir: &Path) -> Result<(), Error> {
         zan_store::remove_tree(&path).map_err(Error::io("remove", &path))?;
     }
     let index = dir.join(".git/index");
-    match fs::remove_file(&index) {
+    match zan_fs::remove_file(&index) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("remove", &index)(e)),
         _ => Ok(()),
     }

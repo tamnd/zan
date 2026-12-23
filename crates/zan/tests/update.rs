@@ -1530,6 +1530,9 @@ fn the_solver_needs_a_toolchain_that_zan_knows() {
 
 /// A `git` for `PATH` that runs the real one. With `$STOP_ZAN`, its first
 /// `read-tree` kills zan, as a kill in the middle of the checkouts does.
+/// With `$OUTLIVE`, a file that does not exist, its first `read-tree` also
+/// kills zan, and then goes on for one second: it makes files in the new
+/// checkout as fast as it can, and makes `$OUTLIVE` at the end.
 /// With `$FAIL_IN`, a list of package names, the `read-tree` of a
 /// checkout of these packages fails. Each run writes its process ID to
 /// `$GIT_PIDS`.
@@ -1548,6 +1551,23 @@ case " $* " in
 *" read-tree "*)
     if [ -n "$STOP_ZAN" ]; then
         kill -9 $PPID
+        exit 1
+    fi
+    if [ -n "$OUTLIVE" ]; then
+        last=
+        for arg; do
+            [ "$last" = --work-tree ] && break
+            last=$arg
+        done
+        # git also works from the top directory of the checkout.
+        cd "$arg" || exit 1
+        kill -9 $PPID
+        (sleep 1; : > "$OUTLIVE") &
+        n=0
+        while [ ! -e "$OUTLIVE" ]; do
+            n=$(((n + 1) % 500))
+            : > "late-$n"
+        done
         exit 1
     fi
     for name in $FAIL_IN; do
@@ -1657,6 +1677,42 @@ fn a_kill_in_the_parallel_checkouts_loses_no_clone() {
     left.sort();
     assert_eq!(left, ["a", "b", "c"]);
     assert_eq!(kept(&ws), Vec::<PathBuf>::new());
+}
+
+/// A kill does not stop the git that zan started. The user can start zan
+/// again while that git still writes files.
+#[cfg(unix)]
+#[test]
+fn a_git_that_outlives_zan_does_not_stop_the_next_run() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let bin = git_wrapper(&home);
+    let vars = with_wrapper(&home, &bin);
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (_, url) = home.package("dep", V38);
+    let (ws, _) = package_with(&home, "app", &[("dep", &url)]);
+
+    let end = home.root.join("end");
+    let mut outlive = vars.clone();
+    outlive.push(("OUTLIVE", end.to_str().unwrap()));
+    let out = home.zan_with(&ws, &["update"], &outlive);
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&out.status),
+        Some(9)
+    );
+
+    ok(&home.zan_with(&ws, &["update"], &vars));
+    // The old git had the lock of the store, so zan waited for it.
+    assert!(end.exists());
+    let packages = ws.join(".lake").join("packages");
+    assert_eq!(home.git(&packages.join("dep"), &["status", "--short"]), "");
+    let left: Vec<_> = fs::read_dir(&packages)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["dep"]);
 }
 
 #[cfg(unix)]

@@ -4,6 +4,8 @@
 //! Each error carries the operation and the path that failed, so that the
 //! caller can show the path to the user without more work.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod atomic;
 mod busy;
 mod cachedir;
@@ -16,7 +18,10 @@ pub use atomic::{
     AtomicFile, AtomicOptions, fsync_reports_earlier_errors, is_temp_name, start_write, sync_dir,
     sync_filesystem, syncfs_reports_errors, write_atomic,
 };
-pub use busy::{BUSY_WAIT, is_busy, retry_busy};
+pub use busy::{
+    BUSY_LIMIT, BUSY_WAIT, BusyWait, clean_dir, clean_file, is_busy, remove_dir_all, remove_file,
+    rename, retry_busy,
+};
 pub use cachedir::{
     CACHEDIR_TAG, CONTENT as CACHEDIR_CONTENT, SIGNATURE as CACHEDIR_SIGNATURE,
     ensure_cachedir_tag, is_cachedir,

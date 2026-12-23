@@ -5,11 +5,15 @@
 //! hints. This crate does not print anything. The `zan-output` crate renders
 //! diagnostics for people and for `--json`.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod code;
 mod exit;
+mod file;
 
 pub use code::{Code, Family, Level, UnknownCode};
 pub use exit::Exit;
+pub use file::in_use_text;
 
 use std::fmt;
 

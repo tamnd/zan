@@ -115,7 +115,7 @@ impl Journal {
 
     /// The modules of list `n` are checked.
     pub(crate) fn done(&self, n: usize) {
-        let _ = fs::remove_file(self.list(n));
+        zan_fs::clean_file(self.list(n));
     }
 
     /// The path of list `n` of this run.
@@ -129,7 +129,7 @@ impl Drop for Journal {
         if let Some(lock) = self.lock.take() {
             let path = lock.path().to_owned();
             drop(lock);
-            let _ = fs::remove_file(path);
+            zan_fs::clean_file(path);
         }
     }
 }
@@ -241,7 +241,7 @@ pub(crate) fn remove_module(dir: &Path, module: &str) -> Result<(), Error> {
 
 /// Remove a file. A file that is not there is not an error.
 fn remove(path: &Path) -> Result<(), Error> {
-    match fs::remove_file(path) {
+    match zan_fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("remove", path, e)),
         _ => Ok(()),
     }

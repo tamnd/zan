@@ -220,7 +220,7 @@ pub(crate) fn roll_back(ws: &Path, author: Author) -> Result<Vec<String>, Error>
     let mut done = write_files(ws, &files)?;
     for rel in remove {
         let file = real_path(&native(ws, &rel))?;
-        fs::remove_file(&file).map_err(io_error("remove", &file))?;
+        zan_fs::remove_file(&file).map_err(io_error("remove", &file))?;
         done.push(rel);
     }
     clear(ws)?;
@@ -314,7 +314,7 @@ fn clear(ws: &Path) -> Result<(), Error> {
     }
     let dir = dir_of(ws);
     let path = dir.join(JOURNAL);
-    match fs::remove_file(&path) {
+    match zan_fs::remove_file(&path) {
         Ok(()) => zan_fs::sync_dir(&dir).map_err(|e| fs_error(&e))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_error("remove", &path)(e)),
@@ -329,7 +329,7 @@ fn clear(ws: &Path) -> Result<(), Error> {
         let path = name.path();
         let kind = name.file_type().map_err(io_error("read", &path))?;
         if !kind.is_dir() && name.file_name().to_str().is_some_and(is_ours) {
-            fs::remove_file(&path).map_err(io_error("remove", &path))?;
+            zan_fs::remove_file(&path).map_err(io_error("remove", &path))?;
         }
     }
     match fs::remove_dir(&dir) {

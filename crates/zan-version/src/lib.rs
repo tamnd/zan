@@ -5,6 +5,8 @@
 //! does. The [`lake`] module has the versions, ranges and toolchain order of
 //! Lake itself.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod lake;
 mod name;
 mod release;

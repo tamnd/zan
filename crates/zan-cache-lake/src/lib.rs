@@ -26,6 +26,8 @@
 //! and `Lake/CLI/Main.lean` of Lean v4.38 (Copyright (c) 2025 Mac Malone,
 //! Apache-2.0).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod config;
 mod descr;
 mod error;

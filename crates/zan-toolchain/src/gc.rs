@@ -512,7 +512,7 @@ pub fn remove_stale_stamps(dirs: &Dirs, _lock: &StoreLock) -> Result<u64, Error>
 /// each delete and each open is denied. A stamp that zan can read but may
 /// not delete gives an error.
 fn remove_stamp(path: &Path) -> Result<bool, Error> {
-    match zan_fs::retry_busy(|| fs::remove_file(path)) {
+    match zan_fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) if zan_fs::is_busy(&e) && !denied(&e, path) => Ok(false),

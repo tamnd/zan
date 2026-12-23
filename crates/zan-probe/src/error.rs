@@ -173,9 +173,9 @@ impl Error {
             Error::Sandbox { .. } => Code::LakefileSandbox,
             Error::Output { .. } => Code::ToolOutput,
             Error::Toolchain { .. } | Error::Start { .. } | Error::Request { .. } => Code::Internal,
-            Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => io_code(e.kind()),
+            Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
-            Error::Io { source, .. } => io_code(source.kind()),
+            Error::Io { source, .. } => Code::of_io(source),
         }
     }
 
@@ -237,6 +237,8 @@ impl Error {
                     ),
                 })
                 .hint("If you trust this lakefile, set LAKE_INADVISABLY_NO_SANDBOX=1"),
+            Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
     }
@@ -247,16 +249,6 @@ fn details(mut diagnostic: Diagnostic, stderr: &str) -> Diagnostic {
         diagnostic = diagnostic.detail(line);
     }
     diagnostic
-}
-
-fn io_code(kind: io::ErrorKind) -> Code {
-    match kind {
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
-            Code::PermissionDenied
-        }
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Code::DiskFull,
-        _ => Code::Internal,
-    }
 }
 
 impl fmt::Display for Error {

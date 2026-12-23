@@ -157,7 +157,7 @@ pub(crate) fn sweep_archives(
             swept.unlisted_bytes += bytes;
         } else {
             if !dry_run {
-                match fs::remove_file(entry.path()) {
+                match zan_fs::remove_file(entry.path()) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(io_error("remove", &entry.path(), e)),
@@ -256,7 +256,7 @@ pub(crate) fn sweep_index(
             continue;
         }
         if !dry_run {
-            match fs::remove_file(entry.path()) {
+            match zan_fs::remove_file(entry.path()) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(io_error("remove", &entry.path(), e)),

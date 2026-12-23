@@ -163,7 +163,8 @@ impl Error {
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self {
-            Error::NoHome(_) | Error::Io { .. } => Code::Internal,
+            Error::NoHome(_) => Code::Internal,
+            Error::Io { source, .. } => Code::of_io(source),
             Error::Name(_)
             | Error::NotRelease(_)
             | Error::UnknownOrigin(_)
@@ -183,10 +184,7 @@ impl Error {
             Error::NoPlatformBuild { .. } => Code::NoPlatformBuild,
             Error::NoChecksum { .. } => Code::ChecksumMismatch,
             Error::TreeMismatch { .. } => Code::VerifyFailed,
-            Error::Lock(zan_fs::LockError::Io(e)) => match e.kind() {
-                io::ErrorKind::PermissionDenied => Code::PermissionDenied,
-                _ => Code::Internal,
-            },
+            Error::Lock(zan_fs::LockError::Io(e)) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
             Error::Fetch(e) => e.code(),
             Error::Store(e) => e.code(),
@@ -283,6 +281,7 @@ impl Error {
                     "Wait for the other zan process to finish, or set a longer wait, for example `ZAN_LOCK_TIMEOUT=30m`",
                 )
             }
+            Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
     }

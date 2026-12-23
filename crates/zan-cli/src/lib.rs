@@ -4,6 +4,8 @@
 //! This crate and the `zan` binary are the only crates that read the process
 //! environment. They give typed settings to the library crates.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod args;
 pub mod dispatch;
 pub mod settings;

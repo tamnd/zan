@@ -31,6 +31,8 @@
 //! [`hash::hash_modules`] gives the hashes, [`location::Settings`] gives
 //! the URLs, and [`get`] does all of it.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod download;
 mod error;
 mod parallel;

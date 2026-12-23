@@ -21,6 +21,8 @@
 //! assert_eq!(error, zan_olean::Error::NotOlean);
 //! ```
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod error;
 mod object;
 

@@ -44,7 +44,7 @@ impl Git {
     pub fn clone_files(&self, dir: &Path, rev: &Rev) -> Result<Files, Error> {
         let index = std::env::temp_dir().join(format!("zan-index-{}", crate::repo::unique()));
         let result = self.files_with(dir, rev, &index);
-        let _ = std::fs::remove_file(&index);
+        zan_fs::clean_file(&index);
         result
     }
 

@@ -150,7 +150,7 @@ fn record(
         .stderr(Stdio::piped());
     let output = command.output().map_err(|e| run_error(&command, e))?;
     let dumped = fs::read(&dump);
-    let _ = fs::remove_file(&dump);
+    zan_fs::clean_file(&dump);
     let Ok(dumped) = dumped else {
         return Ok(None);
     };
