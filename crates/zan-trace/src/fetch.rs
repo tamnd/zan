@@ -66,6 +66,7 @@ use serde_json::{Map, Value};
 use zan_hash::Hash;
 use zan_imports::Name;
 
+use crate::ahead::Files;
 use crate::epoch::Epoch;
 use crate::file::{TraceFile, parse_hash, read_hash_file};
 use crate::import::ModuleArtifacts;
@@ -267,6 +268,27 @@ impl Item<'_> {
         self.ir("ltar")
     }
 
+    /// The files that [`fetch`] reads for an up-to-date module, and the
+    /// paths that it looks for, to read them ahead.
+    pub(crate) fn files(&self) -> Files {
+        let mut reads = vec![self.trace.to_path_buf()];
+        if !self.pkg.cache_write {
+            let mut exts = vec!["olean"];
+            if self.is_module {
+                exts.extend(["olean.server", "olean.private"]);
+                if self.epoch.has_ir_sig() {
+                    exts.push("ir.sig");
+                }
+                exts.push("ir");
+            }
+            reads.extend(exts.into_iter().map(|ext| hash_file(&self.lib(ext))));
+        }
+        Files {
+            reads,
+            stats: self.required(),
+        }
+    }
+
     /// `Module.checkArtifactsExist`, in the order of v4.36.
     fn required(&self) -> Vec<PathBuf> {
         let mut files = vec![self.lib("olean"), self.lib("ilean")];
@@ -351,16 +373,24 @@ fn up_to_date(m: &Item<'_>, saved: &Saved) -> Result<Fetched, Unknown> {
 /// the `.hash` file.
 fn file_hash(file: &Path, trust: bool) -> Result<(Hash, bool), Unknown> {
     if trust {
-        let mut hash_file = file.as_os_str().to_owned();
-        hash_file.push(".hash");
         // `Hash.load?` gives `none` on any error.
-        if let Some(hash) = fs::read(&hash_file).ok().and_then(|b| read_hash_file(&b)) {
+        if let Some(hash) = fs::read(hash_file(file))
+            .ok()
+            .and_then(|b| read_hash_file(&b))
+        {
             return Ok((hash, true));
         }
     }
     let bytes =
         fs::read(file).map_err(|e| Unknown::Artifact(format!("{}: {e}", file.display())))?;
     Ok((Hash::of_bytes(&bytes), false))
+}
+
+/// `<file>.hash`.
+fn hash_file(file: &Path) -> PathBuf {
+    let mut path = file.as_os_str().to_owned();
+    path.push(".hash");
+    PathBuf::from(path)
 }
 
 /// What Lake finds in its artifact cache.
