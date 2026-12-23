@@ -102,9 +102,12 @@ pub(crate) fn list(
 
 /// `HEAD`, the branches and the tags of `from`.
 ///
-/// One request for all refs would also list the pull requests, which for
-/// Mathlib are 3 MB in place of 35 KB. So zan asks for `HEAD` and for the
-/// branches and tags in two requests at the same time. For `ssh`, one
+/// zan asks for `HEAD` and for the branches and tags in two requests at
+/// the same time. With `--heads` and `--tags`, the server sends only those
+/// refs: for Mathlib, 35 KB in place of 3 MB with the pull requests. The
+/// request for `HEAD` is not filtered on the server, because `ls-remote`
+/// matches a name against the end of each ref name. So that request still
+/// gets all refs, and zan keeps only `HEAD`. For `ssh`, one
 /// request gets all refs, because each connection can ask the user for a
 /// touch of a security key.
 pub(crate) fn branches_and_tags(
