@@ -30,10 +30,14 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - A new workflow, `update_diff`, compares `zan update` and `zan update --lake-compat` with `lake update`, and the lakefile probe with Lake, on 33 pinned projects. Each difference must match a written rule for a documented divergence. Start it with `gh workflow run update-diff.yml`.
 - The `lake` proxy can give its own answer to `lake setup-file` with `ZAN_SETUP_FILE_NATIVE=on`, when every import is up to date and zan models the whole workspace. In all other cases Lake runs as before. With `check`, zan computes its answer, runs Lake and compares the two, and `zan-dev replay-setup-file --native` counts the results. The path is off by default for every toolchain, and a weekly replay compares it with Lake.
 - `zan_trace::setup` also gives the answer of `lake setup-file` for Lake v4.37.1, the toolchain of a new project. Its answers to the 23 requests of `tests/setup_answers.rs` have the same bytes as those of v4.37.0. The weekly replay now uses v4.37.1 for Mathlib and the multi project, and keeps v4.37.0 for Batteries.
+- A new workflow, `upgrade_kill`, kills `zan upgrade mathlib` of a real project at 28 points, from the resolve to the end of the build. After each kill, `zan sync` must give the old or the new project, and the same upgrade must give the new one. Start it with `gh workflow run upgrade-kill.yml`.
 
 ### Fixed
 
 - On Windows, `zan cache prune` and `zan gc` could stop with Z0508 "failed to read the metadata of `store\tmp\object-....part`: Access is denied", because another process had deleted that temporary file but still had it open. Now these commands, `zan cache clean` and `zan cache size` wait a short time for such a file and then skip it, and the next prune tries again. With `-v`, prune and gc say "Kept 1 temporary file that another process still has open." A failed download in zan now also closes its part file before it deletes it.
+- A kill of `zan upgrade --no-build` during the checkouts no longer leaves the new lakefile with old packages. zan now keeps the old files in a journal in this mode too, and the next `zan upgrade` or `zan sync` repairs the project.
+- `zan upgrade` no longer says "already" when only the lakefile is at the target. If `lean-toolchain`, the manifest or a checkout has another revision, zan stops with Z0402 and names the command that completes the upgrade.
+- A kill of a command such as `zan update` or `zan upgrade`, before it changes the project, no longer leaves temporary files such as `.lean-toolchain.zan-update` in the project. The next command that writes the project, also `zan sync`, removes them.
 
 ## 0.0.10 - 2026-12-23
 

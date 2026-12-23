@@ -48,6 +48,9 @@ const BUILDING: &str = "building";
 /// The prefix of the name of a copy of an old file.
 const COPY_PREFIX: &str = "old-";
 
+/// The files in `.lake/zan` whose temporary files [`clean_temps`] removes.
+const TEMP_BASES: [&str; 2] = ["update.plan", "upgrade-report.json"];
+
 /// Who wrote the journal that [`roll_back`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Author {
@@ -355,23 +358,47 @@ fn is_copy(name: &str) -> bool {
 /// or the temporary file of a copy or of the journal that a kill left.
 /// The journal itself goes first, in [`clear`].
 fn is_ours(name: &str) -> bool {
-    if is_copy(name) {
-        return true;
-    }
+    is_copy(name) || temp_base(name).is_some_and(|base| base == JOURNAL || is_copy(base))
+}
+
+/// The name of the file that zan writes with the temporary file `name`,
+/// which is `.NAME.PID-N.tmp`. `None` if `name` has another form.
+fn temp_base(name: &str) -> Option<&str> {
     if !zan_fs::is_temp_name(name) {
-        return false;
+        return None;
     }
-    // A temporary file is `.NAME.PID-N.tmp`.
-    let inner = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp"));
-    let Some((base, id)) = inner.and_then(|n| n.rsplit_once('.')) else {
-        return false;
+    let inner = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (base, id) = inner.rsplit_once('.')?;
+    let (pid, n) = id.split_once('-')?;
+    [pid, n]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(base)
+}
+
+/// Remove the temporary files of the plan and of the report of an upgrade
+/// that a kill left in `.lake/zan`. zan writes the two files only with the
+/// lock of the workspace, so the caller must hold it: then no other zan
+/// uses a temporary file of them. If `.lake` or `.lake/zan` is a link, zan
+/// does nothing. A file that zan cannot remove stays, because it does not
+/// change the project.
+pub(crate) fn clean_temps(ws: &Path) {
+    if !matches!(linked_dir(ws), Ok(None)) {
+        return;
+    }
+    let Ok(names) = fs::read_dir(ws.join(DIR[0]).join(DIR[1])) else {
+        return;
     };
-    let id_ok = id.split_once('-').is_some_and(|(pid, n)| {
-        [pid, n]
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-    });
-    id_ok && (base == JOURNAL || is_copy(base))
+    for name in names.flatten() {
+        let ours = name
+            .file_name()
+            .to_str()
+            .and_then(temp_base)
+            .is_some_and(|base| TEMP_BASES.contains(&base));
+        if ours {
+            zan_fs::clean_file(name.path());
+        }
+    }
 }
 
 /// The hash of a content, as in the plan of [`super::commit`].
@@ -588,10 +615,13 @@ mod tests {
         fs::create_dir_all(other.join("upgrade")).unwrap();
         write(&other, "upgrade/journal.json", "{}");
         write(&other, "upgrade/old-0", "theirs");
+        write(&other, ".update.plan.77-6.tmp", "theirs");
         fs::create_dir(ws.join(".lake")).unwrap();
         symlink(&other, ws.join(".lake/zan")).unwrap();
         write(&ws, "a", "new");
         assert_eq!(roll_back(&ws, Author::Found).unwrap(), Vec::<String>::new());
+        clean_temps(&ws);
+        assert!(other.join(".update.plan.77-6.tmp").exists());
         end(&ws).unwrap();
         assert_eq!(read(&ws, "a").as_deref(), Some("new"));
         assert_eq!(read(&other, "upgrade/journal.json").as_deref(), Some("{}"));
@@ -600,6 +630,35 @@ mod tests {
         let e = begin(&ws, &[a.with(b"newer")]).unwrap_err();
         assert!(matches!(e, Error::Unsafe { .. }), "{e}");
         assert_eq!(read(&other, "upgrade/old-0").as_deref(), Some("theirs"));
+    }
+
+    #[test]
+    fn clean_temps_removes_only_the_temporary_files_of_zan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        // With no `.lake`, there is nothing to do.
+        clean_temps(ws);
+        let dir = ws.join(".lake/zan");
+        fs::create_dir_all(&dir).unwrap();
+        let gone = [".update.plan.77-6.tmp", ".upgrade-report.json.77-3.tmp"];
+        // Another zan can write the files of the cache at the same time.
+        let stay = [
+            "update.plan",
+            "upgrade-report.json",
+            ".update.plan.tmp",
+            ".update.plan.mine-1.tmp",
+            ".mathlib-cache-v1.77-1.tmp",
+        ];
+        for name in gone.iter().chain(&stay) {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        clean_temps(ws);
+        for name in gone {
+            assert!(!dir.join(name).exists(), "{name}");
+        }
+        for name in stay {
+            assert!(dir.join(name).exists(), "{name}");
+        }
     }
 
     #[test]

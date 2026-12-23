@@ -1,0 +1,58 @@
+name: upgrade_kill
+
+# Criterion 2.6 of the spec: `zan upgrade mathlib` is atomic when a kill
+# stops it. The job upgrades a real project from Mathlib v4.36.0 to v4.37.1,
+# and kills zan at points in each phase. See .github/upgrade-kill/run.py.
+# The job fails if the script fails, or if fewer than 20 kills hit zan.
+# Run it by hand from the Actions tab, or with
+# `gh workflow run upgrade-kill.yml`.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  kill:
+    name: Kill zan upgrade mathlib
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build zan and the shim
+        run: |
+          cargo build --release --locked -p zan
+          cc -O2 -Wall -Wextra -Werror -shared -fPIC -o target/shim.so .github/upgrade-kill/shim.c -ldl
+      # A snapshot of btrfs is fast, so each round can start from a copy of
+      # the project, the packages, the build files and the store.
+      - name: Make a btrfs disk
+        run: |
+          sudo truncate -s 100G /mnt/disk.img
+          sudo mkfs.btrfs -q /mnt/disk.img
+          sudo mkdir /btr
+          sudo mount -o loop,noatime,compress=zstd:1,user_subvol_rm_allowed /mnt/disk.img /btr
+          sudo chown "$USER" /btr
+      - name: Kill the upgrade
+        run: python3 -I .github/upgrade-kill/run.py target/release/zan target/shim.so /btr "$RUNNER_TEMP/results"
+      - name: Show the table
+        if: always()
+        run: |
+          df -h /btr /mnt
+          cat "$RUNNER_TEMP/results/table.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error

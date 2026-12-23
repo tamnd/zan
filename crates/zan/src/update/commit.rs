@@ -6,7 +6,8 @@
 //! plan is the commit point. After the plan, zan renames each temporary
 //! file into place and removes the plan. If zan stops after the plan, the
 //! next `zan update` finds the plan and renames the temporary files that
-//! are still there.
+//! are still there. If zan stops before the plan, the project is old, and
+//! the next run removes the temporary files.
 //!
 //! The plan holds the hash of the old content and of the new content of
 //! each file. zan writes a file only if the disk still has one of the two.
@@ -33,6 +34,13 @@ const PLAN: [&str; 3] = [".lake", "zan", "update.plan"];
 
 /// The first line of a plan.
 const PLAN_HEADER: &str = "zan update plan v2";
+
+/// The files whose temporary files zan removes if there is no plan.
+const WRITTEN: [&str; 3] = [
+    "lakefile.toml",
+    zan_manifest::DEFAULT_MANIFEST_FILE,
+    super::TOOLCHAIN_FILE,
+];
 
 /// The hash in a plan of a file that does not exist.
 const NO_FILE: &str = "-";
@@ -175,7 +183,9 @@ pub(crate) fn pending(ws: &Path) -> bool {
 }
 
 /// Finish a write that a failure or a kill stopped after the commit
-/// point. Gives the files that zan renamed into place.
+/// point. Gives the files that zan renamed into place. If there is no
+/// plan, the write stopped before the commit point, and zan removes its
+/// temporary files. The caller holds the lock of the workspace.
 ///
 /// zan first checks each file of the plan. Each file must have its old
 /// content with a complete temporary file, or its new content. Else zan
@@ -184,7 +194,14 @@ pub(crate) fn recover(ws: &Path) -> Result<Vec<String>, Error> {
     let plan_path = plan_path(ws);
     let text = match fs::read_to_string(&plan_path) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // zan does not follow a link here, because a project can bring
+            // a link to a file outside the workspace.
+            for rel in WRITTEN {
+                zan_fs::clean_file(temp_of(&ws.join(rel)));
+            }
+            return Ok(Vec::new());
+        }
         Err(e) => return Err(io_error("read", &plan_path)(e)),
     };
     let bad = |reason: String| Error::Plan {
@@ -525,6 +542,24 @@ mod tests {
         );
         assert!(!plan.exists());
         assert_eq!(recover(ws).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn recover_removes_the_temporary_files_of_a_write_before_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let temps = WRITTEN.map(|rel| ws.join(format!(".{rel}.zan-update")));
+        for (rel, tmp) in WRITTEN.iter().zip(&temps) {
+            fs::write(ws.join(rel), "old").unwrap();
+            fs::write(tmp, "new").unwrap();
+        }
+        fs::write(ws.join(".notes.zan-update"), "mine").unwrap();
+        assert_eq!(recover(ws).unwrap(), Vec::<String>::new());
+        for (rel, tmp) in WRITTEN.iter().zip(&temps) {
+            assert_eq!(fs::read_to_string(ws.join(rel)).unwrap(), "old");
+            assert!(!tmp.exists(), "{}", tmp.display());
+        }
+        assert!(ws.join(".notes.zan-update").exists());
     }
 
     #[test]

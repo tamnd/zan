@@ -146,6 +146,18 @@ pub(crate) enum Error {
         /// What zan put back.
         back: String,
     },
+    /// The lakefile asks for the target of `zan upgrade`, but another file
+    /// of the project does not have it.
+    Unfinished {
+        /// The package.
+        name: String,
+        /// Its target revision.
+        rev: String,
+        /// What is not at the target, one for each line.
+        wrong: Vec<String>,
+        /// What to run.
+        fix: String,
+    },
 }
 
 impl Error {
@@ -160,7 +172,7 @@ impl Error {
             | Error::NoTarget
             | Error::NotRequired { .. }
             | Error::NoRepo { .. } => Code::UnknownPackage,
-            Error::NotApplied { .. } => Code::UpgradeFailed,
+            Error::NotApplied { .. } | Error::Unfinished { .. } => Code::UpgradeFailed,
             Error::Changed { .. } => Code::LockTimeout,
             Error::Io { source, .. } => match source.kind() {
                 io::ErrorKind::NotFound => Code::UnknownPackage,
@@ -196,6 +208,10 @@ impl Error {
                 .iter()
                 .fold(base, |d, line| d.detail(line.clone()))
                 .hint(format!("Then run `lake update {names}` and `lake build`")),
+            Error::Unfinished { wrong, fix, .. } => wrong
+                .iter()
+                .fold(base, |d, line| d.detail(line.clone()))
+                .hint(fix.clone()),
             Error::UnknownRules { command, names, .. } => base.hint(format!(
                 "{} the `require` in the lakefile yourself, then run `lake update {names}`",
                 match *command {
@@ -281,6 +297,12 @@ impl fmt::Display for Error {
                 name, rev, reason, ..
             } => {
                 write!(f, "the upgrade to {name} {rev} did not apply: {reason}")
+            }
+            Error::Unfinished { name, rev, .. } => {
+                write!(
+                    f,
+                    "the lakefile asks for {name} {rev}, but the project is not at it"
+                )
             }
         }
     }
