@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.9 - 2026-12-23
+
+This release adds the commands for the packages of a project. `zan sync` makes a clone ready to build, `zan lock` repairs `lake-manifest.json`, `zan outdated` shows what is old, and `zan upgrade` moves Mathlib to its newest release and puts the old files back if the build fails. `zan update` no longer needs `--lake-compat`, and with `--offline` zan makes no request. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`. You do not have to change your projects.
+
 ### Added
 
 - `zan cache size` shows each project in the record of zan, with the bytes that only the project uses ("own"), the bytes that it shares with the store through hard links ("shared"), and the size of the Mathlib archives that it uses. A project whose directory is missing shows as "directory missing". The JSON event `cache.size` has the new field `projects`, with `path`, `exists`, `toolchain`, `own_bytes`, `shared_bytes`, `archives` and `archive_bytes` for each project. To measure a project, zan reads all of its files, so a large project adds time to the command. zan shows the store first, and on a terminal a line shows how many projects it measured.
