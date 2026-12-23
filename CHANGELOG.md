@@ -41,6 +41,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Fixed
 
+- `zan self update` and `zan self uninstall` on Windows no longer stop with Z0901 "cannot rename" when another process, for example a virus scanner, reads the zan binary for a short time. zan now tries the rename again.
 - After the first `zan cache get` or `zan sync` in new clones, the next run uses the record of the Mathlib cache again. Before, `leantar` made the `.lake` directory of each new package after zan took the stamp of the package, so the next run read all files again. For Mathlib on a busy host, that took 1m47s instead of 0.2s.
 - `zan cache get` for Mathlib keeps its record also when it downloads archives and has nothing to unpack. Before, a fast machine kept no usable record then, and the next run did the work again.
 - The note of `zan sync --check` about the build of one package now says "a cloud release of it", not "of one of them".

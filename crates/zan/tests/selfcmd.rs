@@ -159,6 +159,33 @@ fn uninstall_removes_the_installation() {
     }
 }
 
+/// Another process can hold the binary open without `FILE_SHARE_DELETE` for
+/// a short time, for example a virus scanner, or the agent of the Windows
+/// host of GitHub Actions (`provjobd.exe`) that reads each program that
+/// starts. zan then cannot rename the running binary, and the uninstall
+/// still has to finish. The test holds the handle for the whole run, so
+/// zan tries the rename again and then lets `cmd` delete the binary.
+#[cfg(windows)]
+#[test]
+fn uninstall_finishes_while_another_process_reads_the_binary() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let zan = install(root);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&zan)
+        .unwrap();
+    let out = run(&zan, root, &["self", "uninstall"]);
+    drop(held);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("Removed zan 0.0.1 and 1 proxy"), "{err}");
+    assert!(!root.join("zan-home").exists());
+}
+
 #[test]
 fn uninstall_purge_with_yes() {
     let root = tempfile::tempdir().unwrap();

@@ -323,8 +323,9 @@ fn remove_edit(edit: &PathEdit, removed: &mut Removed) -> Result<(), Error> {
 
 /// Remove a file. Gives `false` if it did not exist.
 ///
-/// Windows does not delete a running executable. zan renames it and starts
-/// a `cmd` process that deletes it after zan exits.
+/// Windows does not delete a running executable. zan renames it, so that
+/// its name is free at once, and starts a `cmd` process that deletes it
+/// after zan exits.
 pub(crate) fn remove_file(path: &Path) -> Result<bool, Error> {
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
@@ -347,18 +348,35 @@ fn remove_later(path: &Path) -> Result<(), Error> {
     let mut aside = path.as_os_str().to_owned();
     aside.push(format!(".old-{}", std::process::id()));
     let aside = PathBuf::from(aside);
-    fs::rename(path, &aside).map_err(Error::io("rename", path))?;
+    // Another process can hold the file open for a short time, without
+    // FILE_SHARE_DELETE: a virus scanner, or the agent of a CI host that
+    // reads each program that starts. The rename then fails with a sharing
+    // or lock violation (error 32 or 33). zan tries again for about two
+    // seconds, because such a reader holds the file for less than 0.1 s.
+    //
+    // If the rename still fails, `cmd` deletes the file under its own name.
+    // If the user installs zan again in the two seconds before `cmd` runs,
+    // `cmd` deletes the new binary. `cmd` has no simple way to know the old
+    // file: an installer can keep the size and the time of the old file,
+    // and `fsutil file queryFileID` needs an administrator. This case needs
+    // a reader that holds the file for two seconds and a new install at
+    // the same time, so zan accepts it.
+    let target = match zan_fs::retry_busy(|| fs::rename(path, &aside)) {
+        Ok(()) => aside,
+        Err(e) if matches!(e.raw_os_error(), Some(32 | 33)) => path.to_owned(),
+        Err(e) => return Err(Error::io("rename", path)(e)),
+    };
     std::process::Command::new("cmd")
         .raw_arg(format!(
             "/C ping -n 3 127.0.0.1 >NUL & del /F /Q \"{}\"",
-            aside.display()
+            target.display()
         ))
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(Error::io("start cmd to remove", &aside))?;
+        .map_err(Error::io("start cmd to remove", &target))?;
     Ok(())
 }
 
