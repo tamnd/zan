@@ -368,6 +368,17 @@ KINDS = {
 NATIVE_KINDS = KINDS | {"option": 18, "artifact": 16, "trace": 10, "hash": 8, "import_add": 6, "module_rename": 2,
                         "toolchain": 5, "manifest": 3, "checkout": 3}
 
+# Scripts with fixed edits: a library that needs a static library, whose
+# trace is part of the trace of each module of the library. After a build,
+# Lake makes the static library again, with other or with the same bytes.
+NEED = [("set", "Extra", "needs", '["Loose:static"]'), ("lake",)]
+FIXED = {
+    ("native", 9001): [*NEED, ("text", "Loose.lean", "DepA.tool", "DepA.tool + 1")],
+    ("native", 9002): [*NEED, ("set", "Loose", "moreLeancArgs", '["-DZAN=1"]')],
+    ("native", 9003): [*NEED, ("gone", "*Loose.a")],
+    ("native", 9004): NEED,
+}
+
 
 class Editor:
     """The edits of one script. Each edit has its own random numbers."""
@@ -832,6 +843,27 @@ class Editor:
         self.w.plan(self.cache, self.targets, index=True)
         return f"lake build {' '.join(targets)} (status {code})"
 
+    def fixed(self, what, *args):
+        """One edit of a script in FIXED."""
+        if what == "set":
+            path = self.p / "lakefile.toml"
+            put(path, set_in(read(path), *args))
+        elif what == "text":
+            path = self.p / args[0]
+            put(path, read(path).replace(args[1], args[2]))
+        elif what == "gone":
+            found = list((self.p / ".lake/build/lib").glob(args[0]))
+            if not found:
+                sys.exit(f"no file {args[0]}")
+            for path in found:
+                path.unlink()
+        else:
+            code, out = self.w.lake(self.cache, "build", *self.targets)
+            self.builds.append(out)
+            if code != 0:
+                sys.exit(f"the build of a fixed script failed:\n{out[-4000:]}")
+        return what, " ".join(args)
+
     def step(self, seed):
         """One edit. If it does not fit, another kind takes its place."""
         r = random.Random(seed)
@@ -932,15 +964,36 @@ def others(log):
     )
 
 
-def file_jobs(log):
+def file_jobs(log, idle=()):
     """What Lake did with each object file and each static library: the
-    target as `zan plan` names it, and the verb of the job line."""
+    target as `zan plan` names it, and the verb of the job line. A file in
+    `idle` that Lake "reused" is a file that it did not change."""
     out = {}
     for line in log.splitlines():
         found = JOB.match(line)
         if found and (name := re.fullmatch(r"(\S+:(?:c\.o|static)) [(](with|without) exports[)].*", found[2] + found[3])):
             facet = {"c.o": ("c.o.export", "c.o.noexport"), "static": ("static.export", "static")}[name[1].rsplit(":", 1)[1]]
-            out[f"{name[1].rsplit(':', 1)[0]}:{facet[name[2] == 'without']}"] = found[1]
+            target = f"{name[1].rsplit(':', 1)[0]}:{facet[name[2] == 'without']}"
+            out[target] = "Replayed" if found[1] == "Reused" and target in idle else found[1]
+    return out
+
+
+def idle(plan, before):
+    """The object files and the static libraries that did not change since
+    `before`. Lake prints "Reused" each time for a file that it once took
+    from the cache, also when it changes nothing: the trace that it writes
+    then has no log to replay (`SavedTrace.replayCachedIfUpToDate`)."""
+    return {t for t, stamp in stamps(plan).items() if stamp == before[t]}
+
+
+def stamps(plan):
+    """The time and the bytes of the trace of each object file and each
+    static library of the plan, and whether the file is there."""
+    out = {}
+    for f in plan["objects"] + plan["links"] if plan else ():
+        trace = pathlib.Path(f["file"] + ".trace")
+        there = trace.is_file()
+        out[f["target"]] = (os.path.exists(f["file"]), there and (trace.stat().st_mtime_ns, trace.read_bytes()))
     return out
 
 
@@ -1040,11 +1093,11 @@ def compare(plan, code, log, graph, no_build):
     return faults, pairs, unreached
 
 
-def compare_files(plan, code, log):
+def compare_files(plan, code, log, still):
     """As `compare`, for the object files and the static libraries.
 
     A build that fails can stop before a file that zan says Lake makes."""
-    says, did = files(plan), file_jobs(log)
+    says, did = files(plan), file_jobs(log, still)
     faults, pairs = [], collections.Counter()
     for t in sorted(set(says) | set(did)):
         name, why = says.get(t, ("no list", ""))
@@ -1085,14 +1138,14 @@ def no_reason(plan, log, graph):
     return out
 
 
-def project(plan, code, log):
+def project(plan, code, log, still):
     """The one decision for the project, of zan and of Lake.
 
     zan: "work" if a file surely builds or comes back from a cache,
     "nothing" if everything is up to date, or else why zan cannot tell.
     Lake, from `lake build --no-build`: "nothing", "work", "other work" if
     only another target is out of date, such as an executable, or "fails"."""
-    verbs = {ran(v) for v in [*jobs(log).values(), *file_jobs(log).values()]}
+    verbs = {ran(v) for v in [*jobs(log).values(), *file_jobs(log, still).values()]}
     if code == 0:
         lake = "work" if "restores" in verbs else "nothing"
     elif NO_BUILD in log:
@@ -1180,13 +1233,17 @@ def script(world, seed, only=None, logs=None):
     else:
         choices = [["Batteries", "BatteriesTest"]] * 7 + [["Batteries"], ["Batteries.Data.List.Lemmas"], []]
     targets = r.choice(choices)
+    steps = FIXED.get((world.args.corpus, seed))
+    if steps:
+        count, cache, targets = len(steps), None, ["Extra"]
     start = time.time()
     world.reset()
     editor = Editor(world, targets, cache)
     edits = []
     for i in range(count):
         if only is None or i in only:
-            edits.append((i, *editor.step(f"{world.args.corpus}/{seed}/{i}")))
+            edit = editor.fixed(*steps[i]) if steps else editor.step(f"{world.args.corpus}/{seed}/{i}")
+            edits.append((i, *edit))
     result = {"corpus": world.args.corpus, "seed": seed, "targets": targets, "cache": cache,
               "toolchain": world.tag(), "edits": edits, "faults": [], "pairs": {}, "cannot": {},
               "unreached": {}, "project": {}, "others": {}, "files": {}}
@@ -1194,11 +1251,12 @@ def script(world, seed, only=None, logs=None):
     unsure = collections.Counter()
     out = {}
 
-    def check(name, plan, code, log, no_build, graph):
+    def check(name, plan, code, log, no_build, graph, before):
+        still = idle(plan, before)
         result["others"][name] = others(log)
         if plan is not None:
             faults, some, unreached = compare(plan, code, log, graph, no_build)
-            more, result["files"][name] = compare_files(plan, code, log)
+            more, result["files"][name] = compare_files(plan, code, log, still)
             result["faults"] += [(name, *f) for f in faults + more]
             if unreached:
                 result["unreached"][name] = unreached
@@ -1211,7 +1269,7 @@ def script(world, seed, only=None, logs=None):
         else:
             pairs.update(f"{name}: no plan / {ran(verb)}" for verb in jobs(log).values())
         if no_build:
-            result["project"][name] = says = project(plan, code, log)
+            result["project"][name] = says = project(plan, code, log, still)
             if says[0] == "nothing" and says[1] != "nothing" or says == ("work", "nothing"):
                 kind = "MISSED" if says[0] == "nothing" else "EXTRA"
                 result["faults"].append((name, kind, "-", f"the project: zan: {says[0]}, Lake: {says[1]}"))
@@ -1240,20 +1298,23 @@ def script(world, seed, only=None, logs=None):
     saved = world.top / "saved"
     shutil.rmtree(saved, ignore_errors=True)
     copy(world.live, saved)
+    before = stamps(plan)
     code, out["no-build"] = world.lake(cache, "build", "--no-build", "-v", *targets)
-    check("no-build", plan, code, out["no-build"], True, graph)
+    check("no-build", plan, code, out["no-build"], True, graph, before)
     shutil.rmtree(world.live)
     os.rename(saved, world.live)
+    before = stamps(plan)
     code, out["build"] = world.lake(cache, "build", "-v", *targets)
     result["status"] = code
-    check("build", plan, code, out["build"], False, graph)
+    check("build", plan, code, out["build"], False, graph, before)
     if plan is None and code == 0:
         result["no_plan_but_builds"] = True
     # The state after the build.
     plan2, out["plan-after"] = world.plan(cache, targets)
     index("plan-after", plan2, out["plan-after"])
+    before = stamps(plan2)
     code2, out["no-build-after"] = world.lake(cache, "build", "--no-build", "-v", *targets)
-    check("after", plan2, code2, out["no-build-after"], True, editor.graph())
+    check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before)
     if plan2 is None and code2 == 0:
         result["no_plan_after"] = cannot(plan2, out["plan-after"]).most_common(1)[0][0]
     result["pairs"], result["cannot"] = dict(pairs), dict(unsure)
@@ -1334,7 +1395,7 @@ def main():
                 print(f"    again: --first {seed} --count 1 --edits {','.join(map(str, keep))}", flush=True)
             elif result["faults"]:
                 show(result)
-            elif only is None and seed % 10:
+            elif only is None and seed % 10 and (args.corpus, seed) not in FIXED:
                 shutil.rmtree(logs)
             results.append(result)
             lines.write(json.dumps(result) + "\n")
