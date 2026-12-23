@@ -1,13 +1,15 @@
-//! The packages that `zan new --mathlib` fetches before the resolver asks
-//! for them.
+//! The packages that `zan new --mathlib` and `zan update` fetch before
+//! the resolver asks for them.
 //!
 //! The resolver reads the `lakefile.lean` of Mathlib with the probe, so
 //! it waits for the toolchain install and then for the probe. The network
-//! has nothing to do then. The manifest of the Mathlib commit names the
-//! commits of its packages, and these need no Lean to fetch. So when the
-//! resolver reads the lakefile of the first Git package, zan starts to
-//! fetch that commit and the commits of its manifest, and makes the pack
-//! of each one in the Git store, as [`zan_git::Repo::make_pack`] does.
+//! has nothing to do then. The resolver also reads the lakefiles of the
+//! packages one after the other, and each one can need a fetch. The
+//! manifest of the Mathlib commit names the commits of its packages, and
+//! these need no Lean to fetch. So when the resolver reads the lakefile
+//! of the first Git package, zan starts to fetch that commit and the
+//! commits of its manifest, and makes the pack of each one in the Git
+//! store, as [`zan_git::Repo::make_pack`] does.
 //!
 //! The resolver still reads the lakefiles and decides. The prefetch only
 //! adds objects and packs to the store, so the result is the same with
@@ -15,14 +17,20 @@
 //! for the lock that the prefetch holds, and then finds the work done. A
 //! failed prefetch is ignored: the resolver then fetches as before.
 //!
+//! A clone in the packages directory that is already at its commit needs
+//! no pack, so `zan update` names these commits with
+//! [`Prefetch::have_clones`]. zan then still reads the manifest at such
+//! a commit, but makes no pack.
+//!
 //! The URLs in the manifest are input from a remote, so they get the
 //! rules of a dependency URL, and zan uses only `https`. git asks for no
 //! password ([`zan_git::Git::unattended`]). At most [`PARALLEL`] fetches
 //! run at the same time. [`Prefetch::stop`] kills the git that runs, and
 //! `zan new` calls it before it returns, also after an error such as a
-//! failed install.
+//! failed install. `zan update` calls it at its end.
 
 use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, Scope};
@@ -53,6 +61,8 @@ struct Job {
     rev: Rev,
     /// Also fetch the commits of the manifest at `rev`.
     manifest: bool,
+    /// Make the pack of `rev`. `false` for a commit that a clone has.
+    pack: bool,
 }
 
 /// The jobs that wait, and the number of threads that run them.
@@ -71,6 +81,8 @@ pub(crate) struct Prefetch<'a> {
     repos: OnceLock<Option<GitStore>>,
     /// The repositories and commits that zan took, by normalized URL.
     seen: Mutex<HashSet<(String, String)>>,
+    /// The commits that a clone in the packages directory has.
+    have: Mutex<HashSet<String>>,
     /// Whether a manifest was read. zan reads only the first one.
     manifest_read: AtomicBool,
     queue: Mutex<Queue>,
@@ -84,6 +96,7 @@ impl<'a> Prefetch<'a> {
             stop: Arc::new(AtomicBool::new(false)),
             repos: OnceLock::new(),
             seen: Mutex::new(HashSet::new()),
+            have: Mutex::new(HashSet::new()),
             manifest_read: AtomicBool::new(false),
             queue: Mutex::new(Queue::default()),
         }
@@ -100,6 +113,37 @@ impl<'a> Prefetch<'a> {
     ) {
         let manifest = !self.manifest_read.swap(true, Ordering::Relaxed);
         self.push(scope, url, commit, manifest);
+    }
+
+    /// Make no pack for the commits of the clones in the packages
+    /// directory of the workspace `ws` that the manifest names, when the
+    /// clone is at that commit. A checkout keeps such a clone, so its pack
+    /// would be wasted, for example after `zan cache clean`.
+    pub(crate) fn have_clones(&self, ws: &Path) {
+        let Ok(bytes) = std::fs::read(ws.join(zan_manifest::DEFAULT_MANIFEST_FILE)) else {
+            return;
+        };
+        let Ok(manifest) = zan_manifest::parse(&bytes) else {
+            return;
+        };
+        let dir = manifest
+            .packages_dir
+            .as_deref()
+            .unwrap_or(zan_workspace::DEFAULT_PACKAGES_DIR);
+        let mut have = lock(&self.have);
+        for entry in &manifest.packages {
+            let zan_manifest::Source::Git { rev, .. } = &entry.source else {
+                continue;
+            };
+            let clone = zan_resolver::path::join(dir, &entry.name.to_string_unescaped());
+            let clone = super::commit::native(ws, &zan_resolver::path::normalize(&clone));
+            // A checkout of zan or Lake has the commit in `.git/HEAD`. A
+            // clone on a branch only gets a pack.
+            let head = std::fs::read_to_string(clone.join(".git").join("HEAD"));
+            if head.is_ok_and(|head| head.trim() == rev) {
+                have.insert(rev.clone());
+            }
+        }
     }
 
     /// Kill the git that runs and start no more. The threads end soon
@@ -134,6 +178,10 @@ impl<'a> Prefetch<'a> {
         if remote.scheme() != Scheme::Https {
             return;
         }
+        let pack = !lock(&self.have).contains(rev.as_str());
+        if !pack && !manifest {
+            return;
+        }
         let key = (remote.normalized().to_owned(), rev.to_string());
         if !lock(&self.seen).insert(key) {
             return;
@@ -143,6 +191,7 @@ impl<'a> Prefetch<'a> {
             remote,
             rev,
             manifest,
+            pack,
         });
         if queue.workers < PARALLEL {
             queue.workers += 1;
@@ -188,7 +237,9 @@ impl<'a> Prefetch<'a> {
                 }
             }
         }
-        let _ = self.retry(|| repo.make_pack(&job.rev, &job.remote));
+        if job.pack {
+            let _ = self.retry(|| repo.make_pack(&job.rev, &job.remote));
+        }
     }
 
     /// Run `f` again while another holds the lock of the repository, until

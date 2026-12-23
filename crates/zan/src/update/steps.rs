@@ -23,17 +23,25 @@
 //! stays where it is, at its commit, with Z0311, and the runner lists it
 //! in [`Runner::kept`].
 //!
+//! Checkouts that follow each other run in parallel, at most
+//! [`PARALLEL`] at a time, unless the directory of one is inside the
+//! other. Most of their time goes to git, which waits for the network or
+//! writes files. [`Runner::run_all`] keeps the order of the steps for the
+//! warnings, and a failed checkout does not stop the others of its group.
+//!
 //! A kill in the middle can leave a clone aside as `.zan-aside-*`. The
 //! aside is always at the top of the packages directory, also for a
 //! package name with `/`, and its name has the path of the clone with
 //! escapes. [`tidy`] puts it back or keeps it at the start of the next
-//! run.
+//! run. Parallel checkouts can leave more than one aside.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use zan_errors::{Code, Diagnostic};
@@ -51,6 +59,9 @@ const ASIDE: &str = ".zan-aside-";
 /// The prefix of a copy that is not complete, and of a clone that
 /// `zan remove` deletes.
 const COPY: &str = ".zan-copy-";
+
+/// How many checkouts run at the same time.
+const PARALLEL: usize = 4;
 
 /// What [`Runner::remove_clone`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +113,7 @@ pub(crate) struct Runner<'s, 'a> {
     ws: &'s Path,
     /// The packages directory of the root, relative to the workspace.
     packages_dir: &'s str,
-    git: &'s mut LazyGit<'a>,
+    git: &'s LazyGit<'a>,
     /// The URLs that the user wrote. They can be local paths.
     user_urls: &'s BTreeSet<String>,
     /// The commit of each clone in the old manifest, by the directory of
@@ -130,7 +141,7 @@ impl<'s, 'a> Runner<'s, 'a> {
     pub(crate) fn new(
         ws: &'s Path,
         packages_dir: &'s str,
-        git: &'s mut LazyGit<'a>,
+        git: &'s LazyGit<'a>,
         user_urls: &'s BTreeSet<String>,
         known: &'s BTreeMap<String, Rev>,
     ) -> Self {
@@ -154,6 +165,94 @@ impl<'s, 'a> Runner<'s, 'a> {
     pub(crate) fn keep_in_place(mut self) -> Self {
         self.keep_in_place = true;
         self
+    }
+
+    /// Run the steps in their order. Checkouts that follow each other
+    /// run in parallel, at most [`PARALLEL`] at a time, unless the
+    /// directory of one is inside the other. The warnings, the kept
+    /// clones and the changes come in the order of the steps.
+    ///
+    /// When a checkout fails, the others of its group still run, and the
+    /// steps after the group do not. Each error before the last one goes
+    /// to [`Runner::warnings`], and the result is the last one, so the
+    /// user sees all of them.
+    pub(crate) fn run_all(&mut self, steps: &[Step]) -> Result<(), Error> {
+        let mut rest = steps;
+        while !rest.is_empty() {
+            let (group, tail) = rest.split_at(group_len(rest));
+            rest = tail;
+            if let [step] = group {
+                self.run(step)?;
+                continue;
+            }
+            let mut failed = None;
+            for (done, result) in self.run_group(group) {
+                self.warnings.extend(done.warnings);
+                self.kept.extend(done.kept);
+                self.away.extend(done.away);
+                self.changed += done.changed;
+                if let Err(e) = result
+                    && let Some(earlier) = failed.replace(e)
+                {
+                    self.warnings.push(earlier.into());
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run the steps of `group` on at most [`PARALLEL`] threads. Each step
+    /// gets a runner of its own for its warnings. The result is in the
+    /// order of the steps.
+    fn run_group(&self, group: &[Step]) -> Vec<(Runner<'s, 'a>, Result<(), Error>)> {
+        let next = AtomicUsize::new(0);
+        let mut done: Vec<_> = group.iter().map(|_| None).collect();
+        thread::scope(|scope| {
+            let workers: Vec<_> = (0..PARALLEL.min(group.len()))
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut mine = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(step) = group.get(i) else {
+                                return mine;
+                            };
+                            let mut runner = self.empty();
+                            let result = runner.run(step);
+                            mine.push((i, runner, result));
+                        }
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let mine = worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                for (i, runner, result) in mine {
+                    done[i] = Some((runner, result));
+                }
+            }
+        });
+        done.into_iter().flatten().collect()
+    }
+
+    /// A runner with the same settings and no warnings yet.
+    fn empty(&self) -> Runner<'s, 'a> {
+        Runner {
+            ws: self.ws,
+            packages_dir: self.packages_dir,
+            git: self.git,
+            user_urls: self.user_urls,
+            known: self.known,
+            warnings: Vec::new(),
+            changed: 0,
+            keep_in_place: self.keep_in_place,
+            kept: Vec::new(),
+            away: Vec::new(),
+        }
     }
 
     /// Run one step.
@@ -675,6 +774,28 @@ fn refusal_text(refusal: &Refusal) -> String {
     }
 }
 
+/// How many steps at the start of `steps` run as one group: the
+/// checkouts that follow each other, up to one whose directory is inside
+/// another of the group, or the same. Each other step is a group of one.
+fn group_len(steps: &[Step]) -> usize {
+    let mut dirs: Vec<String> = Vec::new();
+    for step in steps {
+        let Step::Checkout { dir, .. } = step else {
+            break;
+        };
+        // A file system can ignore the case of names.
+        let dir = normalize(dir).to_lowercase();
+        let nested = |other: &String| {
+            *other == dir || under(&dir, other).is_some() || under(other, &dir).is_some()
+        };
+        if dirs.iter().any(nested) {
+            break;
+        }
+        dirs.push(dir);
+    }
+    dirs.len().max(1)
+}
+
 /// The part of `path` under `dir`, both normal. `None` if `path` is not
 /// strictly inside `dir`.
 fn under(path: &str, dir: &str) -> Option<String> {
@@ -743,6 +864,30 @@ fn unique() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn checkout(dir: &str) -> Step {
+        Step::Checkout {
+            dir: dir.to_owned(),
+            url: "https://example.invalid/x".to_owned(),
+            commit: "1".repeat(40),
+        }
+    }
+
+    #[test]
+    fn a_group_has_the_checkouts_that_do_not_nest() {
+        let p = |name: &str| checkout(&format!(".lake/packages/{name}"));
+        let mv = Step::MovePackagesDir {
+            from: "a".to_owned(),
+            to: "b".to_owned(),
+        };
+        assert_eq!(group_len(&[p("a"), p("b"), p("c")]), 3);
+        assert_eq!(group_len(&[p("a"), p("b"), mv.clone(), p("c")]), 2);
+        assert_eq!(group_len(&[mv, p("a")]), 1);
+        assert_eq!(group_len(&[p("a"), p("b"), p("a/x"), p("c")]), 2);
+        assert_eq!(group_len(&[p("a/x"), p("a")]), 1);
+        assert_eq!(group_len(&[p("A"), p("a")]), 1);
+        assert_eq!(group_len(&[p("ab"), p("a")]), 2);
+    }
 
     #[test]
     fn names_of_asides_go_back_to_paths() {
@@ -815,10 +960,10 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, ws.join(".lake/packages/evil")).unwrap();
         let store = zan_store::Store::open(dir.path().join("store")).unwrap();
-        let mut git = LazyGit::new(&store);
+        let git = LazyGit::new(&store);
         let urls = BTreeSet::new();
         let known = BTreeMap::new();
-        let runner = Runner::new(&ws, ".lake/packages", &mut git, &urls, &known);
+        let runner = Runner::new(&ws, ".lake/packages", &git, &urls, &known);
         let err = runner
             .checked(".lake/packages", ".lake/packages/evil/x", true)
             .unwrap_err();
@@ -845,10 +990,10 @@ mod tests {
         fs::create_dir_all(ws.join("dep/pkgs/dep")).unwrap();
         fs::write(ws.join("dep/pkgs/dep/old.txt"), "old").unwrap();
         let store = zan_store::Store::open(ws.join("store")).unwrap();
-        let mut git = LazyGit::new(&store);
+        let git = LazyGit::new(&store);
         let urls = BTreeSet::new();
         let known = BTreeMap::new();
-        let mut runner = Runner::new(&ws, "dep/pkgs", &mut git, &urls, &known);
+        let mut runner = Runner::new(&ws, "dep/pkgs", &git, &urls, &known);
         runner.copy("dep", "dep/pkgs/dep").unwrap();
         let copied = ws.join("dep/pkgs/dep");
         assert_eq!(fs::read_to_string(copied.join("a.txt")).unwrap(), "a");

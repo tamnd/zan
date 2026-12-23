@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::{fs, io};
 
 use zan_errors::{Code, Diagnostic};
@@ -103,27 +104,34 @@ impl<'a> Prober<'a> {
 
 /// The Git store, made when the first Git question comes, so that a
 /// workspace with no Git dependency does not need git.
+/// Threads can share it: the checkouts of [`super::steps::Runner`] run
+/// in parallel.
 pub(crate) struct LazyGit<'a> {
     store: &'a Store,
-    repos: Option<GitStore>,
+    repos: OnceLock<GitStore>,
 }
 
 impl<'a> LazyGit<'a> {
     /// The Git store of `store`, not made yet.
     pub(crate) fn new(store: &'a Store) -> Self {
-        LazyGit { store, repos: None }
+        LazyGit {
+            store,
+            repos: OnceLock::new(),
+        }
     }
 
     /// The Git store. It finds git the first time.
-    pub(crate) fn repos(&mut self) -> Result<&GitStore, zan_git::Error> {
-        if self.repos.is_none() {
-            self.repos = Some(GitStore::new(self.store, Git::find("git")?));
+    pub(crate) fn repos(&self) -> Result<&GitStore, zan_git::Error> {
+        if let Some(repos) = self.repos.get() {
+            return Ok(repos);
         }
-        Ok(self.repos.as_ref().expect("made above"))
+        // Two threads can both find git. The first one keeps its store.
+        let made = GitStore::new(self.store, Git::find("git")?);
+        Ok(self.repos.get_or_init(|| made))
     }
 
     /// The git program.
-    pub(crate) fn git(&mut self) -> Result<&Git, zan_git::Error> {
+    pub(crate) fn git(&self) -> Result<&Git, zan_git::Error> {
         Ok(self.repos()?.git())
     }
 }

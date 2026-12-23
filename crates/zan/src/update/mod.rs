@@ -440,7 +440,32 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
     if job.solves() {
         out.warn("`--resolver pubgrub` is a preview and can change");
     }
-    with_session(global, |session| update_in(session, &job, args, out))
+    // A dry run changes no clone, so it needs no pack. `--offline` allows
+    // no fetch. With `LAKE_PKG_URL_MAP`, the resolver fetches from other
+    // URLs than the manifests name.
+    if job.dry_run || global.offline || !url_map()?.is_empty() {
+        return with_session(global, |session| update_in(session, &job, args, out));
+    }
+    let cx = Context::new(global)?;
+    let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
+    let prefetch = prefetch::Prefetch::new(&store);
+    std::thread::scope(|scope| {
+        let start = |url: &str, commit: &str| prefetch.start(scope, url, commit);
+        let result = open_session(
+            &cx,
+            global,
+            global.project.as_deref(),
+            true,
+            None,
+            Some(&start),
+            |session| {
+                prefetch.have_clones(session.ws());
+                update_in(session, &job, args, out)
+            },
+        );
+        prefetch.stop();
+        result
+    })
 }
 
 /// `zan update` in a session. The caller holds no lock of the workspace.
@@ -509,6 +534,7 @@ pub(crate) fn update_in(
 ///
 /// While the resolver waits for the toolchain or the probe, zan fetches
 /// the packages that the manifest of Mathlib names (see [`prefetch`]).
+/// `zan update` does the same.
 pub(crate) fn new_project(
     dir: &Path,
     tag: Option<&str>,
@@ -1712,30 +1738,32 @@ pub(crate) fn clone_missing(ws: &Path, store: &Store, out: &Output) -> Result<us
             zan_manifest::Source::Path { .. } => None,
         })
         .collect();
-    let mut git = LazyGit::new(store);
-    let mut runner = Runner::new(ws, &packages_dir, &mut git, &user_urls, &known);
-    let mut made = 0;
-    let result = manifest.packages.iter().try_for_each(|entry| {
-        let zan_manifest::Source::Git { url, rev, .. } = &entry.source else {
-            return Ok(());
-        };
-        let dir = zan_resolver::path::join(&packages_dir, &entry.name.to_string_unescaped());
-        if std::fs::symlink_metadata(native(ws, &dir)).is_ok() {
-            return Ok(());
-        }
-        runner.run(&Step::Checkout {
-            dir,
-            url: url.clone(),
-            commit: rev.clone(),
-        })?;
-        made += 1;
-        Ok::<(), Error>(())
-    });
+    let steps: Vec<Step> = manifest
+        .packages
+        .iter()
+        .filter_map(|entry| {
+            let zan_manifest::Source::Git { url, rev, .. } = &entry.source else {
+                return None;
+            };
+            let dir = zan_resolver::path::join(&packages_dir, &entry.name.to_string_unescaped());
+            if std::fs::symlink_metadata(native(ws, &dir)).is_ok() {
+                return None;
+            }
+            Some(Step::Checkout {
+                dir,
+                url: url.clone(),
+                commit: rev.clone(),
+            })
+        })
+        .collect();
+    let git = LazyGit::new(store);
+    let mut runner = Runner::new(ws, &packages_dir, &git, &user_urls, &known);
+    let result = runner.run_all(&steps);
     for warning in &runner.warnings {
         out.warn_diagnostic(warning);
     }
     result?;
-    Ok(made)
+    Ok(steps.len())
 }
 
 /// Run the steps of a round. Gives the number of steps that changed the
@@ -1749,7 +1777,7 @@ pub(crate) fn run_steps(
     let packages_dir = &disk.root.packages_dir;
     let known = known_revs(disk.start.manifest.bytes.as_deref(), packages_dir);
     let mut runner = Runner::new(disk.ws, packages_dir, git, disk.user_urls, &known);
-    let result = steps.iter().try_for_each(|step| runner.run(step));
+    let result = runner.run_all(steps);
     for warning in &runner.warnings {
         out.warn_diagnostic(warning);
     }
