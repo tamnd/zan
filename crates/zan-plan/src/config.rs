@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 use zan_imports::Name;
 use zan_probe::{Probe, ProbeOutput, Request};
 use zan_trace::{
-    Glob, KnownDep, LeanOptions, Library, OptionValue, Package, Toolchain, UNKNOWN_WIDGET_LAKEFILE,
-    WIDGET_TARGET, Workspace, is_known_widget_lakefile, lakefile_digest,
+    Executable, Glob, KnownDep, LeanOptions, Library, OptionValue, Package, Toolchain,
+    UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, Workspace, is_known_widget_lakefile, lakefile_digest,
 };
 use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadError};
 
@@ -115,8 +115,6 @@ impl Loaded {
 pub(crate) struct Targets {
     /// `defaultTargets`.
     pub(crate) defaults: Vec<Name>,
-    /// Each `lean_exe`, with its root module.
-    pub(crate) exes: Vec<(Name, Name)>,
     /// The other targets with a name, and their kind: input files and
     /// directories, custom targets and `extern_lib` targets.
     pub(crate) others: Vec<(Name, String)>,
@@ -230,16 +228,6 @@ fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
         .iter()
         .map(|t| spec_name(t))
         .collect();
-    let exes = output
-        .lean_exes()
-        .iter()
-        .filter_map(Value::as_object)
-        .filter_map(|exe| {
-            let name = text(exe, "name").map(Name::parse)?;
-            let root = text(exe, "root").map_or_else(|| name.clone(), Name::parse);
-            Some((name, root))
-        })
-        .collect();
     let mut others = Vec::new();
     for (key, kind) in [("input_files", "input_file"), ("input_dirs", "input_dir")] {
         for t in output
@@ -268,7 +256,6 @@ fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
     }
     Targets {
         defaults,
-        exes,
         others,
         download,
         not_planned: Vec::new(),
@@ -330,6 +317,12 @@ fn package(
         .filter_map(Value::as_object)
         .map(|lib| library(config, lib, &src_dir, partial, widget))
         .collect::<Result<Vec<_>, Error>>()?;
+    let exes = output
+        .lean_exes()
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|exe| executable(config, exe, &src_dir, partial))
+        .collect::<Result<Vec<_>, Error>>()?;
     // A ProofWidgets lakefile that zan does not know: its modules stay
     // unknown, and the plan says why in one line.
     let mut not_planned = Vec::new();
@@ -358,6 +351,7 @@ fn package(
         cache_read: cache.unwrap_or(true),
         cache_write: cache.unwrap_or(false),
         libs,
+        exes,
         extern_libs,
     };
     Ok((package, not_planned))
@@ -461,6 +455,26 @@ fn library(
         unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
         name,
     })
+}
+
+/// An executable from the output of the probe. Its library has the
+/// settings of the executable and no roots
+/// (`LeanExeConfig.toLeanLibConfig`). The configuration of an executable
+/// has no field of a library that this drops.
+fn executable(
+    pkg: &Map<String, Value>,
+    exe: &Map<String, Value>,
+    pkg_src: &Path,
+    partial: bool,
+) -> Result<Executable, Error> {
+    let name = text(exe, "name")
+        .map(Name::parse)
+        .ok_or_else(|| Error::new("an executable in the probe output has no name"))?;
+    let root = text(exe, "root").map_or(name, Name::parse);
+    let mut config = exe.clone();
+    config.insert("roots".to_owned(), Value::Array(Vec::new()));
+    let lib = library(pkg, &config, pkg_src, partial, None)?;
+    Ok(Executable { root, lib })
 }
 
 /// `dir / part`, with no `.` part.
@@ -613,6 +627,35 @@ mod tests {
             l.unknown.as_deref(),
             Some("the targets of a partial probe output; buildType debug; the option x = 1.5")
         );
+    }
+
+    #[test]
+    fn an_executable_has_a_library_with_no_roots() {
+        let pkg = object(r#"{"name": "demo", "srcDir": "src", "moreLeanArgs": ["-Dp=1"]}"#);
+        let exe = object(
+            r#"{"name": "«demo-cli»", "root": "Cli.Main", "srcDir": "app",
+                "moreLeanArgs": ["-De=1"], "leanOptions": {"maxRecDepth": 800},
+                "moreLinkArgs": ["-lm"], "supportInterpreter": true}"#,
+        );
+        let e =
+            executable(&pkg, &exe, Path::new("/w/src"), false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(e.root, Name::parse("Cli.Main"));
+        assert_eq!(e.lib.name, Name::from_strs(["demo-cli"]));
+        assert_eq!(e.lib.src_dir, Path::new("/w/src/app"));
+        assert_eq!(e.lib.roots, Vec::<Name>::new());
+        assert_eq!(e.lib.globs, Vec::<Glob>::new());
+        assert!(!e.lib.is_buildable(&e.root));
+        assert_eq!(e.lib.lean_args, ["-Dp=1", "-De=1"]);
+        assert_eq!(
+            e.lib.options.get(&Name::parse("maxRecDepth")),
+            Some(&OptionValue::Nat(800))
+        );
+        assert_eq!(e.lib.unknown, None);
+        let plain = object(r#"{"name": "Main"}"#);
+        let e = executable(&pkg, &plain, Path::new("/w"), false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(e.root, Name::parse("Main"));
+        assert_eq!(e.lib.src_dir, Path::new("/w"));
+        assert!(executable(&pkg, &object("{}"), Path::new("/w"), false).is_err());
     }
 
     #[test]

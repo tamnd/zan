@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zan_imports::Name;
-use zan_trace::{Action, Epoch, Report, Restore, Target, Unknown, trace_workspace};
+use zan_trace::{Action, Epoch, Library, Report, Restore, Target, Unknown, trace_workspace};
 
 use crate::Error;
 use crate::config::{Loaded, spec_name};
@@ -497,6 +497,39 @@ fn in_workspace(
     Err(Error::new(format!("unknown target `{name}`")))
 }
 
+/// The root module of the executable `e` of the package `p`. Lake builds
+/// it with the library of the executable (`LeanExe.root` and
+/// `LeanExeConfig.toLeanLibConfig` in `Config/LeanExe.lean`). If a library
+/// has it too, an import finds that library, and Lake builds the module
+/// once: zan plans it only if the library is in the same package and
+/// builds it the same.
+fn exe_root(loaded: &Loaded, p: usize, e: usize, not_planned: &mut Vec<String>) -> Vec<Target> {
+    let packages = &loaded.workspace.packages;
+    let exe = &packages[p].exes[e];
+    let owners: Vec<(usize, &Library)> = packages
+        .iter()
+        .enumerate()
+        .filter_map(|(q, pkg)| {
+            let lib = pkg.libs.iter().rfind(|l| l.is_buildable(&exe.root))?;
+            Some((q, lib))
+        })
+        .collect();
+    match owners.as_slice() {
+        [] => vec![Target::Executable(p, e)],
+        [(q, lib)] if *q == p && lib.builds_like(&exe.lib) => {
+            vec![Target::Module(exe.root.clone())]
+        }
+        [(q, lib), ..] => {
+            not_planned.push(format!(
+                "the root module {} of the executable {}: the library {} of {} has it too, \
+                 with other settings or in another package",
+                exe.root, exe.lib.name, lib.name, packages[*q].name
+            ));
+            Vec::new()
+        }
+    }
+}
+
 /// The target declaration `name` of the package `p`, if there is one.
 fn decl(
     loaded: &Loaded,
@@ -508,24 +541,13 @@ fn decl(
     if let Some(l) = pkg.libs.iter().position(|l| &l.name == name) {
         return Some(vec![Target::Library(p, l)]);
     }
-    let targets = &loaded.targets[p];
-    if let Some((_, root)) = targets.exes.iter().find(|(exe, _)| exe == name) {
+    if let Some(e) = pkg.exes.iter().position(|exe| &exe.lib.name == name) {
         not_planned.push(format!(
             "the link of the executable {name}; zan plans only its modules"
         ));
-        // Lake builds the root with the settings of the executable
-        // (`LeanExe.root` and `LeanExeConfig.toLeanLibConfig` in
-        // `Config/LeanExe.lean`). zan knows the settings of libraries
-        // only.
-        if !has_module(loaded, None, root) {
-            not_planned.push(format!(
-                "the root module {root} of the executable {name}: zan does not plan \
-                 the root of an executable that is in no library yet"
-            ));
-            return Some(Vec::new());
-        }
-        return Some(vec![Target::Module(root.clone())]);
+        return Some(exe_root(loaded, p, e, not_planned));
     }
+    let targets = &loaded.targets[p];
     let (_, kind) = targets.others.iter().find(|(other, _)| other == name)?;
     not_planned.push(format!("the {kind} target {name} of {}", pkg.name));
     Some(Vec::new())

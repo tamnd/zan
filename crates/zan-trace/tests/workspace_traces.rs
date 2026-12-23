@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use zan_imports::Name;
 use zan_trace::{
-    Action, Class, Glob, KnownDep, LeanOptions, Library, OptionValue, Package, Report, Restore,
-    Shown, Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
+    Action, Class, Executable, Glob, KnownDep, LeanOptions, Library, OptionValue, Package, Report,
+    Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
 };
 
 const TAGS: [&str; 4] = ["v4.32.0", "v4.36.0", "v4.37.0", "v4.38.0-rc2"];
@@ -55,6 +55,7 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
         cache_read: false,
         cache_write: false,
         libs,
+        exes: Vec::new(),
         extern_libs: false,
     }
 }
@@ -200,6 +201,46 @@ fn a_workspace_with_no_artifacts_builds() {
         panic!("{:?}", action_of(&reports, "Pmod.A"));
     };
     assert!(why.ends_with("A.olean is missing"), "{why}");
+}
+
+#[test]
+fn the_root_of_an_executable_has_the_library_of_the_executable() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let dep = dir.path().join("dep");
+    std::fs::write(dep.join("App.lean"), "import Dep\n").unwrap();
+    let mut ws = workspace(dir.path(), tag);
+    let exe = |name: &str| {
+        let mut l = lib(&dep, name);
+        l.roots.clear();
+        l.globs.clear();
+        Executable {
+            root: Name::parse("App"),
+            lib: l,
+        }
+    };
+    ws.packages[0].exes = vec![exe("app"), exe("app2")];
+    ws.targets = Some(vec![Target::Executable(0, 0)]);
+    let reports = trace_workspace(&ws);
+    assert_eq!(reports.len(), 2, "{reports:#?}");
+    let app = report(&reports, "App");
+    assert_eq!(app.package, Some(Name::parse("dep")));
+    assert_eq!(app.library, Some(Name::parse("app")));
+    assert_eq!(app.class, Class::NoTrace);
+    assert!(matches!(app.action, Action::Builds(_)), "{:?}", app.action);
+    assert_eq!(*action_of(&reports, "Dep"), Action::UpToDate);
+    // Two executables with the same root: Lake builds it once, with the
+    // settings of one of them.
+    ws.targets = Some(vec![Target::Executable(0, 0), Target::Executable(0, 1)]);
+    let reports = trace_workspace(&ws);
+    assert!(
+        matches!(
+            action_of(&reports, "App"),
+            Action::Unknown(Unknown::Ambiguous(_))
+        ),
+        "{:?}",
+        action_of(&reports, "App")
+    );
 }
 
 #[test]

@@ -112,6 +112,37 @@ pub struct Library {
 }
 
 impl Library {
+    /// Whether Lake builds a module the same in this library and in
+    /// `other`: the same source directory and the same settings. The name,
+    /// the roots and the globs do not enter the build of a module.
+    pub fn builds_like(&self, other: &Library) -> bool {
+        let Library {
+            name: _,
+            src_dir,
+            roots: _,
+            globs: _,
+            options,
+            lean_args,
+            platform_independent,
+            precompile_imports,
+            should_precompile,
+            native_libs,
+            custom_deps,
+            known_dep,
+            unknown,
+        } = self;
+        *src_dir == other.src_dir
+            && *options == other.options
+            && *lean_args == other.lean_args
+            && *platform_independent == other.platform_independent
+            && *precompile_imports == other.precompile_imports
+            && *should_precompile == other.should_precompile
+            && *native_libs == other.native_libs
+            && *custom_deps == other.custom_deps
+            && *known_dep == other.known_dep
+            && *unknown == other.unknown
+    }
+
     /// `LeanLibConfig.isBuildableModule`.
     pub fn is_buildable(&self, module: &Name) -> bool {
         self.globs.iter().any(|g| g.matches(module))
@@ -120,6 +151,19 @@ impl Library {
                 .iter()
                 .any(|r| is_prefix(r, module) && self.globs.iter().any(|g| g.matches(r)))
     }
+}
+
+/// A `lean_exe` target. Lake builds its root module as the one module of
+/// a library that it makes from the configuration of the executable
+/// (`LeanExe.root`, `LeanExe.toLeanLib` and
+/// `LeanExeConfig.toLeanLibConfig`).
+#[derive(Debug, Clone)]
+pub struct Executable {
+    /// `root`.
+    pub root: Name,
+    /// The library of the root. It has no roots and no globs, as in Lake,
+    /// so no import finds a module in it.
+    pub lib: Library,
 }
 
 /// A package of the workspace.
@@ -143,8 +187,27 @@ pub struct Package {
     pub cache_write: bool,
     /// The libraries, in the order of the configuration.
     pub libs: Vec<Library>,
+    /// The executables, in the order of the configuration.
+    pub exes: Vec<Executable>,
     /// Whether the package has `extern_lib` targets.
     pub extern_libs: bool,
+}
+
+impl Package {
+    fn library(&self, id: LibId) -> &Library {
+        match id {
+            LibId::Lib(l) => &self.libs[l],
+            LibId::Exe(e) => &self.exes[e].lib,
+        }
+    }
+}
+
+/// A library of a package: one of [`Package::libs`], or the library of
+/// one of [`Package::exes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibId {
+    Lib(usize),
+    Exe(usize),
 }
 
 /// The packages of a workspace and the toolchain.
@@ -172,6 +235,10 @@ pub enum Target {
     Library(usize, usize),
     /// One module, such as `lake build Mathlib.Order.Basic` builds.
     Module(Name),
+    /// The root module of an executable, as (package, executable)
+    /// indices. It has the library of the executable, so it must be in no
+    /// other library.
+    Executable(usize, usize),
 }
 
 /// The first place where a computed trace and the trace on the disk are
@@ -269,7 +336,7 @@ pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
             );
             let owner = node
                 .owner
-                .map(|(p, l)| (p, &ws.packages[p], &ws.packages[p].libs[l]));
+                .map(|(p, l)| (p, &ws.packages[p], ws.packages[p].library(l)));
             let report = Report {
                 module: node.name.clone(),
                 package: owner.map(|(_, p, _)| p.name.clone()),
@@ -332,7 +399,7 @@ impl Context<'_> {
 struct Node {
     name: Name,
     /// The package and the library, if exactly one package has the module.
-    owner: Option<(usize, usize)>,
+    owner: Option<(usize, LibId)>,
     /// A reason why the trace cannot be known that comes before the trace.
     problem: Option<Unknown>,
     source: Vec<u8>,
@@ -410,8 +477,8 @@ fn graph(ws: &Workspace) -> Vec<Node> {
             for name in names {
                 let id = intern(ws, &mut ids, &mut nodes, &mut queue, name);
                 let node = &mut nodes[id];
-                if let Some((op, ol)) = node.owner.filter(|&o| o != (p, l)) {
-                    let other = &ws.packages[op].libs[ol].name;
+                if let Some((op, ol)) = node.owner.filter(|&o| o != (p, LibId::Lib(l))) {
+                    let other = &ws.packages[op].library(ol).name;
                     let why =
                         Unknown::Ambiguous(format!("two libraries: {other} and {}", lib.name));
                     node.problem.get_or_insert(why);
@@ -420,8 +487,12 @@ fn graph(ws: &Workspace) -> Vec<Node> {
         }
     }
     for target in ws.targets.iter().flatten() {
-        if let Target::Module(name) = target {
-            intern(ws, &mut ids, &mut nodes, &mut queue, name.clone());
+        match target {
+            Target::Module(name) => {
+                intern(ws, &mut ids, &mut nodes, &mut queue, name.clone());
+            }
+            Target::Executable(p, e) => root(ws, &mut ids, &mut nodes, &mut queue, (*p, *e)),
+            Target::Library(..) => {}
         }
     }
     while let Some(id) = queue.pop_front() {
@@ -461,7 +532,7 @@ fn intern(
     }
     let owners = find(ws, &name);
     let (owner, problem) = match owners.as_slice() {
-        [one] => (Some(*one), None),
+        &[(p, l)] => (Some((p, LibId::Lib(l))), None),
         many => {
             let names: Vec<String> = many
                 .iter()
@@ -475,6 +546,18 @@ fn intern(
             (None, Some(Unknown::Ambiguous(what)))
         }
     };
+    push(ids, nodes, queue, name, owner, problem)
+}
+
+/// A new node, to load.
+fn push(
+    ids: &mut HashMap<Name, usize>,
+    nodes: &mut Vec<Node>,
+    queue: &mut VecDeque<usize>,
+    name: Name,
+    owner: Option<(usize, LibId)>,
+    problem: Option<Unknown>,
+) -> usize {
     let id = nodes.len();
     nodes.push(Node {
         name: name.clone(),
@@ -490,12 +573,37 @@ fn intern(
     id
 }
 
+/// The node of the root module of the executable `e` of the package `p`,
+/// with the library of the executable. If another target has the root
+/// too, the root is unknown: Lake builds it once, with the library that
+/// it takes first.
+fn root(
+    ws: &Workspace,
+    ids: &mut HashMap<Name, usize>,
+    nodes: &mut Vec<Node>,
+    queue: &mut VecDeque<usize>,
+    (p, e): (usize, usize),
+) {
+    let exe = &ws.packages[p].exes[e];
+    let owner = (p, LibId::Exe(e));
+    let Some(&id) = ids.get(&exe.root) else {
+        push(ids, nodes, queue, exe.root.clone(), Some(owner), None);
+        return;
+    };
+    let node = &mut nodes[id];
+    if let Some((op, ol)) = node.owner.filter(|&o| o != owner) {
+        let other = &ws.packages[op].library(ol).name;
+        let what = format!("two targets: {other} and {}", exe.lib.name);
+        node.problem.get_or_insert(Unknown::Ambiguous(what));
+    }
+}
+
 /// Read the source and the header of a module.
 fn load(ws: &Workspace, node: &mut Node) {
     let Some((p, l)) = node.owner else {
         return;
     };
-    let path = module_path(&ws.packages[p].libs[l].src_dir, &node.name, Some("lean"));
+    let path = module_path(&ws.packages[p].library(l).src_dir, &node.name, Some("lean"));
     node.source_path = path.to_string_lossy().into_owned();
     let Ok(source) = std::fs::read(&path) else {
         node.problem
@@ -563,7 +671,7 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
         return Done::unknown(why, imports().any(|d| d.native));
     };
     let pkg = &cx.ws.packages[pi];
-    let lib = &pkg.libs[li];
+    let lib = pkg.library(li);
     let native = lib.should_precompile || imports().any(|d| d.native);
     let path = module_path(&pkg.lib_dir, &node.name, Some("trace"));
     let saved = match std::fs::read(&path) {
