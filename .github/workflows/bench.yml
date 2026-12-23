@@ -112,7 +112,7 @@ jobs:
           case "$MODE" in
             io) sha "$LEANTAR" ;;
             cold) sha "$BEFORE" ;;
-            faults | fork) [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-zan\.[0-9]+$ ]] || { echo "bad release"; exit 1; } ;;
+            faults | fork) [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-pre[0-9]+)?-zan\.[0-9]+$ ]] || { echo "bad release"; exit 1; } ;;
             *) echo "bad mode"; exit 1 ;;
           esac
           [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
