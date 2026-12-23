@@ -112,8 +112,13 @@ step() {
   fi
   h1=$(state "$W/p1/.lake/build" hash)
   after=$(state)
-  if [ "$rc" -eq 0 ] && [ "$rrc" -eq 0 ] && [ "$before" = "$after" ] && [ "$h0" = "$h1" ]; then
-    echo "ok    $name ($n .hash and .trace files)"
+  # A file that was there and that the rehash changed or removed is wrong.
+  # A new `.hash` file is not: Lake writes the ones that are missing.
+  local changed added
+  changed=$(join -1 2 -2 2 -a 1 -e none -o 0,1.1,2.1 <(echo "$h0" | sort -k2) <(echo "$h1" | sort -k2) | awk 'NF == 3 && $2 != $3')
+  added=$(join -1 2 -2 2 -v 2 <(echo "$h0" | sort -k2) <(echo "$h1" | sort -k2) | grep -c . || true)
+  if [ "$rc" -eq 0 ] && [ "$rrc" -eq 0 ] && [ "$before" = "$after" ] && [ -z "$changed" ]; then
+    echo "ok    $name ($n .hash and .trace files, the rehash added $added)"
     return
   fi
   FAILED=1
@@ -126,9 +131,9 @@ step() {
     echo "  lake build --rehash exited with $rrc:"
     tail -20 "$W/$name.rehash.log" | sed 's/^/    /'
   fi
-  if [ "$h0" != "$h1" ]; then
-    echo "  lake build --rehash changed .hash or .trace files of p1:"
-    diff <(echo "$h0") <(echo "$h1") | sed 's/^/    /'
+  if [ -n "$changed" ]; then
+    echo "  lake build --rehash changed or removed .hash or .trace files of p1 (path, before, after):"
+    echo "$changed" | sed 's/^/    /'
   fi
   if [ "$before" != "$after" ]; then
     echo "  The tree changed (sha256, inode, mode, mtime, path):"

@@ -186,6 +186,13 @@ killrun() {
   timed "$label: next run" "$dir" "$@"
 }
 wall() { sed -n 's/.* wall=\([0-9.]*\)s.*/\1/p' "$M/last.txt"; }
+run "$fs base U" U
+u=$(wall)
+for f in 0.4 0.6 0.8; do
+  clean "$p"
+  killrun "$fs kill U at $f" "$p" "$f" "$u" "$zan" cache get
+  same "project" "$p"
+done
 run "$fs base A" A
 a=$(wall)
 for f in 0.1 0.4 0.8; do
@@ -269,7 +276,7 @@ for v in "${versions[@]}"; do
   l=$(cd "$M" && "$zan" --toolchain "leanprover/lean4:v$v" toolchain which lake 2> /dev/null) || true
   if [ ! -x "$l" ]; then echo "no lake for $v"; continue; fi
   for who in user root root-in-user-project; do
-    PATH="$(dirname "$l"):$PATH" bash "$here/hashproof.sh" "$l" "$M/hp" "$who" || echo "hash proof: FAILED for $v as $who"
+    PATH="$(dirname "$l"):$PATH" bash "$here/hashproof.sh" "$l" "$M/hp-$v-$who" "$who" || echo "hash proof: FAILED for $v as $who"
   done
 done
 fi

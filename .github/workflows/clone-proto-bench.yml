@@ -16,8 +16,8 @@ env:
   LEAN: v4.37.1
   # The run of the harness: 1 round and all parts. Then 4 rounds and no
   # other parts. APFS runs last.
-  ROUNDS: "1"
-  SECTIONS: content lake kill stall proof
+  ROUNDS: "4"
+  SECTIONS: kill proof
 
 jobs:
   linux:
