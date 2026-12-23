@@ -93,7 +93,34 @@ pub(crate) fn get(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<(), Diagnostic> {
-    get_with(&Context::new(global)?, args, None, &[], global, out)
+    let cx = Context::new(global)?;
+    let started = Instant::now();
+    let got = get_with(&cx, args, None, &[], global, out)?;
+    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "false");
+    // Mathlib's own `lake exe cache get` has no `--needed`.
+    if cfg!(windows)
+        && !ci
+        && matches!(got, Got::Done)
+        && !cx.cwd.join("Mathlib.lean").is_file()
+        && slow_full_get(args, started.elapsed())
+    {
+        out.note(NEEDED_HINT);
+    }
+    Ok(())
+}
+
+/// A `zan cache get` for all of Mathlib that takes this time or longer is
+/// slow. On a Windows Server 2025 runner with 4 processors it takes about
+/// 1 minute with Defender off, and more than 5 minutes with Defender on.
+const SLOW_GET: Duration = Duration::from_secs(120);
+
+/// The hint after a slow get on Windows, and what the user pays for it.
+const NEEDED_HINT: &str = "`zan cache get --needed` is faster, because it gets only the Mathlib modules that the project imports. After a new import, run it again, or Lake builds these modules from source";
+
+/// Whether `args` asked for all of Mathlib and that took a long time.
+/// `--lake` gets other files, and has no `--needed`.
+fn slow_full_get(args: &CacheGetArgs, elapsed: Duration) -> bool {
+    !args.needed && !args.lake && args.items.is_empty() && elapsed >= SLOW_GET
 }
 
 /// `zan cache get` in the project in `dir`. `zan new` and `zan init` use
@@ -112,7 +139,7 @@ pub(crate) fn get_in(
 ) -> Result<(), Diagnostic> {
     let mut cx = Context::new(global)?;
     cx.cwd = dir.to_path_buf();
-    get_with(&cx, args, running, clean, global, out)
+    get_with(&cx, args, running, clean, global, out).map(|_| ())
 }
 
 /// `zan cache get` in `cx.cwd`.
@@ -123,7 +150,7 @@ fn get_with(
     clean: &[(String, String)],
     global: &GlobalArgs,
     out: &Output,
-) -> Result<(), Diagnostic> {
+) -> Result<Got, Diagnostic> {
     match Backend::choose(args, &cx.cwd)? {
         Backend::Mathlib => {
             if args.service.is_some() || args.rev.is_some() {
@@ -202,7 +229,7 @@ fn get_with(
                 result
             })
         }
-        Backend::Lake => crate::cache::get(args, global, out),
+        Backend::Lake => crate::cache::get(args, global, out).map(|()| Got::Done),
     }
 }
 
@@ -379,7 +406,8 @@ enum Got {
 }
 
 /// [`mathlib`], and Mathlib's own `lake exe cache get` when zan cannot
-/// compute the names of the files.
+/// compute the names of the files. The result says which of the two did
+/// the work.
 fn get_mathlib(
     root: &Path,
     toolchain: &Toolchain<'_, '_>,
@@ -388,10 +416,10 @@ fn get_mathlib(
     options: &Options,
     global: &GlobalArgs,
     out: &Output,
-) -> Result<(), Diagnostic> {
-    let Got::Mathlib(why) = mathlib(root, toolchain, name, store_root, options, global, out)?
-    else {
-        return Ok(());
+) -> Result<Got, Diagnostic> {
+    let got = mathlib(root, toolchain, name, store_root, options, global, out)?;
+    let Got::Mathlib(why) = &got else {
+        return Ok(got);
     };
     out.warn(&format!(
         "{why}. zan runs Mathlib's own `lake exe cache get`"
@@ -410,7 +438,7 @@ fn get_mathlib(
     }
     let status = crate::proxy::lake_in(root, global.toolchain.as_deref(), &args, global)?;
     if status.success() {
-        Ok(())
+        Ok(got)
     } else {
         Err(Diagnostic::new(
             Code::ArtifactMissing,
@@ -1380,6 +1408,40 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
+
+    #[test]
+    fn only_a_slow_get_of_all_modules_gives_the_hint() {
+        let all = CacheGetArgs {
+            items: Vec::new(),
+            service: None,
+            rev: None,
+            mathlib: false,
+            lake: false,
+            force: false,
+            needed: false,
+        };
+        assert!(slow_full_get(&all, SLOW_GET));
+        assert!(!slow_full_get(
+            &all,
+            SLOW_GET.saturating_sub(Duration::from_millis(1))
+        ));
+        for args in [
+            CacheGetArgs {
+                needed: true,
+                ..all.clone()
+            },
+            CacheGetArgs {
+                lake: true,
+                ..all.clone()
+            },
+            CacheGetArgs {
+                items: vec!["Mathlib.Tactic".to_owned()],
+                ..all
+            },
+        ] {
+            assert!(!slow_full_get(&args, SLOW_GET * 10), "{args:?}");
+        }
+    }
 
     #[test]
     fn only_lean_4_29_and_later_links() {

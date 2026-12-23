@@ -635,7 +635,7 @@ fn a_mathlib_branch_takes_the_toolchain_of_mathlib() {
 /// Mathlib.
 fn no_build_line(dir: &Path) -> String {
     format!(
-        "Run `zan cache get` in {} before `lake build`. Without the build files of Mathlib, Lake builds Mathlib from source, and that takes hours",
+        "Before `lake build` in {}, run `zan cache get` for all of Mathlib, or `zan cache get --needed` for only the modules that you import",
         dir.display()
     )
 }

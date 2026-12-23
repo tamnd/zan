@@ -369,7 +369,11 @@ pub struct NewArgs {
     /// Write `lakefile.lean` and not `lakefile.toml`.
     #[arg(long)]
     pub lean: bool,
-    /// Do not get the build files of Mathlib. Run `zan cache get` later.
+    /// Do not get the build files of Mathlib. Get them before
+    /// `lake build`, or Lake builds Mathlib from source, and that takes
+    /// hours. For only the modules that you use, add the imports to your
+    /// files and run `zan cache get --needed`. For all of Mathlib, run
+    /// `zan cache get`.
     #[arg(long)]
     pub no_artifacts: bool,
 }
@@ -388,7 +392,11 @@ pub struct InitArgs {
     /// Write `lakefile.lean` and not `lakefile.toml`.
     #[arg(long)]
     pub lean: bool,
-    /// Do not get the build files of Mathlib. Run `zan cache get` later.
+    /// Do not get the build files of Mathlib. Get them before
+    /// `lake build`, or Lake builds Mathlib from source, and that takes
+    /// hours. For only the modules that you use, add the imports to your
+    /// files and run `zan cache get --needed`. For all of Mathlib, run
+    /// `zan cache get`.
     #[arg(long)]
     pub no_artifacts: bool,
 }
@@ -769,7 +777,7 @@ pub enum CacheCommand {
 
 /// Arguments of `zan cache get`.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct CacheGetArgs {
     /// Packages, files or modules. The default is the full workspace.
     pub items: Vec<String>,
