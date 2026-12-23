@@ -280,6 +280,16 @@ fn a_long_project_path_is_a_warning() {
 
 #[test]
 #[cfg(windows)]
+fn defender_guidance_is_not_a_warning() {
+    let stdout = text(&Home::new().run(&[], &[]).stdout);
+    let off = "  ✓ Windows: the real-time protection of Defender is off";
+    let command = "`Add-MpPreference -ExclusionPath '";
+    assert!(stdout.contains(off) != stdout.contains(command), "{stdout}");
+    assert!(!stdout.contains("! Windows: if Defender"), "{stdout}");
+}
+
+#[test]
+#[cfg(windows)]
 #[ignore = "needs a ReFS volume in ZAN_TEST_REFS"]
 fn doctor_names_the_link_mode_on_refs() {
     let root = std::env::var_os("ZAN_TEST_REFS").expect("ZAN_TEST_REFS is not set");
@@ -295,7 +305,7 @@ fn doctor_names_the_link_mode_on_refs() {
     assert!(
         stdout.contains(
             "  ✓ link mode: hardlink works in the store; the file system can \
-             clone files, but zan does not use this on Windows yet"
+             clone files, but zan does not use this on Windows"
         ),
         "{stdout}"
     );

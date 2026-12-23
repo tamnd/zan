@@ -661,7 +661,7 @@ fn link_check(works: &[LinkMode], place: &str, windows: bool) -> Check {
         Some(LinkMode::Clone) => Check::ok("link mode", "probe", format!("clone works {place}")),
         Some(LinkMode::Hardlink) => {
             let why = if clone {
-                "the file system can clone files, but zan does not use this on Windows yet"
+                "the file system can clone files, but zan does not use this on Windows"
             } else {
                 "clone does not work on this file system"
             };
@@ -919,7 +919,7 @@ mod tests {
         assert_eq!(
             all.detail,
             "hardlink works in the store; the file system can clone files, \
-             but zan does not use this on Windows yet"
+             but zan does not use this on Windows"
         );
         for windows in [false, true] {
             let ntfs = check(&[LinkMode::Hardlink, LinkMode::Copy], windows);

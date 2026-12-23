@@ -262,12 +262,46 @@ pub(super) fn windows(d: &mut Doctor<'_>) {
         .fix("turn on Developer Mode in Settings > System > For developers")
     });
     if let Some(cx) = &d.cx {
-        let detail = format!(
-            "if Defender scans the store, installs are slow; an admin can exclude it with `Add-MpPreference -ExclusionPath '{}'`",
-            cx.dirs.cache.display()
+        // Defender writes this value. A policy value can be there without an
+        // effect, so zan does not read the policy.
+        let disabled = reg_dword(
+            r"HKLM\SOFTWARE\Microsoft\Windows Defender\Real-Time Protection",
+            "DisableRealtimeMonitoring",
         );
-        d.push(Check::ok("Windows", "defender", detail));
+        let check = defender(&cx.dirs.cache, disabled);
+        d.push(check);
     }
+}
+
+/// What the user can do about the scans of Defender. This is never a warning,
+/// because zan does not measure the time of the scans. zan also never runs
+/// the command and never changes a setting.
+fn defender(store: &Path, disabled: Option<u32>) -> Check {
+    let detail = if disabled == Some(1) {
+        "the real-time protection of Defender is off, so it does not make installs slow".to_owned()
+    } else {
+        format!(
+            "if Defender scans the store, installs can be slow; an admin can exclude the store with \
+             `Add-MpPreference -ExclusionPath {}`, but Defender then does not check the toolchains \
+             and packages in it; the `.lake` directory of a project is not in the store",
+            powershell_quote(&store.display().to_string())
+        )
+    };
+    Check::ok("Windows", "defender", detail)
+}
+
+/// `text` as a PowerShell string that has no variables in it. PowerShell also
+/// ends such a string at a typographic single quote.
+fn powershell_quote(text: &str) -> String {
+    let mut quoted = String::from("'");
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The check of the path length for the project at the current directory.
@@ -430,6 +464,32 @@ mod tests {
         assert_eq!(parse_reg_dword(out, "LongPathsEnabled"), Some(1));
         assert_eq!(parse_reg_dword(out, "Other"), None);
         assert_eq!(parse_reg_dword("", "LongPathsEnabled"), None);
+    }
+
+    #[test]
+    fn defender_is_never_a_warning() {
+        let store = Path::new("C:/Users/O'Neil/zan");
+        let off = defender(store, Some(1));
+        assert_eq!(off.status, Status::Ok);
+        assert!(!off.detail.contains("Add-MpPreference"), "{}", off.detail);
+        for disabled in [Some(0), None] {
+            let check = defender(store, disabled);
+            assert_eq!(check.status, Status::Ok);
+            assert!(
+                check.detail.contains(
+                    "with `Add-MpPreference -ExclusionPath 'C:/Users/O''Neil/zan'`, \
+                     but Defender then does not check the toolchains and packages in it"
+                ),
+                "{}",
+                check.detail
+            );
+        }
+    }
+
+    #[test]
+    fn a_powershell_string_doubles_each_quote() {
+        assert_eq!(powershell_quote(r"C:\zan $HOME"), r"'C:\zan $HOME'");
+        assert_eq!(powershell_quote("a'b\u{2019}c"), "'a''b\u{2019}\u{2019}c'");
     }
 
     #[test]
