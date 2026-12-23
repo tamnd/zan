@@ -68,7 +68,9 @@ pub use pin::{Pinned, check_pin, pin, project_root};
 pub use receipt::{RECEIPT, Receipt};
 pub use repair::{Repaired, hard_linked, repair_links};
 pub use resolve::{Target, canonical, parse, parse_in, resolve, resolve_channel};
-pub use settings::{OVERRIDES_TOML, Owner, Settings, ZAN_TOML, set_default, set_override};
+pub use settings::{
+    OVERRIDES_TOML, Owner, Settings, ZAN_TOML, set_default, set_override, string_array,
+};
 pub use uninstall::{Removed, uninstall};
 
 /// The directory in the store that holds the toolchains.

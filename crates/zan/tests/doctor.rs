@@ -227,6 +227,21 @@ fn without_utf8_the_symbols_are_words() {
 }
 
 #[test]
+fn an_off_build_gate_is_a_warning() {
+    let home = Home::new();
+    let line = "  ! project: the build gate is off: the environment has ZAN_BUILD_GATE=0";
+    let out = home.run(&[], &[("ZAN_BUILD_GATE", "0")]);
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains(line), "{stdout}");
+    assert!(stdout.contains("fix: Unset ZAN_BUILD_GATE"), "{stdout}");
+    for value in ["1", "on"] {
+        let out = home.run(&[], &[("ZAN_BUILD_GATE", value)]);
+        let stdout = text(&out.stdout);
+        assert!(!stdout.contains("build gate"), "{value}: {stdout}");
+    }
+}
+
+#[test]
 fn a_channel_in_lean_toolchain_is_a_warning() {
     let home = Home::new();
     home.file("proj/lakefile.toml", "name = \"proj\"\n");

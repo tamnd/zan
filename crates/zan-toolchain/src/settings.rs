@@ -215,6 +215,25 @@ fn strings(table: &dyn TableLike) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The strings of the array at the top-level key `key` of the TOML file
+/// `path`, such as `allow-build` in a `zan.toml`. A missing file or key
+/// gives `None`. A value that is not an array of strings is an error.
+pub fn string_array(path: &Path, key: &str) -> Result<Option<Vec<String>>, Error> {
+    let Some(doc) = read(path)? else {
+        return Ok(None);
+    };
+    let Some(item) = doc.get(key) else {
+        return Ok(None);
+    };
+    let wrong = || invalid(path, format!("`{key}` is not an array of strings"));
+    let array = item.as_array().ok_or_else(wrong)?;
+    array
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned).ok_or_else(wrong))
+        .collect::<Result<Vec<String>, Error>>()
+        .map(Some)
+}
+
 pub(crate) fn invalid(path: &Path, message: impl Into<String>) -> Error {
     Error::Setting {
         path: PathBuf::from(path),
@@ -231,6 +250,29 @@ mod tests {
             cache: root.join("cache"),
             config: root.join("config"),
             elan_home: Some(root.join("elan")),
+        }
+    }
+
+    #[test]
+    fn an_array_of_strings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("zan.toml");
+        assert_eq!(string_array(&path, "allow-build").unwrap(), None);
+        fs::write(&path, "jobs = 2\n").unwrap();
+        assert_eq!(string_array(&path, "allow-build").unwrap(), None);
+        fs::write(&path, "allow-build = [\"mathlib\", \"aesop\"]\n").unwrap();
+        assert_eq!(
+            string_array(&path, "allow-build").unwrap(),
+            Some(vec!["mathlib".to_owned(), "aesop".to_owned()])
+        );
+        for bad in [
+            "allow-build = \"mathlib\"\n",
+            "allow-build = [1]\n",
+            "allow-build = [\n",
+        ] {
+            fs::write(&path, bad).unwrap();
+            let e = string_array(&path, "allow-build").unwrap_err();
+            assert!(matches!(e, Error::Setting { .. }), "{bad}: {e}");
         }
     }
 
