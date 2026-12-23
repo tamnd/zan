@@ -5,9 +5,11 @@
 //! spec). A revision that was made for a lower patch release of the
 //! toolchain shows that release. The `Latest` column is the newest tag in zan's
 //! order, or the tip of the default branch if there are no tags. zan
-//! asks each remote at the same time, up to [`JOBS`] at once. It reads
-//! `lean-toolchain` through a [`Peek`](zan_git::Peek), which fetches no
-//! history. zan writes nothing in the workspace. Each peek is a temporary
+//! asks each remote at the same time, up to [`JOBS`] at once, and
+//! Reservoir at the same time as the remote. It reads `lean-toolchain`
+//! through a [`Peek`](zan_git::Peek), which fetches no history. The store
+//! saves each `lean-toolchain` that zan read, so a later run fetches only
+//! the commits that are new. zan writes nothing in the workspace. Each peek is a temporary
 //! repository in the store, and zan removes it at the end.
 //!
 //! With `--offline`, zan uses the saved refs and the commits that the
@@ -40,7 +42,7 @@ use zan_version::lake::ToolchainVer;
 use crate::Output;
 use crate::graph::{Graph, short_toolchain};
 use crate::screen::{Fit, clean};
-use crate::update::{git_error, remote, source_diagnostic, with_session};
+use crate::update::{git_error, remote, reservoir_error, source_diagnostic, with_session};
 use source::PeekSource;
 
 /// The most remotes that zan asks at the same time.
@@ -269,19 +271,30 @@ fn ask_remote(
 ) -> Result<(), Diagnostic> {
     let named = |e: SourceError| source_diagnostic(&format!("{}: ", row.shown), &e);
     let name = row.entry.name.to_string_unescaped();
-    let refs = source.refs(url).map_err(named)?;
+    // zan asks Reservoir while git asks the remote. Both answers can
+    // change at each time, so zan asks both each time.
+    let scope = &row.entry.scope;
+    let (refs, versions) = thread::scope(|threads| {
+        let versions = (!scope.is_empty()).then(|| {
+            threads.spawn(|| {
+                ask.reservoir
+                    .versions(scope, &name)
+                    .map_err(|e| reservoir_error(&e))
+            })
+        });
+        let refs = source.refs(url);
+        let versions = versions.map(|v| v.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+        (refs, versions)
+    });
+    let refs = refs.map_err(named)?;
     checked.tags = tag_names(&refs);
     checked.current_tag = git.input_rev.clone().filter(|t| {
         refs.get(&format!("refs/tags/{t}"))
             .is_some_and(|r| r.commit() == git.rev)
     });
-    let versions = if row.entry.scope.is_empty() {
-        Vec::new()
-    } else {
-        source
-            .reservoir_versions(&row.entry.scope, &name)
-            .map_err(named)
-            .or_else(|e| offline(checked, e))?
+    let versions = match versions {
+        None => Vec::new(),
+        Some(versions) => versions.map_err(named).or_else(|e| offline(checked, e))?,
     };
     let wanted = Wanted {
         name: &row.shown,

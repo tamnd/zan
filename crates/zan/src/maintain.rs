@@ -25,6 +25,7 @@ use zan_toolchain::{
     Candidate, Decision, Dirs, GcRequest, Owner, Plan, RootKind, Settings, projects,
 };
 
+use crate::gc_data::IndexFiles;
 use crate::toolchain::Context;
 use crate::{Output, gc_data};
 
@@ -703,7 +704,10 @@ struct ProjectData {
     /// removed, or would remove.
     packs: zan_git::RemovedPacks,
     /// The lists of Mathlib module hashes that gc removed, or would remove.
-    hash_lists: gc_data::SweptLists,
+    hash_lists: gc_data::SweptFiles,
+    /// The saved `lean-toolchain` files of commits that gc removed, or
+    /// would remove.
+    toolchain_files: gc_data::SweptFiles,
     /// The size of the Lake cache, which gc keeps.
     lake: gc_data::LakeCache,
     /// The projects in the record.
@@ -734,7 +738,14 @@ impl ProjectData {
             archives: gc_data::sweep_archives(store, users, keep, now, dry_run)?,
             trees: gc_data::sweep_trees(store, lock, &users()?, keep, now, dry_run)?,
             packs: gc_data::sweep_packs(store, dry_run)?,
-            hash_lists: gc_data::sweep_hash_lists(store, keep, now, dry_run)?,
+            hash_lists: gc_data::sweep_index(store, IndexFiles::HashLists, keep, now, dry_run)?,
+            toolchain_files: gc_data::sweep_index(
+                store,
+                IndexFiles::ToolchainFiles,
+                keep,
+                now,
+                dry_run,
+            )?,
             lake: gc_data::lake_cache(store, keep, now),
             recorded: recorded.len() as u64,
             missing: recorded.iter().filter(|p| !p.present()).count() as u64,
@@ -742,13 +753,15 @@ impl ProjectData {
     }
 
     /// The bytes of the archives, the trees, the packs, the store trees of
-    /// the packs and the hash lists that gc removed, or would remove.
+    /// the packs, the hash lists and the saved toolchain files that gc
+    /// removed, or would remove.
     fn bytes(&self) -> u64 {
         self.archives.bytes
             + self.trees.bytes
             + self.packs.bytes
             + self.packs.tree_bytes
             + self.hash_lists.bytes
+            + self.toolchain_files.bytes
     }
 
     /// Add the fields of the data to an event.
@@ -770,6 +783,8 @@ impl ProjectData {
             .field("package_tree_bytes", self.packs.tree_bytes)
             .field("hash_lists", self.hash_lists.removed)
             .field("hash_list_bytes", self.hash_lists.bytes)
+            .field("toolchain_files", self.toolchain_files.removed)
+            .field("toolchain_file_bytes", self.toolchain_files.bytes)
             .field("lake_bytes", self.lake.bytes)
             .field("lake_old_bytes", self.lake.old_bytes)
             .field("projects", self.recorded)
@@ -808,6 +823,13 @@ impl ProjectData {
                 self.hash_lists.removed,
                 "Mathlib hash list",
                 "Mathlib hash lists",
+            ));
+        }
+        if self.toolchain_files.removed > 0 {
+            parts.push(format::count(
+                self.toolchain_files.removed,
+                "saved lean-toolchain file",
+                "saved lean-toolchain files",
             ));
         }
         parts

@@ -57,6 +57,7 @@ mod peek;
 mod refs;
 mod repo;
 mod rev;
+mod toolchain_file;
 #[cfg(unix)]
 mod tree;
 mod url;
@@ -73,6 +74,7 @@ pub use pack::{
 pub use peek::{PEEK_FILTER, Peek};
 pub use repo::{BUCKET, FILTER, GitStore, RemoteRef, RemoteRefs, Repo};
 pub use rev::Rev;
+pub use toolchain_file::{SavedFile, TOOLCHAIN_FILES};
 #[cfg(unix)]
 pub use tree::{VerifiedTrees, verify_trees};
 pub use url::{Origin, RemoteUrl, RepoId, Scheme, redact};

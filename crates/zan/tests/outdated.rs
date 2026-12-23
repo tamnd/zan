@@ -3,8 +3,11 @@
 //! network.
 
 use std::fs;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
@@ -329,6 +332,97 @@ fn a_narrow_terminal_cuts_the_table() {
         stdout.contains("...") || stdout.contains('\u{2026}'),
         "{stdout}"
     );
+}
+
+/// A Reservoir on this computer that knows no versions. Gives its URL
+/// and the number of requests so far.
+fn reservoir() -> (String, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&requests);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
+        }
+    });
+    (url, requests)
+}
+
+/// The names of the git commands in the trace file of `GIT_TRACE2_EVENT`,
+/// one for each git process.
+fn git_commands(trace: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(trace) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["event"] == "cmd_name")
+        .filter_map(|event| event["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// A second run asks each remote for its refs and Reservoir for each
+/// package with a scope, and does nothing more: the store saved each
+/// `lean-toolchain` that the first run read. This test fails if a later
+/// change makes the second run start more git processes or requests.
+#[test]
+fn a_second_run_only_asks_for_the_refs() {
+    if !git_works() {
+        return;
+    }
+    let fx = fixture();
+    let manifest = fx.ws.join("lake-manifest.json");
+    let old = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        old.replacen("\"scope\": \"\"", "\"scope\": \"someone\"", 1),
+    )
+    .unwrap();
+    let (api, asked) = reservoir();
+    let map = format!("{{\"old\": \"{}\"}}", fx.old_url);
+    let run = |name: &str| {
+        let trace = fx.home.root.join(name);
+        let vars = [
+            ("LAKE_PKG_URL_MAP", map.as_str()),
+            ("RESERVOIR_API_URL", api.as_str()),
+            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+        ];
+        let out = fx.home.zan(&fx.ws, &["outdated"], &vars);
+        let stdout = text(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{stdout}\n{}",
+            text(&out.stderr)
+        );
+        (stdout, git_commands(&trace))
+    };
+    let (first, cold) = run("cold.trace");
+    // A git with no trace2 (before 2.22) writes no events.
+    if cold.is_empty() {
+        return;
+    }
+    assert!(cold.iter().any(|c| c == "fetch"), "{cold:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let (second, warm) = run("warm.trace");
+    assert_eq!(second, first);
+    // dep, old and gone: one `ls-remote` each, and the server side of it.
+    let count = |name: &str| warm.iter().filter(|c| *c == name).count();
+    assert_eq!(count("ls-remote"), 3, "{warm:?}");
+    assert!(count("upload-pack") <= 3, "{warm:?}");
+    let other: Vec<&String> = warm
+        .iter()
+        .filter(|c| !["version", "ls-remote", "upload-pack"].contains(&c.as_str()))
+        .collect();
+    assert!(other.is_empty(), "{warm:?}");
+    // zan asks Reservoir each time, because a new version can be there.
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
 }
 
 /// The files and directories under `dir`.
