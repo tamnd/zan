@@ -12,7 +12,10 @@ name: Replay
 #
 # Each week the workflow tests the zan of its commit in check mode: two
 # Mathlib, two Batteries and one multi shard, with new seeds each time, and
-# a wait of 2.1 s before about one request in 2.
+# a wait of 2.1 s before about one request in 2. Mathlib and the multi
+# project use v4.37.1, the toolchain of a new project, Batteries v4.37.0,
+# and the second toolchain of multi is v4.38.0-rc2, so that each tag of
+# `zan_trace::setup::CHECKED_TAGS` is compared with Lake.
 
 on:
   schedule:
@@ -72,7 +75,7 @@ env:
   ZAN_REF: ${{ github.event_name == 'schedule' && github.sha || inputs.zan-ref }}
   SHARDS: ${{ github.event_name == 'schedule' && format('mathlib:{0}1:1000 mathlib:{0}2:1000 batteries:{0}1:1000 batteries:{0}2:1000 multi:{0}1:600', github.run_number) || inputs.shards }}
   EDIT_EVERY: ${{ github.event_name == 'schedule' && '6' || inputs.edit-every }}
-  LEAN: ${{ github.event_name == 'schedule' && 'v4.37.0' || inputs.lean }}
+  LEAN: ${{ github.event_name == 'schedule' && 'v4.37.1' || inputs.lean }}
   BATTERIES: ${{ github.event_name == 'schedule' && 'v4.37.0' || inputs.batteries }}
   SECOND: ${{ github.event_name == 'schedule' && 'v4.38.0-rc2' || inputs.second }}
   NATIVE: ${{ github.event_name == 'schedule' && 'check' || inputs.native }}
