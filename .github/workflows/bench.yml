@@ -130,10 +130,20 @@ jobs:
           "$zan" toolchain install "leanprover/lean4:$LEAN"
           PATH="$setup/bin:$PATH" "$zan" new bench --mathlib="$LEAN"
           (cd bench && env -u MATHLIB_CACHE_DIR "$zan" cache get) 2>&1 | tail -3
-          official=$(find "$ZAN_HOME" -type f -name leantar -path '*/bin/*' | head -1)
+          # The toolchain can be in the zan folders or in the elan folders.
+          find "$setup" "$HOME" -type f -name leantar -path '*/bin/*' > "$RUNNER_TEMP/official" 2> /dev/null || true
+          cat "$RUNNER_TEMP/official"
+          official=$(head -n 1 "$RUNNER_TEMP/official")
+          [ -n "$official" ] || { echo "no leantar in the toolchain"; exit 1; }
           cp "$official" "$RUNNER_TEMP/bin/leantar-official"
-          echo "official: $official, $("$official" --version 2>&1 | head -1), $(sha256sum "$official" | cut -c1-64)"
-          find "$ZAN_CACHE_DIR" -type f -name '*.ltar' | sort > "$RUNNER_TEMP/list"
+          echo "official: $("$official" --version 2>&1 | head -n 1), $(sha256sum "$official" | cut -c1-64)"
+          # Take the .ltar files of the zan cache. If `zan new` got the cache
+          # with the Mathlib tool, they are in the folder of that tool.
+          find "$setup" -type f -name '*.ltar' | sort > "$RUNNER_TEMP/list"
+          if [ ! -s "$RUNNER_TEMP/list" ]; then
+            find "$HOME/.cache" -type f -name '*.ltar' | sort > "$RUNNER_TEMP/list"
+          fi
+          awk -F/ '{ NF--; print }' OFS=/ "$RUNNER_TEMP/list" | sort | uniq -c
           echo "files: $(wc -l < "$RUNNER_TEMP/list"), bytes: $(xargs -a "$RUNNER_TEMP/list" stat -c %s | awk '{ s += $1 } END { print s }')"
           rm -rf "$RUNNER_TEMP/bench"
           xargs -a "$RUNNER_TEMP/list" cat > /dev/null
