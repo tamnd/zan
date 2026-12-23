@@ -1362,8 +1362,11 @@ mod tests {
         let file = dir.path().join("A.lean");
         fs::write(&file, b"import B\n").unwrap();
         let mut closure = Closure::default();
+        // The start of the request is the mtime of the file, and not `now`,
+        // because on a busy machine more than `RACY` can pass since the write.
+        let started = fs::metadata(&file).unwrap().modified().unwrap();
         closure.add(file, true);
-        assert!(closure.stat(SystemTime::now()).is_err());
+        assert!(closure.stat(started).is_err());
         // A file that only must exist is not checked for its times.
         let mut closure = Closure::default();
         closure.add(dir.path().join("A.lean"), false);
@@ -1393,7 +1396,11 @@ mod tests {
             assert!(files.contains(&widget.join(file).as_path()), "{file}");
         }
         assert!(closure.files.iter().all(|(_, read)| *read));
-        assert!(closure.stat(SystemTime::now()).is_err());
+        let started = fs::metadata(widget.join("src/sub/b.tsx"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(closure.stat(started).is_err());
         let mut closure = Closure::default();
         assert!(widget_files(&dir.path().join("none"), &mut closure).is_err());
     }
@@ -1427,9 +1434,15 @@ mod tests {
             declined.contains(&format!("{}.olean", count - 1)),
             "{declined}"
         );
-        // A file that zan read and that changed just now.
+        // A file that zan read and that changed at the start of the
+        // request. The time is the mtime of the file and not `now`, because
+        // on a busy machine more than `RACY` can pass since the write.
         closure.files[count - 2].1 = true;
-        let declined = closure.stat(SystemTime::now()).unwrap_err();
+        let started = fs::metadata(&closure.files[count - 2].0)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let declined = closure.stat(started).unwrap_err();
         assert!(declined.contains("in the last seconds"), "{declined}");
     }
 
