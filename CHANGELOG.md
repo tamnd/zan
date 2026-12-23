@@ -7,6 +7,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### For zan developers
 
 - `zan_trace::setup` gives the answer of `lake setup-file` for a module of a library, from the headers of the edited file and of its imports, the output paths and `leanOptions`, with the same bytes as Lake v4.37.0 and v4.38.0-rc2. For a name with `«»` escapes, a name that two modules have, a name of a library with no source file, an import of the edited module, and dynamic libraries or plugins, it gives no answer and the reason. zan does not use it yet. `tests/setup_answers.rs` compares it with 23 requests to the real Lake of each tag.
+- `zan_trace::trace_workspace` computes the trace of each module of a workspace and compares it with the `.trace` file: same tree, same `depHash`, differs (with the first input that differs), unknown (with a reason), recorded, or no trace. A module is known only if each of its imports is the same as its trace. `zan-dev trace-diff WORKSPACE --toolchain DIR` prints these classes as a table or as `--json`, and writes nothing in the workspace.
+- A new workflow, `trace_diff`, builds about 200 modules of Mathlib v4.36.0 with Lake on a GitHub runner, and checks that each trace of zan is the same as the trace of Lake.
 
 ### Added
 

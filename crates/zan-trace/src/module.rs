@@ -52,6 +52,46 @@ pub enum Unknown {
     ImportsItself(String),
     /// An artifact of an imported module is not in its trace.
     MissingArtifact(String),
+    /// An import is not known to be up to date: it has no trace, its trace
+    /// differs, or it is unknown itself.
+    Import(String),
+    /// More than one package or library of the workspace has the module.
+    Ambiguous(String),
+    /// The source file of the module cannot be read.
+    MissingSource(String),
+    /// The import header of the module has an error.
+    Header(String),
+    /// The module is in an import cycle, or imports a module of one.
+    Cycle(String),
+    /// The trace on the disk cannot be read.
+    Trace(String),
+    /// A value of the configuration that zan does not compute, such as a
+    /// `buildType` other than `release`.
+    Config(String),
+}
+
+impl Unknown {
+    /// A short name of the reason, the same for all modules with this
+    /// reason, such as `native-libs`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Unknown::UntestedLake(_) => "untested-lake",
+            Unknown::CustomTarget(_) => "custom-target",
+            Unknown::NativeLibs(_) => "native-libs",
+            Unknown::PostponeCompile(_) => "postpone-compile",
+            Unknown::PlatformTarget => "platform-target",
+            Unknown::NotUtf8(_) => "not-utf8",
+            Unknown::ImportsItself(_) => "imports-itself",
+            Unknown::MissingArtifact(_) => "missing-artifact",
+            Unknown::Import(_) => "import",
+            Unknown::Ambiguous(_) => "ambiguous",
+            Unknown::MissingSource(_) => "missing-source",
+            Unknown::Header(_) => "header",
+            Unknown::Cycle(_) => "cycle",
+            Unknown::Trace(_) => "trace",
+            Unknown::Config(_) => "config",
+        }
+    }
 }
 
 impl fmt::Display for Unknown {
@@ -67,6 +107,13 @@ impl fmt::Display for Unknown {
             Unknown::NotUtf8(path) => write!(f, "{path} is not UTF-8"),
             Unknown::ImportsItself(m) => write!(f, "{m} imports itself"),
             Unknown::MissingArtifact(what) => write!(f, "an artifact is not known: {what}"),
+            Unknown::Import(what) => write!(f, "the import {what}"),
+            Unknown::Ambiguous(what) => write!(f, "the module is in {what}"),
+            Unknown::MissingSource(path) => write!(f, "{path} cannot be read"),
+            Unknown::Header(what) => write!(f, "the import header has an error: {what}"),
+            Unknown::Cycle(m) => write!(f, "{m} is in an import cycle or imports one"),
+            Unknown::Trace(what) => write!(f, "the trace cannot be read: {what}"),
+            Unknown::Config(what) => write!(f, "zan does not compute {what}"),
         }
     }
 }

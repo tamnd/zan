@@ -1958,11 +1958,15 @@ dependencies = [
  "zan-fetch",
  "zan-fs",
  "zan-http",
+ "zan-imports",
  "zan-lakefile",
  "zan-manifest",
+ "zan-probe",
  "zan-store",
  "zan-toolchain",
+ "zan-trace",
  "zan-version",
+ "zan-workspace",
  "zstd",
 ]
 
@@ -2152,6 +2156,7 @@ name = "zan-trace"
 version = "0.0.9"
 dependencies = [
  "serde_json",
+ "tempfile",
  "zan-errors",
  "zan-hash",
  "zan-imports",

@@ -17,5 +17,8 @@ zan-errors.workspace = true
 zan-hash.workspace = true
 zan-imports.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -53,6 +53,13 @@
 //!
 //! The module trace was compared with `lake build` of v4.32.0, v4.36.0,
 //! v4.37.0 and v4.38.0-rc2, in `tests/module_traces.rs`.
+//!
+//! # Workspace traces
+//!
+//! [`trace_workspace`] computes the trace of each module of the libraries
+//! of a workspace and of their imports, and compares it with the `.trace`
+//! file on the disk. A module is known only if each of its imports is the
+//! same as its trace on the disk.
 
 mod epoch;
 mod error;
@@ -65,6 +72,7 @@ mod name;
 mod options;
 pub mod setup;
 mod tree;
+mod workspace;
 
 pub use epoch::Epoch;
 pub use error::Error;
@@ -80,3 +88,6 @@ pub use module::{
 pub use name::{name_hash, quick_cmp};
 pub use options::{LeanOptions, OptionValue};
 pub use tree::BuildTrace;
+pub use workspace::{
+    Class, Difference, Glob, Library, Package, Report, Workspace, trace_workspace,
+};
