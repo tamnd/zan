@@ -222,15 +222,10 @@ fn offline_uses_saved_answers_of_any_age() {
     assert_eq!(e.code(), Code::OfflineMissing);
     assert_eq!(
         e.to_string(),
-        "leanprover-community/batteries: offline mode is on and zan has no saved Reservoir answer"
-    );
-    let d = e.to_diagnostic();
-    assert_eq!(
-        d.details(),
-        [format!(
-            "zan has no saved answer for {}/packages/leanprover-community/batteries/versions",
+        format!(
+            "leanprover-community/batteries: offline mode is on, and zan has no saved Reservoir answer of {}/packages/leanprover-community/batteries/versions",
             setup.api()
-        )]
+        )
     );
     assert!(setup.server.requests().is_empty());
 }

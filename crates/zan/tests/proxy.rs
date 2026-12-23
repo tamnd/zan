@@ -381,7 +381,10 @@ fn a_toolchain_that_is_not_installed_is_installed() {
     let bin = lean.parent().unwrap();
     let out = home
         .command(&lean, &project, &[bin])
-        .env("ZAN_OFFLINE", "1")
+        // Nothing listens on port 9, so the install fails.
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
@@ -393,7 +396,17 @@ fn a_toolchain_that_is_not_installed_is_installed() {
         )),
         "{stderr}"
     );
-    assert!(stderr.contains("Z0101"), "{stderr}");
+    assert_eq!(errors(&stderr), 1, "{stderr}");
+
+    // Offline, zan does not say that it installs something.
+    let out = home
+        .command(&lean, &project, &[bin])
+        .env("ZAN_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.starts_with("error[Z0101]: "), "{stderr}");
 }
 
 #[test]
@@ -406,7 +419,6 @@ fn the_proxy_reads_the_flags_and_the_cert_file() {
     let missing = home.root.join("missing.pem");
     let out = home
         .command(&lean, &project, &[bin])
-        .env("ZAN_OFFLINE", "yes")
         .env("ZAN_CA_BUNDLE", &missing)
         .output()
         .unwrap();
@@ -416,12 +428,21 @@ fn the_proxy_reads_the_flags_and_the_cert_file() {
 
     let out = home
         .command(&lean, &project, &[bin])
-        .env("ZAN_OFFLINE", "TRUE")
         .env("ZAN_NATIVE_TLS", "on")
+        .env("ZAN_CA_BUNDLE", &missing)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("Z0101"), "{}", text(&out.stderr));
+
+    for value in ["TRUE", "yes"] {
+        let out = home
+            .command(&lean, &project, &[bin])
+            .env("ZAN_OFFLINE", value)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("Z0101"), "{}", text(&out.stderr));
+    }
 }
 
 #[test]
@@ -1620,11 +1641,12 @@ fn lake_exe_cache_get_in_a_fresh_clone_lets_lake_clone_the_packages() {
     let log = home.root.join("lake.log");
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
+    let server = Server::start(&ltar_body(), Answer::Body);
     let out = home
         .command(&lake, &project, &[bin])
         .args(["exe", "cache", "get"])
         .env("LAKE_LOG", &log)
-        .env("ZAN_OFFLINE", "1")
+        .env("MATHLIB_CACHE_GET_URL", server.url())
         .output()
         .unwrap();
     let stderr = text(&out.stderr);
@@ -1636,9 +1658,9 @@ fn lake_exe_cache_get_in_a_fresh_clone_lets_lake_clone_the_packages() {
         ),
         "{stderr}"
     );
-    // Then zan hashed Mathlib. It is offline, so the file is missing.
-    assert!(stderr.contains("Z0101"), "{stderr}");
-    assert!(!stderr.contains("Z0303"), "{stderr}");
+    // Then zan hashed Mathlib, and got its file.
+    assert!(out.status.success(), "{stderr}");
+    assert!(server.requests() > 0, "{stderr}");
     assert!(!text(&out.stdout).contains("on-stdout"));
     assert_eq!(
         fs::read_to_string(project.join("lake-manifest.json")).unwrap(),
@@ -1682,13 +1704,14 @@ fn a_lake_run_lets_the_next_cache_get_skip_lake() {
     let log = home.root.join("lake.log");
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
+    let server = Server::start(&ltar_body(), Answer::Body);
     // Run `lake exe cache get`, and give what Lake wrote to its log.
     let get = || {
         let out = home
             .command(&lake, &project, &[bin])
             .args(["exe", "cache", "get"])
             .env("LAKE_LOG", &log)
-            .env("ZAN_OFFLINE", "1")
+            .env("MATHLIB_CACHE_GET_URL", server.url())
             .output()
             .unwrap();
         let lines = fs::read_to_string(&log).unwrap_or_default();
@@ -1696,16 +1719,15 @@ fn a_lake_run_lets_the_next_cache_get_skip_lake() {
         (lines, text(&out.stderr))
     };
 
-    // The first run lets Lake clone Mathlib. Then zan gets the cache, and
-    // it is offline, so the file is missing.
+    // The first run lets Lake clone Mathlib. Then zan gets the cache.
     let (lines, stderr) = get();
     assert_eq!(lines, "env\n", "{stderr}");
-    assert!(stderr.contains("Z0101"), "{stderr}");
+    assert!(server.requests() > 0, "{stderr}");
     // The lakefile is still newer than the manifest, but Lake read both
     // files and exited with status 0. So zan does the second run.
     let (lines, stderr) = get();
     assert_eq!(lines, "", "{stderr}");
-    assert!(stderr.contains("Z0101"), "{stderr}");
+    assert_eq!(errors(&stderr), 0, "{stderr}");
     // A new time on the lakefile changes nothing.
     fs::File::options()
         .write(true)
@@ -2035,11 +2057,12 @@ fn cache_get_lets_lake_clone_when_the_manifest_is_not_enough() {
         let log = home.root.join("lake.log");
         let lake = home.proxy("bin", "lake");
         let bin = lake.parent().unwrap();
+        let server = Server::start(&ltar_body(), Answer::Body);
         let out = output_within(
             home.command(Path::new(BIN), &project, &[bin])
                 .args(["cache", "get"])
                 .env("LAKE_LOG", &log)
-                .env("ZAN_OFFLINE", "1")
+                .env("MATHLIB_CACHE_GET_URL", server.url())
                 .envs(vars.iter().copied()),
         );
         let stderr = text(&out.stderr);
@@ -2054,7 +2077,7 @@ fn cache_get_lets_lake_clone_when_the_manifest_is_not_enough() {
             )),
             "{case}: {stderr}"
         );
-        assert!(stderr.contains("Z0101"), "{case}: {stderr}");
+        assert!(server.requests() > 0, "{case}: {stderr}");
     }
 }
 

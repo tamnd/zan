@@ -34,7 +34,7 @@ pub(super) fn write(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic>
         )
         .hint("Run `zan lock --check` to see the differences"));
     }
-    update::with_session(global, |session| {
+    update::with_session(global, out, |session| {
         let ws = session.ws().to_owned();
         let _lock = update::lock_workspace(&ws, out)?;
         update::recover(&ws, out)?;
@@ -87,26 +87,27 @@ pub(crate) fn sync_step(
     }
     let files = seen.files();
     if global.locked || global.offline {
-        for d in &seen.report.drift {
-            out.warn_diagnostic(&d.to_diagnostic(files));
-        }
+        let drift = seen.report.drift.iter().map(|d| d.to_diagnostic(files));
         let differ = format!("{} does not match {}", files.manifest, files.lakefile);
         return Err(if global.locked {
+            drift.for_each(|d| out.warn_diagnostic(&d));
             Diagnostic::new(
                 Code::ManifestOutOfDate,
                 format!("{differ}, and --locked does not allow zan sync to change it"),
             )
             .hint("Run `zan sync` without --locked to write the new pins and check them out")
         } else {
-            Diagnostic::new(
+            let error = Diagnostic::new(
                 Code::OfflineMissing,
                 format!("{differ}, and zan needs the network to choose the new pins"),
-            )
-            .hint("Run `zan sync` once without --offline")
+            );
+            drift
+                .fold(error, |error, d| error.detail(d.message()))
+                .hint("Run the same command once without --offline")
         });
     }
     notes(&seen.report, files, seen.overrides, out);
-    let written = update::with_session(global, |session| resolve(session, &seen, steps, out))?;
+    let written = update::with_session(global, out, |session| resolve(session, &seen, steps, out))?;
     Ok(Synced {
         manifest: seen.manifest,
         written,

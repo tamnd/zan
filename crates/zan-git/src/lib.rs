@@ -19,6 +19,10 @@
 //! and sets only the allowed protocols and a few settings of the store. A
 //! URL from a dependency can use only https and ssh ([`Origin`]).
 //!
+//! With [`Git::offline`], git uses no network. The commits and the files
+//! come from the store, and the refs from the last answer of the remote
+//! ([`RemoteRefs::saved`]). Data that is not there is [`Error::Offline`].
+//!
 //! ```no_run
 //! use std::path::Path;
 //! use zan_git::{Git, GitStore, Origin, RemoteUrl, Rev};
@@ -41,13 +45,14 @@ mod files;
 mod git;
 mod pack;
 mod peek;
+mod refs;
 mod repo;
 mod rev;
 mod url;
 mod verify;
 
 pub use clone::CloneState;
-pub use error::Error;
+pub use error::{Error, NotInStore};
 pub use files::Files;
 pub use git::{Git, GitVersion, MIN_VERSION};
 pub use pack::{PACK_THREADS, PACKS, RemovedPacks, remove_unused_packs};

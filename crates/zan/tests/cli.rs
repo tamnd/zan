@@ -203,12 +203,8 @@ fn toolchain_install_offline_fails() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
     let err = text(&out.stderr);
     assert!(err.contains("Z0101"), "{err}");
-    let left = std::fs::read_dir(home.path().join("cache/toolchains-v1"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|n| Path::new(n).extension().is_none_or(|e| e != "lock"))
-        .count();
-    assert_eq!(left, 0);
+    assert!(!err.contains("ownloading"), "{err}");
+    assert!(!home.path().join("cache/toolchains-v1").exists());
 }
 
 #[test]

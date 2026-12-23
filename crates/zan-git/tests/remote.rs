@@ -36,6 +36,41 @@ fn ls_remote_gives_the_branches_the_tags_and_head() {
     );
 }
 
+/// `ls_remote` has no pull requests, and `ls_remote_all` has them.
+#[test]
+fn only_ls_remote_all_gives_the_other_refs() {
+    let fx = Fixture::new();
+    let c1 = fx.revs[1].as_str();
+    let bare = &fx.bare;
+    for name in ["refs/pull/7/head", "refs/remotes/origin/HEAD"] {
+        fx.git(bare, &["update-ref", name, c1]);
+    }
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    let names = |refs: zan_git::RemoteRefs| -> Vec<String> {
+        refs.refs.into_iter().map(|r| r.name).collect()
+    };
+    let want = [
+        "HEAD",
+        "refs/heads/main",
+        "refs/tags/blob",
+        "refs/tags/side",
+        "refs/tags/v0",
+        "refs/tags/v1",
+        "refs/tags/v1-again",
+    ];
+    assert_eq!(names(repo.ls_remote(&remote).unwrap()), want);
+    let peek = repos.peek(&remote).unwrap();
+    assert_eq!(names(peek.ls_remote().unwrap()), want);
+    let all = repo.ls_remote_all(&remote).unwrap();
+    assert_eq!(all.head.as_deref(), Some("refs/heads/main"));
+    let all = names(all);
+    assert_eq!(all.len(), want.len() + 2, "{all:?}");
+    assert!(all.iter().any(|n| n == "refs/pull/7/head"), "{all:?}");
+}
+
 #[test]
 fn commit_of_peels_tags_and_gives_none_for_a_missing_object() {
     let fx = Fixture::new();
@@ -123,31 +158,6 @@ fn exists_sees_files_and_directories() {
     assert!(!repo.exists(c2, "Dep/None.lean", &remote).unwrap());
     assert!(!repo.exists(c0, "Dep", &remote).unwrap());
     assert!(repo.exists(c2, "../x", &remote).is_err());
-}
-
-#[test]
-fn ls_remote_branches_gives_the_branches_and_tags_only() {
-    let fx = Fixture::new();
-    let store = fx.store("store");
-    let repos = GitStore::new(&store, fx.zan_git());
-    let remote = fx.remote();
-    let c1 = fx.revs[1].as_str();
-    fx.git(&fx.bare, &["update-ref", "refs/pull/1/head", c1]);
-    let repo = repos.open(&remote).unwrap();
-    let all = repo.ls_remote(&remote).unwrap();
-    let some = repo.ls_remote_branches(&remote).unwrap();
-    let names = |refs: &zan_git::RemoteRefs| -> Vec<String> {
-        refs.refs.iter().map(|r| r.name.clone()).collect()
-    };
-    assert!(names(&all).contains(&"refs/pull/1/head".to_owned()));
-    assert_eq!(some.head, None);
-    let kept: Vec<_> = all
-        .refs
-        .iter()
-        .filter(|r| r.name.starts_with("refs/heads/") || r.name.starts_with("refs/tags/"))
-        .cloned()
-        .collect();
-    assert_eq!(some.refs, kept);
 }
 
 #[test]

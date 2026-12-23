@@ -2,14 +2,17 @@
 //! the disk, lakefiles, and Reservoir.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 use std::{fs, io};
 
 use zan_errors::{Code, Diagnostic};
 use zan_git::{Git, GitStore, Origin, RemoteUrl, Repo, Rev, Scheme};
 use zan_imports::Name;
 use zan_lakefile::{LakeVersion, Lakefile};
+use zan_output::format;
 use zan_probe::{Probe, Request, Toolchain};
 use zan_reservoir::{Package, Reservoir, Version};
 use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError};
@@ -71,7 +74,16 @@ impl<'a> Prober<'a> {
 
     fn open(&mut self) -> Result<&Opened, SourceError> {
         if self.opened.is_none() {
-            let dir = (self.find_dir)().map_err(|d| SourceError::new(d.code(), d.message()))?;
+            let dir = (self.find_dir)().map_err(|d| {
+                let mut error = source_error(&d);
+                // The details say where the toolchain comes from.
+                if d.code() == Code::OfflineMissing {
+                    for detail in d.details() {
+                        let _ = write!(error.message, "; {detail}");
+                    }
+                }
+                error
+            })?;
             let toolchain =
                 Toolchain::open(dir).map_err(|e| SourceError::new(e.code(), e.to_string()))?;
             let mut project = Probe::new(&self.tools, &self.project_cache);
@@ -108,15 +120,22 @@ impl<'a> Prober<'a> {
 /// in parallel.
 pub(crate) struct LazyGit<'a> {
     store: &'a Store,
+    offline: bool,
     repos: OnceLock<GitStore>,
+    /// The time of the saved refs that zan used in place of an answer, in
+    /// seconds since the Unix epoch, by the URL of the remote.
+    saved: BTreeMap<String, u64>,
 }
 
 impl<'a> LazyGit<'a> {
-    /// The Git store of `store`, not made yet.
-    pub(crate) fn new(store: &'a Store) -> Self {
+    /// The Git store of `store`, not made yet. With `offline`, git asks no
+    /// remote.
+    pub(crate) fn new(store: &'a Store, offline: bool) -> Self {
         LazyGit {
             store,
+            offline,
             repos: OnceLock::new(),
+            saved: BTreeMap::new(),
         }
     }
 
@@ -126,13 +145,33 @@ impl<'a> LazyGit<'a> {
             return Ok(repos);
         }
         // Two threads can both find git. The first one keeps its store.
-        let made = GitStore::new(self.store, Git::find("git")?);
+        let made = GitStore::new(self.store, Git::find("git")?.offline(self.offline));
         Ok(self.repos.get_or_init(|| made))
     }
 
     /// The git program.
     pub(crate) fn git(&self) -> Result<&Git, zan_git::Error> {
         Ok(self.repos()?.git())
+    }
+
+    /// Remember that the refs of `url` are saved refs, if they are.
+    fn note_saved(&mut self, url: &str, listed: &zan_git::RemoteRefs) {
+        if let Some(time) = listed.saved {
+            self.saved.insert(url.to_owned(), time);
+        }
+    }
+
+    /// The age of the saved refs that zan used, for example `refs for 3
+    /// repositories are 2 days old`. It is the age of the oldest ones.
+    /// `None` if zan used no saved refs.
+    pub(crate) fn age_of_refs(&self, now: SystemTime) -> Option<String> {
+        let oldest = self.saved.values().min()?;
+        let count = self.saved.len();
+        Some(format!(
+            "refs for {} are {}",
+            format::count(count as u64, "repository", "repositories"),
+            age(*oldest, now)
+        ))
     }
 }
 
@@ -152,9 +191,8 @@ pub(crate) struct RealSource<'s, 'a, 'p> {
     /// the root, and in `LAKE_PKG_URL_MAP`. They can be local paths.
     user_urls: BTreeSet<String>,
     refs: HashMap<String, Refs>,
-    /// The branches and tags of remotes, by URL, for
-    /// [`Source::branches_and_tags`].
-    branches: HashMap<String, Refs>,
+    /// The URLs whose answer in `refs` has all refs of the remote.
+    all_refs: BTreeSet<String>,
     /// The files that zan read from commits, by URL, commit and path. A
     /// commit does not change, and the resolver reads some files twice.
     files: HashMap<(String, String, String), Option<Vec<u8>>>,
@@ -195,7 +233,7 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             toolchain_name: toolchain_name.to_owned(),
             user_urls,
             refs: HashMap::new(),
-            branches: HashMap::new(),
+            all_refs: BTreeSet::new(),
             files: HashMap::new(),
             toolchain_file,
             scratch: store.tmp().join("zan-update-lakefiles"),
@@ -214,23 +252,17 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
     }
 
     /// Ask the remotes `urls` for their refs in parallel, and keep the
-    /// answers for [`Source::refs`]. A URL with `true` gets only its
-    /// branches and tags, for [`Source::branches_and_tags`]. A failure is
-    /// not kept: the resolver asks again and gives the error. So the
-    /// result of the resolver is the same with or without this call, only
-    /// faster.
-    pub(crate) fn prefetch_refs(&mut self, urls: &[(String, bool)]) {
-        let mut todo: Vec<(String, RemoteUrl, bool)> = Vec::new();
-        for (url, branches) in urls {
-            if self.refs.contains_key(url)
-                || (*branches && self.branches.contains_key(url))
-                || todo.iter().any(|(u, ..)| u == url)
-            {
+    /// answers for [`Source::refs`]. A failure is not kept: the resolver
+    /// asks again and gives the error. So the result of the resolver is
+    /// the same with or without this call, only faster.
+    pub(crate) fn prefetch_refs(&mut self, urls: &[String]) {
+        let mut todo: Vec<(String, RemoteUrl)> = Vec::new();
+        for url in urls {
+            if self.refs.contains_key(url) || todo.iter().any(|(u, _)| u == url) {
                 continue;
             }
             if let Ok(remote) = remote_url(self.ws, url, &self.user_urls) {
-                let branches = *branches && remote.scheme() != Scheme::File;
-                todo.push((url.clone(), remote, branches));
+                todo.push((url.clone(), remote));
             }
         }
         if todo.len() < 2 {
@@ -244,33 +276,35 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             std::thread::scope(|scope| {
                 let asks: Vec<_> = chunk
                     .iter()
-                    .map(|(url, remote, branches)| {
+                    .map(|(url, remote)| {
                         scope.spawn(move || {
-                            let refs = repos.open(remote).and_then(|repo| {
-                                if *branches {
-                                    repo.ls_remote_branches(remote)
-                                } else {
-                                    repo.ls_remote(remote)
-                                }
-                            });
-                            (url, *branches, refs)
+                            let refs = repos.open(remote).and_then(|repo| list_refs(&repo, remote));
+                            (url, refs)
                         })
                     })
                     .collect();
                 for ask in asks {
-                    if let Ok((url, branches, Ok(listed))) = ask.join() {
-                        found.push((url.clone(), branches, refs_of(listed)));
+                    if let Ok((url, Ok((listed, all)))) = ask.join() {
+                        found.push((url.clone(), listed, all));
                     }
                 }
             });
         }
-        for (url, branches, refs) in found {
-            if branches {
-                self.branches.insert(url, refs);
-            } else {
-                self.refs.insert(url, refs);
-            }
+        for (url, listed, all) in found {
+            self.keep_refs(&url, listed, all);
         }
+    }
+
+    /// Keep the answer of the remote `url`. `all` tells if it has all refs
+    /// of the remote.
+    fn keep_refs(&mut self, url: &str, listed: zan_git::RemoteRefs, all: bool) -> Refs {
+        self.git.note_saved(url, &listed);
+        let refs = refs_of(listed);
+        self.refs.insert(url.to_owned(), refs.clone());
+        if all {
+            self.all_refs.insert(url.to_owned());
+        }
+        refs
     }
 
     /// Use `refs` as the refs of the remote `url`, so that zan does not
@@ -346,29 +380,33 @@ impl Source for RealSource<'_, '_, '_> {
             return Ok(refs.clone());
         }
         let (repo, remote) = self.repo(url)?;
-        let listed = repo.ls_remote(&remote).map_err(|e| git_error(&e))?;
-        let refs = refs_of(listed);
-        self.refs.insert(url.to_owned(), refs.clone());
-        Ok(refs)
+        let (listed, all) = list_refs(&repo, &remote).map_err(|e| git_error(&e))?;
+        Ok(self.keep_refs(url, listed, all))
     }
 
-    /// All refs if zan has them already. Else only the branches and tags,
-    /// but not for a local remote, which can have other refs that
-    /// [`zan_resolver`] does not expect.
-    fn branches_and_tags(&mut self, url: &str) -> Result<Option<Refs>, SourceError> {
-        if let Some(refs) = self.refs.get(url).or_else(|| self.branches.get(url)) {
-            return Ok(Some(refs.clone()));
+    /// A pull request of GitHub is not in the short answer, so zan asks
+    /// again for all refs. Offline, the saved refs are all that zan has.
+    fn refs_for(&mut self, url: &str, rev: &str) -> Result<Refs, SourceError> {
+        let refs = self.refs(url)?;
+        if !zan_resolver::names_other_ref(rev) || self.git.offline || self.all_refs.contains(url) {
+            return Ok(refs);
         }
         let (repo, remote) = self.repo(url)?;
-        if remote.scheme() == Scheme::File {
-            return Ok(None);
-        }
-        let listed = repo
-            .ls_remote_branches(&remote)
-            .map_err(|e| git_error(&e))?;
-        let refs = refs_of(listed);
-        self.branches.insert(url.to_owned(), refs.clone());
-        Ok(Some(refs))
+        let listed = repo.ls_remote_all(&remote).map_err(|e| git_error(&e))?;
+        Ok(self.keep_refs(url, listed, true))
+    }
+
+    fn missing_ref(&mut self, url: &str, rev: &str) -> Option<SourceError> {
+        let time = *self.git.saved.get(url)?;
+        let error = SourceError::new(
+            Code::OfflineMissing,
+            format!(
+                "the saved refs of {} are {} and do not have `{rev}`, and offline mode is on",
+                zan_git::redact(url),
+                age(time, SystemTime::now())
+            ),
+        );
+        Some(error.hint("Run the same command once without --offline"))
     }
 
     fn commit(&mut self, url: &str, oid: &str) -> Result<Option<String>, SourceError> {
@@ -467,13 +505,13 @@ impl Source for RealSource<'_, '_, '_> {
     ) -> Result<Option<Package>, SourceError> {
         self.reservoir
             .package(scope, name)
-            .map_err(|e| SourceError::new(e.code(), e.to_string()))
+            .map_err(|e| source_error(&e.to_diagnostic()))
     }
 
     fn reservoir_versions(&mut self, scope: &str, name: &str) -> Result<Vec<Version>, SourceError> {
         self.reservoir
             .versions(scope, name)
-            .map_err(|e| SourceError::new(e.code(), e.to_string()))
+            .map_err(|e| source_error(&e.to_diagnostic()))
     }
 }
 
@@ -594,13 +632,59 @@ pub(crate) fn remote(
     RemoteUrl::parse(&text, origin)
 }
 
+/// The refs of `remote` for [`Source::refs`], and whether they are all its
+/// refs. A remote on the disk gives all of them: it can have refs that no
+/// `git push` makes, and the answer is fast.
+fn list_refs(
+    repo: &Repo<'_>,
+    remote: &RemoteUrl,
+) -> Result<(zan_git::RemoteRefs, bool), zan_git::Error> {
+    if remote.scheme() == Scheme::File {
+        Ok((repo.ls_remote_all(remote)?, true))
+    } else {
+        Ok((repo.ls_remote(remote)?, false))
+    }
+}
+
 fn parse_rev(commit: &str) -> Result<Rev, SourceError> {
     Rev::parse(commit).map_err(|e| git_error(&e))
 }
 
+/// The age of an answer of `time`, in seconds since the Unix epoch, for
+/// example `2 days old`.
+fn age(time: u64, now: SystemTime) -> String {
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (count, one, many) = match now.saturating_sub(time) {
+        s if s < 60 => return "less than 1 minute old".to_owned(),
+        s if s < 60 * 60 => (s / 60, "minute", "minutes"),
+        s if s < 24 * 60 * 60 => (s / (60 * 60), "hour", "hours"),
+        s => (s / (24 * 60 * 60), "day", "days"),
+    };
+    format!("{} old", format::count(count, one, many))
+}
+
+/// A [`SourceError`] with the code, the message and the hints of `d`.
+pub(crate) fn source_error(d: &Diagnostic) -> SourceError {
+    d.hints()
+        .iter()
+        .fold(SourceError::new(d.code(), d.message()), |error, hint| {
+            error.hint(hint.clone())
+        })
+}
+
+/// The diagnostic of `e`, with its hints. `prefix` comes before the message.
+pub(crate) fn source_diagnostic(prefix: &str, e: &SourceError) -> Diagnostic {
+    let diagnostic = Diagnostic::new(e.code, format!("{prefix}{}", e.message));
+    e.hints
+        .iter()
+        .fold(diagnostic, |diagnostic, hint| diagnostic.hint(hint.clone()))
+}
+
 /// A [`SourceError`] for an error of `zan-git`.
-fn git_error(e: &zan_git::Error) -> SourceError {
-    SourceError::new(e.code(), e.to_string())
+pub(crate) fn git_error(e: &zan_git::Error) -> SourceError {
+    source_error(&e.to_diagnostic())
 }
 
 fn read_error(e: &ReadError) -> SourceError {
@@ -642,6 +726,38 @@ fn io_error(op: &str, path: &Path, e: &io::Error) -> SourceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_age_of_the_oldest_saved_refs_is_shown() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let ages = [
+            (1_000_001, "less than 1 minute old"),
+            (999_941, "less than 1 minute old"),
+            (999_940, "1 minute old"),
+            (1_000_000 - 2 * 60 * 60, "2 hours old"),
+            (1_000_000 - 47 * 60 * 60, "1 day old"),
+        ];
+        for (time, text) in ages {
+            assert_eq!(age(time, now), text);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut git = LazyGit::new(&store, true);
+        assert_eq!(git.age_of_refs(now), None);
+        let mut saved = |url: &str, days: u64| {
+            let listed = zan_git::RemoteRefs {
+                saved: Some(1_000_000 - days * 24 * 60 * 60),
+                ..zan_git::RemoteRefs::default()
+            };
+            git.note_saved(url, &listed);
+        };
+        saved("https://example.invalid/a", 2);
+        saved("https://example.invalid/b", 1);
+        assert_eq!(
+            git.age_of_refs(now).unwrap(),
+            "refs for 2 repositories are 2 days old"
+        );
+    }
 
     #[test]
     fn the_probe_gets_the_name_of_the_workspace() {

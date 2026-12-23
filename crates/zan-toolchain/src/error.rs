@@ -8,6 +8,9 @@ use zan_catalogue::Platform;
 use zan_errors::{Code, Diagnostic};
 use zan_version::{Channel, NameError};
 
+/// How many installed toolchains [`Error::Offline`] names.
+const OFFLINE_INSTALLED: usize = 5;
+
 /// An error of a toolchain command.
 #[derive(Debug)]
 pub enum Error {
@@ -60,7 +63,14 @@ pub enum Error {
     },
     /// The toolchain is not installed, and zan is offline, so it cannot
     /// install it or resolve its channel.
-    Offline(String),
+    Offline {
+        /// The toolchain or the channel.
+        name: String,
+        /// The URL of the archive, if the catalogue knows it.
+        url: Option<String>,
+        /// The installed toolchains of the same origin, newest first.
+        installed: Vec<String>,
+    },
     /// A linked toolchain of elan points to a directory that is missing or
     /// has no `bin/lean`.
     BrokenLink {
@@ -165,7 +175,7 @@ impl Error {
                 Code::ToolchainFileInvalid
             }
             Error::Setting { .. } => Code::SettingInvalid,
-            Error::Offline(_) => Code::OfflineMissing,
+            Error::Offline { .. } => Code::OfflineMissing,
             Error::BrokenLink { .. } => Code::LinkTargetMissing,
             Error::Linked { .. } => Code::ToolchainLinked,
             Error::NoProject(_) => Code::NoProject,
@@ -248,7 +258,21 @@ impl Error {
             Error::Projects { .. } => diagnostic
                 .cause("zan gc removes nothing while it cannot tell which projects use the store")
                 .hint("Correct the file, or remove it. zan records each project again when you next use it"),
-            Error::Offline(_) => diagnostic.hint("Run the same command once without --offline"),
+            Error::Offline { url, installed, .. } => {
+                if let Some(url) = url {
+                    diagnostic = diagnostic.detail(format!("zan would download it from {url}"));
+                }
+                if !installed.is_empty() {
+                    let newest = &installed[..installed.len().min(OFFLINE_INSTALLED)];
+                    let more = match installed.len() - newest.len() {
+                        0 => String::new(),
+                        more => format!(" and {more} more"),
+                    };
+                    diagnostic =
+                        diagnostic.detail(format!("installed toolchains of the same origin: {}{more}", newest.join(", ")));
+                }
+                diagnostic.hint("Run the same command once without --offline")
+            }
             Error::NoProject(_) => diagnostic.hint(
                 "Run the command in a project, or use `zan toolchain pin --override` to set the toolchain of a directory",
             ),
@@ -297,7 +321,7 @@ impl fmt::Display for Error {
                 "the files of `{name}` have tree {actual}, but the catalogue has tree {expected}"
             ),
             Error::NotInstalled { name, .. } => write!(f, "zan did not install `{name}`"),
-            Error::Offline(name) => {
+            Error::Offline { name, .. } => {
                 write!(f, "toolchain {name} is not installed and --offline is set")
             }
             Error::BrokenLink {

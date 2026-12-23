@@ -97,7 +97,7 @@ pub(crate) fn find_with(
 }
 
 /// The newest installed toolchain of a channel, for an offline zan.
-fn offline_channel(
+pub(crate) fn offline_channel(
     cx: &Context,
     remote: &Remote,
     channel: Channel,
@@ -111,11 +111,44 @@ fn offline_channel(
         });
     }
     if channel == Channel::LeanToolchain {
-        return Err(zan_toolchain::Error::Offline(remote.to_string()));
+        return Err(offline_error(cx, remote));
     }
     match zan_toolchain::elan::latest_installed(&cx.dirs, channel)? {
         Some(text) => zan_version::parse_resolved(&text).map_err(zan_toolchain::Error::Name),
-        None => Err(zan_toolchain::Error::Offline(remote.to_string())),
+        None => Err(offline_error(cx, remote)),
+    }
+}
+
+/// The note for a channel that an offline zan resolved to `name`, the
+/// newest installed toolchain.
+pub(crate) fn offline_note(name: &ToolchainName) -> String {
+    format!("zan is offline, so it uses '{name}', the newest installed toolchain of the channel")
+}
+
+/// The error of an offline zan for a toolchain or a channel that is not
+/// installed. It names the archive that zan would download, and the
+/// installed toolchains of the same origin.
+pub(crate) fn offline_error(cx: &Context, remote: &Remote) -> zan_toolchain::Error {
+    let name = remote.to_string();
+    // A release that the catalogue does not know has no URL.
+    let url = zan_catalogue::Platform::host()
+        .and_then(|platform| zan_toolchain::resolve(&name, &cx.cwd, cx.catalogue(), platform).ok())
+        .map(|target| target.url);
+    // The list only helps the user. If zan cannot read a directory, the
+    // error stays about the toolchain.
+    let installed = zan_toolchain::installed(&cx.dirs)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|toolchain| toolchain.name)
+        .filter(|name| {
+            name.split_once(':')
+                .is_some_and(|(origin, _)| origin == remote.origin)
+        })
+        .collect();
+    zan_toolchain::Error::Offline {
+        name,
+        url,
+        installed,
     }
 }
 

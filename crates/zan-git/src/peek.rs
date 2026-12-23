@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread;
 
-use crate::error::Error;
+use crate::error::{Error, NotInStore};
 use crate::git::Git;
-use crate::repo::{GitStore, RemoteRefs, check_path, read_blob};
+use crate::refs::{self, SavedRefs};
+use crate::repo::{GitStore, RemoteRefs, check_path, read_blob, saved_or_offline};
 use crate::rev::Rev;
 use crate::url::RemoteUrl;
 
@@ -34,6 +34,7 @@ pub struct Peek<'a> {
     git: &'a Git,
     dir: PathBuf,
     from: RemoteUrl,
+    saved: Option<SavedRefs>,
     /// The commits that a fetch got.
     fetched: BTreeSet<String>,
 }
@@ -63,6 +64,7 @@ impl GitStore {
             git,
             dir,
             from: from.clone(),
+            saved: self.saved_refs(from),
             fetched: BTreeSet::new(),
         })
     }
@@ -70,35 +72,25 @@ impl GitStore {
 
 impl Peek<'_> {
     /// The branches and tags of the remote, and the branch that `HEAD`
-    /// points to. zan asks for `HEAD` and for the branches and tags in two
-    /// requests at the same time. One request for all refs would also
-    /// list the refs of the pull requests, which for Mathlib are 3 MB.
+    /// points to. It asks for no other refs, as [`Repo::ls_remote`] does.
+    ///
+    /// zan saves the answer. In offline mode, this gives the last answer,
+    /// with its time in [`RemoteRefs::saved`].
     ///
     /// # Errors
     ///
-    /// git fails, for example with no network.
+    /// git fails, for example with no network, or offline mode is on and
+    /// there is no saved answer.
+    ///
+    /// [`Repo::ls_remote`]: crate::Repo::ls_remote
     pub fn ls_remote(&self) -> Result<RemoteRefs, Error> {
-        let list = |args: &[&str]| -> Result<String, Error> {
-            let mut cmd = self.git.remote(&self.from);
-            cmd.arg("--git-dir")
-                .arg(&self.dir)
-                .args(["ls-remote", "--symref"])
-                .args(args);
-            let output = self.git.run(cmd, "ls-remote", Some(&self.from))?;
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        };
-        let (head, refs) = thread::scope(|scope| {
-            let head = scope.spawn(|| list(&["origin", "HEAD"]));
-            let refs = list(&["--heads", "--tags", "origin"]);
-            let head = head
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            (head, refs)
-        });
-        let head = RemoteRefs::parse(&head?);
-        let mut out = RemoteRefs::parse(&refs?);
-        out.head = head.head;
-        out.refs.extend(head.refs);
+        if !self.git.can_ask(&self.from) {
+            return saved_or_offline(self.saved.as_ref(), &self.from);
+        }
+        let out = refs::branches_and_tags(self.git, &self.dir, &self.from)?;
+        if let Some(saved) = &self.saved {
+            saved.write(&out);
+        }
         Ok(out)
     }
 
@@ -118,13 +110,19 @@ impl Peek<'_> {
     /// # Errors
     ///
     /// git fails, for example because the remote does not have one of the
-    /// commits.
+    /// commits, or offline mode is on.
     pub fn fetch(&mut self, revs: &[Rev]) -> Result<(), Error> {
         let mut todo: Vec<&Rev> = revs.iter().filter(|r| !self.has(r)).collect();
         todo.sort_by_key(|r| r.as_str());
         todo.dedup();
         if todo.is_empty() {
             return Ok(());
+        }
+        if !self.git.can_ask(&self.from) {
+            return Err(Error::Offline {
+                url: self.from.redacted(),
+                missing: NotInStore::Commit(todo[0].to_string()),
+            });
         }
         let mut cmd = self.git.remote(&self.from);
         cmd.arg("--git-dir").arg(&self.dir).args([

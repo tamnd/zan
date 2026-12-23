@@ -91,6 +91,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use zan_cli::args::{GlobalArgs, ResolverArg, UpdateArgs};
 use zan_errors::{Code, Diagnostic};
@@ -121,10 +122,8 @@ pub(crate) use plain::{
     Change, cache_note, changes, check_names, mathlib_clone_pins, not_the_pin_of_mathlib,
     show_changes,
 };
-pub(crate) use source::LazyGit;
-pub(crate) use source::Prober;
 use source::RealSource;
-pub(crate) use source::remote;
+pub(crate) use source::{LazyGit, Prober, git_error, remote, source_diagnostic, source_error};
 pub(crate) use steps::{Keep, Removal, Runner, tidy};
 
 /// The newest release of Lean whose `lake update` zan knows, as
@@ -444,7 +443,7 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
     // no fetch. With `LAKE_PKG_URL_MAP`, the resolver fetches from other
     // URLs than the manifests name.
     if job.dry_run || global.offline || !url_map()?.is_empty() {
-        return with_session(global, |session| update_in(session, &job, args, out));
+        return with_session(global, out, |session| update_in(session, &job, args, out));
     }
     let cx = Context::new(global)?;
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
@@ -454,6 +453,7 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
         let result = open_session(
             &cx,
             global,
+            out,
             global.project.as_deref(),
             true,
             None,
@@ -597,6 +597,7 @@ fn new_project_in(
     open_session(
         cx,
         global,
+        out,
         Some(dir),
         false,
         installing,
@@ -700,10 +701,20 @@ impl fmt::Debug for Session<'_> {
 /// Find the workspace and open the store, Reservoir and git for `f`.
 pub(crate) fn with_session<T>(
     global: &GlobalArgs,
+    out: &Output,
     f: impl FnOnce(&mut Session<'_>) -> Result<T, Diagnostic>,
 ) -> Result<T, Diagnostic> {
     let cx = Context::new(global)?;
-    open_session(&cx, global, global.project.as_deref(), true, None, None, f)
+    open_session(
+        &cx,
+        global,
+        out,
+        global.project.as_deref(),
+        true,
+        None,
+        None,
+        f,
+    )
 }
 
 /// [`with_session`] for the workspace at `cx.cwd` or `project`. With
@@ -711,9 +722,14 @@ pub(crate) fn with_session<T>(
 /// answer of any age, and asks only when it has none. `installing` is a
 /// toolchain that another thread installs. `prefetch` starts the prefetch
 /// of a Git package.
+///
+/// An offline zan takes the refs of a remote from the last answer. After
+/// `f`, also when it fails, zan says how old they are.
+#[allow(clippy::too_many_arguments)]
 fn open_session<T>(
     cx: &Context,
     global: &GlobalArgs,
+    out: &Output,
     project: Option<&Path>,
     refresh: bool,
     installing: Option<&Installing<'_>>,
@@ -742,12 +758,16 @@ fn open_session<T>(
         url_map: &url_map,
         store: &store,
         reservoir: &reservoir,
-        git: LazyGit::new(&store),
+        git: LazyGit::new(&store, global.offline),
         known_refs: BTreeMap::new(),
         installing,
         prefetch,
     };
-    f(&mut session)
+    let result = f(&mut session);
+    if let Some(age) = session.git.age_of_refs(SystemTime::now()) {
+        out.note(&format!("zan is offline: {age}"));
+    }
+    result
 }
 
 /// A toolchain that another thread installs while `zan new` gets the
@@ -1248,7 +1268,7 @@ impl<'a> Session<'a> {
         if let Some(prefetch) = self.prefetch {
             source.prefetch_packages(prefetch);
         }
-        source.prefetch_refs(&refs_wanted(&input, wanted.epoch));
+        source.prefetch_refs(&refs_wanted(&input));
         let result = choose(wanted, &input, &mut source, &mut events, out);
         // zan shows the conflicts of pins of the last round only: each
         // round can meet them again.
@@ -1536,7 +1556,7 @@ fn finish(
                 "the manifest is up to date"
             });
         }
-        hooks::show_plan(last, job, out);
+        hooks::show_plan(last, job, global, out);
         return Ok(Finished {
             ended: Ended::Done,
             clean: Vec::new(),
@@ -1622,9 +1642,7 @@ fn read_root(
             config.map_err(|e| e.to_diagnostic())
         }
         ConfigLang::Lean => {
-            let (probe, lean) = prober
-                .project()
-                .map_err(|e| Diagnostic::new(e.code, e.message.clone()))?;
+            let (probe, lean) = prober.project().map_err(|e| source_diagnostic("", &e))?;
             let mut reader = ProbeReader::new(probe, lean);
             let config = reader.read(&at);
             if show {
@@ -1639,11 +1657,8 @@ fn read_root(
 
 /// The Git URLs of the `require`s of the root whose refs the resolver
 /// asks for: each one that it updates, with a revision that is not a
-/// commit. `LAKE_PKG_URL_MAP` changes the URL, as in the resolver. With
-/// each URL comes whether the branches and tags can be enough, as for
-/// [`zan_resolver::Source::branches_and_tags`]: from Lean v4.35, for a
-/// revision with no `/` that is not `HEAD`.
-fn refs_wanted(input: &Input, epoch: UpdateEpoch) -> Vec<(String, bool)> {
+/// commit. `LAKE_PKG_URL_MAP` changes the URL, as in the resolver.
+fn refs_wanted(input: &Input) -> Vec<String> {
     input
         .root
         .requires
@@ -1654,12 +1669,7 @@ fn refs_wanted(input: &Input, epoch: UpdateEpoch) -> Vec<(String, bool)> {
                 let commit = rev.as_deref().is_some_and(|rev| {
                     rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
                 });
-                let branches = epoch.fetches_revisions()
-                    && rev
-                        .as_deref()
-                        .is_none_or(|rev| !rev.is_empty() && rev != "HEAD" && !rev.contains('/'));
-                let url = input.url_map.get(&r.name).unwrap_or(url).clone();
-                (!commit).then_some((url, branches))
+                (!commit).then(|| input.url_map.get(&r.name).unwrap_or(url).clone())
             }
             _ => None,
         })
@@ -1770,7 +1780,15 @@ pub(crate) fn url_map() -> Result<BTreeMap<Name, String>, Error> {
 /// its Git store, so it needs no toolchain and no Lake. A clone that is on
 /// disk stays as it is, and zan writes no manifest. Gives the number of
 /// clones that zan made.
-pub(crate) fn clone_missing(ws: &Path, store: &Store, out: &Output) -> Result<usize, Diagnostic> {
+///
+/// With `offline`, zan makes the clones from the store. If the store does
+/// not have a commit, the error names the package, the commit and its URL.
+pub(crate) fn clone_missing(
+    ws: &Path,
+    store: &Store,
+    offline: bool,
+    out: &Output,
+) -> Result<usize, Diagnostic> {
     let _lock = lock_workspace(ws, out)?;
     recover(ws, out)?;
     let path = ws.join(zan_manifest::DEFAULT_MANIFEST_FILE);
@@ -1816,7 +1834,7 @@ pub(crate) fn clone_missing(ws: &Path, store: &Store, out: &Output) -> Result<us
             })
         })
         .collect();
-    let git = LazyGit::new(store);
+    let git = LazyGit::new(store, offline);
     let mut runner = Runner::new(ws, &packages_dir, &git, &user_urls, &known);
     let result = runner.run_all(&steps);
     for warning in &runner.warnings {
@@ -1852,14 +1870,15 @@ pub(crate) fn run_steps(
     for warning in &runner.warnings {
         out.warn_diagnostic(warning);
     }
-    result.map_err(Diagnostic::from)?;
+    result?;
     Ok(Ran {
         changed: runner.changed,
         clean: runner.clean,
     })
 }
 
-/// Run the real `lake update` of the toolchain `toolchain`.
+/// Run the real `lake update` of the toolchain `toolchain`. It asks the
+/// remotes, so an offline zan gives Z0101 and does not start it.
 fn delegate(
     ws: &Path,
     toolchain: &str,
@@ -1868,6 +1887,16 @@ fn delegate(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Ended, Diagnostic> {
+    if global.offline {
+        return Err(Diagnostic::new(
+            Code::OfflineMissing,
+            format!(
+                "only the real `lake update` can update the packages for {toolchain}, and offline mode is on"
+            ),
+        )
+        .detail("`lake update` asks the Git remote of each package for its refs")
+        .hint("Run the same command once without --offline"));
+    }
     out.note(&format!(
         "zan does not know the `lake update` of {toolchain}, so it runs the `lake update` of the toolchain"
     ));

@@ -38,7 +38,8 @@ use crate::active::Found as Active;
 use crate::update::{
     self, Ended, Given, HookMode, Job, Keep, Last, LazyGit, NewFile, Removal, Rounds, Runner,
     Session, Snapshot, Start, Style, TOOLCHAIN_FILE, check_names, hooks, known_revs,
-    lock_workspace, recover, run_steps, tidy, user_urls, with_session, write_files,
+    lock_workspace, recover, run_steps, source_diagnostic, tidy, user_urls, with_session,
+    write_files,
 };
 
 pub(crate) use upgrade::run_upgrade;
@@ -342,7 +343,7 @@ struct Opened {
 }
 
 fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
-    with_session(global, |session| {
+    with_session(global, out, |session| {
         let ws = session.ws().to_owned();
         let mut wanted = wish::wishes(args, &session.cx.cwd, &ws)?;
         let names = names_of(wanted.iter().map(|w| w.name.as_str()));
@@ -399,7 +400,7 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
 }
 
 fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
-    with_session(global, |session| {
+    with_session(global, out, |session| {
         let ws = session.ws().to_owned();
         let names = names_of(args.packages.iter().map(String::as_str));
         let config_file = session.found.config_file();
@@ -487,7 +488,7 @@ pub(crate) fn promote(
     out: &Output,
 ) -> Result<Ended, Diagnostic> {
     let job = Job::of(args);
-    with_session(global, |session| {
+    with_session(global, out, |session| {
         let ws = session.ws().to_owned();
         let config_file = session.found.config_file();
         let lean = session.found.lang == ConfigLang::Lean;
@@ -872,14 +873,18 @@ fn files_written(written: &[String]) -> String {
 
 /// A failed checkout after zan wrote the files: say what is written and
 /// how to go on. `lake build` checks out each package at the revision of
-/// the manifest and chooses no new revision, as `lake update` would.
+/// the manifest and chooses no new revision, as `lake update` would. An
+/// offline zan does not name it, because it downloads too.
 fn checkout_failed(diagnostic: Diagnostic, written: &[String], manifest_file: &str) -> Diagnostic {
-    diagnostic
+    let diagnostic = diagnostic
         .detail(files_written(written))
-        .detail("the packages directory is not complete")
-        .hint(format!(
-            "Run `lake build`: Lake checks out the packages at the revisions of {manifest_file}"
-        ))
+        .detail("the packages directory is not complete");
+    if diagnostic.code() == Code::OfflineMissing {
+        return diagnostic;
+    }
+    diagnostic.hint(format!(
+        "Run `lake build`: Lake checks out the packages at the revisions of {manifest_file}"
+    ))
 }
 
 /// The manifest in `file`. `None` if there is no manifest or zan cannot
@@ -1018,7 +1023,7 @@ fn pick(
     have: &ToolchainVer,
     source: &mut dyn Source,
 ) -> Result<(String, Choice), Diagnostic> {
-    let source_error = |e: zan_resolver::SourceError| Diagnostic::new(e.code, e.message);
+    let source_error = |e: zan_resolver::SourceError| source_diagnostic("", &e);
     let (url, sub_dir, versions, shown) = match &new.source {
         NewSource::Reservoir { scope, .. } => {
             let full_name = format!("{scope}/{}", new.name);

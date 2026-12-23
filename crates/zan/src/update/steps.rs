@@ -197,6 +197,29 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// The error of a step. When an offline zan does not have a commit, the
+/// error also says which package needs it.
+fn step_failed(step: &Step, e: &Error) -> Diagnostic {
+    let diagnostic = e.to_diagnostic();
+    match step {
+        Step::Checkout { dir, .. } if e.code() == Code::OfflineMissing => {
+            diagnostic.detail(format!("the package in {dir} needs it"))
+        }
+        _ => diagnostic,
+    }
+}
+
+/// `first` with the message and the details of `next`. Both are errors of
+/// [`step_failed`] for data that an offline zan does not have, so they have
+/// the same hint.
+fn join_missing(first: Diagnostic, next: &Diagnostic) -> Diagnostic {
+    next.details()
+        .iter()
+        .fold(first.detail(next.message().to_owned()), |joined, detail| {
+            joined.detail(detail.clone())
+        })
+}
+
 impl<'s, 'a> Runner<'s, 'a> {
     /// A runner for the workspace `ws`.
     pub(crate) fn new(
@@ -238,31 +261,38 @@ impl<'s, 'a> Runner<'s, 'a> {
     /// When a checkout fails, the others of its group still run, and the
     /// steps after the group do not. Each error before the last one goes
     /// to [`Runner::warnings`], and the result is the last one, so the
-    /// user sees all of them.
-    pub(crate) fn run_all(&mut self, steps: &[Step]) -> Result<(), Error> {
+    /// user sees all of them. If an offline zan does not have the commits,
+    /// one error names all of them.
+    pub(crate) fn run_all(&mut self, steps: &[Step]) -> Result<(), Diagnostic> {
         let mut rest = steps;
         while !rest.is_empty() {
             let (group, tail) = rest.split_at(group_len(rest));
             rest = tail;
             if let [step] = group {
-                self.run(step)?;
+                self.run(step).map_err(|e| step_failed(step, &e))?;
                 continue;
             }
-            let mut failed = None;
-            for done in self.run_group(group) {
+            let mut failed = Vec::new();
+            for (step, done) in group.iter().zip(self.run_group(group)) {
                 self.warnings.extend(done.warnings);
                 self.kept.extend(done.kept);
                 self.away.extend(done.away);
                 self.clean.extend(done.clean);
                 self.changed += done.changed;
-                if let Err(e) = done.result
-                    && let Some(earlier) = failed.replace(e)
-                {
-                    self.warnings.push(earlier.into());
+                if let Err(e) = done.result {
+                    failed.push(step_failed(step, &e));
                 }
             }
-            if let Some(e) = failed {
-                return Err(e);
+            if failed.iter().all(|e| e.code() == Code::OfflineMissing) {
+                failed = failed
+                    .into_iter()
+                    .reduce(|first, next| join_missing(first, &next))
+                    .into_iter()
+                    .collect();
+            }
+            if let Some(last) = failed.pop() {
+                self.warnings.append(&mut failed);
+                return Err(last);
             }
         }
         Ok(())
@@ -1054,7 +1084,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, ws.join(".lake/packages/evil")).unwrap();
         let store = zan_store::Store::open(dir.path().join("store")).unwrap();
-        let git = LazyGit::new(&store);
+        let git = LazyGit::new(&store, false);
         let urls = BTreeSet::new();
         let known = BTreeMap::new();
         let runner = Runner::new(&ws, ".lake/packages", &git, &urls, &known);
@@ -1084,7 +1114,7 @@ mod tests {
         fs::create_dir_all(ws.join("dep/pkgs/dep")).unwrap();
         fs::write(ws.join("dep/pkgs/dep/old.txt"), "old").unwrap();
         let store = zan_store::Store::open(ws.join("store")).unwrap();
-        let git = LazyGit::new(&store);
+        let git = LazyGit::new(&store, false);
         let urls = BTreeSet::new();
         let known = BTreeMap::new();
         let mut runner = Runner::new(&ws, "dep/pkgs", &git, &urls, &known);

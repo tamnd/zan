@@ -121,7 +121,7 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
                 Runner::new(last.disk.ws, dir, git, last.disk.user_urls, &known).keep_in_place();
             let result = runner.run_all(&last.resolution.steps);
             done.add(&mut runner, out);
-            result.map_err(Diagnostic::from)
+            result
         };
         let synced = crate::lock::sync_step(global, &mut steps, out)?;
         (synced.manifest, synced.written)
@@ -263,18 +263,25 @@ fn sources(
             commit: pin.rev.clone(),
         })
         .collect();
-    let mut git = LazyGit::new(store);
+    let mut git = LazyGit::new(store, offline);
     if offline {
         let missing = not_here(ws, &pins, &user_urls, &mut git);
         if !missing.is_empty() {
-            return Err(Diagnostic::new(
+            let names: Vec<&str> = missing.iter().map(|pin| pin.name.as_str()).collect();
+            let diagnostic = Diagnostic::new(
                 Code::OfflineMissing,
                 format!(
                     "the Git store does not have the pin of {}, and --offline does not allow a fetch",
-                    missing.join(", ")
+                    names.join(", ")
                 ),
-            )
-            .hint("Run `zan sync` once without --offline"));
+            );
+            let lines = missing.iter().map(|pin| {
+                let url = zan_git::redact(&pin.url);
+                format!("{} needs the commit {} of {url}", pin.name, pin.rev)
+            });
+            return Err(lines
+                .fold(diagnostic, Diagnostic::detail)
+                .hint("Run the same command once without --offline"));
         }
     }
     let packages_dir = packages_dir(Some(manifest));
@@ -282,17 +289,17 @@ fn sources(
     let mut runner = Runner::new(ws, &packages_dir, &git, &user_urls, &known).keep_in_place();
     let result = runner.run_all(&steps);
     done.add(&mut runner, out);
-    result.map_err(Diagnostic::from)
+    result
 }
 
-/// The names of the packages whose pin is neither the `HEAD` of the clone
+/// The packages whose pin is neither the `HEAD` of the clone
 /// nor in the Git store. This starts no git.
-fn not_here(
+fn not_here<'p>(
     ws: &Path,
-    pins: &[Pin],
+    pins: &'p [Pin],
     user_urls: &BTreeSet<String>,
     git: &mut LazyGit<'_>,
-) -> Vec<String> {
+) -> Vec<&'p Pin> {
     pins.iter()
         .filter(|pin| {
             let clone = pin
@@ -304,7 +311,6 @@ fn not_here(
             }
             !in_store(ws, pin, user_urls, git)
         })
-        .map(|pin| pin.name.clone())
         .collect()
 }
 

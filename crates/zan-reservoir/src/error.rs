@@ -85,9 +85,9 @@ impl Error {
                 }
                 diagnostic
             }
-            Error::Offline { url, .. } => diagnostic
-                .detail(format!("zan has no saved answer for {url}"))
-                .hint("Run the same command once without --offline"),
+            Error::Offline { .. } => {
+                diagnostic.hint("Run the same command once without --offline")
+            }
             Error::BadData { .. } => diagnostic.hint(
                 "Run the command again later. If the error stays, report it to the Reservoir maintainers",
             ),
@@ -110,9 +110,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Http { package, .. } => write!(f, "{package}: Reservoir lookup failed"),
-            Error::Offline { package, .. } => write!(
+            Error::Offline { package, url } => write!(
                 f,
-                "{package}: offline mode is on and zan has no saved Reservoir answer"
+                "{package}: offline mode is on, and zan has no saved Reservoir answer of {url}"
             ),
             Error::Api { package, error } => {
                 write!(f, "{package}: Reservoir lookup failed: {error}")
@@ -157,7 +157,7 @@ mod tests {
         let d = e.to_diagnostic();
         assert_eq!(
             d.message(),
-            "o/p: offline mode is on and zan has no saved Reservoir answer"
+            "o/p: offline mode is on, and zan has no saved Reservoir answer of https://r/api/v1/packages/o/p"
         );
         assert_eq!(d.hints(), ["Run the same command once without --offline"]);
 

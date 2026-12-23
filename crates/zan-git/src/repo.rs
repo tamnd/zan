@@ -14,9 +14,10 @@ use zan_fs::{LinkMode, LockFile, LockOptions};
 use zan_store::Store;
 
 use crate::config;
-use crate::error::Error;
+use crate::error::{Error, NotInStore};
 use crate::git::{Git, GitVersion};
 use crate::pack::RevPack;
+use crate::refs::{self, SavedRefs};
 use crate::rev::Rev;
 use crate::url::{RemoteUrl, RepoId};
 
@@ -60,6 +61,7 @@ const MISSING_ROUNDS: usize = 4;
 pub struct GitStore {
     git: Git,
     dir: PathBuf,
+    refs: PathBuf,
     tmp: PathBuf,
     pub(crate) lock: LockOptions,
     link: LinkMode,
@@ -71,6 +73,7 @@ impl GitStore {
         Self {
             git,
             dir: store.root().join(BUCKET),
+            refs: store.root().join(zan_store::INDEX).join("refs"),
             tmp: store.tmp().to_path_buf(),
             lock: LockOptions::exclusive(),
             link: LinkMode::Hardlink,
@@ -90,6 +93,11 @@ impl GitStore {
     /// The first mode that a checkout tries for the pack of the revision.
     pub fn link_mode(&self) -> LinkMode {
         self.link
+    }
+
+    /// The file with the last refs of `url`, if zan saves them.
+    pub(crate) fn saved_refs(&self, url: &RemoteUrl) -> Option<SavedRefs> {
+        SavedRefs::new(&self.refs, url)
     }
 
     /// The `tmp/` directory of the store.
@@ -191,6 +199,11 @@ impl Repo<'_> {
     /// The same fetch gets the tags of `from`, with the same filter, as
     /// Lake does. If the tags make the fetch fail, zan fetches `rev` alone
     /// and the store keeps the tags that it had.
+    ///
+    /// # Errors
+    ///
+    /// git fails. In offline mode, a commit that the store does not have is
+    /// [`Error::Offline`].
     pub fn fetch(&self, rev: &Rev, from: &RemoteUrl) -> Result<bool, Error> {
         let _lock = self.lock()?;
         self.prepare()?;
@@ -270,7 +283,10 @@ impl Repo<'_> {
             .arg("--git-dir")
             .arg(&self.path)
             .args(["ls-tree", "-z", "--full-tree", rev.as_str(), "--", path]);
-        Ok(git.run(ls, "ls-tree", Some(from))?.stdout)
+        let output = git
+            .run(ls, "ls-tree", Some(from))
+            .map_err(|e| e.or_offline(git, rev, from))?;
+        Ok(output.stdout)
     }
 
     /// The commit of the object `oid` in the remote `from`, as `git fetch
@@ -310,48 +326,52 @@ impl Repo<'_> {
         Ok(Rev::parse(text.trim()).ok())
     }
 
-    /// The refs of the remote `from`, as `git ls-remote --symref` gives
-    /// them. This asks the remote each time and changes nothing in the
-    /// store, but it makes the repository if it is missing, because git
-    /// runs in it.
+    /// `HEAD`, the branches and the tags of the remote `from`. This asks
+    /// the remote each time. It makes the repository if it is missing,
+    /// because git runs in it. For the other refs, such as the pull
+    /// requests of GitHub, use [`Repo::ls_remote_all`].
+    ///
+    /// zan saves the answer. In offline mode, this gives the last answer,
+    /// with its time in [`RemoteRefs::saved`].
+    ///
+    /// # Errors
+    ///
+    /// git fails, or offline mode is on and there is no saved answer.
     pub fn ls_remote(&self, from: &RemoteUrl) -> Result<RemoteRefs, Error> {
+        self.ask_refs(from, refs::branches_and_tags)
+    }
+
+    /// Like [`Repo::ls_remote`], with all refs of the remote.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Repo::ls_remote`].
+    pub fn ls_remote_all(&self, from: &RemoteUrl) -> Result<RemoteRefs, Error> {
+        self.ask_refs(from, |git, dir, from| {
+            refs::list(git, dir, from, &["origin"])
+        })
+    }
+
+    fn ask_refs(
+        &self,
+        from: &RemoteUrl,
+        ask: impl FnOnce(&Git, &Path, &RemoteUrl) -> Result<RemoteRefs, Error>,
+    ) -> Result<RemoteRefs, Error> {
+        let saved = self.store.saved_refs(&self.url);
+        if !self.store.git.can_ask(from) {
+            return saved_or_offline(saved.as_ref(), from);
+        }
         {
             let _lock = self.lock()?;
             self.prepare()?;
         }
         // git reads `remote.origin.url` from the command line. In the
         // store repository no other config gives a URL for `origin`.
-        let git = &self.store.git;
-        let mut cmd = git.remote(from);
-        cmd.arg("--git-dir")
-            .arg(&self.path)
-            .args(["ls-remote", "--symref", "origin"]);
-        let output = git.run(cmd, "ls-remote", Some(from))?;
-        Ok(RemoteRefs::parse(&String::from_utf8_lossy(&output.stdout)))
-    }
-
-    /// The branches and tags of the remote `from`, as `git ls-remote
-    /// --heads --tags` gives them, with no `HEAD`. With protocol version
-    /// 2, git asks the server for these refs only. A remote such as
-    /// GitHub has many more refs in `refs/pull`, so the answer is much
-    /// smaller than that of [`Repo::ls_remote`]. With an older protocol,
-    /// the server sends all refs and git keeps these.
-    ///
-    /// # Errors
-    ///
-    /// As for [`Repo::ls_remote`].
-    pub fn ls_remote_branches(&self, from: &RemoteUrl) -> Result<RemoteRefs, Error> {
-        {
-            let _lock = self.lock()?;
-            self.prepare()?;
+        let refs = ask(&self.store.git, &self.path, from)?;
+        if let Some(saved) = saved {
+            saved.write(&refs);
         }
-        let git = &self.store.git;
-        let mut cmd = git.remote(from);
-        cmd.arg("--git-dir")
-            .arg(&self.path)
-            .args(["ls-remote", "--heads", "--tags", "origin"]);
-        let output = git.run(cmd, "ls-remote", Some(from))?;
-        Ok(RemoteRefs::parse(&String::from_utf8_lossy(&output.stdout)))
+        Ok(refs)
     }
 
     /// The tag `tag` as the store has it, for example `v4.36.0`, in the
@@ -554,6 +574,12 @@ impl Repo<'_> {
             if missing.is_empty() {
                 return Ok(());
             }
+            if !git.can_ask(from) {
+                return Err(Error::Offline {
+                    url: from.redacted(),
+                    missing: NotInStore::Files(rev.to_string()),
+                });
+            }
             let file = self
                 .store
                 .tmp
@@ -732,6 +758,16 @@ impl Repo<'_> {
         if self.has(rev) {
             return Ok(false);
         }
+        if !self.store.git.can_ask(from) {
+            // The commit can also be in the history of another one.
+            if self.has_commit(rev)? {
+                return Ok(false);
+            }
+            return Err(Error::Offline {
+                url: from.redacted(),
+                missing: NotInStore::Commit(rev.to_string()),
+            });
+        }
         // git refuses to update a broken ref, so remove it first.
         let ref_file = self.path.join(format!("refs/zan/{rev}"));
         match fs::remove_file(&ref_file) {
@@ -831,13 +867,18 @@ impl Repo<'_> {
             .args(["read-tree", "-u", "--reset", rev.as_str()]);
         if let Some(pack) = pack {
             self.place_pack(&pack, &git_dir)?;
-            git.run(cmd, "read-tree", None)?;
+            // Only an LFS file needs a download. Each other failure means
+            // that the pack is damaged.
+            git.run(cmd, "read-tree", None)
+                .map_err(|e| e.or_lfs_offline(git, rev, from))?;
         } else {
             // The list of commits for the pack needs only the store, so zan
             // gets it while read-tree waits for the network.
             let history = thread::scope(|scope| {
                 let history = scope.spawn(|| self.history(rev));
-                let read = git.run(cmd, "read-tree", Some(from));
+                let read = git
+                    .run(cmd, "read-tree", Some(from))
+                    .map_err(|e| e.or_offline(git, rev, from));
                 let history = history
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -960,6 +1001,9 @@ pub struct RemoteRefs {
     /// The refs, in the order of git. `HEAD` is in the list if the remote
     /// has it.
     pub refs: Vec<RemoteRef>,
+    /// The time of the answer, in seconds since the Unix epoch, if these
+    /// are saved refs. `None` if the remote answered now.
+    pub saved: Option<u64>,
 }
 
 impl RemoteRefs {
@@ -1007,6 +1051,19 @@ impl RemoteRefs {
     }
 }
 
+/// The saved refs, or the error for offline mode.
+pub(crate) fn saved_or_offline(
+    saved: Option<&SavedRefs>,
+    from: &RemoteUrl,
+) -> Result<RemoteRefs, Error> {
+    saved
+        .and_then(SavedRefs::read)
+        .ok_or_else(|| Error::Offline {
+            url: from.redacted(),
+            missing: NotInStore::Refs,
+        })
+}
+
 /// Reads the file `path` at the commit `rev` in the repository `git_dir`,
 /// which has the commit. git fetches the trees and the file from `from`
 /// if the repository does not have them. Gives `None` if the commit has
@@ -1027,7 +1084,10 @@ pub(crate) fn read_blob(
         .arg("--git-dir")
         .arg(git_dir)
         .args(["ls-tree", "-z", "--full-tree", rev.as_str(), "--", path]);
-    let listed = git.run(ls, "ls-tree", Some(from))?.stdout;
+    let listed = git
+        .run(ls, "ls-tree", Some(from))
+        .map_err(|e| e.or_offline(git, rev, from))?
+        .stdout;
     let Some(entry) = TreeEntry::find(&listed, path) else {
         return Ok(None);
     };
@@ -1042,7 +1102,10 @@ pub(crate) fn read_blob(
     cat.arg("--git-dir")
         .arg(git_dir)
         .args(["cat-file", "blob", entry.id]);
-    Ok(Some(git.run(cat, "cat-file", Some(from))?.stdout))
+    let output = git
+        .run(cat, "cat-file", Some(from))
+        .map_err(|e| e.or_offline(git, rev, from))?;
+    Ok(Some(output.stdout))
 }
 
 /// Refuses a path that is empty, absolute, has an empty part, `..` or a

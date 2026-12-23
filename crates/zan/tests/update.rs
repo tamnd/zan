@@ -234,6 +234,34 @@ fn update_writes_the_manifest_and_the_checkout() {
     assert!(kept[0].join("mine.txt").is_file());
 }
 
+/// zan asks a remote for its branches and tags. For another ref, such as a
+/// pull request, it asks for all refs.
+#[test]
+fn a_require_of_a_pull_request_works() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (dep, url) = home.package("dep", V38);
+    fs::write(dep.join("Dep.lean"), "def x := 1\n").unwrap();
+    let pull = home.commit(&dep, "pull request");
+    home.git(&dep, &["update-ref", "refs/pull/7/head", &pull]);
+    home.git(&dep, &["reset", "-q", "--hard", "HEAD~1"]);
+    let ws = home.workspace(V38, &url);
+    let lakefile = fs::read_to_string(ws.join("lakefile.toml")).unwrap();
+    for args in [&["update"][..], &["update", "--lake-compat"]] {
+        for rev in ["refs/pull/7/head", "pull/7/head"] {
+            let text = lakefile.replace("\"main\"", &format!("\"{rev}\""));
+            fs::write(ws.join("lakefile.toml"), text).unwrap();
+            let _ = fs::remove_file(ws.join("lake-manifest.json"));
+            ok(&home.zan(&ws, args));
+            let entry = &manifest(&ws)["packages"][0];
+            assert_eq!(entry["rev"], pull.as_str());
+            assert_eq!(entry["inputRev"], rev);
+        }
+    }
+}
+
 #[test]
 fn a_newer_toolchain_of_a_dependency_writes_both_files() {
     if !git_works() {

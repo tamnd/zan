@@ -37,7 +37,7 @@ use zan_version::lake::ToolchainVer;
 use crate::Output;
 use crate::graph::{Graph, short_toolchain};
 use crate::screen::{Fit, clean};
-use crate::update::{remote, with_session};
+use crate::update::{git_error, remote, source_diagnostic, with_session};
 use source::PeekSource;
 
 /// The most remotes that zan asks at the same time.
@@ -56,7 +56,7 @@ fn outdated(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
         )
         .hint("Run `zan outdated` without `--offline`"));
     }
-    with_session(global, |session| {
+    with_session(global, out, |session| {
         let graph = Graph::read(session.found)?;
         let active = session.active()?;
         let have = ToolchainVer::parse(&active.name.to_string());
@@ -231,17 +231,18 @@ fn check_all(rows: &[Row], ask: &Ask<'_>, url_of: impl Fn(&Row) -> String + Sync
 
 /// Ask the remote of one Git package.
 fn check(row: &Row, git: &GitRow, url: &str, ask: &Ask<'_>) -> Checked {
-    let failed = |e: &dyn std::fmt::Display, code: Code| Checked {
-        error: Some(Diagnostic::new(code, format!("{}: {e}", row.shown))),
+    let prefix = format!("{}: ", row.shown);
+    let failed = |e: &zan_git::Error| Checked {
+        error: Some(source_diagnostic(&prefix, &git_error(e))),
         ..Checked::default()
     };
     let remote = match remote(ask.ws, url, ask.user_urls) {
         Ok(remote) => remote,
-        Err(e) => return failed(&e, e.code()),
+        Err(e) => return failed(&e),
     };
     let peek = match ask.repos.peek(&remote) {
         Ok(peek) => peek,
-        Err(e) => return failed(&e, e.code()),
+        Err(e) => return failed(&e),
     };
     let mut source = PeekSource::new(peek, ask.reservoir, ask.have);
     let mut checked = Checked::default();
@@ -263,7 +264,7 @@ fn ask_remote(
     source: &mut PeekSource<'_, '_>,
     checked: &mut Checked,
 ) -> Result<(), Diagnostic> {
-    let named = |e: SourceError| Diagnostic::new(e.code, format!("{}: {}", row.shown, e.message));
+    let named = |e: SourceError| source_diagnostic(&format!("{}: ", row.shown), &e);
     let name = row.entry.name.to_string_unescaped();
     let refs = source.refs(url).map_err(named)?;
     checked.tags = tag_names(&refs);
