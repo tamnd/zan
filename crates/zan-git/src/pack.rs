@@ -415,6 +415,163 @@ fn is_tree_name(name: &str) -> bool {
     name.len() == 40 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// What [`verify_packs`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifiedPacks {
+    /// The number of packs that zan read to the end.
+    pub packs: u64,
+    /// The packs whose bytes do not match the checksum at their end.
+    pub damaged: Vec<DamagedPack>,
+    /// The packs that zan could not read, for example because the disk
+    /// gave an I/O error.
+    pub unreadable: Vec<UnreadablePack>,
+}
+
+/// A pack whose bytes changed after git wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedPack {
+    /// The revision of the pack.
+    pub rev: String,
+    /// The `.pack` file. The `.idx` and `.tags` files of the same name
+    /// are next to it.
+    pub path: PathBuf,
+    /// Whether a package also has the file as a hard link. That package
+    /// has the same damaged bytes. Only Unix gives a link count.
+    pub linked: bool,
+    /// The device and the inode of the file on Unix, so that a caller can
+    /// find the packages that link it.
+    pub file_id: Option<(u64, u64)>,
+}
+
+/// A pack that zan could not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadablePack {
+    /// The `.pack` file.
+    pub path: PathBuf,
+    /// What went wrong.
+    pub error: String,
+}
+
+/// Reads each pack in `git-v1/*/zan-packs/` of `store` and compares the
+/// hash of its bytes with the checksum at its end. This changes nothing
+/// and takes no lock: zan writes a pack in `tmp/` and renames it into
+/// place, and a pack that `zan gc` removed during the check is skipped.
+///
+/// The check finds bytes that changed after git wrote the pack, for
+/// example by a fault of the disk. It does not find a pack that git wrote
+/// wrong, because the checksum is then the hash of the wrong bytes. `git
+/// index-pack --verify` finds that too, but it needs 1.4 s for the pack of
+/// Mathlib, and this check needs about 0.1 s.
+pub fn verify_packs(store: &Store) -> Result<VerifiedPacks, Error> {
+    let mut found = VerifiedPacks::default();
+    let bucket = store.root().join(BUCKET);
+    let repos = match fs::read_dir(&bucket) {
+        Ok(iter) => iter,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(Error::io("read directory", &bucket)(e)),
+    };
+    let mut repos: Vec<PathBuf> = repos
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|e| e.path())
+        .collect();
+    repos.sort();
+    for repo in repos {
+        verify_packs_in(&repo.join(PACKS), &mut found)?;
+    }
+    Ok(found)
+}
+
+/// Checks the packs in `dir`. See [`verify_packs`].
+fn verify_packs_in(dir: &Path, found: &mut VerifiedPacks) -> Result<(), Error> {
+    let iter = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read directory", dir)(e)),
+    };
+    let mut revs: Vec<String> = iter
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rev = name.strip_suffix(".pack")?;
+            let hex = rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            (hex && matches!(rev.len(), 40 | 64)).then(|| rev.to_owned())
+        })
+        .collect();
+    revs.sort();
+    for rev in revs {
+        let path = dir.join(format!("{rev}.pack"));
+        match pack_is_sound(&path, rev.len() == 64) {
+            Ok(true) => found.packs += 1,
+            Ok(false) => {
+                found.packs += 1;
+                let meta = fs::symlink_metadata(&path).ok();
+                found.damaged.push(DamagedPack {
+                    rev,
+                    linked: meta.as_ref().is_some_and(|m| links(m) > 1),
+                    file_id: meta.as_ref().and_then(file_id),
+                    path,
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => found.unreadable.push(UnreadablePack {
+                path,
+                error: e.to_string(),
+            }),
+        }
+    }
+    Ok(())
+}
+
+/// The device and the inode of a file. Other systems than Unix give
+/// `None`.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps, reason = "other systems give None")]
+fn file_id(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Whether the hash of the bytes of `pack` before its checksum is that
+/// checksum. A pack of a SHA-256 repository uses SHA-256, else SHA-1.
+fn pack_is_sound(pack: &Path, sha256: bool) -> io::Result<bool> {
+    if sha256 {
+        pack_sum_matches::<sha2::Sha256>(pack)
+    } else {
+        pack_sum_matches::<sha1::Sha1>(pack)
+    }
+}
+
+fn pack_sum_matches<D: sha2::Digest>(pack: &Path) -> io::Result<bool> {
+    let hash_len = <D as sha2::Digest>::output_size();
+    let mut file = File::open(pack)?;
+    let len = file.metadata()?.len();
+    let Some(body) = len.checked_sub(hash_len as u64) else {
+        return Ok(false);
+    };
+    let mut hasher = D::new();
+    let mut buf = vec![0; 1 << 20];
+    let mut left = body;
+    while left > 0 {
+        let want = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+        file.read_exact(&mut buf[..want])?;
+        hasher.update(&buf[..want]);
+        left -= want as u64;
+    }
+    let mut sum = vec![0; hash_len];
+    file.read_exact(&mut sum)?;
+    Ok(hasher.finalize()[..] == sum[..])
+}
+
 /// The number of hard links. Other systems than Unix give 1.
 #[cfg(unix)]
 fn links(meta: &fs::Metadata) -> u64 {

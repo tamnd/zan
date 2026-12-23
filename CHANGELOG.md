@@ -14,11 +14,12 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - `--mirror` and `ZAN_MIRROR` make zan ask a mirror in place of an upstream server, for example `toolchains=https://mirror.example/lean`. The name is `toolchains`, `reservoir`, `mathlib-cache` or the start of an upstream URL such as `https://github.com` or `ssh://github.com`, also for Git remotes, and `;` separates two mirrors. zan never falls back to the upstream server, sends no upstream credentials to a mirror, and checks each SHA-256 as before. Lake does not know the mirrors, so a `lake` that you run still asks the upstream servers.
 - `zan outdated` works with `--offline`. It uses the saved branches and tags, says how old they are, and reads the commits that are in the store. A `?` marks what zan does not know, and a warning (Z0101) names the packages.
+- `zan doctor --deep` also hashes each pack of a package revision in the store and compares it with the checksum at the end of the pack. This finds bytes that changed on the disk, not a pack that git wrote wrong. For a damaged pack, the fix names the files to delete and each package that has the same file as a hard link.
 
 ### Changed
 
 - `zan update` asks the remotes for refs while the resolver runs, and takes the URL of a Reservoir package from the old manifest. So the refs of Mathlib come while zan asks Reservoir.
-- On Linux and macOS, zan keeps the files of each package revision in a tree in the store, and a checkout copies them from there, not with `git read-tree`. The copies are not hard links, so an edit in one project does not change the store. Each tree takes disk space, about 141 MiB for a Mathlib release. zan does not sync the trees to the disk: each checkout hashes the files that it copies, and makes a tree that a power loss damaged again from its pack. `zan gc` removes a tree with the pack of its revision. `zan doctor --deep` hashes the files of each tree and names each damaged tree directory to delete.
+- On Linux and macOS, a checkout copies the files of a package revision from a tree in the store, not with `git read-tree`. The copies are not hard links, so an edit in one project does not change the store. A tree takes about 141 MiB for a Mathlib release, and zan does not sync it to the disk: each checkout hashes the files that it copies, and makes a damaged tree again from its pack. `zan gc` removes a tree with the pack of its revision, and `zan doctor --deep` names each damaged tree directory to delete.
 
 ## 0.0.9 - 2026-12-23
 

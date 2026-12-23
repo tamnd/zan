@@ -302,6 +302,9 @@ pub(super) fn store(d: &mut Doctor<'_>) {
     if d.args.deep {
         package_trees(store, &mut detail, &mut checks);
     }
+    if d.args.deep {
+        package_packs(d, store, &mut detail, &mut checks);
+    }
     match super::system::free_bytes(&root) {
         Some(free) if free < LOW_DISK => checks.push(
             Check::warn(
@@ -372,6 +375,159 @@ fn package_trees(store: &zan_store::Store, detail: &mut String, checks: &mut Vec
             format!("could not check the package trees: {e}"),
         )),
     }
+}
+
+/// Hashes each pack of a package revision in the store (`--deep` only)
+/// and compares it with the checksum at its end. This finds bytes that
+/// changed on the disk, not a pack that git wrote wrong. As each check of
+/// `zan doctor`, it changes nothing and names the files to delete.
+fn package_packs(
+    d: &Doctor<'_>,
+    store: &zan_store::Store,
+    detail: &mut String,
+    checks: &mut Vec<Check>,
+) {
+    let found = match zan_git::verify_packs(store) {
+        Ok(found) => found,
+        Err(e) => {
+            checks.push(Check::warn(
+                "store",
+                "packs",
+                format!("could not check the package packs: {e}"),
+            ));
+            return;
+        }
+    };
+    if found.damaged.is_empty() && found.packs > 0 {
+        let _ = write!(
+            detail,
+            ", {} checked, all valid",
+            format::count(found.packs, "package pack", "package packs")
+        );
+    }
+    if !found.damaged.is_empty() {
+        checks.push(damaged_packs(d, &found));
+    }
+    if !found.unreadable.is_empty() {
+        let list: Vec<String> = found
+            .unreadable
+            .iter()
+            .map(|u| format!("{} ({})", d.show(&u.path), u.error))
+            .collect();
+        checks.push(
+            Check::warn(
+                "store",
+                "packs",
+                format!(
+                    "could not read {}: {}",
+                    format::count(
+                        u64::try_from(list.len()).unwrap_or(u64::MAX),
+                        "package pack",
+                        "package packs"
+                    ),
+                    list.join(", ")
+                ),
+            )
+            .fix("check the disk of the store; if a pack stays unreadable, delete it with its .idx and .tags files, then run `zan sync`"),
+        );
+    }
+}
+
+/// The fail for the packs whose bytes changed, with each file to delete
+/// and each package that has a damaged pack as a hard link.
+fn damaged_packs(d: &Doctor<'_>, found: &zan_git::VerifiedPacks) -> Check {
+    let damaged = &found.damaged;
+    let revs: Vec<&str> = damaged.iter().map(|p| p.rev.as_str()).collect();
+    let mut text = format!(
+        "{} of {} package packs have changed bytes: {}",
+        damaged.len(),
+        found.packs,
+        revs.join(", ")
+    );
+    let files: Vec<String> = damaged.iter().map(|p| d.show(&p.path)).collect();
+    let mut fix = format!(
+        "delete {} with the .idx and .tags files of the same name",
+        files.join(", ")
+    );
+    let linked: Vec<&zan_git::DamagedPack> = damaged.iter().filter(|p| p.linked).collect();
+    if !linked.is_empty() {
+        let packages = linking_packages(d, &linked);
+        if packages.is_empty() {
+            let revs: Vec<&str> = linked.iter().map(|p| p.rev.as_str()).collect();
+            let _ = write!(
+                text,
+                "; packages that zan has no record of have the pack of {} as a hard link",
+                revs.join(", ")
+            );
+            fix.push_str(", remove each package at these revisions from `.lake/packages` (save your own changes in each package first)");
+        } else {
+            let dirs: Vec<String> = packages.iter().map(|p| d.show(p)).collect();
+            let _ = write!(
+                text,
+                "; these packages have a damaged pack as a hard link: {}",
+                dirs.join(", ")
+            );
+            let _ = write!(
+                fix,
+                ", remove {} (save your own changes in each package first)",
+                dirs.join(", ")
+            );
+        }
+    }
+    fix.push_str(", then run `zan sync` in each project");
+    Check::fail("store", "packs", text).fix(fix)
+}
+
+/// The package directories in the projects of the record whose pack is
+/// one of the files of `linked`. A package has its packs in
+/// `.git/objects/pack/`.
+fn linking_packages(d: &Doctor<'_>, linked: &[&zan_git::DamagedPack]) -> Vec<PathBuf> {
+    let ids: HashSet<(u64, u64)> = linked.iter().filter_map(|p| p.file_id).collect();
+    let Some(home) = d.cx.as_ref().and_then(|cx| cx.home.as_ref()) else {
+        return Vec::new();
+    };
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let projects =
+        projects::load(home, GcRequest::days(KEEP_DAYS), SystemTime::now()).unwrap_or_default();
+    let mut found = Vec::new();
+    for project in projects {
+        let Ok(packages) = fs::read_dir(project.path.join(".lake").join("packages")) else {
+            continue;
+        };
+        for package in packages.flatten() {
+            let dir = package.path().join(".git").join("objects").join("pack");
+            let Ok(packs) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let linked = packs.flatten().any(|pack| {
+                fs::symlink_metadata(pack.path())
+                    .ok()
+                    .and_then(|m| file_id(&m))
+                    .is_some_and(|id| ids.contains(&id))
+            });
+            if linked {
+                found.push(package.path());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The device and the inode of a file. Other systems than Unix give no
+/// link count, so no pack is linked there.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps, reason = "other systems give None")]
+fn file_id(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 /// How to get a newer zan. Only an install with a receipt can update
