@@ -35,6 +35,7 @@
 
 mod download;
 mod error;
+mod pack;
 mod parallel;
 mod stamp;
 mod state;
@@ -51,7 +52,7 @@ pub mod roots;
 pub mod tree;
 pub mod verify;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -936,15 +937,21 @@ impl Work<'_> {
         summary: &mut Summary,
     ) -> Result<bool, Error> {
         let build = plan.dir.build(shared.store, lock).map_err(Error::Store)?;
-        let job = Job::new(
-            self.project,
-            self.options,
-            self.cx,
-            self.report,
-            build.path(),
-            None,
-        );
+        let job = Job {
+            hashes: Some(Mutex::default()),
+            ..Job::new(
+                self.project,
+                self.options,
+                self.cx,
+                self.report,
+                build.path(),
+                None,
+            )
+        };
         let ran = job.run(cached, to_download, self.threads);
+        let hashes = job.hashes.map_or_else(HashMap::new, |hashes| {
+            hashes.into_inner().unwrap_or_else(PoisonError::into_inner)
+        });
         let mut counts = job.counts;
         counts.error(ran)?;
         let missing = *counts.missing.get_mut();
@@ -963,6 +970,7 @@ impl Work<'_> {
             return Ok(false);
         }
         summary.unpacked += *counts.unpacked.get_mut();
+        tree::write_pack(build.path(), plan.dir.name(), hashes, self.threads)?;
         build.seal().map_err(Error::Store)?;
         build.publish(plan.marker()).map_err(Error::Store)?;
         Ok(true)
@@ -997,6 +1005,9 @@ struct Job<'a> {
     journal: Option<Journal>,
     /// The modules that failed the check, to download again.
     retry: Mutex<Vec<Item>>,
+    /// The `.hash` files that zan read after the check of each module,
+    /// for the pack of a new tree. `None` when zan builds no tree.
+    hashes: Option<Mutex<HashMap<PathBuf, Vec<u8>>>>,
 }
 
 impl<'a> Job<'a> {
@@ -1019,6 +1030,7 @@ impl<'a> Job<'a> {
             locations: OnceLock::new(),
             journal,
             retry: Mutex::new(Vec::new()),
+            hashes: None,
         }
     }
 
@@ -1200,6 +1212,21 @@ impl<'a> Job<'a> {
         ran?;
         let files = batch.len() - failed.len();
         self.counts.unpacked.fetch_add(files, Ordering::Relaxed);
+        if let Some(hashes) = &self.hashes {
+            // Read them now, while they are in memory.
+            let mut read = HashMap::new();
+            for (index, item) in batch.iter().enumerate() {
+                if let Some(package) = &item.package
+                    && !failed.iter().any(|failed| failed.index == index)
+                {
+                    tree::read_hashes(self.root, package, &item.module, &mut read);
+                }
+            }
+            hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(read);
+        }
         (self.report)(Event::Unpacked { files });
         let mut retry = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
         for failed in failed {

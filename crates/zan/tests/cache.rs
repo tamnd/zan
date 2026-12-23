@@ -946,6 +946,56 @@ fn gc_removes_the_build_trees_that_no_project_links() {
     assert!(!free.marker_path().exists());
 }
 
+// gc and `cache size` count the pack of the `.hash` files at the root of
+// a build tree.
+#[test]
+fn gc_and_size_count_the_hash_pack_of_a_build_tree() {
+    const PACK_BYTES: u64 = 1 << 20;
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    mathlib_tree(&store, FREE_TREE, 90);
+    let project = home.root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    record(&home, &project, KEPT, 0);
+    let size = || {
+        let out = home.run(&["--json", "cache", "size"]);
+        let event = events_of(&out).remove(0);
+        let bucket = event["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["name"] == zan_store::MATHLIB_TREES)
+            .unwrap()
+            .clone();
+        (
+            bucket["bytes"].as_u64().unwrap(),
+            bucket["files"].as_u64().unwrap(),
+        )
+    };
+    let gc = || {
+        let out = home.run(&["--json", "gc", "--dry-run"]);
+        let plan = events_of(&out).pop().unwrap();
+        assert_eq!(plan["trees"], 1, "{plan}");
+        plan["tree_bytes"].as_u64().unwrap()
+    };
+    let (bytes, files) = size();
+    let gc_bytes = gc();
+
+    let pack = store
+        .shared_dir(zan_store::MATHLIB_TREES, FREE_TREE)
+        .path()
+        .join(zan_cache_mathlib::tree::HASH_PACK);
+    fs::write(&pack, vec![7; usize::try_from(PACK_BYTES).unwrap()]).unwrap();
+    let (with_pack, with_files) = size();
+    assert_eq!(with_files, files + 1);
+    assert!(with_pack >= bytes + PACK_BYTES, "{bytes} {with_pack}");
+    let gc_with_pack = gc();
+    assert!(
+        gc_with_pack >= gc_bytes + PACK_BYTES,
+        "{gc_bytes} {gc_with_pack}"
+    );
+}
+
 // verify passes a good tree. When a file of a tree changed, it removes the
 // marker of the tree, names the file, and fails with Z0106.
 #[test]

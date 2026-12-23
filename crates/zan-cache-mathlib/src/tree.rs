@@ -35,17 +35,19 @@
 //! that a project names. A project has a lock, [`LOCK`], for its record
 //! and its links (see [`ProjectLock`]).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use zan_imports::Name;
 use zan_store::{SharedDir, Store};
 
 use crate::error::Error;
 use crate::hash::{Hashes, module_path};
+use crate::pack::{self, Pack};
 use crate::parallel;
 use crate::project::{LIB_DIR, Project};
 use crate::unchecked::{self, EXTENSIONS};
@@ -60,6 +62,10 @@ pub const RECORD: &str = ".lake/zan/mathlib-tree-v1";
 /// The lock file of [`RECORD`] and of the linked files of a project,
 /// relative to the project.
 pub const LOCK: &str = ".lake/zan/tree.lock";
+
+/// The file at the root of a tree that has all its `.hash` files. A tree
+/// from an older zan does not have it.
+pub const HASH_PACK: &str = pack::PACK;
 
 /// The version of the layout of a tree, in its marker.
 const FORMAT: u64 = 1;
@@ -351,7 +357,9 @@ pub(crate) fn link(
     let cx = LinkCx {
         root,
         tree,
+        id: plan.dir.name(),
         files: &listing.files,
+        pack: OnceLock::new(),
         hard_link: zan_fs::hard_link,
         read_trace: trace_dep_hash,
     };
@@ -375,7 +383,13 @@ pub(crate) fn link(
 struct LinkCx<'a> {
     root: &'a Path,
     tree: &'a Path,
+    /// The id of the tree.
+    id: &'a str,
     files: &'a HashSet<PathBuf>,
+    /// The pack of the `.hash` files of the tree, read when the first
+    /// module needs it. `None` inside when the tree has no pack or it is
+    /// damaged.
+    pack: OnceLock<Option<Pack>>,
     /// Makes a hard link. A test gives one that fails.
     hard_link: fn(&Path, &Path) -> io::Result<()>,
     /// Reads the dependency hash of a trace. A test gives one that keeps
@@ -404,13 +418,20 @@ impl LinkCx<'_> {
         for (file, is_hash) in &files {
             let (from, to) = (self.tree.join(file), self.root.join(file));
             if *is_hash {
-                copy_hash(&from, &to)?;
+                copy_hash(&from, &to, self.pack().and_then(|pack| pack.get(file)))?;
             } else {
                 link_file(&from, &to, self.hard_link)?;
             }
         }
         copy_private(&self.tree.join(&trace), &self.root.join(&trace), false)?;
         Ok(true)
+    }
+
+    /// The pack of the tree, if it has one that is not damaged.
+    fn pack(&self) -> Option<&Pack> {
+        self.pack
+            .get_or_init(|| Pack::read(self.tree, self.id))
+            .as_ref()
     }
 
     /// The build files of the module in the tree, except the trace, each
@@ -550,13 +571,20 @@ fn copy_private(from: &Path, to: &Path, keep_time: bool) -> Result<(), Error> {
     Ok(())
 }
 
-/// Copy the `.hash` file `from` to the new file `to`, with mode 0644. A
-/// `.hash` file has about 20 bytes, so zan reads it once and writes it
+/// Copy the `.hash` file `from` to the new file `to`, with mode 0644.
+/// `bytes` are the bytes of `from` from the pack of the tree; with `None`,
+/// zan reads `from`. A `.hash` file has about 20 bytes, so zan writes it
 /// with no temporary name: [`link`] removed the old file first, and the
 /// trace comes last, so a half written file is in a module with no trace,
 /// which the next `get` links again.
-fn copy_hash(from: &Path, to: &Path) -> Result<(), Error> {
-    let bytes = fs::read(from).map_err(|e| Error::io("read", from, e))?;
+fn copy_hash(from: &Path, to: &Path, bytes: Option<&[u8]>) -> Result<(), Error> {
+    let read;
+    let bytes = if let Some(bytes) = bytes {
+        bytes
+    } else {
+        read = fs::read(from).map_err(|e| Error::io("read", from, e))?;
+        &read[..]
+    };
     let create = || {
         let mut options = fs::File::options();
         options.write(true).create_new(true);
@@ -571,7 +599,7 @@ fn copy_hash(from: &Path, to: &Path) -> Result<(), Error> {
         }
         result => result,
     };
-    file.and_then(|mut file| io::Write::write_all(&mut file, &bytes))
+    file.and_then(|mut file| io::Write::write_all(&mut file, bytes))
         .map_err(|e| Error::io("write", to, e))
 }
 
@@ -590,6 +618,123 @@ fn set_writable(path: &Path) -> io::Result<()> {
     )]
     permissions.set_readonly(false);
     fs::set_permissions(path, permissions)
+}
+
+/// The paths of the `.hash` files in `listing`, in order.
+fn hash_files(listing: &Listing) -> Vec<&PathBuf> {
+    let mut files: Vec<&PathBuf> = listing
+        .files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "hash"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Read the `.hash` files of `module` in the package directory `package`
+/// of the new tree at `root`, while they are in memory after the unpack.
+/// The keys are relative to `root`. A file that zan cannot read is not in
+/// `into`, and [`write_pack`] reads it again.
+pub(crate) fn read_hashes(
+    root: &Path,
+    package: &Path,
+    module: &str,
+    into: &mut HashMap<PathBuf, Vec<u8>>,
+) {
+    let name = Name::parse(module);
+    for ext in EXTENSIONS {
+        for build in [LIB_DIR, IR_DIR] {
+            let mut file = package
+                .join(build)
+                .join(module_path(&name, ext))
+                .into_os_string();
+            file.push(".hash");
+            let file = PathBuf::from(file);
+            if let Ok(bytes) = fs::read(root.join(&file)) {
+                into.insert(file, bytes);
+            }
+        }
+    }
+}
+
+/// Write [`HASH_PACK`] into the new tree `id` at `root`, with each `.hash`
+/// file of the tree. `read` has the bytes of files that the unpack read
+/// before, from [`read_hashes`]. `jobs` threads read the other files. A
+/// tree with a path that the pack cannot hold gets no pack, and its links
+/// read the single files.
+///
+/// On a runner with 4 cores, a read of all 61,136 `.hash` files of
+/// Mathlib after the unpack takes up to 8 s on ext4, because the unpack
+/// pushes many of them out of memory.
+pub(crate) fn write_pack(
+    root: &Path,
+    id: &str,
+    mut read: HashMap<PathBuf, Vec<u8>>,
+    jobs: usize,
+) -> Result<(), Error> {
+    // Drop the listing and `read` before the pack takes memory too.
+    let mut files: Vec<(PathBuf, Option<Vec<u8>>)> = {
+        let listing = list(root).map_err(|e| Error::io("read", root, e))?;
+        hash_files(&listing)
+            .into_iter()
+            .map(|file| match read.remove_entry(file) {
+                Some((file, bytes)) => (file, Some(bytes)),
+                None => (file.clone(), None),
+            })
+            .collect()
+    };
+    drop(read);
+    let missing: Vec<usize> = (0..files.len()).filter(|&i| files[i].1.is_none()).collect();
+    let loaded = parallel::map(&missing, LINK_THREADS.min(jobs.max(1)), |&i| {
+        let path = root.join(&files[i].0);
+        fs::read(&path).map_err(|e| Error::io("read", &path, e))
+    });
+    for (i, bytes) in missing.into_iter().zip(loaded) {
+        files[i].1 = Some(bytes?);
+    }
+    let files: Vec<(PathBuf, Vec<u8>)> = files
+        .into_iter()
+        .map(|(file, bytes)| (file, bytes.unwrap_or_default()))
+        .collect();
+    let Some(bytes) = pack::encode(id, &files) else {
+        return Ok(());
+    };
+    drop(files);
+    let path = root.join(HASH_PACK);
+    fs::write(&path, bytes).map_err(|e| Error::io("write", &path, e))
+}
+
+/// Compare the [`HASH_PACK`] of the tree `id` at `root` with the `.hash`
+/// files of the tree. The result is what is wrong, or `None` when the
+/// pack has each `.hash` file of the tree with its bytes and no other
+/// file, or when the tree has no pack.
+fn check_pack(root: &Path, id: &str, jobs: usize) -> io::Result<Option<String>> {
+    let bytes = match fs::read(root.join(HASH_PACK)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(pack) = Pack::parse(bytes, id) else {
+        return Ok(Some("is damaged or is the pack of another tree".to_owned()));
+    };
+    let listing = list(root)?;
+    let files = hash_files(&listing);
+    let wrong = parallel::map(&files, jobs, |file| -> io::Result<Option<String>> {
+        let Some(bytes) = pack.get(file) else {
+            return Ok(Some(format!("has no entry for {}", slashes(file))));
+        };
+        Ok((fs::read(root.join(file))? != bytes)
+            .then(|| format!("does not match {}", slashes(file))))
+    });
+    for wrong in wrong {
+        if let Some(why) = wrong? {
+            return Ok(Some(why));
+        }
+    }
+    if pack.len() != files.len() {
+        return Ok(Some("has a file that is not in the tree".to_owned()));
+    }
+    Ok(None)
 }
 
 /// Write [`RECORD`] with the id of the tree.
@@ -720,6 +865,9 @@ pub struct PackageReport {
 
 /// Hash the build files of each package of the tree at `path` and compare
 /// them with the traces. The packages come from the marker text `marker`.
+/// The last part of `path` is the id of the tree. A [`HASH_PACK`] that
+/// does not match the `.hash` files of the tree is one more report, with
+/// an empty package path and [`verify::BadKind::Pack`].
 ///
 /// # Errors
 ///
@@ -739,6 +887,24 @@ pub fn verify_tree(path: &Path, marker: &[u8], jobs: usize) -> io::Result<Vec<Pa
         let package = PathBuf::from(package);
         let report = verify::check_tree(&path.join(&package), jobs)?;
         reports.push(PackageReport { package, report });
+    }
+    let id = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("");
+    if let Some(why) = check_pack(path, id, jobs)? {
+        let bad = verify::Bad {
+            module: String::new(),
+            path: PathBuf::from(HASH_PACK),
+            kind: verify::BadKind::Pack(why),
+        };
+        reports.push(PackageReport {
+            package: PathBuf::new(),
+            report: verify::Report {
+                bad: vec![bad],
+                ..verify::Report::default()
+            },
+        });
     }
     Ok(reports)
 }
@@ -985,7 +1151,9 @@ mod tests {
         let cx = LinkCx {
             root: &root,
             tree: &tree,
+            id: "tree",
             files: &files,
+            pack: OnceLock::new(),
             hard_link: refuse,
             read_trace: trace_dep_hash,
         };
@@ -1024,7 +1192,9 @@ mod tests {
         let cx = LinkCx {
             root: &root,
             tree: &tree,
+            id: "tree",
             files: &files,
+            pack: OnceLock::new(),
             hard_link: zan_fs::hard_link,
             read_trace: read_and_keep,
         };
@@ -1035,5 +1205,157 @@ mod tests {
         assert!(!cx.module(&name, package).unwrap());
         let read = READ.take();
         assert_eq!(read, vec![root.join(&trace), tree.join(&trace)]);
+    }
+
+    /// A tree at `tree` with one module that has a trace, an `.olean` file
+    /// and its `.hash` file with `hash`. The result is the paths of the
+    /// three files, relative to the tree.
+    fn one_module(tree: &Path, hash: &str) -> [PathBuf; 3] {
+        let lib = Path::new(".lake/packages/mathlib").join(LIB_DIR);
+        let files = [
+            lib.join("Mathlib/A.trace"),
+            lib.join("Mathlib/A.olean"),
+            lib.join("Mathlib/A.olean.hash"),
+        ];
+        fs::create_dir_all(tree.join(&lib).join("Mathlib")).unwrap();
+        fs::write(tree.join(&files[0]), r#"{"depHash": "0000000000000001"}"#).unwrap();
+        fs::write(tree.join(&files[1]), "olean").unwrap();
+        fs::write(tree.join(&files[2]), hash).unwrap();
+        files
+    }
+
+    // A link copies the `.hash` file from the pack of the tree. With a
+    // damaged pack, the pack of another tree or no pack, it reads the file.
+    #[test]
+    fn a_link_takes_the_hash_files_from_the_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, root) = (dir.path().join("tree"), dir.path().join("project"));
+        let [trace, olean, hash] = one_module(&tree, "file");
+        let package = Path::new(".lake/packages/mathlib");
+        let name = Name::parse("Mathlib.A");
+        let packed = pack::encode("tree", &[(hash.clone(), b"packed".to_vec())]).unwrap();
+        let mut damaged = packed.clone();
+        let last = damaged.len() - 1;
+        damaged[last] ^= 1;
+        let files: HashSet<PathBuf> = [trace.clone(), olean, hash.clone()].into_iter().collect();
+        let link = |id: &str| {
+            let cx = LinkCx {
+                root: &root,
+                tree: &tree,
+                id,
+                files: &files,
+                pack: OnceLock::new(),
+                hard_link: zan_fs::hard_link,
+                read_trace: trace_dep_hash,
+            };
+            zan_fs::clean_file(root.join(&trace));
+            assert!(cx.module(&name, package).unwrap());
+            fs::read(root.join(&hash)).unwrap()
+        };
+        fs::create_dir_all(root.join(package).join(LIB_DIR).join("Mathlib")).unwrap();
+        fs::write(tree.join(HASH_PACK), &packed).unwrap();
+        assert_eq!(link("tree"), b"packed");
+        assert_eq!(link("other"), b"file");
+        fs::write(tree.join(HASH_PACK), &damaged).unwrap();
+        assert_eq!(link("tree"), b"file");
+        zan_fs::clean_file(tree.join(HASH_PACK));
+        assert_eq!(link("tree"), b"file");
+    }
+
+    // The pack that a build writes matches the tree. The check finds a
+    // changed, a new or a missing `.hash` file, and a pack of another tree.
+    #[test]
+    fn the_check_of_the_pack_finds_each_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("0123abcd");
+        let [_, _, hash] = one_module(&tree, "1234");
+        assert_eq!(check_pack(&tree, "0123abcd", 2).unwrap(), None);
+        write_pack(&tree, "0123abcd", HashMap::new(), 2).unwrap();
+        let pack = Pack::read(&tree, "0123abcd").unwrap();
+        assert_eq!(pack.len(), 1);
+        assert_eq!(pack.get(&hash), Some(&b"1234"[..]));
+        assert_eq!(check_pack(&tree, "0123abcd", 2).unwrap(), None);
+        assert_eq!(
+            check_pack(&tree, "0123abce", 2).unwrap().as_deref(),
+            Some("is damaged or is the pack of another tree")
+        );
+
+        fs::write(tree.join(&hash), "1235").unwrap();
+        let why = check_pack(&tree, "0123abcd", 2).unwrap().unwrap();
+        assert!(why.starts_with("does not match "), "{why}");
+        assert!(why.ends_with("Mathlib/A.olean.hash"), "{why}");
+        fs::write(tree.join(&hash), "1234").unwrap();
+
+        let ilean = hash.with_file_name("A.ilean.hash");
+        fs::write(tree.join(&ilean), "5678").unwrap();
+        let why = check_pack(&tree, "0123abcd", 2).unwrap().unwrap();
+        assert!(why.starts_with("has no entry for "), "{why}");
+        zan_fs::clean_file(tree.join(&ilean));
+
+        zan_fs::clean_file(tree.join(&hash));
+        assert_eq!(
+            check_pack(&tree, "0123abcd", 2).unwrap().as_deref(),
+            Some("has a file that is not in the tree")
+        );
+    }
+
+    // The unpack reads the `.hash` files of a module, and the pack takes
+    // these bytes.
+    #[test]
+    fn the_pack_takes_the_files_that_the_unpack_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("0123abcd");
+        let [_, _, hash] = one_module(&tree, "1234");
+        let package = Path::new(".lake/packages/mathlib");
+        let mut read = HashMap::new();
+        read_hashes(&tree, package, "Mathlib.A", &mut read);
+        assert_eq!(read, HashMap::from([(hash.clone(), b"1234".to_vec())]));
+        read_hashes(&tree, package, "Mathlib.B", &mut read);
+        assert_eq!(read.len(), 1);
+
+        // The bytes in `read` win over the file, and zan reads a file that
+        // is not in `read`.
+        read.insert(hash.clone(), b"read".to_vec());
+        write_pack(&tree, "0123abcd", read, 2).unwrap();
+        let pack = Pack::read(&tree, "0123abcd").unwrap();
+        assert_eq!(pack.get(&hash), Some(&b"read"[..]));
+        write_pack(&tree, "0123abcd", HashMap::new(), 2).unwrap();
+        let pack = Pack::read(&tree, "0123abcd").unwrap();
+        assert_eq!(pack.get(&hash), Some(&b"1234"[..]));
+    }
+
+    // A file that is in `read` but not in the tree is not in the pack.
+    #[test]
+    fn the_pack_has_only_the_files_of_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("0123abcd");
+        let [_, _, hash] = one_module(&tree, "1234");
+        let gone = hash.with_file_name("B.olean.hash");
+        let read = HashMap::from([(gone.clone(), b"gone".to_vec())]);
+        write_pack(&tree, "0123abcd", read, 2).unwrap();
+        let pack = Pack::read(&tree, "0123abcd").unwrap();
+        assert_eq!(pack.len(), 1);
+        assert_eq!(pack.get(&gone), None);
+    }
+
+    // `cache verify` reports a pack that does not match as a bad file of
+    // the tree, with an empty package path.
+    #[test]
+    fn verify_reports_a_pack_that_does_not_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("0123abcd");
+        let [_, _, hash] = one_module(&tree, "1234");
+        write_pack(&tree, "0123abcd", HashMap::new(), 2).unwrap();
+        fs::write(tree.join(&hash), "1235").unwrap();
+        let marker = br#"{"packages": []}"#;
+        let reports = verify_tree(&tree, marker, 2).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].package, PathBuf::new());
+        assert_eq!(reports[0].report.bad[0].path, PathBuf::from(HASH_PACK));
+        assert!(matches!(
+            reports[0].report.bad[0].kind,
+            verify::BadKind::Pack(_)
+        ));
+        assert_eq!(describe(&reports), HASH_PACK);
     }
 }

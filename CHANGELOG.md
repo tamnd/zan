@@ -22,6 +22,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - With `--link-mode hardlink`, `zan cache get` reads the trace of a module in the Mathlib build tree only if the project already has a trace for that module. A new project has none, so zan reads one trace for each module, not two.
 - On Windows, `zan cache get` with `--link-mode hardlink` or `clone` now says in one line that zan does not link the Mathlib build files there, and unpacks them as before. Hard links are not safe on Windows: `rmdir /s /q` and other tools cannot delete a project with links to read-only files, and with writable files a write in place changes the store.
 - `zan doctor --network` waits 10 seconds for each host, not 4. On a very busy computer, the work of zan itself could take more than 4 seconds, and doctor then said that the server stopped sending data. The message is now "gave no answer in 10 seconds", and "could not connect" names the cause, for example a failed DNS lookup. The time that a line shows no longer includes the start of the HTTP client of zan.
+- With `--link-mode hardlink` on Linux, which is off by default, a Mathlib build tree now keeps its 61,136 `.hash` files in one file. When the files are not in memory, linking Mathlib v4.37.1 into a project takes 4.2 s in place of 10.2 s on ext4, and 4.1 s in place of 16.6 s on XFS, with no gain on btrfs. The first `get` takes about 0.5 s longer. Peak memory goes up by about 60 MiB for the first `get`, and by 19 MiB for each later link.
 
 ### For zan developers
 
