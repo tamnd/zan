@@ -2,13 +2,14 @@
 //! Lake's `fetchCore`.
 //!
 //! The sources are `Module.recBuildElabArts` (v4.36 and later) and
-//! `Module.recBuildLean` (v4.32), with `fetchCore`, `fetchFromCache?`,
-//! `Module.checkArtifactsExist`, `Module.computeArtifacts` and
-//! `resolveModuleOutputs`, in `src/lake/Lake/Build/Module.lean`, and
+//! `Module.recBuildLean` (v4.32 to v4.35), with `fetchCore`,
+//! `fetchFromCache?`, `Module.checkArtifactsExist`,
+//! `Module.computeArtifacts` and `resolveModuleOutputs`, in
+//! `src/lake/Lake/Build/Module.lean`, and
 //! `readTraceFile`, `fetchFileHash`, `getArtifacts?` and `resolveArtifact`
-//! in `src/lake/Lake/Build/Common.lean`, of the tags v4.32.0, v4.36.0,
-//! v4.37.0 and v4.38.0-rc2. The rules are the same in each tag, except
-//! where this text says so.
+//! in `src/lake/Lake/Build/Common.lean`, of each tag from v4.32.0 to
+//! v4.38.0-rc2 in [`Epoch::tested_tags`]. The rules are the same in each
+//! tag, except where this text says so.
 //!
 //! # The rules
 //!
@@ -591,7 +592,8 @@ struct Descrs {
 }
 
 impl Descrs {
-    /// `ModuleOutputDescrs.fromJson?`. v4.32 needs `c` and has no `rs`.
+    /// `ModuleOutputDescrs.fromJson?`. v4.32 has no `rs`, and before v4.36
+    /// `c` must be there.
     fn parse(epoch: Epoch, data: &Value) -> Option<Descrs> {
         let obj = data.as_object()?;
         let olean = obj
@@ -608,7 +610,7 @@ impl Descrs {
             Some(v) => v.as_bool()?,
         };
         let c = optional(obj, "c").ok()?;
-        if c.is_none() && !epoch.has_ir_sig() {
+        if c.is_none() && !epoch.c_is_optional() {
             return None;
         }
         Some(Descrs {
@@ -704,6 +706,10 @@ mod tests {
             o.remove("c");
         }
         assert!(Descrs::parse(Epoch::V4_32, &no_c).is_none());
+        // v4.33 to v4.35 read `rs`, but still need `c`.
+        let d = Descrs::parse(Epoch::V4_33, &data).unwrap_or_else(|| panic!("not read"));
+        assert_eq!(d.ir_sig, Some((Hash(5), "ir.sig".to_owned())));
+        assert!(Descrs::parse(Epoch::V4_33, &no_c).is_none());
         assert!(Descrs::parse(Epoch::V4_36, &no_c).is_some());
         // No `o`, an empty `o`, or no `i`: Lake cannot read it.
         for key in ["o", "i"] {

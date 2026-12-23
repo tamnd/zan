@@ -383,7 +383,13 @@ mod tests {
             native_libs: Some("module dynlibs: d"),
             toolchain: &toolchain,
         };
-        for epoch in [Epoch::V4_32, Epoch::V4_36, Epoch::V4_37, Epoch::V4_38] {
+        for epoch in [
+            Epoch::V4_32,
+            Epoch::V4_33,
+            Epoch::V4_36,
+            Epoch::V4_37,
+            Epoch::V4_38,
+        ] {
             let outcome = module_trace(epoch, &input);
             assert!(
                 matches!(outcome, Outcome::Unknown(Unknown::NativeLibs(_))),

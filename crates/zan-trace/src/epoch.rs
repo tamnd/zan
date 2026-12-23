@@ -1,18 +1,23 @@
 //! The Lake versions whose module trace zan computes.
 //!
-//! An epoch is a range of Lake tags with the same module trace. zan trusts
+//! An epoch is a range of Lake tags with the same module trace and the
+//! same rules for the outputs in Lake's artifact cache. zan trusts
 //! an epoch only for the tags that were compared with traces from a real
 //! `lake build`. Every other tag, also a new patch release of a known
 //! minor version, gives "unknown, ask Lake".
 
-/// A group of Lake tags with the same module trace.
+/// A group of Lake tags with the same module trace and cache rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Epoch {
-    /// v4.32.x: the module trace holds a `{module}:deps` node with the
-    /// `deps` and `libs` inputs. Imports have no `.ir.sig` file.
+    /// v4.32.0 to v4.32.2: the module trace holds a `{module}:deps` node
+    /// with the `deps` and `libs` inputs. Imports have no `.ir.sig` file.
     V4_32,
-    /// v4.36.x: `deps` and `libs` are top-level inputs, and the import
-    /// artifacts of a module file include the `.ir.sig` file.
+    /// v4.33.0 to v4.35.0: `deps` and `libs` are top-level inputs, and the
+    /// import artifacts of a module file include the `.ir.sig` file. The
+    /// outputs of a module in the cache must name its `.c` file.
+    V4_33,
+    /// v4.36.0: as v4.33, but the outputs of a module in the cache can
+    /// leave out the `.c` file.
     V4_36,
     /// v4.37.x: as v4.36, but the library `extraDep` input is a leaf,
     /// because Lake now registers it as a job.
@@ -25,6 +30,13 @@ pub enum Epoch {
 /// The Lake tags that were compared with real traces, and their epochs.
 const TESTED: &[(&str, Epoch)] = &[
     ("v4.32.0", Epoch::V4_32),
+    ("v4.32.1", Epoch::V4_32),
+    ("v4.32.2", Epoch::V4_32),
+    ("v4.33.0", Epoch::V4_33),
+    ("v4.33.1", Epoch::V4_33),
+    ("v4.34.0", Epoch::V4_33),
+    ("v4.34.1", Epoch::V4_33),
+    ("v4.35.0", Epoch::V4_33),
     ("v4.36.0", Epoch::V4_36),
     ("v4.37.0", Epoch::V4_37),
     // Lake has no change from v4.37.0: the tag changes only the version
@@ -56,6 +68,12 @@ impl Epoch {
         !matches!(self, Epoch::V4_32)
     }
 
+    /// Whether the outputs of a module in the cache can leave out `c`
+    /// (`ModuleOutputDescrs.c?`).
+    pub(crate) const fn c_is_optional(self) -> bool {
+        !matches!(self, Epoch::V4_32 | Epoch::V4_33)
+    }
+
     /// Whether the library `extraDep` input is a leaf with no inputs.
     pub(crate) const fn lib_extra_dep_is_leaf(self) -> bool {
         matches!(self, Epoch::V4_37 | Epoch::V4_38)
@@ -74,12 +92,24 @@ mod tests {
     #[test]
     fn only_tested_tags_have_an_epoch() {
         assert_eq!(Epoch::for_tag("v4.32.0"), Some(Epoch::V4_32));
+        assert_eq!(Epoch::for_tag("v4.32.2"), Some(Epoch::V4_32));
+        assert_eq!(Epoch::for_tag("v4.33.0"), Some(Epoch::V4_33));
+        assert_eq!(Epoch::for_tag("v4.35.0"), Some(Epoch::V4_33));
+        assert_eq!(Epoch::for_tag("v4.36.0"), Some(Epoch::V4_36));
         assert_eq!(Epoch::for_tag("v4.37.0"), Some(Epoch::V4_37));
         assert_eq!(Epoch::for_tag("v4.37.1"), Some(Epoch::V4_37));
         assert_eq!(Epoch::for_tag("v4.38.0-rc2"), Some(Epoch::V4_38));
-        for tag in ["v4.32.1", "v4.37.2", "v4.38.0-rc1", "v4.38.0", "4.36.0", ""] {
+        for tag in [
+            "v4.32.3",
+            "v4.35.0-rc4",
+            "v4.37.2",
+            "v4.38.0-rc1",
+            "v4.38.0",
+            "4.36.0",
+            "",
+        ] {
             assert_eq!(Epoch::for_tag(tag), None, "{tag}");
         }
-        assert_eq!(Epoch::tested_tags().count(), 5);
+        assert_eq!(Epoch::tested_tags().count(), 12);
     }
 }

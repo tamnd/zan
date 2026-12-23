@@ -16,7 +16,7 @@
 //! `Build/InputFile.lean`, and `inputDir`, `inputTextFile`,
 //! `buildFileAfterDep`, `buildArtifactUnlessUpToDate`, `fetchFileHash`
 //! and `buildUnlessUpToDate` in `Build/Common.lean`. They are the same in
-//! v4.36.0, v4.37.0, v4.37.1 and v4.38.0-rc2.
+//! each tag that zan-trace tested, from v4.32.0 to v4.38.0-rc2.
 //!
 //! 1. `widgetJsSrcs`: each file under `widget/src` whose extension is
 //!    `ts`, `tsx`, `js` or `jsx`, in the order of the full path. The trace
@@ -46,8 +46,8 @@
 //! writes to Lake's artifact cache (Lake can then take another
 //! `package-lock.json` from the cache), if a file under `widget/src` is a
 //! symbolic link (Lake follows a link to a directory), if a name or a text
-//! is not UTF-8, if a file cannot be read, or if the Lake version is not
-//! one of the three tags.
+//! is not UTF-8, if a file cannot be read, or if zan-trace did not test
+//! the Lake version.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -69,7 +69,7 @@ const WIDGET_LAKEFILES: &[(&str, &str)] = &[
     ),
     (
         "0a319fffbf511dab4c3307dc105f8e8fdb4f6160020995cef5f442061cc0abca",
-        "df72b02, 106ff4f, 4be2e3d, a8acbfd",
+        "df72b02, 106ff4f, 4be2e3d, a8acbfd, 6e311e2",
     ),
 ];
 
@@ -81,8 +81,15 @@ pub const WIDGET_TARGET: &str = "widgetJsAll";
 pub const UNKNOWN_WIDGET_LAKEFILE: &str =
     "zan does not know this version of the ProofWidgets lakefile yet";
 
-/// The Lake tags whose rules for the job zan follows.
-const WIDGET_EPOCHS: &[Epoch] = &[Epoch::V4_36, Epoch::V4_37, Epoch::V4_38];
+/// The Lake tags whose rules for the job zan follows: all epochs. The
+/// `widget` job of the trace-diff workflow checks each tested tag.
+const WIDGET_EPOCHS: &[Epoch] = &[
+    Epoch::V4_32,
+    Epoch::V4_33,
+    Epoch::V4_36,
+    Epoch::V4_37,
+    Epoch::V4_38,
+];
 
 /// The SHA-256 of a lakefile, with CRLF read as LF, in lowercase
 /// hexadecimal.
@@ -157,8 +164,7 @@ impl KnownDep {
         let KnownDep::WidgetJsAll(dir) = self;
         if !epoch.is_some_and(|e| WIDGET_EPOCHS.contains(&e)) {
             return Err(
-                "zan follows its job only for Lake v4.36.0, v4.37.0, v4.37.1 and v4.38.0-rc2"
-                    .to_owned(),
+                "zan follows its job only for the Lake tags that zan-trace tested".to_owned(),
             );
         }
         if cache_write {
@@ -324,7 +330,7 @@ mod tests {
             up_to_date: true,
         };
         assert_eq!(job(dir.path()), Ok(known));
-        for epoch in [Epoch::V4_37, Epoch::V4_38] {
+        for epoch in [Epoch::V4_32, Epoch::V4_33, Epoch::V4_37, Epoch::V4_38] {
             let dep = KnownDep::WidgetJsAll(dir.path().to_path_buf());
             assert_eq!(dep.job(Some(epoch), false), Ok(known));
         }
@@ -395,7 +401,6 @@ mod tests {
     fn npm_install_and_other_cases_are_unknown() {
         let dir = package();
         let dep = KnownDep::WidgetJsAll(dir.path().to_path_buf());
-        assert!(dep.job(Some(Epoch::V4_32), false).is_err());
         assert!(dep.job(None, false).is_err());
         assert!(dep.job(Some(Epoch::V4_36), true).is_err());
 
