@@ -84,9 +84,11 @@
 //! are at the start of the file. zan reads the artifacts only when a
 //! directory changed, and the answer only when all checks passed. zan
 //! checks the header against the length of the file and each slot against
-//! its sections before it writes the first byte of the answer. A record
-//! that fails a check is a miss, and Lake runs. zan 0.0.6 to 0.0.8 read
-//! only `setup-file-v2`, so they never read a record of this form.
+//! its sections before it writes the first byte of the answer. It also
+//! compares the stat of the record with the stat before it read the head,
+//! so that a record that another program changed in place is a miss. A
+//! record that fails a check is a miss, and Lake runs. zan 0.0.6 to 0.0.8
+//! read only `setup-file-v2`, so they never read a record of this form.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -94,6 +96,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::ops::Range;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
@@ -382,18 +385,16 @@ fn record(
 /// changed with no change to their artifacts. `None` if zan must run Lake.
 fn from_record(file: &Path, key: &str) -> Option<ExitCode> {
     let open = fs::File::open(file).ok()?;
-    let (head, len) = Record::head(&open)?;
-    let record = Record::new(&head, Rest::File(&open), len)?;
+    let (head, opened) = Record::head(&open)?;
+    let record = Record::new(&head, Rest::File(&open, opened), opened.size)?;
     if record.key()? != key.as_bytes() {
         return None;
     }
     let refresh = record.check(SystemTime::now())?;
-    // zan reads all of the answer before it writes the first byte. After
-    // that byte, zan cannot give the request to Lake.
-    let stdout = record.stdout()?;
-    let code = lake::write_stdout(&stdout);
+    let code = record.copy_stdout(&mut io::stdout().lock())?;
     if !refresh.is_empty()
         && let Some(bytes) = record.refreshed(&refresh)
+        && record.is_unchanged()
     {
         lake::save(file, &bytes);
     }
@@ -1328,8 +1329,63 @@ enum Rest<'a> {
     /// All bytes of the record.
     #[cfg(test)]
     Bytes(&'a [u8]),
-    /// The file of the record.
-    File(&'a fs::File),
+    /// The file of the record, and its stat when zan opened it.
+    File(&'a fs::File, Stat),
+}
+
+/// Make the pipe `out` large enough for `len` bytes, if it is a pipe and it
+/// is smaller, and give its size. A user that is not root can only ask for
+/// up to `/proc/sys/fs/pipe-max-size`, 1 MiB by default, so zan then asks
+/// for 1 MiB. When the system says no, the size does not change. `None` if
+/// `out` is not a pipe.
+#[cfg(target_os = "linux")]
+fn grow_pipe(out: impl AsFd, len: usize) -> Option<usize> {
+    const DEFAULT_MAX: usize = 1 << 20;
+    let size = rustix::pipe::fcntl_getpipe_size(&out).ok()?;
+    if size < len && rustix::pipe::fcntl_setpipe_size(&out, len).is_err() && size < DEFAULT_MAX {
+        let _ = rustix::pipe::fcntl_setpipe_size(&out, len.min(DEFAULT_MAX));
+    }
+    rustix::pipe::fcntl_getpipe_size(&out).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn grow_pipe(_out: impl AsFd, _len: usize) -> Option<usize> {
+    None
+}
+
+/// Move the bytes `range` of `file` to the pipe `out` with `splice`, and
+/// give the number of bytes it moved. It stops early at the end of the
+/// file and on an error: at 0 if `out` is not a pipe, and later if the
+/// reader closed the pipe.
+#[cfg(target_os = "linux")]
+fn splice(file: &fs::File, range: Range<usize>, out: impl AsFd) -> usize {
+    use rustix::io::Errno;
+    use rustix::pipe::SpliceFlags;
+    let Ok(mut offset) = u64::try_from(range.start) else {
+        return 0;
+    };
+    let mut moved = 0;
+    while moved < range.len() {
+        match rustix::pipe::splice(
+            file,
+            Some(&mut offset),
+            &out,
+            None,
+            range.len() - moved,
+            SpliceFlags::empty(),
+        ) {
+            Ok(0) => break,
+            Ok(count) => moved += count,
+            Err(Errno::INTR) => {}
+            Err(_) => break,
+        }
+    }
+    moved
+}
+
+#[cfg(not(target_os = "linux"))]
+fn splice(_file: &fs::File, _range: Range<usize>, _out: impl AsFd) -> usize {
+    0
 }
 
 /// A recorded answer. On disk, it is a [`HEADER`] and the sections in
@@ -1355,16 +1411,16 @@ impl<'a> Record<'a> {
     }
 
     /// Read the head of the record in `file`: the bytes up to the end of
-    /// the names. `None` if zan cannot read it or it is not the head of a
-    /// record.
-    fn head(file: &fs::File) -> Option<(Vec<u8>, u64)> {
-        let len = file.metadata().ok()?.len();
+    /// the names, and the stat of the file before zan read them. `None` if
+    /// zan cannot read it or it is not the head of a record.
+    fn head(file: &fs::File) -> Option<(Vec<u8>, Stat)> {
+        let opened = Stat::from_meta(&file.metadata().ok()?);
         let mut header = [0; HEADER];
         file.read_exact_at(&mut header, 0).ok()?;
-        let sections = sections(&header, len)?;
+        let sections = sections(&header, opened.size)?;
         let mut head = vec![0; sections[section::NAMES].end];
         file.read_exact_at(&mut head, 0).ok()?;
-        Some((head, len))
+        Some((head, opened))
     }
 
     /// The record with the head `head` and the other sections in `rest`, in
@@ -1469,7 +1525,7 @@ impl<'a> Record<'a> {
         match self.rest {
             #[cfg(test)]
             Rest::Bytes(bytes) => bytes.get(range).map(Cow::Borrowed),
-            Rest::File(file) => {
+            Rest::File(file, _) => {
                 let mut bytes = vec![0; range.len()];
                 file.read_exact_at(&mut bytes, u64::try_from(range.start).ok()?)
                     .ok()?;
@@ -1481,6 +1537,97 @@ impl<'a> Record<'a> {
     /// The answer of Lake.
     fn stdout(&self) -> Option<Cow<'a, [u8]>> {
         self.read(self.sections[section::STDOUT].clone())
+    }
+
+    /// The file of the record, with the bytes that are not in the head.
+    #[cfg_attr(
+        not(test),
+        allow(
+            clippy::unnecessary_wraps,
+            reason = "a record in the tests can have no file"
+        )
+    )]
+    fn file(&self) -> Option<&'a fs::File> {
+        match self.rest {
+            #[cfg(test)]
+            Rest::Bytes(_) => None,
+            Rest::File(file, _) => Some(file),
+        }
+    }
+
+    /// `true` if the file of the record has the same size, times and inode
+    /// as when zan opened it, so that zan read all of it before a change.
+    /// A file that another program renamed over or removed has no link and
+    /// a new ctime, but it keeps its bytes. So zan does not compare the
+    /// ctime of such a file. A change in place in the same tick of the
+    /// clock as the last change of the record gives the same stat, and zan
+    /// does not see it.
+    fn is_unchanged(&self) -> bool {
+        match self.rest {
+            #[cfg(test)]
+            Rest::Bytes(_) => true,
+            Rest::File(file, opened) => file.metadata().is_ok_and(|meta| {
+                let mut now = Stat::from_meta(&meta);
+                if meta.nlink() == 0 {
+                    now.ctime = opened.ctime;
+                    now.ctime_nsec = opened.ctime_nsec;
+                }
+                now == opened
+            }),
+        }
+    }
+
+    /// Write the answer of Lake to `out`, which is stdout outside the
+    /// tests. The answer must be the one in the record that zan checked, in
+    /// full, or zan must give exit code 1 or a miss.
+    ///
+    /// A pipe that is smaller than the answer is made larger first, so that
+    /// zan can write all of the answer while the reader reads it in parts.
+    /// On Linux, `splice` then moves the bytes from the file to the pipe,
+    /// with no copy in zan, up to the last bytes that fill the pipe. zan
+    /// reads and writes these last bytes, and all of the answer to a small
+    /// pipe, to another file or on another system.
+    ///
+    /// `splice` puts the pages of the file in the pipe, not a copy of the
+    /// bytes, so a change of the file in place before the reader reads them
+    /// shows to the reader. zan never changes a record in place: it writes
+    /// a new file and renames it. Against another program, the last write
+    /// fills all of the pipe, so it ends only when the reader has read all
+    /// the pages before it. Then zan compares the stat of the file again,
+    /// and a change is exit code 1.
+    fn copy_stdout<W: io::Write + AsFd>(&self, out: &mut W) -> Option<ExitCode> {
+        let range = self.sections[section::STDOUT].clone();
+        let moved = match (self.file(), grow_pipe(&*out, range.len())) {
+            (Some(file), Some(size)) if size < range.len() => {
+                splice(file, range.start..range.end - size, &*out)
+            }
+            _ => 0,
+        };
+        self.write_rest(out, moved)
+    }
+
+    /// Write the answer of Lake to `out` from the byte `moved` on. Before
+    /// the write, zan compares the stat of the file with the stat when it
+    /// opened it. `None` if zan wrote nothing and cannot read the answer or
+    /// the file changed, so Lake can still run. After the first byte, zan
+    /// cannot give the request to Lake, so an answer that zan cannot write
+    /// in full is exit code 1. After `splice` moved bytes, zan compares the
+    /// stat again after the write, and a change is exit code 1.
+    fn write_rest(&self, out: &mut impl io::Write, moved: usize) -> Option<ExitCode> {
+        let range = self.sections[section::STDOUT].clone();
+        let failed = (moved > 0).then_some(ExitCode::FAILURE);
+        let Some(rest) = self.read(range.start + moved..range.end) else {
+            return failed;
+        };
+        if !self.is_unchanged() {
+            return failed;
+        }
+        if out.write_all(&rest).and_then(|()| out.flush()).is_err()
+            || (moved > 0 && !self.is_unchanged())
+        {
+            return Some(ExitCode::FAILURE);
+        }
+        Some(ExitCode::SUCCESS)
     }
 
     /// The artifacts of the directory `unit`, each with its path. zan reads
@@ -1967,6 +2114,280 @@ mod tests {
         assert_eq!(without_dirs(&damaged), without_dirs(entries), "{what}");
     }
 
+    /// The record is cut after zan read its head: at the end of the file,
+    /// in the answer, and before the answer. zan sees that the file changed
+    /// before it writes the first byte, so a cut is a miss.
+    #[test]
+    fn an_answer_that_zan_cannot_write_in_full() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let bytes = record_of(&root, &files);
+        let stdout = Record::parse(&bytes).unwrap().sections[section::STDOUT].clone();
+        assert_eq!(&bytes[stdout.clone()], b"{}\n");
+        let file = root.join("record");
+        let out = root.join("out");
+        let all = (Some(ExitCode::SUCCESS), &b"{}\n"[..]);
+        let nothing = (None, &b""[..]);
+        for (end, to_file, to_pipe) in [
+            (stdout.end, all, all),
+            (stdout.start + 1, nothing, nothing),
+            (stdout.start, nothing, nothing),
+        ] {
+            let code = with_record(&file, &bytes, end, |record| {
+                record.copy_stdout(&mut fs::File::create(&out).unwrap())
+            });
+            assert_eq!((code, &fs::read(&out).unwrap()[..]), to_file, "file {end}");
+
+            let (mut reader, mut writer) = io::pipe().unwrap();
+            let code = with_record(&file, &bytes, end, |record| record.copy_stdout(&mut writer));
+            drop(writer);
+            let mut read = Vec::new();
+            reader.read_to_end(&mut read).unwrap();
+            assert_eq!((code, &read[..]), to_pipe, "pipe {end}");
+        }
+    }
+
+    /// The same large answer to a pipe with a slow reader, a file, a
+    /// socket and `/dev/null`.
+    #[test]
+    fn each_kind_of_stdout_gets_the_whole_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let answer = large_answer();
+        let bytes = record_with(&root, &files, &answer);
+        let file = root.join("record");
+        let hit = |out: &mut dyn FnMut(&Record<'_>) -> Option<ExitCode>| {
+            with_record(&file, &bytes, bytes.len(), out)
+        };
+
+        let (reader, mut writer) = io::pipe().unwrap();
+        let read = read_slowly(reader);
+        assert_eq!(
+            hit(&mut |record| record.copy_stdout(&mut writer)),
+            Some(ExitCode::SUCCESS)
+        );
+        drop(writer);
+        assert!(read.join().unwrap() == answer, "pipe");
+
+        let out = root.join("out");
+        let code = hit(&mut |record| record.copy_stdout(&mut fs::File::create(&out).unwrap()));
+        assert_eq!(code, Some(ExitCode::SUCCESS));
+        assert!(fs::read(&out).unwrap() == answer, "file");
+
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let read = read_slowly(reader);
+        assert_eq!(
+            hit(&mut |record| record.copy_stdout(&mut writer)),
+            Some(ExitCode::SUCCESS)
+        );
+        drop(writer);
+        assert!(read.join().unwrap() == answer, "socket");
+
+        let mut null = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        assert_eq!(
+            hit(&mut |record| record.copy_stdout(&mut null)),
+            Some(ExitCode::SUCCESS)
+        );
+    }
+
+    /// A reader that closes the pipe, before the first byte or after a
+    /// part of the answer, is exit code 1, as when zan writes the answer.
+    #[test]
+    fn a_reader_that_closes_the_pipe_early() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let bytes = record_with(&root, &files, &large_answer());
+        let file = root.join("record");
+
+        let (reader, mut writer) = io::pipe().unwrap();
+        drop(reader);
+        let code = with_record(&file, &bytes, bytes.len(), |record| {
+            record.copy_stdout(&mut writer)
+        });
+        assert_eq!(code, Some(ExitCode::FAILURE));
+        assert_eq!(lake_write_to(&mut writer, b"{}\n"), ExitCode::FAILURE);
+
+        let (mut reader, mut writer) = io::pipe().unwrap();
+        let read = std::thread::spawn(move || {
+            let mut part = vec![0; 1024];
+            reader.read_exact(&mut part).unwrap();
+        });
+        let code = with_record(&file, &bytes, bytes.len(), |record| {
+            record.copy_stdout(&mut writer)
+        });
+        read.join().unwrap();
+        // Root can make the pipe as large as the answer, and then zan can
+        // write all of it before the reader closes the pipe.
+        #[cfg(target_os = "linux")]
+        if rustix::pipe::fcntl_getpipe_size(&writer).unwrap() >= bytes.len() {
+            return;
+        }
+        assert_eq!(code, Some(ExitCode::FAILURE));
+    }
+
+    /// What `write` gives for `bytes` to `out`, as [`lake::write_stdout`]
+    /// does to stdout.
+    fn lake_write_to(out: &mut impl io::Write, bytes: &[u8]) -> ExitCode {
+        match out.write_all(bytes).and_then(|()| out.flush()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        }
+    }
+
+    /// After `splice` moved a part, zan writes only the rest. If it cannot
+    /// read the rest, the answer is exit code 1, and nothing is a miss.
+    #[test]
+    fn the_rest_after_a_short_splice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let answer = large_answer();
+        let bytes = record_with(&root, &files, &answer);
+        let stdout = Record::parse(&bytes).unwrap().sections[section::STDOUT].clone();
+        let file = root.join("record");
+        for moved in [0, 1, 70_000, answer.len() - 1, answer.len()] {
+            let mut out = Vec::new();
+            let code = with_record(&file, &bytes, bytes.len(), |record| {
+                record.write_rest(&mut out, moved)
+            });
+            assert_eq!(code, Some(ExitCode::SUCCESS), "{moved}");
+            assert!(out == answer[moved..], "{moved}");
+        }
+        for (moved, code) in [(0, None), (1, Some(ExitCode::FAILURE))] {
+            let mut out = Vec::new();
+            let got = with_record(&file, &bytes, stdout.start + 2, |record| {
+                record.write_rest(&mut out, moved)
+            });
+            assert_eq!((got, out.len()), (code, 0), "{moved}");
+        }
+    }
+
+    /// A pipe that cannot be as large as the answer gets the largest size
+    /// that a user can ask for by default.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipe_that_cannot_grow_to_the_answer() {
+        let max: usize = fs::read_to_string("/proc/sys/fs/pipe-max-size")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let (_reader, writer) = io::pipe().unwrap();
+        // More than the kernel gives to root.
+        let size = grow_pipe(&writer, 1 << 40).unwrap();
+        assert_eq!(rustix::pipe::fcntl_getpipe_size(&writer).unwrap(), size);
+        if max >= 1 << 20 {
+            assert_eq!(size, 1 << 20);
+        }
+        let (_reader, writer) = io::pipe().unwrap();
+        assert!(grow_pipe(&writer, 100_000).unwrap() >= 100_000);
+        let file = tempfile::tempfile().unwrap();
+        assert_eq!(grow_pipe(&file, 100_000), None);
+    }
+
+    /// Another program renames a new record over the record, cuts it or
+    /// writes it again in place, while zan writes the answer. The answer
+    /// is the one that zan checked, in full, or a miss or exit code 1. A
+    /// file that has a new name keeps its bytes, so then the answer is in
+    /// full.
+    #[test]
+    fn a_record_that_changes_while_zan_writes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let file = root.join("record");
+        for answer in [b"{}\n".to_vec(), large_answer()] {
+            let bytes = record_with(&root, &files, &answer);
+            let other = record_with(&root, &files, &other_answer(&answer));
+            assert_eq!(bytes.len(), other.len());
+            for what in ["rename", "cut", "rewrite", "rewrite same"] {
+                let change = |file: &Path| match what {
+                    "rename" => rename_over(file, &other),
+                    "cut" => cut(file, bytes.len() - 1),
+                    "rewrite" => rewrite(file, &other),
+                    _ => rewrite(file, &bytes),
+                };
+                let in_full = what == "rename";
+                let out = root.join("out");
+                let code = with_change(&file, &bytes, change, |record| {
+                    record.copy_stdout(&mut fs::File::create(&out).unwrap())
+                });
+                let read = fs::read(&out).unwrap();
+                if in_full {
+                    assert_eq!(code, Some(ExitCode::SUCCESS), "file {what}");
+                    assert!(read == answer, "file {what}");
+                } else {
+                    assert_eq!((code, read.len()), (None, 0), "file {what}");
+                }
+            }
+        }
+    }
+
+    /// The same with a reader that is slow, so that the pipe is full and
+    /// the change comes in the middle of `splice`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_record_that_changes_in_the_middle_of_the_splice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (lib, files) = build(&root);
+        backdate(&lib);
+        let file = root.join("record");
+        let answer = large_answer();
+        let bytes = record_with(&root, &files, &answer);
+        let other = record_with(&root, &files, &other_answer(&answer));
+        for what in ["rename", "cut", "rewrite"] {
+            let (mut reader, mut writer) = io::pipe().unwrap();
+            let (changed, other_now, half) = (file.clone(), other.clone(), bytes.len() / 2);
+            let read = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut all = vec![0; 1024];
+                reader.read_exact(&mut all).unwrap();
+                match what {
+                    "rename" => rename_over(&changed, &other_now),
+                    "cut" => cut(&changed, half),
+                    _ => rewrite(&changed, &other_now),
+                }
+                reader.read_to_end(&mut all).unwrap();
+                all
+            });
+            let mut size = 0;
+            let code = with_change(
+                &file,
+                &bytes,
+                |_| {},
+                |record| {
+                    size = grow_pipe(&writer, answer.len()).unwrap();
+                    record.copy_stdout(&mut writer)
+                },
+            );
+            drop(writer);
+            let read = read.join().unwrap();
+            if what == "rename" {
+                assert_eq!(code, Some(ExitCode::SUCCESS), "{what}");
+            }
+            if code == Some(ExitCode::SUCCESS) {
+                assert!(read == answer, "{what}");
+            }
+            // Root can make the pipe as large as the answer, and then zan
+            // writes all of it before the change.
+            if size < answer.len() && what != "rename" {
+                assert_eq!(code, Some(ExitCode::FAILURE), "{what}");
+            }
+        }
+    }
+
     #[test]
     fn a_damaged_record_is_a_miss() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2000,8 +2421,8 @@ mod tests {
         for end in sections.iter().map(|range| range.end).chain([HEADER - 1]) {
             fs::write(&file, &bytes[..end]).unwrap();
             let open = fs::File::open(&file).unwrap();
-            let read = Record::head(&open).and_then(|(head, len)| {
-                Record::new(&head, Rest::File(&open), len)
+            let read = Record::head(&open).and_then(|(head, opened)| {
+                Record::new(&head, Rest::File(&open, opened), opened.size)
                     .and_then(|record| Some(record.stdout()?.len()))
             });
             if end == bytes.len() {
@@ -2100,9 +2521,104 @@ mod tests {
     /// The record of `files` below the build directory of `root`, made
     /// now.
     fn record_of(root: &Path, files: &[PathBuf]) -> Vec<u8> {
+        record_with(root, files, b"{}\n")
+    }
+
+    fn record_with(root: &Path, files: &[PathBuf], stdout: &[u8]) -> Vec<u8> {
         let builds = [root.join(".lake/build")];
         let entries = entries(files, &builds, None, SystemTime::now()).unwrap();
-        Record::to_bytes(b"k", b"{}\n", &entries).unwrap()
+        Record::to_bytes(b"k", stdout, &entries).unwrap()
+    }
+
+    /// Run `write` with the record `bytes` in the file `file`, opened as
+    /// for a hit. Then cut the file at `end`, before `write`.
+    fn with_record<T>(
+        file: &Path,
+        bytes: &[u8],
+        end: usize,
+        write: impl FnOnce(&Record<'_>) -> T,
+    ) -> T {
+        with_change(
+            file,
+            bytes,
+            |file| {
+                if end < bytes.len() {
+                    cut(file, end);
+                }
+            },
+            write,
+        )
+    }
+
+    /// Run `write` with the record `bytes` in the file `file`, opened as
+    /// for a hit. Then `change` the file, before `write`. The record has a
+    /// time of one hour ago, so that a change in place in the same tick of
+    /// the clock shows in the mtime.
+    fn with_change<T>(
+        file: &Path,
+        bytes: &[u8],
+        change: impl FnOnce(&Path),
+        write: impl FnOnce(&Record<'_>) -> T,
+    ) -> T {
+        fs::write(file, bytes).unwrap();
+        backdate(file);
+        let open = fs::File::open(file).unwrap();
+        let (head, opened) = Record::head(&open).unwrap();
+        let record = Record::new(&head, Rest::File(&open, opened), opened.size).unwrap();
+        change(file);
+        write(&record)
+    }
+
+    /// Cut `file` at `end` in place.
+    fn cut(file: &Path, end: usize) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_len(u64::try_from(end).unwrap())
+            .unwrap();
+    }
+
+    /// Write `bytes` to `file` in place: cut it to zero, then write them
+    /// from the start, with the same inode.
+    fn rewrite(file: &Path, bytes: &[u8]) {
+        let mut open = fs::OpenOptions::new().write(true).open(file).unwrap();
+        open.set_len(0).unwrap();
+        open.write_all(bytes).unwrap();
+    }
+
+    /// Write `bytes` to a new file and rename it over `file`, as zan
+    /// writes a record.
+    fn rename_over(file: &Path, bytes: &[u8]) {
+        let new = file.with_extension("new");
+        fs::write(&new, bytes).unwrap();
+        fs::rename(&new, file).unwrap();
+    }
+
+    /// Another answer of the same length as `answer`.
+    fn other_answer(answer: &[u8]) -> Vec<u8> {
+        answer.iter().map(|byte| byte ^ 1).collect()
+    }
+
+    /// An answer larger than a pipe can be with no root, 1 MiB by default.
+    fn large_answer() -> Vec<u8> {
+        (0..3 << 20).map(|at: u32| b'a' + (at % 26) as u8).collect()
+    }
+
+    /// Read `reader` to the end in parts of 1,024 bytes, as Lean does,
+    /// after a wait, so that the pipe is full first.
+    fn read_slowly(mut reader: impl io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut all = Vec::new();
+            let mut part = [0; 1024];
+            loop {
+                match reader.read(&mut part) {
+                    Ok(0) | Err(_) => return all,
+                    Ok(count) => all.extend_from_slice(&part[..count]),
+                }
+            }
+        })
     }
 
     /// Check the record `bytes` at the time `at`. `None` for a miss, else
