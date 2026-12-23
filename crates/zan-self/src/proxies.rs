@@ -17,9 +17,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::Error;
 use crate::replace::{has_bytes, relink, same_file, temp_path};
 use crate::uninstall::{elan_home, is_inside, remove_file};
+use crate::{ELAN_PROXY, Error};
 
 /// The bytes that each zan binary has. [`is_zan_binary`] looks for them.
 ///
@@ -135,6 +135,29 @@ fn check_dir(exe: &Path, lookup: &impl Fn(&str) -> Option<OsString>) -> Result<(
         Some(elan) if is_inside(dir, &elan) => Err(Error::ElanDir(dir.to_owned())),
         _ => Ok(()),
     }
+}
+
+/// Find the directory of an elan on this machine: the home of elan, or a
+/// directory on `PATH` that has an `elan` that is not zan.
+///
+/// zan can write `settings.toml` in the home of elan, so a home with only
+/// that file is no elan. An `elan` next to `exe` that is not zan counts too.
+/// `lookup` reads an environment variable.
+pub fn find_elan(exe: &Path, lookup: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    if let Some(home) = elan_home(&lookup)
+        && (home.join("bin").is_dir() || home.join("toolchains").is_dir())
+    {
+        return Some(home);
+    }
+    let own = exe.parent().unwrap_or(Path::new(".")).to_owned();
+    let path = lookup("PATH").unwrap_or_default();
+    let name = format!("{ELAN_PROXY}{}", std::env::consts::EXE_SUFFIX);
+    std::iter::once(own)
+        .chain(std::env::split_paths(&path).filter(|dir| !dir.as_os_str().is_empty()))
+        .find(|dir| {
+            let file = dir.join(&name);
+            file.is_file() && !is_zan_binary(&file)
+        })
 }
 
 /// Make the proxies `names` next to the binary `exe`.
@@ -292,6 +315,47 @@ mod tests {
             .filter(|n| n.starts_with('.'))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn finds_an_elan_and_not_a_zan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let other = tmp.path().join("other");
+        let home = tmp.path().join("elan-home");
+        for dir in [&bin, &other, &home] {
+            fs::create_dir(dir).unwrap();
+        }
+        let exe = binary(&bin, "x");
+        let path = std::env::join_paths([&bin, &other]).unwrap();
+        let find = || {
+            find_elan(&exe, |name| match name {
+                "ELAN_HOME" => Some(home.clone().into_os_string()),
+                "PATH" => Some(path.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(find(), None);
+        // The `elan` of zan, here and in another directory, is no elan. zan
+        // writes `settings.toml` for `elan default`.
+        fs::copy(&exe, proxy_path(&exe, "elan")).unwrap();
+        fs::copy(
+            &exe,
+            proxy_path(&other.join(exe.file_name().unwrap()), "elan"),
+        )
+        .unwrap();
+        fs::write(home.join("settings.toml"), "version = \"12\"\n").unwrap();
+        assert_eq!(find(), None);
+        fs::write(
+            proxy_path(&other.join(exe.file_name().unwrap()), "elan"),
+            "elan",
+        )
+        .unwrap();
+        assert_eq!(find(), Some(other.clone()));
+        fs::write(proxy_path(&exe, "elan"), "elan").unwrap();
+        assert_eq!(find(), Some(bin.clone()));
+        fs::create_dir(home.join("toolchains")).unwrap();
+        assert_eq!(find(), Some(home.clone()));
     }
 
     #[test]

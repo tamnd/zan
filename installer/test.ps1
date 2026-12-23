@@ -26,7 +26,8 @@ $installer = Join-Path $PSScriptRoot "install.ps1"
 $prZan = (Resolve-Path -LiteralPath $Zan).Path
 $bin = Join-Path $env:USERPROFILE ".local\bin"
 $receipt = Join-Path $env:APPDATA "zan\data\receipt.json"
-$proxies = @("zanx", "lean", "lake", "leanc", "leanmake", "leanchecker", "lean-beam", "lean-beam-mcp")
+# This machine has no elan, so zan also makes elan.exe.
+$proxies = @("zanx", "lean", "lake", "leanc", "leanmake", "leanchecker", "lean-beam", "lean-beam-mcp", "elan")
 $work = Join-Path ([IO.Path]::GetTempPath()) "zan-test-$PID"
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 foreach ($name in @("ZAN_HOME", "ZAN_INSTALL_DIR", "ZAN_NO_MODIFY_PATH", "ZAN_UNMANAGED_INSTALL", "ZAN_VERSION", "XDG_BIN_HOME")) {
@@ -105,6 +106,7 @@ function Set-PrZan([string]$Dir) {
     Copy-Item -LiteralPath $prZan -Destination $exe
     foreach ($name in $proxies) {
         $path = Join-Path $Dir "$name.exe"
+        if (-not (Test-Path -LiteralPath $path)) { continue }
         Remove-Item -LiteralPath $path -Force
         New-Item -ItemType HardLink -Path $path -Target $exe | Out-Null
     }
@@ -177,6 +179,37 @@ try {
     Test-Removed $own
     $now = Get-RawPath
     if ($now.Value -ne $start) { Fail "the user Path is $($now.Value), not $start" }
+
+    Step "Install next to an elan"
+    # With the home of elan, and with an elan.exe in another directory on
+    # Path, zan makes no elan.exe and does not change the one that is there.
+    $elanHome = Join-Path $work "elan-home"
+    $savedPath = $env:Path
+    $savedElan = $env:ELAN_HOME
+    try {
+        $env:ELAN_HOME = $elanHome
+        foreach ($elanDir in @((Join-Path $elanHome "bin"), (Join-Path $work "other"))) {
+            New-Item -ItemType Directory -Force -Path $elanDir | Out-Null
+            $elan = Join-Path $elanDir "elan.exe"
+            [IO.File]::WriteAllText($elan, "not zan")
+            $env:Path = "$elanDir;$savedPath"
+            $log = Join-Path $work "7.log"
+            Invoke-Logged $log "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installer, "-Version", $Version, "-NoModifyPath")
+            if (-not (Select-String -LiteralPath $log -SimpleMatch "VS Code keeps using elan." -Quiet)) { Fail "install.ps1 does not say that VS Code uses elan" }
+            if (-not (Test-Path -LiteralPath (Join-Path $bin "lean.exe"))) { Fail "no lean.exe" }
+            if (Test-Path -LiteralPath (Join-Path $bin "elan.exe")) { Fail "install.ps1 made elan.exe next to $elan" }
+            $listed = ([IO.File]::ReadAllText($receipt) | ConvertFrom-Json).proxies
+            if ($listed -contains "elan") { Fail "the receipt lists elan" }
+            Set-PrZan $bin
+            Invoke-Logged (Join-Path $work "8.log") (Join-Path $bin "zan.exe") @("self", "uninstall")
+            Test-Removed $bin
+            if ([IO.File]::ReadAllText($elan) -ne "not zan") { Fail "zan changed $elan" }
+            Remove-Item -LiteralPath $elanDir -Recurse -Force
+        }
+    } finally {
+        $env:Path = $savedPath
+        $env:ELAN_HOME = $savedElan
+    }
 
     Write-Host "`nAll installer checks passed."
 } finally {

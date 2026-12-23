@@ -22,6 +22,7 @@ ZAN_STAMPED_CHECKSUMS="" # zan-stamp: checksums
 DEFAULT_DOWNLOAD_URL="https://github.com/tamnd/zan/releases/download"
 DEFAULT_RELEASES_URL="https://api.github.com/repos/tamnd/zan/releases"
 PROXIES="zanx lean lake leanc leanmake leanchecker lean-beam lean-beam-mcp"
+# zan also makes `elan`, for VS Code, on a machine that has no elan.
 # The gnu builds need this glibc version. Older systems get the musl build.
 MIN_GLIBC_MINOR=35
 
@@ -199,6 +200,26 @@ is_zan_link() {
     [ -f "$1" ] && [ -f "$install_dir/zan" ] &&
         [ "$(ls -id "$1" | awk '{print $1}')" = "$(ls -id "$install_dir/zan" | awk '{print $1}')" ]
 }
+
+# Print the directory of an elan on this machine: the home of elan, or a
+# directory that has an `elan` that is not zan. zan can write settings.toml
+# in the home of elan, so a home with only that file is no elan.
+find_elan() (
+    if [ -d "$elan_home/bin" ] || [ -d "$elan_home/toolchains" ]; then
+        printf '%s' "$elan_home"
+        exit 0
+    fi
+    set -f
+    IFS=:
+    for dir in $install_dir $PATH; do
+        # Each zan binary since 0.0.3 has these bytes.
+        if [ -n "$dir" ] && [ -f "$dir/elan" ] && ! is_zan_link "$dir/elan" &&
+            ! LC_ALL=C grep -Fq 'zan-proxy-marker 5c1e' "$dir/elan"; then
+            printf '%s' "$dir"
+            exit 0
+        fi
+    done
+)
 
 # line_edit FILE LINE: the receipt edit of a PATH line. It says "created"
 # if the installer made FILE, in this run or in an earlier one, so that
@@ -490,8 +511,14 @@ main() {
     # Find the proxies that we may replace before the new binary changes the
     # inode of zan.
     our_proxies=""
+    elan="$(find_elan)"
     if [ "$proxies" = 1 ]; then
-        for name in $PROXIES; do
+        names="$PROXIES"
+        # An `elan` that zan made before stays a proxy of zan.
+        if [ -z "$elan" ] || is_zan_link "$install_dir/elan"; then
+            names="$names elan"
+        fi
+        for name in $names; do
             if [ ! -e "$install_dir/$name" ] && [ ! -L "$install_dir/$name" ]; then
                 our_proxies="$our_proxies $name"
             elif is_zan_link "$install_dir/$name"; then
@@ -521,12 +548,15 @@ main() {
         exit 0
     fi
 
-    # Find elan on PATH, and ask if zan goes before it.
+    # Tell the user about elan, and ask if zan goes before it on PATH.
     elan_first=0
-    case ":$PATH:" in
-        *:"$elan_home/bin":*)
-            say ""
-            say "elan is installed in $(show "$elan_home"). zan does not change or remove it."
+    if [ -n "$elan" ]; then
+        say ""
+        say "elan is installed in $(show "$elan"). zan does not change or remove it."
+        say "VS Code keeps using elan."
+    fi
+    case "$elan=:$PATH:" in
+        "$elan_home="*:"$elan_home/bin":*)
             say "zan and elan both provide lean and lake, and the shell runs the first one on PATH."
             say "zan reads the toolchains of elan, so the two can live side by side."
             if [ "$modify_path" = 1 ]; then

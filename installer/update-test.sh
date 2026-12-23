@@ -179,6 +179,16 @@ curl -LsSf --retry 5 -o "$work/install.sh" "$base/v$from/install.sh"
 sh "$work/install.sh" --version "$from"
 check_version "$from"
 
+# install.sh of zan 0.0.10 and older makes no `elan`. Add it as a newer
+# install.sh does, so that the update must link it again.
+if [ ! -e "$bin/elan" ]; then
+    ln "$bin/zan" "$bin/elan"
+    sed -e 's/"proxies": \[/&"elan", /' "$receipt" > "$work/receipt"
+    cp "$work/receipt" "$receipt"
+fi
+proxies="$proxies elan"
+check_version "$from"
+
 if [ -n "$local_bin" ]; then
     step "Serve $local_bin as zan $to"
     serve

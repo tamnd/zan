@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 
 use crate::proxies::find_proxies;
 use crate::replace::is_zan_file;
-use crate::{DEFAULT_PROXIES, Error, LOCK, Manager, PathEdit, Receipt, load_receipt, lock};
+use crate::{
+    DEFAULT_PROXIES, ELAN_PROXY, Error, LOCK, Manager, PathEdit, Receipt, load_receipt, lock,
+};
 
 /// What `zan self uninstall` will remove. Make it with [`plan_uninstall`],
 /// show it to the user, then give it to [`uninstall`].
@@ -146,7 +148,10 @@ pub fn plan_uninstall(
         // The package of Homebrew, Scoop or WinGet makes the proxies, and
         // the package manager removes them.
         None if manager.is_some_and(Manager::owns_bin_dir) => {}
-        None => proxies = find_proxies(exe, &DEFAULT_PROXIES),
+        None => {
+            proxies = find_proxies(exe, &DEFAULT_PROXIES);
+            proxies.extend(find_proxies(exe, &[ELAN_PROXY]));
+        }
     }
 
     let user = user_home(&lookup);
