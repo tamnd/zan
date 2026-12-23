@@ -18,9 +18,11 @@
 //!   artifact cache.
 //! - **may build**: zan cannot compute the trace before the named imports
 //!   have their artifacts. Lake builds the module if one of them gets
-//!   other artifacts, or if another input of the module changed, such as
-//!   its options. Each named import builds, unpacks an archive or may
-//!   build.
+//!   other artifacts. Each named import builds, unpacks an archive or may
+//!   build. If the toolchain, the source, the options or another setting
+//!   of the module itself changed, the module is under "build", because no
+//!   artifact of an import can give the old `depHash` back. It stays here
+//!   only if Lake's artifact cache has outputs of its package.
 //! - **mismatch**: zan computes the hash of a custom target (rule 10),
 //!   and the saved trace of the module has another one. A file of the
 //!   target changed, and Lake builds the module, or zan computes the hash

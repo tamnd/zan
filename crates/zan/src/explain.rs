@@ -290,9 +290,9 @@ impl<'a> Facts<'a> {
             return Step::Cause(Cause {
                 kind: "toolchain",
                 input: "toolchain".to_owned(),
+                text: toolchain_change(disk.as_deref(), ours.as_deref()),
                 recorded: disk,
                 current: ours,
-                text: "its toolchain differs".to_owned(),
                 unknown: None,
             });
         }
@@ -312,7 +312,11 @@ impl<'a> Facts<'a> {
             return Step::Cause(Cause {
                 kind: "platform",
                 input: caption,
-                text: "the platform of the toolchain changed".to_owned(),
+                text: match (&ours, &disk) {
+                    (Some(_), Some(_)) => "the platform of the toolchain changed",
+                    _ => "platformIndependent changed",
+                }
+                .to_owned(),
                 ..values(d, captions)
             });
         }
@@ -567,6 +571,23 @@ fn import_of(caption: &str) -> Option<(&str, bool)> {
     known.contains(&kind).then(|| (&caption[..at], false))
 }
 
+/// The sentence for another toolchain, from the captions of the toolchain
+/// in the recorded trace and now, such as `Lean 4.37.0, commit 0123abcd`.
+fn toolchain_change(disk: Option<&str>, ours: Option<&str>) -> String {
+    let version = |caption: Option<&str>| {
+        let (version, _) = caption?.strip_prefix("Lean ")?.split_once(", commit ")?;
+        Some(version.to_owned())
+    };
+    match (version(disk), version(ours)) {
+        (Some(old), Some(new)) if old != new => {
+            format!("the Lean version changed from {old} to {new}")
+        }
+        // A caption has no `-rc2`, so two versions can look the same.
+        (Some(old), Some(_)) => format!("another build of Lean {old} built it"),
+        _ => "another version of Lean built it".to_owned(),
+    }
+}
+
 /// `-Dname=value` as the name and the value.
 fn flag(caption: &str) -> Option<(String, String)> {
     let (name, value) = caption.strip_prefix("-D")?.split_once('=')?;
@@ -732,6 +753,23 @@ mod tests {
             Some(("pp.all".into(), "true".into()))
         );
         assert_eq!(flag("isModule: true"), None);
+    }
+
+    #[test]
+    fn the_sentence_for_another_toolchain() {
+        let old = Some("Lean 4.37.0, commit 1111");
+        assert_eq!(
+            toolchain_change(old, Some("Lean 4.36.0, commit 2222")),
+            "the Lean version changed from 4.37.0 to 4.36.0"
+        );
+        assert_eq!(
+            toolchain_change(old, Some("Lean 4.37.0, commit 2222")),
+            "another build of Lean 4.37.0 built it"
+        );
+        assert_eq!(
+            toolchain_change(None, old),
+            "another version of Lean built it"
+        );
     }
 
     #[test]
