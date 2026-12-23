@@ -11,6 +11,14 @@
 //!   source (Linux).
 //! - `hardlink`: one hard link for each file.
 //! - `mtimes`: count the files of DST whose mtime is not the one in SRC.
+//! - `clonedirw`: `clonedir`, then `unseal` of DST.
+//! - `clonefilew`: `clonefile`, then a `chmod u+w` of each file.
+//! - `seal`: set the modes of the trees of SRC as the zan store does
+//!   (files 0444 or 0555, directories 0555). DST is not used.
+//! - `unseal`: set the modes of the trees of SRC to 0644 or 0755.
+//! - `clonetree`: one `clonefile` call from the directory SRC to DST, and
+//!   print the result.
+//! - `probe`: clone the file SRC to DST and print the result.
 
 use std::ffi::CString;
 use std::fs;
@@ -57,7 +65,7 @@ fn ficlone(src: &Path, dst: &Path) -> io::Result<()> {
     let d = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(meta.permissions().mode() & 0o7777)
+        .mode((meta.permissions().mode() & 0o7777) | 0o200)
         .open(dst)?;
     // SAFETY: two open descriptors.
     if unsafe { ioctl(d.as_raw_fd(), FICLONE, s.as_raw_fd()) } != 0 {
@@ -115,6 +123,61 @@ fn walk(root: &Path, trees: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<Path
     (dirs, files, links)
 }
 
+/// Run `job` on each item with `threads` threads.
+fn pool<T: Sync>(threads: usize, items: &[T], job: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { return };
+                    job(item);
+                }
+            });
+        }
+    });
+}
+
+/// Set the modes of the trees of `root`: sealed as in the store, or
+/// writable as in a project.
+fn modes(root: &Path, threads: usize, sealed: bool) -> f64 {
+    use std::os::unix::fs::PermissionsExt;
+    let start = Instant::now();
+    let trees = trees(root);
+    let (dirs, files, _) = walk(root, &trees);
+    let dir_mode = if sealed { 0o555 } else { 0o755 };
+    if !sealed {
+        for rel in &dirs {
+            fs::set_permissions(root.join(rel), fs::Permissions::from_mode(dir_mode)).unwrap();
+        }
+    }
+    pool(threads, &files, |rel| {
+        let path = root.join(rel);
+        let exec = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o111 != 0;
+        let mode = match (sealed, exec) {
+            (true, false) => 0o444,
+            (true, true) => 0o555,
+            (false, false) => 0o644,
+            (false, true) => 0o755,
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    });
+    if sealed {
+        for rel in dirs.iter().rev() {
+            fs::set_permissions(root.join(rel), fs::Permissions::from_mode(dir_mode)).unwrap();
+        }
+    }
+    start.elapsed().as_secs_f64()
+}
+
+fn report(what: &str, done: io::Result<()>) {
+    match done {
+        Ok(()) => println!("{what}: ok"),
+        Err(e) => println!("{what}: error {e} (errno {:?})", e.raw_os_error()),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (mode, threads, src, dst) = (
@@ -124,13 +187,39 @@ fn main() {
         PathBuf::from(&args[4]),
     );
     let start = Instant::now();
+    match mode {
+        "probe" => {
+            #[cfg(target_os = "macos")]
+            report("clonefile", clone_path(&src, &dst));
+            #[cfg(target_os = "linux")]
+            report("FICLONE", ficlone(&src, &dst));
+            return;
+        }
+        "clonetree" => {
+            report("clonefile of a directory", clone_path(&src, &dst));
+            println!("secs={:.3}", start.elapsed().as_secs_f64());
+            return;
+        }
+        "seal" | "unseal" => {
+            let secs = modes(&src, threads, mode == "seal");
+            println!("{mode} secs={secs:.3}");
+            return;
+        }
+        _ => {}
+    }
     let trees = trees(&src);
-    if mode == "clonedir" {
+    if mode == "clonedir" || mode == "clonedirw" {
         for rel in &trees {
             fs::create_dir_all(dst.join(rel).parent().unwrap()).unwrap();
             clone_path(&src.join(rel), &dst.join(rel)).unwrap();
         }
-        println!("trees={} secs={:.3}", trees.len(), start.elapsed().as_secs_f64());
+        let cloned = start.elapsed().as_secs_f64();
+        let unseal = if mode == "clonedirw" { modes(&dst, threads, false) } else { 0.0 };
+        println!(
+            "trees={} clone={cloned:.3} unseal={unseal:.3} secs={:.3}",
+            trees.len(),
+            start.elapsed().as_secs_f64()
+        );
         return;
     }
     let (dirs, files, links) = walk(&src, &trees);
@@ -154,25 +243,21 @@ fn main() {
     for rel in &links {
         std::os::unix::fs::symlink(fs::read_link(src.join(rel)).unwrap(), dst.join(rel)).unwrap();
     }
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(rel) = files.get(i) else { return };
-                    let (s, d) = (src.join(rel), dst.join(rel));
-                    let done = match mode {
-                        "clonefile" => clone_path(&s, &d),
-                        "ficlone" => ficlone(&s, &d),
-                        "hardlink" => fs::hard_link(&s, &d),
-                        _ => panic!("unknown mode {mode}"),
-                    };
-                    if let Err(e) = done {
-                        panic!("{mode} {}: {e}", s.display());
-                    }
-                }
-            });
+    pool(threads, &files, |rel| {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, d) = (src.join(rel), dst.join(rel));
+        let done = match mode {
+            "clonefile" => clone_path(&s, &d),
+            "clonefilew" => clone_path(&s, &d).and_then(|()| {
+                let m = fs::symlink_metadata(&d)?.permissions().mode() & 0o7777;
+                fs::set_permissions(&d, fs::Permissions::from_mode(m | 0o200))
+            }),
+            "ficlone" => ficlone(&s, &d),
+            "hardlink" => fs::hard_link(&s, &d),
+            _ => panic!("unknown mode {mode}"),
+        };
+        if let Err(e) = done {
+            panic!("{mode} {}: {e}", s.display());
         }
     });
     println!(

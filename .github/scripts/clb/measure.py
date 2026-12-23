@@ -15,7 +15,8 @@ with open(out, "wb") as f:
     t = time.monotonic()
     code = subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=cwd)
     wall = time.monotonic() - t
-rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+use = resource.getrusage(resource.RUSAGE_CHILDREN)
+rss, cpu = use.ru_maxrss, use.ru_utime + use.ru_stime
 if sys.platform != "darwin":
     rss *= 1024
-print(f"{label} wall={wall:.3f}s rss={rss >> 20}MiB exit={code}", flush=True)
+print(f"{label} wall={wall:.3f}s rss={rss >> 20}MiB cpu={cpu:.1f}s exit={code}", flush=True)
