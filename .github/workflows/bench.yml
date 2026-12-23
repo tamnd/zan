@@ -17,12 +17,17 @@ name: Bench
 # fails 1% of the requests and adds a delay to 5%. Full gets and gets of
 # one module with its imports, each with a fresh cache and no build files.
 # The tree is checked after each run.
+#
+# fork: download the Linux programs of a tamnd/leantar release for the
+# arch of the runner, check them against sha256.sum, and unpack the set
+# with each of them and with the leantar of the toolchain. The trees must
+# be the same.
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "io, cold or faults."
+        description: "io, cold, faults or fork."
         required: true
         default: "io"
       lean:
@@ -56,6 +61,10 @@ on:
         description: "faults: the module of the small runs."
         required: false
         default: "Mathlib.Topology.Basic"
+      release:
+        description: "fork: the tag of the tamnd/leantar release."
+        required: false
+        default: "v0.1.21-zan.1"
 
 permissions:
   contents: read
@@ -96,6 +105,7 @@ jobs:
           FULL: ${{ inputs.full }}
           SMALL: ${{ inputs.small }}
           MODULE: ${{ inputs.module }}
+          RELEASE: ${{ inputs.release }}
         run: |
           sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit: $1"; exit 1; }; }
           sha "$AFTER"
@@ -103,6 +113,7 @@ jobs:
             io) sha "$LEANTAR" ;;
             cold) sha "$BEFORE" ;;
             faults) ;;
+            fork) [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-zan\.[0-9]+$ ]] || { echo "bad release"; exit 1; } ;;
             *) echo "bad mode"; exit 1 ;;
           esac
           [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
@@ -194,6 +205,60 @@ jobs:
           rm -rf "$HOME/.cache/mathlib"
           ls -la "$ZAN_CACHE_DIR" bench/.lake
           df -h /
+
+      - name: Unpack with the programs of the release
+        if: inputs.mode == 'fork'
+        env:
+          RELEASE: ${{ inputs.release }}
+          LEAN: ${{ inputs.lean }}
+        run: |
+          arch=$(uname -m)
+          dl=$RUNNER_TEMP/release
+          mkdir -p "$dl"
+          base=https://github.com/tamnd/leantar/releases/download/$RELEASE
+          curl -sSfL --retry 3 -o "$dl/sha256.sum" "$base/sha256.sum"
+          names=()
+          for libc in gnu musl; do
+            name=leantar-$RELEASE-$arch-unknown-linux-$libc
+            curl -sSfL --retry 3 -o "$dl/$name.tar.gz" "$base/$name.tar.gz"
+            names+=("$name")
+          done
+          (cd "$dl" && sha256sum -c --ignore-missing sha256.sum)
+          echo "glibc of the runner: $(ldd --version | head -n 1)"
+          b=$RUNNER_TEMP/bin
+          for name in "${names[@]}"; do
+            mkdir -p "$dl/x" && tar -C "$dl/x" -xzf "$dl/$name.tar.gz"
+            libc=${name##*-}
+            cp "$dl/x/$name/leantar" "$b/leantar-$libc"
+            echo "$libc: $("$b/leantar-$libc" --version), $(file -b "$b/leantar-$libc" | cut -d, -f1-2)"
+          done
+          echo "GLIBC_ versions of the gnu program: $(objdump -T "$b/leantar-gnu" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tr '\n' ' ')"
+          results=$RUNNER_TEMP/results.tsv
+          : > "$results"
+          for build in official gnu musl; do
+            out=$RUNNER_TEMP/out-$build
+            rm -rf "$out"; mkdir -p "$out"
+            sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
+            cat "$RUNNER_TEMP"/set/* > /dev/null
+            read -r wall user sys rss < <(python3 -I .github/bench/unpack.py "$b/leantar-$build" "$RUNNER_TEMP/list" "$out" "$(( $(nproc) / 2 ))")
+            tree=$(python3 -I .github/bench/tree.py "$out")
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$build" "$wall" "$user" "$sys" "$rss" "$tree" | tee -a "$results"
+            rm -rf "$out"
+          done
+          ref=$(awk -F'\t' '$1 == "official" { print $6 }' "$results")
+          {
+            echo "## The programs of $RELEASE on $(nproc) cores, $arch, Lean $LEAN"
+            echo
+            echo "Set: $(wc -l < "$RUNNER_TEMP/list") .ltar files, $(du -sb "$RUNNER_TEMP/set" | cut -f1) bytes. Tree of the toolchain's leantar: $ref."
+            echo
+            echo "| build | wall s | user s | sys s | max RSS KiB | tree | same |"
+            echo "|---|---|---|---|---|---|---|"
+            while IFS=$'\t' read -r build wall user sys rss tree; do
+              same=no; [ "$tree" = "$ref" ] && same=yes
+              echo "| $build | $wall | $user | $sys | $rss | $tree | $same |"
+            done < "$results"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$(cut -f6 "$results" | sort -u | wc -l)" = 1 ]
 
       - name: Unpack into tmpfs, the root disk and /mnt
         if: inputs.mode == 'io'
