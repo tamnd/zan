@@ -1,0 +1,4 @@
+# A test that hangs fails after eight minutes, and nextest shows its output.
+# Without this limit, the CI job stops after 30 minutes and shows nothing.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 8 }

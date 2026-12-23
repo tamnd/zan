@@ -2,7 +2,7 @@
 //! other toolchain commands.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zan_catalogue::{Catalogue, Platform};
@@ -12,9 +12,9 @@ use zan_errors::{Code, Diagnostic};
 use zan_output::{Event, Mode, format};
 use zan_store::Store;
 use zan_toolchain::{Dirs, Outcome, Source};
-use zan_version::Channel;
+use zan_version::{Channel, ToolchainName};
 
-use crate::Output;
+use crate::{Output, active};
 
 /// The shortest time between two progress updates.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -166,6 +166,50 @@ fn syncs(value: Option<&std::ffi::OsStr>) -> bool {
     !value.is_some_and(is_on)
 }
 
+/// Say that a toolchain was installed before.
+fn show_present(name: &str, path: &Path, out: &Output) {
+    out.event(
+        &Event::new("toolchain.present", out.elapsed_ms())
+            .field("name", name)
+            .field("path", path.display().to_string()),
+    );
+    out.summary(&format!("{name} is already installed"));
+}
+
+/// The name and the directory of an installed toolchain, for an offline
+/// zan. A channel is its newest installed toolchain, and a note says so.
+/// A toolchain of elan counts too, because zan uses it.
+fn installed_offline(
+    cx: &Context,
+    name: &str,
+    out: &Output,
+) -> Result<(String, PathBuf), Diagnostic> {
+    let remote = match zan_toolchain::parse(name, &cx.cwd).map_err(|e| e.to_diagnostic())? {
+        ToolchainName::Remote(remote) => remote,
+        other => return Err(zan_toolchain::Error::NotRelease(other.to_string()).to_diagnostic()),
+    };
+    let name = match remote.channel {
+        Some(channel) => {
+            let name =
+                active::offline_channel(cx, &remote, channel).map_err(|e| e.to_diagnostic())?;
+            out.note(&active::offline_note(&name));
+            name
+        }
+        None => ToolchainName::Remote(remote.clone()),
+    };
+    let found = zan_toolchain::locate(&cx.dirs, &name).map(|(path, _)| path);
+    let name = name.to_string();
+    // As online, a toolchain directory with no `lean` counts too.
+    let found = found.or_else(|| {
+        let mut all = zan_toolchain::installed(&cx.dirs).ok()?.into_iter();
+        all.find(|t| t.name == name).map(|t| t.path)
+    });
+    match found {
+        Some(path) => Ok((name, path)),
+        None => Err(active::offline_error(cx, &remote).to_diagnostic()),
+    }
+}
+
 fn install_one(
     store: &Store,
     client: &zan_http::Client,
@@ -174,6 +218,11 @@ fn install_one(
     name: &str,
     out: &Output,
 ) -> Result<PathBuf, Diagnostic> {
+    if cx.offline {
+        let (name, path) = installed_offline(cx, name, out)?;
+        show_present(&name, &path, out);
+        return Ok(path);
+    }
     let target = zan_toolchain::resolve(name, &cx.cwd, cx.catalogue(), platform)
         .map_err(|e| e.to_diagnostic())?;
     let canonical = target.name.to_string();
@@ -182,12 +231,7 @@ fn install_one(
     bar.clear();
     match outcome.map_err(|e| e.to_diagnostic())? {
         Outcome::Present(path) => {
-            out.event(
-                &Event::new("toolchain.present", out.elapsed_ms())
-                    .field("name", canonical.as_str())
-                    .field("path", path.display().to_string()),
-            );
-            out.summary(&format!("{canonical} is already installed"));
+            show_present(&canonical, &path, out);
             Ok(path)
         }
         Outcome::Installed(done) => {

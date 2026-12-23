@@ -92,6 +92,9 @@ pub struct GlobalArgs {
     pub json: bool,
 
     /// Do not use the network. Fail if the operation needs data that is not in the store.
+    ///
+    /// zan and its git make no connection. zan cannot stop the network use
+    /// of a program that you run through a proxy, for example `lake build`.
     #[arg(long, global = true, env = "ZAN_OFFLINE", value_parser = FlagParser)]
     pub offline: bool,
 

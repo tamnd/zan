@@ -178,6 +178,16 @@ impl RemoteUrl {
         redact(&self.text)
     }
 
+    /// The user name of the URL, with no password.
+    pub(crate) fn user(&self) -> Option<&str> {
+        let authority = match self.text.find("://") {
+            Some(at) => self.text[at + 3..].split('/').next()?,
+            None => self.text.split(':').next()?,
+        };
+        let (user, _) = authority.rsplit_once('@')?;
+        Some(user.split_once(':').map_or(user, |(name, _)| name))
+    }
+
     /// A warning for a protocol with no encryption, or `None`.
     pub fn warning(&self) -> Option<String> {
         match self.scheme {

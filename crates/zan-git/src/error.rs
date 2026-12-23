@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use zan_errors::{Code, Diagnostic};
 
-use crate::git::{GitVersion, MIN_VERSION};
-use crate::url::Scheme;
+use crate::git::{Git, GitVersion, MIN_VERSION};
+use crate::rev::Rev;
+use crate::url::{RemoteUrl, Scheme};
 
 /// An error from `zan-git`.
 #[derive(Debug)]
@@ -107,6 +108,13 @@ pub enum Error {
         /// What zan did, for example `fetch`.
         op: &'static str,
     },
+    /// Offline mode is on, and the store does not have the data.
+    Offline {
+        /// The URL with no password.
+        url: String,
+        /// What the store does not have.
+        missing: NotInStore,
+    },
     /// The target directory of a checkout exists.
     Exists {
         /// The directory.
@@ -127,7 +135,56 @@ pub enum Error {
     },
 }
 
+/// The data of a remote that [`Error::Offline`] is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotInStore {
+    /// The branches and tags.
+    Refs,
+    /// This commit.
+    Commit(String),
+    /// The files of this commit, or a part of them.
+    Files(String),
+    /// The Git LFS files of this commit.
+    Lfs(String),
+}
+
 impl Error {
+    /// The error for a git command that failed because offline mode is on
+    /// and the store does not have all files of `rev`. Each other error
+    /// stays as it is.
+    pub(crate) fn or_offline(self, git: &Git, rev: &Rev, from: &RemoteUrl) -> Self {
+        let words = ["not allowed", "promisor remote", "lazy fetching disabled"];
+        if git.is_offline() && self.git_says(&words) {
+            return Error::Offline {
+                url: from.redacted(),
+                missing: NotInStore::Files(rev.to_string()),
+            };
+        }
+        self.or_lfs_offline(git, rev, from)
+    }
+
+    /// Like [`Error::or_offline`], only for the files of Git LFS, which are
+    /// not in the objects of `rev`.
+    pub(crate) fn or_lfs_offline(self, git: &Git, rev: &Rev, from: &RemoteUrl) -> Self {
+        if git.is_offline() && self.git_says(&["filter lfs failed"]) {
+            return Error::Offline {
+                url: from.redacted(),
+                missing: NotInStore::Lfs(rev.to_string()),
+            };
+        }
+        self
+    }
+
+    /// Whether git failed and its output has one of `words`.
+    fn git_says(&self, words: &[&str]) -> bool {
+        let Error::Git { stderr, .. } = self else {
+            return false;
+        };
+        let text = stderr.to_ascii_lowercase();
+        words.iter().any(|w| text.contains(w))
+    }
+
     pub(crate) fn io(op: &'static str, path: impl Into<PathBuf>) -> impl FnOnce(io::Error) -> Self {
         let path = path.into();
         move |source| Error::Io { op, path, source }
@@ -147,6 +204,7 @@ impl Error {
             Error::Git { stderr, .. } => git_code(stderr),
             Error::NotFetched { .. } | Error::NotAFile { .. } => Code::GitNotFound,
             Error::Exists { .. } | Error::Stopped { .. } => Code::Internal,
+            Error::Offline { .. } => Code::OfflineMissing,
             Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => io_code(e.kind()),
             Error::Lock(_) => Code::LockTimeout,
             Error::Io { source, .. } => io_code(source.kind()),
@@ -205,6 +263,9 @@ impl Error {
                     diagnostic = diagnostic.detail(line.to_owned());
                 }
                 diagnostic
+            }
+            Error::Offline { .. } => {
+                diagnostic.hint("Run the same command once without --offline")
             }
             Error::Lock(_) => {
                 diagnostic.hint("Another zan process fetches from this repository. Wait for it, or set ZAN_LOCK_TIMEOUT")
@@ -325,6 +386,23 @@ impl fmt::Display for Error {
                 write!(f, "git fetch from {url} did not give the commit {rev}")
             }
             Error::Stopped { op } => write!(f, "zan stopped git {op}"),
+            Error::Offline { url, missing } => {
+                match missing {
+                    NotInStore::Refs => write!(f, "zan has no saved refs of {url}"),
+                    NotInStore::Commit(rev) => {
+                        write!(f, "the commit {rev} of {url} is not in the store")
+                    }
+                    NotInStore::Files(rev) => write!(
+                        f,
+                        "the store does not have all files of the commit {rev} of {url}"
+                    ),
+                    NotInStore::Lfs(rev) => write!(
+                        f,
+                        "the store does not have the Git LFS files of the commit {rev} of {url}"
+                    ),
+                }?;
+                f.write_str(", and offline mode is on")
+            }
             Error::Exists { path } => write!(f, "`{}` exists", path.display()),
             Error::Lock(e) => e.fmt(f),
             Error::Fs(e) => e.fmt(f),

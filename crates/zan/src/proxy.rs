@@ -16,6 +16,12 @@
 //! `lean-toolchain`, Lake stops with exit code 4 and does not start elan.
 //! zan then runs the same Lake command again with the new toolchain. So
 //! zan waits for `lake` on all systems and does not replace itself.
+//!
+//! With `ZAN_OFFLINE`, zan does not install the toolchain, and gives Z0101
+//! if it is not there. The work that zan does itself, for example
+//! `lake exe cache get`, uses no network. All other programs run with no
+//! change: zan cannot stop the network use of Lake, Lean and the code of a
+//! package.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
@@ -161,6 +167,10 @@ pub(crate) fn lake_quiet_in(
 
 /// The steps of [`lake_in`]. `vars` are added to the environment, and
 /// `stdout` gives the stdout of each run.
+///
+/// zan does not start a Lake command that downloads when it is offline.
+/// To be safe, the git of this Lake then can use only a remote on the
+/// disk. zan cannot stop the other downloads of Lake and of a lakefile.
 fn run_lake(
     dir: &Path,
     toolchain: Option<&str>,
@@ -174,6 +184,7 @@ fn run_lake(
         directory: Some(dir.to_path_buf()),
         ..global.clone()
     };
+    let offline = global.offline;
     // `prepare` finds the proxies from `argv[0]`.
     let line = [std::env::args_os().next().unwrap_or_default()];
     let start = |prepared: Prepared| {
@@ -181,6 +192,7 @@ fn run_lake(
         command
             .args(args)
             .envs(vars.iter().copied())
+            .envs(offline.then_some(("GIT_ALLOW_PROTOCOL", "file")))
             .current_dir(dir)
             .stdout(stdout());
         let status = wait(command);
@@ -448,8 +460,8 @@ fn offline_note(found: &Found) {
     let note = painter().paint(Style::Hint, "note");
     let _ = writeln!(
         io::stderr().lock(),
-        "{note}: zan is offline, so it uses '{}', the newest installed toolchain of the channel",
-        found.name
+        "{note}: {}",
+        active::offline_note(&found.name)
     );
 }
 
@@ -472,7 +484,10 @@ pub(crate) fn toolchain_dir(
     )
 }
 
-/// Install the active toolchain. Only a release can be installed.
+/// Install the active toolchain. Only a release can be installed. An
+/// offline zan gives Z0101 before it says that it installs something, and
+/// before it looks in the catalogue. So a release that the catalogue does
+/// not know gives the same error.
 pub(crate) fn install(
     cx: &Context,
     global: &GlobalArgs,
@@ -481,6 +496,9 @@ pub(crate) fn install(
     let ToolchainName::Remote(remote) = &found.name else {
         return Err(zan_toolchain::not_found(&cx.dirs, &found.name).to_diagnostic());
     };
+    if cx.offline {
+        return Err(active::offline_error(cx, remote).to_diagnostic());
+    }
     let note = painter().paint(Style::Hint, "note");
     let _ = writeln!(
         io::stderr().lock(),
@@ -488,11 +506,6 @@ pub(crate) fn install(
         active::why(&found.resolution.active.reason, cx)
     );
     let installer = Installer::new(cx, global)?;
-    // Offline, zan stops before it looks in the catalogue, so a release
-    // that the catalogue does not know gives the same error.
-    if cx.offline {
-        return Err(zan_toolchain::Error::Offline(remote.to_string()).to_diagnostic());
-    }
     let out = Output::new(global);
     installer.install(cx, &remote.to_string(), &out)
 }

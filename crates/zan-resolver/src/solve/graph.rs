@@ -451,7 +451,7 @@ impl Gather<'_> {
             return Ok(());
         }
         let url = offer.url().unwrap_or_default().to_owned();
-        let found = match self.source.refs(&url) {
+        let found = match self.source.refs_for(&url, input) {
             Ok(refs) => git::find_ref(&refs, input).cloned(),
             Err(e) if e.code == Code::GitNotFound => None,
             Err(cause) => {
@@ -637,8 +637,9 @@ impl Gather<'_> {
         let origin = match rev {
             Some(rev) if is_sha(rev) => Origin::Commit,
             _ => {
-                let refs = self.source.refs(&url).unwrap_or_default();
-                let found = git::find_ref(&refs, rev.unwrap_or("master"));
+                let name = rev.unwrap_or("master");
+                let refs = self.source.refs_for(&url, name).unwrap_or_default();
+                let found = git::find_ref(&refs, name);
                 let head = refs.head.as_deref().unwrap_or("HEAD");
                 let full = found.map_or(head, |r| &r.name);
                 match full.strip_prefix("refs/tags/") {

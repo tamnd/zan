@@ -70,6 +70,20 @@ jobs:
         with:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast
+      # The tests of `--offline` again, in a network namespace that has no
+      # interface. They are the binaries of the step before.
+      - name: Test --offline with no network
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          bins="$(cargo test --workspace --locked --no-run --message-format=json |
+            jq -r 'select(.executable != null and .target.name == "offline").executable')"
+          count=0
+          for bin in ${bins}; do
+            sudo unshare -n env ZAN_TEST_NO_NETWORK=1 "${bin}"
+            count=$((count + 1))
+          done
+          # One binary of `zan` and one of `zan-git`.
+          [ "${count}" -eq 2 ]
       - run: cargo test --workspace --doc --locked
 
   installer:

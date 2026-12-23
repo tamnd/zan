@@ -40,7 +40,7 @@ fn is_branch(source: &mut dyn Source, pin: &PinOf) -> bool {
     if input.len() >= 7 && pin.rev.starts_with(input) {
         return false;
     }
-    match source.refs(&pin.url) {
+    match source.refs_for(&pin.url, input) {
         Ok(refs) => match find_ref(&refs, input) {
             Some(r) if r.name.starts_with("refs/tags/") => false,
             _ => !is_full_sha(input),
@@ -61,7 +61,7 @@ pub fn lasting_rev(
     input_rev: Option<&str>,
 ) -> String {
     let tag = input_rev.filter(|input| {
-        source.refs(url).is_ok_and(|refs| {
+        source.refs_for(url, input).is_ok_and(|refs| {
             find_ref(&refs, input)
                 .is_some_and(|r| r.name.starts_with("refs/tags/") && r.commit() == rev)
         })

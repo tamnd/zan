@@ -91,6 +91,7 @@ pub struct Git {
     env: Vec<(OsString, OsString)>,
     /// Set for [`Git::unattended`]: git stops when this is `true`.
     stop: Option<Arc<AtomicBool>>,
+    offline: bool,
 }
 
 impl Git {
@@ -112,6 +113,7 @@ impl Git {
             version: MIN_VERSION,
             env,
             stop: None,
+            offline: false,
         };
         let output = git
             .base()
@@ -151,6 +153,27 @@ impl Git {
         self
     }
 
+    /// Sets offline mode. Then no git process uses the network:
+    /// - git may use no protocol, only `file` for a remote on the disk, so
+    ///   it starts no `ssh` and no credential helper;
+    /// - git does not run the filter of Git LFS, which downloads files.
+    #[must_use]
+    pub fn offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    /// Whether offline mode is on.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Whether git can ask the remote `from`: it is on the disk, or offline
+    /// mode is off.
+    pub(crate) fn can_ask(&self, from: &RemoteUrl) -> bool {
+        !self.offline || from.scheme() == Scheme::File
+    }
+
     /// The path or name of the program.
     pub fn program(&self) -> &Path {
         &self.program
@@ -186,11 +209,27 @@ impl Git {
         cmd
     }
 
-    /// A command for local work. It allows no network protocol.
+    /// A command for local work.
     pub(crate) fn local(&self) -> Command {
         let mut cmd = self.base();
-        protocols(&mut cmd, &[]);
+        self.protocols(&mut cmd, None);
         cmd
+    }
+
+    /// Sets the protocols that git may use: https and ssh, and the one of
+    /// `from`. In offline mode this is only `file`, if `from` uses it.
+    fn protocols(&self, cmd: &mut Command, from: Option<Scheme>) {
+        if self.offline {
+            let file = from.filter(|scheme| *scheme == Scheme::File);
+            protocols(cmd, file.as_slice());
+            // With no command for a filter that the user's config requires,
+            // git stops at the first LFS file.
+            cmd.args(["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge="]);
+            return;
+        }
+        let mut allowed = vec![Scheme::Https, Scheme::Ssh];
+        allowed.extend(from.filter(|scheme| !allowed.contains(scheme)));
+        protocols(cmd, &allowed);
     }
 
     /// A command that can fetch from `from`. It allows https and ssh, and
@@ -205,7 +244,7 @@ impl Git {
     /// server has no version 2, git uses version 0.
     pub(crate) fn remote(&self, from: &RemoteUrl) -> Command {
         let mut cmd = self.base();
-        protocols(&mut cmd, &[from.scheme()]);
+        self.protocols(&mut cmd, Some(from.scheme()));
         cmd.args(["-c", "protocol.version=2", "-c"])
             .arg(config_arg("remote.origin.url", from.as_str()));
         cmd
@@ -308,16 +347,10 @@ fn read_all(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>>
     })
 }
 
-/// Sets the allowed protocols: https and ssh, and `extra`. All other
-/// protocols, also `ext`, are not allowed. `GIT_ALLOW_PROTOCOL` wins over
-/// the config of git, so the user's config cannot allow more.
-fn protocols(cmd: &mut Command, extra: &[Scheme]) {
-    let mut allowed = vec![Scheme::Https, Scheme::Ssh];
-    for scheme in extra {
-        if !allowed.contains(scheme) {
-            allowed.push(*scheme);
-        }
-    }
+/// Sets the allowed protocols. All other protocols, also `ext`, are not
+/// allowed. `GIT_ALLOW_PROTOCOL` wins over the config of git, so the user's
+/// config cannot allow more.
+fn protocols(cmd: &mut Command, allowed: &[Scheme]) {
     cmd.arg("-c").arg("protocol.allow=never");
     for scheme in Scheme::ALL {
         let value = if allowed.contains(&scheme) {
@@ -329,7 +362,11 @@ fn protocols(cmd: &mut Command, extra: &[Scheme]) {
             .arg(format!("protocol.{}.allow={value}", scheme.as_str()));
     }
     cmd.arg("-c").arg("protocol.ext.allow=never");
-    let list: Vec<&str> = allowed.iter().map(|s| s.as_str()).collect();
+    let mut list: Vec<&str> = allowed.iter().map(|s| s.as_str()).collect();
+    if list.is_empty() {
+        // No protocol has this name, so git allows none.
+        list.push("none");
+    }
     cmd.env("GIT_ALLOW_PROTOCOL", list.join(":"));
 }
 
@@ -404,6 +441,7 @@ mod tests {
             version: MIN_VERSION,
             env: Vec::new(),
             stop: None,
+            offline: false,
         }
     }
 
@@ -446,6 +484,24 @@ mod tests {
         assert_eq!(env(&cmd, "GIT_ALLOW_PROTOCOL").unwrap(), "https:ssh:http");
         assert_eq!(env(&cmd, "LC_ALL").unwrap(), "C");
         assert!(cmd.get_envs().any(|(k, v)| k == "LANGUAGE" && v.is_none()));
+    }
+
+    #[test]
+    fn an_offline_command_allows_only_a_remote_on_the_disk() {
+        let git = git().offline(true);
+        let none = |cmd: &Command| {
+            assert_eq!(env(cmd, "GIT_ALLOW_PROTOCOL").unwrap(), "none");
+            let args = args(cmd);
+            assert!(!args.iter().any(|a| a.contains("allow=always")), "{args:?}");
+            assert!(args.contains(&"filter.lfs.process=".to_owned()));
+        };
+        none(&git.local());
+        for url in ["https://h/a", "http://h/a", "git://h/a", "git@host:a"] {
+            none(&git.remote(&RemoteUrl::parse(url, Origin::User).unwrap()));
+        }
+        let cmd = git.remote(&RemoteUrl::parse("/a", Origin::User).unwrap());
+        assert_eq!(env(&cmd, "GIT_ALLOW_PROTOCOL").unwrap(), "file");
+        assert!(args(&cmd).contains(&"protocol.https.allow=never".to_owned()));
     }
 
     #[test]

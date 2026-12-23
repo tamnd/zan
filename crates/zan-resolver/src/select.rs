@@ -328,7 +328,11 @@ impl SelectError {
                     nearest.iter().map(|tag| ToolchainVer::parse(tag)),
                 ))
             }
-            SelectError::Source { cause, .. } => diagnostic.cause(cause.message.clone()),
+            SelectError::Source { cause, .. } => {
+                // The headline already ends with the message of the cause.
+                let hints = cause.hints.iter();
+                hints.fold(diagnostic, |d, hint| d.hint(hint.clone()))
+            }
             _ => diagnostic,
         }
     }
@@ -519,7 +523,7 @@ pub fn at_rev(
 ) -> Result<Option<Newest>, SelectError> {
     let path = toolchain_path(wanted)?;
     let refs = source
-        .refs(wanted.url)
+        .refs_for(wanted.url, rev)
         .map_err(|cause| source_error(wanted, cause))?;
     let (commit, tag) = match crate::git::find_ref(&refs, rev) {
         Some(r) => (r.commit().to_owned(), r.name.starts_with("refs/tags/")),

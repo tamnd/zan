@@ -569,6 +569,10 @@ fn report(
 /// toolchain. The `lake` proxy has the toolchain already, and runs
 /// `lake env`: Lake loads the workspace as it does before each command,
 /// and zan keeps a record of that run (see [`remember_workspace`]).
+///
+/// Lake downloads when it clones. So an offline zan makes the clones
+/// itself, from its Git store, also in the `lake` proxy. If only Lake can
+/// make them, zan gives Z0101 and does not start Lake.
 fn open_project(
     root: &Path,
     toolchain: &Toolchain<'_, '_>,
@@ -580,14 +584,15 @@ fn open_project(
         Err(missing @ MathlibError::PackageMissing { .. }) => missing,
         result => return result.map_err(|e| e.to_diagnostic()),
     };
+    let in_lake = matches!(toolchain, Toolchain::Lake(_));
     let toolchain = match toolchain {
-        Toolchain::Lake(dir) => *dir,
-        _ if zan_can_clone(root) => {
+        _ if (global.offline || !in_lake) && zan_can_clone(root) => {
             out.note(&format!("{missing}, so zan clones the packages first"));
             let store = Store::open(store_root).map_err(|e| e.to_diagnostic())?;
-            crate::update::clone_missing(root, &store, out)?;
+            crate::update::clone_missing(root, &store, global.offline, out)?;
             return Project::open(root).map_err(|e| e.to_diagnostic());
         }
+        _ if global.offline => return Err(offline_missing(root, &missing)),
         // Lake needs the toolchain, so this waits for the install.
         _ => toolchain.dir()?,
     };
@@ -601,6 +606,38 @@ fn open_project(
             .cause(format!("`lake env` failed ({status})")));
     }
     Project::open(root).map_err(|e| e.to_diagnostic())
+}
+
+/// The error of an offline zan for the package of `missing`, which only
+/// Lake can clone.
+fn offline_missing(root: &Path, missing: &MathlibError) -> Diagnostic {
+    let diagnostic = Diagnostic::new(
+        Code::OfflineMissing,
+        format!("{missing}, and offline mode is on"),
+    );
+    let MathlibError::PackageMissing { name, .. } = missing else {
+        return diagnostic;
+    };
+    let url = fs::read(root.join(zan_manifest::DEFAULT_MANIFEST_FILE))
+        .ok()
+        .and_then(|bytes| zan_manifest::parse(&bytes).ok())
+        .and_then(|manifest| {
+            manifest.packages.into_iter().find_map(|entry| {
+                let same = entry.name.to_string_unescaped() == *name;
+                match entry.source {
+                    zan_manifest::Source::Git { url, .. } if same => Some(url),
+                    _ => None,
+                }
+            })
+        });
+    let diagnostic = match url {
+        Some(url) => diagnostic.detail(format!(
+            "`lake env` clones it from its URL in the manifest: {}",
+            zan_git::redact(&url)
+        )),
+        None => diagnostic,
+    };
+    diagnostic.hint("Run the same command once without --offline")
 }
 
 /// The oldest manifest version that zan clones from. Lake reads older

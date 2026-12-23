@@ -246,6 +246,8 @@ fn git_repositories_are_sized_and_kept_by_gc_and_prune() {
         .iter()
         .map(|f| repo.join(f))
         .chain([git.join("0123456789abcdef.lock")])
+        // The saved refs of the repository.
+        .chain([home.cache().join("index-v1/refs/0123456789abcdef")])
         .collect();
     for path in &paths {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -257,6 +259,7 @@ fn git_repositories_are_sized_and_kept_by_gc_and_prune() {
     let out = home.run(&["cache", "size"]);
     let text = stdout(&out);
     assert!(text.contains("  git (7 files)"), "{text}");
+    assert!(text.contains("  index (1 file)"), "{text}");
 
     let out = home.run(&["cache", "prune"]);
     assert!(out.status.success(), "{}", stderr(&out));

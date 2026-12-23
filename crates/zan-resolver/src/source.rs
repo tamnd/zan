@@ -158,16 +158,18 @@ pub enum ConfigLang {
 /// failure, it goes on too.
 pub trait Source {
     /// The refs of the Git remote at `url`.
+    /// They can be only `HEAD`, the branches and the tags.
     fn refs(&mut self, url: &str) -> Result<Refs, SourceError>;
 
-    /// The branches and tags of the Git remote at `url`, with no `HEAD`.
-    /// A remote can have many other refs, such as `refs/pull/*` on
-    /// GitHub, so this answer can be much smaller than that of
-    /// [`Source::refs`]. The answer can also have more refs. The default
-    /// answer is `None`, and the resolver then asks [`Source::refs`].
-    fn branches_and_tags(&mut self, url: &str) -> Result<Option<Refs>, SourceError> {
-        let _ = url;
-        Ok(None)
+    /// The refs of the Git remote at `url`, for a search of `rev` in them.
+    /// If [`names_other_ref`] is true for `rev`, a source whose
+    /// [`Source::refs`] gives only the branches and the tags must give all
+    /// refs here. The default answer is [`Source::refs`].
+    ///
+    /// [`names_other_ref`]: crate::names_other_ref
+    fn refs_for(&mut self, url: &str, rev: &str) -> Result<Refs, SourceError> {
+        let _ = rev;
+        self.refs(url)
     }
 
     /// The commit of the object `oid` in the remote at `url`, if the remote
@@ -182,6 +184,15 @@ pub trait Source {
     fn short_commit(&mut self, url: &str, rev: &str) -> Result<Option<String>, SourceError> {
         let _ = (url, rev);
         Ok(None)
+    }
+
+    /// The error for a revision that is not in the answer of
+    /// [`Source::refs`], when that answer can be old. The remote can have
+    /// the revision now, so the resolver gives this error in place of "not
+    /// found". The default answer is `None`: the refs are the refs of now.
+    fn missing_ref(&mut self, url: &str, rev: &str) -> Option<SourceError> {
+        let _ = (url, rev);
+        None
     }
 
     /// The bytes of a file, or `None` if there is no file.

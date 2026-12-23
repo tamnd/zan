@@ -98,7 +98,7 @@ fn upgrade(args: &UpgradeArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
     if global.locked {
         return Err(Error::Locked.into());
     }
-    with_session(global, |session| {
+    with_session(global, out, |session| {
         if session.found.lang == ConfigLang::Lean {
             return match lean_lines(session, args, out)? {
                 Some(error) => Err(error.into()),

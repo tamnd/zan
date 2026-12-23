@@ -108,6 +108,11 @@ pub(crate) fn get(
         for cause in e.causes() {
             diagnostic = diagnostic.cause(format!("{name}: {cause}"));
         }
+        for hint in e.hints() {
+            if !diagnostic.hints().contains(hint) {
+                diagnostic = diagnostic.hint(hint.clone());
+            }
+        }
     }
     Err(diagnostic)
 }

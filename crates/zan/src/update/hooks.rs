@@ -39,6 +39,10 @@
 //! outside a sandbox. Then zan stops with Z0318 from
 //! `zan_probe::check_unsandboxed` before it writes anything.
 //!
+//! `lake update` also asks the remotes of the packages. So an offline zan
+//! does not run the hooks. It names the packages with hooks and gives the
+//! command that runs them later.
+//!
 //! If a branch moved while Lake ran, Lake can write another manifest. zan
 //! keeps the files of Lake and names the packages that changed.
 
@@ -144,6 +148,25 @@ fn changes_manifest(last: &Last<'_>) -> bool {
     last.disk.start.manifest.bytes.as_deref() != Some(last.resolution.text.as_bytes())
 }
 
+/// The arguments of the `lake update` that runs the hooks for `packages`.
+fn update_args<'p>(packages: &'p [String], job: &Job) -> Vec<&'p str> {
+    let mut args = vec!["update"];
+    args.extend(packages.iter().map(String::as_str));
+    if !job.update_toolchain {
+        args.push("--keep-toolchain");
+    }
+    args
+}
+
+/// The warning of an offline zan, with the command that runs the hooks.
+fn offline_warning(hooks: &Hooks, args: &[&str]) -> String {
+    format!(
+        "zan is offline, so it did not run the post_update hooks of {}. Run `lake {}` when you have a network",
+        hooks.list(),
+        args.join(" ")
+    )
+}
+
 /// Stop before zan writes anything if Lake would run the hooks outside a
 /// sandbox that the user asks for.
 pub(crate) fn check(last: &Last<'_>, job: &Job, global: &GlobalArgs) -> Result<(), Diagnostic> {
@@ -151,7 +174,10 @@ pub(crate) fn check(last: &Last<'_>, job: &Job, global: &GlobalArgs) -> Result<(
     let Some((package, _)) = hooks.others.first() else {
         return Ok(());
     };
-    if job.hooks == HookMode::Skip || !changes_manifest(last) || lake_packages(last, job).is_none()
+    if global.offline
+        || job.hooks == HookMode::Skip
+        || !changes_manifest(last)
+        || lake_packages(last, job).is_none()
     {
         return Ok(());
     }
@@ -187,7 +213,7 @@ fn sandbox_check(
 }
 
 /// Show what a run without `--dry-run` would do with the hooks.
-pub(crate) fn show_plan(last: &Last<'_>, job: &Job, out: &Output) {
+pub(crate) fn show_plan(last: &Last<'_>, job: &Job, global: &GlobalArgs, out: &Output) {
     let hooks = Hooks::of_last(last);
     if job.hooks == HookMode::Skip || hooks.others.is_empty() || !changes_manifest(last) {
         return;
@@ -195,6 +221,13 @@ pub(crate) fn show_plan(last: &Last<'_>, job: &Job, out: &Output) {
     if lake_packages(last, job).is_none() {
         out.summary(&format!(
             "would not run the post_update hooks of {}, because each `lake update` that runs them can also move a package",
+            hooks.list()
+        ));
+        return;
+    }
+    if global.offline {
+        out.summary(&format!(
+            "would not run the post_update hooks of {}, because zan is offline",
             hooks.list()
         ));
         return;
@@ -245,6 +278,11 @@ pub(crate) fn run(
         ));
         return Ok(Ended::Done);
     };
+    let args = update_args(&packages, job);
+    if global.offline {
+        out.warn(&offline_warning(&hooks, &args));
+        return Ok(Ended::Done);
+    }
     out.summary(&format!(
         "Running post_update hooks via Lake: {}",
         hooks.list()
@@ -254,11 +292,6 @@ pub(crate) fn run(
     }
     let toolchain_file = ws.join(TOOLCHAIN_FILE);
     let toolchain_before = std::fs::read(&toolchain_file).ok();
-    let mut args = vec!["update"];
-    args.extend(packages.iter().map(String::as_str));
-    if !job.update_toolchain {
-        args.push("--keep-toolchain");
-    }
     let status = crate::proxy::lake_with_vars_in(
         ws,
         Some(last.toolchain),
@@ -429,6 +462,26 @@ mod tests {
         assert_eq!(hooks.list(), "w (unknown), x (1)");
         let note = hooks.unknown_note().unwrap();
         assert!(note.starts_with("zan could not count the post_update hooks of `w`,"));
+    }
+
+    #[test]
+    fn the_offline_warning_has_the_packages_and_the_command() {
+        let hooks = Hooks::of(&counts(&[("w", Some(2))]), &names(&["w"]));
+        let mut job = Job {
+            to_update: Vec::new(),
+            update_toolchain: true,
+            dry_run: false,
+            hooks: HookMode::Run,
+            style: super::super::Style::Lake,
+            resolver: zan_cli::args::ResolverArg::Lake,
+        };
+        assert_eq!(
+            offline_warning(&hooks, &update_args(&["a".to_owned()], &job)),
+            "zan is offline, so it did not run the post_update hooks of w (2). \
+             Run `lake update a` when you have a network"
+        );
+        job.update_toolchain = false;
+        assert_eq!(update_args(&[], &job), ["update", "--keep-toolchain"]);
     }
 
     #[test]

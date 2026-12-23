@@ -69,36 +69,29 @@ pub(crate) fn fetch_revision(source: &mut dyn Source, c: &Checkout<'_>) -> Resul
             Err(e) => Err(failed(Some(e))),
         };
     }
-    if let Some(found) = branch_or_tag(source, c.url, rev) {
-        return Ok(found);
-    }
-    let refs = source.refs(c.url).map_err(|e| failed(Some(e)))?;
+    let refs = source.refs_for(c.url, rev).map_err(|e| failed(Some(e)))?;
     match find_ref(&refs, rev) {
         Some(found) => Ok(found.commit().to_owned()),
-        None => Err(failed(None)),
+        None => Err(failed(source.missing_ref(c.url, rev))),
     }
 }
 
-/// The commit of the tag or branch `rev` in the remote at `url`, from the
-/// branches and tags alone. `None` if zan needs all refs to tell.
+/// Whether `rev` can name a ref that is not `HEAD`, a branch or a tag, for
+/// example `refs/pull/7/head` or `pull/7/head`. A branch such as `fix/a`
+/// gives `true` too, because git looks for `refs/fix/a` first.
 ///
-/// Of the rules in [`RULES`], `%s` finds only `HEAD`, and `refs/%s` finds
-/// a ref such as `refs/pull/1/head` for a `rev` with a `/`. A name with
-/// no `/` would need a ref with one level under `refs/`, and `git push`
-/// cannot make such a ref, because `receive-pack` refuses it. So for a
-/// `rev` with no `/`, a tag or a branch is the ref that `git fetch` takes
-/// from a remote that gets its refs by push. A local remote can have any
-/// ref, so the source gives no branches for it.
-fn branch_or_tag(source: &mut dyn Source, url: &str, rev: &str) -> Option<String> {
-    if rev.is_empty() || rev == "HEAD" || rev.contains('/') {
-        return None;
-    }
-    // A failure is shown when the resolver asks for all refs.
-    let refs = source.branches_and_tags(url).ok()??;
-    ["refs/tags/", "refs/heads/"]
-        .iter()
-        .find_map(|kind| refs.get(&format!("{kind}{rev}")))
-        .map(|found| found.commit().to_owned())
+/// ```
+/// use zan_resolver::names_other_ref;
+/// assert!(names_other_ref("refs/pull/7/head"));
+/// assert!(names_other_ref("fix/a"));
+/// assert!(!names_other_ref("main"));
+/// assert!(!names_other_ref("refs/heads/fix/a"));
+/// ```
+pub fn names_other_ref(rev: &str) -> bool {
+    let rest = rev.strip_prefix("refs/");
+    let name = rest.unwrap_or(rev);
+    let known = name.starts_with("heads/") || name.starts_with("tags/");
+    !known && (rest.is_some() || name.contains('/'))
 }
 
 /// The ref of a remote that a short name means.
@@ -126,7 +119,9 @@ pub(crate) fn clone_revision(
         cause,
     };
     let old = clones.get(c.dir).filter(|old| old.url == c.url).cloned();
-    let refs = source.refs(c.url).map_err(failed)?;
+    let refs = source
+        .refs_for(c.url, c.rev.unwrap_or(UPSTREAM_BRANCH))
+        .map_err(failed)?;
     let commit = match (&old, c.rev) {
         (None, None) => refs
             .get("HEAD")
@@ -181,7 +176,14 @@ fn resolve_remote(
     }
     match source.short_commit(c.url, rev) {
         Ok(Some(found)) => commit(source, &found),
-        Ok(None) => Err(not_found()),
+        Ok(None) => Err(match source.missing_ref(c.url, rev) {
+            Some(cause) => Error::CloneFailed {
+                name: c.name.to_owned(),
+                url: c.url.to_owned(),
+                cause,
+            },
+            None => not_found(),
+        }),
         Err(cause) => Err(Error::CloneFailed {
             name: c.name.to_owned(),
             url: c.url.to_owned(),
@@ -235,22 +237,15 @@ mod tests {
     use crate::source::{Location, SourceError};
     use crate::{ConfigLang, Require};
 
-    /// A remote with all its refs, and the branches and tags that
-    /// [`Source::branches_and_tags`] gives, if any.
-    struct Remote {
-        all: Refs,
-        branches: Option<Refs>,
-        /// How many times the resolver asked for all refs.
-        asked_all: usize,
-    }
+    /// The refs, and the error for a revision that they do not have.
+    struct Remote(Refs, Option<SourceError>);
 
     impl Source for Remote {
         fn refs(&mut self, _: &str) -> Result<Refs, SourceError> {
-            self.asked_all += 1;
-            Ok(self.all.clone())
+            Ok(self.0.clone())
         }
-        fn branches_and_tags(&mut self, _: &str) -> Result<Option<Refs>, SourceError> {
-            Ok(self.branches.clone())
+        fn missing_ref(&mut self, _: &str, _: &str) -> Option<SourceError> {
+            self.1.clone()
         }
         fn commit(&mut self, _: &str, oid: &str) -> Result<Option<String>, SourceError> {
             Ok(Some(oid.to_owned()))
@@ -294,18 +289,15 @@ mod tests {
     }
 
     fn remote() -> Remote {
-        Remote {
-            all: Refs {
-                head: Some("refs/heads/main".to_owned()),
-                refs: vec![
-                    r("refs/heads/main", "m"),
-                    r("refs/heads/v1", "branch"),
-                    r("refs/tags/v1", "tag"),
-                ],
-            },
-            branches: None,
-            asked_all: 0,
-        }
+        let refs = Refs {
+            head: Some("refs/heads/main".to_owned()),
+            refs: vec![
+                r("refs/heads/main", "m"),
+                r("refs/heads/v1", "branch"),
+                r("refs/tags/v1", "tag"),
+            ],
+        };
+        Remote(refs, None)
     }
 
     fn checkout(rev: Option<&str>) -> Checkout<'_> {
@@ -330,23 +322,75 @@ mod tests {
         ));
     }
 
+    /// A remote whose short answer has only the branches and the tags.
+    struct Short {
+        all: Remote,
+        /// The revisions for which the resolver got all refs.
+        asked_all: Vec<String>,
+    }
+
+    impl Source for Short {
+        fn refs(&mut self, url: &str) -> Result<Refs, SourceError> {
+            let mut refs = self.all.refs(url)?;
+            refs.refs
+                .retain(|r| r.name.starts_with("refs/heads/") || r.name.starts_with("refs/tags/"));
+            Ok(refs)
+        }
+        fn refs_for(&mut self, url: &str, rev: &str) -> Result<Refs, SourceError> {
+            if !names_other_ref(rev) {
+                return self.refs(url);
+            }
+            self.asked_all.push(rev.to_owned());
+            self.all.refs(url)
+        }
+        fn commit(&mut self, url: &str, oid: &str) -> Result<Option<String>, SourceError> {
+            self.all.commit(url, oid)
+        }
+        fn read(&mut self, at: &Location) -> Result<Option<Vec<u8>>, SourceError> {
+            self.all.read(at)
+        }
+        fn exists(&mut self, at: &Location) -> Result<bool, SourceError> {
+            self.all.exists(at)
+        }
+        fn requires(
+            &mut self,
+            name: &zan_imports::Name,
+            at: &Location,
+            lang: ConfigLang,
+        ) -> Result<Vec<Require>, SourceError> {
+            self.all.requires(name, at, lang)
+        }
+        fn reservoir_package(
+            &mut self,
+            scope: &str,
+            name: &str,
+        ) -> Result<Option<zan_reservoir::Package>, SourceError> {
+            self.all.reservoir_package(scope, name)
+        }
+        fn reservoir_versions(
+            &mut self,
+            scope: &str,
+            name: &str,
+        ) -> Result<Vec<zan_reservoir::Version>, SourceError> {
+            self.all.reservoir_versions(scope, name)
+        }
+    }
+
     #[test]
-    fn fetch_takes_a_branch_or_a_tag_from_the_branches_and_tags() {
-        let mut source = remote();
-        source.all.refs.push(r("refs/pull/1/head", "pull"));
-        source.all.refs.push(r("refs/remotes/x", "remote"));
-        source.branches = Some(Refs {
-            head: None,
-            refs: source.all.refs[..3].to_vec(),
-        });
+    fn fetch_asks_for_all_refs_only_when_it_needs_them() {
+        let mut all = remote();
+        all.0.refs.push(r("refs/pull/1/head", "pull"));
+        let mut source = Short {
+            all,
+            asked_all: Vec::new(),
+        };
         let mut fetch = |rev| fetch_revision(&mut source, &checkout(Some(rev))).unwrap();
         assert_eq!(fetch("v1"), "tag");
         assert_eq!(fetch("main"), "m");
-        // These need all refs.
+        assert_eq!(fetch("refs/heads/v1"), "branch");
         assert_eq!(fetch("pull/1/head"), "pull");
-        assert_eq!(fetch("x"), "remote");
-        assert_eq!(fetch("HEAD"), "m");
-        assert_eq!(source.asked_all, 3);
+        assert_eq!(fetch("refs/pull/1/head"), "pull");
+        assert_eq!(source.asked_all, ["pull/1/head", "refs/pull/1/head"]);
     }
 
     #[test]
@@ -370,5 +414,23 @@ mod tests {
             clone_revision(&mut source, &checkout(None), &mut clones).unwrap(),
             "m"
         );
+    }
+
+    // The refs can be old, so the source says why the revision is missing.
+    #[test]
+    fn the_source_can_explain_a_missing_ref() {
+        let old = SourceError::new(zan_errors::Code::OfflineMissing, "the refs are old");
+        let mut source = remote();
+        source.1 = Some(old.clone());
+        let c = checkout(Some("v2"));
+        let Err(Error::FetchFailed { cause, .. }) = fetch_revision(&mut source, &c) else {
+            panic!("the revision is not in the refs");
+        };
+        assert_eq!(cause, Some(old.clone()));
+        let clone = clone_revision(&mut source, &c, &mut BTreeMap::new());
+        let Err(Error::CloneFailed { cause, .. }) = clone else {
+            panic!("the revision is not in the refs");
+        };
+        assert_eq!(cause, old);
     }
 }

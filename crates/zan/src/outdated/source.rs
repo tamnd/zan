@@ -9,6 +9,8 @@ use zan_resolver::select::{TAGS_TO_CHECK, sorted_tags};
 use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError};
 use zan_version::lake::ToolchainVer;
 
+use crate::update::{git_error, source_error};
+
 /// The answers for one package. The commits come from a [`Peek`], so
 /// zan fetches no history and writes nothing to the Git store.
 ///
@@ -167,19 +169,14 @@ impl Source for PeekSource<'_, '_> {
     ) -> Result<Option<Package>, SourceError> {
         self.reservoir
             .package(scope, name)
-            .map_err(|e| SourceError::new(e.code(), e.to_string()))
+            .map_err(|e| source_error(&e.to_diagnostic()))
     }
 
     fn reservoir_versions(&mut self, scope: &str, name: &str) -> Result<Vec<Version>, SourceError> {
         self.reservoir
             .versions(scope, name)
-            .map_err(|e| SourceError::new(e.code(), e.to_string()))
+            .map_err(|e| source_error(&e.to_diagnostic()))
     }
-}
-
-/// A [`SourceError`] for an error of `zan-git`.
-fn git_error(e: &zan_git::Error) -> SourceError {
-    SourceError::new(e.code(), e.to_string())
 }
 
 /// The error for a question that `zan outdated` does not ask.
