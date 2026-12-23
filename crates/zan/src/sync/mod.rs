@@ -29,6 +29,7 @@
 //! `zan sync --check` changes nothing and uses no network. See [`check`].
 
 mod check;
+mod hashes;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
