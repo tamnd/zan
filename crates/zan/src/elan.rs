@@ -94,9 +94,14 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             dump_state(!rest.is_empty())
         }
         ["show"] => command(|cx, request, settings| {
-            zan_toolchain::elan::show(request, &cx.dirs, settings, cx.catalogue())
-                .map(Reply::text)
-                .map_err(|e| e.to_diagnostic())
+            zan_toolchain::elan::show(
+                request,
+                &cx.dirs,
+                settings,
+                cx.channels(&|origin| cx.channel_file(origin)),
+            )
+            .map(Reply::text)
+            .map_err(|e| e.to_diagnostic())
         }),
         ["show", flag, ..] => unexpected("show", flag),
         ["default", name] if !name.starts_with('-') => {
@@ -197,9 +202,14 @@ fn toolchains(
 fn install(names: &[&str], cx: &Context, global: &GlobalArgs, out: &Output) -> ExitCode {
     let mut missing = Vec::new();
     for name in names {
-        let found = zan_toolchain::elan::lookup(name, &cx.cwd, &cx.dirs, cx.catalogue())
-            .ok()
-            .filter(|found| zan_toolchain::locate(&cx.dirs, found).is_some());
+        let found = zan_toolchain::elan::lookup(
+            name,
+            &cx.cwd,
+            &cx.dirs,
+            cx.channels(&|origin| cx.channel_file(origin)),
+        )
+        .ok()
+        .filter(|found| zan_toolchain::locate(&cx.dirs, found).is_some());
         match found {
             Some(found) => info(out, &format!("toolchain '{found}' is already installed")),
             None => missing.push((*name).to_owned()),
@@ -270,9 +280,15 @@ fn dump_state(no_net: bool) -> ExitCode {
             no_net,
             offline: cx.offline,
         };
-        StateDump::new(request, &cx.dirs, settings, cx.catalogue(), net)
-            .map(|d| Reply::text(d.to_text()))
-            .map_err(|e| e.to_diagnostic())
+        StateDump::new(
+            request,
+            &cx.dirs,
+            settings,
+            cx.channels(&|origin| cx.channel_file(origin)),
+            net,
+        )
+        .map(|d| Reply::text(d.to_text()))
+        .map_err(|e| e.to_diagnostic())
     })
 }
 
@@ -289,9 +305,15 @@ fn gc(args: &[&str]) -> ExitCode {
         );
     }
     command(|cx, request, settings| {
-        Gc::new(request, &cx.dirs, settings, cx.catalogue(), cx.offline)
-            .map(|gc| Reply::text(gc.to_text()))
-            .map_err(|e| e.to_diagnostic())
+        Gc::new(
+            request,
+            &cx.dirs,
+            settings,
+            cx.channels(&|origin| cx.channel_file(origin)),
+            cx.offline,
+        )
+        .map(|gc| Reply::text(gc.to_text()))
+        .map_err(|e| e.to_diagnostic())
     })
 }
 
@@ -388,9 +410,14 @@ fn set_default(cx: &Context, settings: &Settings, name: &str) -> Result<Reply, D
 /// `elan override set <toolchain>`. As elan does, the proxy resolves a
 /// channel and writes the release. It does not install the toolchain.
 fn set_override(cx: &Context, settings: &Settings, name: &str) -> Result<Reply, Diagnostic> {
-    let resolved = zan_toolchain::elan::lookup(name, &cx.cwd, &cx.dirs, cx.catalogue())
-        .map_err(|e| e.to_diagnostic())?
-        .to_string();
+    let resolved = zan_toolchain::elan::lookup(
+        name,
+        &cx.cwd,
+        &cx.dirs,
+        cx.channels(&|origin| cx.channel_file(origin)),
+    )
+    .map_err(|e| e.to_diagnostic())?
+    .to_string();
     let path = settings_path(cx)?;
     let mut file = ElanSettings::read_or_create(&path).map_err(|e| e.to_diagnostic())?;
     file.add_override(&cx.cwd, &resolved);

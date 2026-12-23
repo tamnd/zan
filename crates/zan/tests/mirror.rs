@@ -401,6 +401,106 @@ fn a_toolchain_mirror() {
     assert_eq!(world.upstream.seen(), Vec::<String>::new());
 }
 
+/// `<origin>:lean-toolchain`, the name that VS Code uses to make a Mathlib
+/// project, is the toolchain in the file on the mirror. `zan-toolchain` has
+/// the tests of the download from GitHub.
+#[test]
+fn the_toolchain_file_of_another_repository() {
+    let world = World::new();
+    world.project("path = \"dep\"");
+    let mirrors = format!(
+        "https://raw.githubusercontent.com={}",
+        world.mirror.url("/raw")
+    );
+    for (repo, text) in [
+        ("good", &*format!("{INSTALLED}\n")),
+        ("next", "me/good:lean-toolchain\n"),
+        ("html", "<!DOCTYPE html>\n<p>\n"),
+        ("empty", "\n"),
+    ] {
+        world.file(&format!("mirror/raw/me/{repo}/HEAD/lean-toolchain"), text);
+    }
+
+    for name in ["me/good:lean-toolchain", "me/next:lean-toolchain"] {
+        let out = world.zan(&mirrors, &[&format!("+{name}"), "toolchain", "show"]);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(text.contains(INSTALLED), "{text}");
+        assert!(text.contains("from channel lean-toolchain"), "{text}");
+        let out = world.zan(&mirrors, &["toolchain", "install", name]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let text = stderr(&out);
+        assert!(
+            text.contains(&format!("{INSTALLED} is already installed")),
+            "{text}"
+        );
+    }
+    // `pin` writes the release, not the channel.
+    world.file("app/lean-toolchain", "v4.36.0\n");
+    let out = world.zan(&mirrors, &["toolchain", "pin", "me/good:lean-toolchain"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let pinned = fs::read_to_string(world.root.join("app/lean-toolchain")).unwrap();
+    assert_eq!(pinned.trim(), INSTALLED);
+
+    let elan = world
+        .root
+        .join(format!("bin/elan{}", std::env::consts::EXE_SUFFIX));
+    fs::create_dir_all(elan.parent().unwrap()).unwrap();
+    common::place(Path::new(BIN), &elan);
+    let run = |name: &str, args: &[&str]| {
+        world
+            .command(&elan, "app")
+            .env("ZAN_MIRROR", &mirrors)
+            .env("ELAN_TOOLCHAIN", name)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let resolved = |name: &str| {
+        let out = run(name, &["dump-state"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let state: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        state["toolchains"]["resolved_active"].clone()
+    };
+    let state = resolved("me/good:lean-toolchain");
+    assert_eq!(state["live"]["Ok"], INSTALLED);
+    assert_eq!(state["cached"], INSTALLED);
+    let state = resolved("me/html:lean-toolchain");
+    let error = state["live"]["Err"].as_str().unwrap();
+    assert!(error.contains("`me/html`"), "{error}");
+    let out = run(
+        "stable",
+        &["toolchain", "install", "me/good:lean-toolchain"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("is already installed"));
+
+    for (repo, parts) in [
+        ("html", ["error[Z0310]: ", "`<!DOCTYPE html>`"]),
+        ("empty", ["error[Z0310]: ", "names no toolchain"]),
+        ("none", ["error[Z0102]: ", "Add the file to the mirror"]),
+    ] {
+        let name = format!("me/{repo}:lean-toolchain");
+        let out = world.zan(&mirrors, &["toolchain", "install", &name]);
+        check_failed(&out, &parts);
+        assert!(stderr(&out).contains(&format!("me/{repo}")));
+    }
+    assert_eq!(world.upstream.seen(), Vec::<String>::new());
+
+    // With no mirror the network fails, and `--offline` asks nobody.
+    let args = ["toolchain", "install", "me/good:lean-toolchain"];
+    let out = world.zan("", &args);
+    check_failed(
+        &out,
+        &["cannot read the `lean-toolchain` file of `me/good`"],
+    );
+    let seen = world.upstream.seen().len();
+    assert!(seen > 0);
+    let out = world.zan("", &[&args[..], &["--offline"]].concat());
+    check_failed(&out, &["error[Z0101]: ", "me/good:lean-toolchain"]);
+    assert_eq!(world.upstream.seen().len(), seen);
+}
+
 /// The SHA-256 of a zan release comes from the server of the release.
 #[test]
 fn self_update_does_not_use_a_mirror() {

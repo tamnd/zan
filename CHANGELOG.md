@@ -12,6 +12,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - Through the name `elan`, zan now runs the other commands that the Lean extension of VS Code uses. `elan toolchain install` and `elan toolchain uninstall` take one or more toolchains and use the store of zan, and `elan self update` runs `zan self update`. A toolchain that is already installed is no error. zan does not remove a toolchain of elan, and the error gives the command that does. `elan self uninstall` stops with an error that names `zan self uninstall`.
 - On a machine with no elan, the installers and `zan self install` also make `elan`, next to `zan`. VS Code and other programs that run `elan` then use zan. If you have zan 0.0.10 or older, run `zan self install` once after the update. If elan is installed, zan does not change it and makes no `elan`, and says that VS Code keeps using elan.
 - `zan self install --as-elan` lets VS Code use zan on a machine with elan. zan puts itself at the names in `~/.elan/bin` and keeps the files of elan. `install.sh --as-elan` and `install.ps1 -AsElan` do the same. `zan elan restore` and `zan self uninstall` give each file back.
+- zan now knows `<owner>/<repository>:lean-toolchain`, the toolchain that a GitHub repository names on its default branch. VS Code uses `leanprover-community/mathlib4:lean-toolchain` to make a Mathlib project. For a mirror, set `https://raw.githubusercontent.com=URL`. For a private repository, set `GITHUB_TOKEN`.
 
 ### Changed
 

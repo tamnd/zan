@@ -9,12 +9,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zan_catalogue::Catalogue;
 use zan_version::ToolchainName;
 
-use super::{Net, add_known_project, installed, is_linked, resolve};
+use super::{Channels, Net, add_known_project, installed, is_linked, resolve};
 use crate::active::command_line_base;
-use crate::{Dirs, Error, Reason, Request, Settings, active, parse, parse_in};
+use crate::{Dirs, Error, Reason, Request, Settings, active, follow, parse, parse_in};
 
 /// elan stops `lean --version` after this time.
 const LEAN_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,7 +41,7 @@ pub fn show(
     request: &Request<'_>,
     dirs: &Dirs,
     settings: &Settings,
-    catalogue: &Catalogue,
+    channels: Channels<'_>,
 ) -> Result<String, Error> {
     let list = installed(dirs)?;
     let names: Vec<&str> = list.iter().map(|t| t.name.as_str()).collect();
@@ -51,7 +50,7 @@ pub fn show(
     let resolved_default = match default {
         Some(text) => {
             let name = parse_in(text, &command_line_base(request.cwd), dirs)?;
-            Some(resolve_name(&name, &names, catalogue)?.to_string())
+            Some(resolve_name(&name, &names, channels)?.to_string())
         }
         None => None,
     };
@@ -106,7 +105,7 @@ pub fn show(
             {
                 add_known_project(dirs, project);
             }
-            let resolved = resolve_name(&resolution.active.name, &names, catalogue);
+            let resolved = resolve_name(&resolution.active.name, &names, channels);
             if let Some(why) = override_text(&resolution.active.reason) {
                 match resolved {
                     Ok(name) => {
@@ -142,35 +141,38 @@ pub fn lookup(
     text: &str,
     cwd: &Path,
     dirs: &Dirs,
-    catalogue: &Catalogue,
+    channels: Channels<'_>,
 ) -> Result<ToolchainName, Error> {
     let name = parse_in(text, cwd, dirs)?;
     let list = installed(dirs)?;
     let names: Vec<&str> = list.iter().map(|t| t.name.as_str()).collect();
-    resolve_name(&name, &names, catalogue)
+    resolve_name(&name, &names, channels)
 }
 
 /// Resolve a channel as elan's `lookup_toolchain_desc` does: the newest
 /// release in the catalogue, else the newest installed toolchain of the
-/// channel. Other names do not change.
+/// channel. `<origin>:lean-toolchain` is the toolchain in that file. Other
+/// names do not change.
 pub fn resolve_name(
     name: &ToolchainName,
     installed: &[&str],
-    catalogue: &Catalogue,
+    channels: Channels<'_>,
 ) -> Result<ToolchainName, Error> {
     let ToolchainName::Remote(remote) = name else {
         return Ok(name.clone());
     };
+    let remote = follow(remote.clone(), channels.read_file)?;
+    let name = &ToolchainName::Remote(remote.clone());
     let Some(channel) = remote.channel else {
         return Ok(name.clone());
     };
-    let resolved = resolve(name, installed, catalogue, Net::default());
+    let resolved = resolve(name, installed, channels, Net::default());
     match resolved.live.ok().or(resolved.cached) {
         // The text is a release name with an origin, so it parses as a
         // release.
         Some(text) => parse(&text, Path::new("/")),
         None => Err(Error::Channel {
-            origin: remote.origin.clone(),
+            origin: remote.origin,
             channel,
         }),
     }
@@ -298,12 +300,18 @@ mod tests {
 
     #[test]
     fn a_channel_resolves_from_the_installed_toolchains() {
-        let catalogue = zan_catalogue::embedded();
+        let channels = Channels {
+            catalogue: zan_catalogue::embedded(),
+            read_file: &|origin| Ok(format!("{origin}:v4.3.0\n")),
+        };
         let name = parse("leanprover/lean4:v4.1.0", Path::new("/")).unwrap();
-        assert_eq!(resolve_name(&name, &[], catalogue).unwrap(), name);
+        assert_eq!(resolve_name(&name, &[], channels).unwrap(), name);
         let custom = parse("me/lean4:stable", Path::new("/")).unwrap();
-        assert!(resolve_name(&custom, &[], catalogue).is_err());
-        let resolved = resolve_name(&custom, &["me/lean4:v4.2.0"], catalogue).unwrap();
+        assert!(resolve_name(&custom, &[], channels).is_err());
+        let resolved = resolve_name(&custom, &["me/lean4:v4.2.0"], channels).unwrap();
         assert_eq!(resolved.to_string(), "me/lean4:v4.2.0");
+        let file = parse("me/lean4:lean-toolchain", Path::new("/")).unwrap();
+        let resolved = resolve_name(&file, &[], channels).unwrap();
+        assert_eq!(resolved.to_string(), "me/lean4:v4.3.0");
     }
 }
