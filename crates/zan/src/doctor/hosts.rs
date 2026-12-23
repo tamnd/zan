@@ -3,14 +3,15 @@
 //! zan sends one GET to the root of each host, with the proxy variables and
 //! the certificates of the other commands, and reads only the response
 //! headers. Any HTTP status counts as an answer, because DNS, the
-//! connection, the proxy and TLS all worked. Each request has short
-//! timeouts and no retries, and the requests run in parallel.
+//! connection, the proxy and TLS all worked. Each request has a short time
+//! limit and no retries, and the requests run in parallel.
 //!
 //! zan checks the hosts that the other commands ask with the same settings.
 //! A mirror of `--mirror` or `ZAN_MIRROR` stands in for its upstream host,
 //! so zan does not ask that upstream host. zan does not check an ssh or a
 //! file mirror, and the line says that.
 
+use std::error::Error;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -18,11 +19,10 @@ use zan_http::{Client, Config, ErrorKind, Mirrors};
 
 use super::{Check, Doctor};
 
-/// The time to open a connection, including TLS.
-const CONNECT: Duration = Duration::from_secs(3);
-
-/// The time to wait for the response headers.
-const READ: Duration = Duration::from_secs(4);
+/// The time to wait for the response headers of a host. It includes the DNS
+/// lookup, the connection and TLS, with the work of zan for them. On a
+/// computer that has no free CPU, that work can take some seconds.
+const LIMIT: Duration = Duration::from_secs(10);
 
 /// A host that zan downloads from, or a mirror that zan does not check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,10 +38,10 @@ struct Host {
 }
 
 /// The settings of the HTTP client for a quick check: the settings of the
-/// other commands, with short timeouts and one attempt.
+/// other commands, with a short time limit and one attempt.
 pub(super) fn quick(mut config: Config) -> Config {
-    config.connect_timeout = CONNECT;
-    config.read_timeout = READ;
+    config.connect_timeout = LIMIT;
+    config.read_timeout = LIMIT;
     config.attempts = 1;
     config
 }
@@ -59,7 +59,7 @@ pub(super) fn reach(d: &mut Doctor<'_>) {
     let (http, other): (Vec<Host>, Vec<Host>) = hosts(d.home.as_deref(), &config.mirrors)
         .into_iter()
         .partition(|h| h.http);
-    for check in probe_all(&quick(config), &http) {
+    for check in probe_all(quick(config), &http) {
         d.push(check);
     }
     for host in other {
@@ -161,11 +161,25 @@ fn origin(url: &str) -> Option<String> {
 }
 
 /// Check all hosts at the same time. The checks keep the order of `hosts`.
-fn probe_all(config: &Config, hosts: &[Host]) -> Vec<Check> {
+///
+/// All hosts use one client, which zan makes before the first request. So
+/// the time that a line shows does not include the start of the client.
+fn probe_all(config: Config, hosts: &[Host]) -> Vec<Check> {
+    let client = match Client::new(config) {
+        Ok(client) => client,
+        Err(e) => {
+            return vec![
+                Check::fail("network", "host", format!("cannot check the hosts: {e}"))
+                    .fix("check the settings --cert, ZAN_CA_BUNDLE and SSL_CERT_FILE")
+                    .code(e.code()),
+            ];
+        }
+    };
+    let client = &client;
     std::thread::scope(|scope| {
         let threads: Vec<_> = hosts
             .iter()
-            .map(|host| scope.spawn(move || probe(config, host)))
+            .map(|host| scope.spawn(move || probe(client, host)))
             .collect();
         threads
             .into_iter()
@@ -184,14 +198,13 @@ fn probe_all(config: &Config, hosts: &[Host]) -> Vec<Check> {
 }
 
 /// Send one GET to `host` and read the response headers.
-fn probe(config: &Config, host: &Host) -> Check {
+fn probe(client: &Client, host: &Host) -> Check {
     let name = host
         .url
         .split_once("://")
         .map_or(host.url.as_str(), |(_, rest)| rest.trim_end_matches('/'));
     let start = Instant::now();
-    let result =
-        Client::new(config.clone()).and_then(|client| client.get(&host.url).send().map(drop));
+    let result = client.get(&host.url).send().map(drop);
     let ms = start.elapsed().as_millis();
     let error = match result {
         Ok(()) => None,
@@ -213,16 +226,42 @@ fn probe(config: &Config, host: &Host) -> Check {
             format!("{name} answers ({}, {ms} ms)", host.what.join("; ")),
         );
     };
+    // The host can be slow, but this computer or the network can be too, so
+    // the message does not say that the server stopped.
+    let message = if matches!(e.kind(), ErrorKind::Timeout) {
+        let limit = client.config().read_timeout.as_secs();
+        format!("{name} gave no answer in {limit} seconds")
+    } else if matches!(e.kind(), ErrorKind::Unreachable) {
+        // The first cause says if the DNS lookup or the connection failed.
+        format!("{e}: {}", first_cause(&e))
+    } else {
+        e.to_string()
+    };
     let fix = match e.kind() {
         ErrorKind::Tls => {
             "if a proxy changes the certificates, give its certificate with --cert, ZAN_CA_BUNDLE or SSL_CERT_FILE; also check the clock"
         }
         ErrorKind::Proxy => "check HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY",
-        _ => "check the network connection, the firewall and the proxy variables",
+        _ => {
+            "check the network connection, the firewall and the proxy variables; if this computer is very busy, run the command again later"
+        }
     };
-    Check::fail("network", "host", format!("{e} ({})", host.what.join("; ")))
-        .fix(fix)
-        .code(e.code())
+    Check::fail(
+        "network",
+        "host",
+        format!("{message} ({})", host.what.join("; ")),
+    )
+    .fix(fix)
+    .code(e.code())
+}
+
+/// The last error in the chain of `error`, which is the cause of the others.
+fn first_cause(error: &dyn Error) -> &dyn Error {
+    let mut cause = error;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    cause
 }
 
 #[cfg(test)]
@@ -325,7 +364,7 @@ mod tests {
             url,
             http: true,
         };
-        let checks = probe_all(&local(), &[host]);
+        let checks = probe_all(local(), &[host]);
         server.join().unwrap();
         assert_eq!(checks[0].status, Status::Ok, "{checks:?}");
         assert!(
@@ -340,7 +379,7 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         drop(listener);
         let check = probe(
-            &local(),
+            &Client::new(local()).unwrap(),
             &Host {
                 what: vec!["toolchains".to_owned()],
                 url,
@@ -350,6 +389,33 @@ mod tests {
         assert_eq!(check.status, Status::Fail, "{check:?}");
         assert!(check.code.is_some_and(|c| c != Code::Internal), "{check:?}");
         assert!(check.detail.ends_with("(toolchains)"), "{check:?}");
+        // The line gives the cause: "Connection refused (os error 111)".
+        assert!(check.detail.contains("refused"), "{check:?}");
         assert!(check.fix.unwrap().contains("network connection"));
+    }
+
+    // The system accepts the connection, and no program answers.
+    #[test]
+    fn a_host_that_does_not_answer_is_a_problem() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = Config {
+            read_timeout: Duration::from_secs(1),
+            ..local()
+        };
+        let check = probe(
+            &Client::new(config).unwrap(),
+            &Host {
+                what: vec!["toolchains".to_owned()],
+                url: format!("http://{address}/"),
+                http: true,
+            },
+        );
+        assert_eq!(check.status, Status::Fail, "{check:?}");
+        assert_eq!(
+            check.detail,
+            format!("{address} gave no answer in 1 seconds (toolchains)")
+        );
+        assert!(check.fix.unwrap().contains("very busy"));
     }
 }

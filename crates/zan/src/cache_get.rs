@@ -563,13 +563,23 @@ fn has_mirrors(global: &GlobalArgs) -> bool {
 /// `ZAN_LINK_MODE=hardlink`. Other link modes, and a toolchain whose Lake
 /// may write into the links (see [`links_safely`]), unpack into the
 /// project.
+///
+/// On Windows zan never links. `rmdir /s /q` and other tools cannot delete
+/// a project with links to read-only files, and with writable files each
+/// write in place, also one of Lake, changes the store.
 fn shared<'s>(
     global: &GlobalArgs,
     store: Option<&'s Store>,
     toolchain: &str,
     display: &Display<'_>,
 ) -> Option<Shared<'s>> {
-    if global.link_mode != Some(LinkModeArg::Hardlink) {
+    let mode = global.link_mode?;
+    // The user asks for links, so this line does not need `-v`.
+    if cfg!(windows) && matches!(mode, LinkModeArg::Hardlink | LinkModeArg::Clone) {
+        display.say("zan does not link the Mathlib build files on Windows, so it unpacks them");
+        return None;
+    }
+    if mode != LinkModeArg::Hardlink {
         return None;
     }
     if !cfg!(target_os = "linux") {
@@ -1047,6 +1057,16 @@ impl<'a> Display<'a> {
                 self.out.note(message);
             }
             _ => {}
+        }
+    }
+
+    /// Write a note that also shows without `-v`.
+    fn say(&self, message: &str) {
+        if self.out.mode() == Mode::Json {
+            self.note(message);
+        } else {
+            self.clear();
+            self.out.note(message);
         }
     }
 
