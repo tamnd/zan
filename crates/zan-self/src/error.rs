@@ -49,6 +49,15 @@ pub enum Error {
     BadVersion(String),
     /// The release list has no release that zan can install.
     NoRelease,
+    /// zan could not find the newest release: the page of the newest
+    /// release gave no answer, and the release list failed.
+    Latest {
+        /// Why the page of the newest release gave no answer, or `None` if
+        /// zan did not ask it.
+        redirect: Option<String>,
+        /// The error of the release list.
+        list: Box<Error>,
+    },
     /// The release does not exist, or it has no archive for the platform.
     UnknownVersion(String),
     /// The release list is not valid JSON or has an unknown form.
@@ -109,9 +118,65 @@ impl Error {
         move |source| Error::Io { op, path, source }
     }
 
+    /// Whether a server rate limited a request, as the GitHub API does
+    /// after 60 requests in an hour from one network address without a
+    /// token.
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            Error::Http(e) => matches!(e.kind(), zan_http::ErrorKind::RateLimited(_)),
+            Error::Latest { list, .. } => list.is_rate_limited(),
+            _ => false,
+        }
+    }
+
+    /// The advice for a rate limit of the release list: the limit is for
+    /// each network address, when it ends if the server told it, and the
+    /// two ways out.
+    pub fn rate_limit_hint(&self) -> Option<String> {
+        let reset = match self {
+            Error::Http(e) if self.is_rate_limited() => e.rate_limit_reset(),
+            Error::Latest { list, .. } => return list.rate_limit_hint(),
+            _ => return None,
+        };
+        let ends = reset
+            .and_then(|at| at.duration_since(std::time::SystemTime::now()).ok())
+            .map_or_else(String::new, |left| match left.as_secs().div_ceil(60) {
+                0 | 1 => " It ends in about 1 minute.".to_owned(),
+                minutes => format!(" It ends in about {minutes} minutes."),
+            });
+        Some(format!(
+            "GitHub limits the requests without a token for each network address, so other computers with the same address use the same limit.{ends} Run `zan self update <version>`, which needs no release list, or set `ZAN_GITHUB_TOKEN` to a GitHub token to raise the limit"
+        ))
+    }
+
+    /// The diagnostic of [`Error::Latest`]: both causes, and the hint of
+    /// the release list or the advice for a rate limit.
+    fn latest_diagnostic(&self, redirect: Option<&str>, list: &Error) -> Diagnostic {
+        let inner = list.to_diagnostic();
+        let mut diagnostic = Diagnostic::new(self.code(), "cannot find the newest release of zan");
+        if let Some(redirect) = redirect {
+            diagnostic = diagnostic.cause(redirect);
+        }
+        diagnostic = diagnostic.cause(list.to_string());
+        for cause in inner.causes() {
+            diagnostic = diagnostic.cause(cause.as_str());
+        }
+        for detail in inner.details() {
+            diagnostic = diagnostic.detail(detail.as_str());
+        }
+        match self.rate_limit_hint() {
+            Some(hint) => diagnostic.hint(hint),
+            None => inner
+                .hints()
+                .iter()
+                .fold(diagnostic, |d, hint| d.hint(hint.as_str())),
+        }
+    }
+
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self {
+            Error::Latest { list, .. } => list.code(),
             Error::NoHome(_) => Code::Internal,
             Error::NoReceipt { .. }
             | Error::Receipt { .. }
@@ -136,6 +201,9 @@ impl Error {
 
     /// Make a diagnostic with the code, the message, the causes and a hint.
     pub fn to_diagnostic(&self) -> Diagnostic {
+        if let Error::Latest { redirect, list } = self {
+            return self.latest_diagnostic(redirect.as_deref(), list);
+        }
         if let Error::Http(e) = self {
             return e.to_diagnostic();
         }
@@ -266,6 +334,19 @@ impl fmt::Display for Error {
             }
             Error::BadVersion(text) => write!(f, "`{text}` is not a zan version"),
             Error::NoRelease => f.write_str("the release list of zan has no release"),
+            Error::Latest {
+                redirect: Some(redirect),
+                list,
+            } => write!(
+                f,
+                "cannot find the newest release of zan: {redirect}, and {list}"
+            ),
+            Error::Latest {
+                redirect: None,
+                list,
+            } => {
+                write!(f, "cannot find the newest release of zan: {list}")
+            }
             Error::UnknownVersion(version) => {
                 write!(
                     f,

@@ -12,6 +12,10 @@ use crate::{Error, Version, archive_name, binary_member};
 /// The GitHub API URL of the release list of zan.
 pub const DEFAULT_API: &str = "https://api.github.com/repos/tamnd/zan/releases";
 
+/// The page of the newest release of zan. It redirects to the page of the
+/// release tag, and the GitHub API rate limit does not count it.
+pub const DEFAULT_LATEST: &str = "https://github.com/tamnd/zan/releases/latest";
+
 /// The URL with one directory for each release tag of zan.
 pub const DEFAULT_DOWNLOAD: &str = "https://github.com/tamnd/zan/releases/download";
 
@@ -20,6 +24,7 @@ pub const MAX_ARCHIVE: u64 = 256 << 20;
 
 const MAX_LIST: u64 = 16 << 20;
 const MAX_SUMS: u64 = 1 << 20;
+const MAX_PAGE: u64 = 1 << 20;
 
 /// Where zan finds releases.
 #[derive(Clone, PartialEq, Eq)]
@@ -31,6 +36,10 @@ pub struct Source {
     pub download: String,
     /// A GitHub token for the release list. zan sends it only to the API.
     pub token: Option<String>,
+    /// The page that redirects to the tag of the newest release, in the
+    /// form of [`DEFAULT_LATEST`]. With `None`, zan asks only the release
+    /// list.
+    pub latest: Option<String>,
 }
 
 impl std::fmt::Debug for Source {
@@ -39,6 +48,7 @@ impl std::fmt::Debug for Source {
             .field("api", &self.api)
             .field("download", &self.download)
             .field("token", &self.token.as_ref().map(|_| "<hidden>"))
+            .field("latest", &self.latest)
             .finish()
     }
 }
@@ -48,7 +58,8 @@ impl Source {
     ///
     /// `ZAN_INSTALLER_DOWNLOAD_URL` sets the download URL. Without it, zan
     /// uses the URL in the receipt, then the GitHub releases of zan.
-    /// `ZAN_RELEASES_URL` sets the release list. `ZAN_GITHUB_TOKEN` or
+    /// `ZAN_RELEASES_URL` sets the release list. Then zan does not ask
+    /// github.com for the newest release. `ZAN_GITHUB_TOKEN` or
     /// `GITHUB_TOKEN` sets the token.
     pub fn from_lookup(
         lookup: impl Fn(&str) -> Option<OsString>,
@@ -62,8 +73,10 @@ impl Source {
         let download = var("ZAN_INSTALLER_DOWNLOAD_URL")
             .or_else(|| receipt_url.map(str::to_owned))
             .unwrap_or_else(|| DEFAULT_DOWNLOAD.to_owned());
+        let api = var("ZAN_RELEASES_URL");
         Self {
-            api: var("ZAN_RELEASES_URL").unwrap_or_else(|| DEFAULT_API.to_owned()),
+            latest: api.is_none().then(|| DEFAULT_LATEST.to_owned()),
+            api: api.unwrap_or_else(|| DEFAULT_API.to_owned()),
             download: download.trim_end_matches('/').to_owned(),
             token: var("ZAN_GITHUB_TOKEN").or_else(|| var("GITHUB_TOKEN")),
         }
@@ -74,16 +87,88 @@ impl Source {
         format!("{}/{}/{file}", self.download, version.tag())
     }
 
-    /// Find the newest release that has an archive for `target`.
+    /// Find the newest release that has an archive for `target`. It is
+    /// never older than `current`, the running zan.
     ///
-    /// zan skips drafts. It skips pre-releases such as `0.2.0-rc.1` too,
-    /// unless `current` is a pre-release.
+    /// zan first asks the page of the newest release, which redirects to
+    /// its tag, and checks that the checksum file of that release names
+    /// the archive. The GitHub API rate limit does not count this page.
+    /// zan asks the release list of the API only if this gives no answer,
+    /// if `current` is a pre-release, or if the source has no such page.
+    ///
+    /// In the list, zan skips drafts. It skips pre-releases such as
+    /// `0.2.0-rc.1` too, unless `current` is a pre-release.
     pub fn latest(
         &self,
         client: &Client,
         target: &str,
         current: &Version,
     ) -> Result<Version, Error> {
+        let asset = archive_name(target);
+        let redirect = match self.ask_page(client, &asset, current) {
+            Ok(version) => return Ok(version),
+            Err(why) => why,
+        };
+        self.ask_list(client, &asset, current)
+            .map_err(|list| match (redirect, list) {
+                (None, list) if !list.is_rate_limited() => list,
+                (redirect, list) => Error::Latest {
+                    redirect,
+                    list: Box::new(list),
+                },
+            })
+    }
+
+    /// Ask the page of the newest release. The error is why the page gave
+    /// no answer, or `None` if zan did not ask it.
+    fn ask_page(
+        &self,
+        client: &Client,
+        asset: &str,
+        current: &Version,
+    ) -> Result<Version, Option<String>> {
+        let Some(page) = &self.latest else {
+            return Err(None);
+        };
+        // The page never gives a pre-release. A mirror of github.com would
+        // give its own redirect, so zan asks the release list as before.
+        if current.is_pre_release()
+            || client.config().offline
+            || client.config().mirrors.find(page).is_some()
+        {
+            return Err(None);
+        }
+        // No token: it is only for the API.
+        let location = client
+            .get(page)
+            .limit(MAX_PAGE)
+            .location()
+            .map_err(|e| Some(e.to_string()))?
+            .ok_or_else(|| Some(format!("{page} did not redirect to a release")))?;
+        let version = tag_from_location(page, &location).ok_or_else(|| {
+            let shown: String = location.chars().take(200).collect();
+            Some(format!(
+                "{page} redirected to {shown}, which is not a release of zan"
+            ))
+        })?;
+        if version <= *current {
+            return Ok(current.clone());
+        }
+        let sums = client
+            .get(&self.file_url(&version, "sha256.sum"))
+            .limit(MAX_SUMS)
+            .bytes()
+            .map_err(|e| Some(format!("zan {version} is the newest release, but {e}")))?;
+        if find_checksum(&String::from_utf8_lossy(&sums), asset).is_none() {
+            return Err(Some(format!(
+                "zan {version} is the newest release, but it has no `{asset}`"
+            )));
+        }
+        Ok(version)
+    }
+
+    /// Ask the release list in the form of the GitHub API.
+    fn ask_list(&self, client: &Client, asset: &str, current: &Version) -> Result<Version, Error> {
         let url = format!("{}?per_page=100", self.api);
         let mut get = client
             .get(&url)
@@ -108,7 +193,8 @@ impl Source {
             url: url.clone(),
             message,
         })?;
-        newest(releases, &archive_name(target), current).ok_or(Error::NoRelease)
+        let newest = newest(releases, asset, current).ok_or(Error::NoRelease)?;
+        Ok(newest.max(current.clone()))
     }
 
     /// Download the archive of `version` for `target`, check it against the
@@ -233,6 +319,34 @@ fn newest(
         .max()
 }
 
+/// The version in the `Location` of a redirect from `page`, the page of the
+/// newest release. zan accepts only a URL on the same host, or a path, that
+/// is the page of a release tag next to `page`: for
+/// `https://github.com/tamnd/zan/releases/latest`, it is
+/// `https://github.com/tamnd/zan/releases/tag/v0.1.0`.
+fn tag_from_location(page: &str, location: &str) -> Option<Version> {
+    let after_scheme = page.find("://")? + 3;
+    let origin_end = page[after_scheme..]
+        .find('/')
+        .map_or(page.len(), |at| after_scheme + at);
+    let (origin, page_path) = page.split_at(origin_end);
+    let dir = page_path.strip_suffix("latest")?;
+    let path = if location.starts_with("//") {
+        return None;
+    } else if location.starts_with('/') {
+        location
+    } else {
+        location
+            .strip_prefix(origin)
+            .filter(|rest| rest.starts_with('/'))?
+    };
+    let tag = path.strip_prefix(dir)?.strip_prefix("tag/")?;
+    if tag.contains(['/', '?', '#', '%']) || !tag.starts_with('v') {
+        return None;
+    }
+    tag.parse().ok()
+}
+
 /// Find the SHA-256 of `asset` in a checksum file.
 ///
 /// Each line is `<hex>  <file>`, the output of `sha256sum`. A `*` before the
@@ -299,6 +413,45 @@ mod tests {
     }
 
     #[test]
+    fn locations() {
+        let page = DEFAULT_LATEST;
+        let tag = |location: &str| tag_from_location(page, location).map(|v| v.to_string());
+        let good = "https://github.com/tamnd/zan/releases/tag/v0.0.9";
+        assert_eq!(tag(good).as_deref(), Some("0.0.9"));
+        assert_eq!(
+            tag("/tamnd/zan/releases/tag/v0.1.0-rc.1").as_deref(),
+            Some("0.1.0-rc.1")
+        );
+        for bad in [
+            "https://evil.example/tamnd/zan/releases/tag/v0.0.9",
+            "https://github.com.evil.example/tamnd/zan/releases/tag/v0.0.9",
+            "http://github.com/tamnd/zan/releases/tag/v0.0.9",
+            "//github.com/tamnd/zan/releases/tag/v0.0.9",
+            "https://github.com/other/zan/releases/tag/v0.0.9",
+            "https://github.com/tamnd/zan/releases/tag/nightly",
+            "https://github.com/tamnd/zan/releases/tag/0.0.9",
+            "https://github.com/tamnd/zan/releases/tag/v0.0.9/x",
+            "https://github.com/tamnd/zan/releases/tag/v0.0.9?x=1",
+            "https://github.com/tamnd/zan/releases/tag/v0.0.%39",
+            "https://github.com/tamnd/zan/releases",
+            "https://github.com/login",
+            "tag/v0.0.9",
+            "",
+        ] {
+            assert_eq!(tag(bad), None, "{bad}");
+        }
+        let local = "http://127.0.0.1:8080/r/latest";
+        assert_eq!(
+            tag_from_location(local, "http://127.0.0.1:8080/r/tag/v1.2.3").map(|v| v.to_string()),
+            Some("1.2.3".to_owned())
+        );
+        assert_eq!(
+            tag_from_location(local, "http://127.0.0.1:8081/r/tag/v1.2.3"),
+            None
+        );
+    }
+
+    #[test]
     fn source() {
         let vars = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
@@ -311,6 +464,13 @@ mod tests {
         let s = Source::from_lookup(vars(&[]), None);
         assert_eq!(s.api, DEFAULT_API);
         assert_eq!(s.download, DEFAULT_DOWNLOAD);
+        assert_eq!(s.latest.as_deref(), Some(DEFAULT_LATEST));
+        let s2 = Source::from_lookup(
+            vars(&[("ZAN_RELEASES_URL", "https://r.example/list")]),
+            None,
+        );
+        assert_eq!(s2.api, "https://r.example/list");
+        assert_eq!(s2.latest, None);
         let v: Version = "0.1.0".parse().unwrap();
         assert_eq!(
             s.file_url(&v, "sha256.sum"),

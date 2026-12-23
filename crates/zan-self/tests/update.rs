@@ -92,6 +92,7 @@ fn source(server: &Server) -> Source {
         api: server.url("/releases"),
         download: server.url("/download"),
         token: None,
+        latest: None,
     }
 }
 

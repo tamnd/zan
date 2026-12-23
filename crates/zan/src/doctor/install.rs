@@ -87,7 +87,7 @@ fn copies_on_path(d: &Doctor<'_>) -> Vec<PathBuf> {
     copies
 }
 
-/// Ask GitHub for the newest release of zan.
+/// Ask GitHub for the newest release of zan. See [`Source::latest`].
 fn latest(d: &mut Doctor<'_>) {
     if d.global.offline {
         d.push(Check::warn(
@@ -108,10 +108,15 @@ fn latest(d: &mut Doctor<'_>) {
         .and_then(|config| {
             zan_http::Client::new(super::hosts::quick(config)).map_err(|e| e.to_string())
         })
+        .map_err(|e| (format!("cannot read the releases of zan: {e}"), None))
         .and_then(|client| {
-            source
-                .latest(&client, target, &current)
-                .map_err(|e| e.to_string())
+            source.latest(&client, target, &current).map_err(|e| {
+                let message = match &e {
+                    zan_self::Error::Latest { .. } => e.to_string(),
+                    _ => format!("cannot read the releases of zan: {e}"),
+                };
+                (message, e.rate_limit_hint())
+            })
         });
     d.push(match result {
         Ok(latest) if latest > current => {
@@ -119,12 +124,9 @@ fn latest(d: &mut Doctor<'_>) {
                 .fix("`zan self update`")
         }
         Ok(_) => Check::ok("install", "latest", format!("zan {current} is the newest")),
-        Err(message) => Check::fail(
-            "network",
-            "releases",
-            format!("cannot read the releases of zan: {message}"),
-        )
-        .fix("check the network, the proxy variables and the CA bundle"),
+        Err((message, Some(hint))) => Check::fail("network", "releases", message).fix(hint),
+        Err((message, None)) => Check::fail("network", "releases", message)
+            .fix("check the network, the proxy variables and the CA bundle"),
     });
 }
 

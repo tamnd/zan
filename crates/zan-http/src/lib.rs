@@ -85,6 +85,9 @@ pub struct Client {
     http: reqwest::Client,
     /// The client for this computer, with no proxy. Made on first use.
     direct: OnceLock<reqwest::Client>,
+    /// The clients that follow no redirect, for other computers and for
+    /// this computer. Made on first use.
+    stay: [OnceLock<reqwest::Client>; 2],
     runtime: tokio::runtime::Runtime,
     config: Config,
     global: Arc<Semaphore>,
@@ -122,10 +125,11 @@ impl Client {
             .enable_time()
             .build()
             .map_err(|e| setup(e.into()))?;
-        let http = build(&config, false)?;
+        let http = build(&config, false, true)?;
         Ok(Self {
             http,
             direct: OnceLock::new(),
+            stay: [OnceLock::new(), OnceLock::new()],
             runtime,
             global: Arc::new(Semaphore::new(config.global.max(1))),
             hosts: Mutex::new(HashMap::new()),
@@ -134,12 +138,23 @@ impl Client {
     }
 
     /// The client for `url`: the client with no proxy for this computer,
-    /// and the shared one for all others. [`Client::check`] makes the
-    /// client with no proxy before the first request to this computer.
-    pub(crate) fn http_for(&self, url: &Url) -> &reqwest::Client {
-        match self.direct.get() {
-            Some(direct) if url_is_loopback(url) => direct,
-            _ => &self.http,
+    /// and the shared one for all others. Without `follow`, it is a client
+    /// that follows no redirect. [`Client::check`] makes the client before
+    /// the first request that needs it.
+    pub(crate) fn http_for(&self, url: &Url, follow: bool) -> &reqwest::Client {
+        self.slot(url_is_loopback(url), follow)
+            .and_then(OnceLock::get)
+            .unwrap_or(&self.http)
+    }
+
+    /// The place of the client that [`build`] makes on first use, or
+    /// `None` for the shared client.
+    fn slot(&self, loopback: bool, follow: bool) -> Option<&OnceLock<reqwest::Client>> {
+        match (loopback, follow) {
+            (false, true) => None,
+            (true, true) => Some(&self.direct),
+            (false, false) => Some(&self.stay[0]),
+            (true, false) => Some(&self.stay[1]),
         }
     }
 
@@ -157,6 +172,7 @@ impl Client {
             payload: None,
             headers: HeaderMap::new(),
             limit: None,
+            follow: true,
         }
     }
 
@@ -176,7 +192,7 @@ impl Client {
     }
 
     /// Parse and check a URL, and find its mirror.
-    fn check(&self, url: &str) -> Result<Target, Error> {
+    fn check(&self, url: &str, follow: bool) -> Result<Target, Error> {
         let (url, mirror_of) = mirror::resolve(&self.config.mirrors, url)?;
         let target = Target {
             shown: redact(&url),
@@ -192,10 +208,12 @@ impl Client {
             "http" if self.config.allow_http || loopback => {}
             _ => return Err(target.error(ErrorKind::Insecure)),
         }
-        if loopback && self.direct.get().is_none() {
+        if let Some(slot) = self.slot(loopback, follow)
+            && slot.get().is_none()
+        {
             // Two threads can both get here. Then one of the clients is
             // dropped, which does no harm.
-            let _ = self.direct.set(build(&self.config, true)?);
+            let _ = slot.set(build(&self.config, loopback, follow)?);
         }
         Ok(target)
     }
@@ -223,29 +241,34 @@ impl Client {
 }
 
 /// Make a reqwest client. With `direct`, the client uses no proxy and
-/// follows redirects only to this computer.
-fn build(config: &Config, direct: bool) -> Result<reqwest::Client, Error> {
+/// follows redirects only to this computer. Without `follow`, it follows no
+/// redirect.
+fn build(config: &Config, direct: bool, follow: bool) -> Result<reqwest::Client, Error> {
     let setup = |e: Box<dyn std::error::Error + Send + Sync>| {
         Error::new(ErrorKind::Setup, String::new()).with_source(e)
     };
     let allow_http = config.allow_http;
     let mirrors = config.mirrors.clone();
-    let policy = reqwest::redirect::Policy::custom(move |attempt| {
-        let scheme = attempt.url().scheme();
-        // The first URL in the list is the request, not a redirect.
-        if attempt.previous().len() > MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if let Some(refused) = mirrors.refuse_redirect(attempt.url()) {
-            attempt.error(refused)
-        } else if direct && !url_is_loopback(attempt.url()) {
-            // This client has no proxy, so it must not leave this computer.
-            attempt.error("a redirect from this computer to another computer")
-        } else if scheme == "https" || (allow_http && scheme == "http") {
-            attempt.follow()
-        } else {
-            attempt.error("a redirect to a URL that is not HTTPS")
-        }
-    });
+    let policy = if follow {
+        reqwest::redirect::Policy::custom(move |attempt| {
+            let scheme = attempt.url().scheme();
+            // The first URL in the list is the request, not a redirect.
+            if attempt.previous().len() > MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if let Some(refused) = mirrors.refuse_redirect(attempt.url()) {
+                attempt.error(refused)
+            } else if direct && !url_is_loopback(attempt.url()) {
+                // This client has no proxy, so it must not leave this computer.
+                attempt.error("a redirect from this computer to another computer")
+            } else if scheme == "https" || (allow_http && scheme == "http") {
+                attempt.follow()
+            } else {
+                attempt.error("a redirect to a URL that is not HTTPS")
+            }
+        })
+    } else {
+        reqwest::redirect::Policy::none()
+    };
     let mut builder = reqwest::Client::builder()
         .user_agent(config.user_agent.clone())
         .connect_timeout(config.connect_timeout)
@@ -273,6 +296,7 @@ pub struct Get<'c> {
     payload: Option<Bytes>,
     headers: HeaderMap,
     limit: Option<u64>,
+    follow: bool,
 }
 
 impl<'c> Get<'c> {
@@ -298,7 +322,7 @@ impl<'c> Get<'c> {
     /// come later.
     pub fn send(mut self) -> Result<Body<'c>, Error> {
         let client = self.client;
-        let target = client.check(&self.url)?;
+        let target = client.check(&self.url, self.follow)?;
         if target.mirror_of.is_some() {
             // They are for the upstream server.
             for name in [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE] {
@@ -306,7 +330,8 @@ impl<'c> Get<'c> {
             }
         }
         let mut body = Body::new(client, target, self.headers, self.limit)
-            .with_payload(self.method, self.payload);
+            .with_payload(self.method, self.payload)
+            .with_follow(self.follow);
         client.runtime.block_on(body.open())?;
         Ok(body)
     }
@@ -314,5 +339,14 @@ impl<'c> Get<'c> {
     /// Send the request and read the whole body.
     pub fn bytes(self) -> Result<Vec<u8>, Error> {
         self.send()?.read_all()
+    }
+
+    /// Send the request, but do not follow a redirect. Give the `Location`
+    /// header of a redirect (301, 302, 303, 307 or 308) as the server sent
+    /// it, or `None` for a response that is not a redirect. zan does not
+    /// read the body.
+    pub fn location(mut self) -> Result<Option<String>, Error> {
+        self.follow = false;
+        Ok(self.send()?.location)
     }
 }
