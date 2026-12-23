@@ -24,6 +24,7 @@ use zan_output::{Event, Mode};
 use zan_trace::{Target, Workspace};
 
 use crate::Output;
+use crate::checkout;
 use crate::explain::Facts;
 
 /// `zan why-rebuild MODULE`.
@@ -33,7 +34,9 @@ pub(crate) fn run(args: &WhyRebuildArgs, global: &GlobalArgs, out: &Output) -> E
 
 fn why_rebuild(args: &WhyRebuildArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let project = crate::plan::load(global, "the command")?;
+    let changes = checkout::changes(&project.ws, global)?;
     let mut loaded = project.loaded;
+    checkout::mark(&mut loaded, &changes);
     let name = Name::parse(&args.module);
     if name.is_anonymous() || !has_module(&loaded.workspace, &name) {
         return Err(unknown_module(&loaded.workspace, &args.module));
@@ -42,17 +45,28 @@ fn why_rebuild(args: &WhyRebuildArgs, global: &GlobalArgs, out: &Output) -> Resu
     let reports = zan_trace::trace_workspace(&loaded.workspace);
     let facts = Facts::new(&loaded, &reports, &project.root);
     let answer = facts.explain(&name);
+    let error = answer.away().map(|module| {
+        let names: Vec<&Name> = reports
+            .iter()
+            .filter(|r| r.module == *module)
+            .filter_map(|r| r.package.as_ref())
+            .collect();
+        checkout::error(&project.ws, &changes, &names, global)
+    });
+    let exit = error
+        .as_ref()
+        .map_or(Exit::Success, Diagnostic::exit_status);
     if out.mode() == Mode::Json {
         let event = Event::new("result", out.elapsed_ms())
-            .field("ok", true)
-            .field("exit_code", Exit::Success.code())
+            .field("ok", error.is_none())
+            .field("exit_code", exit.code())
             .field("elapsed_ms", out.elapsed_ms())
             .field("data", answer.to_json());
         out.event(&event);
     } else {
         let _ = io::stdout().lock().write_all(answer.to_text().as_bytes());
     }
-    Ok(())
+    error.map_or(Ok(()), Err)
 }
 
 /// Whether a library of the workspace has the module, and the source file

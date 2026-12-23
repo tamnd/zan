@@ -35,6 +35,11 @@ name: trace_diff
 # month newer with its toolchain, and it measures the time of `zan build`
 # until the stop.
 #
+# The `packages` job changes the manifest, the clones and
+# `.lake/package-overrides.json` of a small project, and compares
+# `zan plan` with what the real Lake then does with the packages
+# (.github/plan-packages.sh).
+#
 # The `widget` job builds ProofWidgets on its own with each Lake version,
 # with no npm, and checks that Lake replays the job of widgetJsAll and that
 # zan computes the same traces.
@@ -71,11 +76,13 @@ on:
       - crates/zan-dev/src/plan_check.rs
       - crates/zan/src/plan.rs
       - crates/zan/src/why_rebuild.rs
+      - crates/zan/src/checkout.rs
       - crates/zan/src/explain.rs
       - crates/zan/src/gate.rs
       - crates/zan/src/gate/**
       - crates/zan-git/src/clone.rs
       - crates/zan/src/build.rs
+      - .github/plan-packages.sh
       - .github/workflows/trace-diff.yml
   workflow_dispatch:
   schedule:
@@ -1400,6 +1407,31 @@ jobs:
           path: ${{ runner.temp }}/plan-index
           if-no-files-found: warn
           retention-days: 14
+
+  packages:
+    name: Packages that Lake changes first
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build zan
+        run: |
+          cargo build --locked -p zan
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cp target/debug/zan "$bin/"
+          for proxy in lean lake; do ln -s zan "$bin/$proxy"; done
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Compare zan plan with Lake
+        run: |
+          mkdir "$RUNNER_TEMP/packages"
+          .github/plan-packages.sh "$RUNNER_TEMP/packages" v4.37.1
 
   widget:
     name: ProofWidgets with Lake ${{ matrix.lean }}

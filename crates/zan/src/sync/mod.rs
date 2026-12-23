@@ -431,7 +431,7 @@ fn names(dirs: &[String], packages_dir: &str) -> Vec<String> {
 }
 
 /// `a`, `a and b`, or `a, b and c`.
-fn and_list(names: &[String]) -> String {
+pub(crate) fn and_list(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),

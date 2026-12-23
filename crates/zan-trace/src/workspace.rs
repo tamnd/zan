@@ -116,6 +116,11 @@ pub struct Library {
     pub known_dep: Option<KnownDep>,
     /// A value of the configuration that zan does not compute.
     pub unknown: Option<String>,
+    /// What Lake does with the files of the package before it builds, such
+    /// as the checkout of another commit. The files on the disk are then
+    /// not the files that Lake builds, so zan knows no trace of the
+    /// library.
+    pub checkout: Option<String>,
 }
 
 impl Library {
@@ -137,6 +142,7 @@ impl Library {
             custom_deps,
             known_dep,
             unknown,
+            checkout,
         } = self;
         *src_dir == other.src_dir
             && *options == other.options
@@ -148,6 +154,7 @@ impl Library {
             && *custom_deps == other.custom_deps
             && *known_dep == other.known_dep
             && *unknown == other.unknown
+            && *checkout == other.checkout
     }
 
     /// `LeanLibConfig.isBuildableModule`.
@@ -1111,6 +1118,17 @@ impl Done {
     }
 }
 
+/// Whether a module that no library has now can be in a library after Lake
+/// changes the files of a package. The modules of the toolchain cannot.
+fn may_come(ws: &Workspace, module: &Name) -> bool {
+    let toolchain = ["Init", "Std", "Lean", "Lake"];
+    ws.packages
+        .iter()
+        .flat_map(|p| &p.libs)
+        .any(|l| l.checkout.is_some())
+        && !matches!(module.parts().first(), Some(Part::Str(s)) if toolchain.contains(&s.as_str()))
+}
+
 /// The trace of a module. `file` is the trace on the disk, if Lake can
 /// read it.
 fn compute(
@@ -1123,6 +1141,11 @@ fn compute(
     let nodes = cx.nodes;
     let node = &nodes[id];
     let pkg = &cx.ws.packages[pi];
+    // This comes before a missing source and a bad header: the new files
+    // can repair them.
+    if let Some(why) = &lib.checkout {
+        return Err(Blocked::Unknown(Unknown::Checkout(why.clone())));
+    }
     if let Some(why) = &node.problem {
         return Err(Blocked::Unknown(why.clone()));
     }
@@ -1139,6 +1162,14 @@ fn compute(
     let mut first_how = "";
     for ((import, imp), from_index) in node.header.imports.iter().zip(&node.imports).zip(&indexed) {
         let Some(imp) = *imp else {
+            if may_come(cx.ws, &import.module) {
+                unknown.get_or_insert_with(|| {
+                    Unknown::Checkout(format!(
+                        "the import {} is in no package now, and Lake changes the files of a package before it builds",
+                        import.module
+                    ))
+                });
+            }
             continue;
         };
         if let Some(export) = from_index {
@@ -1175,34 +1206,7 @@ fn compute(
     }
     let native = native_libs(nodes, id, pkg, lib, done);
     let source = source_bytes(node).map_err(Blocked::Unknown)?;
-    let extra_dep = match (&lib.known_dep, &lib.custom_deps) {
-        (Some(dep), _) => match cx.job(pi, dep) {
-            // Lake registers the target, so its job is one leaf.
-            Ok(job) => ExtraDep::Computed(BuildTrace::of_hash(job.hash, "<nil>")),
-            Err(why) => {
-                return Err(Blocked::Unknown(Unknown::CustomTarget(format!(
-                    "{}, and zan does not know its job: {why}",
-                    dep.target()
-                ))));
-            }
-        },
-        (None, None) => ExtraDep::Plain,
-        (None, Some(what)) => ExtraDep::Recorded(
-            file.and_then(|f| recorded_extra_dep(epoch, f))
-                .ok_or_else(|| {
-                    // The `.ltar` files of a cache keep only the hash of the
-                    // trace, so a trace from them has no tree.
-                    let what = match file {
-                        Some(f) if f.inputs.is_empty() => format!(
-                            "{what}, and its trace has only the depHash, so zan cannot \
-                             read the hash of {what}"
-                        ),
-                        _ => what.clone(),
-                    };
-                    Blocked::Unknown(Unknown::CustomTarget(what))
-                })?,
-        ),
-    };
+    let extra_dep = extra_dep(cx, (pi, lib), epoch, file).map_err(Blocked::Unknown)?;
     let info = ImportInfo::new(&node.name, node.header.is_module, &resolved);
     let input = ModuleInput {
         name: &node.name,
@@ -1222,6 +1226,44 @@ fn compute(
         toolchain: &cx.ws.toolchain,
     };
     Ok((module_trace(epoch, &input), info))
+}
+
+/// The `extraDep` part of the trace of a module: from the known custom
+/// target of the library, or else from the trace on the disk.
+fn extra_dep(
+    cx: &Context<'_>,
+    (pi, lib): (usize, &Library),
+    epoch: Epoch,
+    file: Option<&TraceFile>,
+) -> Result<ExtraDep, Unknown> {
+    Ok(match (&lib.known_dep, &lib.custom_deps) {
+        (Some(dep), _) => match cx.job(pi, dep) {
+            // Lake registers the target, so its job is one leaf.
+            Ok(job) => ExtraDep::Computed(BuildTrace::of_hash(job.hash, "<nil>")),
+            Err(why) => {
+                return Err(Unknown::CustomTarget(format!(
+                    "{}, and zan does not know its job: {why}",
+                    dep.target()
+                )));
+            }
+        },
+        (None, None) => ExtraDep::Plain,
+        (None, Some(what)) => ExtraDep::Recorded(
+            file.and_then(|f| recorded_extra_dep(epoch, f))
+                .ok_or_else(|| {
+                    // The `.ltar` files of a cache keep only the hash of the
+                    // trace, so a trace from them has no tree.
+                    let what = match file {
+                        Some(f) if f.inputs.is_empty() => format!(
+                            "{what}, and its trace has only the depHash, so zan cannot \
+                             read the hash of {what}"
+                        ),
+                        _ => what.clone(),
+                    };
+                    Unknown::CustomTarget(what)
+                })?,
+        ),
+    })
 }
 
 /// For each import of the node, its export information if it came from

@@ -7,6 +7,11 @@
 //! nothing in the build directories. The probe keeps its outputs in
 //! `.lake/zan/probe`, as for `zan lock`.
 //!
+//! If Lake changes the files of a package before it builds, such as a
+//! clone at another commit than the one in the manifest, zan cannot tell
+//! for its modules and their importers. The command then shows the plan
+//! and exits with code 1 (see the `checkout` module).
+//!
 //! The plan uses the environment of the `lake` that zan starts: zan sets
 //! `LAKE_CACHE_DIR` and `ELAN_TOOLCHAIN` for it (see the `proxy` module).
 
@@ -17,9 +22,11 @@ use std::process::ExitCode;
 
 use zan_cli::args::{GlobalArgs, TargetsArgs};
 use zan_errors::{Code, Diagnostic, Exit};
+use zan_imports::Name;
 use zan_output::{Event, Mode};
 
 use crate::Output;
+use crate::checkout;
 use crate::toolchain::Context;
 use crate::update::Prober;
 
@@ -30,7 +37,9 @@ pub(crate) fn run(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Exit
 
 fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let project = load(global, "the plan")?;
+    let changes = checkout::changes(&project.ws, global)?;
     let mut loaded = project.loaded;
+    checkout::mark(&mut loaded, &changes);
     let config = index_on(args).then(|| {
         let mut config = zan_plan::IndexConfig::new(
             project.root.join(".lake").join("zan-trace-index"),
@@ -51,17 +60,29 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
         None => zan_plan::plan(&mut loaded, &args.targets)
             .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?,
     };
+    // The plan is not the answer if Lake changes the files of a package
+    // first, so the exit code is not the one of a plan.
+    let away: Vec<&Name> = plan
+        .unknown
+        .iter()
+        .filter(|e| e.kind == Some("checkout"))
+        .filter_map(|e| e.package.as_ref())
+        .collect();
+    let error = (!away.is_empty()).then(|| checkout::error(&project.ws, &changes, &away, global));
+    let exit = error
+        .as_ref()
+        .map_or(Exit::Success, Diagnostic::exit_status);
     if out.mode() == Mode::Json {
         let event = Event::new("result", out.elapsed_ms())
-            .field("ok", true)
-            .field("exit_code", Exit::Success.code())
+            .field("ok", error.is_none())
+            .field("exit_code", exit.code())
             .field("elapsed_ms", out.elapsed_ms())
             .field("data", plan.to_json());
         out.event(&event);
     } else {
         let _ = io::stdout().lock().write_all(plan.to_text().as_bytes());
     }
-    Ok(())
+    error.map_or(Ok(()), Err)
 }
 
 /// If the plan uses the trace index: `ZAN_TRACE_INDEX=1` and no
@@ -167,6 +188,7 @@ pub(crate) fn load_with(
         }
     };
     let ws = ws.map_err(|e| e.to_diagnostic())?;
+    checkout::needs_manifest(&ws)?;
     let name = active.name.to_string();
     let cache_dir = crate::proxy::lake_cache_dir(&cx.dirs.cache);
     let env = zan_plan::LakeEnv::new(

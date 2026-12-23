@@ -66,20 +66,20 @@ use crate::Output;
 use crate::plan::Project;
 
 /// The file of Lake that changes the commits of the manifest.
-const OVERRIDES: &str = ".lake/package-overrides.json";
+pub(crate) const OVERRIDES: &str = ".lake/package-overrides.json";
 
 /// A Git package whose clone is not at the commit of the manifest.
 #[derive(Debug, Clone)]
 pub(crate) struct Mover {
     pub(crate) name: Name,
     /// The clone: the packages directory, then the name.
-    clone: PathBuf,
+    pub(crate) clone: PathBuf,
     /// The clone, relative to the root, for the hints.
     rel_clone: String,
     /// The commit at `HEAD`, or `None` if zan cannot read it.
-    head: Option<String>,
+    pub(crate) head: Option<String>,
     /// The commit of the manifest.
-    rev: String,
+    pub(crate) rev: String,
     /// The URL of the manifest.
     url: String,
     /// The directory of the package in the clone (`subDir`), with a `/` at
@@ -484,13 +484,13 @@ fn cache_set(project: &Project) -> HashSet<Name> {
 }
 
 /// git, and the Git store of zan.
-struct Git2 {
-    git: Git,
+pub(crate) struct Git2 {
+    pub(crate) git: Git,
     store: Option<GitStore>,
 }
 
 impl Git2 {
-    fn new(global: &GlobalArgs) -> Result<Self, String> {
+    pub(crate) fn new(global: &GlobalArgs) -> Result<Self, String> {
         let mirrors = crate::mirror::mirrors(global).map_err(|d| d.message().to_owned())?;
         let git = crate::update::find_git(&mirrors)
             .map_err(|e| format!("zan cannot run git: {e}"))?
@@ -953,26 +953,35 @@ fn causes(mut diagnostic: Diagnostic, movers: &[&Mover]) -> Diagnostic {
 /// The causes for the clones of `movers`, and the hint that moves them.
 fn move_hint(diagnostic: Diagnostic, movers: &[&Mover], git: &Git2) -> Diagnostic {
     let diagnostic = causes(diagnostic, movers);
-    // `zan sync` moves a clone only if a remote branch or the Git store
-    // has the commits of the clone. git moves the others.
+    let (checkouts, other) = by_hand(movers, git);
+    if checkouts.is_empty() {
+        return diagnostic.hint(SYNC_HINT);
+    }
+    let then = if other {
+        "`zan sync`"
+    } else {
+        "`zan cache get`"
+    };
+    diagnostic.hint(format!("Run {} and then {then}", checkouts.join(", ")))
+}
+
+/// The git commands that move the clones that `zan sync` leaves as they
+/// are, and whether `zan sync` moves another clone of `movers`.
+pub(crate) fn by_hand(movers: &[&Mover], git: &Git2) -> (Vec<String>, bool) {
+    // `zan sync` moves a clone only if no file changed, and if a remote
+    // branch or the Git store has the commits of the clone. git moves the
+    // others.
     let (local, other): (Vec<&Mover>, Vec<&Mover>) = movers.iter().copied().partition(|m| {
         !git.git
             .clone_local_tips(&m.clone, &[])
             .is_ok_and(|t| t.is_empty())
+            || git.git.clone_changed(&m.clone).unwrap_or(true)
     });
-    if local.is_empty() {
-        return diagnostic.hint(SYNC_HINT);
-    }
     let checkouts: Vec<String> = local
         .iter()
         .map(|m| format!("`git -C {} checkout --detach {}`", m.rel_clone, m.rev))
         .collect();
-    let then = if other.is_empty() {
-        "`zan cache get`"
-    } else {
-        "`zan sync`"
-    };
-    diagnostic.hint(format!("Run {} and then {then}", checkouts.join(", ")))
+    (checkouts, !other.is_empty())
 }
 
 #[cfg(test)]

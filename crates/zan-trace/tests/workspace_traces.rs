@@ -56,6 +56,7 @@ fn lib(dir: &Path, name: &str) -> Library {
         custom_deps: None,
         known_dep: None,
         unknown: None,
+        checkout: None,
     }
 }
 
@@ -365,6 +366,62 @@ fn a_changed_source_differs_and_its_importers_may_build() {
     ));
     assert_eq!(class_of(&reports, "Dep"), &Class::SameTree);
     assert_eq!(class_of(&reports, "Pre"), &Class::SameTree);
+}
+
+/// Lake checks out another commit of `dep` before it builds, so the files on
+/// the disk say nothing: zan cannot tell for the package and its importers.
+#[test]
+fn a_package_that_lake_checks_out_is_unknown() {
+    let tag = "v4.37.0";
+    let dir = copy(tag);
+    let mut ws = workspace(dir.path(), tag);
+    let before = trace_workspace(&ws);
+    assert_eq!(class_of(&before, "Dep"), &Class::SameTree);
+    ws.packages[0].libs[0].checkout = Some("another commit".to_owned());
+    // The new commit can have the file again, or a module that is in no
+    // package now.
+    for change in ["none", "no source", "a new import"] {
+        match change {
+            "no source" => std::fs::remove_file(dir.path().join("dep/Dep.lean")).unwrap(),
+            "a new import" => {
+                let pre = dir.path().join("pmod/Pre.lean");
+                let text = format!("import Other.New\n{}", read(&pre));
+                std::fs::write(&pre, text).unwrap();
+            }
+            _ => {}
+        }
+        let reports = trace_workspace(&ws);
+        let checkout = |module: &str| {
+            matches!(
+                action_of(&reports, module),
+                Action::Unknown(why @ Unknown::Checkout(_)) if why.kind() == "checkout"
+            )
+        };
+        assert!(
+            checkout("Dep"),
+            "{change}: {:?}",
+            action_of(&reports, "Dep")
+        );
+        for module in ["Pmod.A", "Pmod.B", "Pmod"] {
+            let action = action_of(&reports, module);
+            assert!(
+                matches!(action, Action::Unknown(_) | Action::MayBuild(_)),
+                "{change}: {module}: {action:?}"
+            );
+        }
+        // `Lf` does not import the package.
+        assert_eq!(
+            class_of(&reports, "Lf"),
+            class_of(&before, "Lf"),
+            "{change}"
+        );
+        assert_eq!(
+            action_of(&reports, "Lf"),
+            action_of(&before, "Lf"),
+            "{change}"
+        );
+        assert_eq!(checkout("Pre"), change == "a new import", "{change}");
+    }
 }
 
 #[test]

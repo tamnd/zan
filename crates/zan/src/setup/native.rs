@@ -1240,6 +1240,7 @@ mod tests {
             custom_deps: None,
             known_dep: None,
             unknown: None,
+            checkout: None,
         }
     }
 

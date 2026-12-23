@@ -75,6 +75,9 @@ pub enum Unknown {
     /// Lake downloads an artifact from a cache service, so the result
     /// depends on the network.
     CacheService(String),
+    /// Lake changes the files of the package before it builds, for example
+    /// with a checkout of the commit of the manifest.
+    Checkout(String),
 }
 
 impl Unknown {
@@ -99,6 +102,7 @@ impl Unknown {
             Unknown::Config(_) => "config",
             Unknown::Artifact(_) => "artifact",
             Unknown::CacheService(_) => "cache-service",
+            Unknown::Checkout(_) => "checkout",
         }
     }
 }
@@ -127,6 +131,7 @@ impl fmt::Display for Unknown {
             Unknown::CacheService(what) => {
                 write!(f, "Lake downloads {what} from a cache service")
             }
+            Unknown::Checkout(what) => f.write_str(what),
         }
     }
 }
