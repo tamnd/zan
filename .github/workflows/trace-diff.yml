@@ -1,0 +1,105 @@
+name: trace_diff
+
+# Compare the module traces of zan-trace with the traces of a real
+# `lake build`. The job builds Mathlib.Order.Basic and
+# Mathlib.Algebra.Group.Defs with the Lake of the Mathlib toolchain:
+# about 200 modules of Mathlib, Batteries, Qq and ImportGraph. Then
+# `zan-dev trace-diff` computes the trace of each module of the
+# workspace and compares it with the `.trace` file. The job fails if a
+# trace differs, or if one of the two modules is not the same as its
+# trace. Never build all of Mathlib here.
+on:
+  pull_request:
+    paths:
+      - crates/zan-trace/**
+      - crates/zan-imports/**
+      - crates/zan-hash/**
+      - crates/zan-probe/**
+      - crates/zan-dev/src/trace_diff.rs
+      - .github/workflows/trace-diff.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trace-diff-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  # A tag that zan-trace tested, and the Mathlib tag with this toolchain.
+  LEAN_VERSION: 4.36.0
+  # The SHA-256 of lean-4.36.0-linux.tar.zst, as in the zan catalogue.
+  LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+  MATHLIB_TAG: v4.36.0
+  TARGETS: Mathlib.Order.Basic Mathlib.Algebra.Group.Defs
+
+jobs:
+  mathlib:
+    name: Mathlib v4.36.0
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build zan-dev
+        run: cargo build -p zan-dev --locked
+      - name: Download Lean
+        run: |
+          d="lean-$LEAN_VERSION-linux"
+          mkdir -p "$RUNNER_TEMP/tc" && cd "$RUNNER_TEMP/tc"
+          curl -fsSL --retry 5 -o "$d.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/$d.tar.zst"
+          echo "$LEAN_SHA256  $d.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$d.tar.zst" && rm "$d.tar.zst"
+          echo "TOOLCHAIN=$RUNNER_TEMP/tc/$d" >> "$GITHUB_ENV"
+          "$d/bin/lean" --version
+      - name: Fetch Mathlib
+        run: |
+          git clone -q --depth 1 --branch "$MATHLIB_TAG" \
+            https://github.com/leanprover-community/mathlib4 "$RUNNER_TEMP/mathlib"
+          cat "$RUNNER_TEMP/mathlib/lean-toolchain"
+      - name: Build the modules with Lake
+        working-directory: ${{ runner.temp }}/mathlib
+        run: |
+          # shellcheck disable=SC2086
+          "$TOOLCHAIN/bin/lake" build $TARGETS
+      - name: Compare the traces
+        run: |
+          out="$RUNNER_TEMP/trace-diff.json"
+          # The second run uses the probe that the first run built.
+          run() {
+            target/debug/zan-dev trace-diff "$RUNNER_TEMP/mathlib" \
+              --toolchain "$TOOLCHAIN" --tools "$RUNNER_TEMP/probe-tools" "$@"
+          }
+          status=0
+          run > "$RUNNER_TEMP/trace-diff.txt" || status=$?
+          cat "$RUNNER_TEMP/trace-diff.txt"
+          run --json > "$out" || true
+          jq '.counts' "$out"
+          for t in $TARGETS; do
+            class=$(jq -r --arg m "$t" '.modules[] | select(.module == $m) | .class' "$out")
+            echo "$t: $class"
+            if [ "$class" != same_tree ]; then
+              echo "::error::$t is ${class:-missing}, not the same tree as its trace"
+              status=1
+            fi
+          done
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trace-diff-mathlib-${{ env.MATHLIB_TAG }}
+          path: |
+            ${{ runner.temp }}/trace-diff.txt
+            ${{ runner.temp }}/trace-diff.json
+          if-no-files-found: warn
+          retention-days: 14
