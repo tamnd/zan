@@ -26,7 +26,8 @@ pub use error::Error;
 pub use proxies::{Linked, find_proxies, is_zan_binary, link_proxies, proxy_path, remove_proxies};
 pub use receipt::{DEFAULT_PROXIES, Manager, PathEdit, RECEIPT, Receipt, SCHEMA, zan_home};
 pub use release::{
-    DEFAULT_API, DEFAULT_DOWNLOAD, MAX_ARCHIVE, Release, Source, find_checksum, parse_releases,
+    DEFAULT_API, DEFAULT_DOWNLOAD, DEFAULT_LATEST, MAX_ARCHIVE, Release, Source, find_checksum,
+    parse_releases,
 };
 pub use replace::{Replaced, cleanup_old, same_file};
 pub use uninstall::{Plan, Removed, plan_uninstall, uninstall};

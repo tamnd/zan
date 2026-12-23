@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use reqwest::header::{
-    CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE,
+    CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE,
 };
 use reqwest::{Method, Response};
 
@@ -64,6 +64,8 @@ pub struct Body<'c> {
     reported: Option<Instant>,
     state: State,
     permits: Option<Permits>,
+    follow: bool,
+    pub(crate) location: Option<String>,
 }
 
 impl fmt::Debug for Body<'_> {
@@ -106,7 +108,15 @@ impl<'c> Body<'c> {
             reported: None,
             state: State::Open,
             permits: None,
+            follow: true,
+            location: None,
         }
+    }
+
+    /// Follow no redirect, and keep the `Location` of a redirect.
+    pub(crate) fn with_follow(mut self, follow: bool) -> Self {
+        self.follow = follow;
+        self
     }
 
     /// Send `method` with the body `payload` instead of a GET.
@@ -185,7 +195,7 @@ impl<'c> Body<'c> {
     async fn request(&mut self) -> Result<Response, Failure> {
         let mut request = self
             .client
-            .http_for(&self.target.url)
+            .http_for(&self.target.url, self.follow)
             .request(self.method.clone(), self.target.url.clone())
             .headers(self.headers.clone());
         if let Some(payload) = &self.payload {
@@ -229,6 +239,14 @@ impl<'c> Body<'c> {
                 self.total = total.or_else(|| length.map(|n| start + n));
             }
             304 => return Err(Failure::new(ErrorKind::NotModified)),
+            301 | 302 | 303 | 307 | 308 if !self.follow => {
+                self.location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                self.total = length;
+            }
             _ => return Err(Failure::from_status(status, response.headers())),
         }
         if let (Some(limit), Some(total)) = (self.limit, self.total)
@@ -264,7 +282,11 @@ impl<'c> Body<'c> {
     }
 
     fn error(&self, failure: Failure) -> Error {
-        let error = self.target.error(failure.kind).with_attempts(self.attempts);
+        let error = self
+            .target
+            .error(failure.kind)
+            .with_attempts(self.attempts)
+            .with_reset(failure.reset);
         match failure.source {
             Some(source) => error.with_source(source),
             None => error,

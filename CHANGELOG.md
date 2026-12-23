@@ -21,6 +21,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan update` asks the remotes for refs while the resolver runs, and takes the URL of a Reservoir package from the old manifest. So the refs of Mathlib come while zan asks Reservoir.
 - On Linux and macOS, a checkout copies the files of a package revision from a tree in the store, not with `git read-tree`. The copies are not hard links, so an edit in one project does not change the store. A tree takes about 141 MiB for a Mathlib release, and zan does not sync it to the disk: each checkout hashes the files that it copies, and makes a damaged tree again from its pack. `zan gc` removes a tree with the pack of its revision, and `zan doctor --deep` names each damaged tree directory to delete.
 
+### Fixed
+
+- `zan self update` and `zan doctor` find the newest release from the redirect of https://github.com/tamnd/zan/releases/latest, not from the GitHub API. The API allows 60 requests in an hour for each network address without a token, so in an office or a class `zan self update` could stop with Z0105 (HTTP 403). zan asks the API only if the redirect gives no answer, the running zan is a pre-release, or `ZAN_RELEASES_URL` is set. zan 0.0.9 and older still ask the API: if you get this error, run `zan self update <version>` once.
+
 ## 0.0.9 - 2026-12-23
 
 This release adds the commands for the packages of a project. `zan sync` makes a clone ready to build, `zan lock` repairs `lake-manifest.json`, `zan outdated` shows what is old, and `zan upgrade` moves Mathlib to its newest release and puts the old files back if the build fails. `zan update` no longer needs `--lake-compat`, and with `--offline` zan makes no request. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`. You do not have to change your projects.

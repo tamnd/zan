@@ -164,6 +164,70 @@ fn rate_limit_header_on_403() {
     let e = client().get(&server.url("/a")).bytes().unwrap_err();
     assert_eq!(e.kind(), &ErrorKind::RateLimited(403));
     assert_eq!(e.code(), Code::RateLimited);
+    assert_eq!(e.rate_limit_reset(), None);
+}
+
+#[test]
+fn rate_limit_reset() {
+    let server = Server::start(|_, _| {
+        Reply::status(403)
+            .header("X-RateLimit-Remaining", "0")
+            .header("X-RateLimit-Reset", "2000000000")
+    });
+    let e = client().get(&server.url("/a")).bytes().unwrap_err();
+    assert_eq!(
+        e.rate_limit_reset(),
+        Some(std::time::UNIX_EPOCH + Duration::from_secs(2_000_000_000))
+    );
+    // `Retry-After` counts from now. A 429 is retried, so allow one attempt.
+    let server = Server::start(|_, _| Reply::status(429).header("Retry-After", "600"));
+    let client = Client::new(Config {
+        attempts: 1,
+        ..config()
+    })
+    .unwrap();
+    let before = std::time::SystemTime::now();
+    let e = client.get(&server.url("/a")).bytes().unwrap_err();
+    let reset = e.rate_limit_reset().unwrap();
+    // The reset time has whole seconds, so it can be up to 1 s early.
+    let left = reset.duration_since(before).unwrap();
+    assert!(left >= Duration::from_secs(599) && left < Duration::from_mins(11));
+    // Another 403 has no reset time.
+    let server = Server::start(|_, _| Reply::status(403).header("X-RateLimit-Reset", "1"));
+    let e = client.get(&server.url("/a")).bytes().unwrap_err();
+    assert_eq!(e.kind(), &ErrorKind::Auth(403));
+    assert_eq!(e.rate_limit_reset(), None);
+}
+
+#[test]
+fn location_does_not_follow() {
+    let server = Server::start(|_, request| match request.path.as_str() {
+        "/latest" => Reply::redirect("https://elsewhere.example/tag/v1").header("X", "y"),
+        "/temp" => Reply::status(307).header("Location", "/b"),
+        "/none" => Reply::status(302),
+        "/page" => Reply::ok(b"page"),
+        _ => Reply::status(404),
+    });
+    let client = client();
+    let at = |path: &str| client.get(&server.url(path)).location();
+    assert_eq!(
+        at("/latest").unwrap().as_deref(),
+        Some("https://elsewhere.example/tag/v1")
+    );
+    assert_eq!(at("/temp").unwrap().as_deref(), Some("/b"));
+    assert_eq!(at("/none").unwrap(), None);
+    assert_eq!(at("/page").unwrap(), None);
+    let e = at("/gone").unwrap_err();
+    assert_eq!(e.kind(), &ErrorKind::NotFound(404));
+    // Only the asked paths: nothing followed a redirect.
+    let paths: Vec<_> = server.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/latest", "/temp", "/none", "/page", "/gone"]);
+    // The same client still follows redirects for a plain request.
+    let server = Server::start(|_, request| match request.path.as_str() {
+        "/a" => Reply::redirect("/b"),
+        _ => Reply::ok(b"b"),
+    });
+    assert_eq!(client.get(&server.url("/a")).bytes().unwrap(), b"b");
 }
 
 #[test]

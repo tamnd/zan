@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zan_errors::{Code, Diagnostic};
 
@@ -100,6 +101,8 @@ pub struct Error {
     attempts: u32,
     source: Option<Source>,
     mirror_of: Option<Box<str>>,
+    /// When a rate limit ends, in seconds since 1970, or 0.
+    reset: u32,
 }
 
 impl Error {
@@ -110,7 +113,13 @@ impl Error {
             attempts: 0,
             source: None,
             mirror_of: None,
+            reset: 0,
         }
+    }
+
+    pub(crate) fn with_reset(mut self, reset: u32) -> Self {
+        self.reset = reset;
+        self
     }
 
     pub(crate) fn with_mirror_of(mut self, upstream: Option<String>) -> Self {
@@ -141,6 +150,12 @@ impl Error {
     /// The upstream URL prefix, if the request went to a mirror of it.
     pub fn mirror_of(&self) -> Option<&str> {
         self.mirror_of.as_deref()
+    }
+
+    /// When the rate limit of a [`ErrorKind::RateLimited`] error ends, if
+    /// the server told it in `X-RateLimit-Reset` or `Retry-After`.
+    pub fn rate_limit_reset(&self) -> Option<SystemTime> {
+        (self.reset > 0).then(|| UNIX_EPOCH + Duration::from_secs(self.reset.into()))
     }
 
     /// The number of requests that zan sent.

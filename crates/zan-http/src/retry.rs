@@ -2,7 +2,7 @@
 
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 
@@ -15,6 +15,9 @@ use crate::mirror::RefusedRedirect;
 pub(crate) struct Failure {
     pub(crate) kind: ErrorKind,
     pub(crate) retry_after: Option<Duration>,
+    /// When a rate limit ends, in seconds since 1970, or 0 if the server
+    /// did not tell it. A `u32` keeps [`crate::Error`] small.
+    pub(crate) reset: u32,
     pub(crate) source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
@@ -23,6 +26,7 @@ impl Failure {
         Self {
             kind,
             retry_after: None,
+            reset: 0,
             source: None,
         }
     }
@@ -51,6 +55,7 @@ impl Failure {
         Self {
             kind,
             retry_after: None,
+            reset: 0,
             source: Some(Box::new(error)),
         }
     }
@@ -64,9 +69,14 @@ impl Failure {
             429 => ErrorKind::RateLimited(status),
             _ => ErrorKind::Status(status),
         };
+        let reset = match kind {
+            ErrorKind::RateLimited(_) => rate_limit_reset(headers).unwrap_or(0),
+            _ => 0,
+        };
         Self {
             kind,
             retry_after: retry_after(headers),
+            reset,
             source: None,
         }
     }
@@ -81,6 +91,20 @@ fn rate_limited(headers: &HeaderMap) -> bool {
     headers
         .get("x-ratelimit-remaining")
         .is_some_and(|v| v.as_bytes() == b"0")
+}
+
+/// When a rate limit ends, in seconds since 1970: `X-RateLimit-Reset`, as
+/// GitHub sends it, or else `Retry-After` from now.
+fn rate_limit_reset(headers: &HeaderMap) -> Option<u32> {
+    let reset = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    if reset.is_some() {
+        return reset;
+    }
+    let at = SystemTime::now().checked_add(retry_after(headers)?)?;
+    u32::try_from(at.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()
 }
 
 /// Read `Retry-After` as a number of seconds. zan ignores the date form.
