@@ -390,3 +390,104 @@ fn a_damaged_record_of_projects_is_z0517() {
     // A warning is not a problem.
     assert_eq!(out.status.code(), Some(0), "{stdout}");
 }
+
+/// Makes a store tree of `rev` in the repository `repo` of the store, with
+/// the file `a.txt` and its index, as a checkout makes it. With `damaged`,
+/// the file then gets other bytes of the same size and the same time, so
+/// only a hash finds the change.
+#[cfg(unix)]
+fn store_tree(home: &Home, repo: &str, rev: &str, damaged: bool) -> PathBuf {
+    let trees = home.dir(&format!("cache/git-v1/{repo}/zan-trees"));
+    let tree = trees.join(rev);
+    let files = tree.join("files");
+    fs::create_dir_all(&files).unwrap();
+    fs::write(files.join("a.txt"), "hello\n").unwrap();
+    let git_dir = home.root.join(format!("index-git-{rev}"));
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_INDEX_FILE", tree.join("index"))
+            .args([
+                "-c",
+                "index.version=2",
+                "-c",
+                "feature.manyFiles=false",
+                "-c",
+                "core.untrackedCache=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    };
+    git(&["init", "--quiet", "--bare", git_dir.to_str().unwrap()]);
+    git(&[
+        "--git-dir",
+        git_dir.to_str().unwrap(),
+        "--work-tree",
+        files.to_str().unwrap(),
+        "add",
+        "a.txt",
+    ]);
+    fs::write(tree.join("core"), "").unwrap();
+    fs::write(trees.join(format!("{rev}.ok")), "copy\n").unwrap();
+    if damaged {
+        let path = files.join("a.txt");
+        let time = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "jello\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    tree
+}
+
+/// `zan doctor --deep` names each damaged store tree and changes nothing.
+#[cfg(unix)]
+#[test]
+fn damaged_package_trees_are_found_with_deep() {
+    let home = Home::new();
+    home.store();
+    let repo = "0123456789abcdef";
+    let sound = store_tree(&home, repo, &"a".repeat(40), false);
+    let one = store_tree(&home, repo, &"b".repeat(40), true);
+    let two = store_tree(&home, "fedcba9876543210", &"c".repeat(40), true);
+
+    let out = home.run(&[], &[]);
+    let stdout = text(&out.stdout);
+    assert!(!stdout.contains("package tree"), "{stdout}");
+
+    let out = home.run(&["--deep"], &[]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("  ✗ store: 2 of 3 package trees have damaged files"),
+        "{stdout}"
+    );
+    let fix = format!(
+        "delete the directories {}, {}; the next checkout of each revision makes its tree again",
+        one.display(),
+        two.display()
+    );
+    assert!(stdout.contains(&fix), "{stdout}");
+    assert!(!stdout.contains(&sound.display().to_string()), "{stdout}");
+    for tree in [&sound, &one, &two] {
+        assert!(tree.join("files/a.txt").is_file());
+        assert!(tree.with_extension("ok").is_file());
+    }
+    assert_eq!(fs::read(one.join("files/a.txt")).unwrap(), b"jello\n");
+
+    fs::remove_dir_all(&one).unwrap();
+    fs::remove_dir_all(&two).unwrap();
+    let out = home.run(&["--deep"], &[]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("1 package tree re-hashed, all valid"),
+        "{stdout}"
+    );
+}

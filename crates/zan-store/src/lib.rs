@@ -31,6 +31,11 @@
 //! tree appear at a path through a [`zan_fs::Linker`], which uses clones,
 //! hard links or copies.
 //!
+//! A shared directory ([`SharedDir`]) is a directory in a bucket that zan
+//! builds one time in `tmp/`, moves into place and marks complete with a
+//! marker file. Many projects then read it, under a lock that gc also
+//! takes.
+//!
 //! [`Store::prune`] and [`Store::clean`] remove data under the exclusive
 //! store lock (`.lock`), and [`disk_usage`] measures the store. A writer
 //! that uses an object or a tree again holds the prune lock
@@ -44,6 +49,7 @@ mod error;
 mod id;
 mod maintain;
 mod share;
+mod shared_dir;
 mod store;
 mod tree;
 mod usage;
@@ -56,6 +62,7 @@ pub use maintain::{
     BUCKETS, Cleaned, GRACE, MARKERS, PruneOptions, Pruned, StoreLock, TMP_AGE, disk_bytes,
     own_bytes, remove_tree,
 };
+pub use shared_dir::{SHARED_LOCK_EXT, SHARED_MARKER_EXT, SharedBuild, SharedDir, SharedSweep};
 pub use store::{OBJECT_MTIME, Object, Staging, Store};
 pub use tree::{Entry, Node, Reason, Tree, TreeError};
 pub use usage::{BucketUsage, DirUsage, StoreUsage, Usage, disk_usage, store_usage};
@@ -77,6 +84,11 @@ pub const TOOLCHAINS: &str = "toolchains-v1";
 
 /// The directory of the Mathlib cache.
 pub const MATHLIB: &str = "mathlib-v1";
+
+/// The directory of the unpacked Mathlib build trees. Projects hard link
+/// their build files from here. Each tree is a directory, so the bucket is
+/// not [`TREES`], which holds manifest files.
+pub const MATHLIB_TREES: &str = "mathlib-trees-v1";
 
 /// The default Lake cache directory (`LAKE_CACHE_DIR`).
 pub const LAKE: &str = "lake-v1";

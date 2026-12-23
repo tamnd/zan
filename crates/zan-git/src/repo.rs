@@ -1,11 +1,13 @@
 //! The store repositories in `git-v1/` and the package checkouts that
 //! zan makes from them.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -63,8 +65,17 @@ pub struct GitStore {
     dir: PathBuf,
     refs: PathBuf,
     tmp: PathBuf,
+    root: PathBuf,
+    sync: bool,
     pub(crate) lock: LockOptions,
     link: LinkMode,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    copies: bool,
+    /// The store trees that this run made, and for each one whether this
+    /// run found it damaged after it made it. See [`crate::tree`]. A
+    /// clone shares it: the clone is in the same run.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    made_trees: Arc<Mutex<HashMap<PathBuf, bool>>>,
 }
 
 impl GitStore {
@@ -75,8 +86,12 @@ impl GitStore {
             dir: store.root().join(BUCKET),
             refs: store.root().join(zan_store::INDEX).join("refs"),
             tmp: store.tmp().to_path_buf(),
+            root: store.root().to_path_buf(),
+            sync: store.syncs(),
             lock: LockOptions::exclusive(),
             link: LinkMode::Hardlink,
+            copies: true,
+            made_trees: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -84,10 +99,77 @@ impl GitStore {
     /// revision. The default is [`LinkMode::Hardlink`]. When a mode fails,
     /// for example because the package is on another file system, the
     /// checkout tries the next one, and [`LinkMode::Copy`] is last.
+    ///
+    /// A link mode that the caller sets also stops the copies of the
+    /// store trees (see [`GitStore::with_tree_copies`]): git writes the
+    /// files of each package with `read-tree`.
     #[must_use]
     pub fn with_link_mode(mut self, first: LinkMode) -> Self {
         self.link = first;
+        self.copies = false;
         self
+    }
+
+    /// Sets whether a checkout copies the files of a package from the
+    /// store tree of its revision. The default is `true`. With `false`,
+    /// git writes the files of each package with `read-tree`, as before
+    /// zan kept store trees. See [`Repo::checkout`].
+    #[must_use]
+    pub fn with_tree_copies(mut self, copies: bool) -> Self {
+        self.copies = copies;
+        self
+    }
+
+    /// Whether a checkout copies the files from a store tree. Only Unix
+    /// has store trees.
+    #[cfg(unix)]
+    pub(crate) fn copies(&self) -> bool {
+        self.copies
+    }
+
+    /// Opens the store again, with the sync setting of the store that
+    /// made this `GitStore`. gc of the packs uses it.
+    pub(crate) fn open_store(&self) -> Result<Store, Error> {
+        Ok(Store::open(&self.root)?.sync(self.sync))
+    }
+
+    /// Opens the store for the store trees only. It does not sync, also
+    /// when the store of this `GitStore` syncs: see [`crate::tree`]. The
+    /// packs and each other store keep their syncs.
+    #[cfg(unix)]
+    pub(crate) fn tree_store(&self) -> Result<Store, Error> {
+        Ok(Store::open(&self.root)?.sync(false))
+    }
+
+    /// The made trees of this run, also after a panic of another thread.
+    #[cfg(unix)]
+    fn made_guard(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, bool>> {
+        self.made_trees
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records that this run made the store tree `path`.
+    #[cfg(unix)]
+    pub(crate) fn tree_made(&self, path: &Path) {
+        self.made_guard().insert(path.to_path_buf(), false);
+    }
+
+    /// Records that the store tree `path` is damaged. Gives `true` if this
+    /// run made it: then zan does not make it again in this run.
+    #[cfg(unix)]
+    pub(crate) fn tree_damaged(&self, path: &Path) -> bool {
+        self.made_guard().get_mut(path).is_some_and(|damaged| {
+            *damaged = true;
+            true
+        })
+    }
+
+    /// Whether this run made the store tree `path` and then found it
+    /// damaged.
+    #[cfg(unix)]
+    pub(crate) fn tree_failed(&self, path: &Path) -> bool {
+        self.made_guard().get(path).copied().unwrap_or(false)
     }
 
     /// The first mode that a checkout tries for the pack of the revision.
@@ -478,6 +560,14 @@ impl Repo<'_> {
     /// tags that the store had then. When git cannot read the pack, zan
     /// makes it again from the store and tries once more.
     ///
+    /// On Unix the first checkout also makes the store tree of the
+    /// revision, and later checkouts copy the files from it and write the
+    /// index with the stat data of the copies, in place of `read-tree`
+    /// (see [`GitStore::with_tree_copies`] and the `zan-trees` part of
+    /// the store). Such a checkout does not read the objects of the pack,
+    /// so damage in the middle of the pack shows up only when git in the
+    /// package reads the object, for example in `git log -p`.
+    ///
     /// zan makes the checkout in a temporary directory next to `dir` and
     /// renames it, so `dir` is complete or absent.
     pub fn checkout(
@@ -509,7 +599,7 @@ impl Repo<'_> {
             parent
         };
         fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
-        let _lock = self.lock()?;
+        let lock = self.lock()?;
         self.prepare()?;
         self.fetch_locked(rev, from)?;
         // A checkout that a crash stopped leaves its temporary directory.
@@ -518,13 +608,19 @@ impl Repo<'_> {
         remove_dirs_with_prefix(parent, &prefix)?;
         let pack = self.rev_pack(rev);
         let had_pack = pack.is_some();
-        let done = self.checkout_once(rev, dir, &parent.join(&prefix), manifest_url, from, pack);
+        let to = Target {
+            dir,
+            prefix: &parent.join(&prefix),
+            manifest_url,
+            lock: &lock,
+        };
+        let done = self.checkout_once(rev, &to, from, pack);
         if had_pack && matches!(done, Err(Error::Git { .. })) {
             // The cheap check of the pack reads only its ends, so damage in
             // the middle shows up only now. git ran with no network, so the
             // pack is the cause. zan makes it again from the store.
             self.remove_rev_pack(rev)?;
-            return self.checkout_once(rev, dir, &parent.join(&prefix), manifest_url, from, None);
+            return self.checkout_once(rev, &to, from, None);
         }
         done
     }
@@ -621,22 +717,20 @@ impl Repo<'_> {
     }
 
     /// Checks out `rev` into a new temporary directory that starts with
-    /// `prefix`, and renames it to `dir`.
+    /// `to.prefix`, and renames it to `to.dir`.
     fn checkout_once(
         &self,
         rev: &Rev,
-        dir: &Path,
-        prefix: &Path,
-        manifest_url: &str,
+        to: &Target<'_>,
         from: &RemoteUrl,
         pack: Option<RevPack>,
     ) -> Result<(), Error> {
-        let mut tmp = prefix.as_os_str().to_owned();
+        let mut tmp = to.prefix.as_os_str().to_owned();
         tmp.push(unique());
         let tmp = PathBuf::from(tmp);
         let done = self
-            .checkout_into(rev, &tmp, manifest_url, from, pack)
-            .and_then(|()| fs::rename(&tmp, dir).map_err(Error::io("rename", &tmp)));
+            .checkout_into(rev, &tmp, to, from, pack)
+            .and_then(|()| fs::rename(&tmp, to.dir).map_err(Error::io("rename", &tmp)));
         if done.is_err() {
             let _ = fs::remove_dir_all(&tmp);
         }
@@ -821,10 +915,11 @@ impl Repo<'_> {
         &self,
         rev: &Rev,
         tmp: &Path,
-        manifest_url: &str,
+        to: &Target<'_>,
         from: &RemoteUrl,
         pack: Option<RevPack>,
     ) -> Result<(), Error> {
+        let manifest_url = to.manifest_url;
         let git = &self.store.git;
         // `git init` finds the settings of the file system, for example
         // `core.symlinks` and `core.ignorecase`, as for a clone by Lake.
@@ -868,6 +963,10 @@ impl Repo<'_> {
             .args(["read-tree", "-u", "--reset", rev.as_str()]);
         if let Some(pack) = pack {
             self.place_pack(&pack, &git_dir)?;
+            #[cfg(unix)]
+            if self.copy_tree(rev, tmp, &git_dir, &probed, to.lock)? {
+                return Ok(());
+            }
             // Only an LFS file needs a download. Each other failure means
             // that the pack is damaged.
             git.run(cmd, "read-tree", None)
@@ -887,9 +986,24 @@ impl Repo<'_> {
             })?;
             let pack = self.build_pack(rev, &history)?;
             self.place_pack(&pack, &git_dir)?;
+            #[cfg(unix)]
+            self.add_tree(rev, tmp, &probed, to.lock);
         }
         Ok(())
     }
+}
+
+/// Where [`Repo::checkout`] puts a package.
+struct Target<'a> {
+    /// The directory of the package.
+    dir: &'a Path,
+    /// The start of the name of the temporary directory.
+    prefix: &'a Path,
+    /// The URL of the package in `lake-manifest.json`.
+    manifest_url: &'a str,
+    /// The lock of the repository, which the checkout holds.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    lock: &'a LockFile,
 }
 
 /// The settings that `git init` wrote in `[core]`, without the ones that

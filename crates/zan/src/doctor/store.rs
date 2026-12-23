@@ -298,6 +298,10 @@ pub(super) fn store(d: &mut Doctor<'_>) {
             )),
         );
     }
+    #[cfg(unix)]
+    if d.args.deep {
+        package_trees(store, &mut detail, &mut checks);
+    }
     match super::system::free_bytes(&root) {
         Some(free) if free < LOW_DISK => checks.push(
             Check::warn(
@@ -317,6 +321,57 @@ pub(super) fn store(d: &mut Doctor<'_>) {
     }
     d.push(Check::ok("store", "root", detail));
     d.checks.extend(checks);
+}
+
+/// Hashes each file of the package trees in the store (`--deep` only).
+/// A damaged tree is only a copy of git objects. The check changes
+/// nothing: the fix names each damaged tree directory to delete, and the
+/// next checkout of its revision makes it again.
+#[cfg(unix)]
+fn package_trees(store: &zan_store::Store, detail: &mut String, checks: &mut Vec<Check>) {
+    match zan_git::verify_trees(store) {
+        Ok(found) if !found.damaged.is_empty() => {
+            let dirs: Vec<String> = found
+                .damaged
+                .iter()
+                .map(|dir| dir.display().to_string())
+                .collect();
+            checks.push(
+                Check::fail(
+                    "store",
+                    "trees",
+                    format!(
+                        "{} of {} package trees have damaged files",
+                        dirs.len(),
+                        found.trees
+                    ),
+                )
+                .fix(format!(
+                    "delete {} {}; the next checkout of each revision makes its tree again",
+                    if dirs.len() == 1 {
+                        "the directory"
+                    } else {
+                        "the directories"
+                    },
+                    dirs.join(", ")
+                )),
+            );
+        }
+        Ok(found) => {
+            if found.trees > 0 {
+                let _ = write!(
+                    detail,
+                    ", {} re-hashed, all valid",
+                    format::count(found.trees, "package tree", "package trees")
+                );
+            }
+        }
+        Err(e) => checks.push(Check::warn(
+            "store",
+            "trees",
+            format!("could not check the package trees: {e}"),
+        )),
+    }
 }
 
 /// How to get a newer zan. Only an install with a receipt can update

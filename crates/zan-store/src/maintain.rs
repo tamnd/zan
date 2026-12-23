@@ -42,18 +42,22 @@ use crate::id::{ObjectId, TreeId};
 use crate::share::{DataKey, Groups, Sharing, sharing};
 use crate::store::Store;
 use crate::tree::Node;
-use crate::{INDEX, LAKE, LAKE_PROXY, MATHLIB, OBJECTS, PRUNE_LOCK, TMP, TOOLCHAINS, TREES};
+use crate::{
+    INDEX, LAKE, LAKE_PROXY, MATHLIB, MATHLIB_TREES, OBJECTS, PRUNE_LOCK, SHARED_MARKER_EXT, TMP,
+    TOOLCHAINS, TREES,
+};
 
 /// The buckets of the current layout: each directory that zan can make at
 /// the top level of the store. Each name ends with the version of the
 /// format of the bucket. `zan doctor` reports other names as unknown.
-pub const BUCKETS: [&str; 13] = [
+pub const BUCKETS: [&str; 14] = [
     "builds-v1",
     "catalogue-v1",
     "git-v1",
     INDEX,
     LAKE_PROXY,
     LAKE,
+    MATHLIB_TREES,
     MATHLIB,
     OBJECTS,
     "sources-v1",
@@ -540,7 +544,8 @@ impl Store {
     /// For each entry `<name>` of a bucket that has a lock file
     /// `<name>.lock` next to it, zan first takes that lock without a wait.
     /// If another process holds it, for example during an install of a
-    /// toolchain, the entry stays and is in [`Cleaned::busy`]. Each removed
+    /// toolchain, the entry stays and is in [`Cleaned::busy`]. The marker
+    /// `<name>.ok` of a shared directory has the same lock. Each removed
     /// entry first moves into `tmp/` with one rename, so readers see the
     /// entry or nothing. In `tmp/`, entries that are newer than the grace
     /// period stay, because a running download can own them.
@@ -580,8 +585,13 @@ impl Store {
             if Path::new(name).extension().is_some_and(|e| e == "lock") {
                 continue;
             }
-            let _entry_lock = if names.contains(format!("{name}.lock").as_str()) {
-                match LockOptions::exclusive().try_lock(&dir.join(format!("{name}.lock"))) {
+            // The marker of a shared directory has the lock of the directory.
+            let base = name
+                .strip_suffix(&format!(".{SHARED_MARKER_EXT}"))
+                .filter(|base| names.contains(format!("{base}.lock").as_str()))
+                .unwrap_or(name);
+            let _entry_lock = if names.contains(format!("{base}.lock").as_str()) {
+                match LockOptions::exclusive().try_lock(&dir.join(format!("{base}.lock"))) {
                     Ok(held) => Some(held),
                     Err(LockError::WouldBlock { .. } | LockError::Timeout { .. }) => {
                         cleaned.busy.push(path.clone());

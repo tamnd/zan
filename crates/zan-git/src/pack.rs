@@ -4,6 +4,7 @@
 //! a copy when a link is not possible. The package then has all the
 //! objects that it needs, and it does not need the store.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -19,6 +20,11 @@ use crate::rev::Rev;
 
 /// The directory of the packs in a store repository.
 pub const PACKS: &str = "zan-packs";
+
+/// The directory of the store trees in a store repository: one checked-out
+/// tree for each revision, which checkouts copy on Unix. A tree goes with
+/// the pack of its revision.
+pub const TREES: &str = "zan-trees";
 
 /// The number of threads of `git pack-objects`. zan checks out many
 /// packages at the same time, so each pack gets only a few.
@@ -49,8 +55,12 @@ pub(crate) struct RevPack {
 pub struct RemovedPacks {
     /// The number of packs.
     pub packs: u64,
-    /// The disk bytes of the removed files.
+    /// The disk bytes of the removed pack files.
     pub bytes: u64,
+    /// The number of store trees.
+    pub trees: u64,
+    /// The disk bytes of the removed store trees.
+    pub tree_bytes: u64,
 }
 
 impl Repo<'_> {
@@ -252,10 +262,10 @@ impl Repo<'_> {
 }
 
 impl GitStore {
-    /// Removes each pack in `git-v1/*/zan-packs/` that no package links.
-    /// See [`remove_unused_packs`].
+    /// Removes each pack in `git-v1/*/zan-packs/` that no package links,
+    /// and the store trees of their revisions. See [`remove_unused_packs`].
     pub fn remove_unused_packs(&self) -> Result<RemovedPacks, Error> {
-        unused_packs(self.dir(), self.lock, false)
+        unused_packs(&self.open_store()?, self.lock, false)
     }
 }
 
@@ -270,21 +280,22 @@ impl GitStore {
 /// give no link count, and there zan removes all packs. zan takes the
 /// lock of each repository, so a checkout that runs at the same time
 /// keeps its pack.
+///
+/// The store tree of a revision in `git-v1/*/zan-trees/` goes with its
+/// pack, and so does a tree with no pack or no marker.
 pub fn remove_unused_packs(store: &Store, dry_run: bool) -> Result<RemovedPacks, Error> {
-    unused_packs(
-        &store.root().join(BUCKET),
-        LockOptions::exclusive(),
-        dry_run,
-    )
+    unused_packs(store, LockOptions::exclusive(), dry_run)
 }
 
-/// Removes or counts the unused packs of the repositories in `bucket`.
-fn unused_packs(bucket: &Path, lock: LockOptions, dry_run: bool) -> Result<RemovedPacks, Error> {
+/// Removes or counts the unused packs and store trees of the repositories
+/// of `store`.
+fn unused_packs(store: &Store, lock: LockOptions, dry_run: bool) -> Result<RemovedPacks, Error> {
     let mut removed = RemovedPacks::default();
-    let iter = match fs::read_dir(bucket) {
+    let bucket = store.root().join(BUCKET);
+    let iter = match fs::read_dir(&bucket) {
         Ok(iter) => iter,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
-        Err(e) => return Err(Error::io("read directory", bucket)(e)),
+        Err(e) => return Err(Error::io("read directory", &bucket)(e)),
     };
     for entry in iter.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -296,17 +307,24 @@ fn unused_packs(bucket: &Path, lock: LockOptions, dry_run: bool) -> Result<Remov
         } else {
             Some(lock.lock(&bucket.join(format!("{name}.lock")), |_| {})?)
         };
-        remove_unused_in(&entry.path().join(PACKS), dry_run, &mut removed)?;
+        let kept = remove_unused_in(&entry.path().join(PACKS), dry_run, &mut removed)?;
+        let trees = format!("{BUCKET}/{name}/{TREES}");
+        remove_unused_trees(store, &trees, &kept, dry_run, &mut removed)?;
     }
     Ok(removed)
 }
 
 /// Removes the unused packs in `dir`, and the files of packs that a crash
-/// left incomplete.
-fn remove_unused_in(dir: &Path, dry_run: bool, removed: &mut RemovedPacks) -> Result<(), Error> {
+/// left incomplete. Gives the revisions of the packs that stay.
+fn remove_unused_in(
+    dir: &Path,
+    dry_run: bool,
+    removed: &mut RemovedPacks,
+) -> Result<HashSet<String>, Error> {
+    let mut kept = HashSet::new();
     let iter = match fs::read_dir(dir) {
         Ok(iter) => iter,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(kept),
         Err(e) => return Err(Error::io("read directory", dir)(e)),
     };
     let mut stems: Vec<String> = iter
@@ -325,6 +343,7 @@ fn remove_unused_in(dir: &Path, dry_run: bool, removed: &mut RemovedPacks) -> Re
         let used = metas.iter().flatten().any(|m| links(m) > 1);
         let complete = metas.iter().all(Option::is_some);
         if used && complete {
+            kept.insert(stem);
             continue;
         }
         for (file, meta) in files.iter().zip(&metas) {
@@ -337,7 +356,63 @@ fn remove_unused_in(dir: &Path, dry_run: bool, removed: &mut RemovedPacks) -> Re
             removed.packs += 1;
         }
     }
+    Ok(kept)
+}
+
+/// Removes each store tree in `bucket` (relative to the store root) whose
+/// revision is not in `kept`, or that has no marker. The marker goes
+/// first, so a checkout never sees a part of a tree as complete.
+fn remove_unused_trees(
+    store: &Store,
+    bucket: &str,
+    kept: &HashSet<String>,
+    dry_run: bool,
+    removed: &mut RemovedPacks,
+) -> Result<(), Error> {
+    let dir = store.root().join(bucket);
+    let iter = match fs::read_dir(&dir) {
+        Ok(iter) => iter,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read directory", &dir)(e)),
+    };
+    // A tree is a directory `<rev>` and the marker `<rev>.ok`, where
+    // `<rev>` is a SHA-1 commit id. Each other name stays: a file `.ok`
+    // would give the empty name, and the shared directory of that name is
+    // the `zan-trees` directory itself.
+    let suffix = format!(".{}", zan_store::SHARED_MARKER_EXT);
+    let mut names: Vec<String> = iter
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let rev = name.strip_suffix(&suffix).unwrap_or(&name);
+            is_tree_name(rev).then(|| rev.to_owned())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    for name in names {
+        let shared = store.shared_dir(bucket, &name);
+        if kept.contains(&name) && shared.marker_path().is_file() {
+            continue;
+        }
+        // A revision that zan does not copy has an empty directory.
+        let files = shared.path().join("files").is_dir();
+        let bytes = zan_store::own_bytes(&[shared.path().to_path_buf()])?;
+        if !dry_run {
+            shared.remove(store)?;
+        }
+        if files {
+            removed.trees += 1;
+            removed.tree_bytes += bytes;
+        }
+    }
     Ok(())
+}
+
+/// Whether `name` can be the name of a store tree: 40 lowercase hex
+/// digits, as a SHA-1 commit id.
+fn is_tree_name(name: &str) -> bool {
+    name.len() == 40 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The number of hard links. Other systems than Unix give 1.

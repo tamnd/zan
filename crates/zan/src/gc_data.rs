@@ -231,7 +231,8 @@ pub(crate) fn sweep_hash_lists(
     Ok(swept)
 }
 
-/// Remove the packs that no package links, or count them in a dry run.
+/// Remove the packs that no package links and the store trees of their
+/// revisions, or count them in a dry run.
 pub(crate) fn sweep_packs(
     store: &Store,
     dry_run: bool,
