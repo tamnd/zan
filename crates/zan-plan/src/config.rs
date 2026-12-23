@@ -20,6 +20,7 @@ use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadErr
 
 use crate::Error;
 use crate::env::LakeEnv;
+use crate::needs::{Raw, needs};
 
 /// The `buildDir` of a package that does not set it.
 const BUILD_DIR: &str = ".lake/build";
@@ -118,6 +119,14 @@ pub(crate) struct Targets {
     /// The other targets with a name, and their kind: input files and
     /// directories, custom targets and `extern_lib` targets.
     pub(crate) others: Vec<(Name, String)>,
+    /// What the lakefile says that each library needs, in the order of
+    /// [`Package::libs`].
+    pub(crate) libs: Vec<Raw>,
+    /// The same for each executable, in the order of [`Package::exes`].
+    pub(crate) exes: Vec<Raw>,
+    /// What a library or an executable needs and zan does not plan. The
+    /// lines belong to the plan if a module of it is in the plan.
+    pub(crate) needs: Vec<(Name, Vec<String>)>,
     /// Why Lake may download a build of the package before it builds.
     pub(crate) download: Option<String>,
     /// What the plan says it does not plan when a module of the package
@@ -195,7 +204,54 @@ pub fn load<S: BuildHasher>(
         lake_cache: setup.env.lake_cache(&ws.dir),
         targets: None,
     };
-    Ok(Loaded { workspace, targets })
+    let mut loaded = Loaded { workspace, targets };
+    resolve_needs(&mut loaded);
+    Ok(loaded)
+}
+
+/// Find the targets that each library and each executable needs, now that
+/// all packages are there.
+fn resolve_needs(loaded: &mut Loaded) {
+    let mut all = Vec::new();
+    for (p, targets) in loaded.targets.iter().enumerate() {
+        let pkg = &loaded.workspace.packages[p];
+        let find = |lib: &Library, raw: &Raw| {
+            let mut found = needs(loaded, p, &lib.name, raw);
+            // The plan has the job of `widgetJsAll`, or its own line for a
+            // lakefile that zan does not know.
+            if lib.known_dep.is_some() || !targets.not_planned.is_empty() {
+                found.not_planned.clear();
+            }
+            found
+        };
+        let libs: Vec<_> = pkg
+            .libs
+            .iter()
+            .zip(&targets.libs)
+            .map(|(l, r)| find(l, r))
+            .collect();
+        let exes: Vec<_> = pkg
+            .exes
+            .iter()
+            .zip(&targets.exes)
+            .map(|(e, r)| find(&e.lib, r))
+            .collect();
+        all.push((libs, exes));
+    }
+    for (p, (libs, exes)) in all.into_iter().enumerate() {
+        let pkg = &mut loaded.workspace.packages[p];
+        let every = pkg
+            .libs
+            .iter_mut()
+            .chain(pkg.exes.iter_mut().map(|e| &mut e.lib));
+        for (lib, found) in every.zip(libs.into_iter().chain(exes)) {
+            lib.needs = found.targets;
+            if !found.not_planned.is_empty() {
+                let line = (lib.name.clone(), found.not_planned);
+                loaded.targets[p].needs.push(line);
+            }
+        }
+    }
 }
 
 /// `Package.maybeFetchBuildCache` in `src/lake/Lake/Build/Package.lean`:
@@ -254,8 +310,28 @@ fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
             others.push((Name::parse(name), kind.to_owned()));
         }
     }
+    let raw = |target: &Map<String, Value>| Raw {
+        extra: [output.package(), target]
+            .iter()
+            .flat_map(|c| list(c, "extraDepTargets"))
+            .collect(),
+        needs: list(target, "needs"),
+        facets: target.contains_key("defaultFacets").then(|| {
+            list(target, "defaultFacets")
+                .iter()
+                .map(|f| f.strip_prefix("lean_lib.").unwrap_or(f).to_owned())
+                .collect()
+        }),
+    };
+    let raws = |targets: &[Value]| {
+        let targets = targets.iter().filter_map(Value::as_object);
+        targets.map(raw).collect()
+    };
     Targets {
         defaults,
+        libs: raws(output.lean_libs()),
+        exes: raws(output.lean_exes()),
+        needs: Vec::new(),
         others,
         download,
         not_planned: Vec::new(),
@@ -452,6 +528,7 @@ fn library(
             .then(|| format!("the dynlibs and plugins {}", native.join(", "))),
         custom_deps,
         known_dep,
+        needs: Vec::new(),
         unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
         checkout: None,
         name,
@@ -557,6 +634,52 @@ fn lean_options(config: &Map<String, Value>, unknown: &mut Vec<String>) -> LeanO
         options.insert(Name::from_strs(key.split('.')), value);
     }
     options
+}
+
+/// A workspace for the tests, with the name and the targets of each
+/// package as the probe writes them. The first package is the root.
+#[cfg(test)]
+pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
+    let mut all = Vec::new();
+    let mut targets = Vec::new();
+    for (name, fields) in packages {
+        let mut json = serde_json::json!({
+            "schema": "zan-probe/1",
+            "probe": {"epoch": 1, "lean_githash": "0"},
+            "package": {"name": format!("«{name}»")},
+            "requires": [], "lean_libs": [], "lean_exes": [], "input_files": [],
+            "input_dirs": [], "custom_targets": [], "facets": [], "scripts": [],
+            "cache_services": [], "default_targets": [], "post_update_hooks": 0,
+        });
+        let fields: Value =
+            serde_json::from_str(&format!("{{{fields}}}")).unwrap_or_else(|e| panic!("{e}"));
+        for (key, value) in fields.as_object().into_iter().flatten() {
+            json[key] = value.clone();
+        }
+        let output = ProbeOutput::parse(json.to_string().as_bytes(), 1, "0")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let dir = Path::new("/w").join(name);
+        let (package, _) = package(&dir, &Name::from_strs([*name]), &output, None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        all.push(package);
+        targets.push(targets_of(&output, None));
+    }
+    let mut loaded = Loaded {
+        workspace: Workspace {
+            packages: all,
+            tag: "v4.37.1".to_owned(),
+            toolchain: Toolchain {
+                version_core: "4.37.1".to_owned(),
+                githash: "0".to_owned(),
+            },
+            platform_target: None,
+            lake_cache: PathBuf::from("/w/.lake/cache"),
+            targets: None,
+        },
+        targets,
+    };
+    resolve_needs(&mut loaded);
+    loaded
 }
 
 #[cfg(test)]

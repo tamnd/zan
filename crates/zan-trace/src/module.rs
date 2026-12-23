@@ -62,7 +62,8 @@ pub enum Unknown {
     MissingSource(String),
     /// The import header of the module has an error.
     Header(String),
-    /// The module is in an import cycle, or imports a module of one.
+    /// The module is in a cycle of imports, or of imports and `needs`, or it
+    /// imports a module of one.
     Cycle(String),
     /// The trace on the disk cannot be read.
     Trace(String),
@@ -124,7 +125,7 @@ impl fmt::Display for Unknown {
             Unknown::Ambiguous(what) => write!(f, "the module is in {what}"),
             Unknown::MissingSource(path) => write!(f, "{path} cannot be read"),
             Unknown::Header(what) => write!(f, "the import header has an error: {what}"),
-            Unknown::Cycle(m) => write!(f, "{m} is in an import cycle or imports one"),
+            Unknown::Cycle(m) => write!(f, "{m} is in a build cycle or imports a module of one"),
             Unknown::Trace(what) => write!(f, "the trace cannot be read: {what}"),
             Unknown::Config(what) => write!(f, "zan does not compute {what}"),
             Unknown::Artifact(what) => write!(f, "{what} cannot be read"),
