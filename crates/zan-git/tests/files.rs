@@ -6,7 +6,7 @@ mod common;
 use std::fs;
 
 use common::Fixture;
-use zan_git::{Files, GitStore};
+use zan_git::{Change, Files, GitStore};
 
 #[test]
 fn clone_files_hashes_each_file_and_changes_nothing() {
@@ -145,4 +145,95 @@ fn a_package_with_paths_over_260_characters() {
         assert!(!out.status.success(), "{stderr}");
         assert!(stderr.contains("Filename too long"), "{stderr}");
     }
+}
+
+/// `Git::changed_paths` gives the blobs of each side, and
+/// `Git::read_blobs` reads them with one git process.
+#[test]
+fn reads_the_blobs_of_two_commits() {
+    let fx = Fixture::new();
+    let git = fx.zan_git();
+    let dir = fx.path("work/pkg");
+    fx.lake_clone(&fx.revs[2], &dir);
+    let git_dir = dir.join(".git");
+    let changed = git
+        .changed_paths(&git_dir, &fx.revs[0], &fx.revs[2])
+        .unwrap();
+    // Where git keeps the mode of files, `git add -A` in c1 removes the
+    // executable bit of run.sh, so run.sh changes only there.
+    let paths: Vec<(&str, Change)> = changed
+        .iter()
+        .filter(|p| p.path != "run.sh")
+        .map(|p| (p.path.as_str(), p.change))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("Dep.lean", Change::Modified),
+            ("Dep/Extra.lean", Change::Added),
+            ("link", Change::Added),
+            ("notes/\u{fc}n\u{ef}.txt", Change::Added),
+        ]
+    );
+    let dep = &changed[0];
+    let extra = &changed[1];
+    assert_eq!(extra.old, None);
+    let missing = "0123456789012345678901234567890123456789";
+    let ids = [
+        dep.old.as_deref().unwrap(),
+        dep.new.as_deref().unwrap(),
+        missing,
+        extra.new.as_deref().unwrap(),
+    ];
+    let mut got = Vec::new();
+    git.read_blobs(&git_dir, &ids, |i, bytes| got.push((i, bytes)))
+        .unwrap();
+    assert_eq!(
+        got,
+        [
+            (0, Some(b"def dep : Nat := 1\n".to_vec())),
+            (1, Some(b"def dep : Nat := 3\n".to_vec())),
+            (2, None),
+            (3, Some(b"def extra : Nat := 4\n".to_vec())),
+        ]
+    );
+    git.read_blobs(&git_dir, &[], |_, _| panic!("no blob"))
+        .unwrap();
+}
+
+#[test]
+fn reads_no_missing_file_of_a_partial_clone() {
+    let fx = Fixture::new();
+    let git = fx.zan_git();
+    let dir = fx.path("work/pkg");
+    let path = dir.to_string_lossy().into_owned();
+    // A partial clone with the commits and the trees. The checkout of c0
+    // fetches the files of c0 only.
+    fx.git(
+        fx.root.path(),
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            &fx.url,
+            &path,
+        ],
+    );
+    fx.git(&dir, &["checkout", "-q", "--detach", fx.revs[0].as_str()]);
+    let git_dir = dir.join(".git");
+    let changed = git
+        .changed_paths(&git_dir, &fx.revs[0], &fx.revs[2])
+        .unwrap();
+    let dep = changed.iter().find(|p| p.path == "Dep.lean").unwrap();
+    let ids = [dep.old.as_deref().unwrap(), dep.new.as_deref().unwrap()];
+    let read = || {
+        let mut got = Vec::new();
+        git.read_blobs(&git_dir, &ids, |i, bytes| got.push((i, bytes.is_some())))
+            .unwrap();
+        got
+    };
+    // git fetches no file on a read, so the second read is the same.
+    assert_eq!(read(), [(0, true), (1, false)]);
+    assert_eq!(read(), [(0, true), (1, false)]);
 }

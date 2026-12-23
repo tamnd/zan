@@ -30,6 +30,7 @@ zan-errors.workspace = true
 zan-fetch.workspace = true
 zan-fs.workspace = true
 zan-git.workspace = true
+zan-hash.workspace = true
 zan-http.workspace = true
 zan-imports.workspace = true
 zan-lakefile.workspace = true
@@ -55,7 +56,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 tempfile.workspace = true
-zan-hash.workspace = true
 
 # `cargo binstall zan` downloads the release archive and builds nothing.
 [package.metadata.binstall]

@@ -124,7 +124,9 @@ pub(crate) use plain::{
     show_changes,
 };
 use source::{EarlyRefs, RealSource};
-pub(crate) use source::{LazyGit, Prober, git_error, remote, reservoir_error, source_diagnostic};
+pub(crate) use source::{
+    LazyGit, Prober, find_git, git_error, remote, reservoir_error, source_diagnostic,
+};
 pub(crate) use steps::{Keep, Removal, Runner, changing, tidy};
 
 /// The newest release of Lean whose `lake update` zan knows, as

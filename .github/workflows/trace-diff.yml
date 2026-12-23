@@ -23,6 +23,15 @@ name: trace_diff
 # that the edit changed. Last, it checks the build gate of `zan build`
 # and of `ZAN_BUILD_GATE=1 lake build`: when the gate stops, when it does
 # not, the causes and hints of its error, and the flags that turn it off.
+# It also checks the gate with another toolchain, after a get of the
+# needed modules, with a Git dependency that is not in the cache, with
+# a changed ProofWidgets module, and with a module that Lake restores from
+# its artifact cache. Then it puts commits in the clone of
+# Mathlib and pins them in the manifest, and it compares each answer of
+# the gate with the real Lake (`lake build --no-build`), which checks out
+# the commit first. Last, it pins a newer Mathlib commit on the same
+# toolchain, then a commit one month newer with its toolchain, and it
+# measures the time of `zan build` until the stop.
 #
 # The `widget` job builds ProofWidgets on its own with each Lake version,
 # with no npm, and checks that Lake replays the job of widgetJsAll and that
@@ -62,6 +71,8 @@ on:
       - crates/zan/src/why_rebuild.rs
       - crates/zan/src/explain.rs
       - crates/zan/src/gate.rs
+      - crates/zan/src/gate/**
+      - crates/zan-git/src/clone.rs
       - crates/zan/src/build.rs
       - .github/workflows/trace-diff.yml
   workflow_dispatch:
@@ -438,6 +449,7 @@ jobs:
           # A changed ProofWidgets/Compat.lean: the trace of the cache has
           # only the depHash, so zan cannot tell this from a wrong hash of
           # widgetJsAll. The plan has a mismatch, and Lake builds Compat.
+          cp "$pw/ProofWidgets/Compat.lean" "$out/compat.bak"
           printf '\n-- zan: a changed module\n' >> "$pw/ProofWidgets/Compat.lean"
           zan --json plan ProofWidgets.Compat | jq -c 'select(.type == "result") | .data' > "$out/compat.json" \
             || fail "compat: zan plan failed"
@@ -450,6 +462,14 @@ jobs:
           fi
           zan-dev plan-check "$out/compat.json" "$out/compat.log" --expect-mismatch ProofWidgets.Compat \
             || fail "compat: Lake did not build ProofWidgets.Compat"
+          # Put the file back. Each module that imports it has a new hash in
+          # the Mathlib cache while it is changed, and the server has no files
+          # for these hashes. A get puts back the build files of Compat.
+          cp "$out/compat.bak" "$pw/ProofWidgets/Compat.lean"
+          zan cache get > "$out/compat-back.log" 2>&1 \
+            || fail "compat-back: zan cache get failed: $(tail -20 "$out/compat-back.log")"
+          jq -e '.missing == 0' .lake/zan/cache-get-v2.json > /dev/null \
+            || fail "compat-back: the server does not have all files: $(cat "$out/compat-back.log")"
           exit "$status"
       - name: Check zan why-rebuild
         working-directory: ${{ runner.temp }}/planproj
@@ -575,6 +595,8 @@ jobs:
       - name: Check the build gate
         working-directory: ${{ runner.temp }}/planproj
         run: |
+          # The helpers of the gate steps.
+          cat > "$RUNNER_TEMP/gate.sh" <<'EOF'
           out="$RUNNER_TEMP/plan-cache/gate"
           mkdir -p "$out"
           status=0
@@ -606,9 +628,21 @@ jobs:
               ! grep -qF -- "$2" "$out/$1-$cmd.err" || fail "$1: the error of $cmd has '$2': $(cat "$out/$1-$cmd.err")"
             done
           }
+          # real CASE TARGET...: `lake build --no-build` with no gate, as the
+          # real Lake decides. It sets `got`, which is 0 only if Lake builds
+          # nothing.
+          real() {
+            local case=$1
+            shift
+            got=0
+            lake build --no-build "$@" > "$out/$case-real.out" 2>&1 || got=$?
+            echo "$case: lake build --no-build exits with $got"
+          }
           record=.lake/zan/cache-get-v2.json
           lib=.lake/packages/mathlib/.lake/build/lib/lean
           ir=.lake/packages/mathlib/.lake/build/ir
+          EOF
+          . "$RUNNER_TEMP/gate.sh"
           [ -f "$record" ] || fail "record: zan cache get wrote no $record"
           cat "$record" || true
 
@@ -688,6 +722,454 @@ jobs:
           zan cache get > /dev/null 2>&1 || fail "zan cache get failed"
           [ -f "$record" ] || fail "record: no $record after zan cache get"
           both restored 0 -- Planproj.Basic
+          exit "$status"
+      - name: Check the build gate with another toolchain, a part of the cache, other packages and Lake's cache
+        working-directory: ${{ runner.temp }}/planproj
+        run: |
+          . "$RUNNER_TEMP/gate.sh"
+          pw=.lake/packages/proofwidgets
+
+          # Another toolchain: Lake compiles all of Mathlib, and the error
+          # names the toolchain of Mathlib.
+          wanted=$(head -1 .lake/packages/mathlib/lean-toolchain)
+          other=leanprover/lean4:v4.37.0
+          zan toolchain install "$other" > "$out/install.log" 2>&1 \
+            || fail "toolchain: zan toolchain install failed: $(tail -20 "$out/install.log")"
+          cp lean-toolchain "$out/lean-toolchain"
+          echo "$other" > lean-toolchain
+          real toolchain Planproj.Basic
+          if [ "$got" = 0 ]; then
+            fail "toolchain: Lake builds nothing with $other"
+          else
+            both toolchain 1 -- Planproj.Basic
+            has toolchain "but mathlib uses $wanted"
+            has toolchain "Run \`zan toolchain pin $wanted\`"
+          fi
+          cp "$out/lean-toolchain" lean-toolchain
+          both toolchain-back 0 -- Planproj.Basic
+
+          # A get of the needed modules after a full get: the record stays
+          # the record of a full get.
+          zan cache get --needed > /dev/null 2>&1 || fail "needed: zan cache get --needed failed"
+          jq -e '.needed == false' "$record" > /dev/null \
+            || fail "needed: a full get is in the record no more: $(cat "$record")"
+          # A get of the needed modules only, and then a target outside
+          # them: the error says why the build files are not there.
+          rm -f "$record"
+          zan cache get --needed > /dev/null 2>&1 || fail "needed: zan cache get --needed failed"
+          jq -e '.needed' "$record" > /dev/null || fail "needed: the record does not say needed: $(cat "$record")"
+          rm -f "$lib/Mathlib/Topology/Basic."* "$ir/Mathlib/Topology/Basic."*
+          real needed-outside Mathlib.Topology.Basic
+          [ "$got" != 0 ] || fail "needed-outside: Lake builds nothing"
+          both needed-outside 1 -- Mathlib.Topology.Basic
+          has needed-outside "because \`zan cache get --needed\` got only the modules that the project imports"
+          has needed-outside "Run \`zan cache get\` to get the build files of mathlib"
+          zan cache get > /dev/null 2>&1 || fail "needed: zan cache get failed"
+          jq -e '.missing == 0 and (.needed | not)' "$record" > /dev/null \
+            || fail "needed: the full get is not complete: $(cat "$record")"
+          both needed-back 0 -- Mathlib.Topology.Basic
+
+          # A Git dependency that is not in the Mathlib cache: Lake compiles
+          # it, and the gate lets it.
+          foo="$RUNNER_TEMP/foo"
+          mkdir -p "$foo"
+          git -C "$foo" init -q -b main
+          printf 'name = "foo"\n\n[[lean_lib]]\nname = "Foo"\n' > "$foo/lakefile.toml"
+          printf 'def foo := 1\n' > "$foo/Foo.lean"
+          cp lean-toolchain "$foo/"
+          git -C "$foo" add -A
+          git -C "$foo" -c user.name=zan -c user.email=zan@example.invalid commit -q -m foo
+          cp lakefile.toml "$out/lakefile.toml"
+          cp lake-manifest.json "$out/lake-manifest.json"
+          if zan add foo --git "$foo" --rev main > "$out/add.log" 2>&1; then
+            both uncached 0 -- Foo
+            lacks uncached "Z0201"
+            [ -f .lake/packages/foo/.lake/build/lib/lean/Foo.olean ] || fail "uncached: Lake did not compile Foo"
+          else
+            fail "uncached: zan add failed: $(tail -20 "$out/add.log")"
+          fi
+          cp "$out/lakefile.toml" lakefile.toml
+          cp "$out/lake-manifest.json" lake-manifest.json
+          rm -rf .lake/packages/foo
+          both uncached-back 0 -- Planproj.Basic
+
+          # Lake's artifact cache has a module whose build files are not
+          # there: Lake restores it and compiles nothing, so the gate is quiet.
+          z=Mathlib/Order/Notation
+          export LAKE_ARTIFACT_CACHE=true
+          real cache-fill Mathlib.Order.Notation
+          [ "$got" = 0 ] || fail "restores: Lake builds a module before the cache has it"
+          lake build Mathlib.Order.Notation > "$out/cache-fill.log" 2>&1 \
+            || fail "restores: lake build failed: $(tail -20 "$out/cache-fill.log")"
+          rm -f "$lib/$z".* "$ir/$z".*
+          real restores Mathlib.Order.Notation
+          if [ "$got" != 0 ]; then
+            fail "restores: Lake does not restore $z from its cache: $(tail -20 "$out/restores-real.out")"
+          else
+            # Each run restores the files, so remove them before each one.
+            rm -f "$lib/$z".* "$ir/$z".*
+            got=0
+            zan build Mathlib.Order.Notation > "$out/restores-zan.out" 2> "$out/restores-zan.err" || got=$?
+            [ "$got" = 0 ] || fail "restores: zan build exited with $got: $(tail -20 "$out/restores-zan.err")"
+            rm -f "$lib/$z".* "$ir/$z".*
+            got=0
+            ZAN_BUILD_GATE=1 lake build Mathlib.Order.Notation > "$out/restores-lake.out" 2> "$out/restores-lake.err" || got=$?
+            [ "$got" = 0 ] || fail "restores: lake build exited with $got: $(tail -20 "$out/restores-lake.err")"
+            lacks restores "Z0201"
+            lacks restores "zan cannot tell"
+          fi
+          unset LAKE_ARTIFACT_CACHE
+          # With outputs of mathlib in Lake's artifact cache, the moved
+          # check cannot tell, so the cache goes.
+          rm -rf "$LAKE_CACHE_DIR"
+          rm -f "$lib/$z".* "$ir/$z".*
+          zan cache get > /dev/null 2>&1 || fail "restores: zan cache get failed"
+          both restores-back 0 -- Planproj.Basic
+
+          # A changed ProofWidgets/Util.lean, whose trace in the cache has
+          # only the depHash: zan cannot tell this from a wrong job hash of
+          # widgetJsAll. zan build warns, and Lake compiles the module.
+          cp "$pw/ProofWidgets/Util.lean" "$out/Util.lean"
+          printf '\n-- zan: a changed module\n' >> "$pw/ProofWidgets/Util.lean"
+          got=0
+          zan build ProofWidgets.Util > "$out/pw-mismatch-zan.out" 2> "$out/pw-mismatch-zan.err" || got=$?
+          [ "$got" = 0 ] || fail "pw-mismatch: zan build exited with $got: $(tail -20 "$out/pw-mismatch-zan.err")"
+          grep -qF "zan cannot tell if Lake compiles 1 module of dependencies" "$out/pw-mismatch-zan.err" \
+            || fail "pw-mismatch: no warning: $(cat "$out/pw-mismatch-zan.err")"
+          # Not a miss of Mathlib: the cached file does not fit, and a new
+          # get cannot repair it. The row stays in the log.
+          echo "pw-mismatch: 1 module of ProofWidgets, known: Lake compiles ProofWidgets.Util after a warning"
+          # Now the trace has all the inputs, so the gate knows.
+          printf '\n-- zan: a second change\n' >> "$pw/ProofWidgets/Util.lean"
+          both pw-known 1 -- ProofWidgets.Util
+          has pw-known "Refusing to compile"
+          cp "$out/Util.lean" "$pw/ProofWidgets/Util.lean"
+          rm -f "$pw"/.lake/build/lib/lean/ProofWidgets/Util.* "$pw"/.lake/build/ir/ProofWidgets/Util.*
+          zan cache get > /dev/null 2>&1 || fail "pw: zan cache get failed"
+          both pw-back 0 -- ProofWidgets.Util
+          exit "$status"
+      - name: Check the build gate when a clone is not at the commit of the manifest
+        working-directory: ${{ runner.temp }}/planproj
+        run: |
+          . "$RUNNER_TEMP/gate.sh"
+          m=.lake/packages/mathlib
+          r0=$(git -C "$m" rev-parse HEAD)
+          rev=$r0
+          cp lake-manifest.json "$out/manifest.json"
+          warn="zan cannot tell if Lake compiles modules of \`mathlib\`"
+          # back: the clone at the commit of the build files again.
+          back() { git -C "$m" checkout -q --detach -f "$r0"; }
+          # pin REV: the manifest has REV for mathlib.
+          pin() {
+            jq --arg rev "$1" '(.packages[] | select(.name == "mathlib") | .rev) = $rev' \
+              "$out/manifest.json" > lake-manifest.json
+          }
+          # commit CASE: commit the changes in the clone, pin the commit,
+          # and go back.
+          commit() {
+            git -C "$m" add -A
+            git -C "$m" -c user.name=zan -c user.email=zan@example.invalid commit -q -m "zan: $1" \
+              || fail "$1: nothing to commit"
+            rev=$(git -C "$m" rev-parse HEAD)
+            back
+            pin "$rev"
+          }
+          # moved CASE CODE: first the real Lake with no gate, which checks
+          # out the pinned commit and says if it builds. A stop (CODE 1)
+          # needs a build, and CODE 0 needs none. Then `zan build` and
+          # `lake build` with the gate, each from the old commit.
+          moved() {
+            name=$1 code=$2
+            back
+            real "$name" Planproj.Basic
+            [ "$(git -C "$m" rev-parse HEAD)" = "$rev" ] || fail "$name: Lake did not check out $rev"
+            back
+            case $code,$got in
+              1,0) fail "$name: Lake builds nothing, so the gate must not stop" ;;
+              0,0 | 1,*) ;;
+              *) fail "$name: Lake builds (exit $got), so the gate must stop"; return ;;
+            esac
+            got=0
+            zan build Planproj.Basic > "$out/$name-zan.out" 2> "$out/$name-zan.err" || got=$?
+            [ "$got" = "$code" ] || fail "$name: zan build exited with $got, not $code: $(tail -20 "$out/$name-zan.err")"
+            back
+            got=0
+            ZAN_BUILD_GATE=1 lake build Planproj.Basic > "$out/$name-lake.out" 2> "$out/$name-lake.err" || got=$?
+            [ "$got" = "$code" ] || fail "$name: lake build exited with $got, not $code: $(tail -20 "$out/$name-lake.err")"
+            back
+          }
+          # quiet CASE: no stop and no warning.
+          quiet() {
+            lacks "$1" "Z0201"
+            lacks "$1" "$warn"
+          }
+
+          # A changed module of the build: Lake compiles it after the
+          # checkout, and the gate stops.
+          printf '\n-- zan: moved\n' >> "$m/Mathlib/Order/Notation.lean"
+          commit edit
+          moved moved-edit 1
+          has moved-edit "Refusing to compile \`mathlib\`: Lake checks out the commit in lake-manifest.json first"
+          has moved-edit "whose file is not the same in ${rev:0:7}, for example \`Mathlib.Order.Notation\`"
+          has moved-edit "\`zan cache get\` did not run for mathlib ${rev:0:7}"
+          has moved-edit "the checkout of \`mathlib\` is at ${r0:0:7}, but lake-manifest.json has ${rev:0:7}"
+          grep -qF 'zan build --allow-build=mathlib Planproj.Basic' "$out/moved-edit-zan.err" \
+            || fail "moved-edit: no allow hint for zan build"
+
+          # The same text with CRLF: Lake reads CRLF as LF.
+          sed -i 's/$/\r/' "$m/Mathlib/Order/Notation.lean"
+          commit crlf
+          moved moved-crlf 0
+          quiet moved-crlf
+
+          # The manifest and the toolchain of mathlib: Lake reads neither.
+          jq '.packages[0].rev = "0000000000000000000000000000000000000000"' "$m/lake-manifest.json" > "$out/dep.json"
+          cp "$out/dep.json" "$m/lake-manifest.json"
+          commit dep-manifest
+          moved moved-dep-manifest 0
+          quiet moved-dep-manifest
+          echo leanprover/lean4:v4.37.0 > "$m/lean-toolchain"
+          commit dep-toolchain
+          moved moved-dep-toolchain 0
+          quiet moved-dep-toolchain
+
+          # A changed lakefile: zan cannot tell, so it warns and lets Lake
+          # run. A comment, and an option of a library outside the build.
+          printf '\n-- zan: a comment\n' >> "$m/lakefile.lean"
+          commit lakefile-comment
+          moved moved-comment 0
+          has moved-comment "its lakefile changes"
+          lacks moved-comment "Z0201"
+          sed -i 's/^lean_lib Counterexamples where$/&\n  moreLeanArgs := #["-DmaxRecDepth=600"]/' "$m/lakefile.lean"
+          grep -qF -- '-DmaxRecDepth=600' "$m/lakefile.lean" || fail "moved-option: the edit did not change the lakefile"
+          commit lakefile-option
+          moved moved-option 0
+          has moved-option "its lakefile changes"
+          lacks moved-option "Z0201"
+          # An option of the library Mathlib: the real Lake compiles all of
+          # Mathlib. So a lakefile alone gives a warning, and not "no
+          # effect". The gate does not run here, because with a warning
+          # Lake runs.
+          sed -i 's/^lean_lib Mathlib where$/&\n  moreLeanArgs := #["-DmaxRecDepth=600"]/' "$m/lakefile.lean"
+          grep -qF -- '-DmaxRecDepth=600' "$m/lakefile.lean" || fail "mathlib-option: the edit did not change the lakefile"
+          commit lakefile-mathlib-option
+          real mathlib-option Planproj.Basic
+          [ "$got" != 0 ] || fail "mathlib-option: Lake builds nothing"
+          back
+
+          # A module outside the build: Lake does not compile it.
+          printf '\n-- zan: moved\n' >> "$m/Mathlib/Topology/Basic.lean"
+          commit outside
+          moved moved-outside 0
+          quiet moved-outside
+          # A new module: zan cannot tell if a target takes it.
+          printf 'def zanNew := 1\n' > "$m/Mathlib/ZanNew.lean"
+          commit new-file
+          moved moved-new-file 0
+          has moved-new-file "$warn"
+          lacks moved-new-file "Z0201"
+
+          # The build files fit the new commit already, as after a get by
+          # hand: no stop.
+          printf '\n-- zan: moved\n' >> "$m/Mathlib/Tactic/Spread.lean"
+          commit fits-new
+          git -C "$m" checkout -q --detach "$rev"
+          touch "$out/fits-new.mark"
+          lake build Planproj.Basic > "$out/fits-new-build.log" 2>&1 \
+            || fail "fits-new: lake build failed: $(tail -20 "$out/fits-new-build.log")"
+          moved moved-fits-new 0
+          has moved-fits-new "$warn"
+          lacks moved-fits-new "Z0201"
+          cp "$out/manifest.json" lake-manifest.json
+          back
+          # The files that Lake wrote for the new commit go, and the get
+          # puts back the files of the old one.
+          find "$m/.lake/build" -type f -newer "$out/fits-new.mark" -print -delete
+          zan cache get > /dev/null 2>&1 || fail "fits-new: zan cache get failed"
+          both moved-done 0 -- Planproj.Basic
+
+          # A commit that the clone does not have: zan fetches it, with no
+          # change of a ref or of FETCH_HEAD. The commit after v4.36.0
+          # changes no module of the build, but adds two modules.
+          up=0bc832dfa228bafe8cac2f81ad11b79c210aad1f
+          # fetched CASE: `zan build` from the old commit, then the checks.
+          fetched() {
+            name=$1
+            local missing=0
+            git -C "$m" cat-file -e "$up^{commit}" 2> /dev/null || missing=1
+            git -C "$m" for-each-ref > "$out/$name-refs"
+            fetch_head=$(cat "$m/.git/FETCH_HEAD" 2> /dev/null | sha256sum)
+            rev=$up
+            pin "$up"
+            if [ "$missing" = 1 ]; then
+              # Offline, zan cannot compare, so it stops and fetches
+              # nothing.
+              got=0
+              zan build --offline Planproj.Basic > "$out/$name-offline.out" 2> "$out/$name-offline.err" || got=$?
+              [ "$got" = 1 ] || fail "$name-offline: zan build exited with $got, not 1: $(tail -20 "$out/$name-offline.err")"
+              grep -qF "zan cannot compare" "$out/$name-offline.err" \
+                || fail "$name-offline: no stop: $(cat "$out/$name-offline.err")"
+              grep -qF -- "--allow-build=mathlib" "$out/$name-offline.err" \
+                || fail "$name-offline: no allow hint: $(cat "$out/$name-offline.err")"
+              ! git -C "$m" cat-file -e "$up^{commit}" 2> /dev/null || fail "$name-offline: zan fetched the commit"
+              [ "$(git -C "$m" rev-parse HEAD)" = "$r0" ] || fail "$name-offline: Lake ran"
+              cat "$out/$name-offline.err"
+            fi
+            got=0
+            zan build Planproj.Basic > "$out/$name-zan.out" 2> "$out/$name-zan.err" || got=$?
+            [ "$got" = 0 ] || fail "$name: zan build exited with $got: $(tail -20 "$out/$name-zan.err")"
+            if [ "$missing" = 1 ]; then
+              grep -qF "zan fetches ${up:0:7} of \`mathlib\`" "$out/$name-zan.err" \
+                || fail "$name: no note of the fetch: $(cat "$out/$name-zan.err")"
+            fi
+            grep -qF "$warn" "$out/$name-zan.err" || fail "$name: no warning: $(cat "$out/$name-zan.err")"
+            git -C "$m" for-each-ref | diff "$out/$name-refs" - || fail "$name: a ref changed"
+            [ "$(cat "$m/.git/FETCH_HEAD" 2> /dev/null | sha256sum)" = "$fetch_head" ] || fail "$name: FETCH_HEAD changed"
+            [ "$(git -C "$m" rev-parse HEAD)" = "$up" ] || fail "$name: Lake did not check out $up"
+            real "$name" Planproj.Basic
+            [ "$got" = 0 ] || fail "$name: the next lake build --no-build exited with $got"
+            cp "$out/manifest.json" lake-manifest.json
+            rev=$r0
+            back
+          }
+          git -C "$m" rev-parse --is-shallow-repository
+          fetched fetch
+          # The same in a shallow clone of the old commit.
+          mv "$m" "$m.full"
+          git -C "$m.full" branch -f zan-shallow "$r0"
+          git clone -q --depth=1 --branch zan-shallow "file://$PWD/$m.full" "$m"
+          git -C "$m" checkout -q --detach
+          git -C "$m" branch -D -q zan-shallow
+          mv "$m.full/.lake" "$m/.lake"
+          [ "$(git -C "$m" rev-parse --is-shallow-repository)" = true ] || fail "shallow: the clone is not shallow"
+          fetched shallow
+          [ "$(git -C "$m" rev-parse --is-shallow-repository)" = true ] || fail "shallow: the clone is not shallow after the fetch"
+          mv "$m/.lake" "$m.full/.lake"
+          rm -rf "$m"
+          mv "$m.full" "$m"
+          git -C "$m" branch -D -q zan-shallow
+          back
+          both fetch-done 0 -- Planproj.Basic
+
+          # A newer Mathlib on the same toolchain: the manifest pins the last
+          # commit before the bump to v4.37.0-rc1, 152 commits after v4.36.0.
+          # The clone and the build files are at v4.36.0. Files in the
+          # closure of Mathlib.Order.Basic change, so the gate stops. A
+          # partial clone can have the commit and its trees but not its
+          # files. Then zan compares the git ids of the files and fetches
+          # nothing. zan must give the note of a fetch only when the clone
+          # gets new objects, and a warm run must not fetch. Each time is
+          # from the start of `zan build` to the stop.
+          later=6c9a0a07bbbce9b0205b16c83a17b8458f4bcdf9
+          # objs: the number of objects in the clone.
+          objs() { git -C "$m" count-objects -v | awk '/^(count|in-pack):/ { n += $2 } END { print n }'; }
+          # stop NAME TARGET: `zan build TARGET` stops, and gives the note
+          # of a fetch only if the clone gets objects. A run that does not
+          # stop puts the clone and the build files back.
+          stop() {
+            local name=$1 target=$2 before after
+            before=$(objs)
+            start=$(date +%s.%N)
+            got=0
+            zan build "$target" > "$out/$name.out" 2> "$out/$name.err" || got=$?
+            end=$(date +%s.%N)
+            took=$(awk -v a="$start" -v b="$end" 'BEGIN { printf "%.2f", b - a }')
+            after=$(objs)
+            echo "$name: zan build exits with $got after $took s, the clone has $((after - before)) more objects"
+            if [ "$got" != 1 ] || ! grep -qF Z0201 "$out/$name.err"; then
+              fail "$name: no stop, zan build exited with $got: $(tail -20 "$out/$name.err")"
+              back
+              zan cache get > /dev/null 2>&1 || fail "$name: zan cache get failed"
+              return
+            fi
+            if [ "$after" != "$before" ]; then
+              grep -qF "zan fetches" "$out/$name.err" \
+                || fail "$name: the clone has new objects, but no note of the fetch: $(cat "$out/$name.err")"
+            else
+              ! grep -qF "zan fetches" "$out/$name.err" || fail "$name: a note of a fetch, but the clone has no new objects"
+            fi
+            case $name in
+              *-warm*)
+                ! grep -qF "zan fetches" "$out/$name.err" || fail "$name: a warm run fetches"
+                if awk -v t="$took" 'BEGIN { exit !(t > 1) }'; then
+                  echo "::warning::$name: the stop took $took s, more than 1 s"
+                fi
+                ;;
+            esac
+          }
+          pin "$later"
+          for run in cold warm; do
+            for target in Planproj.Basic Mathlib; do
+              stop "later-$run-$target" "$target"
+            done
+          done
+          cat "$out/later-warm-Mathlib.err"
+          # The git processes of one warm run, and the time of each program
+          # that zan starts.
+          GIT_TRACE="$out/later-git.trace" zan build Mathlib > /dev/null 2>&1 || true
+          echo "later: zan build Mathlib starts $(cat "$out/later-git.trace" 2> /dev/null | grep -c 'trace: built-in: git') git processes"
+          if command -v strace > /dev/null; then
+            strace -f -tt -e trace=execve,exit_group -o "$out/later.strace" zan build Mathlib > /dev/null 2>&1 || true
+            grep -E 'execve\(|exit_group' "$out/later.strace" | grep -v ENOENT | cut -c1-200
+          fi
+
+          # A real update of Mathlib by one month changes the toolchain too:
+          # the manifest pins v4.37.0 and the packages of its manifest, as
+          # `lake update` does, and lean-toolchain has v4.37.0. The traces
+          # from the cache are for the files of the checkout, so a changed
+          # file is a stop. The stop must not name the toolchain of the old
+          # checkout. Then the hint of the stop must work: after its
+          # commands, Lake builds no module of the cache.
+          month=b19a33db3379b26e9dd8e640ee93c4f0548fca0a
+          curl -fsSL --retry 3 \
+            "https://raw.githubusercontent.com/leanprover-community/mathlib4/$month/lake-manifest.json" \
+            > "$out/month-manifest.json" || fail "month: cannot get the manifest of mathlib ${month:0:7}"
+          cp lean-toolchain "$out/lean-toolchain"
+          echo leanprover/lean4:v4.37.0 > lean-toolchain
+          jq --arg rev "$month" --slurpfile up "$out/month-manifest.json" '
+            ($up[0].packages | map({(.name): .rev}) | add) as $revs
+            | .packages |= map(
+                if .name == "mathlib" then .rev = $rev
+                elif $revs[.name] then .rev = $revs[.name]
+                else . end)' "$out/manifest.json" > lake-manifest.json
+          jq -r '.packages[] | "month: the manifest has \(.name) \(.rev[0:7])"' lake-manifest.json
+          for run in cold warm; do
+            stop "month-$run" Planproj.Basic
+            ! grep -qF "but mathlib uses" "$out/month-$run.err" \
+              || fail "month-$run: the gate names the toolchain of the old checkout: $(cat "$out/month-$run.err")"
+            grep -qE "Refusing to compile .*: Lake checks out the commits? in lake-manifest.json first" "$out/month-$run.err" \
+              || fail "month-$run: not the stop of the moved check: $(cat "$out/month-$run.err")"
+            grep -qF "\`zan cache get\` did not run for mathlib ${month:0:7} with leanprover/lean4:v4.37.0" "$out/month-$run.err" \
+              || fail "month-$run: no cause for the cache: $(cat "$out/month-$run.err")"
+          done
+          cat "$out/month-warm.err"
+          # Run the commands of the first hint as zan prints them.
+          hint=$(grep '^hint: Run `' "$out/month-warm.err" | grep -v -- --allow-build | head -1 || true)
+          [ -n "$hint" ] || fail "month: no hint that checks out the commits"
+          while IFS= read -r cmd; do
+            [ -n "$cmd" ] || continue
+            echo "month-hint: $cmd"
+            bash -c "$cmd" >> "$out/month-hint.log" 2>&1 \
+              || fail "month-hint: \`$cmd\` failed: $(tail -20 "$out/month-hint.log")"
+          done < <(printf '%s\n' "$hint" | grep -o '`[^`]*`' | tr -d '`')
+          real month-hint Mathlib.Order.Basic
+          [ "$got" = 0 ] || fail "month-hint: Lake still builds modules of the cache: $(tail -20 "$out/month-hint-real.out")"
+          # Only the module of the project compiles with the new toolchain.
+          got=0
+          zan build Planproj.Basic > "$out/month-root.out" 2> "$out/month-root.err" || got=$?
+          [ "$got" = 0 ] || fail "month-root: zan build exited with $got after the hint: $(tail -20 "$out/month-root.err")"
+          real month-root Planproj.Basic
+          [ "$got" = 0 ] || fail "month-root: Lake still builds: $(tail -20 "$out/month-root-real.out")"
+          # Back to v4.36.0: each clone at its old commit, and its build
+          # files.
+          cp "$out/lean-toolchain" lean-toolchain
+          cp "$out/manifest.json" lake-manifest.json
+          while read -r name pkg_rev; do
+            git -C ".lake/packages/$name" checkout -q --detach -f "$pkg_rev" \
+              || fail "month: cannot check out $name $pkg_rev again"
+          done < <(jq -r '.packages[] | "\(.name) \(.rev)"' "$out/manifest.json")
+          zan cache get > "$out/month-back.log" 2>&1 || fail "month: zan cache get failed: $(tail -20 "$out/month-back.log")"
+          both month-done 0 -- Planproj.Basic
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
