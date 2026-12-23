@@ -182,15 +182,17 @@ fn a_full_store_works_with_no_connection() {
     let c2 = &w.fx.revs[2];
     let file = w.fx.remote();
     for (n, url) in w.urls().iter().enumerate() {
-        // As an online run: the refs, a file and a checkout.
-        let online = w.repos(false);
+        // As an online run: the refs, a file and a checkout. With no
+        // store trees, each checkout reads the pack, so the damaged pack
+        // below is found and made again.
+        let online = w.repos(false).with_tree_copies(false);
         let repo = online.open(url).unwrap();
         let refs = repo.ls_remote(&file).unwrap();
         assert_eq!(refs.saved, None);
         let dir = w.dir(&format!("online{n}"));
         repo.checkout(c2, &dir, url.as_str(), &file).unwrap();
 
-        let repos = w.repos(true);
+        let repos = w.repos(true).with_tree_copies(false);
         let repo = repos.open(url).unwrap();
         let mut saved = repo.ls_remote(url).unwrap();
         assert!(saved.saved.take().is_some());

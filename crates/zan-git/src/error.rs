@@ -124,6 +124,8 @@ pub enum Error {
     Lock(zan_fs::LockError),
     /// A file operation failed.
     Fs(zan_fs::Error),
+    /// The store failed, for example to publish a store tree.
+    Store(zan_store::Error),
     /// A file operation failed.
     Io {
         /// The operation, for example `write`.
@@ -218,6 +220,7 @@ impl Error {
             Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => io_code(e.kind()),
             Error::Lock(_) => Code::LockTimeout,
             Error::Io { source, .. } => io_code(source.kind()),
+            Error::Store(e) => e.code(),
         }
     }
 
@@ -416,6 +419,7 @@ impl fmt::Display for Error {
             Error::Exists { path } => write!(f, "`{}` exists", path.display()),
             Error::Lock(e) => e.fmt(f),
             Error::Fs(e) => e.fmt(f),
+            Error::Store(e) => e.fmt(f),
             Error::Io { op, path, .. } => write!(f, "failed to {op} `{}`", path.display()),
         }
     }
@@ -427,6 +431,7 @@ impl std::error::Error for Error {
             Error::GitMissing { source, .. } | Error::Io { source, .. } => Some(source),
             Error::Lock(e) => std::error::Error::source(e),
             Error::Fs(e) => std::error::Error::source(e),
+            Error::Store(e) => std::error::Error::source(e),
             _ => None,
         }
     }
@@ -435,6 +440,12 @@ impl std::error::Error for Error {
 impl From<zan_fs::Error> for Error {
     fn from(e: zan_fs::Error) -> Self {
         Error::Fs(e)
+    }
+}
+
+impl From<zan_store::Error> for Error {
+    fn from(e: zan_store::Error) -> Self {
+        Error::Store(e)
     }
 }
 

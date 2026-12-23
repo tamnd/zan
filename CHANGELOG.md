@@ -18,6 +18,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - `zan update` asks the remotes for refs while the resolver runs, and takes the URL of a Reservoir package from the old manifest. So the refs of Mathlib come while zan asks Reservoir.
+- On Linux and macOS, zan keeps the files of each package revision in a tree in the store, and a checkout copies them from there, not with `git read-tree`. The copies are not hard links, so an edit in one project does not change the store. Each tree takes disk space, about 141 MiB for a Mathlib release. zan does not sync the trees to the disk: each checkout hashes the files that it copies, and makes a tree that a power loss damaged again from its pack. `zan gc` removes a tree with the pack of its revision. `zan doctor --deep` hashes the files of each tree and names each damaged tree directory to delete.
 
 ## 0.0.9 - 2026-12-23
 

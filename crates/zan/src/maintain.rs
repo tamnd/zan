@@ -279,6 +279,7 @@ fn bucket_label(name: &str, files: u64, dirs: u64) -> String {
         "objects-v1" => format!("other objects ({})", format::thousands(files)),
         "trees-v1" => format!("trees ({})", format::thousands(files)),
         "mathlib-v1" => files_label("mathlib archives"),
+        "mathlib-trees-v1" => files_label("mathlib build trees"),
         "lake-v1" => files_label("lake cache"),
         "lake-proxy-v1" => files_label("lake proxy answers"),
         "sources-v1" => files_label("sources"),
@@ -602,7 +603,8 @@ fn read_projects(
 struct ProjectData {
     /// The Mathlib archives that gc removed, or would remove.
     archives: gc_data::Swept,
-    /// The git packs that gc removed, or would remove.
+    /// The git packs and the store trees of their revisions that gc
+    /// removed, or would remove.
     packs: zan_git::RemovedPacks,
     /// The lists of Mathlib module hashes that gc removed, or would remove.
     hash_lists: gc_data::SweptLists,
@@ -641,10 +643,10 @@ impl ProjectData {
         })
     }
 
-    /// The bytes of the archives, the packs and the hash lists that gc
-    /// removed, or would remove.
+    /// The bytes of the archives, the packs, the store trees and the hash
+    /// lists that gc removed, or would remove.
     fn bytes(&self) -> u64 {
-        self.archives.bytes + self.packs.bytes + self.hash_lists.bytes
+        self.archives.bytes + self.packs.bytes + self.packs.tree_bytes + self.hash_lists.bytes
     }
 
     /// Add the fields of the data to an event.
@@ -657,6 +659,8 @@ impl ProjectData {
             .field("archives_busy", self.archives.busy)
             .field("packs", self.packs.packs)
             .field("pack_bytes", self.packs.bytes)
+            .field("package_trees", self.packs.trees)
+            .field("package_tree_bytes", self.packs.tree_bytes)
             .field("hash_lists", self.hash_lists.removed)
             .field("hash_list_bytes", self.hash_lists.bytes)
             .field("lake_bytes", self.lake.bytes)
@@ -677,6 +681,13 @@ impl ProjectData {
         }
         if self.packs.packs > 0 {
             parts.push(format::count(self.packs.packs, "git pack", "git packs"));
+        }
+        if self.packs.trees > 0 {
+            parts.push(format::count(
+                self.packs.trees,
+                "package tree",
+                "package trees",
+            ));
         }
         if self.hash_lists.removed > 0 {
             parts.push(format::count(

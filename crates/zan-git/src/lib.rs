@@ -15,6 +15,13 @@
 //! `remote.origin.url` match the manifest, so Lake finds the package up to
 //! date and does not clone it.
 //!
+//! On Unix the store also keeps the checked-out files of each revision in
+//! `git-v1/<id>/zan-trees/<rev>/`. A later checkout copies them, as clones
+//! where the file system can clone, and writes the git index with the stat
+//! data of the copies, so `git status` reads no file. A package gets
+//! copies and not hard links, so an edit in one project does not change
+//! the store or another project.
+//!
 //! zan runs the `git` program ([`Git`]). It keeps the user's git config
 //! and sets only the allowed protocols and a few settings of the store. A
 //! URL from a dependency can use only https and ssh ([`Origin`]).
@@ -43,11 +50,15 @@ mod config;
 mod error;
 mod files;
 mod git;
+#[cfg(unix)]
+mod index;
 mod pack;
 mod peek;
 mod refs;
 mod repo;
 mod rev;
+#[cfg(unix)]
+mod tree;
 mod url;
 mod verify;
 
@@ -55,9 +66,11 @@ pub use clone::CloneState;
 pub use error::{Error, NotInStore};
 pub use files::Files;
 pub use git::{Git, GitVersion, MIN_VERSION};
-pub use pack::{PACK_THREADS, PACKS, RemovedPacks, remove_unused_packs};
+pub use pack::{PACK_THREADS, PACKS, RemovedPacks, TREES, remove_unused_packs};
 pub use peek::{PEEK_FILTER, Peek};
 pub use repo::{BUCKET, FILTER, GitStore, RemoteRef, RemoteRefs, Repo};
 pub use rev::Rev;
+#[cfg(unix)]
+pub use tree::{VerifiedTrees, verify_trees};
 pub use url::{Origin, RemoteUrl, RepoId, Scheme, redact};
 pub use verify::{Verdict, verify};
