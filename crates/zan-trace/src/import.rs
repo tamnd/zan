@@ -199,12 +199,13 @@ impl ImportInfo {
     }
 
     /// `ModuleImportInfo.addImport`.
+    ///
+    /// Lake writes `t.mix a |>.mix b`, and for a transitive trace also
+    /// `.withoutInputs`. zan changes `t` in place: a copy of `t` for each
+    /// import makes the work grow with the square of the number of imports,
+    /// and a root module such as `Mathlib` has thousands. The result is the
+    /// same for any `a` and `b`, with or without inputs of their own.
     fn add(&mut self, non_module: bool, imp: &Import, exp: &ExportInfo) {
-        let mix2 = |t: &BuildTrace, a: &BuildTrace, b: &BuildTrace| {
-            t.clone().mix(a.clone()).mix(b.clone())
-        };
-        let trans2 =
-            |t: &BuildTrace, a: &BuildTrace, b: &BuildTrace| mix2(t, a, b).without_inputs();
         self.recorded |= exp.recorded;
         let (trans, arts) = if non_module {
             (&exp.legacy_trans, &exp.all_arts)
@@ -215,30 +216,43 @@ impl ImportInfo {
         } else {
             (&exp.trans, &exp.arts)
         };
-        self.trace = mix2(&self.trace, trans, arts);
-        self.legacy_trans = trans2(&self.legacy_trans, &exp.legacy_trans, &exp.all_arts);
-        self.all_trans = if imp.import_all {
-            trans2(&self.all_trans, &exp.all_trans, &exp.all_arts)
+        mix2(&mut self.trace, trans, arts);
+        trans2(&mut self.legacy_trans, &exp.legacy_trans, &exp.all_arts);
+        if imp.import_all {
+            trans2(&mut self.all_trans, &exp.all_trans, &exp.all_arts);
         } else if imp.is_meta {
-            trans2(&self.all_trans, &exp.meta_trans, &exp.meta_arts)
+            trans2(&mut self.all_trans, &exp.meta_trans, &exp.meta_arts);
         } else {
-            trans2(&self.all_trans, &exp.trans, &exp.arts)
-        };
-        self.meta_trans = trans2(&self.meta_trans, &exp.meta_trans, &exp.meta_arts);
-        self.ir_sig = if non_module || imp.import_all {
-            mix2(&self.ir_sig, &exp.all_trans, &exp.all_arts)
+            trans2(&mut self.all_trans, &exp.trans, &exp.arts);
+        }
+        trans2(&mut self.meta_trans, &exp.meta_trans, &exp.meta_arts);
+        if non_module || imp.import_all {
+            mix2(&mut self.ir_sig, &exp.all_trans, &exp.all_arts);
         } else {
-            mix2(&self.ir_sig, &exp.ir_sig_trans, &exp.ir_sig_arts)
-        };
+            mix2(&mut self.ir_sig, &exp.ir_sig_trans, &exp.ir_sig_arts);
+        }
         if imp.is_exported {
-            self.trans = if imp.is_meta {
-                trans2(&self.trans, &exp.meta_trans, &exp.meta_arts)
+            if imp.is_meta {
+                trans2(&mut self.trans, &exp.meta_trans, &exp.meta_arts);
             } else {
-                trans2(&self.trans, &exp.trans, &exp.arts)
-            };
-            self.ir_sig_trans = trans2(&self.ir_sig_trans, &exp.ir_sig_trans, &exp.ir_sig_arts);
+                trans2(&mut self.trans, &exp.trans, &exp.arts);
+            }
+            trans2(&mut self.ir_sig_trans, &exp.ir_sig_trans, &exp.ir_sig_arts);
         }
     }
+}
+
+/// `t.mix a |>.mix b`, in place.
+fn mix2(t: &mut BuildTrace, a: &BuildTrace, b: &BuildTrace) {
+    t.hash = t.hash.mix(a.hash).mix(b.hash);
+    t.inputs.push(a.clone());
+    t.inputs.push(b.clone());
+}
+
+/// `(t.mix a |>.mix b).withoutInputs`, in place: the caption of `t` stays.
+fn trans2(t: &mut BuildTrace, a: &BuildTrace, b: &BuildTrace) {
+    t.hash = t.hash.mix(a.hash).mix(b.hash);
+    t.inputs.clear();
 }
 
 #[cfg(test)]
@@ -246,6 +260,124 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// `ModuleImportInfo.addImport` as Lake writes it, with a new trace
+    /// for each step: the code before zan changed the traces in place.
+    fn lake_add(info: &ImportInfo, non_module: bool, imp: &Import, exp: &ExportInfo) -> ImportInfo {
+        let mix2 = |t: &BuildTrace, a: &BuildTrace, b: &BuildTrace| {
+            t.clone().mix(a.clone()).mix(b.clone())
+        };
+        let trans2 =
+            |t: &BuildTrace, a: &BuildTrace, b: &BuildTrace| mix2(t, a, b).without_inputs();
+        let mut new = info.clone();
+        new.recorded |= exp.recorded;
+        let (trans, arts) = if non_module {
+            (&exp.legacy_trans, &exp.all_arts)
+        } else if imp.import_all {
+            (&exp.all_trans, &exp.all_arts)
+        } else if imp.is_meta {
+            (&exp.meta_trans, &exp.meta_arts)
+        } else {
+            (&exp.trans, &exp.arts)
+        };
+        new.trace = mix2(&info.trace, trans, arts);
+        new.legacy_trans = trans2(&info.legacy_trans, &exp.legacy_trans, &exp.all_arts);
+        new.all_trans = if imp.import_all {
+            trans2(&info.all_trans, &exp.all_trans, &exp.all_arts)
+        } else if imp.is_meta {
+            trans2(&info.all_trans, &exp.meta_trans, &exp.meta_arts)
+        } else {
+            trans2(&info.all_trans, &exp.trans, &exp.arts)
+        };
+        new.meta_trans = trans2(&info.meta_trans, &exp.meta_trans, &exp.meta_arts);
+        new.ir_sig = if non_module || imp.import_all {
+            mix2(&info.ir_sig, &exp.all_trans, &exp.all_arts)
+        } else {
+            mix2(&info.ir_sig, &exp.ir_sig_trans, &exp.ir_sig_arts)
+        };
+        if imp.is_exported {
+            new.trans = if imp.is_meta {
+                trans2(&info.trans, &exp.meta_trans, &exp.meta_arts)
+            } else {
+                trans2(&info.trans, &exp.trans, &exp.arts)
+            };
+            new.ir_sig_trans = trans2(&info.ir_sig_trans, &exp.ir_sig_trans, &exp.ir_sig_arts);
+        }
+        new
+    }
+
+    /// A small xorshift generator, so that the test needs no crate.
+    struct Rng(u64);
+
+    impl Rng {
+        fn step(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn flip(&mut self) -> bool {
+            self.step() & 1 == 1
+        }
+
+        /// A trace, often with inputs of its own, down to `depth`.
+        fn trace(&mut self, depth: u32) -> BuildTrace {
+            let mut t = BuildTrace::of_hash(Hash(self.step()), format!("t{}", self.step() % 100));
+            if depth > 0 {
+                for _ in 0..self.step() % 3 {
+                    t = t.mix(self.trace(depth - 1));
+                }
+            }
+            t
+        }
+
+        fn export(&mut self) -> ExportInfo {
+            ExportInfo {
+                arts: self.trace(2),
+                meta_arts: self.trace(2),
+                ir_sig_arts: self.trace(2),
+                all_arts: self.trace(2),
+                trans: self.trace(2),
+                meta_trans: self.trace(2),
+                all_trans: self.trace(2),
+                legacy_trans: self.trace(2),
+                ir_sig_trans: self.trace(2),
+                recorded: self.step().is_multiple_of(5),
+            }
+        }
+    }
+
+    /// Real export information has leaves only, but the in-place code must
+    /// give Lake's result for any traces.
+    #[test]
+    fn imports_mixed_in_place_give_the_traces_of_lake() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let name = Name::parse("A.B");
+        for _ in 0..200 {
+            let non_module = rng.flip();
+            let count = rng.step() % 12;
+            let exports: Vec<ExportInfo> = (0..count).map(|_| rng.export()).collect();
+            let imports: Vec<Import> = (0..count)
+                .map(|i| Import {
+                    module: Name::parse(&format!("M{i}")),
+                    import_all: rng.flip(),
+                    is_exported: rng.flip(),
+                    is_meta: rng.flip(),
+                })
+                .collect();
+            let resolved: Vec<ResolvedImport<'_>> = imports
+                .iter()
+                .zip(&exports)
+                .map(|(import, export)| ResolvedImport { import, export })
+                .collect();
+            let mut lake = ImportInfo::nil(&name);
+            for r in &resolved {
+                lake = lake_add(&lake, non_module, r.import, r.export);
+            }
+            assert_eq!(ImportInfo::new(&name, !non_module, &resolved), lake);
+        }
+    }
 
     #[test]
     fn a_module_file_has_all_its_artifacts() {
