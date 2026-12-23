@@ -442,9 +442,10 @@ pub fn get(
         for entry in &mut entries {
             entry.1 = entry.1.trusted(started);
         }
-        if summary.unpacked > 0 {
-            // Let the times of the files that `leantar` wrote become older
-            // than the racy limit, so that the record can trust them.
+        if summary.unpacked > 0 || summary.downloaded > 0 {
+            // Let the times of the files that `leantar` wrote, and of the
+            // cache directory with the new archives, become older than the
+            // racy limit, so that the record can trust them.
             thread::sleep(stamp::RACY);
         }
         let now = SystemTime::now();
