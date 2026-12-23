@@ -63,6 +63,7 @@ pub mod json;
 mod module;
 mod name;
 mod options;
+pub mod setup;
 mod tree;
 
 pub use epoch::Epoch;
