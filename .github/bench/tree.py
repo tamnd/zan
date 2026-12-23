@@ -4,10 +4,14 @@ contents of each file under a directory, in sorted path order.
 usage: tree.py DIR
        tree.py --packages PROJECT
 
-With --packages, the files are those of `.lake/build` in each package of
-PROJECT, each with the path `.lake/build/...`. This is the tree that one
-leantar run gives for the whole list of `.ltar` files, so the two hashes
-can be compared. A path that two packages have is an error.
+With --packages, the files are those of `.lake/build` in PROJECT and in
+each package of PROJECT. The files of the Mathlib package get the path
+`.lake/build/...`, because zan gives leantar the Mathlib directory as the
+base for them. The files of the other packages keep the path
+`.lake/packages/NAME/.lake/build/...`, as in the `.ltar` files. This is the
+tree that one leantar run gives in an empty directory for the whole list
+of `.ltar` files, so the two hashes can be compared. A path that two
+packages have is an error.
 
 If TREE_LIST is set, the "mode path sha256" line of each file goes to the
 file that it names.
@@ -32,12 +36,15 @@ files = {}
 if sys.argv[1] == "--packages":
     project = sys.argv[2]
     packages = os.path.join(project, ".lake", "packages")
-    roots = [os.path.join(project, ".lake", "build")]
+    build = os.path.join(".lake", "build")
+    roots = [(os.path.join(project, build), build)]
     if os.path.isdir(packages):
-        roots += [os.path.join(packages, p, ".lake", "build") for p in sorted(os.listdir(packages))]
-    for root in roots:
+        for p in sorted(os.listdir(packages)):
+            prefix = build if p == "mathlib" else os.path.join(".lake", "packages", p, build)
+            roots.append((os.path.join(packages, p, build), prefix))
+    for root, prefix in roots:
         if os.path.isdir(root):
-            walk(root, os.path.join(".lake", "build"), files)
+            walk(root, prefix, files)
 else:
     walk(sys.argv[1], "", files)
 
