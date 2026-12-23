@@ -1,0 +1,1260 @@
+"""Compare `zan plan` with Lake after random edits of a real project.
+
+Usage: python3 -I run.py CORPUS --first N --count N --zan ZAN --work DIR
+       --out DIR --lean TAG --second TAG [--batteries TAG] [--edits LIST]
+
+CORPUS is `multi` (a project with five packages: the root, two Git
+dependencies, one of them with a lakefile.lean, and a path dependency) or
+`batteries` (the repository of Batteries).
+
+The script makes the project in DIR and builds it with the real Lake of the
+toolchain, not with the proxy of zan. Then it runs COUNT edit scripts. Script
+N is a series of 1 to 6 random edits, and the seed N gives all of it. Each
+script starts from a copy of the built project at the same path, so one script
+can run alone: give `--first N --count 1`. `--edits 0,2` runs only some edits
+of it.
+
+After the edits of a script:
+
+1. `zan plan` says what Lake would do with each module.
+2. `lake build --no-build -v` runs on a copy. Lake stops at the first module
+   of each chain that is not up to date.
+3. `lake build -v` runs. Its job lines say which modules Lake built.
+4. `zan plan` runs again, and `lake build --no-build -v` too. So the state
+   after the build, also after a build that failed, is a second check.
+
+The script compares the plan with each run of Lake, module by module:
+
+- MISSED: zan says "up to date" or "restore", and Lake builds the module.
+  This is the worst fault.
+- EXTRA: zan says "build", and Lake does not build the module.
+- OTHER: another difference, such as a module that is not in the plan.
+- INDEX: the plan with the trace index (ZAN_TRACE_INDEX=1) is not the plan
+  without it. The index comes from the base project and from each `lake
+  build` in the script, so it is older than the edits after them.
+- "May build", "mismatch", "unknown" and a plan that fails are not a
+  difference: zan says that it cannot tell. The script counts them by reason.
+- "May build" is right only if an import of the module is not up to date. If
+  Lake built no import of it, that is a difference (OTHER).
+- The project as a whole has one more decision: does zan say "nothing to
+  build" exactly when `lake build --no-build` finds nothing to build?
+- When a build fails, Lake can stop before it asks for a module that zan
+  says is up to date, such as in a build cycle through `needs`. Then Lake has
+  no decision to compare. The script counts these modules apart.
+
+For a script with a difference, the script removes edits one at a time while
+the difference stays, and prints the shortest script. The exit status is 1 if
+there is a difference.
+"""
+
+import argparse
+import collections
+import json
+import os
+import pathlib
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+IMPORT = re.compile(r"^((?:public |private |meta )*)import (all )?([\w.«»']+)[ \t]*(?:--[^\r\n]*)?(?=\r?$)", re.MULTILINE)
+# The `module` keyword after the first comments.
+HEADER = re.compile(r"\A((?:\s+|--[^\n]*\n|/-(?!-|!).*?-/)*)module\b[ \t]*\r?\n", re.DOTALL)
+JOB = re.compile(r"\S \[\d+/\d+\] (?:\(Optional\) )?(\S+) (\S+)(.*)")
+START = re.compile(r"\A(?:\s+|--[^\n]*\n|/-(?!-|!).*?-/)*", re.DOTALL)
+BUILT = ("Built", "Building")
+FRESH = ("Replayed", "Replaying")
+RESTORED = ("Unpacked", "Unpacking", "Reused", "Reusing")
+# The job ended before Lake looked at the module, because an import failed.
+STOPPED = ("Ran", "Running")
+NO_BUILD = "needs to be rebuilt"
+
+
+def run(cmd, cwd, env=None, check=True, timeout=1800):
+    p = subprocess.run(
+        [str(c) for c in cmd], cwd=cwd, env=env, timeout=timeout, check=False,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    text = p.stdout.decode("utf-8", "replace")
+    if check and p.returncode != 0:
+        sys.exit(f"{' '.join(map(str, cmd))} in {cwd} failed with {p.returncode}:\n{text[-4000:]}")
+    return p.returncode, text
+
+
+def put(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode())
+
+
+def change(path, data):
+    """New bytes for a build file. Lake makes the files that it shares with
+    its artifact cache read-only, so this makes a new file."""
+    path.unlink(missing_ok=True)
+    path.write_bytes(data)
+
+
+def copy(src, dst):
+    subprocess.run(["cp", "-a", "--reflink=auto", str(src), str(dst)], check=True)
+
+
+# ---------------------------------------------------------------- projects
+
+DEPB = {
+    "lakefile.lean": """import Lake
+open Lake DSL
+
+package depb where
+  leanOptions := #[⟨`autoImplicit, false⟩]
+
+@[default_target]
+lean_lib DepB
+""",
+    "DepB.lean": "import DepB.Core\nimport DepB.Mod\n",
+    "DepB/Core.lean": "def DepB.core : Nat := 3\n",
+    "DepB/Mod.lean": "module\npublic section\ndef DepB.mod : Nat := 4\n",
+}
+DEPA = {
+    "lakefile.toml": """name = "depa"
+defaultTargets = ["DepA"]
+
+[[require]]
+name = "depb"
+git = "@REMOTES@/depb"
+rev = "main"
+
+[[lean_lib]]
+name = "DepA"
+""",
+    "DepA.lean": "import DepA.Basic\nimport DepA.Mod\n",
+    "DepA/Basic.lean": "import DepB.Core\ndef DepA.basic : Nat := DepB.core + 1\n",
+    "DepA/Mod.lean": "module\npublic import DepB.Mod\npublic section\ndef DepA.mod : Nat := DepB.mod + 1\n",
+    "DepA/Tool.lean": "import DepA.Basic\ndef DepA.tool : Nat := DepA.basic\n",
+}
+MULTI = {
+    "lakefile.toml": """name = "multi"
+version = "0.1.0"
+defaultTargets = ["Multi", "Extra"]
+leanOptions = {pp.unicode.fun = true}
+
+[[require]]
+name = "depa"
+git = "@REMOTES@/depa"
+rev = "main"
+
+[[require]]
+name = "depc"
+path = "depc"
+
+[[lean_lib]]
+name = "Multi"
+
+[[lean_lib]]
+name = "Extra"
+globs = ["Extra.+"]
+
+[[lean_lib]]
+name = "Loose"
+
+[[lean_exe]]
+name = "tool"
+root = "Main"
+""",
+    "Multi.lean": "import Multi.Top\nimport Multi.Leaf\nimport Multi.Mod.D\nimport Multi.Warn\nimport Multi.Crlf\n",
+    "Multi/Basic.lean": "import DepC\ndef Multi.one : Nat := 1\ntheorem Multi.one_pos : 0 < Multi.one := by decide\n",
+    "Multi/Leaf.lean": 'def Multi.leaf : String := "leaf"\n',
+    "Multi/List.lean": """import Multi.Basic
+def Multi.ones (n : Nat) : List Nat := List.replicate n Multi.one
+theorem Multi.ones_length (n : Nat) : (Multi.ones n).length = n := by simp [Multi.ones]
+""",
+    "Multi/Meta.lean": 'import Lean\nopen Lean Elab Command\nelab "#multi" : command => logInfo "multi"\n',
+    "Multi/Sum.lean": """import Multi.List
+import Multi.Meta
+import DepA.Basic
+def Multi.sum (n : Nat) : Nat := (Multi.ones n).foldl (· + ·) DepA.basic
+#multi
+""",
+    "Multi/Top.lean": "import Multi.Sum\nimport Multi.List\ntheorem Multi.top : Multi.sum 0 = DepA.basic := rfl\n",
+    "Multi/Warn.lean": "import Multi.Leaf\ntheorem Multi.warn : Multi.leaf = Multi.leaf ++ \"\" := by sorry\n",
+    "Multi/Crlf.lean": "import Multi.Leaf\r\ndef Multi.crlf : Nat := 7\r\n",
+    "Multi/Mod/A.lean": "module\npublic section\ndef Multi.Mod.a : Nat := 1\n",
+    "Multi/Mod/B.lean": """module
+public import Multi.Mod.A
+import DepA.Mod
+public section
+def Multi.Mod.b : Nat := Multi.Mod.a + 1
+""",
+    "Multi/Mod/C.lean": """module
+import Multi.Mod.B
+import all Multi.Mod.A
+public section
+def Multi.Mod.c : Nat := 2
+""",
+    "Multi/Mod/E.lean": """module
+public meta import Multi.Mod.A
+public section
+meta def Multi.Mod.e : Nat := Multi.Mod.a
+""",
+    "Multi/Mod/D.lean": "import Multi.Mod.C\nimport Multi.Mod.E\ndef Multi.Mod.d : Nat := Multi.Mod.c\n",
+    "Extra/One.lean": "import Multi.Basic\ndef Extra.one : Nat := Multi.one\n",
+    "Extra/Two.lean": "import Extra.One\nimport DepA\ndef Extra.two : Nat := Extra.one + DepA.basic\n",
+    "Extra/Sub/Three.lean": "import Multi.Leaf\ndef Extra.three : String := Multi.leaf\n",
+    "Loose.lean": "import Multi.List\nimport DepA.Tool\ndef Loose.x : Nat := DepA.tool\n",
+    "Main.lean": "import Multi.Leaf\ndef main : IO Unit := IO.println Multi.leaf\n",
+    "depc/lakefile.toml": 'name = "depc"\ndefaultTargets = ["DepC"]\n\n[[lean_lib]]\nname = "DepC"\n',
+    "depc/DepC.lean": "import DepC.X\n",
+    "depc/DepC/X.lean": "def DepC.x : Nat := 5\n",
+}
+
+
+class World:
+    """The directories, the toolchains and the commands."""
+
+    def __init__(self, args):
+        self.args = args
+        self.top = pathlib.Path(args.work).resolve()
+        self.live = self.top / "live"  # the project and Lake's cache of a script
+        self.project = self.live / "project"
+        self.base = self.top / "base"
+        self.remotes = self.top / "remotes"
+        self.zan = pathlib.Path(args.zan).resolve()
+        self.tags = [args.lean, args.second]
+        self.homes = {}
+        for tag in self.tags:
+            at = self.top / f"tc-{tag}"
+            put(at / "lean-toolchain", f"leanprover/lean4:{tag}\n")
+            run([self.zan, "toolchain", "install", f"leanprover/lean4:{tag}"], at)
+            _, out = run([self.zan, "toolchain", "which", "lake"], at)
+            lake = pathlib.Path(out.strip().splitlines()[-1])
+            if not lake.is_file():
+                sys.exit(f"no lake for {tag}: {out}")
+            self.homes[tag] = lake
+        self.revs = {}
+
+    def env(self, cache):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LAKE", "LEAN", "ELAN", "ZAN_PLAN", "ZAN_TRACE"))}
+        env["LAKE_CACHE_DIR"] = str(self.live / "lake-cache")
+        env["GIT_CONFIG_GLOBAL"] = str(self.top / "gitconfig")
+        if cache is not None:
+            env["LAKE_ARTIFACT_CACHE"] = cache
+        return env
+
+    def tag(self):
+        text = (self.project / "lean-toolchain").read_text().strip()
+        return text.removeprefix("leanprover/lean4:")
+
+    def lake(self, cache, *args):
+        """Run the real Lake that `lean-toolchain` asks for."""
+        env = self.env(cache)
+        env["ELAN_TOOLCHAIN"] = f"leanprover/lean4:{self.tag()}"
+        return run([self.homes[self.tag()], *args], self.project, env, check=False)
+
+    def plan(self, cache, targets, index=False):
+        """The plan, or the error text. With `index`, zan reads and writes
+        the trace index of the project."""
+        env = self.env(cache)
+        if index:
+            env["ZAN_TRACE_INDEX"] = "1"
+        code, out = run([self.zan, "--json", "plan", *targets], self.project, env, check=False)
+        for line in out.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "result":
+                plan = event["data"]
+                # Exit code 1 says that Lake changes a package first.
+                want = 1 if any(e.get("kind") == "checkout" for e in plan["unknown"]) else 0
+                if code != want or event.get("exit_code") != want:
+                    sys.exit(f"zan plan exited with {code}, not {want}:\n{out[-4000:]}")
+                return plan, out
+        if code == 0:
+            sys.exit(f"zan plan gives no result and exits with 0:\n{out[-4000:]}")
+        return None, out
+
+    def make(self):
+        shutil.rmtree(self.live, ignore_errors=True)
+        self.project.mkdir(parents=True)
+        put(self.top / "gitconfig", "[user]\n name = test\n email = test@example.com\n[protocol \"file\"]\n allow = always\n[advice]\n detachedHead = false\n")
+        if self.args.corpus == "multi":
+            self.make_multi()
+            targets = ["Multi", "Extra", "Loose", "tool"]
+        else:
+            run(["git", "clone", "-q", "--depth", "1", "--branch", self.args.batteries,
+                 "https://github.com/leanprover-community/batteries", self.project], self.top)
+            put(self.project / "lean-toolchain", f"leanprover/lean4:{self.args.lean}\n")
+            targets = ["Batteries", "BatteriesTest", "runLinter"]
+        code, out = self.lake(None, "build", *targets)
+        print(out[-1500:])
+        if code != 0:
+            sys.exit("the first build failed")
+        self.plan(None, targets, index=True)
+        if not (self.project / ".lake/zan-trace-index").exists():
+            sys.exit("zan plan made no trace index")
+        shutil.rmtree(self.base, ignore_errors=True)
+        copy(self.live, self.base)
+
+    def make_multi(self):
+        env = self.env(None)
+
+        def git(at, *args):
+            return run(["git", *args], at, env)[1].strip()
+
+        for name, files in (("depb", DEPB), ("depa", DEPA)):
+            at = self.remotes / name
+            shutil.rmtree(at, ignore_errors=True)
+            at.mkdir(parents=True)
+            git(at, "init", "-q", "-b", "main")
+            put(at / ".gitignore", "/.lake\n")
+            put(at / "lean-toolchain", f"leanprover/lean4:{self.args.lean}\n")
+            for file, text in files.items():
+                put(at / file, text.replace("@REMOTES@", f"file://{self.remotes}"))
+            mod = "DepA" if name == "depa" else "DepB"
+            commits = []
+
+            def commit(what, at=at, commits=commits):
+                git(at, "add", "-A")
+                git(at, "commit", "-q", "--allow-empty", "-m", what)
+                commits.append(git(at, "rev-parse", "HEAD"))
+
+            commit("first")
+            first = "Basic" if name == "depa" else "Core"
+            src = at / mod / f"{first}.lean"
+            put(src, src.read_text() + f"theorem {mod}.more : True := trivial\n")
+            commit("a new theorem")
+            put(at / "README.md", "no change of a module\n")
+            commit("a file that is not a module")
+            put(at / mod / "New.lean", f"import {mod}.{first}\ndef {mod}.new : Nat := 9\n")
+            put(at / f"{mod}.lean", (at / f"{mod}.lean").read_text() + f"import {mod}.New\n")
+            commit("a new module")
+            git(at, "checkout", "-q", "--detach", commits[0])
+            git(at, "branch", "-f", "main", commits[0])
+            for i, rev in enumerate(commits):
+                git(at, "tag", f"t{i}", rev)
+            self.revs[name] = commits
+        for file, text in MULTI.items():
+            put(self.project / file, text.replace("@REMOTES@", f"file://{self.remotes}"))
+        put(self.project / "lean-toolchain", f"leanprover/lean4:{self.args.lean}\n")
+        code, out = self.lake(None, "update")
+        if code != 0:
+            sys.exit(f"lake update failed:\n{out}")
+
+    def reset(self):
+        shutil.rmtree(self.live, ignore_errors=True)
+        copy(self.base, self.live)
+
+
+# ------------------------------------------------------------------- edits
+
+
+class Skip(Exception):
+    """The edit does not fit this project or this state."""
+
+
+# How often each kind of edit comes.
+KINDS = {
+    "body": 22, "comment": 7, "error": 2, "import_add": 9, "import_remove": 6, "module_add": 6,
+    "module_rename": 4, "module_delete": 4, "header": 6, "touch": 3, "option": 12, "lean_config": 3,
+    "toolchain": 7, "manifest": 5, "checkout": 5, "artifact": 8, "trace": 8, "hash": 6,
+    "files_gone": 4, "old_build": 2, "undo": 7, "build": 14,
+}
+
+
+class Editor:
+    """The edits of one script. Each edit has its own random numbers."""
+
+    def __init__(self, world, targets, cache):
+        self.w, self.p, self.targets, self.cache = world, world.project, targets, cache
+        self.multi = world.args.corpus == "multi"
+        self.history = [self.sources()]
+        self.builds = []
+
+    # The sources: each file that is not in a `.lake` or `.git` directory.
+    def sources(self):
+        out = {}
+        for top, dirs, files in os.walk(self.p):
+            dirs[:] = sorted(d for d in dirs if d not in (".lake", ".git"))
+            for f in sorted(files):
+                path = pathlib.Path(top) / f
+                if path.suffix in (".lean", ".toml", ".json") or f == "lean-toolchain":
+                    out[str(path.relative_to(self.p))] = path.read_bytes()
+        return out
+
+    def modules(self, package=None):
+        """Each module of the workspace that is on the disk: name to path."""
+        out = {}
+        roots = [self.p, self.p / "depc"] if self.multi else [self.p]
+        if self.multi and package == "all":
+            roots += [self.p / ".lake/packages/depa", self.p / ".lake/packages/depb"]
+        tops = ("Multi", "Extra", "Loose", "Main", "DepA", "DepB", "DepC", "Batteries", "BatteriesTest")
+        for root in roots:
+            for top in tops:
+                paths = [root / f"{top}.lean", *sorted((root / top).rglob("*.lean"))]
+                for path in paths:
+                    if path.is_file():
+                        out[".".join(path.relative_to(root).with_suffix("").parts)] = path
+        return out
+
+    def graph(self, package="all"):
+        return {m: {i[2] for i in IMPORT.findall(read(p))} for m, p in self.modules(package).items()}
+
+    def pick(self, r, mods=None):
+        """A module. In Batteries mostly one that few modules import, so
+        that Lake does not build most of the library each time."""
+        mods = sorted(mods if mods is not None else self.modules())
+        if not mods:
+            raise Skip
+        if self.multi or r.random() < 0.05:
+            return r.choice(mods)
+        up = importers(self.graph())
+        few = [m for m in mods if len(up.get(m, ())) <= 12]
+        return r.choice(few or mods)
+
+    def write(self, path, text):
+        put(path, text)
+
+    # --- sources
+
+    def body(self, r):
+        m = self.pick(r)
+        path, text = self.modules()[m], None
+        text = read(path)
+        n = r.randrange(10**9)
+        kind = r.randrange(3)
+        if kind == 0 and (found := re.search(r"Nat := (\d+)$", text, re.MULTILINE)):
+            text = text[: found.start(1)] + str(n % 1000 + 10) + text[found.end(1):]
+        elif kind == 1:
+            text = ensure_newline(text) + f"private theorem zan_p{n} : True := trivial\n"
+        else:
+            text = ensure_newline(text) + f"/-- A test. -/\ntheorem zan_t{n} : True := trivial\n"
+        self.write(path, text)
+        return f"body of {m} ({kind})"
+
+    def error(self, r):
+        m = self.pick(r)
+        path = self.modules()[m]
+        self.write(path, ensure_newline(read(path)) + f"theorem zan_bad{r.randrange(10**9)} : False := trivial\n")
+        return f"an error in {m}"
+
+    def comment(self, r):
+        m = self.pick(r)
+        path = self.modules()[m]
+        text, n = read(path), r.randrange(10**9)
+        kind = r.randrange(4)
+        if kind == 0:
+            text = f"-- first {n}\n" + text
+        elif kind == 1:
+            text = ensure_newline(text) + f"-- last {n}\n"
+        elif kind == 2:
+            text = ensure_newline(text) + "\n"
+        else:
+            text = text.replace("\r\n", "\n") if "\r\n" in text else text.replace("\n", "\r\n")
+        self.write(path, text)
+        return f"comment or space in {m} ({kind})"
+
+    def import_add(self, r):
+        graph = self.graph()
+        m = self.pick(r)
+        path = self.modules()[m]
+        text = read(path)
+        up = importers(graph)
+        others = [o for o in sorted(graph) if o != m and o not in up.get(m, ()) and o not in graph[m]]
+        others = [o for o in others if o.split(".")[0] not in ("Main", "BatteriesTest")]
+        mods = self.modules("all")
+        if HEADER.match(text) and r.random() < 0.9:
+            others = [o for o in others if HEADER.match(read(mods[o]))]
+        x = r.random()
+        if x < 0.04:
+            other = "Zan.Nothing"
+        elif x < 0.08 and up.get(m):
+            other = r.choice(sorted(up[m]))  # an import cycle
+        elif x < 0.2:
+            other = r.choice(["Init.Data.List.Basic", "Lean.Data.Json", "Std.Data.HashMap"])
+        elif others:
+            other = r.choice(others)
+        else:
+            raise Skip
+        prefix = r.choice(["", "", "public ", "meta ", "all"]) if HEADER.match(text) else ""
+        line = f"import all {other}\n" if prefix == "all" else f"{prefix}import {other}\n"
+        self.write(path, add_import(text, line))
+        return f"{line.strip()} in {m}"
+
+    def import_remove(self, r):
+        mods = {m: p for m, p in self.modules().items() if IMPORT.search(read(p))}
+        m = self.pick(r, mods)
+        text = read(mods[m])
+        found = r.choice(list(IMPORT.finditer(text)))
+        end = found.end() + (2 if text[found.end():].startswith("\r\n") else 1)
+        self.write(mods[m], text[: found.start()] + text[end:])
+        return f"no {found.group(0).strip()} in {m}"
+
+    def module_add(self, r):
+        n = r.randrange(10**6)
+        lib = r.choice(["Multi", "Extra", "depc/DepC"] if self.multi else ["Batteries/Data", "BatteriesTest"])
+        path = self.p / lib / f"New{n}.lean"
+        name = ".".join((lib.removeprefix("depc/")).split("/") + [f"New{n}"])
+        head = r.choice(["", "module\npublic section\n"])
+        self.write(path, f"{head}def zan_new{n} : Nat := {n}\n")
+        user = ""
+        if r.random() < 0.7:
+            m = self.pick(r)
+            mods = self.modules()
+            if m != name:
+                self.write(mods[m], add_import(read(mods[m]), f"import {name}\n"))
+                user = f", imported by {m}"
+        return f"new module {name}{user}"
+
+    def module_rename(self, r):
+        m = self.pick(r)
+        mods = self.modules()
+        new = f"{m}R{r.randrange(100)}"
+        path = mods[m].with_name(new.split(".")[-1] + ".lean")
+        os.rename(mods[m], path)
+        fix = r.random() < 0.75
+        if fix:
+            for other in self.modules().values():
+                text = read(other)
+                text2 = IMPORT.sub(lambda i: i.group(0).replace(m, new) if i.group(3) == m else i.group(0), text)
+                if text2 != text:
+                    self.write(other, text2)
+        return f"{m} is now {new}{'' if fix else ', and the imports are not changed'}"
+
+    def module_delete(self, r):
+        m = self.pick(r)
+        mods = self.modules()
+        mods[m].unlink()
+        fix = r.random() < 0.75
+        if fix:
+            for other in self.modules().values():
+                text = read(other)
+                text2 = "".join(
+                    x for x in text.splitlines(True) if not ((i := IMPORT.match(x.rstrip("\r\n"))) and i.group(3) == m)
+                )
+                if text2 != text:
+                    self.write(other, text2)
+        return f"no module {m}{'' if fix else ', and the imports are not changed'}"
+
+    def header(self, r):
+        mods = self.modules()
+        m = self.pick(r)
+        text = read(mods[m])
+        if HEADER.match(text):
+            text = HEADER.sub(r"\1", text)
+            text = IMPORT.sub(lambda i: f"import {i.group(3)}", text)
+            what = "is not a `module` now"
+        else:
+            at = START.match(text).end()
+            text = text[:at] + "module\n" + text[at:]
+            what = "is a `module` now"
+        self.write(mods[m], text)
+        return f"{m} {what}"
+
+    def touch(self, r):
+        files = [self.p / f for f in self.sources()]
+        path = r.choice(files) if self.multi else self.modules()[self.pick(r)]
+        when = r.choice([0, -100, -10**8, 3600])
+        t = time.time() + when
+        os.utime(path, (t, t))
+        return f"touch {path.relative_to(self.p)} ({when} s)"
+
+    # --- configuration
+
+    def option(self, r):
+        path = self.p / "lakefile.toml"
+        what = ""
+        if self.multi and r.random() < 0.25:
+            path = r.choice([self.p / "depc/lakefile.toml", self.p / ".lake/packages/depa/lakefile.toml"])
+            what = f" of {path.parent.name}"
+        if not path.is_file():
+            raise Skip
+        text = read(path)
+        libs = re.findall(r'^\[\[lean_lib\]\]\nname = "(\w+)"', text, re.MULTILINE)
+        n = r.randrange(200, 900)
+        both = [
+            ("moreLeanArgs", f'["-DmaxRecDepth={n + 400}"]'),
+            ("weakLeanArgs", f'["-DmaxHeartbeats={n}000"]'),
+            ("moreLeancArgs", '["-O1"]'),
+            ("moreServerOptions", "{linter.all = false}"),
+            ("leanOptions", "{pp.funBinderTypes = true}"),
+            ("leanOptions", "{weak.linter.nothing = true, maxSynthPendingDepth = 3}"),
+            ("buildType", r.choice(['"debug"', '"minSizeRel"'])),
+            ("platformIndependent", r.choice(["true", "false"])),
+            ("precompileModules", r.choice(["true", "false"])),
+        ]
+        top = [("enableArtifactCache", r.choice(["true", "false"])), ("version", f'"0.{n}.0"'),
+               ("description", f'"text {n}"'), ("allowImportAll", "true"), ("srcDir", '"."'),
+               ("testDriver", '"Extra"')]
+        x = r.random()
+        if x < 0.12:
+            put(path, text + f"\n# a comment {n}\n")
+            return f"comment in the lakefile{what}"
+        if x < 0.5 or not libs:
+            key, value = r.choice(both + top)
+            put(path, set_top(text, key, value))
+            return f"{key} = {value} in the lakefile{what}"
+        lib = r.choice(libs)
+        if self.multi and x < 0.65 and not what:
+            key, value = r.choice([
+                ("globs", '["Extra.*"]' if lib == "Extra" else f'["{lib}"]'),
+                ("globs", '["Multi", "Multi.+"]' if lib == "Multi" else '["Extra.One"]'),
+                ("roots", f'["{lib}"]'), ("defaultFacets", '["static"]'), ("needs", '["Loose"]'),
+                ("defaultFacets", '["leanArts"]'),
+            ])
+        else:
+            key, value = r.choice(both)
+        put(path, set_in(text, lib, key, value))
+        return f"{key} = {value} in the library {lib}{what}"
+
+    def lean_config(self, r):
+        path = self.p / ".lake/packages/depb/lakefile.lean"
+        if not self.multi or not path.is_file():
+            raise Skip
+        text = read(path)
+        if r.random() < 0.4:
+            put(path, text + f"\n-- a comment {r.randrange(10**6)}\n")
+            return "comment in the lakefile.lean of depb"
+        put(path, text.replace("`autoImplicit, false", r.choice(["`autoImplicit, true", "`relaxedAutoImplicit, false"])))
+        return "option in the lakefile.lean of depb"
+
+    def toolchain(self, r):
+        if not self.multi and r.random() < 0.7:
+            raise Skip  # each build of Batteries from nothing takes minutes
+        path = self.p / "lean-toolchain"
+        old = self.w.tag()
+        new = r.choice([t for t in self.w.tags if t != old] * 3 + [old])
+        put(path, f"leanprover/lean4:{new}{r.choice(['', chr(10), chr(10) * 2])}")
+        return f"toolchain {old} to {new}"
+
+    def manifest(self, r):
+        path = self.p / "lake-manifest.json"
+        if not self.multi or not path.is_file():
+            raise Skip
+        data = json.loads(read(path))
+        git = [p for p in data.get("packages", ()) if p.get("type") == "git"]
+        if not git:
+            raise Skip
+        pkg = r.choice(git)
+        x = r.random()
+        if x < 0.7:
+            i = r.randrange(4)
+            pkg["rev"] = self.w.revs[pkg["name"]][i]
+            what = f"rev of {pkg['name']} is t{i}"
+        elif x < 0.8:
+            pkg["inputRev"] = "t1"
+            what = f"inputRev of {pkg['name']} is t1"
+        elif x < 0.9:
+            what = "other spaces"
+        else:
+            path.unlink()
+            return "no manifest"
+        put(path, json.dumps(data, indent=r.choice([1, 2, 4])) + "\n")
+        return f"manifest: {what}"
+
+    def checkout(self, r):
+        name = r.choice(["depa", "depb"])
+        at = self.p / ".lake/packages" / name
+        if not self.multi or not at.is_dir():
+            raise Skip
+        x = r.random()
+        mod = "DepA" if name == "depa" else "DepB"
+        if x < 0.55:
+            i = r.randrange(1, 4)
+            run(["git", "checkout", "-q", "--detach", self.w.revs[name][i]], at, self.w.env(None), check=False)
+            return f"checkout of {name} at t{i}"
+        if x < 0.8:
+            path = r.choice(sorted((at / mod).glob("*.lean")) or [at / f"{mod}.lean"])
+            put(path, ensure_newline(read(path)) + f"theorem zan_d{r.randrange(10**9)} : True := trivial\n")
+            return f"{path.stem} in the checkout of {name} has a change"
+        if x < 0.9:
+            put(at / mod / "Untracked.lean", "def zan_untracked : Nat := 1\n")
+            return f"a new file in the checkout of {name}"
+        shutil.rmtree(at)
+        return f"no checkout of {name}"
+
+    # --- build files
+
+    def build_files(self, pattern):
+        tops = [self.p, self.p / "depc", *sorted((self.p / ".lake/packages").glob("*"))]
+        out = []
+        for top in tops:
+            out += [f for f in (top / ".lake/build").rglob("*") if re.search(pattern, f.name) and f.is_file()]
+        if not self.multi:
+            few = {m for m, up in importers(self.graph()).items() if len(up) <= 12} | {"BatteriesTest"}
+            lib = self.p / ".lake/build/lib/lean"
+            keep = [f for f in out if lib in f.parents and
+                    ".".join([*f.relative_to(lib).parent.parts, f.name.split(".")[0]]) in few]
+            out = keep or out
+        if not out:
+            raise Skip
+        return sorted(out)
+
+    def artifact(self, r):
+        ext = r.choice(["olean", "olean", "olean", "ilean", r"olean\.server", r"olean\.private", "c", "ir", "setup.json"])
+        path = r.choice(self.build_files(rf"\.{ext}$"))
+        kind = r.randrange(5)
+        data = path.read_bytes()
+        if kind <= 1:
+            path.unlink()
+        elif kind == 2:
+            change(path, data[: len(data) // 2])
+        elif kind == 3:
+            change(path, r.choice(self.build_files(rf"\.{ext}$")).read_bytes())
+        else:
+            change(path, data)
+        what = ["deleted", "deleted", "truncated", "replaced by another", "written again"][kind]
+        return f"{path.relative_to(self.p)} {what}"
+
+    def trace(self, r):
+        path = r.choice(self.build_files(r"\.trace$"))
+        data = path.read_bytes()
+        kind = r.randrange(9)
+        if kind == 0:
+            path.unlink()
+            what = "deleted"
+        elif kind == 1:
+            change(path, data[: len(data) // 2])
+            what = "truncated"
+        elif kind == 2:
+            change(path, r.choice([b"", b"\n", b"not json", b"{}", b"[]", b"null", b'"x"', b"1234567890"]))
+            what = "damaged"
+        elif kind == 3:
+            os.utime(path, (10**9, 10**9))
+            what = "older time"
+        elif kind == 4:
+            try:
+                old = json.loads(data)
+                change(path, json.dumps({k: old[k] for k in ("depHash", "log") if k in old}).encode())
+            except (ValueError, TypeError):
+                raise Skip from None
+            what = "with only depHash and log"
+        elif kind == 5:
+            rel = path.relative_to(self.p)
+            old = self.w.base / "project" / rel
+            if not old.is_file():
+                raise Skip
+            path.unlink()
+            shutil.copy2(old, path)
+            what = "from the first build"
+        elif kind == 6:
+            change(path, re.sub(rb'"depHash": *"[0-9a-f]{4}', b'"depHash":"0000', data))
+            what = "with another depHash"
+        elif kind == 7:
+            text = data.decode("utf-8", "replace")
+            change(path, re.sub(r'"schemaVersion": *"[^"]*"', '"schemaVersion":"2025-01-01"', text).encode())
+            what = "with an old schemaVersion"
+        else:
+            other = r.choice(self.build_files(r"\.trace$"))
+            change(path, other.read_bytes())
+            what = f"replaced by {other.name}"
+        return f"{path.relative_to(self.p)} {what}"
+
+    def hash(self, r):
+        path = r.choice(self.build_files(r"\.hash$"))
+        kind = r.randrange(6)
+        data = path.read_bytes()
+        if kind <= 1:
+            path.unlink()
+        elif kind == 2:
+            change(path, data[:7])
+        elif kind == 3:
+            change(path, r.choice([b"", b"not a hash 12345", data.upper(), data + b"\n", b" " + data]))
+        elif kind == 4:
+            change(path, b"0123456789abcdef")
+        else:
+            change(path, r.choice(self.build_files(r"\.hash$")).read_bytes())
+        what = ["deleted", "deleted", "too short", "damaged", "another hash", "replaced by another"][kind]
+        return f"{path.relative_to(self.p)} {what}"
+
+    def files_gone(self, r):
+        """All build files of a module, of a package, or the Lake config."""
+        x = r.random()
+        if x < 0.5:
+            trace = r.choice(self.build_files(r"\.trace$"))
+            for f in sorted(trace.parent.glob(trace.name.removesuffix(".trace") + ".*")):
+                if f.is_file():
+                    f.unlink()
+            return f"no {trace.relative_to(self.p)} and the files next to it"
+        if x < 0.75:
+            shutil.rmtree(self.p / ".lake/config", ignore_errors=True)
+            return "no .lake/config"
+        if not self.multi:
+            raise Skip
+        at = r.choice([self.p, self.p / "depc", *sorted((self.p / ".lake/packages").glob("*"))])
+        shutil.rmtree(at / ".lake/build", ignore_errors=True)
+        return f"no build directory of {at.name}"
+
+    def old_build(self, r):
+        """The build files of the first build, as from a cache of CI."""
+        at = self.p / ".lake/build"
+        shutil.rmtree(at, ignore_errors=True)
+        copy(self.w.base / "project/.lake/build", at)
+        return "the build directory of the first build"
+
+    # --- time
+
+    def undo(self, r):
+        now = self.sources()
+        others = [old for old in self.history if old != now]
+        if not others:
+            raise Skip
+        old = r.choice(others)
+        for f, data in sorted(old.items()):
+            if now.get(f) != data:
+                (self.p / f).parent.mkdir(parents=True, exist_ok=True)
+                (self.p / f).write_bytes(data)
+        for f in sorted(set(now) - set(old)):
+            (self.p / f).unlink()
+        return f"undo to step {self.history.index(old)}"
+
+    def build(self, r):
+        targets = self.targets if r.random() < 0.7 else [self.pick(r)]
+        code, out = self.w.lake(self.cache, "build", *targets)
+        self.builds.append(out)
+        self.w.plan(self.cache, self.targets, index=True)
+        return f"lake build {' '.join(targets)} (status {code})"
+
+    def step(self, seed):
+        """One edit. If it does not fit, another kind takes its place."""
+        r = random.Random(seed)
+        for _ in range(20):
+            kind = r.choices(list(KINDS), list(KINDS.values()))[0]
+            try:
+                said = getattr(self, kind)(r)
+            except Skip:
+                continue
+            state = self.sources()
+            if state not in self.history:
+                self.history.append(state)
+            return kind, said
+        return "none", "no edit fits"
+
+
+def read(path):
+    return path.read_bytes().decode("utf-8", "replace")
+
+
+def ensure_newline(text):
+    return text if text.endswith("\n") else text + "\n"
+
+
+def add_import(text, line):
+    found = list(IMPORT.finditer(text))
+    if found:
+        at = found[-1].end() + (1 if text[found[-1].end():].startswith("\r") else 0) + 1
+        return text[:at] + line + text[at:] if at <= len(text) else text + "\n" + line
+    head = HEADER.match(text)
+    at = head.end() if head else START.match(text).end()
+    return text[:at] + line + text[at:]
+
+
+def importers(graph):
+    """Each module, with all modules that import it, also through others."""
+    up = collections.defaultdict(set)
+    for m, imports in graph.items():
+        for i in imports:
+            up[i].add(m)
+    out = {}
+    for m in graph:
+        seen, todo = set(), [m]
+        while todo:
+            for n in up.get(todo.pop(), ()):
+                if n not in seen:
+                    seen.add(n)
+                    todo.append(n)
+        out[m] = seen
+    return out
+
+
+def set_top(text, key, value):
+    """A key of the package: before the first table of the file."""
+    line = f"{key} = {value}\n"
+    text2, n = re.subn(rf"(?m)\A((?:(?!^\[).*\n)*?){key} = .*\n", lambda m: m.group(1) + line, text, count=1)
+    if n:
+        return text2
+    if key == "leanOptions" and "\n[leanOptions]\n" in text:
+        inner = "\n".join(re.split(r", *", value.strip("{}")))
+        return text.replace("\n[leanOptions]\n", f"\n[leanOptions]\n{inner}\n", 1)
+    return line + text
+
+
+def set_in(text, lib, key, value):
+    """A key of the library: after its name."""
+    head = f'[[lean_lib]]\nname = "{lib}"\n'
+    at = text.index(head) + len(head)
+    end = text.find("\n[", at)
+    end = len(text) if end < 0 else end
+    block = re.sub(rf"(?m)^{key} = .*\n?", "", text[at:end])
+    return text[:at] + f"{key} = {value}\n" + block + text[end:]
+
+
+# ----------------------------------------------------------------- compare
+
+
+def jobs(log):
+    """The verb of each module job in the output of `lake build -v`, as
+    `zan-dev plan-check` reads it."""
+    out = {}
+    for line in log.splitlines():
+        found = JOB.match(line)
+        if not found or found[2] + found[3] == "job computation" or ":" in found[2]:
+            continue
+        out[found[2]] = found[1]
+    return out
+
+
+def others(log):
+    """The jobs that built or restored a file that is not of a module job,
+    such as `tool:exe`, a shared library or an object file."""
+    return sorted(
+        f"{found[1]} {found[2]}{re.sub(r' [(][0-9.]+m?s[)]', '', found[3])}".rstrip()
+        for found in map(JOB.match, log.splitlines())
+        if found and ":" in found[2] and ran(found[1]) in ("builds", "restores")
+    )
+
+
+LISTS = ("builds", "restores", "may_build", "mismatch", "unknown", "up_to_date")
+
+
+def lists(plan):
+    """Each module of the plan: its list and its entry."""
+    out = {}
+    for name in LISTS:
+        for e in plan[name]:
+            if isinstance(e, str):
+                out[e] = (name, {})
+            else:
+                out[e["module"]] = (name, e)
+    return out
+
+
+def ran(verb):
+    """What Lake did with a module, from the verb of its job line."""
+    if verb in BUILT:
+        return "builds"
+    if verb in FRESH:
+        return "fresh"
+    if verb in RESTORED:
+        return "restores"
+    return "not reached" if verb is None or verb in STOPPED else verb.lower()
+
+
+def moved(plan):
+    """The packages whose files Lake changes before it builds."""
+    return {
+        e.get("package")
+        for e in plan["unknown"]
+        if e.get("kind") == "checkout" and "is in no package now" not in e["reason"]
+    }
+
+
+def compare(plan, code, log, graph, no_build):
+    """The faults, the count of each pair of verdicts, and the modules that
+    are up to date for zan and that a failed build did not reach."""
+    says, did = lists(plan), jobs(log)
+    faults, pairs, unreached = [], collections.Counter(), []
+    away = moved(plan)
+    # A module that did not run: Lake runs a job only after its imports.
+    stopped = {m for m in says if m not in did or did[m] in ("Building", *STOPPED)}
+    for m in sorted(set(says) | set(did)):
+        name, entry = says.get(m, ("no list", {}))
+        # The new files of a package can have a module that zan cannot see.
+        if name == "no list" and m.split(".")[0].lower() in away:
+            name = "new files"
+        verb = did.get(m)
+        lake = ran(verb)
+        pairs[f"{name} / {lake}"] += 1
+        why = entry.get("reason", "")
+        fault = None
+        if name in ("up_to_date", "restores") and lake == "builds":
+            fault = "MISSED"
+        elif name == "no list":
+            fault = "OTHER"
+        elif name == "builds" and lake in ("fresh", "restores"):
+            fault = "EXTRA"
+        elif name == "builds" and lake == "not reached":
+            # Right only if Lake stopped before it at an import.
+            if code == 0 or (m in graph and did and not reach(m, graph) & stopped - {m}):
+                fault = "OTHER"
+        elif name == "restores":
+            if lake not in ("restores", "fresh") or (entry.get("job") and verb != entry["job"]):
+                fault = "OTHER"
+        elif name == "up_to_date" and lake != "fresh" and (did or code == 0):
+            # In a build that fails, Lake can stop each importer before it
+            # asks for this module, such as in a cycle through `needs`.
+            users = {u for u in says if m in graph.get(u, ())}
+            if code == 0 or not users or users - stopped:
+                fault = "OTHER"
+            else:
+                unreached.append(m)
+        if fault:
+            faults.append((fault, m, f"zan: {name}{f' ({why})' if why else ''}, Lake: {verb or 'no job line'}"))
+    if no_build:
+        stale = [m for m, (n, _) in says.items() if n in ("builds", "may_build")]
+        sure = plan["exact"]
+        if code == 0 and any(says[m][0] == "builds" for m in stale):
+            faults.append(("EXTRA", "-", "zan: a module builds, Lake: --no-build is all right"))
+        if code != 0 and sure and not stale and NO_BUILD in log:
+            faults.append(("MISSED", "-", "zan: exact and nothing builds, Lake: --no-build says out-of-date"))
+    return faults, pairs, unreached
+
+
+def no_reason(plan, log, graph):
+    """The modules that "may build" for zan, although Lake built no import
+    of them. "May build" is right only if an import is not up to date."""
+    did = jobs(log)
+    idle = {m for m, verb in did.items() if ran(verb) == "fresh"}
+    out = []
+    for e in plan["may_build"]:
+        imports = reach(e["module"], graph) - {e["module"]}
+        if imports and imports <= idle:
+            out.append(e["module"])
+    return out
+
+
+def project(plan, code, log):
+    """The one decision for the project, of zan and of Lake.
+
+    zan: "work" if a module surely builds or comes back from a cache,
+    "nothing" if everything is up to date, or else why zan cannot tell.
+    Lake, from `lake build --no-build`: "nothing", "work", "other work" if
+    only a target that is not a module is out of date, such as a link, or
+    "fails"."""
+    verbs = {ran(v) for v in jobs(log).values()}
+    if code == 0:
+        lake = "work" if "restores" in verbs else "nothing"
+    elif NO_BUILD in log:
+        lake = "work" if verbs & {"builds", "restores"} else "other work"
+    else:
+        lake = "fails"
+    if plan is None:
+        return "no plan", lake
+    if plan["builds"] or plan["restores"]:
+        return "work", lake
+    kinds = sorted({e.get("kind") or "other" for e in plan["unknown"]})
+    if kinds or plan["mismatch"]:
+        return f"cannot tell: {', '.join(kinds) or 'mismatch'}", lake
+    if plan["may_build"]:
+        return "cannot tell: only may build", lake
+    if plan["not_planned"]:
+        what = sorted({re.sub(r"^.*(the link of the executable) .*$", r"\1", p) for p in plan["not_planned"]})
+        return f"cannot tell: every module is up to date, but zan does not plan {', '.join(what)}", lake
+    return "nothing", lake
+
+
+def reach(m, graph):
+    seen, todo = set(), [m]
+    while todo:
+        for n in graph.get(todo.pop(), ()):
+            if n not in seen:
+                seen.add(n)
+                todo.append(n)
+    return seen
+
+
+def cannot(plan, log):
+    """Why zan cannot tell, with the number of modules."""
+    out = collections.Counter()
+    if plan is None:
+        text = re.sub(r"\s+", " ", log)
+        found = re.search(r'"message":"((?:[^"\\]|\\.)*)"', text)
+        out[f"no plan: {(found.group(1) if found else text)[:160]}"] = 1
+        return out
+    for e in plan["unknown"]:
+        out[f"unknown: {e.get('kind') or 'other'}"] += 1
+    if plan["may_build"]:
+        out["may build: an import builds first"] += len(plan["may_build"])
+    if plan["mismatch"]:
+        out["mismatch"] += len(plan["mismatch"])
+    for part in plan["not_planned"]:
+        out[f"not planned: {part.split(':', 1)[-1].strip()[:80]}"] += 1
+    return out
+
+
+def fingerprint(project):
+    out = {}
+    for top, dirs, files in os.walk(project):
+        dirs[:] = [d for d in dirs if d not in (".git", "zan")]
+        for f in files:
+            st = os.lstat(os.path.join(top, f))
+            out[os.path.join(top, f)] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+# ------------------------------------------------------------------ scripts
+
+
+def script(world, seed, only=None, logs=None):
+    """Run script SEED. `only` has the numbers of the edits to run."""
+    r = random.Random(f"{world.args.corpus}/{seed}")
+    count = r.choice([1, 2, 2, 3, 3, 4, 4, 5, 6])
+    cache = r.choices([None, "true", "false"], [75, 20, 5])[0]
+    if world.args.corpus == "multi":
+        every = ["Multi", "Extra", "Loose", "tool"]
+        choices = [every] * 8 + [[], [], ["Multi.Top"], ["Extra", "tool"], ["Extra.Two"], ["Multi", "depa/DepA"]]
+    else:
+        choices = [["Batteries", "BatteriesTest"]] * 7 + [["Batteries"], ["Batteries.Data.List.Lemmas"], []]
+    targets = r.choice(choices)
+    start = time.time()
+    world.reset()
+    editor = Editor(world, targets, cache)
+    edits = []
+    for i in range(count):
+        if only is None or i in only:
+            edits.append((i, *editor.step(f"{world.args.corpus}/{seed}/{i}")))
+    result = {"corpus": world.args.corpus, "seed": seed, "targets": targets, "cache": cache,
+              "toolchain": world.tag(), "edits": edits, "faults": [], "pairs": {}, "cannot": {},
+              "unreached": {}, "project": {}, "others": {}}
+    pairs = collections.Counter()
+    unsure = collections.Counter()
+    out = {}
+
+    def check(name, plan, code, log, no_build, graph):
+        result["others"][name] = others(log)
+        if plan is not None:
+            faults, some, unreached = compare(plan, code, log, graph, no_build)
+            result["faults"] += [(name, *f) for f in faults]
+            if unreached:
+                result["unreached"][name] = unreached
+            pairs.update({f"{name}: {k}": v for k, v in some.items()})
+            if name == "build":
+                result["faults"] += [
+                    (name, "OTHER", m, "zan: may_build, Lake: built no import of it")
+                    for m in no_reason(plan, log, graph)
+                ]
+        else:
+            pairs.update(f"{name}: no plan / {ran(verb)}" for verb in jobs(log).values())
+        if no_build:
+            result["project"][name] = says = project(plan, code, log)
+            if says[0] == "nothing" and says[1] != "nothing" or says == ("work", "nothing"):
+                kind = "MISSED" if says[0] == "nothing" else "EXTRA"
+                result["faults"].append((name, kind, "-", f"the project: zan: {says[0]}, Lake: {says[1]}"))
+
+    def index(name, plan, text):
+        """The plan with the trace index must be the same."""
+        other, out[f"{name}-index"] = world.plan(cache, targets, index=True)
+        same = other == plan if plan is not None else other is None and cannot(None, text) == cannot(None, out[f"{name}-index"])
+        if not same:
+            what = "one of the two has no plan"
+            if plan is not None and other is not None:
+                a, b = lists(plan), lists(other)
+                diff = sorted(m for m in set(a) | set(b) if a.get(m) != b.get(m))
+                what = "; ".join(f"{m}: {a.get(m)}, with the index {b.get(m)}" for m in diff[:3]) or "another field"
+            result["faults"].append((name, "INDEX", "-", what))
+
+    graph = editor.graph()
+    before = fingerprint(world.project)
+    plan, out["plan"] = world.plan(cache, targets)
+    if fingerprint(world.project) != before:
+        result["faults"].append(("plan", "OTHER", "-", "zan plan changed files of the project"))
+    index("plan", plan, out["plan"])
+    unsure.update(cannot(plan, out["plan"]))
+    saved = world.top / "saved"
+    shutil.rmtree(saved, ignore_errors=True)
+    copy(world.live, saved)
+    code, out["no-build"] = world.lake(cache, "build", "--no-build", "-v", *targets)
+    check("no-build", plan, code, out["no-build"], True, graph)
+    shutil.rmtree(world.live)
+    os.rename(saved, world.live)
+    code, out["build"] = world.lake(cache, "build", "-v", *targets)
+    result["status"] = code
+    check("build", plan, code, out["build"], False, graph)
+    if plan is None and code == 0:
+        result["no_plan_but_builds"] = True
+    # The state after the build.
+    plan2, out["plan-after"] = world.plan(cache, targets)
+    index("plan-after", plan2, out["plan-after"])
+    code2, out["no-build-after"] = world.lake(cache, "build", "--no-build", "-v", *targets)
+    check("after", plan2, code2, out["no-build-after"], True, editor.graph())
+    if plan2 is None and code2 == 0:
+        result["no_plan_after"] = cannot(plan2, out["plan-after"]).most_common(1)[0][0]
+    result["pairs"], result["cannot"] = dict(pairs), dict(unsure)
+    result["modules"] = len(lists(plan)) if plan else 0
+    result["seconds"] = round(time.time() - start, 1)
+    if logs is not None:
+        for i, text in enumerate(editor.builds):
+            out[f"middle-{i}"] = text
+        for name, text in out.items():
+            put(logs / f"{name}.log", text)
+        put(logs / "result.json", json.dumps(result, indent=1))
+        put(logs / "sources.txt", "".join(
+            f"==== {f}\n{d.decode('utf-8', 'replace')}\n" for f, d in editor.sources().items()
+        ) if world.args.corpus == "multi" else "")
+    return result
+
+
+def signature(result):
+    return {(f[0], f[1]) for f in result["faults"]}
+
+
+def shrink(world, seed, result, tries):
+    """The smallest set of the edits that still gives a fault of this kind."""
+    want = signature(result)
+    keep = [e[0] for e in result["edits"]]
+    best = result
+    changed = True
+    while changed and len(keep) > 1:
+        changed = False
+        for i in list(keep):
+            if tries == 0:
+                return keep, best
+            tries -= 1
+            less = [k for k in keep if k != i]
+            now = script(world, seed, less)
+            if signature(now) & want:
+                keep, best, changed = less, now, True
+                break
+    return keep, best
+
+
+def show(result):
+    for i, kind, said in result["edits"]:
+        print(f"    edit {i} {kind}: {said}")
+    for f in result["faults"][:12]:
+        print(f"    {f[1]} [{f[0]}] {f[2]}: {f[3]}")
+    if len(result["faults"]) > 12:
+        print(f"    and {len(result['faults']) - 12} more")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("corpus", choices=("multi", "batteries"))
+    parser.add_argument("--first", type=int, required=True)
+    parser.add_argument("--count", type=int, required=True)
+    for name in ("--zan", "--work", "--out", "--lean", "--second"):
+        parser.add_argument(name, required=True)
+    parser.add_argument("--batteries", default="v4.37.0")
+    parser.add_argument("--edits")
+    args = parser.parse_args()
+    out = pathlib.Path(args.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    world = World(args)
+    world.make()
+    results = []
+    with open(out / "scripts.jsonl", "w", encoding="utf-8") as lines:
+        for seed in range(args.first, args.first + args.count):
+            only = [int(i) for i in args.edits.split(",")] if args.edits else None
+            logs = out / "logs" / str(seed)
+            result = script(world, seed, only, logs)
+            kinds = " ".join(e[1] for e in result["edits"])
+            print(f"{args.corpus} {seed}: {len(result['faults'])} faults, status {result['status']}, "
+                  f"{result['modules']} modules, {result['seconds']} s: {kinds}", flush=True)
+            if result["faults"] and only is None:
+                keep, best = shrink(world, seed, result, 12 if args.corpus == "multi" else 5)
+                result["short"] = {"edits": keep, "said": best["edits"], "faults": best["faults"][:20]}
+                show(best)
+                print(f"    again: --first {seed} --count 1 --edits {','.join(map(str, keep))}", flush=True)
+            elif result["faults"]:
+                show(result)
+            elif only is None and seed % 10:
+                shutil.rmtree(logs)
+            results.append(result)
+            lines.write(json.dumps(result) + "\n")
+            lines.flush()
+    bad = [r for r in results if r["faults"]]
+    print(f"{len(results)} scripts, {len(bad)} with a difference")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
