@@ -968,6 +968,7 @@ def compare(plan, code, log, graph, no_build):
         lake = ran(verb)
         pairs[f"{name} / {lake}"] += 1
         why = entry.get("reason", "")
+        users = {u for u in says if m in graph.get(u, ())}
         fault = None
         if name in ("up_to_date", "restores") and lake == "builds":
             fault = "MISSED"
@@ -976,16 +977,17 @@ def compare(plan, code, log, graph, no_build):
         elif name == "builds" and lake in ("fresh", "restores"):
             fault = "EXTRA"
         elif name == "builds" and lake == "not reached":
-            # Right only if Lake stopped before it at an import.
-            if code == 0 or (m in graph and did and not reach(m, graph) & stopped - {m}):
+            # Right only if Lake stopped before it at an import, or, as in a
+            # cycle through `needs`, stopped each importer before it asked
+            # for the module.
+            at_import = m not in graph or not did or reach(m, graph) & stopped - {m}
+            if code == 0 or not (at_import or (verb is None and users and users <= stopped)):
                 fault = "OTHER"
         elif name == "restores":
             if lake not in ("restores", "fresh") or (entry.get("job") and verb != entry["job"]):
                 fault = "OTHER"
         elif name == "up_to_date" and lake != "fresh" and (did or code == 0):
-            # In a build that fails, Lake can stop each importer before it
-            # asks for this module, such as in a cycle through `needs`.
-            users = {u for u in says if m in graph.get(u, ())}
+            # In a build that fails, Lake can stop each importer first.
             if code == 0 or not users or users - stopped:
                 fault = "OTHER"
             else:
