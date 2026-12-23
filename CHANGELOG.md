@@ -18,6 +18,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - `zan update` asks the remotes for refs while the resolver runs, and takes the URL of a Reservoir package from the old manifest. So the refs of Mathlib come while zan asks Reservoir.
+- zan asks a remote for its refs in one request in place of two, and keeps only `HEAD`, the branches and the tags. The request for `HEAD` got all refs of the remote anyway.
 
 ## 0.0.9 - 2026-12-23
 

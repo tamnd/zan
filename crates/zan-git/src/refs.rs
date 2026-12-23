@@ -28,7 +28,6 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::Error;
@@ -100,42 +99,22 @@ pub(crate) fn list(
     Ok(RemoteRefs::parse(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// `HEAD`, the branches and the tags of `from`.
+/// `HEAD`, the branches and the tags of `from`, in one request for all
+/// refs. zan keeps only these refs, so it saves no pull requests.
 ///
-/// zan asks for `HEAD` and for the branches and tags in two requests at
-/// the same time. With `--heads` and `--tags`, the server sends only those
-/// refs: for Mathlib, 35 KB in place of 3 MB with the pull requests. The
-/// request for `HEAD` is not filtered on the server, because `ls-remote`
-/// matches a name against the end of each ref name. So that request still
-/// gets all refs, and zan keeps only `HEAD`. For `ssh`, one
-/// request gets all refs, because each connection can ask the user for a
-/// touch of a security key.
+/// A request for `HEAD` alone gets all refs too, because `ls-remote`
+/// matches a name against the end of each ref name, and the server cannot
+/// filter it. So two requests, one for `HEAD` and one with `--heads` and
+/// `--tags`, get the same bytes and take the same time as this one.
 pub(crate) fn branches_and_tags(
     git: &Git,
     git_dir: &Path,
     from: &RemoteUrl,
 ) -> Result<RemoteRefs, Error> {
-    if git.asked(from).scheme() == Scheme::Ssh {
-        let mut out = list(git, git_dir, from, &["origin"])?;
-        out.refs.retain(|r| {
-            r.name == "HEAD"
-                || r.name.starts_with("refs/heads/")
-                || r.name.starts_with("refs/tags/")
-        });
-        return Ok(out);
-    }
-    let (head, refs) = thread::scope(|scope| {
-        let head = scope.spawn(|| list(git, git_dir, from, &["origin", "HEAD"]));
-        let refs = list(git, git_dir, from, &["--heads", "--tags", "origin"]);
-        let head = head
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (head, refs)
+    let mut out = list(git, git_dir, from, &["origin"])?;
+    out.refs.retain(|r| {
+        r.name == "HEAD" || r.name.starts_with("refs/heads/") || r.name.starts_with("refs/tags/")
     });
-    let mut out = head?;
-    // `origin HEAD` also gives a ref such as `refs/remotes/origin/HEAD`.
-    out.refs.retain(|r| r.name == "HEAD");
-    out.refs.extend(refs?.refs);
     Ok(out)
 }
 

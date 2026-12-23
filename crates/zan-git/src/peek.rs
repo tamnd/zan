@@ -83,7 +83,7 @@ impl GitStore {
 
 impl Peek<'_> {
     /// The branches and tags of the remote, and the branch that `HEAD`
-    /// points to. It asks for no other refs, as [`Repo::ls_remote`] does.
+    /// points to. It keeps no other refs, as [`Repo::ls_remote`] does.
     ///
     /// zan saves the answer. In offline mode, this gives the last answer,
     /// with its time in [`RemoteRefs::saved`].
