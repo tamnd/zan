@@ -121,6 +121,7 @@ fn two_hundred_runs_with_faults_get_every_file() {
         leantar: Leantar::at(leantar),
         settings,
         hash_dir: None,
+        shared: None,
     };
     let project = Project::open(&root).unwrap();
     let options = Options {

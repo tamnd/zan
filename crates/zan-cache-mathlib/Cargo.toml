@@ -12,6 +12,7 @@ readme = "../INTERNAL.md"
 exclude = ["tests/**"]
 
 [dependencies]
+blake3.workspace = true
 serde_json.workspace = true
 zan-errors.workspace = true
 zan-fs.workspace = true
@@ -19,6 +20,7 @@ zan-hash.workspace = true
 zan-http.workspace = true
 zan-imports.workspace = true
 zan-manifest.workspace = true
+zan-store.workspace = true
 zan-trace.workspace = true
 
 [dev-dependencies]

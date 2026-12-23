@@ -544,6 +544,7 @@ const CASES: &[Case] = &[
     case("cache dir", "empty", &["cache", "dir"], Works),
     case("cache size", "empty", &["cache", "size"], Works),
     case("cache prune", "empty", &["cache", "prune"], Works),
+    case("cache verify", "empty", &["cache", "verify"], Works),
     case("update", "empty", &["update"], Works),
     case("update", "empty", &["update", LAKE], Works),
     case("update", "https", &["update"], NO_REFS),

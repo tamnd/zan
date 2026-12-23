@@ -94,9 +94,56 @@ fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> 
             crate::lake::Ran::Lake(status) => restart(status, &name, args, global),
         };
     }
+    if let Some(dir) = rehash_dir(args) {
+        unshare_hashes(&first.cwd.join(dir));
+    }
     first.command.args(args.iter().skip(1));
     let status = wait(first.command)?;
     restart(status, &name, args, global)
+}
+
+/// The project directory of a Lake command with `--rehash` or `-H`, which
+/// makes Lake write the `.hash` files in place. `None` without the option.
+/// `args[0]` is the program.
+fn rehash_dir(args: &[OsString]) -> Option<PathBuf> {
+    let mut dir = PathBuf::from(".");
+    let mut rehash = false;
+    let mut words = args.iter().skip(1);
+    while let Some(word) = words.next() {
+        let Some(text) = word.to_str() else {
+            continue;
+        };
+        match text {
+            "--" => break,
+            "--rehash" => rehash = true,
+            "--dir" | "-d" => dir = PathBuf::from(words.next()?),
+            _ if text.starts_with("--dir=") => dir = PathBuf::from(&text["--dir=".len()..]),
+            // A group of short options, such as `-KH`.
+            _ if text.len() > 1
+                && text.starts_with('-')
+                && text[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                && text.contains('H') =>
+            {
+                rehash = true;
+            }
+            _ => {}
+        }
+    }
+    rehash.then_some(dir)
+}
+
+/// In a project that links a Mathlib build tree, replace each linked
+/// `.hash` file by a copy, so that Lake cannot change the tree. A failure
+/// is a warning, and Lake runs.
+fn unshare_hashes(root: &Path) {
+    if let Err(e) = zan_cache_mathlib::tree::unshare_hashes(root) {
+        let label = painter().paint(Style::Warning, "warning");
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{label}: zan could not copy the shared `.hash` files in {}: {e}",
+            root.display()
+        );
+    }
 }
 
 /// The end of a run of Lake with the toolchain `name`: if Lake stopped with
@@ -711,6 +758,31 @@ pub(crate) fn exit(status: ExitStatus) -> ExitCode {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rehash_finds_the_project() {
+        let args = |words: &[&str]| -> Vec<OsString> {
+            std::iter::once("lake")
+                .chain(words.iter().copied())
+                .map(OsString::from)
+                .collect()
+        };
+        assert_eq!(rehash_dir(&args(&["build"])), None);
+        assert_eq!(
+            rehash_dir(&args(&["build", "--rehash"])),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(
+            rehash_dir(&args(&["-d", "proj", "build", "-KH"])),
+            Some(PathBuf::from("proj"))
+        );
+        assert_eq!(
+            rehash_dir(&args(&["--dir=p", "build", "-H"])),
+            Some(PathBuf::from("p"))
+        );
+        assert_eq!(rehash_dir(&args(&["env", "--", "x", "-H"])), None);
+        assert_eq!(rehash_dir(&args(&["build", "-Hx1"])), None);
+    }
 
     #[test]
     fn a_path_names_the_directory() {

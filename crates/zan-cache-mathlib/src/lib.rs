@@ -23,6 +23,10 @@
 //! this record, which takes a few stats per module instead of reading
 //! each file.
 //!
+//! With [`Context::shared`], zan unpacks the files one time into a build
+//! tree in the store and hard links the build files into the project (see
+//! [`tree`]).
+//!
 //! The steps are public, so that other tools can use them:
 //! [`hash::hash_modules`] gives the hashes, [`location::Settings`] gives
 //! the URLs, and [`get`] does all of it.
@@ -42,6 +46,7 @@ pub mod location;
 pub mod needed;
 pub mod project;
 pub mod roots;
+pub mod tree;
 pub mod verify;
 
 use std::collections::BTreeSet;
@@ -58,6 +63,7 @@ use zan_imports::{Name, Part};
 pub use download::MAX_FILE_SIZE;
 pub use error::{Error, Mismatch};
 pub use project::Project;
+pub use tree::Shared;
 pub use unpack::{MAGICS, is_ltar, ltar_dep_hash, trace_dep_hash};
 
 use crate::download::{Downloader, Fetched};
@@ -112,6 +118,9 @@ pub struct Context<'a> {
     /// The directory of the saved module hashes. Without it, zan computes
     /// the hashes each time.
     pub hash_dir: Option<PathBuf>,
+    /// Link the build files from a tree in the store. `None` unpacks into
+    /// the project.
+    pub shared: Option<Shared<'a>>,
 }
 
 /// The `leantar` program. Its path can come late: zan can install the
@@ -234,6 +243,15 @@ pub enum Event {
         /// The files in the batch.
         files: usize,
     },
+    /// A detail for the user, for example why zan does not link a build
+    /// tree. Show it only when the user asks for details.
+    Note(String),
+    /// Another process builds the tree that this `get` links, and zan waits
+    /// for it.
+    WaitingForTree {
+        /// The process that holds the lock, if zan knows it.
+        pid: Option<u32>,
+    },
 }
 
 /// What `get` did.
@@ -251,7 +269,8 @@ pub struct Summary {
     pub missing: usize,
     /// The files that zan unpacked.
     pub unpacked: usize,
-    /// The files that were unpacked already.
+    /// The files that were unpacked already. With a build tree, the
+    /// modules whose links were in place already.
     pub up_to_date: usize,
     /// For a get of the modules that the project needs: the modules that a
     /// get of all would have. `None` for other gets, and when the project
@@ -261,6 +280,8 @@ pub struct Summary {
     /// hashes of its modules (see [`closure_digest`]). A cache of the
     /// build of the project can name the closure with it.
     pub closure: Option<u64>,
+    /// The modules that zan linked from a build tree.
+    pub linked: usize,
 }
 
 /// The FNV-1a hash of the sorted `hashes`, as little-endian bytes. The same
@@ -396,44 +417,44 @@ pub fn get(
         return Err(Error::NoLeantar(leantar.to_owned()));
     }
 
-    let journal = if options.unpack {
-        Some(Journal::open(project.root())?)
-    } else {
-        None
+    let mut summary = Summary {
+        modules: hashes.modules.len(),
+        cached: cached.len(),
+        all,
+        closure: options
+            .needed
+            .then(|| closure_digest(hashes.modules.iter().map(|module| module.hash))),
+        ..Summary::default()
     };
-    let job = Job {
+    let work = Work {
         project,
         options,
         cx,
         report,
-        counts: Counts::default(),
-        locations: OnceLock::new(),
-        journal,
-        retry: Mutex::new(Vec::new()),
+        threads,
     };
-    let unpacked = job.run(&cached, &to_download, threads);
-
-    let mut counts = job.counts;
-    counts.error(unpacked)?;
+    let modules = (cached.as_slice(), to_download.as_slice());
+    let mut linked = false;
+    if let Some(shared) = &cx.shared {
+        match tree::plan(project, options, shared, &hashes) {
+            Ok(plan) => linked = work.share(shared, &plan, modules, &mut summary)?,
+            Err(why) => report(Event::Note(why)),
+        }
+    }
+    if !linked {
+        work.unpack(&hashes, modules, &mut summary)?;
+        // The files that zan unpacked replace the links, so the project no
+        // longer uses the tree, and gc can remove it.
+        if summary.unpacked > 0 {
+            tree::forget(project.root())?;
+        }
+    }
     let names = hashes.modules.iter().map(|module| ltar_name(module.hash));
     archives::save(
         project.root(),
         names,
         !options.items.is_empty() || options.needed,
     );
-    let summary = Summary {
-        modules: hashes.modules.len(),
-        cached: cached.len(),
-        downloaded: counts.downloaded.into_inner(),
-        bytes: counts.bytes.into_inner(),
-        missing: counts.missing.into_inner(),
-        unpacked: counts.unpacked.into_inner(),
-        up_to_date: counts.up_to_date.into_inner(),
-        all,
-        closure: options
-            .needed
-            .then(|| closure_digest(hashes.modules.iter().map(|module| module.hash))),
-    };
     let complete =
         summary.missing == 0 && hashes.missing_sources.is_empty() && hashes.uncovered.is_empty();
     // The key has the path of `leantar`. Without a toolchain, nothing was
@@ -785,6 +806,166 @@ impl Counts {
         }
         unpacked
     }
+
+    /// Add the counts to `summary`.
+    fn add_to(self, summary: &mut Summary) {
+        summary.downloaded += self.downloaded.into_inner();
+        summary.bytes += self.bytes.into_inner();
+        summary.missing += self.missing.into_inner();
+        summary.unpacked += self.unpacked.into_inner();
+        summary.up_to_date += self.up_to_date.into_inner();
+    }
+}
+
+/// What the steps of a `get` with a build tree share.
+#[derive(Clone, Copy)]
+struct Work<'a> {
+    project: &'a Project,
+    options: &'a Options,
+    cx: &'a Context<'a>,
+    report: &'a (dyn Fn(Event) + Sync),
+    threads: usize,
+}
+
+impl Work<'_> {
+    /// Unpack the files into the project, with no build tree.
+    fn unpack(
+        self,
+        hashes: &Hashes,
+        modules: (&[&Module], &[&Module]),
+        summary: &mut Summary,
+    ) -> Result<(), Error> {
+        // A tree that zan could not finish leaves its downloads in the
+        // cache, so look again.
+        let again: (Vec<&Module>, Vec<&Module>);
+        let (cached, to_download) = if summary.downloaded > 0 {
+            again = hashes
+                .modules
+                .iter()
+                .partition(|module| self.cx.cache_dir.join(ltar_name(module.hash)).is_file());
+            (again.0.as_slice(), again.1.as_slice())
+        } else {
+            modules
+        };
+        let journal = if self.options.unpack {
+            Some(Journal::open(self.project.root())?)
+        } else {
+            None
+        };
+        let job = Job::new(
+            self.project,
+            self.options,
+            self.cx,
+            self.report,
+            self.project.root(),
+            journal,
+        );
+        let unpacked = job.run(cached, to_download, self.threads);
+        let mut counts = job.counts;
+        counts.error(unpacked)?;
+        counts.add_to(summary);
+        Ok(())
+    }
+
+    /// Link the build files from the tree of `plan`, and build the tree
+    /// first if it is not complete. Give `false` if zan could not build a
+    /// complete tree, or if the store failed; then the project must unpack
+    /// the files itself. A failure in the project stays an error.
+    fn share(
+        self,
+        shared: &Shared<'_>,
+        plan: &tree::Plan,
+        modules: (&[&Module], &[&Module]),
+        summary: &mut Summary,
+    ) -> Result<bool, Error> {
+        match self.share_or_fail(shared, plan, modules, summary) {
+            Err(e) if store_fault(&e, shared.store.root()) => {
+                (self.report)(Event::Note(format!(
+                    "The store failed, so zan unpacks into the project: {e}"
+                )));
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
+    /// [`Work::share`] without the fallback for a store that failed.
+    fn share_or_fail(
+        self,
+        shared: &Shared<'_>,
+        plan: &tree::Plan,
+        modules: (&[&Module], &[&Module]),
+        summary: &mut Summary,
+    ) -> Result<bool, Error> {
+        let mut lock = tree::lock(plan, false, self.report)?;
+        if !plan.complete() {
+            drop(lock);
+            lock = tree::lock(plan, true, self.report)?;
+            if !plan.complete() && !self.build(shared, plan, &lock, modules, summary)? {
+                return Ok(false);
+            }
+        }
+        let linked = tree::link(self.project, plan, shared.private_hashes, self.threads)?;
+        drop(lock);
+        summary.linked = linked.linked;
+        summary.up_to_date = linked.up_to_date;
+        Ok(true)
+    }
+
+    /// Unpack each file into a new tree, check it and publish it. `lock` is
+    /// the exclusive lock of the tree.
+    fn build(
+        self,
+        shared: &Shared<'_>,
+        plan: &tree::Plan,
+        lock: &zan_fs::LockFile,
+        (cached, to_download): (&[&Module], &[&Module]),
+        summary: &mut Summary,
+    ) -> Result<bool, Error> {
+        let build = plan.dir.build(shared.store, lock).map_err(Error::Store)?;
+        let job = Job::new(
+            self.project,
+            self.options,
+            self.cx,
+            self.report,
+            build.path(),
+            None,
+        );
+        let ran = job.run(cached, to_download, self.threads);
+        let mut counts = job.counts;
+        counts.error(ran)?;
+        let missing = *counts.missing.get_mut();
+        summary.downloaded += *counts.downloaded.get_mut();
+        summary.bytes += *counts.bytes.get_mut();
+        if missing > 0 {
+            (self.report)(Event::Note(format!(
+                "No location has {missing} of the files, so zan unpacks into the project and builds no tree."
+            )));
+            return Ok(false);
+        }
+        if let Some(module) = plan.first_missing(build.path()) {
+            (self.report)(Event::Note(format!(
+                "The tree has no trace for `{module}` after the unpack, so zan unpacks into the project."
+            )));
+            return Ok(false);
+        }
+        summary.unpacked += *counts.unpacked.get_mut();
+        tree::drop_short_hashes(build.path())?;
+        build.seal().map_err(Error::Store)?;
+        build.publish(plan.marker()).map_err(Error::Store)?;
+        Ok(true)
+    }
+}
+
+/// The error comes from the store, not from the project or the network:
+/// the store itself, `leantar` while it writes into a new tree, or a file
+/// in the store. zan can then unpack into the project.
+fn store_fault(error: &Error, store: &Path) -> bool {
+    match error {
+        Error::Store(_) | Error::Leantar { .. } => true,
+        Error::Io { path, .. } => path.starts_with(store),
+        _ => false,
+    }
 }
 
 /// One call of [`get`]. Its threads share it.
@@ -793,6 +974,9 @@ struct Job<'a> {
     options: &'a Options,
     cx: &'a Context<'a>,
     report: &'a (dyn Fn(Event) + Sync),
+    /// The directory that `leantar` unpacks into: the project, or a new
+    /// build tree with the layout of the project.
+    root: &'a Path,
     counts: Counts,
     /// The root URLs, which zan finds when it first needs them.
     locations: OnceLock<Vec<Location>>,
@@ -803,7 +987,29 @@ struct Job<'a> {
     retry: Mutex<Vec<Item>>,
 }
 
-impl Job<'_> {
+impl<'a> Job<'a> {
+    /// A job with no counts yet.
+    fn new(
+        project: &'a Project,
+        options: &'a Options,
+        cx: &'a Context<'a>,
+        report: &'a (dyn Fn(Event) + Sync),
+        root: &'a Path,
+        journal: Option<Journal>,
+    ) -> Self {
+        Job {
+            project,
+            options,
+            cx,
+            report,
+            root,
+            counts: Counts::default(),
+            locations: OnceLock::new(),
+            journal,
+            retry: Mutex::new(Vec::new()),
+        }
+    }
+
     /// Unpack the cached files, and download and unpack the others. Some
     /// threads run `leantar` while the other threads download.
     fn run(
@@ -838,7 +1044,7 @@ impl Job<'_> {
                     }
                     let unpacker = Unpacker {
                         leantar: program.to_owned(),
-                        root: self.project.root().to_path_buf(),
+                        root: self.root.to_path_buf(),
                         mathlib_dir: self.project.mathlib_dir().to_path_buf(),
                         force: self.options.force_unpack,
                         processes: leantar_processes(threads, available_memory()),
@@ -975,7 +1181,7 @@ impl Job<'_> {
             .transpose()?;
         let ran = unpacker.run(batch);
         // Also after a failure: `leantar` can have unpacked some files.
-        let failed = unchecked::check(self.project.root(), batch, unpacker.threads)?;
+        let failed = unchecked::check(self.root, batch, unpacker.threads)?;
         if let (Some(journal), Some(list)) = (&self.journal, list) {
             journal.done(list);
         }
@@ -1025,7 +1231,7 @@ impl Job<'_> {
     /// The file of `module` to unpack, or `None` if it is unpacked already.
     fn needs(&self, module: &Module) -> Option<Item> {
         let file = self.cx.cache_dir.join(ltar_name(module.hash));
-        if !self.options.force_unpack && is_unpacked(self.project, module, &file) {
+        if !self.options.force_unpack && is_unpacked(self.project, self.root, module, &file) {
             return None;
         }
         Some(Item {
@@ -1055,14 +1261,13 @@ fn in_mathlib(name: &Name) -> bool {
     matches!(name.parts().first(), Some(Part::Str(root)) if root == "Mathlib")
 }
 
-/// The build files of `module` are there already: its trace has the hash
-/// that the header of the `.ltar` file has.
-fn is_unpacked(project: &Project, module: &Module, ltar: &Path) -> bool {
+/// The build files of `module` are there already under `root`: its trace
+/// has the hash that the header of the `.ltar` file has.
+fn is_unpacked(project: &Project, root: &Path, module: &Module, ltar: &Path) -> bool {
     let Some(src) = project.source_dir(&module.name) else {
         return false;
     };
-    let trace = project
-        .root()
+    let trace = root
         .join(src)
         .join(LIB_DIR)
         .join(module_path(&module.name, "trace"));

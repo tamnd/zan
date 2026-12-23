@@ -7,6 +7,10 @@
 //!   new or removed, and two homes can share one cache. A wrong removal
 //!   costs a download, so a file that no list names stays for the keep
 //!   period.
+//! - A build tree in `mathlib-trees-v1` goes only if no project names it
+//!   (see [`zan_cache_mathlib::tree::record`]) and no `get` linked it in
+//!   the keep period. Projects keep their hard links, so a removal frees
+//!   only the files that no project links.
 //! - A pack in `git-v1/*/zan-packs` stays while a package links it.
 //! - A list of module hashes in `index-v1/mathlib-hashes` (see
 //!   [`zan_cache_mathlib::hash_list`]) goes when zan did not write it in
@@ -23,29 +27,34 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use zan_cache_mathlib::archives;
+use zan_cache_mathlib::tree;
 use zan_errors::Diagnostic;
 use zan_fs::{LockError, LockOptions};
-use zan_store::Store;
+use zan_store::{SharedSweep, Store, StoreLock};
 use zan_toolchain::projects::{self, Project};
 
 use crate::cache_get::USE_LOCK;
 
-/// The names of the archives that the lists of the projects name.
+/// The names of the archives that the lists of the projects name, and
+/// the build trees that the projects link.
 #[derive(Debug, Default)]
 pub(crate) struct Users {
     keep: HashSet<String>,
+    trees: HashSet<String>,
 }
 
 impl Users {
-    /// Read the lists of the recorded projects and of the known projects
-    /// of elan. A project with no list adds no name.
+    /// Read the lists and the tree records of the recorded projects and of
+    /// the known projects of elan. A project with no list adds no name.
     pub(crate) fn read(recorded: &[Project], elan: &[PathBuf]) -> Self {
-        let roots = recorded.iter().map(|p| p.path.as_path());
-        let keep = roots
+        let roots: Vec<&Path> = recorded
+            .iter()
+            .map(|p| p.path.as_path())
             .chain(elan.iter().map(PathBuf::as_path))
-            .flat_map(archives::read)
             .collect();
-        Self { keep }
+        let keep = roots.iter().copied().flat_map(archives::read).collect();
+        let trees = roots.iter().copied().filter_map(tree::record).collect();
+        Self { keep, trees }
     }
 }
 
@@ -231,6 +240,22 @@ pub(crate) fn sweep_hash_lists(
     Ok(swept)
 }
 
+/// Remove the Mathlib build trees that no project links (see the module
+/// documentation), or count them in a dry run.
+pub(crate) fn sweep_trees(
+    store: &Store,
+    lock: &StoreLock,
+    users: &Users,
+    keep: Duration,
+    now: SystemTime,
+    dry_run: bool,
+) -> Result<SharedSweep, Diagnostic> {
+    let used = |id: &str| users.trees.contains(id);
+    store
+        .sweep_shared(lock, zan_store::MATHLIB_TREES, &used, keep, now, dry_run)
+        .map_err(|e| e.to_diagnostic())
+}
+
 /// Remove the packs that no package links and the store trees of their
 /// revisions, or count them in a dry run.
 pub(crate) fn sweep_packs(
@@ -279,7 +304,8 @@ pub(crate) fn lake_cache(store: &Store, keep: Duration, now: SystemTime) -> Lake
     size
 }
 
-fn io_error(op: &'static str, path: &Path, source: io::Error) -> Diagnostic {
+/// A diagnostic for a failed file operation.
+pub(crate) fn io_error(op: &'static str, path: &Path, source: io::Error) -> Diagnostic {
     zan_toolchain::Error::Io {
         op,
         path: path.to_path_buf(),

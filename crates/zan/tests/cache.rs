@@ -1,4 +1,4 @@
-//! `zan cache dir`, `size`, `clean` and `prune`, and `zan gc`, on a temporary
+//! `zan cache dir`, `size`, `clean`, `prune` and `verify`, and `zan gc`, on a temporary
 //! store. No test uses the network.
 
 use std::fs;
@@ -844,4 +844,123 @@ fn gc_keeps_young_mathlib_archives() {
     let done = events_of(&out).pop().unwrap();
     assert_eq!(done["archives"], 0, "{done}");
     assert!(archive.is_file());
+}
+
+/// A complete Mathlib build tree `id` in the store, with one module of
+/// the package `.lake/packages/mathlib`, made `days` days ago. Returns
+/// the path of the `.olean` file of the module.
+fn mathlib_tree(store: &Store, id: &str, days: u64) -> PathBuf {
+    const PACKAGE: &str = ".lake/packages/mathlib";
+    let dir = store.shared_dir(zan_store::MATHLIB_TREES, id);
+    let lock = dir.lock_exclusive(|_| {}).unwrap();
+    let build = dir.build(store, &lock).unwrap();
+    let lib = build
+        .path()
+        .join(PACKAGE)
+        .join(".lake/build/lib/lean/Mathlib");
+    fs::create_dir_all(&lib).unwrap();
+    let olean = b"olean bytes";
+    fs::write(lib.join("Init.olean"), olean).unwrap();
+    let trace = serde_json::json!({
+        "depHash": "3e568ce349b4d6bd",
+        "outputs": { "o": [format!("{}.olean", zan_hash::Hash::of_bytes(olean))] },
+    });
+    fs::write(lib.join("Init.trace"), trace.to_string()).unwrap();
+    build.seal().unwrap();
+    let marker = serde_json::json!({
+        "format": 1,
+        "toolchain": KEPT,
+        "mathlib": PACKAGE,
+        "modules": 1,
+        "packages": [PACKAGE],
+    });
+    build.publish(marker.to_string().as_bytes()).unwrap();
+    set_age(dir.marker_path(), Duration::from_hours(24 * days));
+    dir.path()
+        .join(PACKAGE)
+        .join(".lake/build/lib/lean/Mathlib/Init.olean")
+}
+
+const USED_TREE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const FREE_TREE: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+// gc keeps an old build tree that a recorded project links, and removes
+// an old tree that no project links.
+#[test]
+fn gc_removes_the_build_trees_that_no_project_links() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    mathlib_tree(&store, USED_TREE, 90);
+    mathlib_tree(&store, FREE_TREE, 90);
+    let project = home.root.join("project");
+    fs::create_dir_all(project.join(".lake/zan")).unwrap();
+    fs::write(
+        project.join(zan_cache_mathlib::tree::RECORD),
+        format!("{USED_TREE}\n"),
+    )
+    .unwrap();
+    record(&home, &project, KEPT, 0);
+
+    let out = home.run(&["--json", "gc", "--dry-run"]);
+    let plan = events_of(&out).pop().unwrap();
+    assert_eq!(plan["trees"], 1, "{plan}");
+    assert!(
+        store
+            .shared_dir(zan_store::MATHLIB_TREES, FREE_TREE)
+            .is_complete()
+    );
+
+    let out = home.run(&["--json", "gc"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["trees"], 1, "{done}");
+    assert!(
+        store
+            .shared_dir(zan_store::MATHLIB_TREES, USED_TREE)
+            .is_complete()
+    );
+    let free = store.shared_dir(zan_store::MATHLIB_TREES, FREE_TREE);
+    assert!(!free.path().exists());
+    assert!(!free.marker_path().exists());
+}
+
+// verify passes a good tree. When a file of a tree changed, it removes the
+// marker of the tree, names the file, and fails with Z0106.
+#[test]
+#[allow(
+    clippy::permissions_set_readonly_false,
+    reason = "the test damages a file"
+)]
+fn verify_finds_a_changed_file_in_a_build_tree() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    let olean = mathlib_tree(&store, USED_TREE, 0);
+
+    let out = home.run(&["--json", "cache", "verify"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["type"], "cache.verified");
+    assert_eq!(done["trees"], 1, "{done}");
+    assert_eq!(done["modules"], 1, "{done}");
+    assert_eq!(done["damaged"], 0, "{done}");
+
+    // A tool that runs as root can write into the read-only file.
+    let mut perms = fs::metadata(&olean).unwrap().permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&olean, perms).unwrap();
+    fs::write(&olean, "changed").unwrap();
+
+    let out = home.run(&["cache", "verify"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("Z0106"), "{err}");
+    assert!(err.contains("Mathlib/Init.olean"), "{err}");
+    assert!(
+        !store
+            .shared_dir(zan_store::MATHLIB_TREES, USED_TREE)
+            .is_complete()
+    );
+
+    // Without the marker, the tree is not complete, so verify skips it.
+    let out = home.run(&["--json", "cache", "verify"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["trees"], 0, "{done}");
 }

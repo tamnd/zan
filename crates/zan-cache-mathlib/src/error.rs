@@ -127,6 +127,8 @@ pub enum Error {
         /// The number of files in the batch.
         files: usize,
     },
+    /// The store failed, for example while it built or locked a tree.
+    Store(zan_store::Error),
     /// A file system operation failed.
     Io {
         /// The operation, for example `read`.
@@ -169,6 +171,7 @@ impl Error {
             Error::Setting { .. } => Code::SettingInvalid,
             Error::Download { first, .. } => first.code(),
             Error::Http(e) => e.code(),
+            Error::Store(e) => e.code(),
             Error::NotLtar { .. } | Error::Damaged { .. } => Code::VerifyFailed,
             Error::NoLeantar(_) | Error::NoToolchain => Code::ArtifactMissing,
             Error::Leantar { .. } => Code::ToolOutput,
@@ -187,6 +190,7 @@ impl Error {
     pub fn to_diagnostic(&self) -> Diagnostic {
         match self {
             Error::Http(e) => return e.to_diagnostic(),
+            Error::Store(e) => return e.to_diagnostic(),
             Error::Manifest { path, source } => {
                 return source.to_diagnostic(&path.display().to_string());
             }
@@ -330,6 +334,7 @@ impl fmt::Display for Error {
                     "leantar failed with {status} on a batch of {files} files"
                 )
             }
+            Error::Store(e) => e.fmt(f),
             Error::Io { op, path, .. } => write!(f, "failed to {op} `{}`", path.display()),
         }
     }
@@ -341,6 +346,7 @@ impl std::error::Error for Error {
             Error::Manifest { source, .. } => Some(source),
             Error::Header { source, .. } => Some(source),
             Error::Http(e) => e.source(),
+            Error::Store(e) => e.source(),
             Error::Io { source, .. } => Some(source),
             _ => None,
         }
