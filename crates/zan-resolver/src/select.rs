@@ -487,25 +487,42 @@ fn newest_of(
     let refs = source
         .refs(wanted.url)
         .map_err(|cause| source_error(wanted, cause))?;
-    let tags = sorted_tags(&refs);
+    let Some((rev, commit, tag)) = newest_ref(&refs, release) else {
+        return Err(SelectError::NoDefaultBranch {
+            name: wanted.name.to_owned(),
+            url: wanted.url.to_owned(),
+        });
+    };
+    read_newest(wanted, source, path, rev, commit, tag)
+}
+
+/// The revision that [`newest`] gives, from `refs` alone. zan does not
+/// read `lean-toolchain`, so `toolchain` is `None`. Gives `None` if there
+/// are no tags and no default branch.
+pub fn newest_in(refs: &Refs) -> Option<Newest> {
+    let (rev, commit, tag) = newest_ref(refs, false)?;
+    Some(Newest {
+        rev,
+        commit,
+        tag,
+        toolchain: None,
+    })
+}
+
+/// The name and the commit of the newest tag, or of the default branch if
+/// there are no tags, and whether it is a tag.
+fn newest_ref(refs: &Refs, release: bool) -> Option<(String, String, bool)> {
+    let tags = sorted_tags(refs);
     let first = if release {
         tags.iter().find(|r| is_release(r)).or(tags.first())
     } else {
         tags.first()
     };
-    let (rev, commit, tag) = match first {
-        Some(r) => (tag_name(r).to_owned(), r.commit().to_owned(), true),
-        None => match default_branch(&refs) {
-            Some((name, tip)) => (name.to_owned(), tip.commit().to_owned(), false),
-            None => {
-                return Err(SelectError::NoDefaultBranch {
-                    name: wanted.name.to_owned(),
-                    url: wanted.url.to_owned(),
-                });
-            }
-        },
-    };
-    read_newest(wanted, source, path, rev, commit, tag)
+    if let Some(r) = first {
+        return Some((tag_name(r).to_owned(), r.commit().to_owned(), true));
+    }
+    let (name, tip) = default_branch(refs)?;
+    Some((name.to_owned(), tip.commit().to_owned(), false))
 }
 
 /// The revision `rev` of `wanted`, as `zan upgrade --to` takes it: a tag,

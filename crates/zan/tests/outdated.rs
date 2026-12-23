@@ -294,15 +294,11 @@ fn outdated_json_gives_each_row_and_its_error() {
 }
 
 #[test]
-fn outdated_fails_when_no_remote_answers_and_when_offline() {
+fn outdated_fails_when_no_remote_answers() {
     if !git_works() {
         return;
     }
     let fx = fixture();
-    let out = fx.outdated(&["--offline", "outdated"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("Z0101"), "{}", text(&out.stderr));
-
     fs::remove_dir_all(fx.home.root.join("up")).unwrap();
     let out = fx.outdated(&["outdated"]);
     let stderr = text(&out.stderr);

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::{Error, NotInStore};
 use crate::git::Git;
 use crate::refs::{self, SavedRefs};
-use crate::repo::{GitStore, RemoteRefs, check_path, read_blob, saved_or_offline};
+use crate::repo::{GitStore, RemoteRefs, Repo, check_path, read_blob, saved_or_offline};
 use crate::rev::Rev;
 use crate::url::RemoteUrl;
 
@@ -28,6 +28,9 @@ pub const PEEK_FILTER: &str = "blob:limit=256";
 /// need" does not need them. One fetch of a peek gets the trees of each
 /// commit that it asks for, which is less than 1 MB for a Mathlib commit.
 ///
+/// If offline mode is on and the remote is not on the disk, a peek reads
+/// the commits that the repository of the store has.
+///
 /// The directory is removed when the peek is dropped.
 #[derive(Debug)]
 pub struct Peek<'a> {
@@ -35,6 +38,8 @@ pub struct Peek<'a> {
     dir: PathBuf,
     from: RemoteUrl,
     saved: Option<SavedRefs>,
+    /// The repository of the store, if git cannot ask the remote.
+    stored: Option<Repo<'a>>,
     /// The commits that a fetch got.
     fetched: BTreeSet<String>,
 }
@@ -48,6 +53,11 @@ impl GitStore {
     pub fn peek(&self, from: &RemoteUrl) -> Result<Peek<'_>, Error> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stored = if self.git().can_ask(from) {
+            None
+        } else {
+            Some(self.open(from)?)
+        };
         let tmp = self.tmp_dir();
         fs::create_dir_all(tmp).map_err(Error::io("create directory", tmp))?;
         let dir = tmp.join(format!("peek-{}-{n}", std::process::id()));
@@ -65,6 +75,7 @@ impl GitStore {
             dir,
             from: from.clone(),
             saved: self.saved_refs(from),
+            stored,
             fetched: BTreeSet::new(),
         })
     }
@@ -102,6 +113,15 @@ impl Peek<'_> {
     /// Whether a fetch got the commit `rev`.
     pub fn has(&self, rev: &Rev) -> bool {
         self.fetched.contains(rev.as_str())
+    }
+
+    /// The repository of the store, if git cannot ask the remote and the
+    /// store has the commit of `oid`.
+    fn stored_with(&self, oid: &Rev) -> Result<Option<&Repo<'_>>, Error> {
+        match &self.stored {
+            Some(repo) if repo.has_commit(oid)? => Ok(Some(repo)),
+            _ => Ok(None),
+        }
     }
 
     /// Fetches the commits `revs` that the peek does not have, in one
@@ -152,6 +172,9 @@ impl Peek<'_> {
     /// As [`Repo::read_file`](crate::Repo::read_file).
     pub fn read_file(&mut self, rev: &Rev, path: &str) -> Result<Option<Vec<u8>>, Error> {
         check_path(path)?;
+        if let Some(repo) = self.stored_with(rev)? {
+            return repo.read_file(rev, path, &self.from);
+        }
         self.fetch(std::slice::from_ref(rev))?;
         read_blob(self.git, &self.dir, rev, path, &self.from)
     }
@@ -165,6 +188,9 @@ impl Peek<'_> {
     ///
     /// git fails for another cause.
     pub fn commit_of(&mut self, oid: &Rev) -> Result<Option<Rev>, Error> {
+        if let Some(repo) = self.stored_with(oid)? {
+            return repo.commit_of(oid, &self.from);
+        }
         match self.fetch(std::slice::from_ref(oid)) {
             Ok(()) => {}
             Err(err) if err.is_missing_object() => return Ok(None),

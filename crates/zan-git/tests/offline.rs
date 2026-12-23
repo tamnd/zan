@@ -169,6 +169,9 @@ fn an_empty_store_gives_errors_and_no_connection() {
             *missing(&peek.fetch(std::slice::from_ref(c2)).unwrap_err()),
             commit
         );
+        let err = peek.read_file(c2, "lakefile.toml").unwrap_err();
+        assert_eq!(*missing(&err), commit);
+        assert_eq!(*missing(&peek.commit_of(c2).unwrap_err()), commit);
     }
     assert!(!w.network());
 }
@@ -192,10 +195,10 @@ fn a_full_store_works_with_no_connection() {
         let mut saved = repo.ls_remote(url).unwrap();
         assert!(saved.saved.take().is_some());
         assert_eq!(saved, refs);
-        assert_eq!(
-            repos.peek(url).unwrap().ls_remote().unwrap().refs,
-            refs.refs
-        );
+        let mut peek = repos.peek(url).unwrap();
+        assert_eq!(peek.ls_remote().unwrap().refs, refs.refs);
+        assert_eq!(peek.commit_of(c2).unwrap().as_ref(), Some(c2));
+        assert!(peek.read_file(c2, "lakefile.toml").unwrap().is_some());
         assert!(!repo.fetch(c2, url).unwrap());
         // A commit of the history has no `refs/zan/`.
         let c0 = &w.fx.revs[0];

@@ -185,9 +185,10 @@ impl<'a> LazyGit<'a> {
         Ok(self.repos()?.git())
     }
 
-    /// Remember that the refs of `url` are saved refs, if they are.
-    fn note_saved(&mut self, url: &str, listed: &zan_git::RemoteRefs) {
-        if let Some(time) = listed.saved {
+    /// Remember that the refs of `url` are saved refs, if they are. `saved`
+    /// is the time of [`zan_git::RemoteRefs`].
+    pub(crate) fn note_saved(&mut self, url: &str, saved: Option<u64>) {
+        if let Some(time) = saved {
             self.saved.insert(url.to_owned(), time);
         }
     }
@@ -329,7 +330,7 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
     /// Keep the answer of the remote `url`. `all` tells if it has all refs
     /// of the remote.
     fn keep_refs(&mut self, url: &str, listed: zan_git::RemoteRefs, all: bool) -> Refs {
-        self.git.note_saved(url, &listed);
+        self.git.note_saved(url, listed.saved);
         let refs = refs_of(listed);
         self.refs.insert(url.to_owned(), refs.clone());
         if all {
@@ -792,7 +793,7 @@ mod tests {
                 saved: Some(1_000_000 - days * 24 * 60 * 60),
                 ..zan_git::RemoteRefs::default()
             };
-            git.note_saved(url, &listed);
+            git.note_saved(url, listed.saved);
         };
         saved("https://example.invalid/a", 2);
         saved("https://example.invalid/b", 1);

@@ -9,6 +9,9 @@
 //! `lean-toolchain` through a [`Peek`](zan_git::Peek), which fetches no
 //! history. zan writes nothing in the workspace. Each peek is a temporary
 //! repository in the store, and zan removes it at the end.
+//!
+//! With `--offline`, zan uses the saved refs and the commits that the
+//! store has. A cell that needs other data is `?`.
 
 mod source;
 
@@ -29,7 +32,7 @@ use zan_output::{Event, Mode, format};
 use zan_reservoir::Reservoir;
 use zan_resolver::origin::Origin;
 use zan_resolver::select::{
-    Choice, Newest, Rule, SelectError, ToolchainMatch, Wanted, newest, select,
+    Choice, Newest, Rule, SelectError, ToolchainMatch, Wanted, newest, newest_in, select,
 };
 use zan_resolver::{Refs, Source, SourceError};
 use zan_version::lake::ToolchainVer;
@@ -49,13 +52,6 @@ pub(crate) fn run(global: &GlobalArgs, out: &Output) -> ExitCode {
 }
 
 fn outdated(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
-    if global.offline {
-        return Err(Diagnostic::new(
-            Code::OfflineMissing,
-            "zan outdated asks the remote of each package for its tags, and offline mode is on",
-        )
-        .hint("Run `zan outdated` without `--offline`"));
-    }
     with_session(global, out, |session| {
         let graph = Graph::read(session.found)?;
         let active = session.active()?;
@@ -88,6 +84,9 @@ fn outdated(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
         } else {
             rows.iter().map(|_| Checked::default()).collect()
         };
+        for (row, answer) in rows.iter().zip(&checked) {
+            session.git.note_saved(&url_of(row), answer.saved);
+        }
         let report = Report {
             have: &have,
             rows: &rows,
@@ -190,8 +189,11 @@ struct Checked {
     latest: Option<Newest>,
     /// The tags of the remote, to tell a tag from a branch.
     tags: BTreeSet<String>,
-    /// Why zan has no answer.
+    /// Why zan has no answer. Offline, zan can know `latest` and not the
+    /// other answers.
     error: Option<Diagnostic>,
+    /// The time of the refs, if they are saved refs.
+    saved: Option<u64>,
     /// The bytes of the packs that the fetches got. The ref lists and
     /// the Reservoir answers are not in this number.
     bytes: u64,
@@ -251,6 +253,7 @@ fn check(row: &Row, git: &GitRow, url: &str, ask: &Ask<'_>) -> Checked {
         checked.latest = None;
         checked.error = Some(e);
     }
+    checked.saved = source.saved();
     checked.bytes = source.pack_bytes();
     checked
 }
@@ -277,7 +280,8 @@ fn ask_remote(
     } else {
         source
             .reservoir_versions(&row.entry.scope, &name)
-            .map_err(named)?
+            .map_err(named)
+            .or_else(|e| offline(checked, e))?
     };
     let wanted = Wanted {
         name: &row.shown,
@@ -286,13 +290,32 @@ fn ask_remote(
         versions: &versions,
         mathlib: name.eq_ignore_ascii_case("mathlib"),
     };
-    checked.compatible = match select(&wanted, ask.have, ToolchainMatch::default(), source) {
-        Ok(choice) => Some(choice),
-        Err(SelectError::NoMatch { .. } | SelectError::NoMathlibTag { .. }) => None,
-        Err(e) => return Err(e.to_diagnostic()),
+    // With no answer of Reservoir, the choice could be a wrong one.
+    if checked.error.is_none() {
+        checked.compatible = match select(&wanted, ask.have, ToolchainMatch::default(), source) {
+            Ok(choice) => Some(choice),
+            Err(SelectError::NoMatch { .. } | SelectError::NoMathlibTag { .. }) => None,
+            Err(e) => offline(checked, e.to_diagnostic())?,
+        };
+    }
+    checked.latest = match newest(&wanted, source) {
+        Ok(newest) => Some(newest),
+        Err(e) => {
+            offline::<()>(checked, e.to_diagnostic())?;
+            newest_in(&refs)
+        }
     };
-    checked.latest = Some(newest(&wanted, source).map_err(|e| e.to_diagnostic())?);
     Ok(())
+}
+
+/// Go on with no answer if `e` says that offline mode is on and the store
+/// does not have the data. `checked` keeps the first such error.
+fn offline<T: Default>(checked: &mut Checked, e: Diagnostic) -> Result<T, Diagnostic> {
+    if e.code() != Code::OfflineMissing {
+        return Err(e);
+    }
+    checked.error.get_or_insert(e);
+    Ok(T::default())
 }
 
 /// The names of the tags of the remote.
@@ -322,12 +345,13 @@ impl Report<'_> {
             .filter(|r| matches!(r.kind, Kind::Git(_)))
             .count();
         let mut errors: Vec<&Diagnostic> = Vec::new();
-        for e in self.checked.iter().filter_map(|c| c.error.as_ref()) {
+        let no_answer = || self.checked.iter().filter(|c| c.latest.is_none());
+        for e in no_answer().filter_map(|c| c.error.as_ref()) {
             if !errors.iter().any(|seen| seen.message() == e.message()) {
                 errors.push(e);
             }
         }
-        let failed = self.checked.iter().filter(|c| c.error.is_some()).count();
+        let failed = no_answer().filter(|c| c.error.is_some()).count();
         let bytes: u64 = self.checked.iter().map(|c| c.bytes).sum();
         if git_rows > 0 && failed == git_rows {
             let (first, rest) = errors.split_first().expect("each failed row has an error");
@@ -363,6 +387,9 @@ impl Report<'_> {
         for e in errors {
             out.warn_diagnostic(e);
         }
+        if let Some(warning) = self.not_known() {
+            out.warn_diagnostic(&warning);
+        }
         out.summary(&format!(
             "Checked {} in {}",
             format::count(
@@ -373,6 +400,29 @@ impl Report<'_> {
             format::duration(took),
         ));
         Ok(())
+    }
+
+    /// The warning for the packages with only a part of the answers,
+    /// because offline mode is on.
+    fn not_known(&self) -> Option<Diagnostic> {
+        let names: Vec<&str> = self
+            .rows
+            .iter()
+            .zip(self.checked)
+            .filter(|(_, c)| c.error.is_some() && c.latest.is_some())
+            .map(|(row, _)| row.shown.as_str())
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        let message = format!(
+            "offline mode is on, and the store does not have all data of {}",
+            names.join(", ")
+        );
+        Some(
+            Diagnostic::new(Code::OfflineMissing, message)
+                .hint("Run `zan outdated` without --offline to replace each `?`"),
+        )
     }
 
     /// The cells of the table, with the header first.
@@ -397,36 +447,36 @@ impl Report<'_> {
                 continue;
             };
             let current = current_cell(row, git, checked);
-            let (compatible, latest, needs) = if checked.error.is_some() {
-                ("?".to_owned(), "?".to_owned(), "?".to_owned())
-            } else {
-                let compatible = checked.compatible.as_ref().map_or_else(
-                    || "none".to_owned(),
-                    |c| {
-                        let cell = rev_cell(&c.rev, &c.commit, checked.tags.contains(&c.rev));
-                        match (c.rule, &c.toolchain) {
-                            (Rule::SameMinor, Some(tc)) => {
-                                format!("{cell} (for {})", short_toolchain(&tc.to_string()))
-                            }
-                            _ => cell,
+            // With an error, an answer that is not there is not known.
+            let or_unknown = |none: &str| match checked.error {
+                Some(_) => "?".to_owned(),
+                None => none.to_owned(),
+            };
+            let compatible = checked.compatible.as_ref().map_or_else(
+                || or_unknown("none"),
+                |c| {
+                    let cell = rev_cell(&c.rev, &c.commit, checked.tags.contains(&c.rev));
+                    match (c.rule, &c.toolchain) {
+                        (Rule::SameMinor, Some(tc)) => {
+                            format!("{cell} (for {})", short_toolchain(&tc.to_string()))
                         }
-                    },
-                );
-                let (latest, needs) = match &checked.latest {
-                    Some(n) => {
-                        let mut cell = rev_cell(&n.rev, &n.commit, n.tag);
-                        if n.tag && checked.current_tag.is_none() {
-                            cell = format!("{cell} ({})", short_sha(&n.commit));
-                        }
-                        let needs = n.toolchain.as_ref().map_or_else(
-                            || "no lean-toolchain".to_owned(),
-                            |t| clean(&t.to_string()),
-                        );
-                        (cell, needs)
+                        _ => cell,
                     }
-                    None => ("?".to_owned(), "?".to_owned()),
-                };
-                (compatible, latest, needs)
+                },
+            );
+            let (latest, needs) = match &checked.latest {
+                Some(n) => {
+                    let mut cell = rev_cell(&n.rev, &n.commit, n.tag);
+                    if n.tag && checked.current_tag.is_none() {
+                        cell = format!("{cell} ({})", short_sha(&n.commit));
+                    }
+                    let needs = n.toolchain.as_ref().map_or_else(
+                        || or_unknown("no lean-toolchain"),
+                        |t| clean(&t.to_string()),
+                    );
+                    (cell, needs)
+                }
+                None => ("?".to_owned(), "?".to_owned()),
             };
             table.push(vec![row.shown.clone(), current, compatible, latest, needs]);
         }
