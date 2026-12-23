@@ -185,7 +185,7 @@ fn unused(d: &mut Doctor<'_>) {
                         ),
                     )
                     .fix(
-                        "correct the file, or remove it; zan records each project again when you next use it",
+                        "correct the file, or remove it and the directory `projects-used` next to it; zan records each project again when you next use it",
                     )
                     .code(diagnostic.code()),
                 );
@@ -201,10 +201,23 @@ fn unused(d: &mut Doctor<'_>) {
         cwd: &cx.cwd,
         keep: GcRequest::days(KEEP_DAYS),
         now,
+        offline: cx.offline,
         projects: &projects,
     };
-    let Ok(plan) = zan_toolchain::plan(&cx.dirs, settings, cx.catalogue(), &request) else {
-        return;
+    // Only `--network` makes requests. So for `<origin>:lean-toolchain`, the
+    // toolchain of the last use of the project counts.
+    let read_file = |origin: &str| Err(cx.no_channel_file(origin));
+    let plan = match zan_toolchain::plan(&cx.dirs, settings, cx.channels(&read_file), &request) {
+        Ok(plan) => plan,
+        Err(e) => {
+            let diagnostic = e.to_diagnostic();
+            let message = format!(
+                "zan cannot tell which toolchains are in use, and `zan gc` removes nothing: {}",
+                diagnostic.message()
+            );
+            d.push(Check::warn("toolchains", "unused", message).code(diagnostic.code()));
+            return;
+        }
     };
     let names: Vec<String> = plan
         .removals()

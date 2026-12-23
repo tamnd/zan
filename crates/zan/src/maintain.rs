@@ -599,10 +599,10 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
         cwd: &cx.cwd,
         keep,
         now,
+        offline: cx.offline,
         projects: &recorded,
     };
-    let plan = zan_toolchain::plan(&cx.dirs, &settings, cx.catalogue(), &request)
-        .map_err(|e| e.to_diagnostic())?;
+    let plan = make_plan(&cx, &settings, &request)?;
     // Read the trees and the bytes of the files that are not objects
     // before the removal.
     let trees: Vec<Option<Tree>> = plan
@@ -688,6 +688,17 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
     Ok(())
 }
 
+/// Decide which toolchains `zan gc` removes.
+fn make_plan(
+    cx: &Context,
+    settings: &Settings,
+    request: &GcRequest<'_>,
+) -> Result<Plan, Diagnostic> {
+    let read_file = |origin: &str| cx.channel_file(origin);
+    zan_toolchain::plan(&cx.dirs, settings, cx.channels(&read_file), request)
+        .map_err(|e| e.to_diagnostic())
+}
+
 /// Read the record of projects, and fold the journal into it if this is
 /// not a dry run. With no `$ZAN_HOME`, the record is empty.
 fn read_projects(
@@ -742,7 +753,11 @@ impl ProjectData {
         // The sweep reads the record again after it takes its lock, so
         // that it sees each `get` that ended before.
         let users = || {
-            let elan = zan_toolchain::known_projects(&cx.dirs);
+            let elan: Vec<PathBuf> = zan_toolchain::known_projects(&cx.dirs)
+                .map_err(|e| e.to_diagnostic())?
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
             gc_data::read_users(cx.home.as_deref(), &elan, keep, now)
         };
         Ok(Self {

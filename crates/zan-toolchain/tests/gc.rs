@@ -7,9 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use zan_fs::LockOptions;
 use zan_store::{Store, TreeId};
+use zan_toolchain::elan::{Channels, Gc};
+use zan_toolchain::projects::{self, Project};
 use zan_toolchain::{
-    Decision, Dirs, GcRequest, Owner, Plan, RECEIPT, Receipt, RootKind, Settings, USED,
-    canonical_dir, mark_used, plan, remove, remove_stale_stamps,
+    Decision, Dirs, Error, GcRequest, Owner, Plan, RECEIPT, Receipt, Request, RootKind, Settings,
+    USED, canonical_dir, mark_used, plan, remove, remove_stale_stamps,
 };
 
 const OLD: &str = "leanprover/lean4:v4.35.0";
@@ -63,13 +65,68 @@ impl Home {
             cwd: &self.root,
             keep: GcRequest::days(keep_days),
             now: self.now,
+            offline: false,
             projects: &[],
         }
     }
 
     fn plan(&self, request: &GcRequest<'_>) -> Plan {
         let settings = Settings::load(&self.dirs).unwrap();
-        plan(&self.dirs, &settings, zan_catalogue::embedded(), request).unwrap()
+        plan(&self.dirs, &settings, channels(&mathlib_file), request).unwrap()
+    }
+
+    /// The answer of `elan toolchain gc`: the unused names and the users.
+    fn elan_gc(&self, request: &GcRequest<'_>) -> (Vec<String>, Vec<(String, String)>) {
+        let settings = Settings::load(&self.dirs).unwrap();
+        let active = Request {
+            argument: None,
+            zan_toolchain: request.zan_toolchain,
+            elan_toolchain: request.elan_toolchain,
+            cwd: request.cwd,
+        };
+        let channels = channels(&mathlib_file);
+        let (dirs, projects) = (&self.dirs, request.projects);
+        let gc = Gc::new(
+            &active,
+            dirs,
+            &settings,
+            projects,
+            channels,
+            request.offline,
+        )
+        .unwrap();
+        (gc.unused, gc.used)
+    }
+
+    /// Make a project with the text `toolchain` in `lean-toolchain`.
+    fn project(&self, name: &str, toolchain: &str) -> PathBuf {
+        let project = self.root.join(name);
+        write_file(&project.join("lean-toolchain"), &format!("{toolchain}\n"));
+        project
+    }
+
+    /// The record of zan after each project used its toolchain now.
+    fn record(&self, uses: &[(&Path, &str)]) -> Vec<Project> {
+        let home = self.root.join("data");
+        for (project, toolchain) in uses {
+            let (project, toolchain, now) = (*project, *toolchain, self.now);
+            let last = projects::Use {
+                project,
+                toolchain,
+                now,
+            };
+            projects::note_use(&home, last);
+        }
+        projects::load(&home, day(30), self.now).unwrap()
+    }
+
+    /// Write elan's `known-projects`.
+    fn known(&self, projects: &[&Path]) {
+        let lines: Vec<String> = projects.iter().map(|p| p.display().to_string()).collect();
+        write_file(
+            &self.root.join("elan").join("known-projects"),
+            &lines.join("\n"),
+        );
     }
 
     fn decision(&self, request: &GcRequest<'_>, name: &str) -> Decision {
@@ -79,6 +136,23 @@ impl Home {
             .find(|c| c.name == name)
             .unwrap()
             .decision
+    }
+}
+
+/// `leanprover-community/mathlib4` names `OLD`, and no other repository has
+/// a file.
+fn mathlib_file(origin: &str) -> Result<String, Error> {
+    if origin == "leanprover-community/mathlib4" {
+        Ok(format!("{OLD}\n"))
+    } else {
+        Err(Error::NoHome("the network"))
+    }
+}
+
+fn channels(read_file: &dyn Fn(&str) -> Result<String, Error>) -> Channels<'_> {
+    Channels {
+        catalogue: zan_catalogue::embedded(),
+        read_file,
     }
 }
 
@@ -537,4 +611,208 @@ fn the_toolchain_of_the_current_directory_is_a_root() {
         home.decision(&request, OLD),
         Decision::InUse(vec![RootKind::Current(inside.clone())])
     );
+}
+
+/// The users that `elan toolchain gc` gives for `toolchain`.
+fn users_of<'a>(used: &'a [(String, String)], toolchain: &str) -> Vec<&'a str> {
+    used.iter()
+        .filter(|(_, t)| t == toolchain)
+        .map(|(user, _)| user.as_str())
+        .collect()
+}
+
+#[test]
+fn both_commands_count_the_projects_of_both_records() {
+    // With no elan home, only the record of zan has the project.
+    let mut home = Home::new();
+    home.toolchain(OLD, 90);
+    home.toolchain(NEW, 90);
+    let project = home.project("proj", OLD);
+    let shown = project.display().to_string();
+    let projects = home.record(&[(&project, OLD)]);
+    let elan_home = home.dirs.elan_home.take();
+    let in_use = Decision::InUse(vec![RootKind::Project(project.clone())]);
+    {
+        let mut request = home.request(30);
+        request.projects = &projects;
+        assert_eq!(home.decision(&request, OLD), in_use);
+        let (unused, used) = home.elan_gc(&request);
+        assert_eq!(unused, [NEW]);
+        assert_eq!(used, [(shown.clone(), OLD.to_owned())]);
+    }
+
+    // An elan home with no `known-projects` changes nothing.
+    home.dirs.elan_home = elan_home;
+    let mut request = home.request(30);
+    request.projects = &projects;
+    assert_eq!(home.elan_gc(&request).0, [NEW]);
+
+    // A project in both records is one user, and a project that only elan
+    // knows is a user too.
+    let other = home.project("other", NEW);
+    home.known(&[&project, &other]);
+    assert_eq!(home.decision(&request, OLD), in_use);
+    let (unused, used) = home.elan_gc(&request);
+    assert_eq!(unused, [] as [String; 0]);
+    assert_eq!(users_of(&used, OLD), [shown.as_str()]);
+    assert_eq!(users_of(&used, NEW), [other.display().to_string()]);
+}
+
+#[test]
+fn a_project_through_a_link_is_one_user() {
+    let home = Home::new();
+    home.toolchain(OLD, 90);
+    let project = home.project("proj", OLD);
+    let link = home.root.join("link");
+    if !symlink_dir(&project, &link) {
+        return;
+    }
+    // elan writes the path of the link, and zan the real path.
+    home.known(&[&link]);
+    let projects = home.record(&[(&project, OLD)]);
+    let mut request = home.request(30);
+    request.projects = &projects;
+    assert_eq!(
+        home.decision(&request, OLD),
+        Decision::InUse(vec![RootKind::Project(project)])
+    );
+    let (unused, used) = home.elan_gc(&request);
+    assert_eq!(unused, [] as [String; 0]);
+    assert_eq!(users_of(&used, OLD), [link.display().to_string()]);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_case_of_a_path_does_not_matter_on_windows() {
+    let home = Home::new();
+    home.toolchain(OLD, 90);
+    let project = home.project("Proj", OLD);
+    let lower = PathBuf::from(project.display().to_string().to_lowercase());
+    let verbatim = fs::canonicalize(&project).unwrap();
+    home.known(&[&lower, &verbatim]);
+    let projects = home.record(&[(&project, OLD)]);
+    let mut request = home.request(30);
+    request.projects = &projects;
+    let gone = |request: &GcRequest<'_>| home.elan_gc(request).1.len();
+    assert_eq!(gone(&request), 1);
+    // The record of zan finds the toolchain of a missing directory too.
+    fs::remove_dir_all(&project).unwrap();
+    assert_eq!(gone(&request), 1);
+}
+
+#[test]
+fn the_file_of_a_project_comes_before_the_record() {
+    let home = Home::new();
+    home.toolchain(OLD, 90);
+    home.toolchain(NEW, 90);
+    let project = home.project("proj", OLD);
+    let projects = home.record(&[(&project, OLD)]);
+    let mut request = home.request(30);
+    request.projects = &projects;
+
+    // The project changed its toolchain, and nothing ran in it since then.
+    home.project("proj", NEW);
+    assert_eq!(home.decision(&request, OLD), Decision::Remove);
+    assert_eq!(home.elan_gc(&request).0, [OLD]);
+
+    // A file with no valid name uses nothing, as in elan.
+    home.project("proj", "");
+    assert_eq!(home.elan_gc(&request).0, [OLD, NEW]);
+
+    // The directory is gone: zan keeps the toolchain of the last use, in
+    // both commands. elan does not know that toolchain.
+    fs::remove_dir_all(&project).unwrap();
+    assert_eq!(
+        home.decision(&request, OLD),
+        Decision::InUse(vec![RootKind::MissingProject(project.clone())])
+    );
+    let (unused, used) = home.elan_gc(&request);
+    assert_eq!(unused, [NEW]);
+    assert_eq!(users_of(&used, OLD), [project.display().to_string()]);
+    request.projects = &[];
+    home.known(&[&project]);
+    assert_eq!(home.elan_gc(&request).0, [OLD, NEW]);
+
+    // After the keep period the project is not in the record any more.
+    let later = home.now + day(31);
+    let left = projects::load(&home.root.join("data"), day(30), later).unwrap();
+    assert_eq!(left, []);
+}
+
+#[test]
+fn a_channel_uses_the_release_that_zan_runs() {
+    let home = Home::new();
+    home.toolchain(OLD, 90);
+    home.toolchain(NEW, 90);
+    let mathlib = "leanprover-community/mathlib4:lean-toolchain";
+    let project = home.project("proj", mathlib);
+    // The project used NEW when the file of Mathlib named it.
+    let projects = home.record(&[(&project, NEW)]);
+    let mut request = home.request(30);
+    request.projects = &projects;
+    assert_eq!(home.decision(&request, NEW), Decision::Remove);
+    assert_eq!(home.elan_gc(&request).0, [NEW]);
+
+    // zan cannot read the file: the last use counts.
+    home.project("proj", "owner/private:lean-toolchain");
+    assert_eq!(home.decision(&request, OLD), Decision::Remove);
+    assert_eq!(home.elan_gc(&request).0, [OLD]);
+    let cwd = request.cwd;
+    request.cwd = &project;
+    assert!(matches!(home.decision(&request, NEW), Decision::InUse(_)));
+    request.cwd = cwd;
+
+    // `stable` is the release of the catalogue, and the newest installed
+    // release if zan is offline.
+    let stable = zan_toolchain::canonical("stable", &home.root, zan_catalogue::embedded())
+        .unwrap()
+        .to_string();
+    home.project("proj", "stable");
+    home.toolchain(&stable, 90);
+    let newest = "leanprover/lean4:v4.99.0";
+    home.toolchain(newest, 90);
+    for (offline, name) in [(false, stable.as_str()), (true, newest)] {
+        request.offline = offline;
+        let Decision::InUse(_) = home.decision(&request, name) else {
+            panic!("{name} is not in use");
+        };
+        let (unused, used) = home.elan_gc(&request);
+        assert_eq!(users_of(&used, name), [project.display().to_string()]);
+        assert_eq!(used.len(), 1);
+        assert!(!unused.iter().any(|n| n == name));
+        assert!(unused.iter().any(|n| n == OLD));
+    }
+}
+
+#[test]
+fn a_record_that_zan_cannot_read_makes_no_toolchain_unused() {
+    let home = Home::new();
+    home.toolchain(OLD, 90);
+    // The bytes are not UTF-8.
+    let file = home.root.join("elan").join("known-projects");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"/a\xff\n").unwrap();
+    let settings = Settings::load(&home.dirs).unwrap();
+    let request = home.request(30);
+    let error = plan(&home.dirs, &settings, channels(&mathlib_file), &request).unwrap_err();
+    assert!(error.to_string().contains("known-projects"), "{error}");
+}
+
+#[test]
+fn a_link_of_elan_and_an_override_of_zan_are_users() {
+    let home = Home::new();
+    let target = home.toolchain(OLD, 90);
+    home.toolchain(NEW, 90);
+    let link = home.root.join("elan").join("toolchains").join("mybuild");
+    if !symlink_dir(&target, &link) {
+        return;
+    }
+    write_file(
+        &home.dirs.config.join("overrides.toml"),
+        "[overrides]\n'/work' = \"v4.37.1\"\n",
+    );
+    let (unused, used) = home.elan_gc(&home.request(30));
+    assert_eq!(unused, [] as [String; 0]);
+    assert_eq!(users_of(&used, OLD), [format!("{} (link)", link.display())]);
+    assert_eq!(users_of(&used, NEW).len(), 1);
 }

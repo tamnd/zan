@@ -10,6 +10,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,7 @@ use zan_catalogue::Catalogue;
 use zan_version::{Channel, DEFAULT_ORIGIN, ToolchainName};
 
 use crate::active::command_line_base;
+use crate::projects::Project;
 use crate::{
     Dirs, Error, InstalledToolchain, Reason, Request, Settings, Source, active, follow, parse_in,
 };
@@ -221,17 +223,22 @@ pub struct Gc {
 impl Gc {
     /// Find the used and the unused toolchains.
     ///
-    /// The roots are the projects in elan's `known-projects`, the defaults
-    /// of zan and elan, `ZAN_TOOLCHAIN` and `ELAN_TOOLCHAIN`, and the
-    /// overrides of elan and zan. A linked toolchain is never unused, and
-    /// neither is a toolchain of zan that a link points to.
+    /// The roots are the projects in elan's `known-projects` and in the
+    /// record of zan (`recorded`), the defaults of zan and elan,
+    /// `ZAN_TOOLCHAIN` and `ELAN_TOOLCHAIN`, and the overrides of elan and
+    /// zan. See [`crate::project_users`]. A linked toolchain is never unused,
+    /// and neither is a toolchain of zan that a link points to.
     ///
     /// When zan is `offline`, a project with a channel uses the newest
     /// installed toolchain of the channel, as in elan with no network.
+    ///
+    /// VS Code writes "(unused)" next to each toolchain that has no user, so
+    /// each toolchain that is in use must be in `used`.
     pub fn new(
         request: &Request<'_>,
         dirs: &Dirs,
         settings: &Settings,
+        recorded: &[Project],
         channels: Channels<'_>,
         offline: bool,
     ) -> Result<Self, Error> {
@@ -246,14 +253,9 @@ impl Gc {
             no_net: false,
             offline,
         };
-        for root in known_projects(dirs)? {
-            let dir = Path::new(&root);
-            let Some(name) = project_toolchain(dir, dirs) else {
-                continue;
-            };
-            let resolved = resolve(&name, &names, channels, net);
-            if let Some(toolchain) = resolved.live.ok().or(resolved.cached) {
-                used.push((root, toolchain));
+        for project in crate::project_users(dirs, recorded, &names, channels, offline)? {
+            if let Some(toolchain) = project.toolchain {
+                used.push((project.user, toolchain));
             }
         }
 
@@ -266,7 +268,17 @@ impl Gc {
         };
         let mut cached = |user: &str, text: &str| -> Result<(), Error> {
             let name = parse_in(text, &base, dirs)?;
-            if let Some(toolchain) = resolve(&name, &names, channels, cached_net).cached {
+            let cached = resolve(&name, &names, channels, cached_net).cached;
+            // zan runs the release of the catalogue, so that one is in use
+            // too, if it is installed.
+            let live = match &name {
+                ToolchainName::Remote(r) if r.channel != Some(Channel::LeanToolchain) => {
+                    resolve(&name, &names, channels, net).live.ok()
+                }
+                _ => None,
+            }
+            .filter(|live| Some(live) != cached.as_ref() && names.contains(&live.as_str()));
+            for toolchain in cached.into_iter().chain(live) {
                 used.push((user.to_owned(), toolchain));
             }
             Ok(())
@@ -286,38 +298,38 @@ impl Gc {
             }
         }
 
-        // elan writes the override as it is in the settings.
-        let overrides: Vec<(&String, &String)> = settings
-            .elan_overrides
-            .iter()
-            .chain(&settings.zan_overrides)
-            .collect();
-        for (dir, text) in &overrides {
-            used.push((format!("{dir} (override)"), (*text).clone()));
+        // elan writes the override as it is in the settings, and reads it
+        // with no lookup.
+        for (dir, text) in &settings.elan_overrides {
+            used.push((format!("{dir} (override)"), text.clone()));
         }
-
-        let mut names_used: HashSet<String> = used.iter().map(|(_, t)| t.clone()).collect();
-        // The name that zan uses for an override of zan is used too, so
-        // that zan never calls a toolchain unused when zan runs it. elan
-        // reads its own overrides with no lookup, so they need nothing more.
+        // zan resolves its own overrides when it runs them.
         for (dir, text) in &settings.zan_overrides {
-            if let Ok(name) = parse_in(text, Path::new(dir), dirs) {
-                let resolved = resolve(&name, &names, channels, net);
-                names_used.extend(resolved.live.ok().into_iter().chain(resolved.cached));
-            }
+            let resolved = parse_in(text, Path::new(dir), dirs)
+                .ok()
+                .map(|name| resolve(&name, &names, channels, net))
+                .and_then(|r| r.live.ok().or(r.cached));
+            used.push((
+                format!("{dir} (override)"),
+                resolved.unwrap_or_else(|| text.clone()),
+            ));
         }
 
         // A link of elan into the store of zan uses its target, so that
         // a gc never breaks the link.
         for link in crate::elan_links(dirs) {
             if let Some(dir) = crate::link::store_dir(dirs, &link) {
-                names_used.insert(zan_version::from_dir_name(&dir));
+                used.push((
+                    format!("{} (link)", link.path.display()),
+                    zan_version::from_dir_name(&dir),
+                ));
             }
         }
 
+        let names_used: HashSet<&str> = used.iter().map(|(_, t)| t.as_str()).collect();
         let unused = installed
             .iter()
-            .filter(|t| !is_linked(t) && !names_used.contains(&t.name))
+            .filter(|t| !is_linked(t) && !names_used.contains(t.name.as_str()))
             .map(|t| t.name.clone())
             .collect();
         Ok(Self { unused, used })
@@ -337,6 +349,29 @@ impl Gc {
     pub fn to_text(&self) -> String {
         let mut text = pretty(&self.to_json());
         text.push('\n');
+        text
+    }
+
+    /// The text of `elan toolchain gc` with no `--json`. The lines are the
+    /// lines of elan, but the first one does not name `--delete`, because
+    /// zan does not run it.
+    pub fn to_list(&self) -> String {
+        let mut text = String::new();
+        if self.unused.is_empty() {
+            text.push_str("No unused toolchains found\n");
+        } else {
+            text.push_str(
+                "The following toolchains are not used by any known project; \
+                 run `elan toolchain uninstall <toolchain>` to remove one:\n",
+            );
+        }
+        for name in &self.unused {
+            let _ = writeln!(text, "- {name}");
+        }
+        text.push_str("Known projects:\n");
+        for (user, toolchain) in &self.used {
+            let _ = writeln!(text, "- {user}: {toolchain}");
+        }
         text
     }
 }
@@ -398,6 +433,24 @@ pub fn latest_installed(dirs: &Dirs, channel: Channel) -> Result<Option<String>,
     Ok(latest_local(&names, channel))
 }
 
+/// The toolchain that `name` means with no network, as `cached` of
+/// `elan dump-state`. This is `None` for a channel that has no installed
+/// toolchain, for `<origin>:lean-toolchain`, and for a channel that the
+/// origin does not have, such as `other/fork:beta`.
+pub fn without_network(
+    dirs: &Dirs,
+    name: &ToolchainName,
+    channels: Channels<'_>,
+) -> Result<Option<String>, Error> {
+    let list = installed(dirs)?;
+    let names: Vec<&str> = list.iter().map(|t| t.name.as_str()).collect();
+    let net = Net {
+        no_net: true,
+        offline: true,
+    };
+    Ok(resolve(name, &names, channels, net).cached)
+}
+
 /// A linked toolchain: a name with no origin whose directory is a symlink.
 /// elan calls it a custom toolchain.
 fn is_linked(toolchain: &InstalledToolchain) -> bool {
@@ -430,31 +483,6 @@ pub fn add_known_project(dirs: &Dirs, dir: &Path) {
     let _ = zan_fs::write_atomic(&path, roots.join("\n").as_bytes());
 }
 
-/// The lines of elan's `known-projects`. A missing file has no lines.
-fn known_projects(dirs: &Dirs) -> Result<Vec<String>, Error> {
-    let Some(home) = &dirs.elan_home else {
-        return Ok(Vec::new());
-    };
-    let path = home.join(KNOWN_PROJECTS);
-    match fs::read_to_string(&path) {
-        Ok(text) => Ok(text
-            .split('\n')
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(Error::io("read", path)(e)),
-    }
-}
-
-/// The toolchain in `dir/lean-toolchain`. elan skips a project whose file
-/// is missing or not valid.
-fn project_toolchain(dir: &Path, dirs: &Dirs) -> Option<ToolchainName> {
-    let text = fs::read_to_string(dir.join("lean-toolchain")).ok()?;
-    let line = text.lines().next()?.trim();
-    parse_in(line, dir, dirs).ok()
-}
-
 /// How a channel resolves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Net {
@@ -470,7 +498,12 @@ pub const NO_DOWNLOAD: &str = "error during download";
 
 /// Resolve a name as elan's `mk_toolchain_resolution`. `installed` is in
 /// elan's order.
-fn resolve(name: &ToolchainName, installed: &[&str], channels: Channels<'_>, net: Net) -> Resolved {
+pub(crate) fn resolve(
+    name: &ToolchainName,
+    installed: &[&str],
+    channels: Channels<'_>,
+    net: Net,
+) -> Resolved {
     let itself = || Resolved {
         live: Ok(name.to_string()),
         cached: Some(name.to_string()),
@@ -874,7 +907,7 @@ mod tests {
         fs::write(&file, "/p\n").unwrap();
         add_known_project(&dirs, Path::new("/q"));
         assert_eq!(fs::read_to_string(&file).unwrap(), "/p\n\n/q");
-        assert_eq!(known_projects(&dirs).unwrap(), ["/p", "/q"]);
+        assert_eq!(crate::known_projects(&dirs).unwrap(), ["/p", "/q"]);
     }
 
     #[cfg(unix)]
