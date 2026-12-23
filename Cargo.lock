@@ -2185,10 +2185,12 @@ dependencies = [
 name = "zan-trace"
 version = "0.0.10"
 dependencies = [
+ "libc",
  "serde_json",
  "sha2",
  "tempfile",
  "zan-errors",
+ "zan-fs",
  "zan-hash",
  "zan-imports",
 ]

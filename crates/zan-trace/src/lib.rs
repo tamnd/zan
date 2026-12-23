@@ -67,21 +67,29 @@
 //! built, or built only if an import changes. The importers get the hashes
 //! that Lake gives them: from the `.hash` files, from the bytes of the
 //! artifacts, or from the cache. The rules are in the `fetch` module.
+//!
+//! [`trace_workspace_with`] keeps the result of each module in a trace
+//! index with the facts of the files that it read, and takes it from there
+//! in the next run if nothing changed. The rules are in the `index` and
+//! `probe` modules.
 
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
 mod ahead;
+mod codec;
 mod epoch;
 mod error;
 mod fetch;
 mod file;
 mod format;
 mod import;
+mod index;
 pub mod json;
 mod known;
 mod module;
 mod name;
 mod options;
+mod probe;
 pub mod setup;
 mod tree;
 mod workspace;
@@ -94,6 +102,7 @@ pub use file::{
     read_hash_file, write_hash_file,
 };
 pub use import::{ExportInfo, ImportInfo, ModuleArtifacts, ResolvedImport};
+pub use index::{IndexConfig, IndexStats, SETTLE};
 pub use known::{
     KnownDep, KnownJob, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, is_known_widget_lakefile,
     lakefile_digest,
@@ -107,5 +116,5 @@ pub use options::{LeanOptions, OptionValue};
 pub use tree::BuildTrace;
 pub use workspace::{
     Class, Difference, Executable, Glob, Library, Package, Report, Target, Workspace,
-    trace_workspace,
+    trace_workspace, trace_workspace_with,
 };

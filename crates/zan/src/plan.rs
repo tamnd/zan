@@ -29,9 +29,28 @@ pub(crate) fn run(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Exit
 }
 
 fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
-    let mut loaded = load(global, "the plan")?.loaded;
-    let plan = zan_plan::plan(&mut loaded, &args.targets)
-        .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?;
+    let project = load(global, "the plan")?;
+    let mut loaded = project.loaded;
+    let config = index_on(args).then(|| {
+        let mut config = zan_plan::IndexConfig::new(
+            project.root.join(".lake").join("zan-trace-index"),
+            project.salt,
+        );
+        config.write = !global.frozen;
+        config
+    });
+    let plan = match &config {
+        Some(config) => {
+            let (plan, stats) = zan_plan::plan_with(&mut loaded, &args.targets, config)
+                .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?;
+            if global.verbose > 0 {
+                index_notes(&stats, out);
+            }
+            plan
+        }
+        None => zan_plan::plan(&mut loaded, &args.targets)
+            .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?,
+    };
     if out.mode() == Mode::Json {
         let event = Event::new("result", out.elapsed_ms())
             .field("ok", true)
@@ -45,6 +64,28 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
     Ok(())
 }
 
+/// If the plan uses the trace index: `ZAN_TRACE_INDEX=1` and no
+/// `--no-index`. The index is off by default until the differential tests
+/// have run on each system.
+fn index_on(args: &TargetsArgs) -> bool {
+    !args.no_index && std::env::var_os("ZAN_TRACE_INDEX").is_some_and(|v| v == "1")
+}
+
+/// With `--verbose`: what the index did, and why it was not read or not
+/// written.
+fn index_notes(stats: &zan_plan::IndexStats, out: &Output) {
+    out.note(&format!(
+        "trace index: {} modules reused, {} computed, {} stored{}",
+        stats.reused,
+        stats.computed,
+        stats.stored,
+        if stats.written { ", written" } else { "" }
+    ));
+    for note in &stats.notes {
+        out.note(&format!("trace index: {note}"));
+    }
+}
+
 /// The workspace of the project, ready for a plan. `zan why-rebuild` and
 /// `zan build` use it too.
 pub(crate) struct Project {
@@ -55,6 +96,9 @@ pub(crate) struct Project {
     pub(crate) ws: zan_workspace::Workspace,
     /// The name of the active toolchain.
     pub(crate) toolchain: String,
+    /// All that the plan reads outside the workspace: the tag, the githash
+    /// and the environment of Lake. The trace index keys on it.
+    pub(crate) salt: String,
 }
 
 /// How [`load_with`] reads a `lakefile.lean`.
@@ -153,6 +197,7 @@ pub(crate) fn load_with(
         root: found.dir.clone(),
         ws,
         toolchain: name,
+        salt: format!("{setup:?}"),
     })
 }
 

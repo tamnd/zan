@@ -7,7 +7,10 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zan_imports::Name;
-use zan_trace::{Action, Epoch, Library, Report, Restore, Target, Unknown, trace_workspace};
+use zan_trace::{
+    Action, Epoch, IndexConfig, IndexStats, Library, Report, Restore, Target, Unknown,
+    trace_workspace, trace_workspace_with,
+};
 
 use crate::Error;
 use crate::config::{Loaded, spec_name};
@@ -220,10 +223,40 @@ impl Plan {
 ///
 /// A spec that names no target, as Lake fails for it.
 pub fn plan(loaded: &mut Loaded, specs: &[String]) -> Result<Plan, Error> {
+    plan_by(loaded, specs, trace_workspace)
+}
+
+/// [`plan`], with the trace index of `config`: the traces of the modules
+/// whose files did not change come from the index (see
+/// [`zan_trace::trace_workspace_with`]). The plan is the same as the plan
+/// of [`plan`].
+///
+/// # Errors
+///
+/// A spec that names no target, as for [`plan`].
+pub fn plan_with(
+    loaded: &mut Loaded,
+    specs: &[String],
+    config: &IndexConfig,
+) -> Result<(Plan, IndexStats), Error> {
+    let mut stats = IndexStats::default();
+    let plan = plan_by(loaded, specs, |ws| {
+        let (reports, s) = trace_workspace_with(ws, config);
+        stats = s;
+        reports
+    })?;
+    Ok((plan, stats))
+}
+
+fn plan_by(
+    loaded: &mut Loaded,
+    specs: &[String],
+    trace: impl FnOnce(&zan_trace::Workspace) -> Vec<Report>,
+) -> Result<Plan, Error> {
     let mut not_planned = Vec::new();
     let targets = select(loaded, specs, &mut not_planned)?;
     loaded.workspace.targets = Some(targets);
-    let reports = trace_workspace(&loaded.workspace);
+    let reports = trace(&loaded.workspace);
     let mut plan = sort(loaded, &reports);
     not_planned.extend(package_lines(loaded, &reports));
     plan.not_planned = not_planned;

@@ -16,26 +16,32 @@
 //! disk. If Lake builds an import again, the artifacts of the import can
 //! change, and so can the trace of the module.
 
+mod indexed;
+
 use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use zan_hash::Hash;
 use zan_imports::{Header, Name, Part};
 
 use crate::ahead::{self, Files};
 use crate::epoch::Epoch;
 use crate::fetch::{self, Action, Fetched, Restore, Saved};
-use crate::file::{Input, InputValue, TraceFile};
+use crate::file::{Form, Input, InputValue, TraceFile};
 use crate::import::{ExportInfo, ImportInfo, ResolvedImport};
+use crate::index::{Index, IndexConfig, IndexStats};
 use crate::known::{KnownDep, KnownJob};
 use crate::module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
     recorded_extra_dep,
 };
 use crate::options::LeanOptions;
+use crate::probe::{self, Fact, Kept, Seen};
 use crate::tree::BuildTrace;
+use indexed::Session;
 
 /// A module glob of a library (`Glob`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +66,7 @@ impl Glob {
 
     /// `Glob.forEachModuleIn`: the modules of the glob in the source
     /// directory. A directory that cannot be read gives no modules.
-    fn modules(&self, src_dir: &Path, out: &mut Vec<Name>) {
+    pub(crate) fn modules(&self, src_dir: &Path, out: &mut Vec<Name>) {
         match self {
             Glob::One(n) => out.push(n.clone()),
             Glob::Submodules(n) => walk(&module_path(src_dir, n, None), n, out),
@@ -312,24 +318,80 @@ pub struct Report {
 /// [`Class::SameTree`] alone does not mean "up to date": the artifacts must
 /// be there too. [`Report::action`] checks them, as Lake does.
 pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
-    let nodes = graph(ws);
+    run(ws, None)
+}
+
+/// [`trace_workspace`] with the trace index of `config`: a module whose
+/// facts, settings and imports are the same as in the last run takes its
+/// result from the index. The reports are the same as without the index.
+///
+/// The index is used only on Unix for now. On other systems this is
+/// [`trace_workspace`], and the stats say why.
+pub fn trace_workspace_with(ws: &Workspace, config: &IndexConfig) -> (Vec<Report>, IndexStats) {
+    let mut stats = IndexStats::default();
+    if !cfg!(unix) {
+        stats
+            .notes
+            .push("the trace index is only on Unix for now".to_owned());
+        return (run(ws, None), stats);
+    }
+    let start = std::time::Instant::now();
+    let mut session = Session::open(ws, config, &mut stats);
+    let opened = start.elapsed();
+    let reports = run(ws, session.as_mut());
+    let ran = start.elapsed();
+    if let Some(session) = session {
+        session.finish(&mut stats);
+    }
+    stats.notes.push(format!(
+        "times: open {opened:.1?}, run {:.1?}, finish {:.1?}",
+        ran.saturating_sub(opened),
+        start.elapsed().saturating_sub(ran)
+    ));
+    (reports, stats)
+}
+
+/// [`trace_workspace`], with an index if there is a session.
+fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Report> {
+    let nodes = graph(ws, session.as_deref_mut());
+    let skip = session
+        .as_deref_mut()
+        .map_or_else(|| vec![false; nodes.len()], |s| s.prepare(&nodes));
     let cx = Context {
         ws,
         epoch: Epoch::for_tag(&ws.tag),
         nodes: &nodes,
-        restorable: vec![OnceCell::new(); ws.packages.len()],
-        jobs: vec![OnceCell::new(); ws.packages.len()],
+        restorable: (0..ws.packages.len()).map(|_| OnceCell::new()).collect(),
+        jobs: (0..ws.packages.len()).map(|_| OnceCell::new()).collect(),
     };
     let order = order(&nodes);
     let epoch = cx.epoch;
-    let job = |i: usize| files(ws, epoch, &nodes[order[i]]);
+    // A module that will likely come from the index reads nothing.
+    let job = |i: usize| {
+        let id = order[i];
+        if skip[id] {
+            Files::default()
+        } else {
+            files(ws, epoch, &nodes[id])
+        }
+    };
     let mut done: Vec<Option<Done>> = vec![None; nodes.len()];
     ahead::ahead(order.len(), job, |progress| {
         for (i, &id) in order.iter().enumerate() {
             progress.start(i);
-            done[id] = Some(evaluate(&cx, id, &done));
+            let d = match session.as_deref_mut() {
+                Some(s) => s.step(&cx, id, &done),
+                None => evaluate(&cx, id, &done),
+            };
+            done[id] = Some(d);
         }
     });
+    reports(ws, &nodes, done)
+}
+
+/// The reports of the modules, in the order of the packages, then of the
+/// names.
+fn reports(ws: &Workspace, nodes: &[Node], done: Vec<Option<Done>>) -> Vec<Report> {
     let mut reports: Vec<(usize, Report)> = nodes
         .iter()
         .zip(done)
@@ -368,15 +430,17 @@ struct Context<'a> {
     epoch: Option<Epoch>,
     nodes: &'a [Node],
     /// For each package, whether Lake's artifact cache has outputs of it.
-    restorable: Vec<OnceCell<bool>>,
+    restorable: Vec<OnceCell<Kept<bool>>>,
     /// For each package, the job of its known custom target.
-    jobs: Vec<OnceCell<Result<KnownJob, String>>>,
+    jobs: Vec<OnceCell<Kept<Result<KnownJob, String>>>>,
 }
 
 impl Context<'_> {
     /// The job of the known custom target of a library of the package.
     fn job(&self, p: usize, dep: &KnownDep) -> &Result<KnownJob, String> {
-        self.jobs[p].get_or_init(|| dep.job(self.epoch, self.ws.packages[p].cache_write))
+        self.jobs[p]
+            .get_or_init(|| Kept::of(|| dep.job(self.epoch, self.ws.packages[p].cache_write)))
+            .get()
     }
 
     /// Whether Lake can find the outputs of a module of the package in
@@ -390,14 +454,18 @@ impl Context<'_> {
         if saved.file().is_some_and(|f| f.outputs.is_some()) {
             return true;
         }
-        *self.restorable[p].get_or_init(|| {
-            let dir = self
-                .ws
-                .lake_cache
-                .join("outputs")
-                .join(pkg.name.to_string_unescaped());
-            std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some())
-        })
+        *self.restorable[p]
+            .get_or_init(|| {
+                Kept::of(|| {
+                    let dir = self
+                        .ws
+                        .lake_cache
+                        .join("outputs")
+                        .join(pkg.name.to_string_unescaped());
+                    probe::read_dir(&dir).is_ok_and(|mut d| d.next().is_some())
+                })
+            })
+            .get()
     }
 }
 
@@ -409,9 +477,15 @@ struct Node {
     owner: Option<(usize, LibId)>,
     /// A reason why the trace cannot be known that comes before the trace.
     problem: Option<Unknown>,
-    source: Vec<u8>,
+    /// The bytes of the source, if zan read them: a header from the index
+    /// needs no bytes until zan computes the trace.
+    source: Option<Vec<u8>>,
     source_path: String,
+    /// The fact of the source file, if the module has a library.
+    source_fact: Option<Fact>,
     header: Header,
+    /// Why the header of the source cannot be read, if it cannot.
+    header_error: Option<Unknown>,
     /// For each import of the header, the module of the workspace that it
     /// names.
     imports: Vec<Option<usize>>,
@@ -442,6 +516,9 @@ enum Export {
     Pending(&'static str),
     /// zan does not know it. The value says why.
     Unknown(String),
+    /// It is known, from the trace index: the hashes of the nine traces,
+    /// and whether the module is recorded (see [`ExportInfo::hashes`]).
+    Indexed([Hash; 9], bool),
 }
 
 /// Why the input hash of a module is not known before Lake runs.
@@ -467,7 +544,7 @@ fn find(ws: &Workspace, module: &Name) -> Vec<(usize, usize)> {
 }
 
 /// The modules of the libraries and all their imports in the workspace.
-fn graph(ws: &Workspace) -> Vec<Node> {
+fn graph(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Node> {
     let mut ids: HashMap<Name, usize> = HashMap::new();
     let mut nodes: Vec<Node> = Vec::new();
     let mut queue = VecDeque::new();
@@ -478,8 +555,13 @@ fn graph(ws: &Workspace) -> Vec<Node> {
                 continue;
             }
             let mut names = Vec::new();
-            for glob in &lib.globs {
-                glob.modules(&lib.src_dir, &mut names);
+            for (g, glob) in lib.globs.iter().enumerate() {
+                match session.as_deref_mut() {
+                    Some(s) if !matches!(glob, Glob::One(_)) => {
+                        s.modules((p, l, g), glob, &lib.src_dir, &mut names);
+                    }
+                    _ => glob.modules(&lib.src_dir, &mut names),
+                }
             }
             for name in names {
                 let id = intern(ws, &mut ids, &mut nodes, &mut queue, name);
@@ -506,7 +588,12 @@ fn graph(ws: &Workspace) -> Vec<Node> {
     // are read together. The nodes get the same ids as one by one.
     while !queue.is_empty() {
         let level: Vec<usize> = queue.drain(..).collect();
-        load_level(ws, &mut nodes, &level);
+        load_level(
+            ws,
+            &mut nodes,
+            &level,
+            session.as_deref().and_then(Session::old),
+        );
         for id in level {
             let names: Vec<Name> = nodes[id]
                 .header
@@ -575,9 +662,11 @@ fn push(
         name: name.clone(),
         owner,
         problem,
-        source: Vec::new(),
+        source: None,
         source_path: String::new(),
+        source_fact: None,
         header: Header::default(),
+        header_error: None,
         imports: Vec::new(),
     });
     ids.insert(name, id);
@@ -610,57 +699,105 @@ fn root(
     }
 }
 
-/// Read and parse the sources of the nodes `level`, with many threads.
-fn load_level(ws: &Workspace, nodes: &mut [Node], level: &[usize]) {
-    let (ids, paths): (Vec<usize>, Vec<PathBuf>) = level
+/// Read and parse the sources of the nodes `level`, with many threads. A
+/// source whose fact is the same as in the index takes its header from
+/// the index, and zan does not read it.
+fn load_level(ws: &Workspace, nodes: &mut [Node], level: &[usize], index: Option<&Index>) {
+    let (ids, wants): (Vec<usize>, Vec<Want<'_>>) = level
         .iter()
         .filter_map(|&id| {
             let (p, l) = nodes[id].owner?;
             let src_dir = &ws.packages[p].library(l).src_dir;
-            Some((id, module_path(src_dir, &nodes[id].name, Some("lean"))))
+            let path = module_path(src_dir, &nodes[id].name, Some("lean"));
+            let known = index.and_then(|index| indexed::header(index, &nodes[id].name, &path));
+            Some((id, Want { path, known }))
         })
         .unzip();
-    for ((id, path), source) in ids
-        .into_iter()
-        .zip(&paths)
-        .zip(ahead::map(&paths, read_source))
-    {
-        load(&mut nodes[id], path, source);
+    let sources = ahead::map_each(&wants, |want| {
+        if let Some((seen, header)) = &want.known
+            && probe::stat(&want.path) == *seen
+            && let Some(header) = crate::codec::In::new(header).header()
+        {
+            return (None, header, *seen);
+        }
+        read_source(&want.path)
+    });
+    for ((id, want), source) in ids.into_iter().zip(wants).zip(sources) {
+        load(&mut nodes[id], want.path, source);
     }
 }
 
-/// The bytes of a source file and its header.
-struct Source {
-    bytes: Vec<u8>,
-    header: Result<Header, Unknown>,
+/// A source file to load, with what the index knows of it: the fact of
+/// the file and the bytes of its header.
+struct Want<'a> {
+    path: PathBuf,
+    known: Option<(Seen, &'a [u8])>,
 }
 
-/// Read and parse a source file. `None` if the read fails.
-fn read_source(path: &Path) -> Option<Source> {
-    let bytes = std::fs::read(path).ok()?;
-    let header = match std::str::from_utf8(&bytes) {
+/// The bytes of a source file if zan read them, its header and its fact.
+type Source = (Option<Vec<u8>>, Result<Header, Unknown>, Seen);
+
+/// Read and parse a source file. A file that cannot be read has no
+/// bytes. Its fact comes from the failed read itself: "not there", or an
+/// error that the index does not keep.
+fn read_source(path: &Path) -> Source {
+    let (bytes, seen) = probe::read_with_fp(path);
+    let Ok(bytes) = bytes else {
+        let why = Unknown::MissingSource(path.to_string_lossy().into_owned());
+        return (None, Err(why), seen);
+    };
+    let header = parse_header(path, &bytes);
+    (Some(bytes), header, seen)
+}
+
+/// The header of a source file.
+fn parse_header(path: &Path, bytes: &[u8]) -> Result<Header, Unknown> {
+    match std::str::from_utf8(bytes) {
         Ok(text) => zan_imports::parse(text)
             .map_err(|e| Unknown::Header(format!("{}:{e}", path.to_string_lossy()))),
         Err(_) => Err(Unknown::NotUtf8(path.to_string_lossy().into_owned())),
-    };
-    Some(Source { bytes, header })
+    }
 }
 
-/// Fill a node from its source file at `path`, as [`read_source`] read it.
-fn load(node: &mut Node, path: &Path, source: Option<Source>) {
+/// Fill a node from its source file at `path`.
+fn load(node: &mut Node, path: PathBuf, (bytes, header, seen): Source) {
     node.source_path = path.to_string_lossy().into_owned();
-    let Some(source) = source else {
-        node.problem
-            .get_or_insert(Unknown::MissingSource(node.source_path.clone()));
-        return;
-    };
-    match source.header {
+    node.source_fact = Some(Fact { path, seen });
+    match header {
         Ok(header) => node.header = header,
         Err(why) => {
-            node.problem.get_or_insert(why);
+            node.problem.get_or_insert(why.clone());
+            node.header_error = Some(why);
         }
     }
-    node.source = source.bytes;
+    node.source = bytes;
+}
+
+/// The bytes of the source of a module, for its trace. A header from the
+/// index has no bytes yet: they are read now, and a file that changed
+/// since its header was taken must have the same header.
+fn source_bytes(node: &Node) -> Result<std::borrow::Cow<'_, [u8]>, Unknown> {
+    if let Some(bytes) = &node.source {
+        return Ok(bytes.as_slice().into());
+    }
+    let Some(fact) = &node.source_fact else {
+        return Ok(Vec::new().into());
+    };
+    let (bytes, seen) = probe::read_with_fp(&fact.path);
+    let Ok(bytes) = bytes else {
+        probe::spoil();
+        return Err(Unknown::MissingSource(node.source_path.clone()));
+    };
+    if seen != fact.seen {
+        probe::spoil();
+        if parse_header(&fact.path, &bytes).ok().as_ref() != Some(&node.header) {
+            return Err(Unknown::Header(format!(
+                "{}: the file changed while zan read it",
+                node.source_path
+            )));
+        }
+    }
+    Ok(bytes.into())
 }
 
 /// The files that [`evaluate`] reads for a module, to read them ahead.
@@ -728,7 +865,7 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
     let lib = pkg.library(li);
     let native = lib.should_precompile || imports().any(|d| d.native);
     let path = module_path(&pkg.lib_dir, &node.name, Some("trace"));
-    let saved = match std::fs::read(&path) {
+    let saved = match probe::read(&path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Saved::Missing,
         // A trace that is there but cannot be read, such as a directory,
         // is a Lake error, not a missing trace.
@@ -740,6 +877,11 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
             Err(e) => Saved::Invalid(e.to_string()),
         },
     };
+    // With no trace, or a trace that Lake cannot read or of an old form,
+    // Lake decides by the times of the files. The index does not keep it.
+    if !matches!(&saved, Saved::Ok(f) if matches!(f.form, Form::Schema(_))) {
+        probe::spoil();
+    }
     let computed = compute(cx, id, (pi, lib), saved.file(), done);
     let class = class_of(&saved, &computed, &path, &node.source_path);
     let notes: Vec<&str> = imports().filter_map(|d| d.note.as_deref()).collect();
@@ -984,14 +1126,19 @@ fn compute(
     if let Some(what) = &lib.unknown {
         return Err(Blocked::Unknown(Unknown::Config(what.clone())));
     }
+    let indexed = indexed_exports(nodes, node, done);
     let mut resolved = Vec::new();
     let mut unknown = None;
     let mut pending: Vec<Name> = Vec::new();
     let mut first_how = "";
-    for (import, imp) in node.header.imports.iter().zip(&node.imports) {
+    for ((import, imp), from_index) in node.header.imports.iter().zip(&node.imports).zip(&indexed) {
         let Some(imp) = *imp else {
             continue;
         };
+        if let Some(export) = from_index {
+            resolved.push(ResolvedImport { import, export });
+            continue;
+        }
         let d = done[imp]
             .as_ref()
             .ok_or_else(|| Blocked::Unknown(Unknown::Cycle(nodes[imp].name.to_string())))?;
@@ -1011,6 +1158,7 @@ fn compute(
             Export::Unknown(why) => {
                 unknown.get_or_insert_with(|| Unknown::Import(format!("{} {why}", import.module)));
             }
+            Export::Indexed(..) => {}
         }
     }
     if let Some(why) = unknown {
@@ -1020,6 +1168,7 @@ fn compute(
         return Err(Blocked::Pending(pending, first_how));
     }
     let native = native_libs(nodes, id, pkg, lib, done);
+    let source = source_bytes(node).map_err(Blocked::Unknown)?;
     let extra_dep = match (&lib.known_dep, &lib.custom_deps) {
         (Some(dep), _) => match cx.job(pi, dep) {
             // Lake registers the target, so its job is one leaf.
@@ -1052,7 +1201,7 @@ fn compute(
     let input = ModuleInput {
         name: &node.name,
         source_path: &node.source_path,
-        source: &node.source,
+        source: &source,
         is_module: node.header.is_module,
         imports: &info,
         package: &pkg.name,
@@ -1067,6 +1216,23 @@ fn compute(
         toolchain: &cx.ws.toolchain,
     };
     Ok((module_trace(epoch, &input), info))
+}
+
+/// For each import of the node, its export information if it came from
+/// the index.
+fn indexed_exports(nodes: &[Node], node: &Node, done: &[Option<Done>]) -> Vec<Option<ExportInfo>> {
+    node.imports
+        .iter()
+        .map(|imp| {
+            let i = (*imp)?;
+            match &done[i].as_ref()?.export {
+                Export::Indexed(hashes, recorded) => {
+                    Some(ExportInfo::from_hashes(&nodes[i].name, *hashes, *recorded))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// The native libraries that can enter the trace of a module. zan does
@@ -1208,8 +1374,11 @@ pub(crate) fn module_path(base: &Path, module: &Name, ext: Option<&str>) -> Path
 
 /// `Lean.forEachModuleInDir`: each `.lean` file under the directory, as a
 /// module under `prefix`.
+///
+/// The type of an entry comes from the listing, as `Path::is_dir` gives
+/// it. Only a symbolic link is followed, with its own fact.
 fn walk(dir: &Path, prefix: &Name, out: &mut Vec<Name>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = probe::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -1217,8 +1386,12 @@ fn walk(dir: &Path, prefix: &Name, out: &mut Vec<Name>) {
         let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
+        let is_dir = match probe::file_type(&entry) {
+            Ok(t) if !t.is_symlink() => t.is_dir(),
+            _ => probe::follow(&path).is_ok_and(|m| m.is_dir()),
+        };
         let mut name = prefix.clone();
-        if path.is_dir() {
+        if is_dir {
             name.push(Part::Str(file_name));
             walk(&path, &name, out);
         } else if path.extension().is_some_and(|e| e == "lean") {

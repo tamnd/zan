@@ -39,6 +39,12 @@ name: trace_diff
 # warns), and for each such tag it prints the files of src/lake/Lake that
 # changed from the nearest tested tag.
 #
+# The `index` job gets all of Mathlib with `zan cache get` and checks that
+# the plan with the trace index (`ZAN_TRACE_INDEX=1`) is the plan with
+# `--no-index`, after changes. It writes the times of a no-op plan with and
+# with no index, of a first run and of a cold run, for a target of about
+# 3,900 modules and for all of Mathlib.
+#
 # Each week, the `newest` job plans all of Mathlib at its newest tag, after
 # `zan cache get`. It fails if the plan is not exact, for example for a
 # ProofWidgets lakefile that zan does not know yet, and prints its digest.
@@ -688,6 +694,210 @@ jobs:
         with:
           name: trace-diff-cache-${{ env.MATHLIB_TAG }}
           path: ${{ runner.temp }}/plan-cache
+          if-no-files-found: warn
+          retention-days: 14
+
+  index:
+    name: The trace index on Mathlib v4.36.0
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      # The differential test of the trace index, with many random
+      # changes: each report with the index must be the report with none.
+      - name: Random changes, 5,000 steps
+        run: |
+          seed=$(date +%s)
+          echo "seed $seed"
+          ZAN_INDEX_STEPS=5000 ZAN_INDEX_SEED=$seed \
+            cargo test --release --locked -p zan-trace --test trace_index -- --nocapture
+      - name: Build zan
+        # The times come also when the random test fails.
+        if: ${{ !cancelled() }}
+        run: |
+          # A release build, so that the times mean something.
+          cargo build --release --locked -p zan
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cp target/release/zan "$bin/"
+          for proxy in lean lake; do ln -s zan "$bin/$proxy"; done
+          rm -rf target
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "PROJECT=$RUNNER_TEMP/indexproj" >> "$GITHUB_ENV"
+      - name: Make a project with all of Mathlib
+        if: ${{ !cancelled() }}
+        run: |
+          cd "$RUNNER_TEMP"
+          zan new indexproj --mathlib="$MATHLIB_TAG" --no-artifacts
+          cd "$PROJECT"
+          zan cache get
+      # After each change, the plan with the index must be the same as
+      # the plan with --no-index, byte for byte. The times are those of
+      # the whole `zan plan` command, with the lakefiles.
+      - name: Check and time the trace index
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}/indexproj
+        run: |
+          out="$RUNNER_TEMP/plan-index"
+          mkdir -p "$out"
+          status=0
+          fail() { echo "::error::$1"; status=1; }
+          drop_caches() { sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null; }
+          index=.lake/zan-trace-index
+          # plan FILE ARG...: the plan of `zan plan ARG...`, as JSON.
+          plan() {
+            local file=$1
+            shift
+            zan --json plan "$@" | jq -c 'select(.type == "result") | .data' > "$file" \
+              || fail "zan plan $* failed"
+          }
+          # same CASE TARGET: the plan with the index (twice) is the plan
+          # with no index.
+          same() {
+            plan "$out/$1-none.json" --no-index "$2"
+            for run in first again; do
+              ZAN_TRACE_INDEX=1 plan "$out/$1-$run.json" "$2"
+              cmp -s "$out/$1-none.json" "$out/$1-$run.json" \
+                || fail "$1: the plan with the index ($run) is not the plan with no index"
+            done
+          }
+          # times N ARG...: the times of N runs of `zan plan ARG...` in
+          # microseconds, sorted.
+          times() {
+            local n=$1
+            shift
+            for _ in $(seq "$n"); do
+              local start
+              start=$(date +%s%N)
+              zan plan "$@" > /dev/null 2>&1
+              echo $(( ($(date +%s%N) - start) / 1000 ))
+            done | sort -n
+          }
+          stats() {
+            awk '{ a[NR] = $1 } END {
+              i = int(NR * 0.95); if (i < NR * 0.95) i++
+              printf "p50 %.1f ms, p95 %.1f ms", a[int((NR + 1) / 2)] / 1000, a[i] / 1000
+            }'
+          }
+          median() { sort -n | awk '{ a[NR] = $1 } END { printf "%.1f", a[int((NR + 1) / 2)] / 1000 }'; }
+
+          # A target with about 3,900 modules, as in spec 10.3.9. A name
+          # that this Mathlib does not have is left out.
+          small=""
+          best=100000
+          for m in Mathlib.Analysis.SpecialFunctions.Gamma.Basic \
+            Mathlib.Analysis.Complex.CauchyIntegral Mathlib.Analysis.Fourier.PoissonSummation \
+            Mathlib.Analysis.Distribution.SchwartzSpace Mathlib.NumberTheory.LSeries.RiemannZeta \
+            Mathlib.NumberTheory.ModularForms.JacobiTheta.TwoVariable \
+            Mathlib.NumberTheory.NumberField.ClassNumber Mathlib.NumberTheory.Cyclotomic.PID \
+            Mathlib.AlgebraicGeometry.EllipticCurve.Group Mathlib.MeasureTheory.Integral.Bochner.Basic; do
+            n=$(zan --json plan --no-index "$m" 2> /dev/null \
+              | jq 'select(.type == "result") | [.data.counts[]] | add' || true)
+            echo "$m: ${n:-no} modules"
+            [ -n "$n" ] || continue
+            d=$(( n > 3900 ? n - 3900 : 3900 - n ))
+            if [ "$d" -lt "$best" ]; then best=$d; small=$m; fi
+          done
+          [ -n "$small" ] || { echo "::error::no target"; exit 1; }
+          [ "$best" -le 600 ] || echo "::warning::$small is $best modules from 3,900"
+
+          {
+            echo "### The trace index"
+            echo
+            echo "| target | modules | no-op, index | no-op, no index | first run, index / no index | one edit, index / no index | cold, index / no index |"
+            echo "| --- | --- | --- | --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for t in "$small" Mathlib; do
+            echo "::group::$t"
+            n=$(zan --json plan --no-index "$t" | jq 'select(.type == "result") | [.data.counts[]] | add')
+            rm -f "$index"
+            # The settle time: the index keeps no fact newer than 4 s.
+            sleep 5
+            same "$t" "$t"
+            [ -f "$index" ] || fail "$t: zan plan wrote no index"
+            # A run with no change must take the modules from the index.
+            notes=$(ZAN_TRACE_INDEX=1 zan -v plan "$t" 2>&1 > /dev/null | grep 'trace index' || true)
+            echo "$notes"
+            if [ -z "$notes" ] || grep -qE ' 0 modules reused|damaged|checksum' <<< "$notes"; then
+              fail "$t: a run with no change did not use the index"
+            fi
+            noop=$(ZAN_TRACE_INDEX=1 times 100 "$t" | stats)
+            base=$(times 20 --no-index "$t" | stats)
+            # A first run writes the index. In turns with no index.
+            : > "$out/first-index.txt"
+            : > "$out/first-none.txt"
+            for _ in $(seq 10); do
+              rm -f "$index"
+              ZAN_TRACE_INDEX=1 times 1 "$t" >> "$out/first-index.txt"
+              times 1 --no-index "$t" >> "$out/first-none.txt"
+            done
+            first="$(median < "$out/first-index.txt") / $(median < "$out/first-none.txt") ms"
+            # Where the time of a first run goes.
+            rm -f "$index"
+            ZAN_TRACE_INDEX=1 zan -v plan "$t" 2>&1 > /dev/null | grep 'trace index' | sed 's/^/first run: /' || true
+            # One edit of the file of the target: the run computes it and
+            # writes all other entries again. Before each edit the index
+            # is full: the file is older than the settle time, and a run
+            # kept it.
+            src=".lake/packages/mathlib/$(tr . / <<< "$t").lean"
+            cp "$src" "$out/edit.bak"
+            : > "$out/edit-index.txt"
+            : > "$out/edit-none.txt"
+            for i in $(seq 10); do
+              sleep 5
+              ZAN_TRACE_INDEX=1 zan plan "$t" > /dev/null
+              printf '\n-- zan: edit %s\n' "$i" >> "$src"
+              ZAN_TRACE_INDEX=1 times 1 "$t" >> "$out/edit-index.txt"
+              times 1 --no-index "$t" >> "$out/edit-none.txt"
+            done
+            sleep 5
+            ZAN_TRACE_INDEX=1 zan plan "$t" > /dev/null
+            printf '\n-- zan: edit 11\n' >> "$src"
+            ZAN_TRACE_INDEX=1 zan -v plan "$t" 2>&1 > /dev/null | grep 'trace index' | sed 's/^/one edit: /' || true
+            cp "$out/edit.bak" "$src"
+            edit="$(median < "$out/edit-index.txt") / $(median < "$out/edit-none.txt") ms"
+            : > "$out/cold-index.txt"
+            : > "$out/cold-none.txt"
+            for _ in $(seq 5); do
+              rm -f "$index"
+              drop_caches
+              ZAN_TRACE_INDEX=1 times 1 "$t" >> "$out/cold-index.txt"
+              drop_caches
+              times 1 --no-index "$t" >> "$out/cold-none.txt"
+            done
+            cold="$(median < "$out/cold-index.txt") / $(median < "$out/cold-none.txt") ms"
+            echo "| $t | $n | $noop | $base | $first | $edit | $cold |" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          done
+
+          # Changes in Mathlib, with the index of all of Mathlib.
+          sleep 5
+          ZAN_TRACE_INDEX=1 zan plan Mathlib > /dev/null
+          file=.lake/packages/mathlib/Mathlib/Order/Basic.lean
+          cp "$file" "$out/Basic.lean.bak"
+          printf '\n-- zan: an edit\n' >> "$file"
+          same edit Mathlib
+          touch "$file"
+          same touch Mathlib
+          cp "$out/Basic.lean.bak" "$file"
+          same revert Mathlib
+          sleep 5
+          same revert-settled Mathlib
+          rm -f "$index"
+          ZAN_TRACE_INDEX=1 zan --frozen plan Mathlib > /dev/null
+          [ ! -e "$index" ] || fail "frozen: zan plan wrote the index"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trace-diff-index-${{ env.MATHLIB_TAG }}
+          path: ${{ runner.temp }}/plan-index
           if-no-files-found: warn
           retention-days: 14
 

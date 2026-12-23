@@ -55,6 +55,20 @@ impl ModuleArtifacts {
     }
 }
 
+/// The captions of the traces of [`ExportInfo`] after the module name, in
+/// the order of the fields.
+const CAPTIONS: [&str; 9] = [
+    ":importArts",
+    ":importArts (meta)",
+    ":importArts (leanir)",
+    ":importAllArts",
+    " transitive imports (public)",
+    " transitive imports (meta)",
+    " transitive imports (all)",
+    " transitive imports (legacy)",
+    " transitive imports (leanir)",
+];
+
 /// What an importer needs from an imported module (`ModuleExportInfo` and
 /// `ModuleMetaExportInfo`).
 ///
@@ -131,6 +145,74 @@ impl ExportInfo {
             ir_sig_trans: info.ir_sig_trans.clone(),
             recorded: info.recorded,
         })
+    }
+
+    /// The hashes of the nine traces, and whether the module is recorded,
+    /// for the trace index. `None` if a trace has inputs or a caption that
+    /// [`ExportInfo::from_hashes`] does not give back.
+    pub(crate) fn hashes(&self, name: &Name) -> Option<([Hash; 9], bool)> {
+        let name = name.to_string();
+        let same = self.parts().iter().zip(CAPTIONS).all(|(t, what)| {
+            t.inputs.is_empty() && t.caption.strip_prefix(name.as_str()) == Some(what)
+        });
+        same.then(|| (self.parts().map(|t| t.hash), self.recorded))
+    }
+
+    /// The export information of the module `name` from the hashes that
+    /// [`ExportInfo::hashes`] gives.
+    pub(crate) fn from_hashes(name: &Name, hashes: [Hash; 9], recorded: bool) -> ExportInfo {
+        let [
+            arts,
+            meta_arts,
+            ir_sig_arts,
+            all_arts,
+            trans,
+            meta_trans,
+            all_trans,
+            legacy,
+            ir_sig,
+        ] = hashes;
+        let name = name.to_string();
+        let t = |hash: Hash, i: usize| BuildTrace::of_hash(hash, format!("{name}{}", CAPTIONS[i]));
+        ExportInfo {
+            arts: t(arts, 0),
+            meta_arts: t(meta_arts, 1),
+            ir_sig_arts: t(ir_sig_arts, 2),
+            all_arts: t(all_arts, 3),
+            trans: t(trans, 4),
+            meta_trans: t(meta_trans, 5),
+            all_trans: t(all_trans, 6),
+            legacy_trans: t(legacy, 7),
+            ir_sig_trans: t(ir_sig, 8),
+            recorded,
+        }
+    }
+
+    /// The nine traces, in the order of the fields.
+    fn parts(&self) -> [&BuildTrace; 9] {
+        let ExportInfo {
+            arts,
+            meta_arts,
+            ir_sig_arts,
+            all_arts,
+            trans,
+            meta_trans,
+            all_trans,
+            legacy_trans,
+            ir_sig_trans,
+            recorded: _,
+        } = self;
+        [
+            arts,
+            meta_arts,
+            ir_sig_arts,
+            all_arts,
+            trans,
+            meta_trans,
+            all_trans,
+            legacy_trans,
+            ir_sig_trans,
+        ]
     }
 
     /// Mark that the module of this information has a recorded trace, so
