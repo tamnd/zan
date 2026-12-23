@@ -2741,6 +2741,9 @@ mod tests {
                     assert!(check_now(&bytes).is_some(), "{}", file.display());
                 }
                 let modified = fs::metadata(&file).unwrap().modified().unwrap();
+                // A source is not racy here, so only its ctime shows the
+                // change. A change in the same tick gives the same stat.
+                next_tick(&file);
                 fs::write(&file, "y").unwrap();
                 set_mtime(&file, modified);
                 assert_eq!(fs::metadata(&file).unwrap().len(), 1);
@@ -2922,6 +2925,20 @@ mod tests {
         perms.set_readonly(true);
         fs::set_permissions(cache.join("A.ilean"), perms).unwrap();
         assert_eq!(check_now(&bytes), None, "the ctime only");
+    }
+
+    /// Wait until a change gives a file another ctime than the ctime of
+    /// `file`. The kernel takes the times of files from a clock with ticks
+    /// of some milliseconds. The probe is in another directory, so that the
+    /// directories of the test do not change.
+    fn next_tick(file: &Path) {
+        let ctime = |meta: fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+        let before = ctime(fs::metadata(file).unwrap());
+        let mut probe = tempfile::NamedTempFile::new().unwrap();
+        while ctime(probe.as_file().metadata().unwrap()) == before {
+            std::thread::sleep(Duration::from_millis(1));
+            probe.write_all(b"x").unwrap();
+        }
     }
 
     /// Set the mtime of `file` to `time`.
