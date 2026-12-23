@@ -270,6 +270,22 @@ fn a_newer_toolchain_of_a_dependency_writes_both_files() {
     let home = Home::new();
     let (_, url) = home.package("dep", V38);
     let ws = home.workspace("leanprover/lean4:v4.37.0", &url);
+    // A dry run says that it would update the toolchain.
+    for args in [
+        &["update", "--dry-run"][..],
+        &["update", "--lake-compat", "--dry-run"],
+    ] {
+        let stderr = ok(&home.zan(&ws, args));
+        assert!(
+            stderr.contains(&format!("would update toolchain to '{V38}'")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("updating toolchain"), "{stderr}");
+        assert_eq!(
+            fs::read_to_string(ws.join("lean-toolchain")).unwrap(),
+            "leanprover/lean4:v4.37.0\n"
+        );
+    }
     let stderr = ok(&home.zan(&ws, &["update", "--lake-compat"]));
     assert!(stderr.contains("updating toolchain to"), "{stderr}");
     assert_eq!(fs::read_to_string(ws.join("lean-toolchain")).unwrap(), V38);
