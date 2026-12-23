@@ -3,12 +3,13 @@
 //! Lake decides if a module is up to date from its trace: the hash of all
 //! the inputs of the build (`depHash`), the input tree, the artifacts and
 //! the log. This crate reads and writes these files with the same bytes as
-//! Lake. The hash functions are in [`zan_hash`].
+//! Lake, and computes the trace of a module ([`module_trace`]). The hash
+//! functions are in [`zan_hash`].
 //!
 //! The writer (`Json.pretty` with a line width of 80) has the same source
 //! in Lake from v4.32.0 to v4.38.0-rc2. The bytes are checked against
-//! files that Lake v4.36.0 wrote, in `tests/lake_files.rs`. Other tags are
-//! not checked yet.
+//! files that Lake v4.32.0, v4.36.0, v4.37.0 and v4.38.0-rc2 wrote, in
+//! `tests/lake_files.rs`.
 //!
 //! # File rules
 //!
@@ -33,14 +34,48 @@
 //!
 //! Other variables (`LAKE_*`, `ELAN_TOOLCHAIN`, `LEAN_PATH`) do not enter
 //! a trace.
+//!
+//! # Module traces
+//!
+//! [`module_trace`] gives [`Outcome::Known`] only when zan knows every
+//! input. A wrong "up to date" is worse than no answer, so each doubt gives
+//! [`Outcome::Unknown`] with a reason:
+//!
+//! - a Lake tag that was not compared with real traces ([`Epoch`]);
+//! - native libraries that enter the trace;
+//! - `compiler.postponeCompile` in the module or in an import;
+//! - a platform that is not known, for `platformIndependent = false`.
+//!
+//! A module whose library or package depends on a custom target gives
+//! [`Outcome::Recorded`]: the subtree of the target comes from the trace on
+//! the disk. A recorded trace must not decide that a module is up to date,
+//! and the importers of the module are recorded too.
+//!
+//! The module trace was compared with `lake build` of v4.32.0, v4.36.0,
+//! v4.37.0 and v4.38.0-rc2, in `tests/module_traces.rs`.
 
+mod epoch;
 mod error;
 mod file;
 mod format;
+mod import;
 pub mod json;
+mod module;
+mod name;
+mod options;
+mod tree;
 
+pub use epoch::Epoch;
 pub use error::Error;
 pub use file::{
     Artifact, Form, Input, InputValue, SCHEMA_VERSION, TraceFile, output_artifacts, parse_hash,
     read_hash_file, write_hash_file,
 };
+pub use import::{ExportInfo, ImportInfo, ModuleArtifacts, ResolvedImport};
+pub use module::{
+    ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
+    recorded_extra_dep,
+};
+pub use name::{name_hash, quick_cmp};
+pub use options::{LeanOptions, OptionValue};
+pub use tree::BuildTrace;
