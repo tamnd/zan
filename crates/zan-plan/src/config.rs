@@ -673,7 +673,7 @@ pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
                 githash: "0".to_owned(),
             },
             platform_target: None,
-            lake_cache: None,
+            lake_cache: PathBuf::from("/w/.lake/cache"),
             targets: None,
         },
         targets,
