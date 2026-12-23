@@ -170,6 +170,7 @@ fn to_update(drift: &[Drift]) -> Vec<Name> {
             Drift::NoEntry { name }
             | Drift::Url { name, .. }
             | Drift::Rev { name, .. }
+            | Drift::Scope { name, .. }
             | Drift::Path { name, .. }
             | Drift::Copy { name, .. }
             | Drift::SubDir { name, .. }
