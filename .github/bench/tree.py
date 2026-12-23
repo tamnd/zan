@@ -2,25 +2,49 @@
 contents of each file under a directory, in sorted path order.
 
 usage: tree.py DIR
+       tree.py --packages PROJECT
+
+With --packages, the files are those of `.lake/build` in each package of
+PROJECT, each with the path `.lake/build/...`. This is the tree that one
+leantar run gives for the whole list of `.ltar` files, so the two hashes
+can be compared. A path that two packages have is an error.
 """
 
 import hashlib
 import os
 import sys
 
-root = sys.argv[1]
-paths = []
-for dirpath, _, names in os.walk(root):
-    for name in names:
-        paths.append(os.path.relpath(os.path.join(dirpath, name), root))
-paths.sort()
+
+def walk(root, prefix, files):
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            full = os.path.join(dirpath, name)
+            path = os.path.join(prefix, os.path.relpath(full, root))
+            if path in files:
+                sys.exit(f"two packages have {path}")
+            files[path] = full
+
+
+files = {}
+if sys.argv[1] == "--packages":
+    project = sys.argv[2]
+    packages = os.path.join(project, ".lake", "packages")
+    roots = [os.path.join(project, ".lake", "build")]
+    if os.path.isdir(packages):
+        roots += [os.path.join(packages, p, ".lake", "build") for p in sorted(os.listdir(packages))]
+    for root in roots:
+        if os.path.isdir(root):
+            walk(root, os.path.join(".lake", "build"), files)
+else:
+    walk(sys.argv[1], "", files)
+
 total = hashlib.sha256()
-for path in paths:
-    full = os.path.join(root, path)
+for path in sorted(files):
+    full = files[path]
     mode = os.lstat(full).st_mode & 0o7777
     h = hashlib.sha256()
     with open(full, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     total.update(f"{mode:o} {path} {h.hexdigest()}\n".encode())
-print(len(paths), total.hexdigest()[:16])
+print(len(files), total.hexdigest()[:16])
