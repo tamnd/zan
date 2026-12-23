@@ -125,7 +125,7 @@ pub(crate) use plain::{
 };
 use source::{EarlyRefs, RealSource};
 pub(crate) use source::{LazyGit, Prober, git_error, remote, reservoir_error, source_diagnostic};
-pub(crate) use steps::{Keep, Removal, Runner, tidy};
+pub(crate) use steps::{Keep, Removal, Runner, changing, tidy};
 
 /// The newest release of Lean whose `lake update` zan knows, as
 /// (major, minor).
@@ -1428,6 +1428,7 @@ pub(crate) fn recover(ws: &Path, global: &GlobalArgs, out: &Output) -> Result<()
             )
             .hint(hold.run_without("the same command")));
     }
+    journal::clean_temps(ws);
     for rel in commit::recover(ws)? {
         out.note(&format!(
             "zan finished the write of {rel} that an earlier run of zan started"

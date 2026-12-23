@@ -18,9 +18,13 @@
 //!    and stops with Z0402. Else it removes the journal.
 //! 6. It writes `.lake/zan/upgrade-report.json`.
 //!
-//! With `--no-build`, zan writes the files and checks out the packages as
-//! `zan add` does, and builds nothing. zan does not edit `lakefile.lean`:
-//! it names the lines to change (Z0302).
+//! With `--no-build`, zan builds nothing, and removes the journal after the
+//! checkouts. zan does not edit `lakefile.lean`: it names the lines to
+//! change (Z0302).
+//!
+//! If the lakefile asks for the target already, zan looks at the rest of
+//! the project. If that is not at the target, zan stops with Z0402 and
+//! names the command that completes the upgrade.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -34,7 +38,7 @@ use zan_manifest::{Manifest, Source as ManifestSource};
 use zan_resolver::select::{self, ToolchainMatch, Wanted};
 use zan_resolver::{ConfigLang, InputVer, Require, RequireSource, Source, Step};
 use zan_version::lake::ToolchainVer;
-use zan_workspace::lake_name;
+use zan_workspace::{DEFAULT_PACKAGES_DIR, lake_name};
 
 use super::{
     Error, FILES, Plan, change_line, config_of_text, open, show_choice, show_lines, write,
@@ -42,8 +46,8 @@ use super::{
 use crate::Output;
 use crate::pinned::refuse;
 use crate::update::{
-    self, Ended, Given, HookMode, Job, Last, LazyGit, Rounds, Runner, Session, Snapshot, Style,
-    TOOLCHAIN_FILE, hooks, journal, known_revs, lock_workspace, with_session,
+    self, Ended, Given, HookMode, Job, Last, LazyGit, Rounds, Runner, Session, Snapshot, Start,
+    Style, TOOLCHAIN_FILE, hooks, journal, known_revs, lock_workspace, with_session,
 };
 
 /// The name of Mathlib, the default package of `zan upgrade`.
@@ -93,7 +97,8 @@ struct Target {
     /// The toolchain of the new Mathlib, if it is not the toolchain of the
     /// project.
     toolchain: Option<ToolchainVer>,
-    /// The `require`s to change: the package first.
+    /// The `require`s to change: the package first. Empty if the lakefile
+    /// asks for the target already.
     edits: Vec<Edit>,
 }
 
@@ -130,6 +135,10 @@ fn upgrade(args: &UpgradeArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
         let Some(target) = target else {
             return Ok(Ended::Done);
         };
+        if target.edits.is_empty() {
+            at_target(session, &target, &opened.start, manifest.as_ref(), out)?;
+            return Ok(Ended::Done);
+        }
         let mut edited = opened.file;
         let mut lines = Vec::new();
         for edit in &target.edits {
@@ -271,7 +280,8 @@ fn wanted_name(
 }
 
 /// Choose the target and the other `require`s to change, and show them.
-/// `None` if the package is at its target already.
+/// There is no edit if the lakefile asks for the target already. `None` if
+/// zan must change nothing.
 fn choose(
     args: &UpgradeArgs,
     reqs: &[Req],
@@ -347,18 +357,121 @@ fn choose(
     if let Some(new) = &toolchain {
         follow(&name, reqs, have, new, source, &mut edits, out)?;
     }
-    if edits.is_empty() {
-        out.summary(&format!(
-            "{name} asks for {rev} already, so zan changed nothing"
-        ));
-        return Ok(None);
-    }
     Ok(Some(Target {
         name,
         rev,
         toolchain,
         edits,
     }))
+}
+
+/// The lakefile asks for `target` already: say so, if the rest of the
+/// project is at the target too. A `zan update` that a kill stopped, or an
+/// edit of the lakefile, can leave it half changed. Then zan names the
+/// command that completes it.
+///
+/// # Errors
+///
+/// `lean-toolchain`, the manifest or a checkout is not at the target.
+fn at_target(
+    session: &mut Session<'_>,
+    target: &Target,
+    start: &Start,
+    manifest: Option<&Manifest>,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let Target { name, rev, .. } = target;
+    let mut wrong = Vec::new();
+    let mut fix = format!("Run `zan update {name}` to complete the upgrade");
+    if let Some(new) = &target.toolchain {
+        let file = start.toolchain.bytes.as_deref().unwrap_or_default();
+        let old = ToolchainVer::from_file(&String::from_utf8_lossy(file));
+        if old != *new {
+            wrong.push(format!("{TOOLCHAIN_FILE} does not have {new}"));
+            // `zan update` moves the toolchain only to a newer one.
+            if !old.lt(new) {
+                fix = format!("Write {new} to {TOOLCHAIN_FILE}, then run `zan update {name}`");
+            }
+        }
+    }
+    let lake = lake_name(name);
+    let entry = manifest.and_then(|m| m.packages.iter().find(|e| e.name == lake));
+    let pinned = entry.is_some_and(|e| match &e.source {
+        ManifestSource::Git { input_rev, .. } => input_rev.as_deref() == Some(rev),
+        ManifestSource::Path { .. } => false,
+    });
+    if !pinned {
+        wrong.push(format!("{} does not have {name} {rev}", start.manifest.rel));
+    }
+    if wrong.is_empty()
+        && let Some(manifest) = manifest
+    {
+        let away = clones_away(session, manifest)?;
+        if !away.is_empty() {
+            wrong.push(format!(
+                "these checkouts are not at their revisions in {}: {}",
+                start.manifest.rel,
+                away.join(", ")
+            ));
+            "Run `zan sync` to complete the upgrade".clone_into(&mut fix);
+        }
+    }
+    if wrong.is_empty() {
+        out.summary(&format!(
+            "{name} asks for {rev} already, so zan changed nothing"
+        ));
+        return Ok(());
+    }
+    Err(Error::Unfinished {
+        name: name.clone(),
+        rev: rev.clone(),
+        wrong,
+        fix,
+    }
+    .into())
+}
+
+/// The Git packages of `manifest` that are not at their revisions in the
+/// packages directory. If the directory has none of them, there are no
+/// checkouts yet, and the list is empty.
+fn clones_away(session: &mut Session<'_>, manifest: &Manifest) -> Result<Vec<String>, Diagnostic> {
+    let ws = session.ws().to_owned();
+    let packages_dir = zan_resolver::path::normalize(
+        manifest
+            .packages_dir
+            .as_deref()
+            .unwrap_or(DEFAULT_PACKAGES_DIR),
+    );
+    let (names, steps): (Vec<String>, Vec<Step>) = manifest
+        .packages
+        .iter()
+        .filter_map(|entry| {
+            let ManifestSource::Git { url, rev, .. } = &entry.source else {
+                return None;
+            };
+            let name = entry.name.to_string_unescaped();
+            let step = Step::Checkout {
+                dir: zan_resolver::path::join(&packages_dir, &name),
+                url: url.clone(),
+                commit: rev.clone(),
+            };
+            Some((name, step))
+        })
+        .unzip();
+    let dirs = |step: &Step| match step {
+        Step::Checkout { dir, .. } => ws.join(dir).is_dir(),
+        _ => false,
+    };
+    if !steps.iter().any(dirs) {
+        return Ok(Vec::new());
+    }
+    let changing = update::changing(&ws, &mut session.git, &steps)?;
+    Ok(names
+        .into_iter()
+        .zip(&steps)
+        .filter(|(_, step)| changing.contains(step))
+        .map(|(name, _)| name)
+        .collect())
 }
 
 /// For a new toolchain `new`: each other `require` that asks for the
@@ -451,6 +564,14 @@ fn lean_lines(
     let Some(target) = target else {
         return Ok(None);
     };
+    if target.edits.is_empty() {
+        let start = Start {
+            manifest: Snapshot::take(&ws, zan_manifest::DEFAULT_MANIFEST_FILE)?,
+            toolchain: Snapshot::take(&ws, TOOLCHAIN_FILE)?,
+        };
+        at_target(session, &target, &start, manifest.as_ref(), out)?;
+        return Ok(None);
+    }
     let mut lines: Vec<String> = target
         .edits
         .iter()
@@ -603,23 +724,28 @@ impl Upgrading<'_> {
     }
 
     /// Write the files and check out the packages. With a build, zan
-    /// then gets the build files and builds, and puts the old state back
-    /// if a step fails.
+    /// then gets the build files and builds. If a step fails, zan puts the
+    /// old state back.
+    ///
+    /// The journal is there until the packages are complete, also with
+    /// `--no-build`. Else a kill in the checkouts leaves the new files with
+    /// old packages, and the next `zan upgrade` finds the package at its
+    /// target and does not repair them.
     fn apply(&self, last: &Last<'_>, git: &mut LazyGit<'_>) -> Result<Ended, Diagnostic> {
         let (ws, out) = (last.disk.ws, self.out);
         hooks::check(last, self.job, self.global)?;
         let mut report = self.report(last);
-        if !self.build {
-            let written = write(last, git, self.plan, out)?;
-            update::show_changes(&Self::rows(last), out);
-            let ended = hooks::run(last, self.job, &written, self.global, out)?;
-            report.write(ws, out);
-            return Ok(ended);
-        }
         journal::begin(ws, &last.files(&[self.plan.new_lakefile()]))?;
         let failure = match write(last, git, self.plan, out) {
             Ok(written) => {
                 update::show_changes(&Self::rows(last), out);
+                if !self.build {
+                    let ended = hooks::run(last, self.job, &written, self.global, out);
+                    journal::end(ws)?;
+                    let ended = ended?;
+                    report.write(ws, out);
+                    return Ok(ended);
+                }
                 self.build_steps(last, &written).err()
             }
             Err(diagnostic) => Some(Failure::Step(diagnostic)),

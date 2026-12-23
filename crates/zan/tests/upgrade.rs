@@ -410,6 +410,70 @@ fn upgrade_mathlib_takes_the_newest_release_and_its_toolchain() {
     assert_eq!(read(&ws, "lean-toolchain"), format!("{V38}\n"));
     assert_eq!(pin(&ws, "batteries"), commits[1]);
     assert_eq!(report(&ws)["toolchain"]["new"], V38);
+
+    // With an old `lean-toolchain`, the upgrade is not complete.
+    fs::write(ws.join("lean-toolchain"), format!("{V37}\n")).unwrap();
+    let stderr = fails(&home.zan(&ws, &["upgrade"]), "Z0402");
+    let wrong = format!("lean-toolchain does not have {V38}");
+    assert!(stderr.contains(&wrong), "{stderr}");
+    assert!(stderr.contains("Run `zan update mathlib`"), "{stderr}");
+    ok(&home.zan(&ws, &["update", "mathlib"]));
+    assert_eq!(read(&ws, "lean-toolchain"), format!("{V38}\n"));
+    let stderr = ok(&home.zan(&ws, &["upgrade"]));
+    assert!(stderr.contains("already"), "{stderr}");
+}
+
+/// If the lakefile asks for the target but the rest of the project does
+/// not have it, zan names the command that completes the upgrade.
+#[test]
+fn a_half_changed_project_is_not_at_its_target() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (ws, commits) = dep_at_v1(&home);
+    let old = read(&ws, "lakefile.toml");
+    let edited = old.replace("\"v1\"", "\"v2\"");
+    assert_ne!(old, edited);
+    fs::write(ws.join("lakefile.toml"), &edited).unwrap();
+    let unfinished = |line: &str, fix: &str| {
+        for args in [&["upgrade", "dep"][..], &["upgrade", "dep", "--no-build"]] {
+            let stderr = fails(&home.zan(&ws, args), "Z0402");
+            assert!(!stderr.contains("already"), "{stderr}");
+            assert!(stderr.contains(line), "{stderr}");
+            assert!(stderr.contains(fix), "{stderr}");
+        }
+    };
+    let complete = || {
+        assert_eq!(pin(&ws, "dep"), commits[1]);
+        assert_eq!(
+            home.git(&clone_of(&ws, "dep"), &["rev-parse", "HEAD"]),
+            commits[1]
+        );
+        let stderr = ok(&home.zan(&ws, &["upgrade", "dep"]));
+        assert!(stderr.contains("already"), "{stderr}");
+    };
+
+    unfinished(
+        "lake-manifest.json does not have dep v2",
+        "Run `zan update dep`",
+    );
+    assert_eq!(pin(&ws, "dep"), commits[0]);
+    ok(&home.zan(&ws, &["update", "dep"]));
+    complete();
+
+    home.git(&clone_of(&ws, "dep"), &["checkout", "-q", &commits[0]]);
+    unfinished(
+        "these checkouts are not at their revisions in lake-manifest.json: dep",
+        "Run `zan sync`",
+    );
+    ok(&home.zan(&ws, &["sync", "--no-artifacts", "--no-toolchain"]));
+    complete();
+
+    // With no checkouts at all, the project is as a new clone of it.
+    fs::remove_dir_all(ws.join(".lake")).unwrap();
+    let stderr = ok(&home.zan(&ws, &["upgrade", "dep"]));
+    assert!(stderr.contains("already"), "{stderr}");
 }
 
 #[test]
@@ -554,4 +618,61 @@ fn a_kill_leaves_all_files_old_or_all_new() {
         }
         assert!(!zan_dir(&ws).join("upgrade").exists());
     }
+}
+
+/// With `--no-build`, a kill in the checkouts must not leave the new files
+/// with the old packages: the next `zan upgrade` then found `dep` at its
+/// target and changed nothing.
+#[cfg(unix)]
+#[test]
+fn a_kill_in_the_checkouts_with_no_build_is_repaired() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (ws, commits) = dep_at_v1(&home);
+    let old = read(&ws, "lakefile.toml");
+    let head = || home.git(&clone_of(&ws, "dep"), &["rev-parse", "HEAD"]);
+    let upgrade = ["upgrade", "dep", "--no-build"];
+
+    // This `git` kills zan at the first call after the new lakefile is in
+    // place, so the kill always comes in the checkouts.
+    let bin = home.dir("bin");
+    let path = std::env::var_os("PATH").unwrap();
+    common::write_program(
+        &bin.join("git"),
+        &format!(
+            "#!/bin/sh\nif grep -q v2 '{}'; then kill -9 $PPID; exit 1; fi\n\
+             PATH=\"${{PATH#*:}}\"\nexec git \"$@\"\n",
+            ws.join("lakefile.toml").display()
+        ),
+    );
+    let mut paths = vec![bin];
+    paths.extend(std::env::split_paths(&path));
+    let kill = || {
+        let out = home
+            .command(&ws, &upgrade)
+            .env("PATH", std::env::join_paths(&paths).unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), None, "{}", text(&out.stderr));
+        assert!(read(&ws, "lakefile.toml").contains("v2"));
+    };
+
+    kill();
+    ok(&home.zan(&ws, &upgrade));
+    assert!(read(&ws, "lakefile.toml").contains("v2"));
+    assert_eq!(pin(&ws, "dep"), commits[1]);
+    assert_eq!(head(), commits[1]);
+    assert!(!zan_dir(&ws).join("upgrade").exists());
+
+    // `zan sync` puts all of the old state back.
+    fs::write(ws.join("lakefile.toml"), &old).unwrap();
+    ok(&home.zan(&ws, &["update"]));
+    assert_eq!(head(), commits[0]);
+    kill();
+    ok(&home.zan(&ws, &["sync", "--no-artifacts", "--no-toolchain"]));
+    assert_eq!(read(&ws, "lakefile.toml"), old);
+    assert_eq!(pin(&ws, "dep"), commits[0]);
+    assert_eq!(head(), commits[0]);
 }
