@@ -353,6 +353,7 @@ pub(crate) fn link(
         tree,
         files: &listing.files,
         hard_link: zan_fs::hard_link,
+        read_trace: trace_dep_hash,
     };
     let jobs = LINK_THREADS.min(threads.max(1));
     let results = parallel::map(&plan.modules, jobs, |(name, package)| {
@@ -377,6 +378,9 @@ struct LinkCx<'a> {
     files: &'a HashSet<PathBuf>,
     /// Makes a hard link. A test gives one that fails.
     hard_link: fn(&Path, &Path) -> io::Result<()>,
+    /// Reads the dependency hash of a trace. A test gives one that keeps
+    /// the paths.
+    read_trace: fn(&Path) -> Option<u64>,
 }
 
 impl LinkCx<'_> {
@@ -433,15 +437,13 @@ impl LinkCx<'_> {
     /// is in the project. A build file must be the file of the tree, or a
     /// copy with its size and its time. A `.hash` file only has to be
     /// there, because it can be a copy that Lake wrote again. zan only
-    /// reads the metadata of the files.
+    /// reads the metadata of the files, and it reads the trace of the tree
+    /// only if the project has a trace.
     fn in_place(&self, trace: &Path, files: &[(PathBuf, bool)]) -> bool {
-        let (Some(have), Some(want)) = (
-            trace_dep_hash(&self.root.join(trace)),
-            trace_dep_hash(&self.tree.join(trace)),
-        ) else {
+        let Some(have) = (self.read_trace)(&self.root.join(trace)) else {
             return false;
         };
-        if have != want {
+        if (self.read_trace)(&self.tree.join(trace)) != Some(have) {
             return false;
         }
         files.iter().all(|(file, is_hash)| {
@@ -985,11 +987,53 @@ mod tests {
             tree: &tree,
             files: &files,
             hard_link: refuse,
+            read_trace: trace_dep_hash,
         };
         assert!(cx.module(&name, package).unwrap());
         let meta = fs::metadata(root.join(&olean)).unwrap();
         assert_eq!((meta.nlink(), meta.mode() & 0o777), (1, 0o644));
         assert_eq!(fs::read(root.join(&olean)).unwrap(), b"olean");
         assert!(!cx.module(&name, package).unwrap());
+    }
+
+    thread_local! {
+        static READ: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn read_and_keep(path: &Path) -> Option<u64> {
+        READ.with(|read| read.borrow_mut().push(path.to_path_buf()));
+        trace_dep_hash(path)
+    }
+
+    // The link of a module into a new project does not read the trace of
+    // the tree to compare it: the project has no trace.
+    #[test]
+    fn a_new_project_reads_no_trace_of_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, root) = (dir.path().join("tree"), dir.path().join("project"));
+        let package = Path::new(".lake/packages/mathlib");
+        let name = Name::parse("Mathlib.A");
+        let lib = package.join(LIB_DIR);
+        let trace = lib.join(module_path(&name, "trace"));
+        let olean = lib.join(module_path(&name, "olean"));
+        fs::create_dir_all(tree.join(&lib).join("Mathlib")).unwrap();
+        fs::create_dir_all(root.join(&lib).join("Mathlib")).unwrap();
+        fs::write(tree.join(&trace), r#"{"depHash": "0000000000000001"}"#).unwrap();
+        fs::write(tree.join(&olean), "olean").unwrap();
+        let files: HashSet<PathBuf> = [trace.clone(), olean].into_iter().collect();
+        let cx = LinkCx {
+            root: &root,
+            tree: &tree,
+            files: &files,
+            hard_link: zan_fs::hard_link,
+            read_trace: read_and_keep,
+        };
+        assert!(cx.module(&name, package).unwrap());
+        let read = READ.take();
+        assert_eq!(read, vec![root.join(&trace)]);
+        // The second time the project has the trace, so zan compares both.
+        assert!(!cx.module(&name, package).unwrap());
+        let read = READ.take();
+        assert_eq!(read, vec![root.join(&trace), tree.join(&trace)]);
     }
 }
