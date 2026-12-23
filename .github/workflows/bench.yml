@@ -346,6 +346,7 @@ jobs:
         if: inputs.mode == 'cold'
         env:
           ROUNDS: ${{ inputs.rounds }}
+          MODULE: ${{ inputs.module }}
         run: |
           results=$RUNNER_TEMP/results.tsv
           : > "$results"
@@ -360,20 +361,32 @@ jobs:
             rm -rf "$run"; mkdir -p "$run/cache" "$run/home" "$run/config"
             ln -s "$setup/cache/toolchains-v1" "$run/cache/toolchains-v1"
           }
+          # For the needed gets, the project imports MODULE.
+          basic=$(find "$project" -path "$project/.lake" -prune -o -name Basic.lean -print | head -n 1)
+          [ -n "$basic" ] || { echo "no Basic.lean in the project"; exit 1; }
+          cp "$basic" "$RUNNER_TEMP/Basic.lean.orig"
+          needed_ref=
           one() {
             side=$1 kind=$2 r=$3
+            args=(cache get); [ "$kind" = needed ] && args=(cache get --needed)
             sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
             read -r load _ < /proc/loadavg
             start=$(date +%s.%N)
             if (cd "$project" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$run/home" ZAN_CACHE_DIR="$run/cache" \
               ZAN_CONFIG_DIR="$run/config" /usr/bin/time -f '%U %S %M' -o "$run/cpu" \
-              "$RUNNER_TEMP/bin-$side/zan" --json cache get) > "$run/out-$side-$kind-$r" 2>&1; then status=0; else status=$?; fi
+              "$RUNNER_TEMP/bin-$side/zan" --json "${args[@]}") > "$run/out-$side-$kind-$r" 2>&1; then status=0; else status=$?; fi
             wall=$(echo "$(date +%s.%N) - $start" | bc)
             read -r user sys rss < "$run/cpu" || true
             # The leantar of the unpack, if this zan tells it.
             used=$(grep -o '"leantar":"[a-z]*"' "$run/out-$side-$kind-$r" | tail -n 1 | cut -d'"' -f4)
             tree=$(python3 -I .github/bench/tree.py --packages "$project")
-            [ "$tree" = "$REFERENCE" ] && same=same || same="DIFFERENT $tree"
+            ref=$REFERENCE
+            if [ "$kind" = needed ]; then
+              # The first needed get gives the reference of the others.
+              [ -n "$needed_ref" ] || needed_ref=$tree
+              ref=$needed_ref
+            fi
+            [ "$tree" = "$ref" ] && same=same || same="DIFFERENT $tree"
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$side" "$kind" "$r" "$status" "$wall" "$user" "$sys" "$rss" "$load" "$same" "${used:--}" | tee -a "$results"
             tail -n 2 "$run/out-$side-$kind-$r"
           }
@@ -384,12 +397,16 @@ jobs:
               one "$side" cold "$r"
               clean
               one "$side" unpack "$r"
+              clean; fresh
+              printf 'import %s\n\ndef hello := "world"\n' "$MODULE" > "$basic"
+              one "$side" needed "$r"
+              cp "$RUNNER_TEMP/Basic.lean.orig" "$basic"
             done
           done
           {
             echo "## zan cache get of $(wc -l < "$RUNNER_TEMP/list") .ltar files, $(nproc) cores, $(uname -m)"
             echo
-            echo "cold: no .ltar files, no build files, empty page cache. unpack: the .ltar files are there, no build files, empty page cache."
+            echo "cold: no .ltar files, no build files, empty page cache. unpack: the .ltar files are there, no build files, empty page cache. needed: like cold, with \`--needed\` and a project that imports $MODULE (tree $needed_ref)."
             echo
             echo "| side | kind | round | exit | wall s | user s | sys s | peak KiB | load | tree | leantar |"
             echo "|---|---|---|---|---|---|---|---|---|---|---|"
@@ -399,7 +416,7 @@ jobs:
             echo "|---|---|---|---|"
             med() { sort -n | awk '{ a[NR] = $1 } END { if (NR % 2) print a[(NR + 1) / 2]; else print (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
             for side in before after; do
-              for kind in cold unpack; do
+              for kind in cold unpack needed; do
                 w=$(awk -F'\t' -v s="$side" -v k="$kind" '$1 == s && $2 == k { print $5 }' "$results" | med)
                 c=$(awk -F'\t' -v s="$side" -v k="$kind" '$1 == s && $2 == k { print $6 + $7 }' "$results" | med)
                 echo "| $side | $kind | $w | $c |"
