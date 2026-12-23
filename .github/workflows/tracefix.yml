@@ -6,19 +6,40 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os: linux
+            tags: 4.32.0 4.32.1 4.32.2 4.33.0 4.33.1 4.34.0 4.34.1 4.35.0 4.36.0 4.37.0 4.37.1 4.38.0-rc2
+          - runner: macos-latest
+            os: darwin_aarch64
+            tags: 4.32.2 4.33.1 4.34.0 4.37.1
+          - runner: windows-latest
+            os: windows
+            tags: 4.32.2 4.34.0 4.37.1
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build the project
-        run: sh .tracefix/link.sh "$RUNNER_TEMP/tf" 4.32.0 4.32.1 4.32.2 4.33.0 4.33.1 4.34.0 4.34.1 4.35.0 4.36.0 4.37.0 4.37.1 4.38.0-rc2
+        env:
+          TAGS: ${{ matrix.tags }}
+        run: |
+          # shellcheck disable=SC2086
+          sh .tracefix/exe.sh "$(pwd)/../tf" ${{ matrix.os }} $TAGS
+          mv ../tf/out tf-out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: tracefix-link
-          path: ${{ runner.temp }}/tf/out
+          name: tracefix-exe-${{ matrix.os }}
+          path: tf-out
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
