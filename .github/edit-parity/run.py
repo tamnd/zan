@@ -52,6 +52,7 @@ there is a difference.
 
 import argparse
 import collections
+import hashlib
 import json
 import os
 import pathlib
@@ -983,17 +984,20 @@ def idle(plan, before):
     `before`. Lake prints "Reused" each time for a file that it once took
     from the cache, also when it changes nothing: the trace that it writes
     then has no log to replay (`SavedTrace.replayCachedIfUpToDate`)."""
-    return {t for t, stamp in stamps(plan).items() if stamp == before[t]}
+    return {t for t, stamp in stamps(plan).items() if stamp[0] and stamp == before[t]}
 
 
 def stamps(plan):
-    """The time and the bytes of the trace of each object file and each
-    static library of the plan, and whether the file is there."""
+    """The hash of each object file and each static library of the plan, and
+    the time and the bytes of its trace. Lake can put another file from its
+    cache at the same place, so it is not enough that the file is there."""
     out = {}
     for f in plan["objects"] + plan["links"] if plan else ():
-        trace = pathlib.Path(f["file"] + ".trace")
-        there = trace.is_file()
-        out[f["target"]] = (os.path.exists(f["file"]), there and (trace.stat().st_mtime_ns, trace.read_bytes()))
+        file, trace = pathlib.Path(f["file"]), pathlib.Path(f["file"] + ".trace")
+        out[f["target"]] = (
+            file.is_file() and hashlib.sha256(file.read_bytes()).hexdigest(),
+            trace.is_file() and (trace.stat().st_mtime_ns, trace.read_bytes()),
+        )
     return out
 
 
@@ -1246,7 +1250,7 @@ def script(world, seed, only=None, logs=None):
             edits.append((i, *edit))
     result = {"corpus": world.args.corpus, "seed": seed, "targets": targets, "cache": cache,
               "toolchain": world.tag(), "edits": edits, "faults": [], "pairs": {}, "cannot": {},
-              "unreached": {}, "project": {}, "others": {}, "files": {}}
+              "unreached": {}, "project": {}, "others": {}, "files": {}, "reused": {}}
     pairs = collections.Counter()
     unsure = collections.Counter()
     out = {}
@@ -1254,6 +1258,8 @@ def script(world, seed, only=None, logs=None):
     def check(name, plan, code, log, no_build, graph, before):
         still = idle(plan, before)
         result["others"][name] = others(log)
+        reused = {t for t, verb in file_jobs(log).items() if verb == "Reused"}
+        result["reused"][name] = {"same": len(reused & still), "changed": sorted(reused - still)}
         if plan is not None:
             faults, some, unreached = compare(plan, code, log, graph, no_build)
             more, result["files"][name] = compare_files(plan, code, log, still)
