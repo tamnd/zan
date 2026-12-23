@@ -6,7 +6,9 @@
 //! Mathlib cache, the gate stops with Z0201 and Lake does not start (see
 //! the `gate` module). Otherwise zan runs `lake build TARGETS` in the root
 //! of the workspace and exits with the exit code of Lake. If zan cannot
-//! plan the build, it says so and runs Lake with no gate.
+//! plan the build, it says so and runs Lake with no gate. When a clone is
+//! not at the commit of the manifest and zan cannot tell what Lake does,
+//! zan first runs `lake build --no-build TARGETS` and plans again.
 //!
 //! With a manifest, `lake build` writes neither `lake-manifest.json` nor
 //! `lean-toolchain` (Lake v4.9.0 to v4.38.0-rc2: a package that the
@@ -22,7 +24,7 @@ use zan_cli::args::{BuildArgs, GlobalArgs};
 use zan_errors::{Diagnostic, Exit};
 
 use crate::Output;
-use crate::gate::{Allow, Command, Moved, Verdict};
+use crate::gate::{Again, Allow, Command, Moved, Verdict};
 use crate::pinned::Hold;
 
 /// `zan build TARGETS`.
@@ -46,16 +48,21 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
     };
     let mut words = vec!["build"];
     words.extend(args.targets.iter().map(String::as_str));
-    // `--frozen` uses the packages as they are, so Lake must not clone one.
-    let vars: &[(&str, &str)] = if global.frozen && !global.offline {
-        &[("GIT_ALLOW_PROTOCOL", "file")]
-    } else {
-        &[]
-    };
+    let vars = frozen_vars(global);
     let toolchain = global.toolchain.as_deref();
     match crate::proxy::lake_with_vars_in(&root, toolchain, &words, vars, global) {
         Ok(status) => crate::proxy::exit(status),
         Err(diagnostic) => out.finish(Err(diagnostic)),
+    }
+}
+
+/// The environment of Lake: `--frozen` uses the packages as they are, so
+/// Lake must not clone one.
+fn frozen_vars(global: &GlobalArgs) -> &'static [(&'static str, &'static str)] {
+    if global.frozen && !global.offline {
+        &[("GIT_ALLOW_PROTOCOL", "file")]
+    } else {
+        &[]
     }
 }
 
@@ -89,7 +96,7 @@ fn check(
             return root(global);
         }
     };
-    let movers = match project.ws.manifest.as_ref() {
+    let mut movers = match project.ws.manifest.as_ref() {
         Some(manifest) if crate::gate::has_mathlib(manifest) => {
             crate::gate::movers(&project.root, manifest)
         }
@@ -110,9 +117,28 @@ fn check(
                 cannot_plan(out, &why);
                 return Ok(project.root);
             }
-            Moved::Unsure(why, ignore) => {
-                out.warn(&why);
-                ignore.apply(&mut plan);
+            Moved::Unsure(why) => {
+                let root = project.root.clone();
+                match crate::gate::again(
+                    (&root, &movers),
+                    &args.targets,
+                    frozen_vars(global),
+                    global,
+                    (why, global.quiet == 0),
+                ) {
+                    Again::Plan(p, again) => {
+                        project = *p;
+                        plan = again;
+                        // Lake checked out the commits of the manifest.
+                        movers.clear();
+                    }
+                    Again::Run(warning) => {
+                        if let Some(warning) = warning {
+                            out.warn(&warning);
+                        }
+                        return Ok(root);
+                    }
+                }
             }
             Moved::Usual(notes, ignore) => {
                 if global.verbose > 0 {

@@ -29,9 +29,11 @@ name: trace_diff
 # its artifact cache. Then it puts commits in the clone of
 # Mathlib and pins them in the manifest, and it compares each answer of
 # the gate with the real Lake (`lake build --no-build`), which checks out
-# the commit first. Last, it pins a newer Mathlib commit on the same
-# toolchain, then a commit one month newer with its toolchain, and it
-# measures the time of `zan build` until the stop.
+# the commit first. When zan cannot tell from the two commits, it runs
+# `lake build --no-build` itself, plans again and checks that plan. Last,
+# it pins a newer Mathlib commit on the same toolchain, then a commit one
+# month newer with its toolchain, and it measures the time of `zan build`
+# until the stop.
 #
 # The `widget` job builds ProofWidgets on its own with each Lake version,
 # with no npm, and checks that Lake replays the job of widgetJsAll and that
@@ -933,44 +935,61 @@ jobs:
           moved moved-dep-toolchain 0
           quiet moved-dep-toolchain
 
-          # A changed lakefile: zan cannot tell, so it warns and lets Lake
-          # run. A comment, and an option of a library outside the build.
+          # A changed lakefile: zan cannot tell, so it lets Lake check out
+          # the commit with `lake build --no-build`, plans again and checks
+          # that plan. A comment, and an option of a library outside the
+          # build: no stop and no warning.
           printf '\n-- zan: a comment\n' >> "$m/lakefile.lean"
           commit lakefile-comment
           moved moved-comment 0
-          has moved-comment "its lakefile changes"
-          lacks moved-comment "Z0201"
+          quiet moved-comment
           sed -i 's/^lean_lib Counterexamples where$/&\n  moreLeanArgs := #["-DmaxRecDepth=600"]/' "$m/lakefile.lean"
           grep -qF -- '-DmaxRecDepth=600' "$m/lakefile.lean" || fail "moved-option: the edit did not change the lakefile"
           commit lakefile-option
           moved moved-option 0
-          has moved-option "its lakefile changes"
-          lacks moved-option "Z0201"
+          quiet moved-option
           # An option of the library Mathlib: the real Lake compiles all of
-          # Mathlib. So a lakefile alone gives a warning, and not "no
-          # effect". The gate does not run here, because with a warning
-          # Lake runs.
+          # Mathlib, and the plan after the checkout says so. A stop.
           sed -i 's/^lean_lib Mathlib where$/&\n  moreLeanArgs := #["-DmaxRecDepth=600"]/' "$m/lakefile.lean"
           grep -qF -- '-DmaxRecDepth=600' "$m/lakefile.lean" || fail "mathlib-option: the edit did not change the lakefile"
           commit lakefile-mathlib-option
-          real mathlib-option Planproj.Basic
-          [ "$got" != 0 ] || fail "mathlib-option: Lake builds nothing"
+          moved mathlib-option 1
+          has mathlib-option "Refusing to compile"
+          lacks mathlib-option "$warn"
+          # The same commit, and a second target with an import that does
+          # not exist: `lake build --no-build` checks out the commit and
+          # fails. Its exit code can be 1, for the bad import, or 3, for the
+          # module that must build. The gate must stop with both.
+          printf 'import Planproj.Missing\n' > Planproj/Bad.lean
+          real bad-import Planproj.Basic Planproj.Bad
+          [ "$got" != 0 ] || fail "bad-import: lake build --no-build exits with $got"
+          [ "$(git -C "$m" rev-parse HEAD)" = "$rev" ] || fail "bad-import: Lake did not check out $rev"
           back
+          got=0
+          timeout 600 zan build Planproj.Basic Planproj.Bad > "$out/bad-import-zan.out" 2> "$out/bad-import-zan.err" || got=$?
+          [ "$got" = 1 ] || fail "bad-import: zan build exited with $got, not 1: $(tail -20 "$out/bad-import-zan.err")"
+          back
+          got=0
+          ZAN_BUILD_GATE=1 timeout 600 lake build Planproj.Basic Planproj.Bad > "$out/bad-import-lake.out" 2> "$out/bad-import-lake.err" || got=$?
+          [ "$got" = 1 ] || fail "bad-import: lake build exited with $got, not 1: $(tail -20 "$out/bad-import-lake.err")"
+          back
+          has bad-import "Refusing to compile"
+          rm Planproj/Bad.lean
 
           # A module outside the build: Lake does not compile it.
           printf '\n-- zan: moved\n' >> "$m/Mathlib/Topology/Basic.lean"
           commit outside
           moved moved-outside 0
           quiet moved-outside
-          # A new module: zan cannot tell if a target takes it.
+          # A new module: zan cannot tell if a target takes it, so it plans
+          # again after the checkout.
           printf 'def zanNew := 1\n' > "$m/Mathlib/ZanNew.lean"
           commit new-file
           moved moved-new-file 0
-          has moved-new-file "$warn"
-          lacks moved-new-file "Z0201"
+          quiet moved-new-file
 
           # The build files fit the new commit already, as after a get by
-          # hand: no stop.
+          # hand: no stop, and the plan after the checkout is up to date.
           printf '\n-- zan: moved\n' >> "$m/Mathlib/Tactic/Spread.lean"
           commit fits-new
           git -C "$m" checkout -q --detach "$rev"
@@ -978,8 +997,7 @@ jobs:
           lake build Planproj.Basic > "$out/fits-new-build.log" 2>&1 \
             || fail "fits-new: lake build failed: $(tail -20 "$out/fits-new-build.log")"
           moved moved-fits-new 0
-          has moved-fits-new "$warn"
-          lacks moved-fits-new "Z0201"
+          quiet moved-fits-new
           cp "$out/manifest.json" lake-manifest.json
           back
           # The files that Lake wrote for the new commit go, and the get
@@ -1022,7 +1040,7 @@ jobs:
               grep -qF "zan fetches ${up:0:7} of \`mathlib\`" "$out/$name-zan.err" \
                 || fail "$name: no note of the fetch: $(cat "$out/$name-zan.err")"
             fi
-            grep -qF "$warn" "$out/$name-zan.err" || fail "$name: no warning: $(cat "$out/$name-zan.err")"
+            ! grep -qF "$warn" "$out/$name-zan.err" || fail "$name: a warning: $(cat "$out/$name-zan.err")"
             git -C "$m" for-each-ref | diff "$out/$name-refs" - || fail "$name: a ref changed"
             [ "$(cat "$m/.git/FETCH_HEAD" 2> /dev/null | sha256sum)" = "$fetch_head" ] || fail "$name: FETCH_HEAD changed"
             [ "$(git -C "$m" rev-parse HEAD)" = "$up" ] || fail "$name: Lake did not check out $up"
