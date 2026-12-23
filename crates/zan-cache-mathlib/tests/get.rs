@@ -754,6 +754,57 @@ fn a_body_that_is_not_an_ltar_file_fails() {
     assert!(names.is_empty(), "no file stays behind");
 }
 
+/// The download of one file stops half way, and the server answers the
+/// request for the rest with a `416` for a different size. zan downloads
+/// that file once more from the first byte, and the get works.
+#[test]
+fn a_file_that_cannot_resume_downloads_again_from_the_start() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let files: HashMap<String, Vec<u8>> = hashes
+        .values()
+        .map(|h| {
+            (
+                format!("/mathlib4-master/f/{}", ltar_name(*h)),
+                ltar(h & 0xff),
+            )
+        })
+        .collect();
+    let odd = format!("/mathlib4-master/f/{}", ltar_name(hashes["Mathlib.A"]));
+    let first = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let odd = odd.clone();
+        let first = Arc::clone(&first);
+        Server::start(move |_, request| {
+            let Some(body) = files.get(&request.path) else {
+                return Reply::status(404);
+            };
+            if request.path != odd {
+                return Reply::ok(body);
+            }
+            if request.header("range").is_some() {
+                return Reply::status(416).header("Content-Range", "bytes */99999");
+            }
+            let reply = Reply::ok(body).header("ETag", "\"a\"");
+            if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                reply.cut(body.len() / 2)
+            } else {
+                reply
+            }
+        })
+    };
+    let (result, _) = fx.run(&server, &options(), config());
+    let summary = result.unwrap();
+    assert_eq!((summary.downloaded, summary.unpacked), (3, 3));
+    let ranges: Vec<Option<String>> = server
+        .requests()
+        .iter()
+        .filter(|r| r.path == odd)
+        .map(|r| r.header("range").map(str::to_owned))
+        .collect();
+    assert_eq!(ranges, [None, Some("bytes=9-".to_owned()), None]);
+}
+
 #[test]
 fn offline_unpacks_the_cache_and_fails_for_the_rest() {
     let fx = Fixture::new();

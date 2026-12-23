@@ -102,6 +102,35 @@ fn downloads_again_after_a_bad_copy() {
     assert!(dest.join("bin/lean").is_file());
 }
 
+/// The server answers the request for the rest with a `416` for a
+/// different size, so the body cannot continue. zan downloads the archive
+/// again from the first byte.
+#[test]
+fn downloads_again_when_the_rest_cannot_come() {
+    let (archive, _) = archive();
+    let file = archive.clone();
+    let server = Server::start(move |i, request| match i {
+        0 => Reply::file(&file, Some("\"lean\""), request).cut(1 << 20),
+        1 => Reply::status(416).header("Content-Range", "bytes */1"),
+        _ => Reply::file(&file, Some("\"lean\""), request),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("t");
+    zan_fetch::download(
+        &client(Config::default()),
+        &server.url("/a.tar.zst"),
+        &dest,
+        &expected(&archive),
+        &options(),
+    )
+    .unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].header("range"), Some("bytes=1048576-"));
+    assert_eq!(requests[2].header("range"), None);
+    assert!(dest.join("bin/lean").is_file());
+}
+
 #[test]
 fn second_bad_copy_is_an_error() {
     let (archive, _) = archive();

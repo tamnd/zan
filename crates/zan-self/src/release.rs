@@ -220,11 +220,18 @@ impl Source {
                 asset: asset.clone(),
             }
         })?;
-        let data = client
-            .get(&self.file_url(version, &asset))
-            .limit(MAX_ARCHIVE)
-            .bytes()
-            .map_err(unknown)?;
+        let get = || {
+            client
+                .get(&self.file_url(version, &asset))
+                .limit(MAX_ARCHIVE)
+                .bytes()
+        };
+        // A body that cannot continue gets one more download.
+        let data = match get() {
+            Err(e) if e.kind().needs_restart() => get(),
+            result => result,
+        }
+        .map_err(unknown)?;
         let actual = Sha256::of(&data);
         if actual != expected {
             return Err(Error::Checksum {

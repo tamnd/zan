@@ -56,7 +56,9 @@ pub struct Unpacked {
 /// The expected size is also the limit for the body of the response. If
 /// the archive fails verification, for example because a byte changed on
 /// the way, zan downloads it one more time. A second failure is an error.
-/// HTTP errors are not retried here, because the client retried them.
+/// zan also downloads it again if the body cannot continue, for example
+/// because the file changed on the server. Other HTTP errors are not
+/// retried here, because the client retried them.
 pub fn download(
     client: &zan_http::Client,
     url: &str,
@@ -88,7 +90,7 @@ pub fn download_with_progress(
         unpack(body, dest, expected, options).map_err(Error::lift)
     };
     match once() {
-        Err(e) if e.is_verification() => once(),
+        Err(e) if e.download_again_helps() => once(),
         result => result,
     }
 }

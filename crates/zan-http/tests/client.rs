@@ -146,6 +146,7 @@ fn does_not_retry_other_statuses() {
         (404, ErrorKind::NotFound(404), Code::RequestFailed),
         (407, ErrorKind::Proxy, Code::ProxyConfig),
         (410, ErrorKind::NotFound(410), Code::RequestFailed),
+        (416, ErrorKind::Status(416), Code::RequestFailed),
         (501, ErrorKind::Status(501), Code::RequestFailed),
     ];
     for (status, kind, code) in cases {
@@ -388,6 +389,85 @@ fn wrong_content_range_is_an_error() {
     });
     let e = read_all(&client(), &server.url("/f")).unwrap_err();
     assert_eq!(e.kind(), &ErrorKind::BadRange);
+}
+
+/// The size comes from the `Content-Range` of the `206`. The connection
+/// fails after the last byte, before the end of the chunked body. Over
+/// HTTP/1.1 with `Content-Length` the body ends at the last byte, but over
+/// HTTP/2 the end is one more frame, and it can be lost in the same way.
+#[test]
+fn known_size_is_complete_at_the_last_byte() {
+    let data = noise(300_000, 8);
+    let file = data.clone();
+    let server = Server::start(move |i, _| match i {
+        0 => Reply::ok(&file).header("ETag", "\"a\"").cut(100_000),
+        1 => {
+            let mut reply = Reply::ok(&file[100_000..]).chunked(false);
+            reply.status = 206;
+            reply.header("Content-Range", "bytes 100000-299999/300000")
+        }
+        _ => Reply::status(416).header("Content-Range", "bytes */300000"),
+    });
+    let body = read_all(&client(), &server.url("/f")).unwrap();
+    assert!(body == data);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].header("range"), Some("bytes=100000-"));
+}
+
+/// Without a size, zan asks for the rest, and the server answers that the
+/// range starts at the end of the file.
+#[test]
+fn unknown_size_is_complete_after_a_416_at_the_end() {
+    let data = noise(300_000, 9);
+    let file = data.clone();
+    let server = Server::start(move |i, _| match i {
+        0 => Reply::ok(&file).header("ETag", "\"a\"").chunked(false),
+        _ => Reply::status(416).header("Content-Range", "bytes */300000"),
+    });
+    let body = read_all(&client(), &server.url("/f")).unwrap();
+    assert!(body == data);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].header("range"), Some("bytes=300000-"));
+    assert_eq!(requests[1].header("if-range"), Some("\"a\""));
+}
+
+/// A `416` that gives a different size, or no size, does not make the
+/// short body complete.
+#[test]
+fn other_416_to_a_resume_is_an_error() {
+    let cases = [
+        (Some("bytes */400000"), ErrorKind::Changed),
+        (Some("bytes */200000"), ErrorKind::Changed),
+        (None, ErrorKind::BadRange),
+    ];
+    for (range, kind) in cases {
+        let data = noise(300_000, 10);
+        let server = Server::start(move |i, _| match (i, range) {
+            (0, _) => Reply::ok(&data).header("ETag", "\"a\"").chunked(false),
+            (_, Some(range)) => Reply::status(416).header("Content-Range", range),
+            (_, None) => Reply::status(416),
+        });
+        let e = read_all(&client(), &server.url("/f")).unwrap_err();
+        assert_eq!(e.kind(), &kind, "{range:?}");
+        assert!(kind.needs_restart());
+        assert_eq!(server.requests().len(), 2, "{range:?}");
+    }
+
+    // No validator and a known size of 400000. The file is now 300000
+    // bytes, the same as zan has, but zan must not accept the short body.
+    let data = noise(400_000, 11);
+    let server = Server::start(move |i, _| match i {
+        0 => Reply::ok(&data).cut(300_000),
+        _ => Reply::status(416).header("Content-Range", "bytes */300000"),
+    });
+    let e = read_all(&client(), &server.url("/f")).unwrap_err();
+    assert_eq!(e.kind(), &ErrorKind::Changed);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].header("range"), Some("bytes=300000-"));
+    assert_eq!(requests[1].header("if-range"), None);
 }
 
 #[test]

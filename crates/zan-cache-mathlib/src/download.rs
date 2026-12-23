@@ -38,20 +38,37 @@ impl Downloader<'_> {
     /// sends zan to the next location.
     pub(crate) fn fetch(&self, name: &str) -> Result<Fetched, Error> {
         for (index, location) in self.locations.iter().enumerate() {
-            let url = location.file_url(name);
-            match self.client.get(&url).limit(MAX_FILE_SIZE).send() {
-                Ok(body) => {
-                    let bytes = self.write(&url, body, &self.dir.join(name))?;
+            match self.fetch_from(&location.file_url(name), name) {
+                Ok(bytes) => {
                     return Ok(Fetched::Downloaded {
                         bytes,
                         location: index,
                     });
                 }
-                Err(e) if matches!(e.kind(), ErrorKind::NotFound(_)) => {}
-                Err(e) => return Err(Error::Http(e)),
+                Err(Error::Http(e)) if matches!(e.kind(), ErrorKind::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(Fetched::Missing)
+    }
+
+    /// Download `url` into the file `name`. If the download stops because
+    /// it cannot continue, for example because the file changed on the
+    /// server, zan downloads the file once more from the first byte.
+    fn fetch_from(&self, url: &str, name: &str) -> Result<u64, Error> {
+        let once = || {
+            let body = self
+                .client
+                .get(url)
+                .limit(MAX_FILE_SIZE)
+                .send()
+                .map_err(Error::Http)?;
+            self.write(url, body, &self.dir.join(name))
+        };
+        match once() {
+            Err(Error::Http(e)) if e.kind().needs_restart() => once(),
+            result => result,
+        }
     }
 
     /// Stream the body into a temporary file. Check the magic of the first
