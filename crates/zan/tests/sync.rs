@@ -133,6 +133,7 @@ impl Repos {
             .env_remove("no_proxy")
             .env("NO_COLOR", "1")
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
+            .env("ZAN_LEANTAR", "toolchain")
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ZAN_HOME", self.root.join("zan-home"))
             .env("ELAN_HOME", self.root.join("elan"))
@@ -785,6 +786,76 @@ fn sync_gets_the_mathlib_cache_and_then_does_nothing() {
         ),
         "{text}"
     );
+}
+
+/// The variables of a `get` that downloads from `server` only, and asks
+/// for the `leantar` of tamnd/leantar there too.
+#[cfg(unix)]
+fn fork_vars(server: &common::CacheServer, leantar: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("MATHLIB_CACHE_GET_URL", server.url.clone()),
+        ("ZAN_LEANTAR", leantar.to_owned()),
+        ("ZAN_LEANTAR_URL", server.url.clone()),
+        ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("HTTP_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ALL_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ZAN_HTTP_TIMEOUT", "5".to_owned()),
+    ]
+}
+
+#[cfg(unix)]
+#[test]
+fn a_leantar_archive_with_another_hash_leaves_the_toolchain_leantar() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let url = r.mathlib();
+    let ws = r.workspace("mathlib", &url);
+    fs::write(ws.join("lean-toolchain"), format!("{V36}\n")).unwrap();
+    r.ok(&ws, &["sync", "--no-artifacts"]);
+    // The server sends its `.ltar` file for each request, also for the
+    // archive of tamnd/leantar, so that archive has the wrong SHA-256.
+    let server = common::CacheServer::start();
+    r.vars = fork_vars(&server, "");
+    let out = r.zan(&ws, &["--json", "cache", "get"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{json}");
+    assert_eq!(server.requests(), 2, "{text}{json}");
+    assert_eq!(r.unpacks(), 1, "{text}{json}");
+    assert!(json.contains("has the SHA-256"), "{json}");
+    assert!(json.contains(r#""leantar":"toolchain""#), "{json}");
+    let tools = r.root.join("cache/tools-v1/leantar");
+    let kept: Vec<_> = walk(&tools);
+    assert!(kept.iter().all(|p| p.is_dir()), "{kept:?}");
+
+    let bad = vec![("ZAN_LEANTAR", "fork".to_owned())];
+    r.vars = bad;
+    let out = r.zan(&ws, &["cache", "get"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("ZAN_LEANTAR must be `toolchain` or empty, not `fork`"),
+        "{text}"
+    );
+}
+
+/// The files and directories under `dir`.
+#[cfg(unix)]
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
 }
 
 #[cfg(unix)]

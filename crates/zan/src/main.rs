@@ -19,6 +19,7 @@ mod gc_data;
 mod graph;
 #[cfg(unix)]
 mod lake;
+mod leantar;
 mod lock;
 mod maintain;
 mod net;

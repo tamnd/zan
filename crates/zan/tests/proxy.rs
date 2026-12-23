@@ -117,6 +117,7 @@ impl Home {
             .env("NO_COLOR", "1")
             .env("ZAN_HOME", self.root.join("data"))
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
+            .env("ZAN_LEANTAR", "toolchain")
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ELAN_HOME", self.root.join("elan"))
             .env(
