@@ -1,41 +1,40 @@
 name: Bench
 
-# A one-off measurement on a branch that is not merged: `zan cache get` in a
-# Mathlib project for two commits of zan. The two commits take turns, and
-# the first of each pair changes: B A, A B, B A, ...
+# A one-off measurement on a branch that is not merged: unpack a complete
+# Mathlib cache with five leantar builds, the way `zan cache get` runs
+# leantar (one process for each 2 cores, batches of up to 256 files, 2
+# threads each). The builds take turns, and the order changes in each
+# round. Round 1 also hashes each output tree.
 #
-# cold: each run is in a fresh clone, with empty zan folders (no toolchain,
-# no Git store, no `.ltar` files) and an empty page cache.
-# warm: one clone, with the toolchain, the packages and the `.ltar` files
-# in place. Each run starts with no build files, so it unpacks all of them.
+# official: the leantar of the Lean toolchain (0.1.20 in v4.36.0), static musl.
+# master: tamnd/leantar master, static musl.
+# mimalloc: tamnd/leantar musl-mimalloc, static musl with mimalloc.
+# nopurge: the mimalloc build with MIMALLOC_PURGE_DELAY=-1.
+# glibc: tamnd/leantar master, linked with glibc.
 
 on:
   workflow_dispatch:
     inputs:
-      before:
-        description: "The commit of zan before the change."
-        required: true
-      after:
-        description: "The commit of zan after the change."
-        required: true
       lean:
         description: "The Lean release and the Mathlib tag."
         required: false
-        default: "v4.37.1"
-      runs:
-        description: "Runs for each commit."
+        default: "v4.36.0"
+      rounds:
+        description: "Rounds. Each round runs each build once."
         required: false
         default: "5"
-      mode:
-        description: "cold or warm."
-        required: false
-        default: "cold"
+      master:
+        description: "The commit of tamnd/leantar master."
+        required: true
+      mimalloc:
+        description: "The commit of tamnd/leantar musl-mimalloc."
+        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: bench
+  group: bench-leantar
   cancel-in-progress: false
 
 env:
@@ -44,153 +43,151 @@ env:
   CARGO_NET_RETRY: 10
 
 jobs:
-  cold:
-    name: Get of a Mathlib project
-    runs-on: ubuntu-latest
-    timeout-minutes: 300
+  unpack:
+    name: Unpack on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
 
       - name: Check the inputs
         env:
-          BEFORE: ${{ inputs.before }}
-          AFTER: ${{ inputs.after }}
           LEAN: ${{ inputs.lean }}
-          RUNS: ${{ inputs.runs }}
-          MODE: ${{ inputs.mode }}
+          ROUNDS: ${{ inputs.rounds }}
+          MASTER: ${{ inputs.master }}
+          MIMALLOC: ${{ inputs.mimalloc }}
         run: |
-          [[ "$MODE" = cold || "$MODE" = warm ]] || { echo "bad mode"; exit 1; }
-          [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$AFTER" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
+          [[ "$MASTER" =~ ^[0-9a-f]{40}$ && "$MIMALLOC" =~ ^[0-9a-f]{40}$ ]] || { echo "bad commit"; exit 1; }
           [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
-          [[ "$RUNS" =~ ^[1-9][0-9]?$ ]] || { echo "bad runs"; exit 1; }
+          [[ "$ROUNDS" =~ ^[1-9][0-9]?$ ]] || { echo "bad rounds"; exit 1; }
 
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
 
-      - name: Build the two commits
-        env:
-          BEFORE: ${{ inputs.before }}
-          AFTER: ${{ inputs.after }}
+      - name: Install Rust and musl-tools
         run: |
-          for side in before after; do
-            commit=$BEFORE; [ "$side" = after ] && commit=$AFTER
-            git worktree add --detach "$RUNNER_TEMP/src-$side" "$commit"
-            (cd "$RUNNER_TEMP/src-$side" && cargo build --release --locked -p zan)
-            mkdir -p "$RUNNER_TEMP/bin-$side"
-            cp "$RUNNER_TEMP/src-$side/target/release/zan" "$RUNNER_TEMP/bin-$side/zan"
-            rm -rf "$RUNNER_TEMP/src-$side/target"
-            "$RUNNER_TEMP/bin-$side/zan" --version
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          if ! command -v rustup > /dev/null; then
+            curl -sSf --proto '=https' --tlsv1.2 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH=$HOME/.cargo/bin:$PATH
+          fi
+          arch=$(uname -m)
+          rustup toolchain install 1.100.1 --profile minimal --target "$arch-unknown-linux-musl" --target "$arch-unknown-linux-gnu"
+          rustup default 1.100.1
+          echo "ARCH=$arch" >> "$GITHUB_ENV"
+          # zstd and mimalloc are C code. Compile them with musl-gcc for the
+          # musl builds.
+          echo "CC_${arch}_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
+
+      - name: Build zan
+        run: |
+          cargo build --release --locked -p zan
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/zan "$RUNNER_TEMP/bin/zan"
+          rm -rf target
+
+      - name: Build leantar
+        env:
+          MASTER: ${{ inputs.master }}
+          MIMALLOC: ${{ inputs.mimalloc }}
+        run: |
+          b=$RUNNER_TEMP/bin
+          for side in master mimalloc; do
+            commit=$MASTER; [ "$side" = mimalloc ] && commit=$MIMALLOC
+            src=$RUNNER_TEMP/leantar-$side
+            git init -q "$src"
+            git -C "$src" fetch -q --depth 1 https://github.com/tamnd/leantar "$commit"
+            git -C "$src" checkout -q FETCH_HEAD
+            (cd "$src" && cargo build --release --locked --target "$ARCH-unknown-linux-musl" --bin leantar)
+            cp "$src/target/$ARCH-unknown-linux-musl/release/leantar" "$b/leantar-$side"
+          done
+          src=$RUNNER_TEMP/leantar-master
+          (cd "$src" && cargo build --release --locked --target "$ARCH-unknown-linux-gnu" --bin leantar)
+          cp "$src/target/$ARCH-unknown-linux-gnu/release/leantar" "$b/leantar-glibc"
+          for f in "$b"/leantar-*; do
+            echo "$(basename "$f"): $("$f" --version 2>&1 | head -1), $(file -b "$f" | cut -d, -f1-2), $(stat -c %s "$f") bytes"
           done
 
-      - name: Make the Mathlib project
+      - name: Get the Mathlib cache
         env:
           LEAN: ${{ inputs.lean }}
         run: |
           setup=$RUNNER_TEMP/setup
           export ZAN_HOME=$setup/home ZAN_CACHE_DIR=$setup/cache ZAN_CONFIG_DIR=$setup/config
-          zan=$RUNNER_TEMP/bin-after/zan
+          zan=$RUNNER_TEMP/bin/zan
           mkdir -p "$setup/bin"
           for proxy in lean lake; do ln -sf "$zan" "$setup/bin/$proxy"; done
           cd "$RUNNER_TEMP"
           "$zan" toolchain install "leanprover/lean4:$LEAN"
           PATH="$setup/bin:$PATH" "$zan" new bench --mathlib="$LEAN"
-          cd bench
-          git add -A && git -c user.name=bench -c user.email=bench@localhost commit -qm "Bench project"
-          cat lean-toolchain
-          rm -rf "$setup" "$RUNNER_TEMP/bench/.lake"
+          (cd bench && env -u MATHLIB_CACHE_DIR "$zan" cache get) 2>&1 | tail -3
+          official=$(find "$ZAN_HOME" -type f -name leantar -path '*/bin/*' | head -1)
+          cp "$official" "$RUNNER_TEMP/bin/leantar-official"
+          echo "official: $official, $("$official" --version 2>&1 | head -1), $(sha256sum "$official" | cut -c1-64)"
+          find "$ZAN_CACHE_DIR" -type f -name '*.ltar' | sort > "$RUNNER_TEMP/list"
+          echo "files: $(wc -l < "$RUNNER_TEMP/list"), bytes: $(xargs -a "$RUNNER_TEMP/list" stat -c %s | awk '{ s += $1 } END { print s }')"
+          rm -rf "$RUNNER_TEMP/bench"
+          xargs -a "$RUNNER_TEMP/list" cat > /dev/null
           df -h /
 
       - name: Runs
         env:
-          RUNS: ${{ inputs.runs }}
-          MODE: ${{ inputs.mode }}
+          ROUNDS: ${{ inputs.rounds }}
         run: |
           set -o pipefail
+          b=$RUNNER_TEMP/bin
+          out=$RUNNER_TEMP/out
           results=$RUNNER_TEMP/results.tsv
           : > "$results"
-          dir=$RUNNER_TEMP/run
-          if [ "$MODE" = warm ]; then
-            git clone -q "$RUNNER_TEMP/bench" "$dir/p"
-            mkdir -p "$dir/home" "$dir/cache" "$dir/config"
-            (cd "$dir/p" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$dir/home" ZAN_CACHE_DIR="$dir/cache" \
-              ZAN_CONFIG_DIR="$dir/config" "$RUNNER_TEMP/bin-after/zan" cache get) 2>&1 | tail -5
-          fi
-          one() {
-            side=$1; run=$2
-            if [ "$MODE" = cold ]; then
-              rm -rf "$dir"
-              git clone -q "$RUNNER_TEMP/bench" "$dir/p"
-              mkdir -p "$dir/home" "$dir/cache" "$dir/config"
-              sync
-              echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
-            else
-              rm -rf "$dir/p/.lake/build" "$dir/p/.lake/zan" "$dir"/p/.lake/packages/*/.lake/build
-              sync
+          procs=$(( $(nproc) / 2 )); [ "$procs" -lt 1 ] && procs=1; [ "$procs" -gt 8 ] && procs=8
+          builds=(official master mimalloc nopurge glibc)
+          for ((r = 1; r <= ROUNDS; r++)); do
+            k=${#builds[@]}; order=()
+            for ((i = 0; i < k; i++)); do order+=("${builds[(i + r - 1) % k]}"); done
+            if ((r % 2 == 0)); then
+              rev=(); for ((i = k - 1; i >= 0; i--)); do rev+=("${order[i]}"); done; order=("${rev[@]}")
             fi
-            read -r load _ < /proc/loadavg
-            start=$(date +%s.%N)
-            (cd "$dir/p" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$dir/home" ZAN_CACHE_DIR="$dir/cache" \
-              ZAN_CONFIG_DIR="$dir/config" /usr/bin/time -f '%U %S' -o "$dir/cpu" \
-              "$RUNNER_TEMP/bin-$side/zan" cache get) > "$dir/out" 2>&1
-            status=$?
-            end=$(date +%s.%N)
-            wall=$(echo "$end - $start" | bc)
-            files=$(find "$dir/p/.lake/packages/mathlib/.lake/build" -type f 2>/dev/null | wc -l)
-            if [ "$MODE" = warm ] && [ "$run" = 1 ]; then
-              (cd "$dir/p/.lake/packages/mathlib" && find .lake/build -type f | sort > "$RUNNER_TEMP/list-$side"
-                grep -r --include='*.hash' . .lake/build | sort > "$RUNNER_TEMP/hashes-$side")
-            fi
-            read -r user sys < "$dir/cpu" || true
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$side" "$run" "$status" "$wall" "$user" "$sys" "$load" "$files" >> "$results"
-            echo "::group::$side run $run: exit $status, $wall s"
-            tail -5 "$dir/out"
-            echo "::endgroup::"
-            if [ "$MODE" = cold ]; then rm -rf "$dir"; fi
-          }
-          for run in $(seq "$RUNS"); do
-            if [ $((run % 2)) = 1 ]; then
-              one before "$run"; one after "$run"
-            else
-              one after "$run"; one before "$run"
-            fi
+            for name in "${order[@]}"; do
+              bin=$b/leantar-$name; extra=()
+              if [ "$name" = nopurge ]; then bin=$b/leantar-mimalloc; extra=(MIMALLOC_PURGE_DELAY=-1); fi
+              rm -rf "$out"; mkdir -p "$out"; sync
+              read -r load _ < /proc/loadavg
+              if line=$(env "${extra[@]}" python3 -I .github/bench/unpack.py "$bin" "$RUNNER_TEMP/list" "$out" "$procs"); then
+                status=0
+              else
+                status=$?
+              fi
+              tree=-
+              if [ "$r" = 1 ]; then tree=$(python3 -I .github/bench/tree.py "$out" | tr ' ' '/'); fi
+              read -r wall user sys rss <<< "$line"
+              printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$r" "$status" "$wall" "$user" "$sys" "$rss" "$load" "$tree" | tee -a "$results"
+            done
           done
+          rm -rf "$out"
           {
-            if [ "$MODE" = cold ]; then
-              echo "## Cold \`zan cache get\` in a fresh clone, no toolchain"
-            else
-              echo "## Warm \`zan cache get\` with no build files, all \`.ltar\` files in the cache"
-            fi
+            echo "## Unpack of $(wc -l < "$RUNNER_TEMP/list") .ltar files, $(nproc) cores, $(uname -m), $procs processes"
             echo
-            echo "| zan | run | exit | wall s | user s | sys s | load before | Mathlib build files |"
-            echo "|---|---|---|---|---|---|---|---|"
-            awk -F'\t' '{ printf "| %s | %s | %s | %.1f | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6, $7, $8 }' "$results"
+            echo "| build | round | exit | wall s | user s | sys s | peak KiB | load before | files/tree |"
+            echo "|---|---|---|---|---|---|---|---|---|"
+            awk -F'\t' '{ printf "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6, $7, $8, $9 }' "$results"
             echo
-            for side in before after; do
-              median=$(awk -F'\t' -v s="$side" '$1 == s { print $4 }' "$results" | sort -n \
-                | awk '{ a[NR] = $1 } END { if (NR % 2) print a[(NR + 1) / 2]; else print (a[NR / 2] + a[NR / 2 + 1]) / 2 }')
-              echo "- $side: median wall $median s over $(awk -F'\t' -v s="$side" '$1 == s' "$results" | wc -l) runs, $(nproc) cores"
+            echo "| build | median wall s | median user+sys s | median peak KiB |"
+            echo "|---|---|---|---|"
+            med() { sort -n | awk '{ a[NR] = $1 } END { if (NR % 2) print a[(NR + 1) / 2]; else print (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+            for name in official master mimalloc nopurge glibc; do
+              w=$(awk -F'\t' -v s="$name" '$1 == s { print $4 }' "$results" | med)
+              c=$(awk -F'\t' -v s="$name" '$1 == s { print $5 + $6 }' "$results" | med)
+              m=$(awk -F'\t' -v s="$name" '$1 == s { print $7 }' "$results" | med)
+              echo "| $name | $w | $c | $m |"
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ -f "$RUNNER_TEMP/list-after" ]; then
-            echo "## Files that only before has"
-            comm -23 "$RUNNER_TEMP/list-before" "$RUNNER_TEMP/list-after" | tee "$RUNNER_TEMP/only"
-            echo "## Files that only after has"
-            comm -13 "$RUNNER_TEMP/list-before" "$RUNNER_TEMP/list-after"
-            m=$dir/p/.lake/packages/mathlib
-            while read -r f; do
-              echo "### $f"
-              grep -F "$f:" "$RUNNER_TEMP/hashes-before" || true
-              data=${f%.hash}
-              ls -l "$m/$data" || true
-              echo "CR bytes: $(tr -cd '\r' < "$m/$data" | wc -c)"
-              echo "NUL bytes: $(tr -cd '\000' < "$m/$data" | wc -c)"
-              mod=${data#.lake/build/ir/}; mod=${mod#.lake/build/lib/lean/}; mod=${mod%%.*}
-              echo "trace: $(cat "$m/.lake/build/lib/lean/$mod.trace" | head -c 3000)"
-            done < "$RUNNER_TEMP/only"
-          fi
           ! awk -F'\t' '$3 != 0' "$results" | grep -q .
