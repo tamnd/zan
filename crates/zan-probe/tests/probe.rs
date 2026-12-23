@@ -249,6 +249,22 @@ fn the_second_load_is_a_cache_hit() {
     assert_eq!(cached.map(|c| c.key), Some(first.key));
 }
 
+// The gate of the `lake` proxy runs the probe only if it is built: a
+// compile before Lake costs seconds.
+#[test]
+fn is_built_compiles_nothing() {
+    let f = Fixture::new();
+    assert!(f.probe().is_built(&f.toolchain));
+    // A toolchain that zan does not know has no probe: zan asks Lake.
+    assert!(!f.probe().is_built(&f.unknown_toolchain("4.1.0")));
+    // With no program, zan would compile it. `is_built` runs no `lean`.
+    fs::remove_file(f.program_dir.join("zan-probe")).unwrap();
+    write_script(&f.toolchain.dir().join("bin").join("lean"), FAILING_LEAN);
+    assert!(!f.probe().is_built(&f.toolchain));
+    assert_eq!(count(&f.toolchain.dir().join("lean-runs")), 0);
+    assert_eq!(f.runs(), 0);
+}
+
 #[test]
 fn an_edit_to_the_lakefile_runs_the_probe_again() {
     let f = Fixture::new();

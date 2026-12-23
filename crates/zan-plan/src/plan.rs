@@ -63,6 +63,12 @@ pub struct Plan {
     /// The parts of the targets that zan does not plan, such as the link
     /// of an executable.
     pub not_planned: Vec<String>,
+    /// The packages whose modules need a part in `not_planned`: Lake runs
+    /// a target of `needs` that zan does not plan, or the job of a custom
+    /// target (npm), before it builds them. zan does not check that part
+    /// against a saved trace, so it only half knows the modules of these
+    /// packages that build.
+    pub half_planned: Vec<Name>,
 }
 
 impl Plan {
@@ -273,18 +279,22 @@ fn plan_by(
     loaded.workspace.targets = Some(targets);
     let reports = trace(&loaded.workspace);
     let mut plan = sort(loaded, &reports);
-    not_planned.extend(package_lines(loaded, &reports));
+    let (lines, half_planned) = package_lines(loaded, &reports);
+    not_planned.extend(lines);
     plan.not_planned = not_planned;
+    plan.half_planned = half_planned;
     Ok((plan, reports))
 }
 
 /// The lines that the packages of the reports add to `not_planned`: a
 /// ProofWidgets lakefile that zan does not know, what a library needs and
 /// zan does not plan, and a known custom target whose job Lake runs (npm).
-fn package_lines(loaded: &Loaded, reports: &[Report]) -> Vec<String> {
+/// Also the packages of the modules that need such a target or job.
+fn package_lines(loaded: &Loaded, reports: &[Report]) -> (Vec<String>, Vec<Name>) {
     let ws = &loaded.workspace;
     let epoch = Epoch::for_tag(&ws.tag);
     let mut lines = Vec::new();
+    let mut half = Vec::new();
     for (p, pkg) in ws.packages.iter().enumerate() {
         let mine: Vec<&Report> = reports
             .iter()
@@ -295,8 +305,11 @@ fn package_lines(loaded: &Loaded, reports: &[Report]) -> Vec<String> {
         }
         lines.extend(loaded.targets[p].not_planned.iter().cloned());
         for (name, needs) in &loaded.targets[p].needs {
-            if mine.iter().any(|r| r.library.as_ref() == Some(name)) {
+            if !needs.is_empty() && mine.iter().any(|r| r.library.as_ref() == Some(name)) {
                 lines.extend(needs.iter().cloned());
+                if !half.contains(&pkg.name) {
+                    half.push(pkg.name.clone());
+                }
             }
         }
         let mut deps = Vec::new();
@@ -314,10 +327,13 @@ fn package_lines(loaded: &Loaded, reports: &[Report]) -> Vec<String> {
                 .is_ok_and(|job| !job.up_to_date)
             {
                 lines.push(dep.not_planned());
+                if !half.contains(&pkg.name) {
+                    half.push(pkg.name.clone());
+                }
             }
         }
     }
-    lines
+    (lines, half)
 }
 
 /// Put each module in its list.
@@ -612,4 +628,51 @@ fn decl(
     let (_, kind) = targets.others.iter().find(|(other, _)| other == name)?;
     not_planned.push(format!("the {kind} target {name} of {}", pkg.name));
     Some(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use zan_trace::Class;
+
+    use super::*;
+
+    /// A report of a module that Lake builds.
+    fn builds(module: &str, package: &str, library: &str) -> Report {
+        Report {
+            module: Name::parse(module),
+            package: Some(Name::parse(package)),
+            library: Some(Name::parse(library)),
+            trace: None,
+            class: Class::SameDepHash,
+            action: Action::Builds("a reason".to_owned()),
+        }
+    }
+
+    /// The package of a library that needs a target that zan does not plan
+    /// is half planned. A package with a big rebuild next to it is not.
+    #[test]
+    fn a_need_that_zan_does_not_plan_makes_its_package_half_planned() {
+        let loaded = crate::config::loaded(&[
+            ("app", r#""lean_libs": [{"name": "App"}]"#),
+            (
+                "widgets",
+                r#""lean_libs": [{"name": "W", "needs": ["gen"]}],
+                "custom_targets": [{"name": "gen", "kind": "custom"}]"#,
+            ),
+            ("mathlib", r#""lean_libs": [{"name": "Mathlib"}]"#),
+        ]);
+        let mut reports = vec![builds("W.Basic", "widgets", "W")];
+        reports.extend((0..500).map(|i| builds(&format!("Mathlib.M{i}"), "mathlib", "Mathlib")));
+        let (lines, half) = package_lines(&loaded, &reports);
+        assert_eq!(
+            lines,
+            ["the target gen that W of widgets needs: a target of the kind custom"]
+        );
+        assert_eq!(half, [Name::parse("widgets")]);
+        // With no module of the library in the plan, the need is not part
+        // of it.
+        let (lines, half) = package_lines(&loaded, &reports[1..]);
+        assert_eq!(lines, Vec::<String>::new());
+        assert_eq!(half, Vec::<Name>::new());
+    }
 }

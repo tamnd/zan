@@ -9,13 +9,24 @@
 //! match never stops the build.
 //!
 //! `zan build` always has the gate. The `lake` proxy has it only with
-//! `ZAN_BUILD_GATE=1`, and only for `lake build` with flags that the gate
-//! knows. For other flags, or a lakefile with no saved probe output, Lake
-//! runs as it runs with no gate. A checkout that is not at the commit of
-//! the manifest has its own rules (see `moved`). When these cannot tell,
-//! zan lets the real Lake check out the commits with
-//! `lake build --no-build TARGETS`, plans again and checks that plan (see
-//! [`again`]).
+//! `ZAN_BUILD_GATE=1`, and only for `lake build`. The proxy reads the
+//! lakefiles as `zan build` does, but it runs the probe only if the probe
+//! is built, and a part that zan does not plan only makes the check less
+//! sure (see `sort`). When Lake changes the toolchain and runs again,
+//! the gate checks the second run with the new toolchain. Lake runs as it
+//! runs with no gate in these cases, which the gate does not check:
+//!
+//! - the flags `-K`, `-f` and `--file`, `--`, and flags that the gate does
+//!   not know (see `KNOWN_FLAGS` and `KNOWN_WITH_VALUE`),
+//! - `-d` or `--dir` with no value, and a directory that is not the root of
+//!   a workspace,
+//! - a lakefile with no saved probe output when the probe is not built, a
+//!   probe or a load that fails, and a plan that zan cannot make.
+//!
+//! A checkout that is not at the commit of the manifest has its own rules
+//! (see `moved`). When these cannot tell, zan lets the real Lake check out
+//! the commits with `lake build --no-build TARGETS`, plans again and
+//! checks that plan (see [`again`]).
 //!
 //! `zan build --allow-build[=PKG,...]` and `ZAN_ALLOW_BUILD=all|PKG,...`
 //! let Lake compile the modules of these packages, with one Z0211 warning
@@ -83,9 +94,24 @@ const KNOWN_FLAGS: &[&str] = &[
     "--no-ansi",
 ];
 
+/// The flags of `lake build` with a value that the gate knows. They
+/// change the output and the exit code of Lake, not what it builds.
+///
+/// `--fail-level` sets the same `failLv` as `--wfail` and `--iofail`
+/// (`src/lake/Lake/CLI/Main.lean`: `| "--fail-level" => do let failLv ←
+/// takeOptArg' ...; modifyThe LakeOptions ({· with failLv})`). The build
+/// reads it only when it reports a job that has ended (`reportJob` in
+/// `src/lake/Lake/Build/Run.lean`: `let failed := strictAnd
+/// log.hasEntries (maxLv ≥ failLv)`). A job that is up to date replays
+/// its saved log into its log (`SavedTrace.replayIfUpToDate'` in
+/// `src/lake/Lake/Build/Common.lean`), so the level can fail that job, but
+/// Lake does not build it again. Each tag of the epoch table, v4.32.0 to
+/// v4.38.0-rc2, has these lines.
+const KNOWN_WITH_VALUE: &[&str] = &["--log-level", "--fail-level"];
+
 /// The flags of Lake with a value that the gate does not check, such as
 /// `-K` and `-f`.
-const SKIP_WITH_VALUE: &[&str] = &["-K", "-f", "--file", "--fail-level"];
+const SKIP_WITH_VALUE: &[&str] = &["-K", "-f", "--file"];
 
 /// What lets Lake compile a package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,11 +174,7 @@ impl Allow {
     /// is not an array of strings, and `*` are errors.
     pub(crate) fn load(flag: Option<&[String]>, root: &Path) -> Result<Self, Diagnostic> {
         let var = std::env::var(ALLOW_VAR).ok();
-        let mut files = vec![root.join(zan_toolchain::ZAN_TOML)];
-        if let Ok(dirs) = zan_toolchain::Dirs::from_lookup(None, |name| std::env::var_os(name)) {
-            files.push(dirs.config.join(zan_toolchain::ZAN_TOML));
-        }
-        Self::load_from(flag, var.as_deref(), &files)
+        Self::load_from(flag, var.as_deref(), &allow_files(root))
     }
 
     /// [`Allow::load`] with the value of `ZAN_ALLOW_BUILD` and the
@@ -241,16 +263,59 @@ impl Allow {
     }
 }
 
+/// The `zan.toml` files that can have `allow-build` for the workspace in
+/// `root`: the file of the project first, then the file of the user.
+fn allow_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = vec![root.join(zan_toolchain::ZAN_TOML)];
+    if let Ok(dirs) = zan_toolchain::Dirs::from_lookup(None, |name| std::env::var_os(name)) {
+        files.push(dirs.config.join(zan_toolchain::ZAN_TOML));
+    }
+    files
+}
+
 /// The hint that lets Lake compile `packages` in each build of the
 /// project in `root`, or that turns the gate off. It comes after the hint
 /// for one run. It is one hint, because a stop can have a fix and the
 /// hint for one run before it, and zan shows at most three hints.
 fn lasting_hint(diagnostic: Diagnostic, root: &Path, packages: &[String]) -> Diagnostic {
-    let list: Vec<String> = packages.iter().map(|p| format!("\"{p}\"")).collect();
+    lasting_hint_in(diagnostic, &allow_files(root), packages)
+}
+
+/// [`lasting_hint`] with the `zan.toml` files of [`allow_files`]. The
+/// hint is for the file of the project. If that file has `allow-build`,
+/// the hint changes the line, because a second line is not valid TOML.
+/// Else the hint adds a line, with the names of the user file, because
+/// the line of the project replaces them.
+fn lasting_hint_in(diagnostic: Diagnostic, files: &[PathBuf], packages: &[String]) -> Diagnostic {
+    let Some(project) = files.first() else {
+        return diagnostic;
+    };
+    let names = |file: &PathBuf| zan_toolchain::string_array(file, ALLOW_KEY).ok().flatten();
+    let line = |list: &[String]| {
+        let list: Vec<String> = list.iter().map(|p| format!("\"{p}\"")).collect();
+        format!("`{ALLOW_KEY} = [{}]`", list.join(", "))
+    };
+    let merged = |mut list: Vec<String>| {
+        for p in packages {
+            if !list.contains(p) {
+                list.push(p.clone());
+            }
+        }
+        list
+    };
+    let edit = if let Some(old) = names(project) {
+        format!(
+            "Change {} in {} to {}",
+            line(&old),
+            project.display(),
+            line(&merged(old.clone()))
+        )
+    } else {
+        let user = files.get(1).and_then(names).unwrap_or_default();
+        format!("Add {} to {}", line(&merged(user)), project.display())
+    };
     diagnostic.hint(format!(
-        "Add `{ALLOW_KEY} = [{}]` to {} to allow this in each build, or set `{GATE_VAR}=0` to turn the build gate off",
-        list.join(", "),
-        root.join(zan_toolchain::ZAN_TOML).display()
+        "{edit} to allow this in each build, or set `{GATE_VAR}=0` to turn the build gate off"
     ))
 }
 
@@ -382,40 +447,7 @@ pub(crate) fn check(
     command: &Command<'_>,
     moving: (&[Mover], &GlobalArgs),
 ) -> Verdict {
-    let cached = cached_packages(&project.ws);
-    let mut groups: Vec<Group> = Vec::new();
-    for entry in &plan.builds {
-        let Some(package) = cached_package(&cached, entry) else {
-            continue;
-        };
-        match groups.iter_mut().find(|g| &g.package == package) {
-            Some(group) => group.builds.push(entry.module.clone()),
-            None => groups.push(Group {
-                package: package.clone(),
-                builds: vec![entry.module.clone()],
-                may_build: 0,
-            }),
-        }
-    }
-    let mut unsure = 0;
-    for entry in &plan.may_build {
-        let Some(package) = cached_package(&cached, entry) else {
-            continue;
-        };
-        match groups.iter_mut().find(|g| &g.package == package) {
-            Some(group) => group.may_build += 1,
-            None if allow.by(&package.to_string_unescaped()).is_none() => unsure += 1,
-            None => {}
-        }
-    }
-    for entry in plan.unknown.iter().chain(&plan.mismatch) {
-        if let Some(package) = cached_package(&cached, entry)
-            && !groups.iter().any(|g| &g.package == package)
-            && allow.by(&package.to_string_unescaped()).is_none()
-        {
-            unsure += 1;
-        }
-    }
+    let (groups, unsure) = sort(plan, &cached_packages(&project.ws), allow);
     let (allowed, refused): (Vec<Group>, Vec<Group>) = groups
         .into_iter()
         .partition(|g| allow.by(&g.package.to_string_unescaped()).is_some());
@@ -448,6 +480,60 @@ pub(crate) fn check(
         .collect();
     let diagnostic = refuse((project, reports), &refused, command, moving);
     Verdict::Stop(lasting_hint(diagnostic, &project.root, &packages))
+}
+
+/// The cached modules of `plan`, of the packages in `cached`: the groups
+/// of modules that Lake builds, by package, and the number of modules that
+/// zan cannot check. A module that may build, that zan does not know, or
+/// whose custom target does not match counts as one that zan cannot check,
+/// unless its package has a group or `allow` allows it.
+///
+/// The parts in `plan.not_planned` do not count: zan has no modules for
+/// them. A module that zan does not know because of such a part is in
+/// `plan.unknown`. A module that builds in a package of
+/// `plan.half_planned` needs such a part, so zan cannot check it either.
+fn sort(plan: &zan_plan::Plan, cached: &HashSet<Name>, allow: &Allow) -> (Vec<Group>, usize) {
+    let allowed = |package: &Name| allow.by(&package.to_string_unescaped()).is_some();
+    let mut groups: Vec<Group> = Vec::new();
+    let mut unsure = 0;
+    for entry in &plan.builds {
+        let Some(package) = cached_package(cached, entry) else {
+            continue;
+        };
+        if plan.half_planned.contains(package) {
+            if !allowed(package) {
+                unsure += 1;
+            }
+            continue;
+        }
+        match groups.iter_mut().find(|g| &g.package == package) {
+            Some(group) => group.builds.push(entry.module.clone()),
+            None => groups.push(Group {
+                package: package.clone(),
+                builds: vec![entry.module.clone()],
+                may_build: 0,
+            }),
+        }
+    }
+    for entry in &plan.may_build {
+        let Some(package) = cached_package(cached, entry) else {
+            continue;
+        };
+        match groups.iter_mut().find(|g| &g.package == package) {
+            Some(group) => group.may_build += 1,
+            None if !allowed(package) => unsure += 1,
+            None => {}
+        }
+    }
+    for entry in plan.unknown.iter().chain(&plan.mismatch) {
+        if let Some(package) = cached_package(cached, entry)
+            && !groups.iter().any(|g| &g.package == package)
+            && !allowed(package)
+        {
+            unsure += 1;
+        }
+    }
+    (groups, unsure)
 }
 
 /// The package of `entry`, if the module is a cached module.
@@ -732,10 +818,10 @@ fn lake_args(words: &[String]) -> LakeArgs {
                     skip.get_or_insert_with(|| w.to_owned());
                 }
             },
-            "--log-level" => {
+            _ if KNOWN_WITH_VALUE.contains(&w) => {
                 words.next();
             }
-            _ if w.starts_with("--log-level=") || KNOWN_FLAGS.contains(&w) => {}
+            _ if KNOWN_WITH_VALUE.contains(&flag) || KNOWN_FLAGS.contains(&w) => {}
             _ if SKIP_WITH_VALUE.contains(&w) => {
                 skip.get_or_insert_with(|| w.to_owned());
                 words.next();
@@ -1031,10 +1117,7 @@ fn planned(
     (why, show): (String, bool),
 ) -> Result<Box<Planned>, Box<Proxy>> {
     match again(moving, targets, &[], global, (why, show)) {
-        Again::Plan(again) => match again.plan.not_planned.first() {
-            Some(part) => Err(Box::new(Proxy::Skip(format!("zan does not plan {part}")))),
-            None => Ok(again),
-        },
+        Again::Plan(again) => Ok(again),
         Again::Run(warning) => Err(Box::new(Proxy::Checked {
             verdict: Verdict::Go {
                 allowed: Vec::new(),
@@ -1093,7 +1176,11 @@ fn lake_build(
         project: None,
         ..global.clone()
     };
-    let mut project = match crate::plan::load_with(&global, "the build", Lakefiles::Saved) {
+    // The probe reads a lakefile with no saved output, as for `zan build`,
+    // and saves the output for the next run. It runs only if it is built:
+    // its compile takes seconds (3.5 s for a new toolchain on a GitHub
+    // runner). If the probe fails, Lake runs and gives its own error.
+    let mut project = match crate::plan::load_with(&global, "the build", Lakefiles::Built) {
         Ok(project) => project,
         Err(d) => return Proxy::Skip(d.message().to_owned()),
     };
@@ -1105,9 +1192,6 @@ fn lake_build(
         Ok(planned) => planned,
         Err(e) => return Proxy::Skip(e.to_string()),
     };
-    if let Some(part) = plan.not_planned.first() {
-        return Proxy::Skip(format!("zan does not plan {part}"));
-    }
     let allow = proxy_allow(&project, out);
     let command = Command::Lake(words);
     let mut notes = Vec::new();
@@ -1149,6 +1233,14 @@ fn lake_build(
             }
         }
     }
+    // The gate checks the modules that zan plans. A part that zan does not
+    // plan cannot stop the build, and a cached module that zan does not
+    // know because of it is one that zan cannot check (see [`sort`]).
+    if let Some(part) = plan.not_planned.first() {
+        notes.push(format!(
+            "zan does not plan {part}, so the build gate does not check it"
+        ));
+    }
     let verdict = check(
         &project,
         (&plan, &reports),
@@ -1173,6 +1265,126 @@ fn lake_build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An entry of a plan for the module `module` of `package`.
+    fn entry(module: &str, package: &str) -> zan_plan::Entry {
+        zan_plan::Entry {
+            module: Name::parse(module),
+            package: Some(Name::parse(package)),
+            reason: "a reason".to_owned(),
+            kind: None,
+            job: None,
+        }
+    }
+
+    fn cached() -> HashSet<Name> {
+        ["mathlib", "proofwidgets"]
+            .into_iter()
+            .map(Name::parse)
+            .collect()
+    }
+
+    #[test]
+    fn a_part_that_zan_does_not_plan_never_stops() {
+        let plan = zan_plan::Plan {
+            not_planned: vec![
+                "the facet `Mathlib:docs`".to_owned(),
+                "widgetJsAll: Lake runs npm (widget/js/lake.trace does not match)".to_owned(),
+            ],
+            up_to_date: vec![Name::parse("Mathlib.Order.Basic")],
+            ..zan_plan::Plan::default()
+        };
+        let (groups, unsure) = sort(&plan, &cached(), &Allow::default());
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(unsure, 0);
+        // A module that zan is sure about still stops next to such a part.
+        let plan = zan_plan::Plan {
+            builds: vec![entry("Mathlib.Order.Basic", "mathlib")],
+            ..plan
+        };
+        let (groups, unsure) = sort(&plan, &cached(), &Allow::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].builds, vec![Name::parse("Mathlib.Order.Basic")]);
+        assert_eq!(unsure, 0);
+    }
+
+    #[test]
+    fn a_module_that_zan_half_knows_is_one_it_cannot_tell() {
+        // An unknown ProofWidgets lakefile: its modules stay unknown.
+        let plan = zan_plan::Plan {
+            unknown: vec![entry("ProofWidgets.Data.Html", "proofwidgets")],
+            not_planned: vec!["the lakefile of ProofWidgets".to_owned()],
+            ..zan_plan::Plan::default()
+        };
+        let (groups, unsure) = sort(&plan, &cached(), &Allow::default());
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(unsure, 1);
+        // Lake runs npm, so a module of ProofWidgets that builds needs the
+        // job that zan does not check.
+        let plan = zan_plan::Plan {
+            builds: vec![
+                entry("ProofWidgets.Component.Basic", "proofwidgets"),
+                entry("ProofWidgets.Data.Html", "proofwidgets"),
+            ],
+            not_planned: vec![
+                "widgetJsAll: Lake runs npm (widget/js/lake.trace does not match)".to_owned(),
+            ],
+            half_planned: vec![Name::parse("proofwidgets")],
+            ..zan_plan::Plan::default()
+        };
+        let (groups, unsure) = sort(&plan, &cached(), &Allow::default());
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(unsure, 2);
+        // An allowed package gives no warning.
+        let allow = Allow::new(Some(&["proofwidgets".to_owned()]), None);
+        assert_eq!(sort(&plan, &cached(), &allow).1, 0);
+        // The Mathlib modules that import these modules only may build
+        // (`the_job_of_widget_js_all_enters_the_trace` in zan-trace), so
+        // they do not stop either.
+        let plan = zan_plan::Plan {
+            may_build: (0..300)
+                .map(|i| entry(&format!("Mathlib.Tactic.Widget.M{i}"), "mathlib"))
+                .collect(),
+            ..plan
+        };
+        let (groups, unsure) = sort(&plan, &cached(), &Allow::default());
+        assert!(groups.is_empty(), "{groups:?}");
+        assert_eq!(unsure, 302);
+        // One of them has a changed source, so Lake compiles it whatever
+        // the npm job gives. The gate stops for it and names only it as a
+        // build; the others stay modules that may build.
+        let mut plan = plan;
+        let edited = plan.may_build.remove(0);
+        plan.builds.push(edited.clone());
+        let (groups, unsure) = sort(&plan, &cached(), &Allow::default());
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].package, Name::parse("mathlib"));
+        assert_eq!(groups[0].builds, [edited.module]);
+        assert_eq!(groups[0].may_build, 299);
+        assert_eq!(unsure, 2);
+    }
+
+    /// A library of ProofWidgets needs a target that zan does not plan, and
+    /// a big part of Mathlib builds next to it: the gate stops for Mathlib.
+    #[test]
+    fn a_need_that_zan_does_not_plan_does_not_hide_a_real_rebuild() {
+        let mut builds = vec![entry("ProofWidgets.Data.Html", "proofwidgets")];
+        builds.extend((0..500).map(|i| entry(&format!("Mathlib.M{i}"), "mathlib")));
+        let plan = zan_plan::Plan {
+            builds,
+            not_planned: vec![
+                "the target gen that ProofWidgets of proofwidgets needs: a target of the kind custom"
+                    .to_owned(),
+            ],
+            half_planned: vec![Name::parse("proofwidgets")],
+            ..zan_plan::Plan::default()
+        };
+        let (groups, unsure) = sort(&plan, &cached(), &Allow::default());
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].package, Name::parse("mathlib"));
+        assert_eq!(groups[0].builds.len(), 500);
+        assert_eq!(unsure, 1);
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1303,24 +1515,51 @@ mod tests {
 
     #[test]
     fn a_stop_names_the_lasting_ways_out() {
-        // A fix and the hint for one run come first, and the lasting ways
-        // out still fit.
-        let d = Diagnostic::new(Code::RefuseBuild, "Refusing")
-            .hint("Run `zan cache get`")
-            .hint("Run `zan build --allow-build=mathlib,aesop`");
-        let d = lasting_hint(
-            d,
-            Path::new("/p"),
-            &["mathlib".to_owned(), "aesop".to_owned()],
-        );
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("zan.toml");
+        let user = tmp.path().join("user.toml");
+        let files = [project.clone(), user.clone()];
+        let tail =
+            "to allow this in each build, or set `ZAN_BUILD_GATE=0` to turn the build gate off";
+        let last = |packages: &[&str]| {
+            // A fix and the hint for one run come first, and the lasting
+            // ways out still fit.
+            let d = Diagnostic::new(Code::RefuseBuild, "Refusing")
+                .hint("Run `zan cache get`")
+                .hint("Run `zan build --allow-build=mathlib`");
+            let packages: Vec<String> = packages.iter().map(|p| (*p).to_owned()).collect();
+            let d = lasting_hint_in(d, &files, &packages);
+            assert_eq!(d.hints().len(), 3);
+            d.hints()[2].clone()
+        };
+        // No file has the key: add a line to the project file.
         assert_eq!(
-            d.hints().last().unwrap(),
-            &format!(
-                "Add `allow-build = [\"mathlib\", \"aesop\"]` to {} to allow this in each build, or set `ZAN_BUILD_GATE=0` to turn the build gate off",
-                Path::new("/p").join("zan.toml").display()
+            last(&["mathlib", "aesop"]),
+            format!(
+                "Add `allow-build = [\"mathlib\", \"aesop\"]` to {} {tail}",
+                project.display()
             )
         );
-        assert_eq!(d.hints().len(), 3);
+        // The project file replaces the user file, so the new line keeps
+        // the names of the user file.
+        fs::write(&user, "allow-build = [\"batteries\"]\n").unwrap();
+        assert_eq!(
+            last(&["mathlib"]),
+            format!(
+                "Add `allow-build = [\"batteries\", \"mathlib\"]` to {} {tail}",
+                project.display()
+            )
+        );
+        // The project file has the key: a second line is not valid TOML,
+        // so the hint changes the line.
+        fs::write(&project, "allow-build = [\"aesop\"]\n").unwrap();
+        assert_eq!(
+            last(&["mathlib"]),
+            format!(
+                "Change `allow-build = [\"aesop\"]` in {} to `allow-build = [\"aesop\", \"mathlib\"]` {tail}",
+                project.display()
+            )
+        );
     }
 
     #[test]
@@ -1352,6 +1591,11 @@ mod tests {
             lake_args(&words("build --dir=sub -qv --no-ansi --log-level=warning")),
             build(&[], Some("sub"))
         );
+        // `--fail-level` changes the exit code, not what Lake builds.
+        assert_eq!(
+            lake_args(&words("build --fail-level warning A --fail-level=error")),
+            build(&["A"], None)
+        );
         assert_eq!(lake_args(&words("env lean")), LakeArgs::Other);
         assert_eq!(lake_args(&words("exe cache get")), LakeArgs::Other);
         assert_eq!(lake_args(&words("-K x=1 env")), LakeArgs::Other);
@@ -1376,7 +1620,6 @@ mod tests {
             ("build -U", "-U"),
             ("build -qK", "-qK"),
             ("build --help", "--help"),
-            ("build --fail-level error", "--fail-level"),
             ("build -- A", "--"),
             ("build -d", "-d"),
         ] {

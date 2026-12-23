@@ -907,6 +907,42 @@ fn lake_runs_again_when_it_changes_the_toolchain() {
     assert_eq!(text(&out.stdout), "old \nnew\n");
 }
 
+// With `ZAN_BUILD_GATE=1`, the gate checks the second run of Lake after
+// Lake changed the toolchain, as it checked the first. With `-v`, each
+// check says why it does not check this build.
+#[test]
+fn the_build_gate_checks_lake_again_with_the_new_toolchain() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    home.program(
+        "v4.36.0",
+        "lake",
+        "echo old; echo v4.37.1 > lean-toolchain; exit 4\n",
+    );
+    home.program("v4.37.1", "lake", "echo new\n");
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+
+    let out = home
+        .command(&lake, &project, &[bin])
+        .args(["build", "-v", "-K", "x=1"])
+        .env("ZAN_BUILD_GATE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out), "old\nnew\n");
+    let skip = "note: the build gate of zan does not check this build: `lake build` has `-K`\n";
+    assert_eq!(
+        text(&out.stderr),
+        format!(
+            "{skip}note: Lake changed the toolchain from leanprover/lean4:v4.36.0 \
+             to leanprover/lean4:v4.37.1, so zan runs Lake again\n{skip}"
+        )
+    );
+}
+
 #[test]
 fn the_language_server_gets_the_lake_proxy() {
     let home = Home::new();
@@ -2610,6 +2646,140 @@ fn ignored_ctrl_c_stays_ignored_after_lake() {
     assert_eq!(archives(&home).len(), 1, "{stderr}");
 }
 
+/// A fake probe: it counts its runs in `runs` next to it, fails for a
+/// lakefile with `FAIL`, and else writes a package with no requirements.
+const FAKE_PROBE: &str = r#"#!/bin/sh
+here=$(dirname "$0")
+echo run >> "$here/runs"
+out="" ws=. rel=. file=lakefile.lean
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --out) out=$2 ;;
+    --ws) ws=$2 ;;
+    --rel-dir) rel=$2 ;;
+    --file) file=$2 ;;
+  esac
+  shift 2
+done
+cfg="$ws/$rel/$file"
+: > "$out"
+if grep -q FAIL "$cfg"; then
+  echo "$cfg:1:0: error: unknown identifier 'boom'" >&2
+  exit 1
+fi
+printf '{"schema":"zan-probe/1","probe":{"epoch":EPOCH,"lean_githash":"GITHASH","platform":"test"},"package":{"name":"p"},"requires":[],"lean_libs":[],"lean_exes":[],"input_files":[],"input_dirs":[],"custom_targets":[],"facets":[],"scripts":[],"cache_services":[],"post_update_hooks":0,"default_targets":[],"inputs":{"lakefile":"%s","imports":[],"options":{}},"lake_constants":{}}\n' "$file" > "$out"
+"#;
+
+// The gate of the proxy reads a `lakefile.lean` with no saved output with
+// the probe, but only if the probe is built: it does not compile it before
+// Lake. The probe saves its output, so the next `lake build` does not run
+// it again. If the probe fails, Lake runs and gives its own error, and zan
+// says nothing (with `-v`, one note).
+#[test]
+fn the_build_gate_runs_the_probe_only_when_it_is_built() {
+    const GITHASH: &str = "f0762daa887268d43a6198ba4c4eed7f8e3ad59b";
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.38.0-rc2\n");
+    home.file("p/lakefile.lean", "import Lake\nopen Lake DSL\npackage p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    home.program("v4.38.0-rc2", "lake", ECHO_LAKE);
+    // A `lean` that counts its runs: a compile of the probe would run it.
+    home.program(
+        "v4.38.0-rc2",
+        "lean",
+        "echo run >> \"$(dirname \"$0\")/../lean-runs\"; exit 1\n",
+    );
+    let toolchain = home
+        .root
+        .join("cache/toolchains-v1/leanprover--lean4---v4.38.0-rc2");
+    let lib = toolchain.join("lib/lean");
+    fs::create_dir_all(&lib).unwrap();
+    let mut header = [0u8; 88];
+    header[..5].copy_from_slice(b"olean");
+    header[5] = 2;
+    header[7..17].copy_from_slice(b"4.38.0-rc2");
+    header[40..80].copy_from_slice(GITHASH.as_bytes());
+    fs::write(lib.join("Init.olean"), header).unwrap();
+    fs::write(lib.join("Lake.olean"), b"").unwrap();
+    for name in ["Lake_shared", "Init_shared", "leanshared"] {
+        fs::write(lib.join(format!("lib{name}.so")), b"").unwrap();
+    }
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    let run = |verbose: bool| {
+        let mut command = home.command(&lake, &project, &[bin]);
+        command
+            .arg("build")
+            .env("ZAN_BUILD_GATE", "1")
+            .env("EXIT", "3");
+        if verbose {
+            command.arg("-v");
+        }
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+        assert!(
+            text(&out.stdout).contains("arg:build\n"),
+            "{}",
+            text(&out.stdout)
+        );
+        text(&out.stderr)
+    };
+    let note = "note: the build gate of zan does not check this build: ";
+
+    // No probe: zan does not compile it, and Lake runs.
+    assert_eq!(run(false), "");
+    assert!(run(true).starts_with(note));
+    assert!(
+        !toolchain.join("lean-runs").exists(),
+        "zan compiled the probe"
+    );
+
+    // A built probe runs one time, and the next build takes its output.
+    let epoch = zan_probe::for_githash(GITHASH).unwrap();
+    let dir = home
+        .root
+        .join("cache/tools-v1/probe")
+        .join(epoch.number.to_string())
+        .join(GITHASH);
+    let text_of_probe = FAKE_PROBE
+        .replace("GITHASH", GITHASH)
+        .replace("EPOCH", &epoch.number.to_string());
+    home.program_file(
+        dir.join("zan-probe")
+            .strip_prefix(&home.root)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        &text_of_probe,
+    );
+    fs::write(
+        dir.join("source.b3"),
+        epoch.source_hash().to_hex().as_bytes(),
+    )
+    .unwrap();
+    let runs = || fs::read_to_string(dir.join("runs")).map_or(0, |s| s.lines().count());
+    run(false);
+    assert_eq!(runs(), 1);
+    run(false);
+    assert_eq!(runs(), 1, "the second build ran the probe again");
+    assert!(
+        !toolchain.join("lean-runs").exists(),
+        "zan compiled the probe"
+    );
+
+    // A lakefile that the probe cannot read: Lake gives the error.
+    home.file(
+        "p/lakefile.lean",
+        "import Lake\nopen Lake DSL\npackage p\n-- FAIL\n",
+    );
+    assert_eq!(run(false), "");
+    assert_eq!(runs(), 2);
+    let stderr = run(true);
+    assert!(stderr.starts_with(note), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
 /// A Lake that writes its arguments and its environment, with no
 /// `ZAN_BUILD_GATE`, and exits with `$EXIT`.
 const ECHO_LAKE: &str = r#"for arg in "$@"; do printf 'arg:%s\n' "$arg"; done
@@ -2677,7 +2847,8 @@ fn the_build_gate_lets_lake_run_when_it_cannot_check() {
         assert_eq!(text(&with.stderr), "", "{line}");
     }
     // The clone is at the commit of the manifest, but zan has no saved
-    // output of the probe: the gate cannot plan, and Lake runs.
+    // output of the probe and no built probe: the gate cannot plan, and
+    // Lake runs.
     home.file(
         "p/.lake/packages/mathlib/.git/HEAD",
         "1111111111111111111111111111111111111111\n",

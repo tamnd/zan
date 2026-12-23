@@ -38,30 +38,43 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
             return out.error(&crate::missing(&format!("zan build {flag}")), Exit::Usage);
         }
     }
-    let root = match gated(args, global, out) {
-        Ok(root) => root,
+    let (root, allow) = match gated(args, global, out) {
+        Ok(gated) => gated,
         Err(diagnostic) => return out.finish(Err(diagnostic)),
     };
     let mut words = vec!["build"];
     words.extend(args.targets.iter().map(String::as_str));
     let vars = frozen_vars(global);
     let toolchain = global.toolchain.as_deref();
-    match crate::proxy::lake_with_vars_in(&root, toolchain, &words, vars, global) {
+    // Lake can change `lean-toolchain` and stop with exit code 4. Then zan
+    // loads and plans all again with the new toolchain and manifest, and
+    // checks that plan before the second run.
+    let mut again = || match &allow {
+        Some(allow) => check(args, global, out, allow).map(|_| ()),
+        None => Ok(()),
+    };
+    match crate::proxy::lake_checked_in(&root, toolchain, &words, vars, global, &mut again) {
         Ok(status) => crate::proxy::exit(status),
         Err(diagnostic) => out.finish(Err(diagnostic)),
     }
 }
 
-/// The directory where Lake runs, after the checks before the build. With
-/// `ZAN_BUILD_GATE=0`, zan does not check the plan.
-fn gated(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> Result<PathBuf, Diagnostic> {
+/// The directory where Lake runs, after the checks before the build, and
+/// the packages that Lake can compile. With `ZAN_BUILD_GATE=0`, zan does
+/// not check the plan, and there are no packages.
+fn gated(
+    args: &BuildArgs,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(PathBuf, Option<Allow>), Diagnostic> {
     let root = root(global)?;
     hold(&root, global)?;
     if crate::gate::is_off() {
-        return Ok(root);
+        return Ok((root, None));
     }
     let allow = Allow::load(args.allow_build.as_deref(), &root)?;
-    check(args, global, out, &allow)
+    let root = check(args, global, out, &allow)?;
+    Ok((root, Some(allow)))
 }
 
 /// The environment of Lake: `--frozen` uses the packages as they are, so

@@ -1053,6 +1053,19 @@ fn the_job_of_widget_js_all_enters_the_trace() {
         action_of(&reports, "Pmod.A"),
         &Action::MayBuild(vec![Name::parse("Dep")])
     );
+    // The source of the importer changed too: Lake compiles it, whatever
+    // the job of the widget gives.
+    let a = dir.path().join("pmod").join("Pmod").join("A.lean");
+    let before = read(&a);
+    append(&a);
+    let reports = trace_workspace(&ws);
+    assert!(
+        matches!(action_of(&reports, "Pmod.A"), Action::Builds(_)),
+        "{:?}",
+        action_of(&reports, "Pmod.A")
+    );
+    assert!(matches!(class_of(&reports, "Pmod.A"), Class::Differs(_)));
+    std::fs::write(&a, before).unwrap();
 
     // `npm install` is unknown, with the kind of a custom target.
     std::fs::remove_file(pw.join("widget/package-lock.json")).unwrap();
