@@ -221,7 +221,7 @@ fn why(kind: &BadKind) -> String {
     match kind {
         BadKind::Missing => "missing".to_owned(),
         BadKind::Differs { want, got } => format!("hash {got:016x}, trace {want:016x}"),
-        BadKind::Trace(why) => why.clone(),
+        BadKind::Trace(why) | BadKind::Pack(why) => why.clone(),
     }
 }
 

@@ -11,11 +11,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Versioned directories that zan keeps outside the store.
-const OUTSIDE: [&str; 3] = [
+const OUTSIDE: [&str; 4] = [
     // In `.lake/zan` of a project. zan removes the old ones.
     "setup-file-v1",
     "setup-file-v2",
     "setup-file-v3",
+    // A file at the root of a Mathlib build tree, not a bucket.
+    "zan-hashes-v1",
 ];
 
 /// Whether `text` is a versioned directory name, such as `trees-v1`.

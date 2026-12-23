@@ -159,7 +159,7 @@ impl Failed {
             BadKind::Differs { want, got } => {
                 format!("has the hash {got:016x}, but the trace says {want:016x}")
             }
-            BadKind::Trace(why) => why.clone(),
+            BadKind::Trace(why) | BadKind::Pack(why) => why.clone(),
         }
     }
 }
