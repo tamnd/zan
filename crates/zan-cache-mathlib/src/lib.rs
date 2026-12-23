@@ -905,7 +905,7 @@ impl Work<'_> {
                 return Ok(false);
             }
         }
-        let linked = tree::link(self.project, plan, shared.private_hashes, self.threads)?;
+        let linked = tree::link(self.project, plan, self.threads)?;
         drop(lock);
         summary.linked = linked.linked;
         summary.up_to_date = linked.up_to_date;
@@ -950,7 +950,6 @@ impl Work<'_> {
             return Ok(false);
         }
         summary.unpacked += *counts.unpacked.get_mut();
-        tree::drop_short_hashes(build.path())?;
         build.seal().map_err(Error::Store)?;
         build.publish(plan.marker()).map_err(Error::Store)?;
         Ok(true)

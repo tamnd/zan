@@ -14,14 +14,22 @@
 //! `tmp/`, checks each module against its trace, makes the files read-only
 //! (0444), renames it into place and writes the marker last.
 //!
-//! Lake writes most build files to a new name and renames it. That leaves
-//! the tree alone. Lake writes the `.trace` files in place, so each
-//! project gets its own copy of them (0644). Root may write into a
-//! read-only file, so for root the `.hash` files are copies too. `lake
-//! build --rehash` writes `.hash` files in place, so the `lake` proxy calls
-//! [`unshare_hashes`] first. Lake also writes a `.hash` file in place
-//! when it cannot read it, so the tree drops the few short `.hash` files
-//! of the Mathlib cache (see [`drop_short_hashes`]).
+//! Lake v4.29.0-rc1 and later removes the build files of a module before
+//! Lean writes them again, so a build leaves the tree alone. An older Lake
+//! writes the `.ilean` and `.c` files in place: as root it changes the
+//! tree, and as a user the build fails. zan links only for a toolchain
+//! that is v4.29.0-rc1 or later. Lake also writes some files in place:
+//! the `.trace` files after each build, and the `.hash` files when the
+//! artifact cache is on, with `--rehash`, or when Lake cannot read one.
+//! So each project gets its own copy of these files (0644). If a project
+//! that links a tree later uses an older toolchain, the `lake` proxy
+//! calls [`unshare`] before Lake runs.
+//!
+//! zan cannot do this for a Lake that does not go through its proxy, for
+//! example the `lake` of elan or the `bin/lake` of a toolchain. If root
+//! runs such a Lake of a toolchain older than v4.29.0-rc1 in a project
+//! that links a tree, Lake can change the tree. The link mode is `copy`
+//! by default, so this can occur only after you set `hardlink`.
 //!
 //! The project keeps the id of its tree in [`RECORD`]. gc keeps the trees
 //! that a project names.
@@ -66,9 +74,6 @@ pub struct Shared<'a> {
     /// The name of the toolchain. Its `leantar` writes the files, so it is
     /// part of the id of the tree.
     pub toolchain: String,
-    /// Copy the `.hash` files into the project instead of linking them.
-    /// Set this for root, which may write into a read-only file.
-    pub private_hashes: bool,
 }
 
 /// What [`Shared`] gives for one project.
@@ -285,47 +290,15 @@ fn list(root: &Path) -> io::Result<Listing> {
     Ok(listing)
 }
 
-/// Remove each `.hash` file in the new tree at `root` that has fewer than
-/// 16 bytes, and give their number.
-///
-/// Lake v4.25.0 and later reads only 16 hex digits. A few `.hash` files in
-/// the Mathlib cache lost a leading zero, for example `862738888366786`
-/// for `0862738888366786`. On the first replay Lake hashes such a file
-/// again and writes the `.hash` file in place, and it cannot write into a
-/// read-only file of the tree. With no `.hash` file, Lake writes a new one
-/// in the project. An older Lake reads a decimal number, and for a short
-/// one it only hashes the file again.
-pub(crate) fn drop_short_hashes(root: &Path) -> Result<usize, Error> {
-    let listing = list(root).map_err(|e| Error::io("read directory", root, e))?;
-    let mut dropped = 0;
-    for file in &listing.files {
-        if file.extension().is_none_or(|ext| ext != "hash") {
-            continue;
-        }
-        let path = root.join(file);
-        let meta = fs::metadata(&path).map_err(|e| Error::io("read", &path, e))?;
-        if meta.len() < 16 {
-            fs::remove_file(&path).map_err(|e| Error::io("remove", &path, e))?;
-            dropped += 1;
-        }
-    }
-    Ok(dropped)
-}
-
 /// Link the build files of the tree of `plan` into the project.
 ///
 /// zan first writes [`RECORD`]. A module whose trace has the hash of the
 /// tree's trace and whose `.olean` is the file of the tree stays as it is.
 /// For each other module, also one that a plain unpack wrote, zan removes
-/// the trace and the build files, links the build files and copies the
-/// trace last. If zan stops in between, the module has no trace, and the
-/// next `get` links it again.
-pub(crate) fn link(
-    project: &Project,
-    plan: &Plan,
-    private_hashes: bool,
-    threads: usize,
-) -> Result<Linked, Error> {
+/// the trace and the build files, links the build files, copies the
+/// `.hash` files and copies the trace last. If zan stops in between, the
+/// module has no trace, and the next `get` links it again.
+pub(crate) fn link(project: &Project, plan: &Plan, threads: usize) -> Result<Linked, Error> {
     let tree = plan.dir.path();
     let listing = list(tree).map_err(|e| Error::io("read", tree, e))?;
     let root = project.root();
@@ -338,7 +311,6 @@ pub(crate) fn link(
         root,
         tree,
         files: &listing.files,
-        private_hashes,
         hard_link: zan_fs::hard_link,
     };
     let jobs = LINK_THREADS.min(threads.max(1));
@@ -362,7 +334,6 @@ struct LinkCx<'a> {
     root: &'a Path,
     tree: &'a Path,
     files: &'a HashSet<PathBuf>,
-    private_hashes: bool,
     /// Makes a hard link. A test gives one that fails.
     hard_link: fn(&Path, &Path) -> io::Result<()>,
 }
@@ -387,8 +358,8 @@ impl LinkCx<'_> {
         unchecked::remove_module(&self.root.join(package), &name.to_string())?;
         for (file, is_hash) in &files {
             let (from, to) = (self.tree.join(file), self.root.join(file));
-            if *is_hash && self.private_hashes {
-                copy_private(&from, &to, false)?;
+            if *is_hash {
+                copy_hash(&from, &to)?;
             } else {
                 link_file(&from, &to, self.hard_link)?;
             }
@@ -536,6 +507,31 @@ fn copy_private(from: &Path, to: &Path, keep_time: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// Copy the `.hash` file `from` to the new file `to`, with mode 0644. A
+/// `.hash` file has about 20 bytes, so zan reads it once and writes it
+/// with no temporary name: [`link`] removed the old file first, and the
+/// trace comes last, so a half written file is in a module with no trace,
+/// which the next `get` links again.
+fn copy_hash(from: &Path, to: &Path) -> Result<(), Error> {
+    let bytes = fs::read(from).map_err(|e| Error::io("read", from, e))?;
+    let create = || {
+        let mut options = fs::File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o644);
+        options.open(to)
+    };
+    let file = match create() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            fs::remove_file(to).map_err(|e| Error::io("remove", to, e))?;
+            create()
+        }
+        result => result,
+    };
+    file.and_then(|mut file| io::Write::write_all(&mut file, &bytes))
+        .map_err(|e| Error::io("write", to, e))
+}
+
 #[cfg(unix)]
 fn set_writable(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -563,9 +559,20 @@ fn write_record(root: &Path, id: &str) -> Result<(), Error> {
 }
 
 /// Remove [`RECORD`] from the project at `root`, after a `get` that
-/// unpacked into the project. gc then does not keep the tree for it.
+/// unpacked into the project. gc then does not keep the tree for it. A
+/// project that still has a file with more than one name keeps the
+/// record, so that the `lake` proxy knows that it may link a tree.
 pub(crate) fn forget(root: &Path) -> Result<(), Error> {
     let path = root.join(RECORD);
+    if !path.exists() {
+        return Ok(());
+    }
+    if !linked_files(root)
+        .map_err(|e| Error::io("read", root, e))?
+        .is_empty()
+    {
+        return Ok(());
+    }
     match fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -586,22 +593,37 @@ pub fn is_id(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Replace each `.hash` file of the project at `root` that has more than
-/// one name by a copy of its own, so that a tool that writes it in place,
-/// as `lake build --rehash` does, cannot change the tree. zan looks also
-/// when [`RECORD`] is gone, because a plain `get` removes it and can keep
-/// some links. The result is the number of files.
+/// Replace each build file of the project at `root` that has more than
+/// one name by a copy of its own (0644, with the time of the file), and
+/// then remove [`RECORD`]. After this, a Lake that writes its files in
+/// place cannot change a tree. The `lake` proxy calls this before it runs
+/// a Lake older than v4.29.0-rc1 in a project that has a record. The
+/// result is the number of files.
 ///
 /// # Errors
 ///
 /// An error of the file system, for example a directory that zan cannot
-/// read.
-pub fn unshare_hashes(root: &Path) -> io::Result<usize> {
+/// read or a copy that fails for lack of space.
+pub fn unshare(root: &Path) -> Result<usize, Error> {
+    let files = linked_files(root).map_err(|e| Error::io("read", root, e))?;
+    for path in &files {
+        copy_private(path, path, true)?;
+    }
+    let record = root.join(RECORD);
+    match fs::remove_file(&record) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("remove", &record, e)),
+        _ => Ok(files.len()),
+    }
+}
+
+/// Each build file of the project at `root`, in its packages too, that
+/// has more than one name.
+fn linked_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut packages = vec![root.to_path_buf()];
     if let Ok(entries) = fs::read_dir(root.join(crate::project::PACKAGES_DIR)) {
         packages.extend(entries.flatten().map(|entry| entry.path()));
     }
-    let mut count = 0;
+    let mut linked = Vec::new();
     for package in packages {
         for build in [LIB_DIR, IR_DIR] {
             let dir = package.join(build);
@@ -611,19 +633,15 @@ pub fn unshare_hashes(root: &Path) -> io::Result<usize> {
                 Err(e) => return Err(e),
             };
             for file in listing.files {
-                if file.extension().is_none_or(|ext| ext != "hash") {
-                    continue;
-                }
                 let path = dir.join(&file);
                 if fs::symlink_metadata(&path).is_ok_and(|meta| !private(&meta)) {
-                    copy_private(&path, &path, false)
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    count += 1;
+                    linked.push(path);
                 }
             }
         }
     }
-    Ok(count)
+    linked.sort();
+    Ok(linked)
 }
 
 /// What [`verify_tree`] found in one package of a tree.
@@ -725,20 +743,6 @@ mod tests {
     }
 
     #[test]
-    fn short_hash_files_go() {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join(LIB_DIR).join("Mathlib");
-        fs::create_dir_all(&lib).unwrap();
-        fs::write(lib.join("A.olean.hash"), "862738888366786").unwrap();
-        fs::write(lib.join("B.olean.hash"), "0862738888366786").unwrap();
-        fs::write(lib.join("C.olean"), "short").unwrap();
-        assert_eq!(drop_short_hashes(dir.path()).unwrap(), 1);
-        assert!(!lib.join("A.olean.hash").exists());
-        assert!(lib.join("B.olean.hash").exists());
-        assert!(lib.join("C.olean").exists());
-    }
-
-    #[test]
     fn a_message_path_has_slashes() {
         let path = Path::new(".lake").join("build").join("Mathlib/Init.olean");
         assert_eq!(slashes(&path), ".lake/build/Mathlib/Init.olean");
@@ -773,6 +777,29 @@ mod tests {
         assert_eq!(fs::read_to_string(&mine).unwrap(), "0123456789abcdef");
     }
 
+    // A plain `get` removes the record only when no file of the project
+    // has a second name, so that the `lake` proxy still sees the links.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_stays_while_a_link_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let lib = root.join(".lake/packages/mathlib").join(LIB_DIR);
+        fs::create_dir_all(&lib).unwrap();
+        let tree = dir.path().join("tree.olean");
+        fs::write(&tree, "olean").unwrap();
+        fs::hard_link(&tree, lib.join("A.olean")).unwrap();
+        fs::write(lib.join("A.trace"), "{}").unwrap();
+        write_record(&root, &"c".repeat(64)).unwrap();
+        forget(&root).unwrap();
+        assert!(record(&root).is_some());
+        assert_eq!(linked_files(&root).unwrap(), vec![lib.join("A.olean")]);
+        fs::remove_file(&tree).unwrap();
+        forget(&root).unwrap();
+        assert_eq!(record(&root), None);
+        forget(&root).unwrap();
+    }
+
     #[cfg(unix)]
     fn refuse(_: &Path, _: &Path) -> io::Result<()> {
         Err(io::ErrorKind::CrossesDevices.into())
@@ -801,7 +828,6 @@ mod tests {
             root: &root,
             tree: &tree,
             files: &files,
-            private_hashes: false,
             hard_link: refuse,
         };
         assert!(cx.module(&name, package).unwrap());
