@@ -42,6 +42,14 @@ enum State {
 /// changed, and the read fails with [`ErrorKind::Changed`]. Without a
 /// validator, the body skips the first `N` bytes of a `200`.
 ///
+/// A body of known size is complete at its last byte, also if the
+/// connection then fails before the clean end. A `416` to a resumed request
+/// with `Content-Range: bytes */N`, where `N` is the bytes received and no
+/// other size was known, also means that the body is complete. Any other `416` to a resumed request is
+/// [`ErrorKind::Changed`] or [`ErrorKind::BadRange`]: the caller has the
+/// first bytes already, so only the caller can start again from the first
+/// byte (see [`ErrorKind::needs_restart`]).
+///
 /// A read error holds an [`Error`]. Use [`Error::from_io`] to get it back.
 pub struct Body<'c> {
     client: &'c Client,
@@ -238,6 +246,23 @@ impl<'c> Body<'c> {
                 }
                 self.total = total.or_else(|| length.map(|n| start + n));
             }
+            416 if self.received > 0 => {
+                // The range starts at the end of the body. With `If-Range`
+                // the validator matched, or the server sends a `200`.
+                return match unsatisfied_range(response.headers()) {
+                    // zan knew another size: the file changed.
+                    Some(total) if self.total.is_some_and(|t| t != total) => {
+                        Err(Failure::new(ErrorKind::Changed))
+                    }
+                    Some(total) if total == self.received => {
+                        // No response: `next` ends the body.
+                        self.total = Some(total);
+                        Ok(())
+                    }
+                    Some(_) => Err(Failure::new(ErrorKind::Changed)),
+                    None => Err(Failure::new(ErrorKind::BadRange)),
+                };
+            }
             304 => return Err(Failure::new(ErrorKind::NotModified)),
             301 | 302 | 303 | 307 | 308 if !self.follow => {
                 self.location = response
@@ -299,6 +324,10 @@ impl<'c> Body<'c> {
         loop {
             let Some(response) = self.response.as_mut() else {
                 self.connect().await?;
+                if self.response.is_none() {
+                    // A `416` said that zan has the whole body.
+                    return Ok(None);
+                }
                 continue;
             };
             let failure = match read(response, &mut self.pace, &client.config).await {
@@ -333,6 +362,12 @@ impl<'c> Body<'c> {
                         return Ok(None);
                     }
                 },
+                // Only the end of the body failed, for example the end of
+                // an HTTP/2 stream. A request for the rest gets a `416`.
+                Err(_) if self.skip == 0 && self.total == Some(self.received) => {
+                    self.response = None;
+                    return Ok(None);
+                }
                 Err(failure) => failure,
             };
             self.fail(failure).await?;
@@ -505,6 +540,13 @@ fn content_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
     Some((start, total))
 }
 
+/// Parse `Content-Range: bytes */TOTAL`, which comes with a `416`. Give
+/// the total.
+fn unsatisfied_range(headers: &HeaderMap) -> Option<u64> {
+    let value = headers.get(CONTENT_RANGE)?.to_str().ok()?;
+    value.trim().strip_prefix("bytes */")?.trim().parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +568,21 @@ mod tests {
         assert_eq!(range("bytes */10"), None);
         assert_eq!(range("items 0-1/2"), None);
         assert_eq!(content_range(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn unsatisfied_ranges() {
+        let parse = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_RANGE, HeaderValue::from_str(value).unwrap());
+            unsatisfied_range(&headers)
+        };
+        assert_eq!(parse("bytes */11752"), Some(11752));
+        assert_eq!(parse(" bytes */0 "), Some(0));
+        assert_eq!(parse("bytes */*"), None);
+        assert_eq!(parse("bytes 0-9/10"), None);
+        assert_eq!(parse("items */10"), None);
+        assert_eq!(unsatisfied_range(&HeaderMap::new()), None);
     }
 
     #[test]

@@ -204,9 +204,11 @@ impl Error {
     }
 
     /// Whether a second download can fix this error.
-    pub(crate) fn is_verification(&self) -> bool {
-        !matches!(self, Error::Http(_))
-            && matches!(self.code(), Code::VerifyFailed | Code::ChecksumMismatch)
+    pub(crate) fn download_again_helps(&self) -> bool {
+        match self {
+            Error::Http(e) => e.kind().needs_restart(),
+            _ => matches!(self.code(), Code::VerifyFailed | Code::ChecksumMismatch),
+        }
     }
 }
 

@@ -424,7 +424,15 @@ impl<'a> Getter<'a> {
     fn fetch_artifact(&self, url: &str, hash: Hash) -> Result<Vec<u8>, Error> {
         let mut attempt = 1;
         loop {
-            let bytes = self.client.get(url).limit(ARTIFACT_LIMIT).bytes()?;
+            let bytes = match self.client.get(url).limit(ARTIFACT_LIMIT).bytes() {
+                Ok(bytes) => bytes,
+                // The body cannot continue: download it again.
+                Err(e) if e.kind().needs_restart() && attempt < ATTEMPTS => {
+                    attempt += 1;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             let actual = Hash::of_bytes(&bytes);
             if actual == hash {
                 return Ok(bytes);

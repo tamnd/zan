@@ -90,6 +90,14 @@ impl ErrorKind {
             _ => false,
         }
     }
+
+    /// Whether a new download from the first byte can work after this
+    /// error: the file changed on the server, or the server answered a
+    /// resumed request with a range that zan cannot use. The body does not
+    /// start again by itself, because the caller has the first bytes.
+    pub fn needs_restart(&self) -> bool {
+        matches!(self, ErrorKind::Changed | ErrorKind::BadRange)
+    }
 }
 
 /// An error from a request.

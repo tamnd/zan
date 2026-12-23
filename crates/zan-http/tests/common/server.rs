@@ -100,6 +100,20 @@ impl Reply {
         self
     }
 
+    /// Send the body as one chunk of a chunked body. Without `end`, the
+    /// last chunk (`0\r\n\r\n`) is missing: the connection closes after
+    /// the last byte of the data, before the clean end.
+    pub fn chunked(mut self, end: bool) -> Self {
+        let mut framed = format!("{:x}\r\n", self.body.len()).into_bytes();
+        framed.extend_from_slice(&self.body);
+        framed.extend_from_slice(b"\r\n");
+        if end {
+            framed.extend_from_slice(b"0\r\n\r\n");
+        }
+        self.body = framed;
+        self.header("Transfer-Encoding", "chunked")
+    }
+
     pub fn cut(mut self, at: usize) -> Self {
         self.cut = Some(at);
         self
@@ -208,10 +222,9 @@ fn serve(stream: TcpStream, requests: &Mutex<Vec<Request>>, handler: &Handler) {
     };
     let reply = handler(index, &request);
     let mut head = format!("HTTP/1.1 {} X\r\n", reply.status);
-    let has_length = reply
-        .headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    let has_length = reply.headers.iter().any(|(k, _)| {
+        k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding")
+    });
     for (k, v) in &reply.headers {
         let _ = write!(head, "{k}: {v}\r\n");
     }
