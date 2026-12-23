@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 mod common;
 
@@ -527,8 +527,8 @@ fn a_kill_leaves_all_files_old_or_all_new() {
         let point = full.mul_f64(f64::from(u32::try_from(permille).unwrap()) / 1000.0);
         let mut child = home
             .command(&ws, &upgrade)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         std::thread::sleep(point);
