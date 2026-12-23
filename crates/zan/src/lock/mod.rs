@@ -38,6 +38,7 @@ use zan_workspace::{
 
 use crate::Output;
 use crate::graph::{NotRead, package_requires};
+use crate::pinned::Hold;
 use crate::screen::clean;
 use crate::toolchain::Context;
 use crate::update::{self, Prober, Snapshot, TOOLCHAIN_FILE, write_files};
@@ -1188,7 +1189,7 @@ fn normalize(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
         ConfigLang::Lean => DEFAULT_MANIFEST_FILE.to_owned(),
     };
     let _lock = update::lock_workspace(ws, out)?;
-    update::recover(ws, out)?;
+    update::recover(ws, global, out)?;
     let start = Snapshot::take(ws, &file)?;
     let Some(bytes) = start.bytes.as_deref() else {
         return Err(Diagnostic::new(
@@ -1202,6 +1203,13 @@ fn normalize(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
         out.summary(&format!("{file} is already in the format of Lake"));
         note_project(&cx, ws);
         return Ok(());
+    }
+    if let Some(hold) = Hold::of(global) {
+        return Err(hold
+            .diagnostic(&format!(
+                "{file} is not in the format of Lake, so `zan lock --normalize` changes it"
+            ))
+            .hint(hold.run_without("`zan lock --normalize`")));
     }
     write_files(ws, &[start.with(new.as_bytes())])?;
     note_project(&cx, ws);

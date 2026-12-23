@@ -114,6 +114,7 @@ use zan_workspace::{
 use self::plain::Conflicts;
 use crate::Output;
 use crate::active::{self, Found as Active};
+use crate::pinned::{Hold, refuse};
 use crate::toolchain::Context;
 use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, write_files};
@@ -146,8 +147,6 @@ const LOCK: [&str; 3] = [".lake", "zan", "lock"];
 /// An error of `zan update` that is not an error of a crate below.
 #[derive(Debug)]
 pub(crate) enum Error {
-    /// `--locked` with `zan update`, which changes the manifest.
-    Locked,
     /// A name to update that is not a dependency of the project.
     UnknownPackage {
         /// The name.
@@ -237,7 +236,6 @@ impl Error {
             Error::UrlMap { .. } | Error::DryRunDelegated { .. } | Error::NoRules { .. } => {
                 Code::SettingInvalid
             }
-            Error::Locked => Code::ManifestOutOfDate,
             Error::UnknownPackage { .. } => Code::UnknownPackage,
             Error::Io { source, .. } => match source.kind() {
                 io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
@@ -265,8 +263,6 @@ impl Error {
     pub(crate) fn to_diagnostic(&self) -> Diagnostic {
         match self {
             Error::Git(e) => e.to_diagnostic(),
-            Error::Locked => Diagnostic::new(self.code(), self.to_string())
-                .hint("Run `zan update` without `--locked`"),
             Error::UnknownPackage { near, .. } => {
                 let d = Diagnostic::new(self.code(), self.to_string());
                 match near {
@@ -323,9 +319,6 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Locked => f.write_str(
-                "`zan update` changes the manifest, and `--locked` does not allow a change",
-            ),
             Error::UnknownPackage { name, .. } => {
                 write!(f, "`{name}` is not a dependency of this project")
             }
@@ -429,9 +422,7 @@ pub(crate) enum Ended {
 fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
     // The check needs no network: any run of `zan update` can change the
     // manifest.
-    if global.locked {
-        return Err(Error::Locked.into());
-    }
+    refuse("update", "the manifest", global)?;
     if args.promote {
         return crate::deps::promote(args, global, out);
     }
@@ -482,7 +473,7 @@ pub(crate) fn update_in(
         None
     } else {
         let lock = lock_workspace(&ws, out)?;
-        recover(&ws, out)?;
+        recover(&ws, global, out)?;
         Some(lock)
     };
     let mut hooks = Ended::Done;
@@ -1436,7 +1427,19 @@ fn epoch_of(name: &str, out: &Output) -> Option<UpdateEpoch> {
 }
 
 /// Finish the write of the files that an earlier run of zan started.
-pub(crate) fn recover(ws: &Path, out: &Output) -> Result<(), Diagnostic> {
+///
+/// This can change the manifest and `lean-toolchain`. So with `--locked`
+/// or `--frozen` it is an error if there is such a write.
+pub(crate) fn recover(ws: &Path, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    if let Some(hold) = Hold::of(global)
+        && (commit::pending(ws) || journal::pending(ws)?)
+    {
+        return Err(hold
+            .diagnostic(
+                "an earlier run of zan stopped in the middle of a write, and zan must finish it",
+            )
+            .hint(hold.run_without("the same command")));
+    }
     for rel in commit::recover(ws)? {
         out.note(&format!(
             "zan finished the write of {rel} that an earlier run of zan started"
@@ -1860,7 +1863,7 @@ pub(crate) fn clone_missing(
     out: &Output,
 ) -> Result<usize, Diagnostic> {
     let _lock = lock_workspace(ws, out)?;
-    recover(ws, out)?;
+    recover(ws, global, out)?;
     let path = ws.join(zan_manifest::DEFAULT_MANIFEST_FILE);
     let bytes = std::fs::read(&path).map_err(commit::io_error("read", &path))?;
     let manifest =

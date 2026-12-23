@@ -168,6 +168,12 @@ struct PlanLine<'t> {
     rel: &'t str,
 }
 
+/// There is a write that a failure or a kill stopped after the commit
+/// point, so [`recover`] has work.
+pub(crate) fn pending(ws: &Path) -> bool {
+    fs::symlink_metadata(plan_path(ws)).is_ok()
+}
+
 /// Finish a write that a failure or a kill stopped after the commit
 /// point. Gives the files that zan renamed into place.
 ///

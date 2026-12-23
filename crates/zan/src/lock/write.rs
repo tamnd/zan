@@ -23,21 +23,20 @@ use zan_manifest::Manifest;
 
 use super::{Drift, Inspection, inspect, note_project, notes, verdict};
 use crate::Output;
+use crate::pinned::Hold;
 use crate::update::{self, Finish, HookMode, Job, Last, LazyGit, Rounds, Session, Style};
 
 /// `zan lock`.
 pub(super) fn write(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
-    if global.locked {
-        return Err(Diagnostic::new(
-            Code::ManifestOutOfDate,
-            "`zan lock` can change the manifest, and `--locked` does not allow a change",
-        )
-        .hint("Run `zan lock --check` to see the differences"));
+    if let Some(hold) = Hold::of(global) {
+        return Err(hold
+            .diagnostic("`zan lock` can change the manifest")
+            .hint("Run `zan lock --check` to see the differences"));
     }
     update::with_session(global, out, |session| {
         let ws = session.ws().to_owned();
         let _lock = update::lock_workspace(&ws, out)?;
-        update::recover(&ws, out)?;
+        update::recover(&ws, global, out)?;
         let seen = inspect(global, out)?;
         notes(&seen.report, seen.files(), seen.overrides, out);
         if seen.report.drift.is_empty() {

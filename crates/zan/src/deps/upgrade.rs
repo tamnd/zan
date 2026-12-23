@@ -36,8 +36,11 @@ use zan_resolver::{ConfigLang, InputVer, Require, RequireSource, Source, Step};
 use zan_version::lake::ToolchainVer;
 use zan_workspace::lake_name;
 
-use super::{Error, Plan, change_line, config_of_text, open, show_choice, show_lines, write};
+use super::{
+    Error, FILES, Plan, change_line, config_of_text, open, show_choice, show_lines, write,
+};
 use crate::Output;
+use crate::pinned::refuse;
 use crate::update::{
     self, Ended, Given, HookMode, Job, Last, LazyGit, Rounds, Runner, Session, Snapshot, Style,
     TOOLCHAIN_FILE, hooks, journal, known_revs, lock_workspace, with_session,
@@ -95,9 +98,7 @@ struct Target {
 }
 
 fn upgrade(args: &UpgradeArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
-    if global.locked {
-        return Err(Error::Locked.into());
-    }
+    refuse("upgrade", FILES, global)?;
     with_session(global, out, |session| {
         if session.found.lang == ConfigLang::Lean {
             return match lean_lines(session, args, out)? {

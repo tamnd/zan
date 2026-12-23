@@ -142,6 +142,15 @@ pub(crate) fn end(ws: &Path) -> Result<(), Error> {
     clear(ws)
 }
 
+/// There is a journal, so [`roll_back`] has work.
+///
+/// # Errors
+///
+/// A directory of the journal that zan cannot read.
+pub(crate) fn pending(ws: &Path) -> Result<bool, Error> {
+    Ok(linked_dir(ws)?.is_none() && fs::symlink_metadata(dir_of(ws).join(JOURNAL)).is_ok())
+}
+
 /// Put back the old files of the journal, and remove the journal. Gives
 /// the files that zan put back. With no journal, or a directory of the
 /// journal that is a link, zan does nothing.

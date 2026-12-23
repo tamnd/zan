@@ -35,6 +35,7 @@ use zan_workspace::{DEFAULT_PACKAGES_DIR, PackageConfig, ReadError, config_of_to
 
 use crate::Output;
 use crate::active::Found as Active;
+use crate::pinned::refuse;
 use crate::update::{
     self, Ended, Given, HookMode, Job, Keep, Last, LazyGit, NewFile, Removal, Rounds, Runner,
     Session, Snapshot, Start, Style, TOOLCHAIN_FILE, check_names, hooks, known_revs,
@@ -110,8 +111,6 @@ pub(crate) enum Error {
         /// The names, for `lake update`.
         names: String,
     },
-    /// `zan upgrade --locked`.
-    Locked,
     /// `zan upgrade` with no name, and the project does not require
     /// Mathlib.
     NoTarget,
@@ -161,7 +160,6 @@ impl Error {
             | Error::NoTarget
             | Error::NotRequired { .. }
             | Error::NoRepo { .. } => Code::UnknownPackage,
-            Error::Locked => Code::ManifestOutOfDate,
             Error::NotApplied { .. } => Code::UpgradeFailed,
             Error::Changed { .. } => Code::LockTimeout,
             Error::Io { source, .. } => match source.kind() {
@@ -205,7 +203,6 @@ impl Error {
                     _ => "Add",
                 }
             )),
-            Error::Locked => base.hint("Run `zan upgrade` without `--locked`"),
             Error::NoTarget => base.hint("Name the package, as in `zan upgrade batteries`"),
             Error::NotRequired {
                 name,
@@ -258,9 +255,6 @@ impl fmt::Display for Error {
                 f,
                 "zan does not know the `lake update` of {toolchain}, so `zan {command}` cannot run"
             ),
-            Error::Locked => f.write_str(
-                "`zan upgrade` changes the lakefile and the manifest, and `--locked` does not allow a change",
-            ),
             Error::NoTarget => f.write_str("this project does not require Mathlib"),
             Error::NotRequired {
                 name,
@@ -282,7 +276,9 @@ impl fmt::Display for Error {
             Error::LeanUpgrade { .. } => {
                 f.write_str("zan does not edit lakefile.lean. Make these changes:")
             }
-            Error::NotApplied { name, rev, reason, .. } => {
+            Error::NotApplied {
+                name, rev, reason, ..
+            } => {
                 write!(f, "the upgrade to {name} {rev} did not apply: {reason}")
             }
         }
@@ -328,6 +324,10 @@ impl Plan<'_> {
     }
 }
 
+/// What `zan add`, `zan remove` and `zan upgrade` change, for the error of
+/// [`refuse`].
+const FILES: &str = "the lakefile and the manifest";
+
 /// What zan read at the start of `zan add` or `zan remove`.
 struct Opened {
     /// The lakefile.
@@ -343,6 +343,7 @@ struct Opened {
 }
 
 fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
+    refuse("add", FILES, global)?;
     with_session(global, out, |session| {
         let ws = session.ws().to_owned();
         let mut wanted = wish::wishes(args, &session.cx.cwd, &ws)?;
@@ -400,6 +401,7 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
 }
 
 fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagnostic> {
+    refuse("remove", FILES, global)?;
     with_session(global, out, |session| {
         let ws = session.ws().to_owned();
         let names = names_of(args.packages.iter().map(String::as_str));
@@ -600,7 +602,7 @@ fn promoted(arg: &str, entry: Option<&PackageEntry>) -> Result<NewRequire, Error
 /// directory after a kill.
 fn open(session: &mut Session<'_>, config_file: &str, out: &Output) -> Result<Opened, Diagnostic> {
     let ws = session.ws().to_owned();
-    recover(&ws, out)?;
+    recover(&ws, session.global, out)?;
     let lakefile = Snapshot::take(&ws, config_file)?;
     let toolchain = Snapshot::take(&ws, TOOLCHAIN_FILE)?;
     let active = session.active()?;

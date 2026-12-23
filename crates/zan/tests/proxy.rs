@@ -469,6 +469,37 @@ fn the_proxies_do_not_warn_about_variables_with_no_effect() {
     }
 }
 
+/// `ZAN_LOCKED` and `ZAN_FROZEN` are for the commands of zan. The user can
+/// have them in the shell, and `lake` must work as it does with elan.
+#[test]
+fn the_proxies_do_not_use_zan_locked_and_zan_frozen() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    let manifest = home.file("p/lake-manifest.json", "old\n");
+    home.program("v4.36.0", "lean", "echo \"$*\"\n");
+    home.program(
+        "v4.36.0",
+        "lake",
+        "if [ \"$1\" = update ]; then echo new > lake-manifest.json; fi\necho \"$*\"\n",
+    );
+    let lean = home.proxy("bin", "lean");
+    let lake = home.proxy("bin", "lake");
+    for (program, arg) in [(&lean, "A.lean"), (&lake, "build"), (&lake, "update")] {
+        let out = home
+            .command(program, &project, &[program.parent().unwrap()])
+            .arg(arg)
+            .env("ZAN_LOCKED", "1")
+            .env("ZAN_FROZEN", "1")
+            .output()
+            .unwrap();
+        assert!(ok(&out).contains(arg), "{arg}");
+        assert_eq!(text(&out.stderr), "", "{arg}");
+    }
+    assert_eq!(fs::read_to_string(manifest).unwrap(), "new\n");
+}
+
 #[test]
 fn no_toolchain_is_an_error() {
     let home = Home::new();

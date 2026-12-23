@@ -51,13 +51,13 @@ pub enum ColorArg {
 /// The value of `--link-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LinkModeArg {
-    /// Copy-on-write clones, with a fall back to hard links and then copies.
+    /// No effect in this version: zan unpacks the files into the project.
     Clone,
-    /// Hard links, with a fall back to copies.
+    /// Hard links to one copy in the store, for the build files of Mathlib on Linux.
     Hardlink,
-    /// Full copies.
+    /// No effect in this version: zan unpacks the files into the project.
     Copy,
-    /// Symbolic links into the store. Use this for read-only and network stores.
+    /// No effect in this version: zan unpacks the files into the project.
     Symlink,
 }
 
@@ -106,11 +106,12 @@ pub struct GlobalArgs {
     #[arg(long, global = true, env = "ZAN_OFFLINE", value_parser = FlagParser)]
     pub offline: bool,
 
-    /// Fail if the manifest or `lean-toolchain` must change.
+    /// Fail if the command must change the manifest or `lean-toolchain`.
     #[arg(long, global = true, env = "ZAN_LOCKED", value_parser = FlagParser)]
     pub locked: bool,
 
-    /// Use the manifest as it is. Do not check if it is current.
+    /// Use the manifest as it is. Do not check if it is current, and never
+    /// write it.
     #[arg(long, global = true, env = "ZAN_FROZEN", value_parser = FlagParser)]
     pub frozen: bool,
 
@@ -137,11 +138,18 @@ pub struct GlobalArgs {
     #[arg(long, global = true, value_name = "DIR", env = "ZAN_CACHE_DIR")]
     pub cache_dir: Option<PathBuf>,
 
-    /// How to put store files into projects.
+    /// How `zan cache get` puts the Mathlib build files into a project.
+    ///
+    /// Only `hardlink` has an effect in this version, and only on Linux. In
+    /// all other cases zan unpacks the files into the project.
     #[arg(long, global = true, value_name = "MODE", env = "ZAN_LINK_MODE")]
     pub link_mode: Option<LinkModeArg>,
 
-    /// The maximum number of parallel build jobs.
+    /// The number of threads of `zan cache verify`. The default is the number
+    /// of CPUs.
+    ///
+    /// The other commands do not use this option. It does not change the
+    /// number of build jobs of Lake.
     #[arg(short, long, global = true, value_name = "N", env = "ZAN_JOBS")]
     pub jobs: Option<NonZeroUsize>,
 

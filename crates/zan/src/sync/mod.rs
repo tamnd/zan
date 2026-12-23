@@ -100,7 +100,7 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
     let (cx, found) = workspace(global)?;
     let ws = found.dir.as_path();
     let _lock = update::lock_workspace(ws, out)?;
-    update::recover(ws, out)?;
+    update::recover(ws, global, out)?;
     let start = read_manifest(ws, DEFAULT_MANIFEST_FILE)?;
     for warning in update::tidy(ws, &packages_dir(start.as_ref().map(|(_, m)| m)))? {
         out.warn_diagnostic(&warning);

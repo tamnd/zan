@@ -256,6 +256,22 @@ fn help_and_completions_do_not_show_options_with_no_effect() {
     }
 }
 
+/// `--jobs` and `--link-mode` have an effect in few commands, and the help
+/// says which.
+#[test]
+fn the_help_says_what_jobs_and_link_mode_do() {
+    let out = zan(&["--help"]);
+    let stdout = text(&out.stdout);
+    let words = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in [
+        "The number of threads of `zan cache verify`",
+        "It does not change the number of build jobs of Lake",
+        "Only `hardlink` has an effect in this version, and only on Linux",
+    ] {
+        assert!(words.contains(part), "{part}: {stdout}");
+    }
+}
+
 #[test]
 fn proxy_names_select_the_proxy() {
     // In the target directory, which is on the file system of zan, so a
