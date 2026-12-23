@@ -31,13 +31,14 @@ use crate::json::{CompactObject, push_string};
 /// The toolchain tags whose answers these rules give, each compared with
 /// the answers of its real Lake.
 ///
-/// - v4.37.0 and v4.38.0-rc2 have the same rules for `lake setup-file`.
-///   The changes in v4.38.0-rc2 (`elabOnly`, the `.ir.sig` export info) are
+/// - v4.37.0, v4.37.1 and v4.38.0-rc2 have the same rules for
+///   `lake setup-file`. Lake has no change from v4.37.0 to v4.37.1. The
+///   changes in v4.38.0-rc2 (`elabOnly`, the `.ir.sig` export info) are
 ///   only for builds, and the test of a module-system entry (`.olean.server`
 ///   in v4.37.0, `isModule` in v4.38.0-rc2) gives the same result.
 /// - v4.32.0 and older write `ImportArtifacts` as one flat array. The tags
 ///   from v4.33.0 to v4.36.x were not compared.
-pub const CHECKED_TAGS: &[&str] = &["v4.37.0", "v4.38.0-rc2"];
+pub const CHECKED_TAGS: &[&str] = &["v4.37.0", "v4.37.1", "v4.38.0-rc2"];
 
 /// Whether the rules of this module give the answer of the toolchain
 /// `tag`, such as `v4.37.0`.
