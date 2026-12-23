@@ -951,6 +951,10 @@ fn gc_removes_the_build_trees_that_no_project_links() {
 #[test]
 fn gc_and_size_count_the_hash_pack_of_a_build_tree() {
     const PACK_BYTES: u64 = 1 << 20;
+    // Each command writes its process number to the lock file of the tree.
+    // Windows counts the length of a file, so a shorter number makes the
+    // tree some bytes smaller.
+    const LOCK_BYTES: u64 = 16;
     let home = Home::new();
     let store = Store::open(home.cache()).unwrap();
     mathlib_tree(&store, FREE_TREE, 90);
@@ -988,10 +992,13 @@ fn gc_and_size_count_the_hash_pack_of_a_build_tree() {
     fs::write(&pack, vec![7; usize::try_from(PACK_BYTES).unwrap()]).unwrap();
     let (with_pack, with_files) = size();
     assert_eq!(with_files, files + 1);
-    assert!(with_pack >= bytes + PACK_BYTES, "{bytes} {with_pack}");
+    assert!(
+        with_pack + LOCK_BYTES >= bytes + PACK_BYTES,
+        "{bytes} {with_pack}"
+    );
     let gc_with_pack = gc();
     assert!(
-        gc_with_pack >= gc_bytes + PACK_BYTES,
+        gc_with_pack + LOCK_BYTES >= gc_bytes + PACK_BYTES,
         "{gc_bytes} {gc_with_pack}"
     );
 }
