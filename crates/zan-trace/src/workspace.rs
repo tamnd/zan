@@ -23,6 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use zan_hash::Hash;
 use zan_imports::{Header, Name, Part};
@@ -335,7 +336,7 @@ pub fn trace_workspace_with(ws: &Workspace, config: &IndexConfig) -> (Vec<Report
             .push("the trace index is only on Unix for now".to_owned());
         return (run(ws, None), stats);
     }
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let mut session = Session::open(ws, config, &mut stats);
     let opened = start.elapsed();
     let reports = run(ws, session.as_mut());
@@ -353,10 +354,13 @@ pub fn trace_workspace_with(ws: &Workspace, config: &IndexConfig) -> (Vec<Report
 
 /// [`trace_workspace`], with an index if there is a session.
 fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Report> {
+    let begin = Instant::now();
     let nodes = graph(ws, session.as_deref_mut());
+    let graphed = Instant::now();
     let skip = session
         .as_deref_mut()
         .map_or_else(|| vec![false; nodes.len()], |s| s.prepare(&nodes));
+    let prepared = Instant::now();
     let cx = Context {
         ws,
         epoch: Epoch::for_tag(&ws.tag),
@@ -386,7 +390,17 @@ fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Report> {
             done[id] = Some(d);
         }
     });
-    reports(ws, &nodes, done)
+    let stepped = Instant::now();
+    let reports = reports(ws, &nodes, done);
+    if let Some(s) = session {
+        s.times(
+            graphed.duration_since(begin),
+            prepared.duration_since(graphed),
+            stepped.duration_since(prepared),
+            stepped.elapsed(),
+        );
+    }
+    reports
 }
 
 /// The reports of the modules, in the order of the packages, then of the

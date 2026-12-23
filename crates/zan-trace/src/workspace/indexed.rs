@@ -54,6 +54,13 @@ pub(super) struct Session<'c> {
     /// entries for the new index.
     evaluate: Duration,
     keep: Duration,
+    /// Where the time of the run goes: the facts that `prepare` looked
+    /// at and the time of it, the time of the decode of the reused
+    /// results, and the note of [`Session::times`].
+    checked: usize,
+    check: Duration,
+    decode: Duration,
+    parts: Option<String>,
 }
 
 impl<'c> Session<'c> {
@@ -108,6 +115,10 @@ impl<'c> Session<'c> {
             _run: Run::start(),
             evaluate: Duration::ZERO,
             keep: Duration::ZERO,
+            checked: 0,
+            check: Duration::ZERO,
+            decode: Duration::ZERO,
+            parts: None,
         })
     }
 
@@ -180,7 +191,9 @@ impl<'c> Session<'c> {
                 maybe.push(i);
             }
         }
-        old.verify(&ids);
+        let begin = Instant::now();
+        self.checked = old.verify(&ids);
+        self.check = begin.elapsed();
         for i in maybe {
             likely[i] = old
                 .entry(&self.names[i])
@@ -251,10 +264,30 @@ impl<'c> Session<'c> {
         if !same {
             return None;
         }
-        let done = decode_done(old.at(&e.done))?;
+        let begin = Instant::now();
+        let done = decode_done(old.at(&e.done));
+        self.decode += begin.elapsed();
+        let done = done?;
         self.public[id] = Some(e.public);
         self.reused[id] = true;
         Some(done)
+    }
+
+    /// Keep where the time of the run went: the module graph, the
+    /// preparation (with the check of the facts), the steps and the
+    /// reports.
+    pub(super) fn times(
+        &mut self,
+        graph: Duration,
+        prepare: Duration,
+        steps: Duration,
+        reports: Duration,
+    ) {
+        self.parts = Some(format!(
+            "run: graph {graph:.1?}, prepare {prepare:.1?} (stat of {} facts {:.1?}), \
+             steps {steps:.1?} (decode {:.1?}), reports {reports:.1?}",
+            self.checked, self.check, self.decode
+        ));
     }
 
     /// Whether the index may keep all these facts.
@@ -271,6 +304,7 @@ impl<'c> Session<'c> {
             "computed modules: evaluate {:.1?}, entries {:.1?}",
             self.evaluate, self.keep
         ));
+        stats.notes.extend(self.parts.take());
         if !self.changed {
             return;
         }
