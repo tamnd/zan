@@ -123,7 +123,7 @@ use std::fmt;
 
 pub use config::{Loaded, Reader, Setup, load};
 pub use env::LakeEnv;
-pub use plan::{Entry, Plan, plan, plan_with};
+pub use plan::{Entry, Plan, plan, plan_with, plan_with_reports};
 pub use zan_trace::{IndexConfig, IndexStats};
 
 /// An error of the plan, with a message for the user.

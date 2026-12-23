@@ -28,6 +28,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - With `--link-mode hardlink` on Linux, which is off by default, a Mathlib build tree now keeps its 61,136 `.hash` files in one file. When the files are not in memory, linking Mathlib v4.37.1 into a project takes 4.2 s in place of 10.2 s on ext4, and 4.1 s in place of 16.6 s on XFS, with no gain on btrfs. The first `get` takes about 0.5 s longer. Peak memory goes up by about 60 MiB for the first `get`, and by 19 MiB for each later link.
 - The help and the last line of `zan new --mathlib --no-artifacts` now name both ways to get the build files of Mathlib. `zan cache get` gets all of them, and `zan cache get --needed` gets only the modules that the project imports.
 - On Windows, a `zan cache get` of all of Mathlib that takes 2 minutes or longer now ends with a note about `--needed` and its cost: after a new import, run it again, or Lake builds these modules from source. The note does not show in CI, with `--quiet` or in JSON mode. The Defender line of `zan doctor` also names `--needed`.
+- When the clone of a package is not at the commit of `lake-manifest.json`, the build gate now reads the build files of the workspace once, not two times. The check of the moved clone uses the traces of the plan. For all of Mathlib, the stop comes after 1.6 s in place of 2.8 s (GitHub runner, build files in memory).
 
 ### For zan developers
 
