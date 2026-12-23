@@ -130,6 +130,7 @@ fn get_with(
             }
             let options = Options {
                 items: args.items.clone(),
+                needed: args.needed,
                 force_download: args.force,
                 force_unpack: args.force,
                 unpack: true,
@@ -373,6 +374,18 @@ fn mathlib(
     let (settings, warnings) =
         MathlibSettings::from_lookup(lookup).map_err(|e| e.to_diagnostic())?;
     let project = open_project(root, toolchain, store_root, global, out)?;
+    // In Mathlib itself, each module is a module of the project.
+    let full;
+    let options = if options.needed && project.is_mathlib() {
+        out.summary("This project is Mathlib, so zan gets all of the Mathlib cache");
+        full = Options {
+            needed: false,
+            ..options.clone()
+        };
+        &full
+    } else {
+        options
+    };
 
     let (cache_dir, staging) = if let Some(dir) = user_cache_dir() {
         (dir, None)
@@ -403,7 +416,7 @@ fn mathlib(
         if let Some(home) = &home {
             projects::note_use(home, record);
         }
-        report(out, &display, &summary, started.elapsed());
+        report(out, &display, &summary, options.needed, started.elapsed());
         return Ok(());
     }
 
@@ -455,7 +468,7 @@ fn mathlib(
             display.warning(&e.to_string());
         }
     }
-    report(out, &display, &summary, started.elapsed());
+    report(out, &display, &summary, options.needed, started.elapsed());
     Ok(())
 }
 
@@ -464,11 +477,20 @@ fn report(
     out: &Output,
     display: &Display<'_>,
     summary: &zan_cache_mathlib::Summary,
+    needed: bool,
     elapsed: Duration,
 ) {
+    let mut event = Event::new("cache.got", out.elapsed_ms())
+        .field("backend", "mathlib")
+        .field("needed", needed);
+    if let Some(all) = summary.all {
+        event = event.field("all", all);
+    }
+    if let Some(closure) = summary.closure {
+        event = event.field("closure", format!("{closure:016x}"));
+    }
     out.event(
-        &Event::new("cache.got", out.elapsed_ms())
-            .field("backend", "mathlib")
+        &event
             .field("modules", summary.modules)
             .field("cached", summary.cached)
             .field("downloaded", summary.downloaded)
@@ -497,11 +519,25 @@ fn report(
     } else {
         format!(": {}", parts.join(", "))
     };
-    out.summary(&format!(
-        "Got the Mathlib cache for {} in {}{detail}",
-        format::count(summary.modules as u64, "module", "modules"),
-        format::duration(elapsed),
-    ));
+    if needed {
+        match summary.all {
+            None => out.summary(
+                "No file of the project imports a module of the Mathlib cache, so zan got nothing",
+            ),
+            Some(all) => out.summary(&format!(
+                "Got {} of {} modules in {}{detail}. Run `zan cache get` to get all",
+                format::thousands(summary.modules as u64),
+                format::thousands(all as u64),
+                format::duration(elapsed),
+            )),
+        }
+    } else {
+        out.summary(&format!(
+            "Got the Mathlib cache for {} in {}{detail}",
+            format::count(summary.modules as u64, "module", "modules"),
+            format::duration(elapsed),
+        ));
+    }
     if summary.missing > 0 {
         display.warning(&format!(
             "the cache server does not have {}. `lake build` builds these modules",
@@ -712,6 +748,16 @@ impl<'a> Display<'a> {
     fn event(&self, event: MathlibEvent) {
         match event {
             MathlibEvent::Warning(message) => self.warning(&message),
+            MathlibEvent::Detail(message) => match self.out.mode() {
+                Mode::Json => self.out.event(
+                    &Event::new("cache.detail", self.out.elapsed_ms()).field("message", message),
+                ),
+                Mode::Verbose => {
+                    self.clear();
+                    self.out.summary(&message);
+                }
+                _ => {}
+            },
             MathlibEvent::Hashed {
                 modules,
                 cached,
@@ -853,6 +899,7 @@ pub(crate) fn from_lake(
         .map_or(("get", &[][..]), |(c, i)| (*c, i));
     let options = Options {
         items: items.iter().map(|s| (*s).to_owned()).collect(),
+        needed: false,
         force_download: command == "get!",
         force_unpack: command == "get!",
         unpack: command != "get-",

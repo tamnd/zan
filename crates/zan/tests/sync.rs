@@ -650,3 +650,67 @@ fn sync_gets_the_mathlib_cache_and_then_does_nothing() {
         "{text}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_needed_get_leaves_the_rest_to_a_plain_get_and_sync_check_sees_it() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let url = r.mathlib();
+    // Mathlib has four modules: `Mathlib`, `Mathlib.A`, `Mathlib.B` and
+    // `Mathlib.C`. `Mathlib.A` imports `Mathlib.B`.
+    let dir = r.up("mathlib");
+    fs::create_dir_all(dir.join("Mathlib")).unwrap();
+    fs::write(
+        dir.join("Mathlib.lean"),
+        "import Mathlib.A\nimport Mathlib.C\n",
+    )
+    .unwrap();
+    fs::write(dir.join("Mathlib/A.lean"), "import Mathlib.B\n").unwrap();
+    fs::write(dir.join("Mathlib/B.lean"), "").unwrap();
+    fs::write(dir.join("Mathlib/C.lean"), "").unwrap();
+    r.git(&dir, &["add", "-A"]);
+    r.git(&dir, &["commit", "-q", "-m", "modules"]);
+    let ws = r.workspace("mathlib", &url);
+    fs::write(ws.join("lean-toolchain"), format!("{V36}\n")).unwrap();
+    fs::write(ws.join("App.lean"), "/- The app. -/\nimport Mathlib.A\n").unwrap();
+    let server = common::CacheServer::start();
+    r.vars = vec![
+        ("MATHLIB_CACHE_GET_URL", server.url.clone()),
+        ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("HTTP_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ALL_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ZAN_HTTP_TIMEOUT", "5".to_owned()),
+    ];
+    let text = r.ok(&ws, &["sync", "--no-artifacts"]);
+    assert_eq!(server.requests(), 0, "{text}");
+
+    let text = r.ok(&ws, &["cache", "get", "--needed"]);
+    assert_eq!(server.requests(), 2, "{text}");
+    assert!(last(&text).starts_with("Got 2 of 4 modules"), "{text}");
+    assert!(
+        last(&text).ends_with("Run `zan cache get` to get all"),
+        "{text}"
+    );
+
+    let out = r.zan(&ws, &["sync", "--check"]);
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("the store does not have 2 of the 4 archives that the Mathlib sources need"),
+        "{text}"
+    );
+
+    // A plain get after it gets the rest, and keeps its record.
+    let text = r.ok(&ws, &["cache", "get"]);
+    assert_eq!(server.requests(), 4, "{text}");
+    let text = r.ok(&ws, &["sync", "--check"]);
+    assert!(
+        last(&text).starts_with("This machine has what zan sync --offline needs: the toolchain"),
+        "{text}"
+    );
+    let text = r.ok(&ws, &["sync"]);
+    assert_eq!(server.requests(), 4, "{text}");
+}

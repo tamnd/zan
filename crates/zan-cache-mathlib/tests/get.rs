@@ -987,3 +987,122 @@ fn a_run_that_stopped_before_the_check_is_checked_next_time() {
     let lists = fx.root.join(".lake/zan/mathlib-unchecked-v1");
     assert_eq!(fs::read_dir(lists).unwrap().count(), 0);
 }
+
+fn needed() -> Options {
+    Options {
+        needed: true,
+        ..options()
+    }
+}
+
+#[test]
+fn a_needed_get_takes_the_imports_of_the_project_and_leaves_the_rest() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = server(&hashes.values().copied().collect::<Vec<_>>());
+    fx.write_traces(&hashes);
+    // The forms of a module header, with comments before the imports.
+    write(
+        &fx.root.join("Proj.lean"),
+        "/- A comment\n  /- nested -/ -/\n-- a line\nmodule\n\npublic meta import all Batteries.B\nimport Proj.Util -- of the project\n\ndef p := 1\n",
+    );
+    write(&fx.root.join("Proj/Util.lean"), "import Lean.Elab\n");
+    settle();
+    let (result, events) = fx.run(&server, &needed(), config());
+    let summary = result.unwrap();
+    assert_eq!((summary.modules, summary.all), (1, Some(3)));
+    assert_eq!(summary.downloaded, 1);
+    assert_eq!(
+        summary.closure,
+        Some(zan_cache_mathlib::closure_digest([hashes["Batteries.B"]]))
+    );
+    assert!(fx.cache.join(ltar_name(hashes["Batteries.B"])).is_file());
+    assert!(!fx.cache.join(ltar_name(hashes["Mathlib.A"])).exists());
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Detail(text)
+            if text.starts_with("Read the imports of 3 files of the project: 1 module"))),
+        "{events:?}"
+    );
+
+    // A needed get keeps no record, so a plain get gets the rest.
+    assert_eq!(fx.fresh(&options()), None);
+    assert_eq!(fx.fresh(&needed()), None);
+    settle();
+    let (result, _) = fx.run(&server, &options(), config());
+    let summary = result.unwrap();
+    assert_eq!(
+        (
+            summary.modules,
+            summary.downloaded,
+            summary.all,
+            summary.closure
+        ),
+        (3, 2, None, None)
+    );
+    assert!(fx.fresh(&options()).is_some());
+
+    // A needed get after a full get removes the record of the full get.
+    settle();
+    let (result, _) = fx.run(&server, &needed(), config());
+    assert_eq!(result.unwrap().downloaded, 0);
+    assert_eq!(fx.fresh(&options()), None);
+}
+
+#[test]
+fn a_needed_get_reads_the_packages_that_the_cache_does_not_build() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = server(&hashes.values().copied().collect::<Vec<_>>());
+    replace(
+        &fx.root.join("lake-manifest.json"),
+        &manifest(
+            "proj",
+            &[
+                git_entry("mathlib", MATHLIB_REV, false),
+                git_entry("batteries", BATTERIES_REV, true),
+                git_entry("extra", "3333333333333333333333333333333333333333", false),
+            ],
+        ),
+    );
+    let extra = fx.root.join(".lake/packages/extra");
+    write(&extra.join("Extra.lean"), "import Mathlib.A\n");
+    // The files of a package that the cache builds are not roots.
+    write(
+        &fx.root.join(".lake/packages/batteries/Batteries/Test.lean"),
+        "import Mathlib\n",
+    );
+    write(
+        &fx.root.join("Proj.lean"),
+        "import Extra\nimport Mathlib.Gone\n",
+    );
+    let (result, events) = fx.run(&server, &needed(), config());
+    let summary = result.unwrap();
+    assert_eq!((summary.modules, summary.all), (2, Some(3)));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Detail(text)
+            if text.contains("of the project and of extra: 1 module"))),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Detail(text)
+            if text.contains("`Mathlib.Gone`"))),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_needed_get_of_a_project_without_mathlib_imports_gets_nothing() {
+    let fx = Fixture::new();
+    let server = server(&[]);
+    write(&fx.root.join("Proj.lean"), "import Lean\n");
+    let (result, _) = fx.run(&server, &needed(), config());
+    assert_eq!(result.unwrap(), Summary::default());
+    assert!(!fx.cache.exists() || fs::read_dir(&fx.cache).unwrap().next().is_none());
+
+    let both = Options {
+        items: vec!["Mathlib.A".to_owned()],
+        ..needed()
+    };
+    let (result, _) = fx.run(&server, &both, config());
+    assert!(matches!(result, Err(Error::BadArgument { .. })));
+}

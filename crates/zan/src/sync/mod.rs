@@ -361,6 +361,7 @@ fn artifacts(
         mathlib: true,
         lake: false,
         force: false,
+        needed: false,
     };
     crate::cache_get::get_in(ws, &get, None, global, out)?;
     Ok(Artifacts::Got)
