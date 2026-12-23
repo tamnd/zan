@@ -455,6 +455,29 @@ fn gc_dry_run_shows_the_plan_and_gc_removes_unused_toolchains() {
     assert!(store.has_tree(&kept_tree));
 }
 
+// zan 0.0.9 did not read `--show-settings`, so this command removed the
+// toolchain.
+#[test]
+fn gc_does_not_run_with_an_option_that_is_not_available() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    let old = install(&store, OLD, 90);
+    for args in [["gc", "--show-settings"], ["--show-settings", "gc"]] {
+        let out = home.run(&args);
+        assert!(old.is_dir(), "{args:?} ran: {}", stderr(&out));
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert!(
+            stderr(&out).starts_with("error: `--show-settings` is not available in zan "),
+            "{}",
+            stderr(&out)
+        );
+    }
+    // An environment variable is only a warning, so gc runs.
+    let out = home.run_env(&["gc"], &[("ZAN_MEM", "8GiB")]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!old.exists());
+}
+
 // The project in the current directory is not in the record, for example
 // because the user made it with git. gc keeps its toolchain, and finds it
 // from a subdirectory too. In another directory gc removes the toolchain.

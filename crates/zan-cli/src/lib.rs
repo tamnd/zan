@@ -7,6 +7,7 @@
 pub mod args;
 pub mod dispatch;
 pub mod settings;
+pub mod unavailable;
 pub mod value;
 
 use std::ffi::OsString;
@@ -19,10 +20,24 @@ use zan_errors::Code;
 pub use args::{Cli, Command, GlobalArgs};
 pub use dispatch::{OverrideError, Personality, take_toolchain_override, zanx_to_zan};
 pub use settings::OutputSettings;
+pub use unavailable::{NOT_AVAILABLE, Unavailable};
 
 /// The clap command for zan, for help, completions and the CLI reference.
+/// It hides the options that have no effect in this version.
 pub fn command() -> clap::Command {
-    Cli::command()
+    unavailable::hide(Cli::command())
+}
+
+/// The command for the completion scripts. `clap_complete` also writes the
+/// hidden options, so this command does not have them.
+fn completion_command() -> clap::Command {
+    let full = command();
+    clap::Command::new("zan")
+        .version(env!("CARGO_PKG_VERSION"))
+        .about(full.get_about().cloned().unwrap_or_default())
+        .disable_help_subcommand(true)
+        .args(full.get_arguments().filter(|arg| !arg.is_hide_set()))
+        .subcommands(full.get_subcommands())
 }
 
 /// Parses the arguments of the zan CLI. The first argument is the program name.
@@ -31,9 +46,16 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let mut cmd = command();
+    let cmd = Cli::command();
+    let variables = unavailable::variables(&cmd);
+    let mut cmd = unavailable::hide(cmd);
     let matches = cmd.try_get_matches_from_mut(args)?;
-    Cli::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))
+    let mut cli = Cli::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
+    cli.unavailable = Unavailable {
+        option: unavailable::option(&cmd, &matches),
+        variables,
+    };
+    Ok(cli)
 }
 
 /// Writes a completion script for `shell` to `out`.
@@ -54,13 +76,13 @@ pub fn write_completions(shell: args::Shell, out: &mut dyn Write) -> std::io::Re
         args::Shell::Fish => S::Fish,
         args::Shell::Nushell => {
             let generator = clap_complete_nushell::Nushell;
-            clap_complete::generate(generator, &mut command(), "zan", &mut script);
+            clap_complete::generate(generator, &mut completion_command(), "zan", &mut script);
             return write_all(out, &script);
         }
         args::Shell::Powershell => S::PowerShell,
         args::Shell::Zsh => S::Zsh,
     };
-    clap_complete::generate(shell, &mut command(), "zan", &mut script);
+    clap_complete::generate(shell, &mut completion_command(), "zan", &mut script);
     write_all(out, &script)
 }
 

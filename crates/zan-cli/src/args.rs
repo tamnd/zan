@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use crate::unavailable::Unavailable;
 use crate::value::{FlagParser, MemLimit, Mirror, MirrorList, env_flag};
 
 /// An extremely fast Lean toolchain and package manager.
@@ -29,6 +30,11 @@ pub struct Cli {
     /// The options for all commands.
     #[command(flatten)]
     pub global: GlobalArgs,
+
+    /// The options with no effect that the user gave. [`crate::parse`]
+    /// fills this.
+    #[arg(skip)]
+    pub unavailable: Unavailable,
 }
 
 /// The value of `--color`.
@@ -67,6 +73,8 @@ pub enum ResolverArg {
 }
 
 /// The options for all commands. Each option also has an environment variable.
+///
+/// The options in [`NOT_AVAILABLE`](crate::NOT_AVAILABLE) have no effect yet.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, Args)]
 #[command(next_help_heading = "Global options")]

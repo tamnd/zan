@@ -129,6 +129,133 @@ fn completions() {
     }
 }
 
+/// A command line with each option that has no effect, and the name of the
+/// option in the error.
+const NO_EFFECT: [(&[&str], &str); 10] = [
+    (&["--refresh"], "--refresh"),
+    (&["--mem", "8GiB"], "--mem"),
+    (&["--no-revocation-check"], "--no-revocation-check"),
+    (&["--preview"], "--preview"),
+    (&["--preview-features", "a,b"], "--preview-features"),
+    (&["--config-file", "zan.toml"], "--config-file"),
+    (&["--no-config"], "--no-config"),
+    (&["--reconfigure"], "--reconfigure"),
+    (&["-R"], "--reconfigure"),
+    (&["--show-settings"], "--show-settings"),
+];
+
+/// The environment variables of the options in [`NO_EFFECT`].
+const NO_EFFECT_ENV: [&str; 6] = [
+    "ZAN_REFRESH",
+    "ZAN_MEM",
+    "ZAN_TLS_NO_REVOCATION",
+    "ZAN_PREVIEW",
+    "ZAN_CONFIG_FILE",
+    "ZAN_NO_CONFIG",
+];
+
+#[test]
+fn options_with_no_effect_are_usage_errors() {
+    for id in zan_cli::NOT_AVAILABLE {
+        let long = format!("--{}", id.replace('_', "-"));
+        assert!(
+            NO_EFFECT.iter().any(|(_, name)| *name == long),
+            "no test for {long}"
+        );
+    }
+    let home = tempfile::tempdir().unwrap();
+    for (option, name) in NO_EFFECT {
+        let command: &[&str] = &["cache", "dir"];
+        for args in [[option, command].concat(), [command, option].concat()] {
+            let out = zan_in(home.path(), &args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            assert_eq!(text(&out.stdout), "", "{args:?}");
+            let version = env!("CARGO_PKG_VERSION");
+            let start = format!("error: `{name}` is not available in zan {version}. See ");
+            let err = text(&out.stderr);
+            assert!(err.starts_with(&start), "{args:?}: {err}");
+        }
+    }
+    let out = zan_in(home.path(), &["--json", "--mem", "8GiB", "cache", "dir"]);
+    assert_eq!(out.status.code(), Some(2));
+    let line = text(&out.stdout);
+    assert!(line.contains(r#""type":"error""#), "{line}");
+    assert!(line.contains(r#""exit":2"#), "{line}");
+}
+
+#[test]
+fn environment_variables_with_no_effect_are_one_warning() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let out = zan_env(home.path(), args, env);
+        assert!(out.status.success(), "{env:?}: {}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let dir = ["cache", "dir"];
+    let (plain, err) = run(&dir, &[]);
+    assert_eq!(err, "");
+    for name in NO_EFFECT_ENV {
+        // `many` is not a size.
+        for value in ["1", "many"] {
+            let (stdout, err) = run(&dir, &[(name, value)]);
+            assert_eq!(stdout, plain);
+            assert_eq!(
+                err,
+                format!("warning: `{name}` has no effect in zan {version}\n")
+            );
+        }
+        assert_eq!(run(&dir, &[(name, "")]).1, "");
+    }
+    // A flag that is off asks for nothing.
+    assert_eq!(run(&dir, &[("ZAN_PREVIEW", "0")]).1, "");
+    let two = [("ZAN_MEM", "8GiB"), ("ZAN_REFRESH", "1")];
+    assert_eq!(
+        run(&dir, &two).1,
+        format!("warning: `ZAN_REFRESH`, `ZAN_MEM` have no effect in zan {version}\n")
+    );
+    assert_eq!(run(&["-qq", "cache", "dir"], &two).1, "");
+    // The help and the scripts have no warning.
+    assert_eq!(run(&["help", "gc"], &two).1, "");
+    assert_eq!(run(&["generate-shell-completion", "zsh"], &two).1, "");
+}
+
+#[test]
+fn help_and_completions_do_not_show_options_with_no_effect() {
+    let runs: [&[&str]; 11] = [
+        &["--help"],
+        &["-h"],
+        &["help"],
+        &["gc", "--help"],
+        &["help", "cache", "get"],
+        &["generate-shell-completion", "bash"],
+        &["generate-shell-completion", "elvish"],
+        &["generate-shell-completion", "fish"],
+        &["generate-shell-completion", "nushell"],
+        &["generate-shell-completion", "powershell"],
+        &["generate-shell-completion", "zsh"],
+    ];
+    for args in runs {
+        let out = zan(args);
+        assert!(out.status.success(), "{args:?}");
+        let stdout = text(&out.stdout);
+        // Fish writes `-l offline`.
+        let shows = |long: &str| {
+            let words = |c: char| !c.is_ascii_alphanumeric() && c != '-';
+            stdout.split(words).any(|word| word == format!("--{long}"))
+                || stdout.contains(&format!("-l {long} "))
+                || stdout.contains(&format!("-l {long}\n"))
+        };
+        assert!(shows("offline") && shows("link-mode"), "{args:?}");
+        for (_, option) in NO_EFFECT {
+            assert!(!shows(&option[2..]), "{args:?} shows {option}");
+        }
+        for name in NO_EFFECT_ENV {
+            assert!(!stdout.contains(name), "{args:?} shows {name}");
+        }
+    }
+}
+
 #[test]
 fn proxy_names_select_the_proxy() {
     // In the target directory, which is on the file system of zan, so a
@@ -248,7 +375,7 @@ fn env_flags() -> Vec<String> {
 #[test]
 fn env_flags_take_the_values_of_the_proxies() {
     let names = env_flags();
-    assert_eq!(names.len(), 10, "{names:?}");
+    assert_eq!(names.len(), 6, "{names:?}");
     let home = tempfile::tempdir().unwrap();
     for name in &names {
         for value in ["1", "yes", "TRUE", "0", "off", ""] {
