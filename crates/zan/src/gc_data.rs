@@ -8,6 +8,10 @@
 //!   costs a download, so a file that no list names stays for the keep
 //!   period.
 //! - A pack in `git-v1/*/zan-packs` stays while a package links it.
+//! - A list of module hashes in `index-v1/mathlib-hashes` (see
+//!   [`zan_cache_mathlib::hash_list`]) goes when zan did not write it in
+//!   the keep period. A list that zan removed while a project still uses
+//!   its commits costs one more read of the sources.
 //! - zan never removes data from `lake-v1`, because it cannot see which
 //!   project uses an artifact, and a removal can cost hours of builds.
 //!   gc only reports its size and the part that is old.
@@ -170,6 +174,63 @@ fn changed(meta: &fs::Metadata) -> SystemTime {
         .unwrap_or_else(|_| SystemTime::now())
 }
 
+/// The lists of module hashes that gc removed, or would remove.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SweptLists {
+    /// The number of lists.
+    pub(crate) removed: u64,
+    /// Their disk bytes.
+    pub(crate) bytes: u64,
+}
+
+/// Remove the lists of module hashes that zan did not write in the keep
+/// period, or count them in a dry run. zan reads a list in place of the
+/// sources, so a removal only costs time.
+pub(crate) fn sweep_hash_lists(
+    store: &Store,
+    keep: Duration,
+    now: SystemTime,
+    dry_run: bool,
+) -> Result<SweptLists, Diagnostic> {
+    let mut swept = SweptLists::default();
+    let dir = store
+        .root()
+        .join(zan_store::INDEX)
+        .join(zan_cache_mathlib::hash_list::DIR);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(swept),
+        Err(e) => return Err(io_error("read directory", &dir, e)),
+    };
+    for entry in entries.flatten() {
+        // Only the lists, not the temporary files of a list that zan
+        // writes now.
+        let list = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()));
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= keep));
+        if !list || !meta.is_file() || !old {
+            continue;
+        }
+        if !dry_run {
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_error("remove", &entry.path(), e)),
+            }
+        }
+        swept.removed += 1;
+        swept.bytes += zan_store::disk_bytes(&meta);
+    }
+    Ok(swept)
+}
+
 /// Remove the packs that no package links, or count them in a dry run.
 pub(crate) fn sweep_packs(
     store: &Store,
@@ -279,6 +340,32 @@ mod tests {
         fs::write(home.join(projects::FILE), text).unwrap();
         let mut loaded = projects::load(&home, DAY, SystemTime::now()).unwrap();
         loaded.pop().unwrap()
+    }
+
+    #[test]
+    fn hash_lists_go_after_the_keep_period() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = store(tmp.path());
+        let dir = store
+            .root()
+            .join(zan_store::INDEX)
+            .join(zan_cache_mathlib::hash_list::DIR);
+        fs::create_dir_all(&dir).unwrap();
+        ltar(&dir, "00112233445566aa", DAY * 40);
+        ltar(&dir, "00112233445566bb", DAY * 2);
+        ltar(&dir, ".00112233445566cc.tmp", DAY * 40);
+        let dry = sweep_hash_lists(&store, KEEP, SystemTime::now(), true).unwrap();
+        assert_eq!(dry.removed, 1);
+        assert!(dir.join("00112233445566aa").exists());
+        let swept = sweep_hash_lists(&store, KEEP, SystemTime::now(), false).unwrap();
+        assert_eq!(swept.removed, 1);
+        assert!(!dir.join("00112233445566aa").exists());
+        assert!(dir.join("00112233445566bb").exists());
+        assert!(dir.join(".00112233445566cc.tmp").exists());
+        // No directory is no error.
+        fs::remove_dir_all(&dir).unwrap();
+        let swept = sweep_hash_lists(&store, KEEP, SystemTime::now(), false).unwrap();
+        assert_eq!(swept.removed, 0);
     }
 
     #[test]

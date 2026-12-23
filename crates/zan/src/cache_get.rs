@@ -92,23 +92,26 @@ pub(crate) fn get(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<(), Diagnostic> {
-    get_with(&Context::new(global)?, args, None, global, out)
+    get_with(&Context::new(global)?, args, None, &[], global, out)
 }
 
 /// `zan cache get` in the project in `dir`. `zan new` and `zan init` use
 /// it for a Mathlib project. `running` is the name and the install of a
 /// toolchain that the caller installs now. If the project has that
-/// toolchain, the get uses that install and does not start one.
+/// toolchain, the get uses that install and does not start one. `clean`
+/// has the directory and the commit of each package clone that zan made or
+/// found clean in this run (see `zan_cache_mathlib::Options::clean`).
 pub(crate) fn get_in(
     dir: &Path,
     args: &CacheGetArgs,
     running: Option<(&str, &Install<'_>)>,
+    clean: &[(String, String)],
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<(), Diagnostic> {
     let mut cx = Context::new(global)?;
     cx.cwd = dir.to_path_buf();
-    get_with(&cx, args, running, global, out)
+    get_with(&cx, args, running, clean, global, out)
 }
 
 /// `zan cache get` in `cx.cwd`.
@@ -116,6 +119,7 @@ fn get_with(
     cx: &Context,
     args: &CacheGetArgs,
     running: Option<(&str, &Install<'_>)>,
+    clean: &[(String, String)],
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<(), Diagnostic> {
@@ -135,6 +139,10 @@ fn get_with(
                 force_unpack: args.force,
                 unpack: true,
                 repo: None,
+                clean: clean
+                    .iter()
+                    .map(|(dir, commit)| (PathBuf::from(dir), commit.clone()))
+                    .collect(),
             };
             let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
             let found = active::find(cx, global.toolchain.as_deref(), &settings)?;
@@ -427,6 +435,11 @@ fn mathlib(
         staging,
         leantar: toolchain.leantar(),
         settings,
+        hash_dir: Some(
+            store_root
+                .join(zan_store::INDEX)
+                .join(zan_cache_mathlib::hash_list::DIR),
+        ),
     };
 
     // Only the store has a lock file, because only gc removes files. The
@@ -904,6 +917,7 @@ pub(crate) fn from_lake(
         force_unpack: command == "get!",
         unpack: command != "get-",
         repo: None,
+        clean: Vec::new(),
     };
     let global = GlobalArgs::from_env();
     let out = Output::new(&global);

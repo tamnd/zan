@@ -604,6 +604,8 @@ struct ProjectData {
     archives: gc_data::Swept,
     /// The git packs that gc removed, or would remove.
     packs: zan_git::RemovedPacks,
+    /// The lists of Mathlib module hashes that gc removed, or would remove.
+    hash_lists: gc_data::SweptLists,
     /// The size of the Lake cache, which gc keeps.
     lake: gc_data::LakeCache,
     /// The projects in the record.
@@ -632,16 +634,17 @@ impl ProjectData {
         Ok(Self {
             archives: gc_data::sweep_archives(store, users, keep, now, dry_run)?,
             packs: gc_data::sweep_packs(store, dry_run)?,
+            hash_lists: gc_data::sweep_hash_lists(store, keep, now, dry_run)?,
             lake: gc_data::lake_cache(store, keep, now),
             recorded: recorded.len() as u64,
             missing: recorded.iter().filter(|p| !p.present()).count() as u64,
         })
     }
 
-    /// The bytes of the archives and the packs that gc removed, or would
-    /// remove.
+    /// The bytes of the archives, the packs and the hash lists that gc
+    /// removed, or would remove.
     fn bytes(&self) -> u64 {
-        self.archives.bytes + self.packs.bytes
+        self.archives.bytes + self.packs.bytes + self.hash_lists.bytes
     }
 
     /// Add the fields of the data to an event.
@@ -654,6 +657,8 @@ impl ProjectData {
             .field("archives_busy", self.archives.busy)
             .field("packs", self.packs.packs)
             .field("pack_bytes", self.packs.bytes)
+            .field("hash_lists", self.hash_lists.removed)
+            .field("hash_list_bytes", self.hash_lists.bytes)
             .field("lake_bytes", self.lake.bytes)
             .field("lake_old_bytes", self.lake.old_bytes)
             .field("projects", self.recorded)
@@ -672,6 +677,13 @@ impl ProjectData {
         }
         if self.packs.packs > 0 {
             parts.push(format::count(self.packs.packs, "git pack", "git packs"));
+        }
+        if self.hash_lists.removed > 0 {
+            parts.push(format::count(
+                self.hash_lists.removed,
+                "Mathlib hash list",
+                "Mathlib hash lists",
+            ));
         }
         parts
     }

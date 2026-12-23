@@ -192,6 +192,16 @@ fn sources(
     away
 }
 
+/// `a is not at its pin`, or `a and b are not at their pin`.
+fn not_at_pin(away: &[String]) -> String {
+    let (verb, pin) = if away.len() == 1 {
+        ("is", "its")
+    } else {
+        ("are", "their")
+    };
+    format!("{} {verb} not at {pin} pin", super::and_list(away))
+}
+
 /// Check that the store has each Mathlib archive that the sources need.
 /// The hashes come from the sources, so zan can check only when each
 /// clone is at its pin. Gives the number of archives, if zan checked.
@@ -207,9 +217,8 @@ fn archives(
             Diagnostic::new(
                 Code::OfflineMissing,
                 format!(
-                    "zan cannot check the Mathlib archives, because {} not at {} pin",
-                    super::and_list(away),
-                    if away.len() == 1 { "is" } else { "are" }
+                    "zan cannot check the Mathlib archives, because {}",
+                    not_at_pin(away)
                 ),
             )
             .hint("Run `zan sync --offline --no-artifacts`, then check again"),
@@ -225,6 +234,7 @@ fn archives(
             force_unpack: false,
             unpack: true,
             repo: None,
+            clean: Vec::new(),
         };
         // The record of the last `get` says if all is in place.
         if let Some(dir) = toolchain
@@ -369,4 +379,22 @@ fn show(missing: &[Diagnostic], checked: &Checked, toolchain: bool, out: &Output
         ));
     }
     exit.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_packages_away_from_their_pin_read_as_text() {
+        let names = |list: &[&str]| list.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            not_at_pin(&names(&["mathlib"])),
+            "mathlib is not at its pin"
+        );
+        assert_eq!(
+            not_at_pin(&names(&["mathlib", "plausible", "Cli"])),
+            "mathlib, plausible and Cli are not at their pin"
+        );
+    }
 }

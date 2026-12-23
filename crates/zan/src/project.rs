@@ -343,20 +343,20 @@ fn mathlib_steps(
     // For another revision, Lake takes the toolchain of Mathlib.
     let update_toolchain = !mathlib.rev.is_none_or(is_release_tag);
     let tag = mathlib.lakefile_rev.filter(|rev| is_release_tag(rev));
-    let (ended, lake_ran_hook) = update::new_project(dir, tag, update_toolchain, installing.as_ref(), global, out)
+    let new = update::new_project(dir, tag, update_toolchain, installing.as_ref(), global, out)
         .map_err(|e| {
             e.hint(format!(
                 "The project files are in {}. Fix the problem, then run `zan update --lake-compat` there",
                 dir.display()
             ))
         })?;
-    if let Ended::Lake(status) = ended
+    if let Ended::Lake(status) = new.ended
         && !status.success()
     {
         return Ok(Got::Stop(lake_failed(status, "update", dir, out)));
     }
     // The hook of Mathlib in that `lake update` got the build files.
-    if lake_ran_hook {
+    if new.lake_ran_hook {
         return Ok(Got::All);
     }
     if mathlib.no_artifacts {
@@ -373,7 +373,7 @@ fn mathlib_steps(
     };
     // The get clones, hashes and downloads while the install goes on.
     let running = install.map(|install| (mathlib.toolchain, install));
-    match crate::cache_get::get_in(dir, &args, running, global, out) {
+    match crate::cache_get::get_in(dir, &args, running, &new.clean, global, out) {
         Ok(()) => Ok(Got::All),
         Err(diagnostic) => {
             let code = out.finish(Err(diagnostic));

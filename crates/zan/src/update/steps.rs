@@ -141,6 +141,10 @@ pub(crate) struct Runner<'s, 'a> {
     pub(crate) kept: Vec<String>,
     /// The part of [`Runner::kept`] that is not at its commit.
     pub(crate) away: Vec<String>,
+    /// The directory and the commit of each clone that has the files of
+    /// its commit and no other change: the clones that this runner made,
+    /// and the clones at their commit where `git status` showed nothing.
+    pub(crate) clean: Vec<(String, String)>,
     /// The places for new clones, when the runner runs in a group.
     slots: Option<&'s Slots>,
 }
@@ -150,6 +154,7 @@ struct Outcome {
     warnings: Vec<Diagnostic>,
     kept: Vec<String>,
     away: Vec<String>,
+    clean: Vec<(String, String)>,
     changed: usize,
     result: Result<(), Error>,
 }
@@ -212,6 +217,7 @@ impl<'s, 'a> Runner<'s, 'a> {
             keep_in_place: false,
             kept: Vec::new(),
             away: Vec::new(),
+            clean: Vec::new(),
             slots: None,
         }
     }
@@ -247,6 +253,7 @@ impl<'s, 'a> Runner<'s, 'a> {
                 self.warnings.extend(done.warnings);
                 self.kept.extend(done.kept);
                 self.away.extend(done.away);
+                self.clean.extend(done.clean);
                 self.changed += done.changed;
                 if let Err(e) = done.result
                     && let Some(earlier) = failed.replace(e)
@@ -287,6 +294,7 @@ impl<'s, 'a> Runner<'s, 'a> {
                                     warnings: runner.warnings,
                                     kept: runner.kept,
                                     away: runner.away,
+                                    clean: runner.clean,
                                     changed: runner.changed,
                                     result,
                                 },
@@ -323,6 +331,7 @@ impl<'s, 'a> Runner<'s, 'a> {
             keep_in_place: self.keep_in_place,
             kept: Vec::new(),
             away: Vec::new(),
+            clean: Vec::new(),
             slots: self.slots,
         }
     }
@@ -366,7 +375,15 @@ impl<'s, 'a> Runner<'s, 'a> {
         let state = match fs::symlink_metadata(&target) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.changed += 1;
-                return self.fresh(&rev, &target, &remote);
+                self.fresh(&rev, &target, &remote)?;
+                // Lake makes `.lake` in the package when it first builds
+                // it, and the cache get when it first unpacks into it.
+                // Made now, the change of the package directory is old by
+                // the time the cache get stamps it, and the get need not
+                // wait for it.
+                let _ = fs::create_dir(target.join(".lake"));
+                self.clean.push((dir.to_owned(), commit.to_owned()));
+                return Ok(());
             }
             Err(e) => return Err(io_error("read", &target)(e)),
             Ok(meta) if meta.is_dir() => {
@@ -392,6 +409,8 @@ impl<'s, 'a> Runner<'s, 'a> {
                     Code::PackageModified,
                     format!("{dir}: repository has local changes"),
                 ));
+            } else {
+                self.clean.push((dir.to_owned(), commit.to_owned()));
             }
             return Ok(());
         }
@@ -421,7 +440,9 @@ impl<'s, 'a> Runner<'s, 'a> {
             return Ok(());
         }
         self.changed += 1;
-        self.replace(dir, &target, &rev, &remote, old.is_some(), changed)
+        self.replace(dir, &target, &rev, &remote, old.is_some(), changed)?;
+        self.clean.push((dir.to_owned(), commit.to_owned()));
+        Ok(())
     }
 
     /// Move the old directory at `target` aside and make a new clone.

@@ -77,7 +77,7 @@ fn replace(path: &Path, text: &str) {
 /// A project that requires Mathlib. Mathlib has `Mathlib.lean` and
 /// `Mathlib/A.lean`. `Mathlib.A` imports `Batteries.B`.
 struct Fixture {
-    _dir: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     root: PathBuf,
     cache: PathBuf,
     leantar: PathBuf,
@@ -131,12 +131,17 @@ impl Fixture {
             cache,
             leantar,
             log,
-            _dir: dir,
+            tmp: dir,
         }
     }
 
     fn mathlib(&self) -> PathBuf {
         self.root.join(".lake/packages/mathlib")
+    }
+
+    /// The directory of the saved module hashes.
+    fn hash_dir(&self) -> PathBuf {
+        self.tmp.path().join("hashes")
     }
 
     /// The hashes that `lake exe cache` gives, from the formula.
@@ -221,6 +226,7 @@ impl Fixture {
             staging: None,
             leantar,
             settings,
+            hash_dir: Some(self.hash_dir()),
         };
         let project = Project::open(&self.root).unwrap();
         let events = Mutex::new(Vec::new());
@@ -392,6 +398,104 @@ fn the_record_holds_after_the_first_unpack_into_a_new_clone() {
     assert_eq!(result.unwrap().unpacked, 3);
     assert!(batteries.join(".lake/build").is_dir());
     assert!(fx.fresh(&options()).is_some());
+}
+
+// `get` waits only for the rest of the racy time after the newest change,
+// and keeps a record with no pause before or after it. A change directly
+// after that record must still show: a file at the top of a package
+// whose `.lake` the `get` just made, a file in a build directory that
+// `leantar` just made, and a source replaced with text of the same size.
+#[test]
+fn a_change_directly_after_the_record_shows() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let all: Vec<u64> = hashes.values().copied().collect();
+    let server = server(&all);
+    let mathlib = fx.mathlib();
+    let batteries = fx.root.join(".lake/packages/batteries");
+    write_program(
+        &fx.leantar,
+        &format!(
+            "#!/bin/sh\ncat > /dev/null\nmkdir -p '{}/.lake/build/lib/lean/Mathlib' '{}/.lake/build/lib/lean'\n",
+            mathlib.display(),
+            batteries.display()
+        ),
+    );
+    let get = || {
+        let (result, _) = fx.run(&server, &options(), config());
+        assert_eq!(result.unwrap().unpacked, 3);
+        assert!(fx.fresh(&options()).is_some(), "no record");
+    };
+    settle();
+    get();
+    write(&batteries.join("Extra.lean"), "");
+    assert_eq!(fx.fresh(&options()), None);
+
+    get();
+    write(&mathlib.join(".lake/build/lib/lean/Mathlib/B.olean"), "");
+    assert_eq!(fx.fresh(&options()), None);
+
+    get();
+    let source = batteries.join("Batteries/B.lean");
+    let text = fs::read_to_string(&source).unwrap();
+    replace(&source, &text.replace('2', "3"));
+    assert_eq!(fx.fresh(&options()), None);
+}
+
+// When the caller says that each package is a clean clone at its commit,
+// a full `get` saves the module hashes and the next one uses them. It does
+// not read the sources then. So zan uses them only when each package with
+// a root of the cache is clean at the commit of the manifest.
+#[test]
+fn a_full_get_of_clean_clones_uses_the_saved_hashes() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = server(&hashes.values().copied().collect::<Vec<_>>());
+    let clean = |batteries: &str| Options {
+        clean: vec![
+            (
+                PathBuf::from("./.lake/packages/mathlib"),
+                MATHLIB_REV.to_owned(),
+            ),
+            (
+                PathBuf::from(".lake/packages/batteries"),
+                batteries.to_owned(),
+            ),
+        ],
+        ..options()
+    };
+    let (result, _) = fx.run(&server, &clean(BATTERIES_REV), config());
+    assert_eq!(result.unwrap().downloaded, 3);
+    assert_eq!(fs::read_dir(fx.hash_dir()).unwrap().count(), 1);
+
+    // A change that the caller does not tell. The saved hashes are used,
+    // and they are the hashes of the files in the cache.
+    let source = fx.root.join(".lake/packages/batteries/Batteries/B.lean");
+    fs::write(
+        &source,
+        "def b := 3
+",
+    )
+    .unwrap();
+    let (result, _) = fx.run(&server, &clean(BATTERIES_REV), config());
+    let summary = result.unwrap();
+    assert_eq!((summary.cached, summary.missing), (3, 0));
+
+    // No clean list, or a clone at another commit: zan reads the sources,
+    // and the new hashes of `Batteries.B` and its importers are not on the
+    // server.
+    let other = "3333333333333333333333333333333333333333";
+    for options in [options(), clean(other)] {
+        let (result, _) = fx.run(&server, &options, config());
+        assert_eq!(result.unwrap().missing, 3);
+    }
+    // A get of some modules also reads the sources.
+    let some = Options {
+        items: vec!["Mathlib.A".to_owned()],
+        ..clean(BATTERIES_REV)
+    };
+    let (result, _) = fx.run(&server, &some, config());
+    assert_eq!(result.unwrap().missing, 2);
 }
 
 /// How many times `get` said that it waits for the toolchain. Each wait

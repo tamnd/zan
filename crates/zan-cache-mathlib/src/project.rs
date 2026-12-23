@@ -118,6 +118,16 @@ impl Project {
             .map(PathBuf::as_path)
     }
 
+    /// The commit that the manifest pins for the entry `entry` of the search
+    /// path, or `None` if the entry is the project or a path package.
+    pub(crate) fn git_rev(&self, entry: &Path) -> Option<&str> {
+        let index = self.search_path.iter().position(|dir| dir == entry)?;
+        match &self.manifest.packages.get(index)?.source {
+            Source::Git { rev, .. } => Some(rev),
+            Source::Path { .. } => None,
+        }
+    }
+
     /// Check what `lake exe cache get` checks in a project that is not
     /// Mathlib: the project and Mathlib use the same toolchain, and the
     /// shared packages have the same sources.

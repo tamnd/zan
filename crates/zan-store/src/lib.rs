@@ -86,7 +86,8 @@ pub const LAKE: &str = "lake-v1";
 pub const LAKE_PROXY: &str = "lake-proxy-v1";
 
 /// The directory of small indexes and cached answers, for example the
-/// answers of the Reservoir API in `index-v1/reservoir/`.
+/// answers of the Reservoir API in `index-v1/reservoir/` and the Mathlib
+/// module hashes in `index-v1/mathlib-hashes/`.
 pub const INDEX: &str = "index-v1";
 
 /// The lock file that a prune holds exclusively while it deletes objects

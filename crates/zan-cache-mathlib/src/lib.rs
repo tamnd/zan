@@ -37,6 +37,7 @@ mod unpack;
 
 pub mod archives;
 pub mod hash;
+pub mod hash_list;
 pub mod location;
 pub mod needed;
 pub mod project;
@@ -87,6 +88,11 @@ pub struct Options {
     /// The GitHub repository of Mathlib, such as `me/mathlib4`. Without
     /// it, zan asks Git for the remote of the Mathlib checkout.
     pub repo: Option<String>,
+    /// The package clones that have the files of their commit and no
+    /// other change: the directory relative to the project, and the
+    /// commit. A full `get` can then use the module hashes that it saved
+    /// for these commits (see [`Context::hash_dir`]).
+    pub clean: Vec<(PathBuf, String)>,
 }
 
 /// Where the files go and how zan gets them.
@@ -103,6 +109,9 @@ pub struct Context<'a> {
     pub leantar: Leantar<'a>,
     /// The settings from the environment.
     pub settings: Settings,
+    /// The directory of the saved module hashes. Without it, zan computes
+    /// the hashes each time.
+    pub hash_dir: Option<PathBuf>,
 }
 
 /// The `leantar` program. Its path can come late: zan can install the
@@ -348,8 +357,7 @@ pub fn get(
     // The stamps of the inputs come from before zan reads them, so that a
     // change while zan works shows in the next check.
     reset_record(project, options);
-    let started = SystemTime::now();
-    let inputs = input_stamps(project);
+    let (started, inputs) = settled_inputs(project, keeps_record(options));
     project.check()?;
     let threads = threads();
     // A run that stopped before it checked the files that it unpacked left
@@ -363,7 +371,7 @@ pub fn get(
             failed.why()
         )));
     })?;
-    let Some((hashes, all)) = hash_roots(project, options, threads, report)? else {
+    let Some((hashes, all)) = hash_roots(project, options, cx, threads, report)? else {
         return Ok(Summary::default());
     };
     warn_gaps(&hashes, report);
@@ -442,19 +450,10 @@ pub fn get(
         for entry in &mut entries {
             entry.1 = entry.1.trusted(started);
         }
-        if summary.unpacked > 0 || summary.downloaded > 0 {
-            // Let the times of the files that `leantar` wrote, and of the
-            // cache directory with the new archives, become older than the
-            // racy limit, so that the record can trust them.
-            thread::sleep(stamp::RACY);
-        }
-        let now = SystemTime::now();
         // The directory of the `.ltar` files is not in the project, so its
         // path is absolute. `Path::join` keeps an absolute path as it is.
         let outputs = builds.into_iter().chain([cx.cache_dir.clone()]);
-        entries.extend(
-            stamps(project.root(), outputs).map(|(path, stamp)| (path, stamp.trusted(now))),
-        );
+        entries.extend(settled_outputs(project.root(), outputs));
         let key = record_key(project, &cx.cache_dir, leantar);
         state::save(project.root(), &key, summary.modules as u64, entries);
     }
@@ -467,12 +466,12 @@ pub fn get(
 fn hash_roots(
     project: &Project,
     options: &Options,
+    cx: &Context<'_>,
     threads: usize,
     report: &(dyn Fn(Event) + Sync),
 ) -> Result<Option<(Hashes, Option<usize>)>, Error> {
     if !options.needed {
-        let roots = roots::resolve(project, &options.items)?;
-        return Ok(Some((hash::hash_modules(project, &roots, threads)?, None)));
+        return Ok(Some((module_hashes(project, options, cx, threads)?, None)));
     }
     if !options.items.is_empty() {
         return Err(Error::BadArgument {
@@ -537,6 +536,78 @@ fn report_needed(needed: &needed::Needed, report: &(dyn Fn(Event) + Sync)) {
     )));
 }
 
+/// The hashes of the modules that `options` asks for.
+///
+/// For a full `get` where each package with a root of the cache is in
+/// [`Options::clean`], zan uses the hashes that it saved for these commits,
+/// and saves them after it computed them.
+fn module_hashes(
+    project: &Project,
+    options: &Options,
+    cx: &Context<'_>,
+    threads: usize,
+) -> Result<Hashes, Error> {
+    let saved = match &cx.hash_dir {
+        Some(dir) if options.items.is_empty() => {
+            hash_list::key(project, &options.clean)?.map(|key| (dir, key))
+        }
+        _ => None,
+    };
+    if let Some((dir, key)) = &saved
+        && let Some(hashes) = hash_list::load(dir, key)
+    {
+        return Ok(hashes);
+    }
+    let roots = roots::resolve(project, &options.items)?;
+    let hashes = hash::hash_modules(project, &roots, threads)?;
+    if let Some((dir, key)) = &saved {
+        hash_list::save(dir, key, &hashes);
+    }
+    Ok(hashes)
+}
+
+/// The stamps of the inputs, and the time from before zan took them.
+///
+/// A `get` that keeps a record must be able to trust these stamps. An
+/// input can be too young for that, for example a manifest that `zan new`
+/// just wrote, or a package directory with the `.lake` that
+/// [`reset_record`] just made. zan then waits only for the rest of
+/// [`stamp::RACY`] after the newest change, and takes the stamps again.
+fn settled_inputs(project: &Project, keep: bool) -> (SystemTime, Vec<Entry>) {
+    let started = SystemTime::now();
+    let inputs = input_stamps(project);
+    if keep && let Some(wait) = stamp::wait(inputs.iter().map(|entry| entry.1), started) {
+        thread::sleep(wait);
+        return (SystemTime::now(), input_stamps(project));
+    }
+    (started, inputs)
+}
+
+/// The stamps of the build directories and the `.ltar` directory for the
+/// record, each one trusted or racy.
+///
+/// `leantar` and the downloads changed these directories a short time
+/// ago. zan waits only for the rest of [`stamp::RACY`] after the newest
+/// change, and then takes again the stamps that were too young. On a warm
+/// `zan new` the other work after the unpack takes longer than that, so
+/// zan does not wait.
+fn settled_outputs(root: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Vec<Entry> {
+    let first = SystemTime::now();
+    let mut entries: Vec<Entry> = stamps(root, paths).collect();
+    let again = stamp::wait(entries.iter().map(|entry| entry.1), first).map(|wait| {
+        thread::sleep(wait);
+        SystemTime::now()
+    });
+    for (path, stamp) in &mut entries {
+        let trusted = stamp.trusted(first);
+        *stamp = match again {
+            Some(now) if trusted != *stamp => Stamp::of(&root.join(&*path)).trusted(now),
+            _ => trusted,
+        };
+    }
+    entries
+}
+
 /// The stamps of the files other than sources that the hashes depend on:
 /// the toolchain and manifest files of the project and of Mathlib,
 /// Mathlib's `lakefile.lean`, and the paths that decide where the sources
@@ -574,27 +645,23 @@ fn input_stamps(project: &Project) -> Vec<Entry> {
 /// The record stamps each package directory, and a new `.lake` in it
 /// changes that stamp. `leantar` makes the directory when it unpacks the
 /// first file of a package, as after a new clone. If zan stamped the
-/// package before that, the record of this `get` would never hold. When
-/// zan makes a directory, it waits [`stamp::RACY`], so that the record can
-/// trust the new stamp of the package.
+/// package before that, the record of this `get` would never hold. The
+/// stamp of a package with a new `.lake` is young, so
+/// [`settled_inputs`] waits before it takes it.
 fn reset_record(project: &Project, options: &Options) {
     state::forget(project.root());
     if !keeps_record(options) {
         return;
     }
-    let mut made = false;
     for dir in project.search_path() {
         // The record stamps no project directory, only paths in it.
         if dir.as_os_str() == "." {
             continue;
         }
         let dir = project.root().join(dir);
-        if dir.is_dir() && fs::create_dir(dir.join(".lake")).is_ok() {
-            made = true;
+        if dir.is_dir() {
+            let _ = fs::create_dir(dir.join(".lake"));
         }
-    }
-    if made {
-        thread::sleep(stamp::RACY);
     }
 }
 
