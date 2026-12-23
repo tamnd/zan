@@ -112,8 +112,7 @@ jobs:
           case "$MODE" in
             io) sha "$LEANTAR" ;;
             cold) sha "$BEFORE" ;;
-            faults) ;;
-            fork) [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-zan\.[0-9]+$ ]] || { echo "bad release"; exit 1; } ;;
+            faults | fork) [[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-zan\.[0-9]+$ ]] || { echo "bad release"; exit 1; } ;;
             *) echo "bad mode"; exit 1 ;;
           esac
           [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
@@ -413,6 +412,7 @@ jobs:
           FULL: ${{ inputs.full }}
           SMALL: ${{ inputs.small }}
           MODULE: ${{ inputs.module }}
+          RELEASE: ${{ inputs.release }}
         run: |
           results=$RUNNER_TEMP/results.tsv
           : > "$results"
@@ -420,20 +420,41 @@ jobs:
           project=$RUNNER_TEMP/bench
           run=$RUNNER_TEMP/run
           port=8765
-          python3 -I .github/bench/faults.py "$RUNNER_TEMP/set" "$port" 0.01 0.05 &
+          # The servers also serve the Linux archives of the leantar release,
+          # so that a zan with the pin downloads it in each run, through the
+          # faults too.
+          tools=$RUNNER_TEMP/tools
+          mkdir -p "$tools"
+          url=https://github.com/tamnd/leantar/releases/download/$RELEASE
+          curl -fsSL --retry 5 -o "$tools/sha256.sum" "$url/sha256.sum"
+          for libc in gnu musl; do
+            asset=leantar-$RELEASE-$(uname -m)-unknown-linux-$libc.tar.gz
+            curl -fsSL --retry 5 -o "$tools/$asset" "$url/$asset"
+          done
+          (cd "$tools" && sha256sum -c --ignore-missing sha256.sum)
+          python3 -I .github/bench/faults.py "$RUNNER_TEMP/set" "$port" 0.01 0.05 "$tools" &
           server=$!
           # A server that does not fail, for the reference tree of the small runs.
-          python3 -I .github/bench/faults.py "$RUNNER_TEMP/set" 8766 0 0 &
+          python3 -I .github/bench/faults.py "$RUNNER_TEMP/set" 8766 0 0 "$tools" &
           good=$!
           sleep 2
+          # A new cache folder with all of the setup but the .ltar files and
+          # the leantar of the release.
+          fresh() {
+            rm -rf "$run"; mkdir -p "$run/cache" "$run/home" "$run/config"
+            for entry in "$setup"/cache/*; do
+              case $(basename "$entry") in
+                mathlib-v1 | tools-v1) ;;
+                *) ln -s "$entry" "$run/cache/$(basename "$entry")" ;;
+              esac
+            done
+          }
           rm -rf "$project/.lake/build" "$project"/.lake/packages/*/.lake/build "$project/.lake/zan"
-          rm -rf "$run"; mkdir -p "$run/cache" "$run/home" "$run/config"
-          for entry in "$setup"/cache/*; do
-            [ "$(basename "$entry")" = mathlib-v1 ] || ln -s "$entry" "$run/cache/$(basename "$entry")"
-          done
+          fresh
           (cd "$project" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$run/home" ZAN_CACHE_DIR="$run/cache" \
             ZAN_CONFIG_DIR="$run/config" MATHLIB_CACHE_BASE_URL="http://127.0.0.1:8766" \
-            "$RUNNER_TEMP/bin-after/zan" cache get "$MODULE") 2>&1 | tail -n 2
+            ZAN_LEANTAR_URL="http://127.0.0.1:8766/leantar" \
+            "$RUNNER_TEMP/bin-after/zan" --json cache get "$MODULE") 2>&1 | tail -n 2
           small_ref=$(python3 -I .github/bench/tree.py --packages "$project")
           kill "$good"
           echo "small reference: $small_ref"
@@ -446,16 +467,16 @@ jobs:
           for kind in "${kinds[@]}"; do
             n=$((n + 1))
             rm -rf "$project/.lake/build" "$project"/.lake/packages/*/.lake/build "$project/.lake/zan"
-            rm -rf "$run"; mkdir -p "$run/cache" "$run/home" "$run/config"
-            for entry in "$setup"/cache/*; do
-              [ "$(basename "$entry")" = mathlib-v1 ] || ln -s "$entry" "$run/cache/$(basename "$entry")"
-            done
+            fresh
             items=(); [ "$kind" = small ] && items=("$MODULE")
             start=$(date +%s.%N)
             if (cd "$project" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$run/home" ZAN_CACHE_DIR="$run/cache" \
               ZAN_CONFIG_DIR="$run/config" MATHLIB_CACHE_BASE_URL="http://127.0.0.1:$port" \
-              "$RUNNER_TEMP/bin-after/zan" cache get "${items[@]}") > "$run/out" 2>&1; then status=0; else status=$?; fi
+              ZAN_LEANTAR_URL="http://127.0.0.1:$port/leantar" \
+              "$RUNNER_TEMP/bin-after/zan" --json cache get "${items[@]}") > "$run/out" 2>&1; then status=0; else status=$?; fi
             wall=$(echo "$(date +%s.%N) - $start" | bc)
+            # The leantar of the unpack, from the cache.got event of zan.
+            used=$(grep -o '"leantar":"[a-z]*"' "$run/out" | tail -n 1 | cut -d'"' -f4)
             tree=$(python3 -I .github/bench/tree.py --packages "$project")
             if [ "$kind" = full ]; then
               ref=$REFERENCE
@@ -463,7 +484,7 @@ jobs:
               ref=$small_ref
             fi
             [ "$tree" = "$ref" ] && same=same || same="DIFFERENT"
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$kind" "$status" "$wall" "$tree" "$same" | tee -a "$results"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$kind" "$status" "$wall" "$tree" "$same" "${used:--}" | tee -a "$results"
             if [ "$status" != 0 ] || [ "$same" != same ]; then cat "$run/out"; fi
           done
           stats=$(curl -sS "http://127.0.0.1:$port/stats")
@@ -472,12 +493,12 @@ jobs:
             echo "## $((FULL + SMALL)) gets against a server that fails, $(nproc) cores, $(uname -m)"
             echo
             echo "full: $FULL runs of the whole set (reference $REFERENCE). small: $SMALL runs of $MODULE with its imports (reference: one get from a server that does not fail, $small_ref)."
-            echo "The server failed 1% of the file requests (500, 503, closed connection, half body, in turn) and added 0.5 to 3 s to 5%."
+            echo "The server failed 1% of the file requests (500, 503, closed connection, half body, in turn) and added 0.5 to 3 s to 5%. The requests for the leantar archive (\"tools\") went through the same faults."
             echo
             echo "Server counts: $stats"
             echo
-            echo "| kind | runs | failed runs | different trees | median wall s | max wall s |"
-            echo "|---|---|---|---|---|---|"
+            echo "| kind | runs | failed runs | different trees | median wall s | max wall s | leantar fork/toolchain |"
+            echo "|---|---|---|---|---|---|---|"
             med() { sort -n | awk '{ a[NR] = $1 } END { if (NR % 2) print a[(NR + 1) / 2]; else print (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
             for kind in full small; do
               runs=$(awk -F'\t' -v k="$kind" '$2 == k' "$results" | wc -l)
@@ -485,7 +506,9 @@ jobs:
               diff=$(awk -F'\t' -v k="$kind" '$2 == k && $6 != "same"' "$results" | wc -l)
               w=$(awk -F'\t' -v k="$kind" '$2 == k { print $4 }' "$results" | med)
               m=$(awk -F'\t' -v k="$kind" '$2 == k { print $4 }' "$results" | sort -n | tail -n 1)
-              echo "| $kind | $runs | $failed | $diff | $w | $m |"
+              fork=$(awk -F'\t' -v k="$kind" '$2 == k && $7 == "fork"' "$results" | wc -l)
+              tc=$(awk -F'\t' -v k="$kind" '$2 == k && $7 == "toolchain"' "$results" | wc -l)
+              echo "| $kind | $runs | $failed | $diff | $w | $m | $fork/$tc |"
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"
           ! awk -F'\t' '$3 != 0 || $6 != "same"' "$results" | grep -q .

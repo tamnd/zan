@@ -1,9 +1,12 @@
 """A cache server on this computer that fails some requests on purpose.
 
-usage: faults.py DIR PORT FAIL DELAY
+usage: faults.py DIR PORT FAIL DELAY [TOOLS]
 
 It serves the files of DIR at /mathlib4-master/f/<name>, the layout of the
 Mathlib cache, over HTTP/1.1 on 127.0.0.1:PORT. It takes Range requests.
+With TOOLS, it also serves the archives of a tamnd/leantar release in TOOLS
+at /leantar/<tag>/<name>, for ZAN_LEANTAR_URL=http://127.0.0.1:PORT/leantar.
+These requests fail in the same way, and "tools" counts them.
 
 FAIL is the part of the requests that fail, for example 0.01. A failure is
 one of these, in turn: a 500, a 503, a connection that closes before the
@@ -26,11 +29,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 root, port, fail, delay = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4])
+tools = sys.argv[5] if len(sys.argv) > 5 else None
 NAME = re.compile(r"^/mathlib4-master/f/([0-9A-Za-z]+\.ltar)$")
+TOOL = re.compile(r"^/leantar/[0-9A-Za-z._-]+/(leantar-[0-9A-Za-z._-]+\.(?:tar\.gz|zip))$")
 KINDS = ["500", "503", "close", "short"]
 kind_cycle = itertools.cycle(KINDS)
 lock = threading.Lock()
-stats = {"requests": 0, "ranges": 0, "delayed": 0, "missing": 0, "bytes": 0}
+stats = {"requests": 0, "tools": 0, "ranges": 0, "delayed": 0, "missing": 0, "bytes": 0}
 stats.update({k: 0 for k in KINDS})
 
 
@@ -57,6 +62,10 @@ class Handler(BaseHTTPRequestHandler):
         count("requests")
         m = NAME.match(self.path.split("?")[0])
         path = m and os.path.join(root, m.group(1))
+        t = tools and TOOL.match(self.path.split("?")[0])
+        if t:
+            count("tools")
+            path = os.path.join(tools, t.group(1))
         if not path or not os.path.isfile(path):
             count("missing")
             self.send_response(404)
