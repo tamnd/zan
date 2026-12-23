@@ -94,7 +94,7 @@ mod floor {
                 })
                 .collect();
             times.sort_unstable();
-            let p50 = times[(runs + 1) / 2 - 1];
+            let p50 = times[runs.div_ceil(2) - 1];
             let p95 = times[(runs * 95).div_ceil(100) - 1];
             println!(
                 "{name}: p50 {:.2} ms, p95 {:.2} ms",
