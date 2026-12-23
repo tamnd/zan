@@ -86,8 +86,12 @@ pub enum Action {
     Builds(String),
     /// zan cannot compute the trace before these imports have their
     /// artifacts. Lake builds the module if one of them gets other
-    /// artifacts, or if another input of the module changed, such as its
-    /// options. Each import builds, unpacks an archive, or may build.
+    /// artifacts. Each import builds, unpacks an archive, or may build.
+    ///
+    /// If an input of the module itself changed, such as its source, its
+    /// options or the toolchain, the module builds, whatever the imports
+    /// get. It only may build if Lake's artifact cache has outputs of its
+    /// package, because Lake can then restore it.
     MayBuild(Vec<Name>),
     /// The input hash that zan computes does not give the saved
     /// `depHash`, and only the job of a custom target that zan computes

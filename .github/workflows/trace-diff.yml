@@ -224,12 +224,14 @@ jobs:
           check imports builds Mathlib.Order.Basic
 
           # One more option in the leanOptions of the Mathlib libraries.
-          # The first module of Mathlib builds. The others may build: zan
-          # cannot compute their traces before their imports are built.
+          # Each module of Mathlib builds, also a module whose imports build
+          # first: with another option, no import gives the old hash back.
           # shellcheck disable=SC2016
           sed -i 's/^\( *\)⟨`autoImplicit, false⟩,$/&\n\1⟨`pp.proofs.withType, false⟩,/' lakefile.lean
           grep -q 'pp.proofs.withType' lakefile.lean || fail "options: the edit did not change lakefile.lean"
-          check options may_build Mathlib.Order.Defs.Prop
+          check options builds Mathlib.Order.Defs.Prop
+          jq -e '.counts.may_build == 0' "$out/options.json" > /dev/null \
+            || fail "options: a module of the plan may build, and its options changed"
 
           # A valid .hash file that is not the hash of the file. Lake
           # exports it, so the importers build.
