@@ -37,14 +37,14 @@ hint: Add a `require` of `Cli` to `lakefile.toml`, so that all packages use one 
     rev = "34f029c3662d55f9d83b8231c636030769aaa555"
 
 == naveenmaurya749/versioncontrol
-error[Z0403]: `mathlib` does not work with the Lean version of your project
+error[Z0403]: `mathlib` needs another Lean version than your project
   `mathlib` needs Lean `v4.30.0-rc2` or newer: see its `lean-toolchain`
   Your project has Lean `v4.28.0`: see `lean-toolchain`
   Your `lakefile.toml` requires `mathlib` at `v4.30.0-rc2`
 hint: Write `leanprover/lean4:v4.30.0-rc2` in `lean-toolchain`
 
 == hargonix/leanwuzla
-error[Z0403]: `Cli` does not work with the Lean version of your project
+error[Z0403]: `Cli` needs another Lean version than your project
   `Cli` needs Lean `v4.30.0-rc2` or newer: see its `lean-toolchain`
   Your project has Lean `nightly-2026-10-17`: see `lean-toolchain`
   Lake cannot tell which of `nightly-2026-10-17` and `v4.30.0-rc2` is newer

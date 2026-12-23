@@ -188,6 +188,16 @@ pub(crate) fn mathlib_clone_pins(ws: &Path, manifest: &Manifest, package: &Name)
         .is_some_and(|m| m.packages.iter().any(|e| e.name == *package))
 }
 
+/// Why a conflict of pins needs the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Matters {
+    /// The user named the package, or the ignored pin is from Mathlib.
+    Pin,
+    /// A direct dependency needs another commit than the one that Lake
+    /// keeps. The solver looks for a commit that fits both.
+    Fit,
+}
+
 /// Whether a conflict of pins needs the user, so that plain `zan update`
 /// shows it without `-v`. It does if the user named the package, because
 /// the pin blocks the update. It does if Lake ignores a pin of Mathlib,
@@ -195,12 +205,12 @@ pub(crate) fn mathlib_clone_pins(ws: &Path, manifest: &Manifest, package: &Name)
 /// dependency needs the package itself (`inherited: false` in its
 /// manifest), and the commit that Lake keeps does not fit the pin of that
 /// dependency (see [`zan_resolver::pin_fits`]). Other events do not.
-pub(crate) fn pin_matters(
+fn pin_matters(
     event: &Event,
     to_update: &[Name],
     requires: &[Require],
     source: &mut dyn zan_resolver::Source,
-) -> bool {
+) -> Option<Matters> {
     let Event::PinConflict {
         package,
         kept,
@@ -208,30 +218,81 @@ pub(crate) fn pin_matters(
         needed,
     } = event
     else {
-        return false;
+        return None;
     };
     if to_update.contains(package) {
-        return true;
+        return Some(Matters::Pin);
     }
     let Origin::Manifest(by) = &ignored.by else {
-        return true;
+        return Some(Matters::Pin);
     };
     if *by == mathlib() {
-        return true;
+        return Some(Matters::Pin);
     }
-    *needed
+    let unfit = *needed
         && requires.iter().any(|r| r.name == *by)
-        && !zan_resolver::pin_fits(source, kept, ignored)
+        && !zan_resolver::pin_fits(source, kept, ignored);
+    unfit.then_some(Matters::Fit)
 }
 
 /// A package with the pin that Lake keeps and the pin that it ignores.
 type Conflict<'e> = (&'e Name, &'e PinOf, &'e PinOf);
 
+/// The conflicts of pins of a run.
+#[derive(Debug, Default)]
+pub(crate) struct Conflicts {
+    /// The [`Event::PinConflict`] events, in the order of the resolver.
+    events: Vec<Event>,
+    /// The packages with a conflict that is [`Matters::Fit`]. Empty if zan
+    /// did not check the conflicts, as with `-v`.
+    unfit: BTreeSet<Name>,
+}
+
+impl Conflicts {
+    /// The conflicts in `events`, and the other events.
+    pub(crate) fn split(events: Vec<Event>) -> (Conflicts, Vec<Event>) {
+        let (events, others) = events
+            .into_iter()
+            .partition(|e| matches!(e, Event::PinConflict { .. }));
+        let unfit = BTreeSet::new();
+        (Conflicts { events, unfit }, others)
+    }
+
+    /// Keep only the conflicts that need the user, see [`pin_matters`].
+    pub(crate) fn keep_important(
+        &mut self,
+        to_update: &[Name],
+        requires: &[Require],
+        source: &mut dyn zan_resolver::Source,
+    ) {
+        let unfit = &mut self.unfit;
+        self.events.retain(|event| {
+            let matters = pin_matters(event, to_update, requires, source);
+            if let (Some(Matters::Fit), Event::PinConflict { package, .. }) = (matters, event) {
+                unfit.insert(package.clone());
+            }
+            matters.is_some()
+        });
+    }
+
+    /// The warnings about the conflicts, see [`pin_conflicts`].
+    pub(crate) fn warnings(
+        &self,
+        resolution: &zan_resolver::Resolution,
+        solves: bool,
+    ) -> Vec<Diagnostic> {
+        pin_conflicts(&self.events, &self.unfit, resolution, solves)
+    }
+}
+
 /// The warnings for the [`Event::PinConflict`] events of a run: one for
 /// each pair of pins, with a line for each package. Other events give
-/// nothing. With `solves`, the solver chose the pins and not Lake.
-pub(crate) fn pin_conflicts(
+/// nothing. With `solves`, the solver chose the pins and not Lake. The
+/// packages in `unfit` have a conflict that [`Matters::Fit`]: the warning
+/// then names the solver.
+fn pin_conflicts(
     events: &[Event],
+    unfit: &BTreeSet<Name>,
     resolution: &zan_resolver::Resolution,
     solves: bool,
 ) -> Vec<Diagnostic> {
@@ -328,7 +389,14 @@ pub(crate) fn pin_conflicts(
             if solves {
                 return d;
             }
-            d.hint("Or change the order of the `require`s: Lake uses the pin that it meets first")
+            let d = d
+                .hint("Or change the order of the `require`s: Lake uses the pin that it meets first");
+            if *ignored == Origin::Manifest(mathlib())
+                || packages.iter().all(|(name, _, _)| !unfit.contains(name))
+            {
+                return d;
+            }
+            d.hint("Or run `zan update --resolver pubgrub` (a preview): it searches for a commit that fits both, or explains the conflict")
         })
         .collect()
 }
