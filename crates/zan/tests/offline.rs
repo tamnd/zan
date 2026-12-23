@@ -682,6 +682,7 @@ const CASES: &[Case] = &[
         &["generate-shell-completion", "bash"],
         Works,
     ),
+    case("elan restore", "empty", &["elan", "restore"], Works),
     case("help", "empty", &["help"], Works),
     case("gc", "empty", &["gc"], Works),
     case("cache clean", "empty", &["cache", "clean"], Works),

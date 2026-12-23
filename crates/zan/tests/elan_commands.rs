@@ -176,6 +176,23 @@ fn uninstall_removes_only_the_toolchains_of_zan() {
         slashes(&stderr).contains(&slashes(&hint)),
         "no {hint:?} in {stderr}"
     );
+
+    // After `zan self install --as-elan`, zan keeps the program of elan in
+    // another directory, and the hint names that one.
+    let kept = world
+        .root
+        .join(".elan/zan-takeover")
+        .join(format!("elan{EXE}"));
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::rename(&elan_bin, &kept).unwrap();
+    common::place(Path::new(BIN), &elan_bin);
+    let (code, _, stderr) = world.elan(&["toolchain", "uninstall", ELAN]);
+    assert_eq!(code, Some(1), "{stderr}");
+    let hint = format!("Run `{} toolchain uninstall {ELAN}`", kept.display());
+    assert!(
+        slashes(&stderr).contains(&slashes(&hint)),
+        "no {hint:?} in {stderr}"
+    );
 }
 
 #[test]

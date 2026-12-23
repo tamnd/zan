@@ -34,6 +34,10 @@ Do not change the Path of the user.
 .PARAMETER NoProxies
 Do not make the lean, lake and other proxies.
 
+.PARAMETER AsElan
+Also put zan at the names of elan, so that VS Code uses zan.
+`zan elan restore` undoes it.
+
 .PARAMETER Yes
 Do not ask. Put zan before elan on the Path.
 
@@ -45,6 +49,7 @@ param(
     [string]$InstallDir = "",
     [switch]$NoModifyPath,
     [switch]$NoProxies,
+    [switch]$AsElan,
     [switch]$Yes,
     [switch]$Quiet
 )
@@ -225,6 +230,8 @@ function Install-Zan {
 
     $unmanaged = [bool]$env:ZAN_UNMANAGED_INSTALL
     $modifyPath = -not ($NoModifyPath -or $env:ZAN_NO_MODIFY_PATH -eq "1" -or $unmanaged)
+    if ($AsElan -and $NoProxies) { Die "-AsElan does not work with -NoProxies" }
+    if ($AsElan -and $unmanaged) { Die "-AsElan does not work with ZAN_UNMANAGED_INSTALL" }
 
     if ($Version) { $Version = $Version.TrimStart('v') }
     elseif ($ZanStampedVersion) { $Version = $ZanStampedVersion }
@@ -332,6 +339,10 @@ function Install-Zan {
             return
         }
 
+        # If zan already took the names of elan, the end of this function
+        # links them to the new zan.
+        $takeOver = [bool]$AsElan -or (-not $NoProxies -and (Test-Path -LiteralPath (Join-Path $elanHome "zan-takeover.json")))
+
         # Tell the user about elan, and ask if zan goes before it on the Path.
         $envKey = Open-UserEnvironment
         $userPath = Get-UserPath $envKey
@@ -339,12 +350,12 @@ function Install-Zan {
         $elanBin = Join-Path $elanHome "bin"
         $elanFirst = $false
         $elanOnPath = $elan -eq $elanHome -and @(($env:Path -split ';') | Where-Object { $_ -and (Test-SameDir $_ $elanBin) }).Count -gt 0
-        if ($elan) {
+        if ($elan -and -not $takeOver) {
             Say ""
             Say "elan is installed in $elan. zan does not change or remove it."
-            Say "VS Code keeps using elan."
+            Say "VS Code keeps using elan. To use zan in VS Code, run ``zan self install --as-elan``."
         }
-        if ($elanOnPath) {
+        if ($elanOnPath -and -not $takeOver) {
             Say "zan and elan both provide lean and lake, and Windows runs the first one on the Path."
             Say "zan reads the toolchains of elan, so the two can live side by side."
             if ($modifyPath) {
@@ -412,6 +423,26 @@ function Install-Zan {
 
         Say ""
         Say "Installed zan $Version in $InstallDir"
+
+        if ($takeOver) {
+            $options = @("self", "install", "--as-elan")
+            if ($Quiet) { $options = @("--quiet") + $options }
+            $savedPath = $env:Path
+            $env:Path = "$InstallDir;$env:Path"
+            # Windows PowerShell makes an error of the first line that a
+            # program writes to a redirected stderr.
+            $ErrorActionPreference = "Continue"
+            try {
+                & $zanExe @options
+                $code = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = "Stop"
+                $env:Path = $savedPath
+            }
+            if ($code -ne 0) {
+                Die "zan is installed, but it did not take the names of elan. Run ``zan self install --as-elan`` again"
+            }
+        }
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }

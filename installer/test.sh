@@ -148,12 +148,15 @@ for elan_dir in "$HOME/.elan/bin" "$work/other"; do
     cp -p "$elan_dir/elan" "$work/elan"
     PATH="$elan_dir:$plain_path" sh "$installer" --version "$version" --no-modify-path 2> "$work/log"
     cat "$work/log" >&2
-    grep -Fxq "VS Code keeps using elan." "$work/log" || fail "install.sh does not say that VS Code uses elan"
+    # shellcheck disable=SC2016
+    grep -Fxq 'VS Code keeps using elan. To use zan in VS Code, run `zan self install --as-elan`.' "$work/log" ||
+        fail "install.sh does not say that VS Code uses elan"
     [ -x "$bin/lean" ] || fail "no $bin/lean"
     [ ! -e "$bin/elan" ] || fail "install.sh made $bin/elan next to $elan_dir/elan"
     if grep -Fq '"elan"' "$receipt"; then
         fail "the receipt lists elan"
     fi
+    cp "$receipt" "$work/receipt.json"
     cp "$pr_zan" "$bin/zan"
     for name in $proxies; do
         [ "$name" = elan ] || ln -f "$bin/zan" "$bin/$name"
@@ -163,5 +166,57 @@ for elan_dir in "$HOME/.elan/bin" "$work/other"; do
     cmp "$work/elan" "$elan_dir/elan" || fail "zan changed $elan_dir/elan"
     rm -rf "$HOME/.elan" "$work/other"
 done
+
+step "Install with --as-elan"
+# The releases before 0.0.11 have no takeover, so a server on this machine
+# gives an archive with the zan of this tree.
+target="$(sed -n 's/.*"target": "\(.*\)".*/\1/p' "$work/receipt.json")"
+tree_version="$("$pr_zan" --version | awk '{print $2}')"
+mirror="$work/mirror"
+mkdir -p "$work/zan-$target" "$mirror/v$tree_version"
+cp "$pr_zan" "$work/zan-$target/zan"
+tar -czf "$mirror/v$tree_version/zan-$target.tar.gz" -C "$work" "zan-$target"
+(cd "$mirror/v$tree_version" && { sha256sum -- *.tar.gz 2> /dev/null || shasum -a 256 -- *.tar.gz; } > sha256.sum)
+python3 -u -m http.server --bind 127.0.0.1 --directory "$mirror" 0 > "$work/server" 2> /dev/null &
+server=$!
+trap 'kill "$server" 2> /dev/null || true; rm -rf "$work"' EXIT
+port=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    port="$(sed -n 's/.* port \([0-9]*\) .*/\1/p' "$work/server")"
+    [ -z "$port" ] || break
+    sleep 1
+done
+[ -n "$port" ] || fail "the server did not start"
+
+elan_bin="$HOME/.elan/bin"
+mkdir -p "$elan_bin"
+printf '#!/bin/sh\necho elan\n' > "$elan_bin/elan"
+chmod 755 "$elan_bin/elan"
+ln "$elan_bin/elan" "$elan_bin/lean"
+cp -p "$elan_bin/elan" "$work/elan"
+for args in --as-elan ""; do
+    # The second run has no option. It links the names to the new zan.
+    PATH="$elan_bin:$plain_path" ZAN_INSTALLER_DOWNLOAD_URL="http://127.0.0.1:$port" \
+        sh "$installer" --version "$tree_version" --no-modify-path ${args:+"$args"} 2> "$work/log"
+    cat "$work/log" >&2
+    if grep -Fq "VS Code keeps using elan" "$work/log"; then
+        fail "install.sh says that VS Code uses elan"
+    fi
+    for name in elan lean lake; do
+        cmp "$bin/zan" "$elan_bin/$name" || fail "$elan_bin/$name is not zan"
+    done
+    case "$("$elan_bin/elan" --version)" in
+        "elan "*) ;;
+        *) fail "$elan_bin/elan does not run as elan" ;;
+    esac
+done
+PATH="$elan_bin:$plain_path" "$bin/zan" self uninstall
+[ ! -e "$bin/zan" ] || fail "zan is still there"
+for name in elan lean; do
+    cmp "$work/elan" "$elan_bin/$name" || fail "$elan_bin/$name is not the file of elan"
+done
+[ "$(ls -A "$HOME/.elan")" = bin ] || fail "files of zan are left in ~/.elan: $(ls -A "$HOME/.elan")"
+# shellcheck disable=SC2012
+[ "$(ls -A "$elan_bin" | tr '\n' ' ')" = "elan lean " ] || fail "files of zan are left in $elan_bin: $(ls -A "$elan_bin")"
 
 printf '\nAll installer checks passed.\n' >&2

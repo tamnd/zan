@@ -130,6 +130,20 @@ pub(crate) fn update(
         result.to,
         format::duration(std::time::Duration::from_millis(out.elapsed_ms()))
     ));
+    // The names that zan took from elan are links to the old zan. They still
+    // work, so a problem here does not make the update fail.
+    for elan in zan_self::own_takeovers(&home, &result.binary, env) {
+        if let Err(e) = zan_self::take_over(&home, &result.binary, &result.to, &elan) {
+            warn(
+                out,
+                &format!(
+                    "the programs in {} are still zan {}: {e}. Run `zan self install --as-elan`",
+                    show(&elan.join("bin")),
+                    result.from
+                ),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -213,6 +227,14 @@ fn report(plan: &zan_self::Plan, removed: &zan_self::Removed, out: &Output) {
             .field("files", removed.files.len())
             .field("path_edits", removed.path_edits.len())
             .field(
+                "elan_restored",
+                removed
+                    .restored
+                    .iter()
+                    .map(|r| r.elan_home.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+            )
+            .field(
                 "purged",
                 removed
                     .purged
@@ -223,6 +245,9 @@ fn report(plan: &zan_self::Plan, removed: &zan_self::Removed, out: &Output) {
             .field("bytes", plan.purge_bytes())
             .field("next", next.as_deref()),
     );
+    for restored in &removed.restored {
+        report_restored(restored, out);
+    }
     match &plan.receipt {
         Some(receipt) => out.summary(&format!(
             "Removed zan {} and {proxies} from {}",
@@ -306,37 +331,143 @@ fn plan(purge: bool, global: &GlobalArgs) -> Result<zan_self::Plan, Diagnostic> 
     zan_self::plan_uninstall(&home, &exe, &dirs, env).map_err(|e| e.to_diagnostic())
 }
 
-/// `zan self install`: make the proxies next to the running zan.
-///
-/// `--as-elan` is not available yet.
-pub(crate) fn install(as_elan: bool, out: &Output) -> ExitCode {
-    if as_elan {
-        return out.error(
-            &format!(
-                "`zan self install --as-elan` is not available in zan {}. See {} for the plan",
-                crate::VERSION,
-                crate::PLAN_URL
-            ),
-            Exit::Failure,
-        );
+/// `zan self install`: make the proxies next to the running zan. With
+/// `--as-elan`, or if zan did that before, also put zan at the names of elan.
+pub(crate) fn install(as_elan: bool, out: &Output) -> Result<(), Diagnostic> {
+    let exe = current_exe()?;
+    let home = zan_self::zan_home(env).map_err(|e| e.to_diagnostic())?;
+    let mut homes = zan_self::own_takeovers(&home, &exe, env);
+    let elan = install_proxies(as_elan || !homes.is_empty(), out)?;
+    if as_elan && let Some(own) = elan_home() {
+        // With no elan, zan has its own `elan`. A package manager has its own
+        // proxies and no `elan`, so there zan still needs the home of elan.
+        let own_elan = !zan_self::find_proxies(&exe, &[ELAN_PROXY]).is_empty();
+        if elan.is_none() && own_elan && homes.is_empty() {
+            out.summary("elan is not installed, so the `elan` next to zan is enough");
+        } else if !homes.iter().any(|h| zan_self::same_file(h, &own)) {
+            homes.push(own);
+        }
     }
-    out.finish(install_proxies(out))
+    let mut taken = false;
+    for elan in homes {
+        let done = zan_self::take_over(&home, &exe, &Version::current(), &elan)
+            .map_err(|e| e.to_diagnostic())?;
+        let bin = elan.join("bin");
+        out.event(
+            &Event::new("elan.take_over", out.elapsed_ms())
+                .field("dir", bin.to_string_lossy().into_owned())
+                .field("replaced", names(&done.replaced))
+                .field("linked", names(&done.linked))
+                .field("unchanged", names(&done.unchanged)),
+        );
+        if done.replaced.is_empty() && done.linked.is_empty() {
+            out.summary(&format!("The programs in {} are this zan", show(&bin)));
+        } else {
+            out.summary(&format!(
+                "Put zan at {} in {}, so VS Code uses zan. To undo it, run `zan elan restore`",
+                count_names(done.replaced.len() + done.linked.len()),
+                show(&bin)
+            ));
+        }
+        taken = true;
+    }
+    // A package manager removes only its own files, and then there is no zan
+    // to give the names back.
+    if taken && let Some(manager) = package_manager(&exe, &home) {
+        out.summary(&format!(
+            "{} does not know the names of elan. After it updates zan, run `zan self install --as-elan`. \
+             Before it removes zan, run `zan elan restore`",
+            manager.name()
+        ));
+    }
+    check_path(&exe, out);
+    Ok(())
 }
 
-fn install_proxies(out: &Output) -> Result<(), Diagnostic> {
+/// The receipt of the installer, if it installed the zan `exe`.
+fn own_receipt(exe: &Path, home: &Path) -> Option<Receipt> {
+    Receipt::load(&home.join(zan_self::RECEIPT))
+        .ok()
+        .flatten()
+        .filter(|r| zan_self::same_file(&r.binary_path(), exe))
+}
+
+/// The package manager that installed the zan `exe`.
+fn package_manager(exe: &Path, home: &Path) -> Option<Manager> {
+    match own_receipt(exe, home) {
+        Some(_) => None,
+        None => Manager::detect(exe),
+    }
+}
+
+fn count_names(count: usize) -> String {
+    format::count(u64::try_from(count).unwrap_or(u64::MAX), "name", "names")
+}
+
+/// `zan elan restore`: give the names of elan back.
+pub(crate) fn restore_elan(out: &Output) -> Result<(), Diagnostic> {
+    let home = zan_self::zan_home(env).map_err(|e| e.to_diagnostic())?;
+    let mut changed = false;
+    for elan in zan_self::takeovers(&home, env) {
+        let restored = zan_self::restore(&home, &elan).map_err(|e| e.to_diagnostic())?;
+        if let Some(restored) = restored {
+            report_restored(&restored, out);
+            changed = true;
+        }
+    }
+    if !changed {
+        out.event(&Event::new("elan.restore", out.elapsed_ms()).field("changed", false));
+        out.summary("zan has no name of elan. zan changed nothing");
+    }
+    Ok(())
+}
+
+/// Tell what zan gave back to elan.
+fn report_restored(restored: &zan_self::Restored, out: &Output) {
+    let bin = restored.elan_home.join("bin");
+    out.event(
+        &Event::new("elan.restore", out.elapsed_ms())
+            .field("dir", bin.to_string_lossy().into_owned())
+            .field("restored", names(&restored.restored))
+            .field("removed", names(&restored.removed))
+            .field("kept", names(&restored.kept))
+            .field("lost", names(&restored.lost))
+            .field("changed", true),
+    );
+    if !restored.lost.is_empty() {
+        warn(
+            out,
+            &format!(
+                "zan cannot find the files of elan for {}. Install elan again with its installer",
+                names(&restored.lost).join(", ")
+            ),
+        );
+    }
+    out.summary(&format!(
+        "Gave {} in {} back to elan",
+        count_names(restored.restored.len() + restored.kept.len()),
+        show(&bin)
+    ));
+}
+
+/// The names of programs, with no `.exe`.
+fn names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .filter_map(|p| p.file_stem())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// Make the proxies next to zan, and give the directory of elan if there is
+/// one. If `taken`, zan has or gets the names of elan.
+fn install_proxies(taken: bool, out: &Output) -> Result<Option<PathBuf>, Diagnostic> {
     let exe = current_exe()?;
     let dir = exe.parent().unwrap_or(&exe).to_owned();
     let home = zan_self::zan_home(env).map_err(|e| e.to_diagnostic())?;
     let receipt_path = home.join(zan_self::RECEIPT);
-    let receipt = Receipt::load(&receipt_path)
-        .ok()
-        .flatten()
-        .filter(|r| zan_self::same_file(&r.binary_path(), &exe));
-    let manager = if receipt.is_some() {
-        None
-    } else {
-        Manager::detect(&exe)
-    };
+    let receipt = own_receipt(&exe, &home);
+    let manager = package_manager(&exe, &home);
     if let Some(manager) = manager.filter(|m| m.owns_bin_dir()) {
         out.event(
             &Event::new("self.install", out.elapsed_ms())
@@ -348,8 +479,7 @@ fn install_proxies(out: &Output) -> Result<(), Diagnostic> {
             "{} installed this zan, and its package makes the proxies. zan changed nothing",
             manager.name()
         ));
-        check_path(&exe, out);
-        return Ok(());
+        return Ok(zan_self::find_elan(&exe, env));
     }
 
     // zan gives the `elan` command only if there is no elan. An `elan` that
@@ -387,13 +517,6 @@ fn install_proxies(out: &Output) -> Result<(), Diagnostic> {
             ),
         );
     }
-    let names = |paths: &[PathBuf]| -> Vec<String> {
-        paths
-            .iter()
-            .filter_map(|p| p.file_stem())
-            .map(|n| n.to_string_lossy().into_owned())
-            .collect()
-    };
     out.event(
         &Event::new("self.install", out.elapsed_ms())
             .field("dir", dir.to_string_lossy().into_owned())
@@ -408,18 +531,17 @@ fn install_proxies(out: &Output) -> Result<(), Diagnostic> {
             )
             .field("changed", !linked.is_unchanged()),
     );
-    summarize(&linked, &dir, &names, out);
-    if let Some(elan) = elan {
+    summarize(&linked, &dir, out);
+    if !taken && let Some(elan) = &elan {
         out.summary(&format!(
-            "elan is installed in {}. zan does not change it, and VS Code keeps using elan",
-            show(&elan)
+            "elan is installed in {}, and VS Code keeps using elan. To use zan in VS Code, run `zan self install --as-elan`",
+            show(elan)
         ));
     }
-    check_path(&exe, out);
-    Ok(())
+    Ok(elan)
 }
 
-fn summarize(linked: &Linked, dir: &Path, names: &dyn Fn(&[PathBuf]) -> Vec<String>, out: &Output) {
+fn summarize(linked: &Linked, dir: &Path, out: &Output) {
     let count = |paths: &[PathBuf]| {
         format::count(
             u64::try_from(paths.len()).unwrap_or(u64::MAX),

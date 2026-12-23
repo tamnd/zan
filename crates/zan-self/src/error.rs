@@ -31,6 +31,13 @@ pub enum Error {
         /// What is wrong.
         message: String,
     },
+    /// The list of the files that a takeover of elan changed is not valid.
+    Takeover {
+        /// The file in the home of elan.
+        path: PathBuf,
+        /// What is wrong.
+        message: String,
+    },
     /// The receipt is for a zan in a different directory.
     OtherInstall {
         /// The directory in the receipt.
@@ -180,6 +187,7 @@ impl Error {
             Error::NoHome(_) => Code::Internal,
             Error::NoReceipt { .. }
             | Error::Receipt { .. }
+            | Error::Takeover { .. }
             | Error::OtherInstall { .. }
             | Error::ElanDir(_)
             | Error::UnsafePurge(_) => Code::SettingInvalid,
@@ -259,6 +267,12 @@ impl Error {
                 )),
             Error::Receipt { .. } => diagnostic
                 .hint("Install zan again with the installer from https://zan.tamnd.com"),
+            Error::Takeover { path, .. } => diagnostic
+                .cause("zan reads this file to give the files in the `bin` directory back to elan")
+                .hint(format!(
+                    "Install elan again with its installer, then remove `{}`",
+                    path.display()
+                )),
             Error::OtherInstall { receipt_dir, .. } => diagnostic
                 .cause("more than one zan is installed")
                 .hint(format!(
@@ -311,6 +325,9 @@ impl fmt::Display for Error {
                     "the install receipt `{}` is not valid: {message}",
                     path.display()
                 )
+            }
+            Error::Takeover { path, message } => {
+                write!(f, "`{}` is not valid: {message}", path.display())
             }
             Error::OtherInstall { receipt_dir, exe } => write!(
                 f,

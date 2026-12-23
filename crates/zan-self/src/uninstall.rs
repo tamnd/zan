@@ -3,7 +3,8 @@
 //! zan removes the files that the receipt names: the binary, the proxies
 //! that are links to it and the lines that the installer added to shell
 //! profiles. With `--purge` it also removes the store, the settings and
-//! `$ZAN_HOME`. It never removes a file in the home of elan.
+//! `$ZAN_HOME`. If zan took over the names of elan, zan gives them back first.
+//! It removes no other file in the home of elan.
 //!
 //! A zan that another program installed (`cargo install`, Homebrew, Scoop
 //! or a downloaded binary) has no receipt. That program owns the binary, so
@@ -28,6 +29,7 @@ use std::path::{Path, PathBuf};
 
 use crate::proxies::find_proxies;
 use crate::replace::is_zan_file;
+use crate::takeover::{Restored, own_takeovers, restore_locked};
 use crate::{
     DEFAULT_PROXIES, ELAN_PROXY, Error, LOCK, Manager, PathEdit, Receipt, load_receipt, lock,
 };
@@ -52,6 +54,8 @@ pub struct Plan {
     pub proxies: Vec<PathBuf>,
     /// The files with proxy names that are not links to zan. zan keeps them.
     pub kept: Vec<PathBuf>,
+    /// The homes of elan where zan took over the names. zan gives them back.
+    pub takeovers: Vec<PathBuf>,
     /// The directories that `--purge` removes, with their sizes in bytes.
     pub purge: Vec<(PathBuf, u64)>,
 }
@@ -68,6 +72,8 @@ impl Plan {
 pub struct Removed {
     /// The binary and the proxies that zan removed.
     pub files: Vec<PathBuf>,
+    /// The homes of elan where zan gave the names back.
+    pub restored: Vec<Restored>,
     /// The shell profiles and files that zan changed or removed.
     pub path_edits: Vec<PathBuf>,
     /// The directories that zan removed.
@@ -184,6 +190,7 @@ pub fn plan_uninstall(
 
     let plan = Plan {
         home: home.to_owned(),
+        takeovers: own_takeovers(home, &binary, &lookup),
         binary,
         proxies,
         kept,
@@ -210,6 +217,10 @@ fn check_writable(plan: &Plan) -> Result<(), Error> {
     };
     for path in &plan.proxies {
         add(path.parent());
+    }
+    for elan in &plan.takeovers {
+        add(Some(elan));
+        add(Some(&elan.join("bin")));
     }
     if let Some(receipt) = &plan.receipt {
         add(plan.binary.parent());
@@ -250,8 +261,9 @@ fn writable(_dir: &Path) -> Result<(), Error> {
 
 /// Remove what `plan` lists.
 ///
-/// zan removes the profile lines first and the binary near the end, so that
-/// a failure leaves a zan that can run `zan self uninstall` again.
+/// zan gives the names of elan back first, so that no kill leaves a machine
+/// with neither elan nor zan. Then it removes the profile lines, and the
+/// binary near the end, so that a failure leaves a zan that can run `zan self uninstall` again.
 pub fn uninstall(plan: &Plan) -> Result<Removed, Error> {
     // A zan with no receipt can have no `$ZAN_HOME`. zan does not make the
     // directory only to hold the lock.
@@ -261,6 +273,11 @@ pub fn uninstall(plan: &Plan) -> Result<Removed, Error> {
         None
     };
     let mut removed = Removed::default();
+    for elan in &plan.takeovers {
+        if let Some(restored) = restore_locked(&plan.home, elan)? {
+            removed.restored.push(restored);
+        }
+    }
     if let Some(receipt) = &plan.receipt {
         for edit in &receipt.path_edits {
             remove_edit(edit, &mut removed)?;

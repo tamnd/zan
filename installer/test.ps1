@@ -195,7 +195,7 @@ try {
             $env:Path = "$elanDir;$savedPath"
             $log = Join-Path $work "7.log"
             Invoke-Logged $log "powershell" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installer, "-Version", $Version, "-NoModifyPath")
-            if (-not (Select-String -LiteralPath $log -SimpleMatch "VS Code keeps using elan." -Quiet)) { Fail "install.ps1 does not say that VS Code uses elan" }
+            if (-not (Select-String -LiteralPath $log -SimpleMatch "VS Code keeps using elan. To use zan in VS Code, run ``zan self install --as-elan``." -Quiet)) { Fail "install.ps1 does not say that VS Code uses elan" }
             if (-not (Test-Path -LiteralPath (Join-Path $bin "lean.exe"))) { Fail "no lean.exe" }
             if (Test-Path -LiteralPath (Join-Path $bin "elan.exe")) { Fail "install.ps1 made elan.exe next to $elan" }
             $listed = ([IO.File]::ReadAllText($receipt) | ConvertFrom-Json).proxies
@@ -205,6 +205,58 @@ try {
             Test-Removed $bin
             if ([IO.File]::ReadAllText($elan) -ne "not zan") { Fail "zan changed $elan" }
             Remove-Item -LiteralPath $elanDir -Recurse -Force
+        }
+
+        Step "Install with -AsElan"
+        # The releases before 0.0.11 have no takeover, so a server on this
+        # machine gives an archive with the zan of this tree.
+        $target = "x86_64-pc-windows-msvc"
+        $treeVersion = ((& $prZan --version | Out-String).Trim() -split ' ')[1]
+        $release = Join-Path $work "mirror\v$treeVersion"
+        $folder = Join-Path $work "zan-$target"
+        New-Item -ItemType Directory -Force -Path $release, $folder | Out-Null
+        Copy-Item -LiteralPath $prZan -Destination (Join-Path $folder "zan.exe")
+        $zip = Join-Path $release "zan-$target.zip"
+        Compress-Archive -Path $folder -DestinationPath $zip
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+        [IO.File]::WriteAllText((Join-Path $release "sha256.sum"), "$hash  zan-$target.zip`n")
+        $port = 18000 + $PID % 1000
+        $server = Start-Process -PassThru -NoNewWindow python -ArgumentList @("-m", "http.server", "--bind", "127.0.0.1", "--directory", (Join-Path $work "mirror"), "$port") -RedirectStandardError (Join-Path $work "server.log")
+        try {
+            Start-Sleep -Seconds 3
+            $env:ZAN_INSTALLER_DOWNLOAD_URL = "http://127.0.0.1:$port"
+            $elanBin = Join-Path $elanHome "bin"
+            New-Item -ItemType Directory -Force -Path $elanBin | Out-Null
+            foreach ($name in @("elan", "lean")) { [IO.File]::WriteAllText((Join-Path $elanBin "$name.exe"), "not zan") }
+            $env:Path = "$elanBin;$savedPath"
+            # The second run has no option. It links the names to the new zan.
+            foreach ($extra in @(@("-AsElan"), @())) {
+                $log = Join-Path $work "9.log"
+                Invoke-Logged $log "powershell" (@("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installer, "-Version", $treeVersion, "-NoModifyPath") + $extra)
+                if (Select-String -LiteralPath $log -SimpleMatch "VS Code keeps using elan" -Quiet) { Fail "install.ps1 says that VS Code uses elan" }
+                $hash = (Get-FileHash -LiteralPath (Join-Path $bin "zan.exe")).Hash
+                foreach ($name in @("elan", "lean", "lake")) {
+                    if ((Get-FileHash -LiteralPath (Join-Path $elanBin "$name.exe")).Hash -ne $hash) { Fail "$name.exe of elan is not zan" }
+                }
+                $got = (& (Join-Path $elanBin "elan.exe") --version | Out-String).Trim()
+                if (-not $got.StartsWith("elan ")) { Fail "elan.exe does not run as elan: $got" }
+            }
+            Invoke-Logged (Join-Path $work "10.log") (Join-Path $bin "zan.exe") @("self", "uninstall")
+            Test-Removed $bin
+            foreach ($name in @("elan", "lean")) {
+                if ([IO.File]::ReadAllText((Join-Path $elanBin "$name.exe")) -ne "not zan") { Fail "$name.exe is not the file of elan" }
+            }
+            # zan.exe runs until the end of the uninstall, so a cmd process
+            # deletes its other names a moment later.
+            for ($i = 0; $i -lt 20; $i++) {
+                $left = @(Get-ChildItem -LiteralPath $elanHome -Force -Recurse -File)
+                if ($left.Count -eq 2) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            if ($left.Count -ne 2) { Fail "files of zan are left: $($left.Name -join ', ')" }
+        } finally {
+            Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "env:ZAN_INSTALLER_DOWNLOAD_URL" -ErrorAction SilentlyContinue
         }
     } finally {
         $env:Path = $savedPath

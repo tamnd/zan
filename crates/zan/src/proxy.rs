@@ -458,7 +458,8 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
                 "`LEAN_RECURSION_COUNT` is {count}, so the proxies called each other too many times"
             )));
         }
-        target = search_path(&exe, proxies.as_deref()).ok_or_else(no_program)?;
+        target = search_path(&exe, proxies.as_deref(), cx.dirs.elan_home.as_deref())
+            .ok_or_else(no_program)?;
     }
 
     let mut command = new_command(&target);
@@ -659,13 +660,20 @@ fn proxy_dir(argv0: &OsStr, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// The first `exe` on `PATH` that is not in the directory of the proxies.
-fn search_path(exe: &str, proxies: Option<&Path>) -> Option<PathBuf> {
-    let proxies = proxies.and_then(|dir| std::fs::canonicalize(dir).ok());
+/// After `zan self install --as-elan` the home of elan has proxies of zan
+/// too, so zan does not start a zan there.
+fn search_path(exe: &str, proxies: Option<&Path>, elan: Option<&Path>) -> Option<PathBuf> {
+    let real = |dir: &Path| std::fs::canonicalize(dir).ok();
+    let proxies = proxies.and_then(real);
+    let elan = elan.and_then(|home| real(&home.join("bin")));
+    let taken = |path: &Path| {
+        elan.is_some() && path.parent().and_then(real) == elan && zan_self::is_zan_binary(path)
+    };
     std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .filter(|dir| proxies.is_none() || std::fs::canonicalize(dir).ok() != proxies)
+        .filter(|dir| proxies.is_none() || real(dir) != proxies)
         .map(|dir| dir.join(exe))
-        .find(|path| path.is_file())
+        .find(|path| path.is_file() && !taken(path))
 }
 
 /// `PATH` with `first` before the other directories.

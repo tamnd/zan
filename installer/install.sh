@@ -37,6 +37,8 @@ Options:
   --install-dir <DIR>   Install in DIR. The default is ~/.local/bin
   --no-modify-path      Do not change the shell profiles
   --no-proxies          Do not make the lean, lake and other proxies
+  --as-elan             Also put zan at the names of elan, so that VS Code
+                        uses zan. `zan elan restore` undoes it
   -y, --yes             Do not ask. Put zan before elan on PATH
   -q, --quiet           Show only warnings and errors
   -h, --help            Show this help
@@ -377,6 +379,7 @@ main() {
     modify_path=1
     proxies=1
     assume_yes=0
+    as_elan=0
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -406,6 +409,10 @@ main() {
                 proxies=0
                 shift
                 ;;
+            --as-elan)
+                as_elan=1
+                shift
+                ;;
             -y | --yes)
                 assume_yes=1
                 shift
@@ -433,6 +440,11 @@ main() {
         unmanaged=1
         modify_path=0
         install_dir="$ZAN_UNMANAGED_INSTALL"
+    fi
+
+    if [ "$as_elan" = 1 ]; then
+        [ "$proxies" = 1 ] || die "--as-elan does not work with --no-proxies"
+        [ "$unmanaged" = 0 ] || die "--as-elan does not work with ZAN_UNMANAGED_INSTALL"
     fi
 
     [ -n "${HOME:-}" ] || die "HOME is not set"
@@ -548,15 +560,21 @@ main() {
         exit 0
     fi
 
+    # zan already took the names of elan. The end of this script links them to
+    # the new zan.
+    if [ "$proxies" = 1 ] && [ -f "$elan_home/zan-takeover.json" ]; then
+        as_elan=1
+    fi
+
     # Tell the user about elan, and ask if zan goes before it on PATH.
     elan_first=0
-    if [ -n "$elan" ]; then
+    if [ -n "$elan" ] && [ "$as_elan" = 0 ]; then
         say ""
         say "elan is installed in $(show "$elan"). zan does not change or remove it."
-        say "VS Code keeps using elan."
+        say "VS Code keeps using elan. To use zan in VS Code, run \`zan self install --as-elan\`."
     fi
-    case "$elan=:$PATH:" in
-        "$elan_home="*:"$elan_home/bin":*)
+    case "$as_elan$elan=:$PATH:" in
+        "0$elan_home="*:"$elan_home/bin":*)
             say "zan and elan both provide lean and lake, and the shell runs the first one on PATH."
             say "zan reads the toolchains of elan, so the two can live side by side."
             if [ "$modify_path" = 1 ]; then
@@ -722,6 +740,15 @@ END
         say "  export PATH=\"$install_dir:\$PATH\""
     elif [ "$on_path" = 0 ]; then
         say "$(show "$install_dir") is not on PATH. Add it to use zan."
+    fi
+
+    if [ "$as_elan" = 1 ]; then
+        set -- self install --as-elan
+        if [ "$quiet" = 1 ]; then
+            set -- --quiet "$@"
+        fi
+        PATH="$install_dir:$PATH" "$install_dir/zan" "$@" ||
+            die "zan is installed, but it did not take the names of elan. Run \`zan self install --as-elan\` again"
     fi
 }
 

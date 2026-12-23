@@ -11,6 +11,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `ZAN_BUILD_GATE=1` is a preview that adds the same check to `lake build` through the proxy, for the flags that the check knows; for other flags, targets and states of the project, Lake runs as before.
 - Through the name `elan`, zan now runs the other commands that the Lean extension of VS Code uses. `elan toolchain install` and `elan toolchain uninstall` take one or more toolchains and use the store of zan, and `elan self update` runs `zan self update`. A toolchain that is already installed is no error. zan does not remove a toolchain of elan, and the error gives the command that does. `elan self uninstall` stops with an error that names `zan self uninstall`.
 - On a machine with no elan, the installers and `zan self install` also make `elan`, next to `zan`. VS Code and other programs that run `elan` then use zan. If you have zan 0.0.10 or older, run `zan self install` once after the update. If elan is installed, zan does not change it and makes no `elan`, and says that VS Code keeps using elan.
+- `zan self install --as-elan` lets VS Code use zan on a machine with elan. zan puts itself at the names in `~/.elan/bin` and keeps the files of elan. `install.sh --as-elan` and `install.ps1 -AsElan` do the same. `zan elan restore` and `zan self uninstall` give each file back.
 
 ### Changed
 
