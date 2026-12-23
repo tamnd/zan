@@ -1,0 +1,34 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"rs": "c5af6b4bbd9a0cd6.ir.sig",
+  "r": "434f9afe2c284ee5.ir",
+  "o":
+  ["409448ea4c3a9746.olean",
+   "961353b48aae5a28.olean.server",
+   "fded8afe1a08d143.olean.private"],
+  "m": true,
+  "i": "7a3de2ada56a50ed.ilean",
+  "c": "63f9c4d9f1fc8b36.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/_temp/tf/src/v4.33.0/dep/.lake/build/lib/lean /home/runner/work/_temp/tf/tc/lean-4.33.0-linux/bin/lean /home/runner/work/_temp/tf/src/v4.33.0/dep/Dep.lean -o /home/runner/work/_temp/tf/src/v4.33.0/dep/.lake/build/lib/lean/Dep.olean -i /home/runner/work/_temp/tf/src/v4.33.0/dep/.lake/build/lib/lean/Dep.ilean -c /home/runner/work/_temp/tf/src/v4.33.0/dep/.lake/build/ir/Dep.c --setup /home/runner/work/_temp/tf/src/v4.33.0/dep/.lake/build/ir/Dep.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["dep/Dep:extraDep", [["@dep:extraDep", "00000000000006bb"]]],
+    ["imports", "00000000000006bb"]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.33.0, commit d8b18978322de05a8f3dba51ef03cf5461676c17",
+   "3eca9d16ab6c877d"],
+  ["/home/runner/work/_temp/tf/src/v4.33.0/dep/Dep.lean", "301f1681bd0f3eaf"],
+  ["options", "00000000000006bb"],
+  ["isModule: true", "760fcc16989f4b9b"],
+  ["Module.name: Dep", "b5a238a443dfa755"],
+  ["Package.id?: (some dep)", "b58c4645587f6a5d"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "22166648aa726f2b"}

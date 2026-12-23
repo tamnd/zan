@@ -1,0 +1,33 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["72946c891eb4f673.olean"],
+  "m": false,
+  "i": "d04a0490b14d1878.ilean",
+  "c": "a303b523aa830266.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/_temp/tf/src/v4.33.0/lfile/.lake/build/lib/lean /home/runner/work/_temp/tf/tc/lean-4.33.0-linux/bin/lean -DmaxHeartbeats=300000 /home/runner/work/_temp/tf/src/v4.33.0/lfile/Lg.lean -o /home/runner/work/_temp/tf/src/v4.33.0/lfile/.lake/build/lib/lean/Lg.olean -i /home/runner/work/_temp/tf/src/v4.33.0/lfile/.lake/build/lib/lean/Lg.ilean -c /home/runner/work/_temp/tf/src/v4.33.0/lfile/.lake/build/ir/Lg.c --setup /home/runner/work/_temp/tf/src/v4.33.0/lfile/.lake/build/ir/Lg.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["lfile/Lg:extraDep", [["@lfile:extraDep", "6d5119da7cbda3b7"]]],
+    ["imports",
+     [["Lf transitive imports (legacy)", "00000000000006bb"],
+      ["Lf:importAllArts", "c61857efa47ee3ce"]]]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.33.0, commit d8b18978322de05a8f3dba51ef03cf5461676c17",
+   "3eca9d16ab6c877d"],
+  ["/home/runner/work/_temp/tf/src/v4.33.0/lfile/Lg.lean", "933a5926088d5843"],
+  ["options",
+   [["-Dpp.all=true", "07f1af2daa1d398a"],
+    ["-DautoImplicit=false", "4a85acb881fd49d0"]]],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: Lg", "c3d826d69798440f"],
+  ["Package.id?: (some lfile)", "d8214b0d13d00b24"],
+  ["Module.leanArgs: #[-DmaxHeartbeats=300000]", "4ff1642192763134"]],
+ "depHash": "095493683d853c25"}

@@ -28,10 +28,16 @@ name: trace_diff
 # with no npm, and checks that Lake replays the job of widgetJsAll and that
 # zan computes the same traces.
 #
-# The `tag` job checks each tested tag of zan-trace that a Mathlib release
-# uses, other than v4.36.0 of the `cache` job: after `zan cache get`, the
-# traces of all of Mathlib, `zan plan`, `zan why-rebuild` and the build gate
-# of `zan build`.
+# The `tag` job checks one tested tag of zan-trace for each group of tags
+# with the same Lake source, other than v4.36.0 of the `cache` job: after
+# `zan cache get`, the traces of all of Mathlib, `zan plan`,
+# `zan why-rebuild` and the build gate of `zan build`.
+#
+# The `releases` job lists the Lean releases from v4.32.0: each stable and
+# patch release, and the newest rc if it is newer than the newest release.
+# It fails if zan-trace did not test one of them (on a pull request it only
+# warns), and for each such tag it prints the files of src/lake/Lake that
+# changed from the nearest tested tag.
 #
 # Each week, the `newest` job plans all of Mathlib at its newest tag, after
 # `zan cache get`. It fails if the plan is not exact, for example for a
@@ -693,10 +699,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # zan computes the job of widgetJsAll for v4.36.0, v4.37.0, v4.37.1
-        # and v4.38.0-rc2. zan-trace has no epoch for v4.35.0, so there the
-        # job checks only that Lake replays widgetJsAll.
-        lean: [v4.35.0, v4.36.0, v4.37.0, v4.37.1, v4.38.0-rc2]
+        # Each tested tag of zan-trace, from v4.32.0 to v4.38.0-rc2.
+        lean:
+          - v4.32.0
+          - v4.32.1
+          - v4.32.2
+          - v4.33.0
+          - v4.33.1
+          - v4.34.0
+          - v4.34.1
+          - v4.35.0
+          - v4.36.0
+          - v4.37.0
+          - v4.37.1
+          - v4.38.0-rc2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -747,7 +763,6 @@ jobs:
           sha256sum -c "$RUNNER_TEMP/lake-trace.sum" \
             || { echo "::error::Lake wrote widget/js/lake.trace"; exit 1; }
       - name: Compare the traces
-        if: matrix.lean != 'v4.35.0'
         run: |
           out="$RUNNER_TEMP/trace-diff.json"
           zan-dev trace-diff "$PW" --toolchain "$TOOLCHAIN" --json > "$out" \
@@ -775,7 +790,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tag: [v4.37.1]
+        # One tag of each group with the same Lake source. The patch
+        # releases v4.33.1, v4.34.1 and v4.37.1 do not change src/lake.
+        # Not v4.32.2: `zan cache get` finds none of the build files of
+        # Mathlib v4.32.2 on the cache server, so Lake would build all of
+        # Mathlib. The v4.32 group is tested with its fixtures and the
+        # widget job, but not with the whole of Mathlib.
+        tag: [v4.33.1, v4.34.1, v4.35.0, v4.37.1, v4.38.0-rc2]
     env:
       TAG: ${{ matrix.tag }}
     steps:
@@ -806,7 +827,12 @@ jobs:
           printf 'import Mathlib.Order.Basic\n\ndef hello := "world"\n' > tagproj/Tagproj/Basic.lean
           cd tagproj
           grep -qx "leanprover/lean4:$TAG" lean-toolchain || { echo "::error::the toolchain is not $TAG: $(cat lean-toolchain)"; exit 1; }
-          zan cache get
+          zan cache get 2>&1 | tee "$RUNNER_TEMP/cache-get.log"
+          # With files missing, Lake would build Mathlib for hours.
+          if grep -q 'the cache server does not have' "$RUNNER_TEMP/cache-get.log"; then
+            echo "::error::$TAG: the cache server does not have all build files of Mathlib $TAG"
+            exit 1
+          fi
           root=$(zan toolchain which lean)
           echo "TOOLCHAIN=${root%/bin/lean}" >> "$GITHUB_ENV"
       - name: Check the traces, the plan, why-rebuild and the gate
@@ -841,8 +867,11 @@ jobs:
           # All of Mathlib is up to date, and the plan agrees with Lake.
           result plan-mathlib plan Mathlib
           jq -c '{counts, why_not_exact}' "$out/plan-mathlib.json"
-          jq -e '.exact and (.builds | length) == 0 and .counts.up_to_date > 5000' "$out/plan-mathlib.json" > /dev/null \
-            || fail "plan: the plan of Mathlib is not exact with all modules up to date"
+          if ! jq -e '.exact and (.builds | length) == 0 and .counts.up_to_date > 5000' "$out/plan-mathlib.json" > /dev/null; then
+            # Lake would build Mathlib for hours, so stop here.
+            fail "plan: the plan of Mathlib is not exact with all modules up to date"
+            exit 1
+          fi
           if ! lake build -v Mathlib > "$out/plan-mathlib.log" 2>&1; then
             tail -40 "$out/plan-mathlib.log"
             fail "lake build Mathlib failed"
@@ -928,3 +957,58 @@ jobs:
             echo "::error::the plan of Mathlib $tag is not exact: $(jq -r .why_not_exact plan.json). If the lines above say that zan does not know the ProofWidgets lakefile, test it and add its digest to crates/zan-trace/src/known.rs."
             exit 1
           fi
+
+  releases:
+    name: Lean releases that zan-trace tested
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the Lean releases with the tested tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -o pipefail
+          # A missing tag fails the weekly run and a run by hand. On a pull
+          # request it is only a warning, so that a new Lean release does
+          # not stop other work. A failure to read the tags always fails.
+          level=error
+          [ "$EVENT" != pull_request ] || level=warning
+          # vsort: sort tags by version, an rc before its release.
+          vsort() { sed 's/-rc/~rc/' | sort -V | sed 's/~rc/-rc/'; }
+          tested=$(sed -n 's/^ *("\(v4\.[^"]*\)", Epoch::.*/\1/p' crates/zan-trace/src/epoch.rs | vsort)
+          [ -n "$tested" ] || { echo "::error::found no tags in crates/zan-trace/src/epoch.rs"; exit 1; }
+          echo "tested: $(tr '\n' ' ' <<< "$tested")"
+          tags=$(git ls-remote --tags --refs https://github.com/leanprover/lean4 \
+            | sed -n 's|.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\(-rc[0-9]*\)\{0,1\}\)$|\1|p' \
+            | awk -F'[.-]' '{ m = substr($1, 2) + 0 } m > 4 || (m == 4 && $2 >= 32)' | vsort)
+          [ -n "$tags" ] || { echo "::error::found no Lean tags"; exit 1; }
+          want=$(grep -v -- -rc <<< "$tags" || true)
+          newest=$(tail -1 <<< "$tags")
+          case $newest in *-rc*) want=$(printf '%s\n%s\n' "$want" "$newest" | sed '/^$/d');; esac
+          echo "releases: $(tr '\n' ' ' <<< "$want")"
+          # lake_files TAG: the path and blob of each file under src/lake/Lake.
+          lake_files() {
+            gh api "repos/leanprover/lean4/git/trees/$1:src/lake?recursive=1" \
+              --jq '.tree[] | select(.type == "blob" and (.path | startswith("Lake/"))) | "\(.path) \(.sha)"' | sort
+          }
+          missing=0
+          broken=0
+          for tag in $want; do
+            grep -qxF "$tag" <<< "$tested" && continue
+            near=$(printf '%s\n%s\n' "$tested" "$tag" | vsort | grep -xF -B1 "$tag" | head -1)
+            [ "$near" != "$tag" ] || near=$(head -1 <<< "$tested")
+            echo "::$level::zan-trace did not test Lean $tag. Diff its Lake source with $near, make the fixtures of $tag (crates/zan-trace/tests/fixtures/lake/README.md), check it in the widget and tag jobs, and add it to TESTED in crates/zan-trace/src/epoch.rs."
+            missing=1
+            old=$(lake_files "$near") && new=$(lake_files "$tag") && [ -n "$old" ] && [ -n "$new" ] \
+              || { echo "::error::could not read src/lake of $near and $tag"; broken=1; continue; }
+            echo "The files of src/lake/Lake that changed from $near to $tag:"
+            changed=$(diff <(echo "$old") <(echo "$new") | sed -n 's/^[<>] \([^ ]*\) .*/\1/p' | sort -u || true)
+            while read -r f; do echo "  $f"; done <<< "${changed:-(none)}"
+          done
+          [ "$missing" = 1 ] || echo "zan-trace tested each Lean release from v4.32.0."
+          [ "$broken" = 0 ] || exit 1
+          [ "$missing" = 0 ] || [ "$level" = warning ] || exit 1

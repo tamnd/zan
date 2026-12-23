@@ -8,7 +8,7 @@
 //!
 //! The writer (`Json.pretty` with a line width of 80) has the same source
 //! in Lake from v4.32.0 to v4.38.0-rc2. The bytes are checked against
-//! files that Lake v4.32.0, v4.36.0, v4.37.0 and v4.38.0-rc2 wrote, in
+//! files that each Lake tag of [`Epoch::tested_tags`] wrote, in
 //! `tests/lake_files.rs`.
 //!
 //! # File rules
@@ -51,8 +51,9 @@
 //! the disk. A recorded trace must not decide that a module is up to date,
 //! and the importers of the module are recorded too.
 //!
-//! The module trace was compared with `lake build` of v4.32.0, v4.36.0,
-//! v4.37.0 and v4.38.0-rc2, in `tests/module_traces.rs`.
+//! The module trace was compared with `lake build` of each tag of
+//! [`Epoch::tested_tags`], from v4.32.0 to v4.38.0-rc2, in
+//! `tests/module_traces.rs`.
 //!
 //! # Workspace traces
 //!

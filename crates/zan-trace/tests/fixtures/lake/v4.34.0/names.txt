@@ -1,0 +1,91 @@
+hash 15951281942633481588 autoImplicit
+hash 12024965962538157967 relaxedAutoImplicit
+hash 14917885594644788632 pp.unicode.fun
+hash 2303122768139892240 pp.proofs
+hash 4659511660905808491 pp.proofs.withType
+hash 3547819679331704881 pp.mvars
+hash 8807860425742352464 pp.fieldNotation.generalized
+hash 2572497286751565260 pp.deepTerms.threshold
+hash 1201917659840645440 pp.oneline.omission
+hash 17899053528516150420 linter.unusedVariables
+hash 552166123391283613 linter.missingDocs
+hash 5309643693680616018 maxSynthPendingDepth
+hash 10719797297487863487 synthInstance.maxHeartbeats
+hash 15505068183972504064 trace.Meta.synthInstance
+hash 8466618470086508528 diagnostics.threshold
+hash 14882069742223936163 maxHeartbeats
+hash 12806419848908435157 maxRecDepth
+hash 13376943202508946845 pp.all
+hash 7839396180116328695 a
+hash 10300200614825825839 b
+hash 14634427553699225707 a.b
+hash 1581524373330098299 b.a
+hash 538199873557218685 x.y.z.w.v.u.t.s.r.q.p
+hash 2190643456345178905 averyveryverylongoptionnamepartthatgoesonandon.withanother.longpart.and.more.parts
+hash 5370819725450897036 abcdefgh
+hash 2550314764109437633 abcdefghi
+hash 15924021517499219257 abcdefghijklmnop
+hash 3060307493069190214 abcdefghijklmnopq
+hash 10236596406181645883 Été.α₁
+hash 15863648986079074944 «my-mod»
+hash 15433831667680221489 «a.b»
+hash 2433114807351286261 «»
+hash 2690785509599286214 0
+hash 17909327291900945388 7
+hash 1053470090344463766 a.1
+hash 1497937418697971938 a.2
+hash 5988008602420142271 a.1.0
+hash 10276209108487956267 a.18446744073709551615
+hash 14990375244102014669 a.18446744073709551616
+hash 14990375244102014669 a.100000000000000000000000
+hash 17321664282101568685 x.3.y
+hash 12608170534815026917 x.y.3
+hash 1541422381537564708 x.y.30
+hash 9948184047337880043 z.1.2.3
+order -Dx.y.z.w.v.u.t.s.r.q.p=true
+order -Dlinter.missingDocs=true
+order -Da.1=true
+order -Dpp.oneline.omission=true
+order -Da.2=true
+order -Dx.y.30=true
+order -Db.a=true
+order -Daveryveryverylongoptionnamepartthatgoesonandon.withanother.longpart.and.more.parts=true
+order -Dpp.proofs=true
+order -D«»=true
+order -Dabcdefghi=true
+order -Dpp.deepTerms.threshold=true
+order -D0=true
+order -Dabcdefghijklmnopq=true
+order -Dpp.mvars=true
+order -Dpp.proofs.withType=true
+order -DmaxSynthPendingDepth=true
+order -Dabcdefgh=true
+order -Da.1.0=true
+order -Da=true
+order -Ddiagnostics.threshold=true
+order -Dpp.fieldNotation.generalized=true
+order -Dz.1.2.3=true
+order -DÉté.α₁=true
+order -Da.18446744073709551615=true
+order -Db=true
+order -DsynthInstance.maxHeartbeats=true
+order -DrelaxedAutoImplicit=true
+order -Dx.y.3=true
+order -DmaxRecDepth=true
+order -Dpp.all=true
+order -Da.b=true
+order -DmaxHeartbeats=true
+order -Dpp.unicode.fun=true
+order -Da.18446744073709551616=true
+order -Da.100000000000000000000000=true
+order -D«a.b»=true
+order -Dtrace.Meta.synthInstance=true
+order -D«my-mod»=true
+order -Dabcdefghijklmnop=true
+order -DautoImplicit=true
+order -Dx.3.y=true
+order -Dlinter.unusedVariables=true
+order -D7=true
+value -Dt=false
+value -Ds="second"
+value -Dn=12345678901234567890123

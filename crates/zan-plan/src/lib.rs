@@ -35,8 +35,8 @@
 //!
 //! # The rules
 //!
-//! The rules are those of the Lake source in `src/lake/Lake` of the tags
-//! v4.32.0, v4.36.0, v4.37.0 and v4.38.0-rc2. The `fetch` module of
+//! The rules are those of the Lake source in `src/lake/Lake` of each tag
+//! from v4.32.0 to v4.38.0-rc2 that zan-trace tested. The `fetch` module of
 //! `zan-trace` has the rules for one module, with the functions:
 //!
 //! 1. `Build/Common.lean` (`readTraceFile`): a missing trace builds; a

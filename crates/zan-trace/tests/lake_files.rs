@@ -11,8 +11,9 @@
 //!   the end that Lake did not write. Lake reads it all the same.
 //! - `taocp` (in `zan-hash`): a module that imports `Mathlib.Init`.
 //!
-//! The fixtures in `lake/<tag>` come from builds with Lake v4.32.0, v4.36.0,
-//! v4.37.0, v4.37.1 and v4.38.0-rc2. `tests/module_traces.rs` tells what they hold.
+//! The fixtures in `lake/<tag>` come from builds with each Lake tag from
+//! v4.32.0 to v4.38.0-rc2 that zan-trace tested. `tests/module_traces.rs`
+//! tells what they hold.
 
 use std::path::{Path, PathBuf};
 

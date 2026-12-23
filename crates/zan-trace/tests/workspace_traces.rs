@@ -15,7 +15,20 @@ use zan_trace::{
     Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
 };
 
-const TAGS: [&str; 5] = ["v4.32.0", "v4.36.0", "v4.37.0", "v4.37.1", "v4.38.0-rc2"];
+const TAGS: [&str; 12] = [
+    "v4.32.0",
+    "v4.32.1",
+    "v4.32.2",
+    "v4.33.0",
+    "v4.33.1",
+    "v4.34.0",
+    "v4.34.1",
+    "v4.35.0",
+    "v4.36.0",
+    "v4.37.0",
+    "v4.37.1",
+    "v4.38.0-rc2",
+];
 
 fn fixture(tag: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
