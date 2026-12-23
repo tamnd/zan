@@ -16,7 +16,7 @@
 
 use std::collections::BTreeSet;
 
-use zan_cli::args::GlobalArgs;
+use zan_cli::args::{GlobalArgs, ResolverArg};
 use zan_errors::{Code, Diagnostic};
 use zan_imports::Name;
 use zan_manifest::Manifest;
@@ -136,6 +136,8 @@ fn resolve(
         dry_run: false,
         hooks: HookMode::Skip,
         style: Style::Lock,
+        // The manifest does not say which resolver wrote it.
+        resolver: ResolverArg::Lake,
     };
     let mut written = Vec::new();
     let mut write_last = |last: &Last<'_>, git: &mut LazyGit<'_>| {

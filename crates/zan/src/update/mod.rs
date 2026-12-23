@@ -23,6 +23,9 @@
 //! so the answer is the answer of `lake update`. zan asks each remote for
 //! its refs once, and fetches no commit that the store has.
 //!
+//! With `--resolver pubgrub`, the [`solve`] module makes the choices in
+//! place of the rules of Lake.
+//!
 //! `--lake-compat` turns these differences off. Then the messages are
 //! the messages of Lake, and `lean-toolchain` has no newline.
 //!
@@ -79,6 +82,7 @@ pub(crate) mod hooks;
 pub(crate) mod journal;
 mod plain;
 mod prefetch;
+mod solve;
 mod source;
 mod steps;
 
@@ -88,7 +92,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use zan_cli::args::{GlobalArgs, UpdateArgs};
+use zan_cli::args::{GlobalArgs, ResolverArg, UpdateArgs};
 use zan_errors::{Code, Diagnostic};
 use zan_fs::{LockError, LockFile, LockOptions};
 use zan_git::Rev;
@@ -196,6 +200,12 @@ pub(crate) enum Error {
         /// The toolchain.
         toolchain: String,
     },
+    /// `--resolver pubgrub` with a toolchain whose `lake update` zan does
+    /// not know.
+    NoRules {
+        /// The toolchain.
+        toolchain: String,
+    },
     /// The plan of an earlier `zan update` is not valid, or a file of the
     /// plan changed after the earlier run stopped.
     Plan {
@@ -224,7 +234,9 @@ impl Error {
     /// The zan code of the error.
     pub(crate) fn code(&self) -> Code {
         match self {
-            Error::UrlMap { .. } | Error::DryRunDelegated { .. } => Code::SettingInvalid,
+            Error::UrlMap { .. } | Error::DryRunDelegated { .. } | Error::NoRules { .. } => {
+                Code::SettingInvalid
+            }
             Error::Locked => Code::ManifestOutOfDate,
             Error::UnknownPackage { .. } => Code::UnknownPackage,
             Error::Io { source, .. } => match source.kind() {
@@ -267,6 +279,8 @@ impl Error {
             }
             Error::DryRunDelegated { .. } => Diagnostic::new(self.code(), self.to_string())
                 .hint("Run `zan update` with no `--dry-run`"),
+            Error::NoRules { .. } => Diagnostic::new(self.code(), self.to_string())
+                .hint("Run `zan update` with no `--resolver pubgrub`"),
             Error::Plan { path, .. } => {
                 Diagnostic::new(self.code(), self.to_string()).hint(format!(
                     "Check `lake-manifest.json` and `lean-toolchain`, then remove {}",
@@ -333,6 +347,10 @@ impl fmt::Display for Error {
             Error::DryRunDelegated { toolchain } => write!(
                 f,
                 "zan cannot show the changes of `lake update` for {toolchain}: only the real `lake update` can update it"
+            ),
+            Error::NoRules { toolchain } => write!(
+                f,
+                "`--resolver pubgrub` cannot update {toolchain}: zan does not know the `lake update` of this toolchain"
             ),
             Error::Plan { path, reason } => {
                 write!(f, "the plan {} is not valid: {reason}", path.display())
@@ -418,6 +436,9 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
         return crate::deps::promote(args, global, out);
     }
     let job = Job::of(args);
+    if job.solves() {
+        out.warn("`--resolver pubgrub` is a preview and can change");
+    }
     with_session(global, |session| update_in(session, &job, args, out))
 }
 
@@ -445,6 +466,7 @@ pub(crate) fn update_in(
     };
     match session.rounds(job, None, &mut last, out)? {
         Rounds::Done => Ok(hooks),
+        Rounds::Unknown { toolchain } if job.solves() => Err(Error::NoRules { toolchain }.into()),
         Rounds::Unknown { toolchain } => {
             if job.plain() {
                 session.check_names_for_lake(job, &toolchain)?;
@@ -500,6 +522,7 @@ pub(crate) fn new_project(
         dry_run: false,
         hooks: HookMode::CacheNext,
         style: Style::Lake,
+        resolver: ResolverArg::Lake,
     };
     let mut cx = Context::new(global)?;
     cx.cwd = dir.to_path_buf();
@@ -718,6 +741,8 @@ pub(crate) struct Job {
     pub(crate) hooks: HookMode,
     /// Plain `zan update`, or the messages and files of Lake only.
     pub(crate) style: Style,
+    /// How zan chooses the revisions.
+    pub(crate) resolver: ResolverArg,
 }
 
 /// How `zan update` talks and writes `lean-toolchain`.
@@ -755,6 +780,11 @@ impl Job {
         self.style == Style::Plain
     }
 
+    /// Whether the `PubGrub` solver chooses the revisions.
+    pub(crate) fn solves(&self) -> bool {
+        self.resolver == ResolverArg::Pubgrub
+    }
+
     /// The job of `zan update` with these arguments.
     pub(crate) fn of(args: &UpdateArgs) -> Job {
         Job {
@@ -771,6 +801,7 @@ impl Job {
             } else {
                 Style::Plain
             },
+            resolver: args.resolver,
         }
     }
 }
@@ -793,6 +824,9 @@ pub(crate) struct Last<'a> {
     /// The number of `post_update` hooks of each package with hooks, or
     /// `None` if zan could not count them.
     pub(crate) hooks: &'a BTreeMap<String, Option<u64>>,
+    /// Whether `lake update` gives the same manifest. zan finds this out
+    /// only if there are hooks to run.
+    pub(crate) like_lake: bool,
 }
 
 impl<'a> Last<'a> {
@@ -988,17 +1022,14 @@ impl<'a> Session<'a> {
             match round.outcome {
                 Outcome::Done(resolution) => {
                     if job.plain() {
-                        for warning in plain::pin_conflicts(&round.conflicts, &resolution) {
+                        let warnings =
+                            plain::pin_conflicts(&round.conflicts, &resolution, job.solves());
+                        for warning in warnings {
                             out.warn_diagnostic(&warning);
                         }
                     }
-                    let text = toolchain_file.as_deref().map(|name| {
-                        if job.plain() {
-                            plain::toolchain_text(name, disk.start.toolchain.bytes.as_deref())
-                        } else {
-                            name.to_owned()
-                        }
-                    });
+                    let text = toolchain_file.as_deref();
+                    let text = text.map(|name| toolchain_text(job, name, disk.start));
                     let last = Last {
                         disk: &disk,
                         resolution: &resolution,
@@ -1007,6 +1038,7 @@ impl<'a> Session<'a> {
                         active: &active,
                         cx: self.cx,
                         hooks: &round.hooks,
+                        like_lake: round.like_lake,
                     };
                     finish(&last, &mut self.git)?;
                     if !job.dry_run {
@@ -1023,7 +1055,9 @@ impl<'a> Session<'a> {
                         }
                         .into());
                     }
-                    if job.dry_run {
+                    // The solver changes nothing before the last round, so a
+                    // dry run can go on.
+                    if job.dry_run && !job.solves() {
                         if !job.plain() {
                             show_plan(&steps::changing(&ws, &mut self.git, &steps)?, out);
                         }
@@ -1156,7 +1190,7 @@ impl<'a> Session<'a> {
             source.prefetch_packages(prefetch);
         }
         source.prefetch_refs(&refs_wanted(&input));
-        let result = zan_resolver::resolve(&input, wanted.epoch, &mut source, &mut events);
+        let result = choose(wanted, &input, &mut source, &mut events, out);
         // zan shows the conflicts of pins of the last round only: each
         // round can meet them again.
         let (mut conflicts, events): (Vec<_>, Vec<_>) = events
@@ -1172,19 +1206,30 @@ impl<'a> Session<'a> {
                 )
             });
         }
-        let mut hooks = source.hooks;
+        let mut hooks = std::mem::take(&mut source.hooks);
         if root_hooks != Some(0) {
             hooks.insert(input.root.name.to_string_unescaped(), root_hooks);
         }
+        let like_lake = match &result {
+            Ok(Outcome::Done(ours))
+                if wanted.job.solves()
+                    && wanted.job.hooks != HookMode::Skip
+                    && hooks::any(&hooks, ours) =>
+            {
+                solve::like_lake(&input, wanted.epoch, &mut source, ours)
+            }
+            _ => true,
+        };
         for event in &events {
             show_event(event, wanted.job.plain(), out);
         }
         Ok(Round {
-            outcome: result.map_err(|e| e.to_diagnostic())?,
+            outcome: result?,
             input,
             user_urls,
             hooks,
             conflicts,
+            like_lake,
         })
     }
 }
@@ -1239,6 +1284,31 @@ struct Round {
     /// The conflicts of pins that the resolver met. In a plain run with
     /// no `-v`, only the ones that need the user.
     conflicts: Vec<zan_resolver::Event>,
+    /// Whether `lake update` gives the same manifest.
+    like_lake: bool,
+}
+
+/// Choose the revisions of the dependencies with the resolver of the job.
+fn choose(
+    wanted: &Wanted<'_>,
+    input: &Input,
+    source: &mut dyn zan_resolver::Source,
+    events: &mut Vec<zan_resolver::Event>,
+    out: &Output,
+) -> Result<Outcome, Diagnostic> {
+    if wanted.job.solves() {
+        return solve::choose(input, wanted.epoch, source, events, out);
+    }
+    zan_resolver::resolve(input, wanted.epoch, source, events).map_err(|e| e.to_diagnostic())
+}
+
+/// The text of `lean-toolchain` for the toolchain `name`.
+fn toolchain_text(job: &Job, name: &str, start: &Start) -> String {
+    if job.plain() {
+        plain::toolchain_text(name, start.toolchain.bytes.as_deref())
+    } else {
+        name.to_owned()
+    }
 }
 
 /// What zan read at the start of the run, before it changed anything.
@@ -1724,7 +1794,12 @@ fn show_event(event: &zan_resolver::Event, plain: bool, out: &Output) {
     if !event.from_lake() && !plain {
         return;
     }
-    let level = match event.level() {
+    show_message(event.level(), &event.to_string(), out);
+}
+
+/// Show a message about the choices of the resolver.
+fn show_message(level: Level, message: &str, out: &Output) {
+    let name = match level {
         Level::Info => "info",
         Level::Warning => "warning",
         Level::Note => "note",
@@ -1732,14 +1807,14 @@ fn show_event(event: &zan_resolver::Event, plain: bool, out: &Output) {
     if out.mode() == zan_output::Mode::Json {
         out.event(
             &OutEvent::new("update.message", out.elapsed_ms())
-                .field("level", level)
-                .field("message", event.to_string()),
+                .field("level", name)
+                .field("message", message),
         );
         return;
     }
-    match event.level() {
-        Level::Warning => out.warn(&event.to_string()),
-        _ => out.summary(&format!("{level}: {event}")),
+    match level {
+        Level::Warning => out.warn(message),
+        _ => out.summary(&format!("{name}: {message}")),
     }
 }
 

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use zan_cli::args::{AddArgs, GlobalArgs, PackagesArgs, UpdateArgs};
+use zan_cli::args::{AddArgs, GlobalArgs, PackagesArgs, ResolverArg, UpdateArgs};
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_imports::Name;
 use zan_lakefile::{Change, LakeVersion, Lakefile, NewRequire, NewSource, Pin};
@@ -392,6 +392,7 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
             dry_run: false,
             hooks: HookMode::Run,
             style: Style::Lake,
+            resolver: ResolverArg::Lake,
         };
         resolve_and_write(session, &job, &plan, opened.start, None, global, out)
     })
@@ -457,6 +458,7 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             dry_run: false,
             hooks: HookMode::Run,
             style: Style::Lake,
+            resolver: ResolverArg::Lake,
         };
         let removing = old.as_ref().map(|old| Removing {
             old,

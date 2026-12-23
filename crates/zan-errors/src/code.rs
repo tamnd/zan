@@ -216,6 +216,8 @@ codes! {
     /// A package name or a path from a manifest, a lakefile or Reservoir
     /// leaves the directory that must hold it.
     UnsafePackagePath = ("0410", Error, "A package path leaves its directory"),
+    /// The `PubGrub` solver cannot see what a dependency needs.
+    RequirementsUnknown = ("0411", Warning, "zan did not check all the requirements of the dependencies"),
 
     /// The toolchain name is not known.
     UnknownToolchain = ("0501", Error, "The toolchain name is not known"),

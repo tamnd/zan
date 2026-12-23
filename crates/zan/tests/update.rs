@@ -1106,6 +1106,14 @@ fn a_pin_of_mathlib_gets_a_note_about_the_cache() {
             || stderr.contains("Lake does not use the pins of Mathlib for d, c,"),
         "{stderr}"
     );
+    // The solver takes the same pins, and does not say that Lake chose.
+    let stderr = ok(&home.zan(&ws, &PUBGRUB));
+    assert_eq!(count(&stderr, "warning[Z0408]"), 1, "{stderr}");
+    assert!(
+        stderr.contains("zan does not use the pins of Mathlib for") && stderr.contains(note),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Lake uses"), "{stderr}");
 
     let stderr = ok(&home.zan(&ws, &["update", "c"]));
     assert!(
@@ -1230,4 +1238,241 @@ fn an_update_records_the_project() {
     assert_eq!(recorded(&data), []);
     ok(&home.zan(&ws, &["update"]));
     assert_eq!(recorded(&data), [(ws, V38.to_owned())]);
+}
+
+/// The packages `a` and `b`, which pin `c`. `a` asks for `main`, and its
+/// manifest has the first commit. `b` asks for the second commit. The last
+/// `require` of the workspace is `a`, so Lake takes the first commit. Gives
+/// the workspace, the repository of `a` and the commits of `c`.
+fn two_needs(home: &Home) -> (PathBuf, PathBuf, String, String) {
+    let (c, c_url) = home.package("c", V38);
+    let c1 = home.git(&c, &["rev-parse", "HEAD"]);
+    let (a, a_url) = package_with(home, "a", &[("c", &c_url)]);
+    pin(home, &a);
+    let c2 = bump(home, &c, "two");
+    let (b, b_url) = package_with(home, "b", &[("c", &c_url)]);
+    require_at(&b, &c2);
+    pin(home, &b);
+    let ws = home.dir("ws");
+    fs::write(
+        ws.join("lakefile.toml"),
+        format!(
+            "name = \"app\"\n\n[[require]]\nname = \"b\"\ngit = \"{b_url}\"\nrev = \"main\"\n\
+             \n[[require]]\nname = \"a\"\ngit = \"{a_url}\"\nrev = \"main\"\n"
+        ),
+    )
+    .unwrap();
+    fs::write(ws.join("lean-toolchain"), format!("{V38}\n")).unwrap();
+    (ws, a, c1, c2)
+}
+
+/// Change the revision of the `require` of the package in `dir`.
+fn require_at(dir: &Path, rev: &str) {
+    let file = dir.join("lakefile.toml");
+    let old = fs::read_to_string(&file).unwrap();
+    fs::write(file, old.replace("\"main\"", &format!("\"{rev}\""))).unwrap();
+}
+
+/// Change the revision of the first `require` of the workspace.
+fn require_at_first(ws: &Path, rev: &str) {
+    let file = ws.join("lakefile.toml");
+    let old = fs::read_to_string(&file).unwrap();
+    fs::write(file, old.replacen("\"main\"", &format!("\"{rev}\""), 1)).unwrap();
+}
+
+/// All the files under `dir` with their bytes, but not the lock of zan.
+fn files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if !path.ends_with(".lake/zan/lock") {
+                found.insert(path.clone(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+const PUBGRUB: [&str; 3] = ["update", "--resolver", "pubgrub"];
+
+const PREVIEW: &str = "warning: `--resolver pubgrub` is a preview and can change";
+
+#[test]
+fn the_solver_writes_the_manifest_of_lake_if_it_fits() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (c, c_url) = home.package("c", V38);
+    let (a, a_url) = package_with(&home, "a", &[("c", &c_url)]);
+    pin(&home, &a);
+    bump(&home, &c, "two");
+    // The new toolchain comes from `a`.
+    let ws = home.workspace("leanprover/lean4:v4.37.0", &a_url);
+    let before = files(&ws);
+    let dry = ok(&home.zan(&ws, &[&PUBGRUB[..], &["--dry-run"]].concat()));
+    assert_eq!(files(&ws), before);
+    assert!(dry.contains("would write lake-manifest.json"), "{dry}");
+    assert!(dry.contains("would write lean-toolchain"), "{dry}");
+    assert!(dry.contains("follows the manifest of dep"), "{dry}");
+
+    let stderr = ok(&home.zan(&ws, &PUBGRUB));
+    assert_eq!(count(&stderr, PREVIEW), 1, "{stderr}");
+    assert!(!stderr.contains("Z0"), "{stderr}");
+    ok(&home.zan(&ws, &["lock", "--check"]));
+    let solved = files(&ws);
+    let head = |dir: &str| home.git(&ws.join(".lake/packages").join(dir), &["rev-parse", "HEAD"]);
+    assert_eq!(head("c"), rev_of(&ws, "c"));
+
+    fs::remove_dir_all(ws.join(".lake")).unwrap();
+    for (path, bytes) in &before {
+        fs::write(path, bytes).unwrap();
+    }
+    fs::remove_file(ws.join("lake-manifest.json")).unwrap();
+    let stderr = ok(&home.zan(&ws, &["update"]));
+    assert!(!stderr.contains("preview"), "{stderr}");
+    for file in ["lake-manifest.json", "lean-toolchain"] {
+        let file = ws.join(file);
+        assert_eq!(fs::read(&file).unwrap(), solved[&file]);
+    }
+    let stderr = ok(&home.zan(&ws, &PUBGRUB));
+    assert!(
+        stderr.contains("Already up to date (2 packages"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_solver_takes_another_commit_if_the_commit_of_lake_does_not_fit() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (ws, _, c1, c2) = two_needs(&home);
+    ok(&home.zan(&ws, &["update"]));
+    assert_eq!(rev_of(&ws, "c"), c1);
+    let stderr = ok(&home.zan(&ws, &PUBGRUB));
+    assert_eq!(rev_of(&ws, "c"), c2);
+    assert_eq!(
+        line(&stderr, "note:"),
+        Some(&*format!(
+            "note: lake update would choose `c` commit {} (from the manifest of `a`); zan chose commit {}",
+            &c1[..7],
+            &c2[..7]
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("follows the manifest of b"), "{stderr}");
+    let clone = ws.join(".lake").join("packages").join("c");
+    assert_eq!(home.git(&clone, &["rev-parse", "HEAD"]), c2);
+    // `a` moves alone, and `b` stays.
+    let stderr = ok(&home.zan(&ws, &[&PUBGRUB[..], &["a"]].concat()));
+    assert!(stderr.contains("Already up to date"), "{stderr}");
+    assert_eq!(rev_of(&ws, "c"), c2);
+}
+
+// `zan lock` runs only the rules of Lake. The manifest does not say which
+// resolver wrote it.
+#[test]
+fn zan_lock_keeps_the_pins_of_the_solver_if_nothing_differs() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (ws, _, c1, c2) = two_needs(&home);
+    ok(&home.zan(&ws, &PUBGRUB));
+    let before = files(&ws);
+    ok(&home.zan(&ws, &["lock", "--check"]));
+    let stderr = ok(&home.zan(&ws, &["lock"]));
+    assert!(stderr.contains("changes nothing"), "{stderr}");
+    assert_eq!(files(&ws), before);
+    assert_eq!(rev_of(&ws, "c"), c2);
+
+    // When a `require` differs, the packages that only a dependency pins
+    // come again from the manifests, by the rules of Lake.
+    let (a, b) = (rev_of(&ws, "a"), rev_of(&ws, "b"));
+    require_at_first(&ws, &b);
+    let stderr = ok(&home.zan(&ws, &["lock"]));
+    assert_eq!((rev_of(&ws, "a"), rev_of(&ws, "b")), (a, b));
+    assert_eq!(rev_of(&ws, "c"), c1, "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|l| l.contains(&c1[..7]) && l.contains(&c2[..7])),
+        "{stderr}"
+    );
+    ok(&home.zan(&ws, &PUBGRUB));
+    assert_eq!(rev_of(&ws, "c"), c2);
+}
+
+#[test]
+fn a_conflict_of_the_solver_changes_no_file() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (ws, a, c1, c2) = two_needs(&home);
+    ok(&home.zan(&ws, &["update"]));
+    require_at(&a, &c1);
+    pin(&home, &a);
+    let before = files(&ws);
+    for more in [&[][..], &["--dry-run"], &["a"]] {
+        let out = home.zan(&ws, &[&PUBGRUB[..], more].concat());
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        let stderr = text(&out.stderr);
+        assert_eq!(
+            line(&stderr, "error"),
+            Some("error[Z0401]: `a` and `b` need different commits of `c`"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&c2[..7]), "{stderr}");
+        assert_eq!(files(&ws), before);
+    }
+    // The default does not change.
+    ok(&home.zan(&ws, &["update"]));
+    assert_eq!(rev_of(&ws, "c"), c1);
+}
+
+#[test]
+fn the_solver_warns_about_a_require_that_no_manifest_has() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (_, c_url) = home.package("c", V38);
+    let (dep, dep_url) = package_with(&home, "dep", &[]);
+    pin(&home, &dep);
+    let lakefile =
+        format!("name = \"dep\"\n\n[[require]]\nname = \"c\"\ngit = \"{c_url}\"\nrev = \"main\"\n");
+    fs::write(dep.join("lakefile.toml"), lakefile).unwrap();
+    home.commit(&dep, "require c");
+    let ws = home.workspace(V38, &dep_url);
+    let stderr = ok(&home.zan(&ws, &PUBGRUB));
+    assert_eq!(count(&stderr, "warning[Z0411]"), 1, "{stderr}");
+    assert!(stderr.contains("zan chose `c` as"), "{stderr}");
+    let solved = fs::read(ws.join("lake-manifest.json")).unwrap();
+    ok(&home.zan(&ws, &["update"]));
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), solved);
+}
+
+#[test]
+fn the_solver_needs_a_toolchain_that_zan_knows() {
+    let home = Home::new();
+    let toolchain = "leanprover/lean4-pr-releases:pr-release-1234";
+    let ws = home.workspace(toolchain, "file:///nowhere/dep");
+    let out = home.zan(&ws, &PUBGRUB);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(
+        line(&stderr, "error").is_some_and(|l| l.starts_with("error[Z0309]")),
+        "{stderr}"
+    );
+    for more in ["--lake-compat", "--promote"] {
+        let out = home.zan(&ws, &[&PUBGRUB[..], &["dep", more]].concat());
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    }
 }
