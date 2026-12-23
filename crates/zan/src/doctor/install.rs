@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use zan_errors::Code;
-use zan_self::{DEFAULT_PROXIES, Manager, Source, Version};
+use zan_self::{DEFAULT_PROXIES, ELAN_PROXY, Manager, Source, Version};
 
 use super::{Check, Doctor, env};
 
@@ -165,9 +165,17 @@ pub(super) fn path(d: &mut Doctor<'_>) {
             )),
         );
     }
-    let names: Vec<String> = match &d.receipt {
-        Some(receipt) => receipt.proxies.clone(),
-        None => DEFAULT_PROXIES.iter().map(|&n| n.to_owned()).collect(),
+    let names: Vec<String> = if let Some(receipt) = &d.receipt {
+        receipt.proxies.clone()
+    } else {
+        // zan makes `elan` only if there is no elan.
+        let zan = bin.join(format!("zan{}", std::env::consts::EXE_SUFFIX));
+        let elan = !zan_self::find_proxies(&zan, &[ELAN_PROXY]).is_empty();
+        DEFAULT_PROXIES
+            .into_iter()
+            .chain(elan.then_some(ELAN_PROXY))
+            .map(str::to_owned)
+            .collect()
     };
     let mut good = Vec::new();
     let mut missing = Vec::new();
@@ -285,6 +293,12 @@ pub(super) fn elan(d: &mut Doctor<'_>) {
         }
     }
     detail.push_str("; zan uses them and does not change them");
+    let elan = home
+        .join("bin")
+        .join(format!("elan{}", std::env::consts::EXE_SUFFIX));
+    if elan.is_file() && !zan_self::is_zan_binary(&elan) {
+        detail.push_str("; VS Code uses elan, not zan");
+    }
     let elan_bin = home.join("bin");
     let active = d
         .path

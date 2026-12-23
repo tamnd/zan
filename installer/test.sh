@@ -35,7 +35,8 @@ printf 'alias ll="ls -l"\n' > "$HOME/.bashrc"
 bin="$HOME/.local/bin"
 receipt="$HOME/.local/share/zan/receipt.json"
 fish_file="$HOME/.config/fish/conf.d/zan.fish"
-proxies="zanx lean lake leanc leanmake leanchecker lean-beam lean-beam-mcp"
+# This machine has no elan, so zan also makes `elan`.
+proxies="zanx lean lake leanc leanmake leanchecker lean-beam lean-beam-mcp elan"
 plain_path="$PATH"
 
 step() {
@@ -136,5 +137,31 @@ grep -Fxq 'alias ll="ls -l"' "$HOME/.bashrc" || fail "the line of the user in .b
 [ ! -e "$HOME/.profile" ] || fail "the .profile that install.sh made is still there"
 [ -f "$HOME/.zshenv" ] || fail "the empty .zshenv of the user is gone"
 [ ! -s "$HOME/.zshenv" ] || fail ".zshenv is not empty: $(cat "$HOME/.zshenv")"
+
+step "Install next to an elan"
+# With `~/.elan`, and with an `elan` in another directory on PATH, zan makes
+# no `elan` and does not change the one that is there.
+for elan_dir in "$HOME/.elan/bin" "$work/other"; do
+    mkdir -p "$elan_dir"
+    printf '#!/bin/sh\necho elan\n' > "$elan_dir/elan"
+    chmod 755 "$elan_dir/elan"
+    cp -p "$elan_dir/elan" "$work/elan"
+    PATH="$elan_dir:$plain_path" sh "$installer" --version "$version" --no-modify-path 2> "$work/log"
+    cat "$work/log" >&2
+    grep -Fxq "VS Code keeps using elan." "$work/log" || fail "install.sh does not say that VS Code uses elan"
+    [ -x "$bin/lean" ] || fail "no $bin/lean"
+    [ ! -e "$bin/elan" ] || fail "install.sh made $bin/elan next to $elan_dir/elan"
+    if grep -Fq '"elan"' "$receipt"; then
+        fail "the receipt lists elan"
+    fi
+    cp "$pr_zan" "$bin/zan"
+    for name in $proxies; do
+        [ "$name" = elan ] || ln -f "$bin/zan" "$bin/$name"
+    done
+    PATH="$elan_dir:$plain_path" "$bin/zan" self uninstall
+    [ ! -e "$bin/lean" ] || fail "lean is still there"
+    cmp "$work/elan" "$elan_dir/elan" || fail "zan changed $elan_dir/elan"
+    rm -rf "$HOME/.elan" "$work/other"
+done
 
 printf '\nAll installer checks passed.\n' >&2

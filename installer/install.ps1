@@ -61,6 +61,7 @@ $ZanStampedChecksums = "" # zan-stamp: checksums
 $DefaultDownloadUrl = "https://github.com/tamnd/zan/releases/download"
 $DefaultReleasesUrl = "https://api.github.com/repos/tamnd/zan/releases"
 $Proxies = @("zanx", "lean", "lake", "leanc", "leanmake", "leanchecker", "lean-beam", "lean-beam-mcp")
+# zan also makes elan.exe, for VS Code, on a machine that has no elan.
 
 function Say([string]$Text) {
     if (-not $Quiet) { [Console]::Error.WriteLine($Text) }
@@ -157,6 +158,29 @@ function Set-UserPath($Key, [string]$Value) {
     # changed when it sets a variable. Removing a variable that does not
     # exist changes nothing else.
     [Environment]::SetEnvironmentVariable("ZAN_INSTALL_UNUSED", $null, "User")
+}
+
+# Tell if a file is a zan binary: a copy of the installed zan.exe, or a zan
+# of another version. Each zan binary since 0.0.3 has these bytes.
+function Test-ZanBinary([string]$Path, [string]$OldHash) {
+    if ($OldHash -and (Get-Sha256 $Path) -eq $OldHash) { return $true }
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($Path))
+    return $text.Contains("zan-proxy-marker 5c1e")
+}
+
+# Find the directory of an elan on this machine: the home of elan, or a
+# directory that has an elan.exe that is not zan. zan can write settings.toml
+# in the home of elan, so a home with only that file is no elan.
+function Find-Elan([string]$ElanHome, [string]$InstallDir, [string]$OldHash) {
+    foreach ($name in @("bin", "toolchains")) {
+        if (Test-Path -LiteralPath (Join-Path $ElanHome $name) -PathType Container) { return $ElanHome }
+    }
+    foreach ($dir in @($InstallDir) + @($env:Path -split ';' | Where-Object { $_ })) {
+        $dir = [Environment]::ExpandEnvironmentVariables($dir).Trim('"')
+        $exe = "$($dir.TrimEnd('\'))\elan.exe"
+        if ([IO.File]::Exists($exe) -and -not (Test-ZanBinary $exe $OldHash)) { return $dir }
+    }
+    return $null
 }
 
 # Tell if the receipt at $Path says that zan put $Dir on the user Path.
@@ -269,8 +293,15 @@ function Install-Zan {
         $zanExe = Join-Path $InstallDir "zan.exe"
         $oldHash = if (Test-Path -LiteralPath $zanExe) { Get-Sha256 $zanExe } else { $null }
         $ourProxies = @()
+        $elan = Find-Elan $elanHome $InstallDir $oldHash
         if (-not $NoProxies) {
-            foreach ($name in $Proxies) {
+            $names = $Proxies
+            # An elan.exe that zan made before stays a proxy of zan.
+            $elanExe = Join-Path $InstallDir "elan.exe"
+            if (-not $elan -or ($oldHash -and (Test-Path -LiteralPath $elanExe) -and (Get-Sha256 $elanExe) -eq $oldHash)) {
+                $names += "elan"
+            }
+            foreach ($name in $names) {
                 $path = Join-Path $InstallDir "$name.exe"
                 if (-not (Test-Path -LiteralPath $path)) {
                     $ourProxies += $name
@@ -301,16 +332,19 @@ function Install-Zan {
             return
         }
 
-        # Find elan on the Path, and ask if zan goes before it.
+        # Tell the user about elan, and ask if zan goes before it on the Path.
         $envKey = Open-UserEnvironment
         $userPath = Get-UserPath $envKey
         $entries = @($userPath -split ';' | Where-Object { $_ })
         $elanBin = Join-Path $elanHome "bin"
         $elanFirst = $false
-        $elanOnPath = @(($env:Path -split ';') | Where-Object { $_ -and (Test-SameDir $_ $elanBin) }).Count -gt 0
-        if ($elanOnPath) {
+        $elanOnPath = $elan -eq $elanHome -and @(($env:Path -split ';') | Where-Object { $_ -and (Test-SameDir $_ $elanBin) }).Count -gt 0
+        if ($elan) {
             Say ""
-            Say "elan is installed in $elanHome. zan does not change or remove it."
+            Say "elan is installed in $elan. zan does not change or remove it."
+            Say "VS Code keeps using elan."
+        }
+        if ($elanOnPath) {
             Say "zan and elan both provide lean and lake, and Windows runs the first one on the Path."
             Say "zan reads the toolchains of elan, so the two can live side by side."
             if ($modifyPath) {

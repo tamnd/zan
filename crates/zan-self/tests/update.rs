@@ -106,7 +106,15 @@ fn downloads(server: &Server) -> usize {
 
 #[test]
 fn updates_binary_proxies_and_receipt() {
-    let install = Install::new("0.1.0");
+    let mut install = Install::new("0.1.0");
+    // The `elan` that zan makes on a machine with no elan is in the receipt
+    // too.
+    fs::hard_link(install.exe(), install.bin.join("elan")).unwrap();
+    install.receipt.proxies.push("elan".into());
+    install
+        .receipt
+        .save(&install.home.join(zan_self::RECEIPT))
+        .unwrap();
     let server = serve(&["0.1.0", "0.2.0", "0.1.5", "0.3.0-rc.1"], None);
     let result = update(
         &client(),
@@ -121,13 +129,14 @@ fn updates_binary_proxies_and_receipt() {
     assert!(!result.is_downgrade() && !result.is_up_to_date());
     assert_eq!(
         result.relinked,
-        [install.bin.join("lean"), install.bin.join("lake")]
+        ["lean", "lake", "elan"].map(|name| install.bin.join(name))
     );
     assert_eq!(result.asset, zan_self::archive_name(TARGET));
     assert_eq!(result.sha256.len(), 64);
     assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.2.0"));
     assert!(same_file(&install.exe(), &install.bin.join("lean")));
     assert!(same_file(&install.exe(), &install.bin.join("lake")));
+    assert!(same_file(&install.exe(), &install.bin.join("elan")));
     assert!(!install.bin.join("zanx").exists());
     let receipt = zan_self::Receipt::load(&install.home.join(zan_self::RECEIPT))
         .unwrap()
@@ -137,7 +146,7 @@ fn updates_binary_proxies_and_receipt() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(names.len(), 3, "{names:?}");
+    assert_eq!(names.len(), 4, "{names:?}");
 }
 
 #[test]

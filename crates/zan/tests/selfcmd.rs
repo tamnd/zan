@@ -219,7 +219,8 @@ fn proxy(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}{EXE}"))
 }
 
-const PROXIES: [&str; 8] = [
+/// The proxies on a machine with no elan. `elan` is the last one.
+const PROXIES: [&str; 9] = [
     "zanx",
     "lean",
     "lake",
@@ -228,12 +229,14 @@ const PROXIES: [&str; 8] = [
     "leanchecker",
     "lean-beam",
     "lean-beam-mcp",
+    "elan",
 ];
 
 #[test]
 fn the_binary_has_the_marker() {
     assert!(zan_self::is_zan_binary(Path::new(BIN)));
-    assert_eq!(PROXIES, zan_self::DEFAULT_PROXIES);
+    assert_eq!(PROXIES[..8], zan_self::DEFAULT_PROXIES);
+    assert_eq!(PROXIES[8], zan_self::ELAN_PROXY);
 }
 
 /// `zan self update` writes the new binary as `.zan-new-<pid>` and runs it
@@ -262,7 +265,7 @@ fn install_makes_the_proxies_once() {
     let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("Made 8 proxies in "), "{err}");
+    assert!(err.contains("Made 9 proxies in "), "{err}");
     assert!(err.contains(&PROXIES.join(", ")), "{err}");
     assert!(!err.contains("PATH"), "{err}");
     // On Windows `same_file` does not know hard links, so the test
@@ -276,14 +279,14 @@ fn install_makes_the_proxies_once() {
     let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("The 8 proxies in "), "{err}");
+    assert!(err.contains("The 9 proxies in "), "{err}");
     assert!(err.contains(" are up to date"), "{err}");
     let out = run_on_path(&zan, root, &["self", "install", "--json"], &[&bin]);
     let stdout = text(&out.stdout);
     assert!(stdout.contains(r#""type":"self.install""#), "{stdout}");
     assert!(stdout.contains(r#""changed":false"#), "{stdout}");
     let files = fs::read_dir(&bin).unwrap().count();
-    assert_eq!(files, 9);
+    assert_eq!(files, 10);
 }
 
 #[test]
@@ -298,7 +301,7 @@ fn install_keeps_a_file_that_is_not_zan() {
     assert!(out.status.success(), "{err}");
     assert!(err.contains("warning: zan keeps `"), "{err}");
     assert!(err.contains("because it is not a link to zan"), "{err}");
-    assert!(err.contains("Made 7 proxies in "), "{err}");
+    assert!(err.contains("Made 8 proxies in "), "{err}");
     assert_eq!(fs::read(proxy(&bin, "lake")).unwrap(), b"not zan");
 }
 
@@ -317,7 +320,7 @@ fn install_relinks_the_proxies_of_an_older_zan() {
     let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("Made 7 proxies in "), "{err}");
+    assert!(err.contains("Made 8 proxies in "), "{err}");
     assert!(
         err.contains("Linked 1 proxy of an older zan to this zan: lean"),
         "{err}"
@@ -379,6 +382,119 @@ fn install_names_the_lean_of_elan() {
     assert!(!err.contains("warning"), "{err}");
 }
 
+/// `text` with `/` in all paths and with `~` for `root`. On Windows zan
+/// gives a path in full.
+fn tidy(root: &Path, text: &str) -> String {
+    let home = root.to_str().unwrap().replace('\\', "/");
+    text.replace('\\', "/").replace(&home, "~")
+}
+
+/// If there is an elan, zan makes no `elan`, and changes and removes no
+/// file of elan.
+#[test]
+fn install_makes_no_elan_next_to_an_elan() {
+    for (dir, name) in [(".elan/bin", "~/.elan"), ("other", "~/other")] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let bin = root.join("bin");
+        let zan = copy_zan(&bin);
+        let elan = root.join(dir);
+        fs::create_dir_all(&elan).unwrap();
+        fs::write(proxy(&elan, "elan"), "elan").unwrap();
+        for start in ["Made 8 proxies in ", "The 8 proxies in "] {
+            let out = run_on_path(&zan, root, &["self", "install"], &[&bin, &elan]);
+            let err = tidy(root, &text(&out.stderr));
+            assert!(out.status.success(), "{err}");
+            assert!(err.starts_with(start), "{err}");
+            let line = format!(
+                "elan is installed in {name}. zan does not change it, and VS Code keeps using elan"
+            );
+            assert_eq!(err.lines().last(), Some(line.as_str()), "{err}");
+        }
+        assert!(!proxy(&bin, "elan").exists());
+        let out = run(&zan, root, &["self", "uninstall"]);
+        let err = text(&out.stderr);
+        assert!(err.contains("Removed 8 proxies from "), "{err}");
+        assert_eq!(fs::read(proxy(&elan, "elan")).unwrap(), b"elan");
+    }
+}
+
+/// The user can install elan after zan made its `elan`. The next
+/// `zan self install` keeps the `elan` of zan and links it again.
+#[test]
+fn install_keeps_the_elan_that_zan_made() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let zan = install(root);
+    let bin = root.join("bin");
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let mut older = fs::read(BIN).unwrap();
+    older.push(0);
+    fs::remove_file(proxy(&bin, "elan")).unwrap();
+    fs::write(proxy(&bin, "elan"), &older).unwrap();
+    let elan = root.join(".elan").join("bin");
+    fs::create_dir_all(&elan).unwrap();
+    fs::write(proxy(&elan, "elan"), "elan").unwrap();
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin, &elan]);
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("Linked 1 proxy of an older zan to this zan: elan"),
+        "{err}"
+    );
+    assert!(!err.contains("elan is installed"), "{err}");
+
+    let out = run(&zan, root, &["self", "uninstall"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    if cfg!(unix) {
+        assert!(!bin.exists());
+    }
+    assert_eq!(fs::read(proxy(&elan, "elan")).unwrap(), b"elan");
+}
+
+/// The `elan` that zan makes runs the commands of elan.
+#[test]
+fn the_elan_proxy_runs_as_elan() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    let zan = copy_zan(&bin);
+    let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let elan = proxy(&bin, "elan");
+    let out = run_on_path(&elan, root, &["--version"], &[&bin]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(stdout.starts_with("elan 4."), "{stdout}");
+    let out = run_on_path(&elan, root, &["toolchain", "list"], &[&bin]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+/// On Windows `elan self update` runs as `elan.exe`, which is not the same
+/// path as `zan.exe`. A proxy in the receipt is the zan of the receipt, and
+/// another zan is not. The `elan` here is a copy, so that it is a different
+/// file on each system. No test runs it.
+#[test]
+fn a_proxy_of_the_receipt_is_the_installed_zan() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let zan = install(root);
+    let home = root.join("zan-home");
+    let elan = proxy(zan.parent().unwrap(), "elan");
+    fs::copy(BIN, &elan).unwrap();
+    let lookup =
+        |name: &str| matches!(name, "HOME" | "USERPROFILE").then(|| root.as_os_str().to_owned());
+    let err = zan_self::plan_uninstall(&home, &elan, &[], lookup).unwrap_err();
+    assert!(matches!(err, zan_self::Error::OtherInstall { .. }), "{err}");
+    let path = home.join(zan_self::RECEIPT);
+    let mut receipt = zan_self::Receipt::load(&path).unwrap().unwrap();
+    receipt.proxies.push("elan".into());
+    receipt.save(&path).unwrap();
+    let plan = zan_self::plan_uninstall(&home, &elan, &[], lookup).unwrap();
+    assert_eq!(plan.binary, zan);
+}
+
 #[test]
 fn install_as_elan_is_not_available() {
     let root = tempfile::tempdir().unwrap();
@@ -420,11 +536,11 @@ fn install_adds_its_proxies_to_the_receipt() {
     let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("Made 7 proxies in "), "{err}");
+    assert!(err.contains("Made 8 proxies in "), "{err}");
     let receipt = zan_self::Receipt::load(&root.join("zan-home").join(zan_self::RECEIPT))
         .unwrap()
         .unwrap();
-    assert_eq!(receipt.proxies.len(), 8, "{:?}", receipt.proxies);
+    assert_eq!(receipt.proxies.len(), 9, "{:?}", receipt.proxies);
     for name in PROXIES {
         assert!(receipt.proxies.iter().any(|p| p == name), "{name}");
     }
@@ -486,7 +602,7 @@ fn uninstall_from_cargo_removes_the_proxies() {
     let out = run(&zan, root, &["self", "uninstall"]);
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("Removed 8 proxies from "), "{err}");
+    assert!(err.contains("Removed 9 proxies from "), "{err}");
     assert_eq!(
         err.lines().last(),
         Some("Now run `cargo uninstall zan`"),
@@ -513,14 +629,14 @@ fn uninstall_purge_from_cargo_keeps_only_the_binary() {
     let err = text(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(err.contains("--yes"), "{err}");
-    assert_eq!(names(&bin).len(), 9);
+    assert_eq!(names(&bin).len(), 10);
     assert!(root.join("cache/toolchains/x").exists());
 
     let out = run(&zan, root, &["self", "uninstall", "--purge", "--yes"]);
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("Z0309"), "{err}");
-    assert!(err.contains("Removed 8 proxies from "), "{err}");
+    assert!(err.contains("Removed 9 proxies from "), "{err}");
     assert!(err.contains("of data in 3 directories"), "{err}");
     assert_eq!(
         err.lines().last(),
@@ -581,7 +697,7 @@ fn uninstall_of_a_bare_binary_names_the_file() {
     let out = run(&zan, root, &["self", "uninstall"]);
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("Removed 8 proxies from "), "{err}");
+    assert!(err.contains("Removed 9 proxies from "), "{err}");
     let last = err.lines().last().unwrap_or_default();
     assert!(last.starts_with("Now remove `"), "{err}");
     assert!(last.ends_with(&format!("zan{EXE}`")), "{err}");

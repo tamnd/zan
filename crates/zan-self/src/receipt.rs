@@ -52,6 +52,11 @@ pub const DEFAULT_PROXIES: [&str; 8] = [
     "lean-beam-mcp",
 ];
 
+/// The proxy with the commands of elan, for VS Code and other programs that
+/// run `elan`. zan makes it only if [`find_elan`](crate::find_elan) finds
+/// no elan, so it is not in [`DEFAULT_PROXIES`].
+pub const ELAN_PROXY: &str = "elan";
+
 /// Find `$ZAN_HOME`, the data directory of zan.
 ///
 /// The order is `ZAN_HOME`, then `%APPDATA%\zan\data` on Windows, and
@@ -131,6 +136,16 @@ impl Receipt {
             name.to_owned()
         };
         self.install_dir.join(file)
+    }
+
+    /// Tell if `exe` is a proxy of this installation and is zan. On Windows
+    /// `elan self update` runs as `elan.exe`, and a hard link there has a
+    /// different canonical path from `zan.exe`.
+    pub(crate) fn has_proxy(&self, exe: &Path) -> bool {
+        self.proxies
+            .iter()
+            .any(|name| crate::same_file(&self.proxy_path(name), exe))
+            && crate::is_zan_binary(exe)
     }
 
     /// Read the receipt. Gives `None` if the file does not exist.

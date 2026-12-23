@@ -25,8 +25,12 @@ mod version;
 
 pub use archive::{MAX_BINARY, extract};
 pub use error::Error;
-pub use proxies::{Linked, find_proxies, is_zan_binary, link_proxies, proxy_path, remove_proxies};
-pub use receipt::{DEFAULT_PROXIES, Manager, PathEdit, RECEIPT, Receipt, SCHEMA, zan_home};
+pub use proxies::{
+    Linked, find_elan, find_proxies, is_zan_binary, link_proxies, proxy_path, remove_proxies,
+};
+pub use receipt::{
+    DEFAULT_PROXIES, ELAN_PROXY, Manager, PathEdit, RECEIPT, Receipt, SCHEMA, zan_home,
+};
 pub use release::{
     DEFAULT_API, DEFAULT_DOWNLOAD, DEFAULT_LATEST, MAX_ARCHIVE, Release, Source, find_checksum,
     parse_releases,
@@ -110,7 +114,7 @@ pub fn binary_member(target: &str) -> String {
 }
 
 /// The receipt in `home` and the receipt path. The receipt must exist and
-/// must be for `exe`, the running zan.
+/// must be for `exe`, the running zan or one of its proxies.
 pub(crate) fn load_receipt(
     home: &std::path::Path,
     exe: &std::path::Path,
@@ -126,7 +130,7 @@ pub(crate) fn load_receipt(
         });
     };
     let binary = receipt.binary_path();
-    if !same_file(&binary, exe) {
+    if !same_file(&binary, exe) && !receipt.has_proxy(exe) {
         return Err(Error::OtherInstall {
             receipt_dir: receipt.install_dir.clone(),
             exe: exe.to_owned(),

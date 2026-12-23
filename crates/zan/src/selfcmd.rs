@@ -9,7 +9,9 @@ use zan_cli::args::GlobalArgs;
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_output::path::display_path;
 use zan_output::{Event, Mode, Style, format};
-use zan_self::{DEFAULT_PROXIES, Linked, Manager, Receipt, Source, UpdateOptions, Version};
+use zan_self::{
+    DEFAULT_PROXIES, ELAN_PROXY, Linked, Manager, Receipt, Source, UpdateOptions, Version,
+};
 
 use crate::Output;
 
@@ -350,14 +352,21 @@ fn install_proxies(out: &Output) -> Result<(), Diagnostic> {
         return Ok(());
     }
 
-    let linked =
-        zan_self::link_proxies(&exe, &DEFAULT_PROXIES, env).map_err(|e| e.to_diagnostic())?;
+    // zan gives the `elan` command only if there is no elan. An `elan` that
+    // zan made before stays a proxy of zan.
+    let elan = zan_self::find_elan(&exe, env)
+        .filter(|_| zan_self::find_proxies(&exe, &[ELAN_PROXY]).is_empty());
+    let mut proxies = DEFAULT_PROXIES.to_vec();
+    if elan.is_none() {
+        proxies.push(ELAN_PROXY);
+    }
+    let linked = zan_self::link_proxies(&exe, &proxies, env).map_err(|e| e.to_diagnostic())?;
     if let Some(mut receipt) = receipt {
         // The installer made the proxies. A proxy that zan made now goes in
         // the receipt, so that `zan self update` and `zan self uninstall`
         // know it.
         let mut changed = false;
-        for name in DEFAULT_PROXIES {
+        for name in proxies {
             if linked.made.contains(&zan_self::proxy_path(&exe, name))
                 && !receipt.proxies.iter().any(|p| p == name)
             {
@@ -393,9 +402,19 @@ fn install_proxies(out: &Output) -> Result<(), Diagnostic> {
             .field("relinked", names(&linked.relinked))
             .field("unchanged", names(&linked.unchanged))
             .field("kept", names(&linked.kept))
+            .field(
+                "elan",
+                elan.as_ref().map(|dir| dir.to_string_lossy().into_owned()),
+            )
             .field("changed", !linked.is_unchanged()),
     );
     summarize(&linked, &dir, &names, out);
+    if let Some(elan) = elan {
+        out.summary(&format!(
+            "elan is installed in {}. zan does not change it, and VS Code keeps using elan",
+            show(&elan)
+        ));
+    }
     check_path(&exe, out);
     Ok(())
 }

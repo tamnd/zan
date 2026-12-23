@@ -103,6 +103,18 @@ try {
     Invoke-Logged (Join-Path $work "install.log") "pwsh" @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installer, "-Version", $From)
     Test-Version $From
 
+    # install.ps1 of zan 0.0.10 and older makes no elan.exe. Add it as a
+    # newer install.ps1 does, so that the update must link it again.
+    $elan = Join-Path $bin "elan.exe"
+    if (-not (Test-Path -LiteralPath $elan)) {
+        New-Item -ItemType HardLink -Path $elan -Target $exe | Out-Null
+        $json = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
+        $json.proxies = @($json.proxies) + @("elan")
+        [IO.File]::WriteAllText($receipt, (ConvertTo-Json -InputObject $json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    }
+    $proxies += "elan"
+    Test-Version $From
+
     $pinned = @()
     if ($Pin) { $pinned = @("--version", $To) }
 
