@@ -1,0 +1,1 @@
+-- the header comes on stdin
