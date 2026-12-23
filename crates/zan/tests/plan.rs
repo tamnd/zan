@@ -311,7 +311,7 @@ fn why_rebuild_names_one_input() {
     let out = ws.zan(&["why-rebuild", "Demo"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.starts_with("Demo rebuilds because its toolchain differs\n")
+        text.starts_with("Demo rebuilds because the Lean version changed from 4.35.0 to ")
             && text.contains(&format!("  recorded: {other}\n")),
         "{text}"
     );
