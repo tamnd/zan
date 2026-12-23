@@ -142,12 +142,25 @@ pub(crate) fn uninstall(purge: bool, yes: bool, global: &GlobalArgs, out: &Outpu
             ),
         );
     }
+    // Look before the removal: the canonical path of a directory that
+    // `--purge` removes is gone after it.
+    let lake_cache = lake_cache_in_zan(global, &plan);
     let removed = match zan_self::uninstall(&plan) {
         Ok(removed) => removed,
         Err(e) => return out.finish(Err(e.to_diagnostic())),
     };
     for warning in &removed.warnings {
         warn(out, warning);
+    }
+    if let Some(dir) = lake_cache {
+        warn(
+            out,
+            &format!(
+                "`LAKE_CACHE_DIR` still points to `{}`, in the data of zan. \
+                 Unset it, or Lake keeps using that directory",
+                show(&dir)
+            ),
+        );
     }
     report(&plan, &removed, out);
     Exit::Success.into()
@@ -226,6 +239,38 @@ fn report(plan: &zan_self::Plan, removed: &zan_self::Removed, out: &Output) {
     if let Some(next) = next {
         out.summary(&next);
     }
+}
+
+/// The `LAKE_CACHE_DIR` of the user, if it is in a directory of zan.
+///
+/// The `lake` proxy sets `LAKE_CACHE_DIR` to the Lake cache in the store of
+/// zan only for the `lake` that it starts. A value in the environment of zan
+/// comes from the user, for example from a shell profile. After the
+/// uninstall Lake keeps using that directory, also when `--purge` removed
+/// it. `LAKE_ARTIFACT_CACHE` only turns the artifact cache on or off, and
+/// that cache is in `LAKE_CACHE_DIR`.
+fn lake_cache_in_zan(global: &GlobalArgs, plan: &zan_self::Plan) -> Option<PathBuf> {
+    let value = env("LAKE_CACHE_DIR").filter(|v| !v.is_empty())?;
+    let mut dirs = vec![plan.home.clone()];
+    if let Ok(found) = zan_toolchain::Dirs::from_lookup(global.cache_dir.clone(), env) {
+        dirs.push(found.cache);
+    }
+    let path = std::env::current_dir().ok()?.join(value);
+    is_in_any(&path, &dirs).then_some(path)
+}
+
+/// True if `path` is in one of `dirs`, by the paths as they are or by their
+/// canonical paths. A canonical path needs the directory to exist.
+fn is_in_any(path: &Path, dirs: &[PathBuf]) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let real_path = real(path);
+    dirs.iter().any(|dir| {
+        path.starts_with(dir)
+            || real_path
+                .as_deref()
+                .zip(real(dir))
+                .is_some_and(|(p, d)| p.starts_with(d))
+    })
 }
 
 fn plan(purge: bool, global: &GlobalArgs) -> Result<zan_self::Plan, Diagnostic> {
@@ -501,4 +546,30 @@ fn confirm(plan: &zan_self::Plan) -> bool {
         return false;
     }
     matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lake_cache_in_the_store_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path().join("cache");
+        let lake = store.join(zan_store::LAKE);
+        std::fs::create_dir_all(&lake).unwrap();
+        let dirs = [tmp.path().join("home"), store.clone()];
+        assert!(is_in_any(&lake, &dirs));
+        assert!(is_in_any(&store, &dirs));
+        assert!(!is_in_any(&tmp.path().join("other"), &dirs));
+        assert!(!is_in_any(&tmp.path().join("cache2"), &dirs));
+        // A path with `..` that leads into the store, found by its
+        // canonical path.
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(is_in_any(
+            &other.join("..").join("cache").join(zan_store::LAKE),
+            &dirs
+        ));
+    }
 }

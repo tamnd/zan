@@ -35,6 +35,7 @@ fn command(bin: &Path, root: &Path, args: &[&str]) -> Command {
         .env_remove("XDG_DATA_HOME")
         .env_remove("XDG_CACHE_HOME")
         .env_remove("XDG_CONFIG_HOME")
+        .env_remove("LAKE_CACHE_DIR")
         .env("NO_COLOR", "1")
         .env("HOME", root)
         .env("USERPROFILE", root)
@@ -103,6 +104,29 @@ fn install(root: &Path) -> std::path::PathBuf {
         .save(&root.join("zan-home").join(zan_self::RECEIPT))
         .unwrap();
     zan
+}
+
+/// Lake keeps using a `LAKE_CACHE_DIR` in the data of zan after zan is
+/// gone, so the uninstall warns about it. A directory of the user gets no
+/// warning.
+#[test]
+fn uninstall_warns_about_a_lake_cache_in_the_store() {
+    for (dir, warned) in [("cache/lake-v1", true), ("lake-cache", false)] {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let zan = install(root);
+        let out = command(&zan, root, &["self", "uninstall"])
+            .env("LAKE_CACHE_DIR", root.join(dir))
+            .output()
+            .unwrap();
+        let err = text(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert_eq!(
+            err.contains("`LAKE_CACHE_DIR` still points to"),
+            warned,
+            "{err}"
+        );
+    }
 }
 
 #[test]

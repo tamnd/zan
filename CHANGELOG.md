@@ -18,7 +18,9 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan sync --check` tells if this machine has all that `zan sync --offline` needs. It uses no network and writes nothing. Each missing part is an error Z0101, and the exit code is 1.
 - `zan sync --check --hashes` also hashes each file of the Git clones and each build file of the Mathlib cache. A file that does not match its pin or its trace is an error Z0319, and the exit code is 1. The check writes nothing in the workspace, uses no network, and runs no hook and no git filter. The text names up to 20 files of each package, and the JSON names all.
 - `zan update --resolver pubgrub` chooses the revisions with the PubGrub algorithm (crate `pubgrub`, MPL-2.0). It searches for revisions that fit all the direct dependencies, where `lake update` takes the first revision that it meets. When there is no solution, zan writes nothing and the error names the requirements that do not agree, their files, and a change that ends the conflict if zan finds one. This is a preview, and the default stays `--resolver lake`.
-- `zan cache get --needed` gets only the Mathlib modules that the project imports, with their imports. This is for CI, and it is not the default. An import that you add later makes `lake build` build that part of Mathlib from source. `zan cache get` then gets the rest.
+- `zan cache get --needed` gets only the Mathlib modules that the project imports, with their imports. This is for CI, and it is not the default. An import that you add later makes `lake build` build that part of Mathlib from source, until `zan cache get` gets the rest.
+- The JSON event `cache.got` has the new field `needed`. When it is true, the event also has `all`, the number of all Mathlib modules, and `closure`, a name for the set of modules that zan got. A CI cache key can use `closure`.
+- `zan self uninstall` warns when `LAKE_CACHE_DIR` points into the store or `$ZAN_HOME`. Lake keeps using that directory after zan is gone, also when `--purge` removed it.
 
 ### Changed
 
