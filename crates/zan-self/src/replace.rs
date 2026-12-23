@@ -175,21 +175,27 @@ fn check_version(path: &Path, version: &Version) -> Result<(), Error> {
 /// On Windows zan first renames `to` to `<to>.old-<pid>`, because Windows
 /// does not let a program replace a running executable. If the second rename
 /// fails, zan moves the old file back.
+///
+/// Another process can hold a file open for a short time without
+/// `FILE_SHARE_DELETE`, for example a virus scanner. Then a rename fails, so
+/// zan tries each rename again for a short time (see
+/// [`zan_fs::retry_busy`]).
 fn put(from: &Path, to: &Path) -> Result<(), Error> {
+    use zan_fs::retry_busy;
     if cfg!(windows) && to.exists() {
         let mut aside = to.as_os_str().to_owned();
         aside.push(format!(".old-{}", std::process::id()));
         let aside = PathBuf::from(aside);
         let _ = fs::remove_file(&aside);
-        fs::rename(to, &aside).map_err(Error::io("rename", to))?;
-        if let Err(e) = fs::rename(from, to) {
-            let _ = fs::rename(&aside, to);
+        retry_busy(|| fs::rename(to, &aside)).map_err(Error::io("rename", to))?;
+        if let Err(e) = retry_busy(|| fs::rename(from, to)) {
+            let _ = retry_busy(|| fs::rename(&aside, to));
             return Err(Error::io("rename", from)(e));
         }
         let _ = fs::remove_file(&aside);
         return Ok(());
     }
-    fs::rename(from, to).map_err(Error::io("rename", from))
+    retry_busy(|| fs::rename(from, to)).map_err(Error::io("rename", from))
 }
 
 /// Make `link` a hard link to `binary`, or a copy if hard links fail.
@@ -321,5 +327,40 @@ mod tests {
         assert!(matches!(err, Error::BadBinary { .. }), "{err}");
         assert_eq!(fs::read(&bin).unwrap(), script("0.1.0"));
         assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 1;
+
+    /// A virus scanner, or the agent of a CI host, can read the binary
+    /// without `FILE_SHARE_DELETE` while `zan self update` replaces it. The
+    /// rename then fails for a short time, and the update must not stop.
+    #[test]
+    fn an_update_waits_for_a_reader_of_the_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let binary = dir.join("zan.exe");
+        let new = dir.join(".zan-new-1.exe");
+        fs::write(&binary, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&binary)
+            .unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let result = put(&new, &binary);
+        reader.join().unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(&binary).unwrap(), b"new");
+        assert!(!new.exists());
     }
 }
