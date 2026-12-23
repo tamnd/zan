@@ -27,7 +27,7 @@ use std::path::Path;
 use std::process::{ExitCode, ExitStatus};
 
 use serde_json::{Value, json};
-use zan_cli::args::{CacheGetArgs, GlobalArgs, UpgradeArgs};
+use zan_cli::args::{CacheGetArgs, GlobalArgs, ResolverArg, UpgradeArgs};
 use zan_errors::Diagnostic;
 use zan_imports::Name;
 use zan_manifest::{Manifest, Source as ManifestSource};
@@ -149,17 +149,7 @@ fn upgrade(args: &UpgradeArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             added: &[],
         };
         let build = !args.no_build;
-        let job = Job {
-            to_update: names.iter().map(|n| lake_name(n)).collect(),
-            update_toolchain: true,
-            dry_run: args.dry_run,
-            hooks: if build {
-                HookMode::CacheNext
-            } else {
-                HookMode::Run
-            },
-            style: Style::Plain,
-        };
+        let job = job_of(args, &names);
         let file = &plan.lakefile.rel;
         let root = |toolchain: &str| config_of_text(file, plan.text, toolchain);
         let given = Given {
@@ -195,6 +185,23 @@ fn upgrade(args: &UpgradeArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             .into()),
         }
     })
+}
+
+/// The update of the packages `names`. Before a build, zan gets the
+/// Mathlib cache itself, so the hook of Mathlib does not run.
+fn job_of(args: &UpgradeArgs, names: &[String]) -> Job {
+    Job {
+        to_update: names.iter().map(|n| lake_name(n)).collect(),
+        update_toolchain: true,
+        dry_run: args.dry_run,
+        hooks: if args.no_build {
+            HookMode::Run
+        } else {
+            HookMode::CacheNext
+        },
+        style: Style::Plain,
+        resolver: ResolverArg::Lake,
+    }
 }
 
 impl Target {

@@ -21,6 +21,10 @@
 //! and Lake does not run it either (`MATHLIB_NO_CACHE_ON_UPDATE=1`). zan
 //! says to run `zan cache get` in its place.
 //!
+//! With `--resolver pubgrub`, zan first finds out what `lake update`
+//! chooses. If that is another manifest, zan does not run the hooks, and
+//! says so.
+//!
 //! zan counts the hooks with the probe. When the probe cannot run, for
 //! example on Windows, Lake's `translate-config` reads the lakefile, and
 //! its answer has no hooks. zan then does not know if the package has
@@ -47,6 +51,7 @@ use zan_errors::Diagnostic;
 use zan_imports::Name;
 use zan_manifest::{Manifest, PackageEntry, Source};
 use zan_probe::{SandboxAsk, Toolchain, Unsandboxed};
+use zan_resolver::Resolution;
 use zan_workspace::lake_name;
 
 use super::{Ended, HookMode, Job, Last, TOOLCHAIN_FILE};
@@ -85,15 +90,14 @@ impl Hooks {
 
     /// The hooks of the packages of the last round.
     fn of_last(last: &Last<'_>) -> Hooks {
-        let names: BTreeSet<String> = last
-            .resolution
-            .manifest
-            .packages
-            .iter()
-            .map(|p| p.name.to_string_unescaped())
-            .chain([last.disk.root.name.to_string_unescaped()])
-            .collect();
-        Hooks::of(last.hooks, &names)
+        Hooks::of_manifest(last.hooks, &last.resolution.manifest)
+    }
+
+    /// The hooks of the packages of `manifest` and of its root.
+    fn of_manifest(counts: &BTreeMap<String, Option<u64>>, manifest: &Manifest) -> Hooks {
+        let packages = manifest.packages.iter().map(|p| &p.name);
+        let names = packages.chain([&manifest.name]);
+        Hooks::of(counts, &names.map(Name::to_string_unescaped).collect())
     }
 
     /// The packages with their counts, for example `proofwidgets (1)`.
@@ -126,6 +130,13 @@ impl Hooks {
             unknown.join(", ")
         ))
     }
+}
+
+/// Whether there are hooks that zan runs through Lake.
+pub(crate) fn any(counts: &BTreeMap<String, Option<u64>>, resolution: &Resolution) -> bool {
+    !Hooks::of_manifest(counts, &resolution.manifest)
+        .others
+        .is_empty()
 }
 
 /// Whether the last round changes the manifest.
@@ -289,8 +300,11 @@ fn failed(status: ExitStatus, out: &Output) -> Ended {
 
 /// The packages for `lake update`, so that Lake writes the manifest of
 /// `last` again. `None` if each `lake update` could move a package that
-/// zan did not move.
+/// zan did not move, or the solver chose other revisions than Lake.
 fn lake_packages(last: &Last<'_>, job: &Job) -> Option<Vec<String>> {
+    if !last.like_lake {
+        return None;
+    }
     let root_deps: Vec<&Name> = last.disk.root.requires.iter().map(|r| &r.name).collect();
     names_for_lake(&job.to_update, &last.resolution.manifest, &root_deps)
 }

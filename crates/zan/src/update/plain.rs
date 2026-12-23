@@ -229,11 +229,13 @@ type Conflict<'e> = (&'e Name, &'e PinOf, &'e PinOf);
 
 /// The warnings for the [`Event::PinConflict`] events of a run: one for
 /// each pair of pins, with a line for each package. Other events give
-/// nothing.
+/// nothing. With `solves`, the solver chose the pins and not Lake.
 pub(crate) fn pin_conflicts(
     events: &[Event],
     resolution: &zan_resolver::Resolution,
+    solves: bool,
 ) -> Vec<Diagnostic> {
+    let who = if solves { "zan" } else { "Lake" };
     // The pairs of pins in the order that the resolver met them.
     let mut pairs: Vec<(&Origin, &Origin, Vec<Conflict<'_>>)> = Vec::new();
     for event in events {
@@ -290,7 +292,7 @@ pub(crate) fn pin_conflicts(
             let mut d = Diagnostic::new(
                 Code::PinConflict,
                 format!(
-                    "{subject} pinned differently by {kept_by} and {ignored_by}; Lake uses {pins} of {kept_by}"
+                    "{subject} pinned differently by {kept_by} and {ignored_by}; {who} uses {pins} of {kept_by}"
                 ),
             );
             for ((_, kept, ignored), name) in packages.iter().zip(&names) {
@@ -303,7 +305,7 @@ pub(crate) fn pin_conflicts(
             if *ignored == Origin::Manifest(mathlib()) {
                 // The cache does not fit now.
                 d = d.detail(format!(
-                    "Lake does not use the pins of Mathlib for {}, so the Mathlib cache does not fit, and Lake builds Mathlib from source, which can take hours",
+                    "{who} does not use the pins of Mathlib for {}, so the Mathlib cache does not fit, and Lake builds Mathlib from source, which can take hours",
                     names.join(", ")
                 ));
             } else {
@@ -319,11 +321,14 @@ pub(crate) fn pin_conflicts(
                     d = d.detail(cache_note(&cached.join(", ")));
                 }
             }
-            d.hint(format!(
+            let d = d.hint(format!(
                 "To choose {pins} yourself, make {them}: `zan update {} --promote`",
                 names.join(" ")
-            ))
-            .hint("Or change the order of the `require`s: Lake uses the pin that it meets first")
+            ));
+            if solves {
+                return d;
+            }
+            d.hint("Or change the order of the `require`s: Lake uses the pin that it meets first")
         })
         .collect()
 }

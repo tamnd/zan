@@ -16,6 +16,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan lock --normalize` writes `lake-manifest.json` again in the format of Lake. If the file has a field or a version that zan does not know, it stops and writes nothing.
 - `zan sync` makes the workspace match `lake-manifest.json`: it installs the toolchain, checks out the pin of each Git package, and gets the Mathlib cache. If the lakefiles changed, it writes the manifest as `zan lock` does. A clone with your changes or commits stays where it is, with a warning (Z0311). With `--locked`, a manifest that does not match the lakefiles, or a clone that is not at its pin, is an error (Z0308) and the exit code is 1.
 - `zan sync --check` tells if this machine has all that `zan sync --offline` needs. It uses no network and writes nothing. Each missing part is an error Z0101, and the exit code is 1.
+- `zan update --resolver pubgrub` chooses the revisions with the PubGrub algorithm (crate `pubgrub`, MPL-2.0). It searches for revisions that fit all the direct dependencies, where `lake update` takes the first revision that it meets. When there is no solution, zan writes nothing and the error names the requirements that do not agree, their files, and a change that ends the conflict if zan finds one. This is a preview, and the default stays `--resolver lake`.
 
 ### Changed
 
@@ -49,7 +50,6 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `cargo doc` with `-D warnings` no longer fails on links to private functions in the docs of `zan-self` and `zan-store`.
 - A new workflow, `lake_diff`, compares the lakefile probe with Lake on GitHub runners for each Lean version that you give it. Start it with `gh workflow run lake-diff.yml -f versions="4.37.0 4.38.0-rc2"`. A package with no tag for a version is skipped.
 - `zan_git::Peek` reads small files at a few commits of a remote with `--depth=1`, so it fetches no history. `zan_resolver::select::newest` gives the newest revision of a package in zan's order.
-- `zan-resolver` has a `solve` module, a second way to choose dependencies with the PubGrub algorithm (crate `pubgrub`, MPL-2.0). It searches for revisions that fit what each direct dependency requires and its toolchain, where `lake update` takes the first revision that it meets. When there is no solution, the error (Z0401, Z0403 or Z0405) names the requirements that do not agree and their files, and gives a change that ends the conflict if zan finds one. No command uses the module yet: `resolve`, which does what Lake does, stays the default.
 - `Repo::local_tag` in `zan-git` reads a tag of a store repository with no network, in the form that `Repo::ls_remote` gives.
 - `Repo::make_pack` in `zan-git` fetches the trees and files of a revision and makes its pack in the store, with no checkout. A later `Repo::checkout` of the revision then uses no network. `Git::unattended` gives a git that asks for no password and that zan kills when a flag is set.
 
