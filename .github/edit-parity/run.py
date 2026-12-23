@@ -979,25 +979,36 @@ def file_jobs(log, idle=()):
     return out
 
 
-def idle(plan, before):
-    """The object files and the static libraries that did not change since
-    `before`. Lake prints "Reused" each time for a file that it once took
-    from the cache, also when it changes nothing: the trace that it writes
-    then has no log to replay (`SavedTrace.replayCachedIfUpToDate`)."""
-    return {t for t, stamp in stamps(plan).items() if stamp[0] and stamp == before[t]}
+def idle(before, after):
+    """The object files and the static libraries that did not change between
+    the two results of `stamps`. Lake prints "Reused" each time for a file
+    that it once took from the cache, also when it changes nothing: the trace
+    that it writes then has no log to replay
+    (`SavedTrace.replayCachedIfUpToDate`)."""
+    return {t for t, (file, cached, _) in after.items() if (file or cached) and after[t] == before[t]}
 
 
-def stamps(plan):
-    """The hash of each object file and each static library of the plan, and
-    the time and the bytes of its trace. Lake can put another file from its
-    cache at the same place, so it is not enough that the file is there."""
+def stamps(plan, cache):
+    """The content of each object file and each static library of the plan:
+    the hash of the file, the hash of the file in Lake's artifact cache that
+    its trace names, and the time and the hash of the trace. Lake removes an
+    object file that it takes from the cache and does not put it back, so
+    then only the cache has the content."""
+    def sha(path):
+        return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest()
+
     out = {}
     for f in plan["objects"] + plan["links"] if plan else ():
-        file, trace = pathlib.Path(f["file"]), pathlib.Path(f["file"] + ".trace")
-        out[f["target"]] = (
-            file.is_file() and hashlib.sha256(file.read_bytes()).hexdigest(),
-            trace.is_file() and (trace.stat().st_mtime_ns, trace.read_bytes()),
-        )
+        trace = pathlib.Path(f["file"] + ".trace")
+        cached = False
+        if trace.is_file():
+            try:
+                name = json.loads(trace.read_bytes()).get("outputs")
+            except (ValueError, AttributeError):
+                name = None
+            if isinstance(name, str) and re.fullmatch(r"[0-9a-f]{16}(\.\w+)*", name):
+                cached = sha(cache / "artifacts" / name)
+        out[f["target"]] = (sha(pathlib.Path(f["file"])), cached, trace.is_file() and [trace.stat().st_mtime_ns, sha(trace)])
     return out
 
 
@@ -1256,10 +1267,12 @@ def script(world, seed, only=None, logs=None):
     out = {}
 
     def check(name, plan, code, log, no_build, graph, before):
-        still = idle(plan, before)
+        now = stamps(plan, world.live / "lake-cache")
+        still = idle(before, now)
         result["others"][name] = others(log)
         reused = {t for t, verb in file_jobs(log).items() if verb == "Reused"}
-        result["reused"][name] = {"same": len(reused & still), "changed": sorted(reused - still)}
+        result["reused"][name] = {"same": len(reused & still), "changed": sorted(reused - still),
+                                   "stamps": {t: [before.get(t), now.get(t)] for t in sorted(reused)}}
         if plan is not None:
             faults, some, unreached = compare(plan, code, log, graph, no_build)
             more, result["files"][name] = compare_files(plan, code, log, still)
@@ -1304,12 +1317,12 @@ def script(world, seed, only=None, logs=None):
     saved = world.top / "saved"
     shutil.rmtree(saved, ignore_errors=True)
     copy(world.live, saved)
-    before = stamps(plan)
+    before = stamps(plan, world.live / "lake-cache")
     code, out["no-build"] = world.lake(cache, "build", "--no-build", "-v", *targets)
     check("no-build", plan, code, out["no-build"], True, graph, before)
     shutil.rmtree(world.live)
     os.rename(saved, world.live)
-    before = stamps(plan)
+    before = stamps(plan, world.live / "lake-cache")
     code, out["build"] = world.lake(cache, "build", "-v", *targets)
     result["status"] = code
     check("build", plan, code, out["build"], False, graph, before)
@@ -1318,7 +1331,7 @@ def script(world, seed, only=None, logs=None):
     # The state after the build.
     plan2, out["plan-after"] = world.plan(cache, targets)
     index("plan-after", plan2, out["plan-after"])
-    before = stamps(plan2)
+    before = stamps(plan2, world.live / "lake-cache")
     code2, out["no-build-after"] = world.lake(cache, "build", "--no-build", "-v", *targets)
     check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before)
     if plan2 is None and code2 == 0:
