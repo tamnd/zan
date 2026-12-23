@@ -200,6 +200,41 @@ fn a_lake_before_zan_on_path_is_a_problem() {
     }
 }
 
+/// zan next to elan is a normal install, so doctor gives no warning. It names
+/// the tool of each program.
+#[test]
+fn elan_with_the_lake_of_zan_is_named() {
+    let home = Home::new();
+    home.file(&format!("elan/bin/elan{EXE}"), "elan");
+    home.file(&format!("other/elan{EXE}"), "elan");
+    home.dir("empty");
+    let run = |dirs: [&str; 2]| {
+        let path = dirs.map(|dir| home.root.join(dir));
+        let out = home.doctor(&home.root.join("work"), &path, &[], &[]);
+        let stdout = text(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{stdout}");
+        assert!(problems(&stdout).is_empty(), "{stdout}");
+        stdout.replace('\\', "/")
+    };
+    let one = "VS Code uses elan, not zan";
+    let both = format!("bin/elan{EXE}, but lean, lake are zan, so VS Code uses both");
+    let fix = "both. `zan self install --as-elan` makes all of them zan";
+
+    for path in [["bin", "elan/bin"], ["elan/bin", "bin"]] {
+        let out = run(path);
+        assert!(out.contains(&both) && out.contains(fix), "{out}");
+        assert!(!out.contains(one), "{out}");
+    }
+
+    // elan is not on PATH, and VS Code then puts it first.
+    let out = run(["bin", "empty"]);
+    assert!(out.contains(one) && !out.contains("uses both"), "{out}");
+
+    // `--as-elan` does not change an elan in another directory.
+    let out = run(["bin", "other"]);
+    assert!(out.contains("uses both") && !out.contains(fix), "{out}");
+}
+
 #[test]
 fn zan_not_on_path_is_a_problem() {
     let home = Home::new();
