@@ -416,6 +416,22 @@ class Session {
         await this.page.keyboard.press(`${MOD}+s`)
     }
 
+    // Type a line in the open file, save it, and tell what VS Code did. Then
+    // give the editor the text of the file again.
+    async edit(file) {
+        const line = '-- a line of flows.mjs'
+        const before = fs.readFileSync(file)
+        await this.type([line])
+        await sleep(3000)
+        const typed = await this.read(`return vscode.window.activeTextEditor.document.getText().includes(${JSON.stringify(line)})`)
+        const said = (await this.page.locator('.notifications-toasts .notification-list-item').allInnerTexts()).map(t => t.replace(/\s+/g, ' ').trim())
+        await this.shot('edit-core')
+        if (typed) await this.command('File: Revert File')
+        if (said.length > 0) await this.command('Notifications: Clear All Notifications')
+        const same = fs.readFileSync(file).equals(before)
+        return { typed, said, same, mode: `mode ${(fs.statSync(file).mode & 0o777).toString(8)}` }
+    }
+
     // Show the hover at the text cursor and give its text.
     async hover() {
         await this.command('Show or Focus Hover')
@@ -534,6 +550,11 @@ async function openProject(name, folder) {
         const second = await s.waitForFile(2 * MINUTE)
         check(name, 'the server for the file of Lean itself', second !== undefined && second !== 'out of date', `${second} after ${Date.now() - start} ms`)
         await s.shot('definition-core-ready')
+        const edit = await s.edit(core.file)
+        // The extension locks the tab for the paths of elan only, so with zan
+        // the tab is open. That is known. The file must not change.
+        record(name, 'the tab of the file of Lean itself', 'info', edit.typed ? 'not locked, VS Code takes the text' : 'locked, VS Code does not take the text')
+        check(name, 'a save does not change the file of Lean itself', edit.same, `${edit.mode}, ${edit.said.join('\n') || 'no notification'}`)
         await s.openFile('Main.lean')
         await s.goTo(main, '{hello}', 2)
         const own = await s.definition(main)
