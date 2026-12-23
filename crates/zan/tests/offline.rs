@@ -67,8 +67,7 @@ impl Listener {
                     return;
                 }
                 if let Ok(stream) = stream {
-                    let line = refuse(stream);
-                    log.lock().unwrap().push(line);
+                    refuse(stream, &log);
                 }
             }
         });
@@ -96,17 +95,20 @@ impl Drop for Listener {
     }
 }
 
-/// Read the start of a request, and ask for a password.
-fn refuse(mut stream: TcpStream) -> String {
+/// Read the start of a request, write its first line in the log, and ask
+/// for a password. The log comes first: when zan has the answer, it can
+/// exit, and the test then reads the log.
+fn refuse(mut stream: TcpStream, log: &Mutex<Vec<String>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buffer = [0u8; 4096];
     let len = stream.read(&mut buffer).unwrap_or(0);
+    let text = String::from_utf8_lossy(&buffer[..len]);
+    let line = text.lines().next().unwrap_or("").to_owned();
+    log.lock().unwrap().push(line);
     let _ = stream.write_all(
         b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\n\
           Content-Length: 0\r\nConnection: close\r\n\r\n",
     );
-    let text = String::from_utf8_lossy(&buffer[..len]);
-    text.lines().next().unwrap_or("").to_owned()
 }
 
 /// The directories, the projects and the listener of a test.
