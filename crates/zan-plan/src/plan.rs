@@ -223,6 +223,20 @@ impl Plan {
 ///
 /// A spec that names no target, as Lake fails for it.
 pub fn plan(loaded: &mut Loaded, specs: &[String]) -> Result<Plan, Error> {
+    plan_by(loaded, specs, trace_workspace).map(|(plan, _)| plan)
+}
+
+/// [`plan`], with the reports of the trace that the plan comes from, in
+/// the order of [`zan_trace::trace_workspace`]. A caller that needs the
+/// reports too, such as the build gate, does not trace the workspace again.
+///
+/// # Errors
+///
+/// A spec that names no target, as for [`plan`].
+pub fn plan_with_reports(
+    loaded: &mut Loaded,
+    specs: &[String],
+) -> Result<(Plan, Vec<Report>), Error> {
     plan_by(loaded, specs, trace_workspace)
 }
 
@@ -240,7 +254,7 @@ pub fn plan_with(
     config: &IndexConfig,
 ) -> Result<(Plan, IndexStats), Error> {
     let mut stats = IndexStats::default();
-    let plan = plan_by(loaded, specs, |ws| {
+    let (plan, _) = plan_by(loaded, specs, |ws| {
         let (reports, s) = trace_workspace_with(ws, config);
         stats = s;
         reports
@@ -252,7 +266,7 @@ fn plan_by(
     loaded: &mut Loaded,
     specs: &[String],
     trace: impl FnOnce(&zan_trace::Workspace) -> Vec<Report>,
-) -> Result<Plan, Error> {
+) -> Result<(Plan, Vec<Report>), Error> {
     let mut not_planned = Vec::new();
     let targets = select(loaded, specs, &mut not_planned)?;
     loaded.workspace.targets = Some(targets);
@@ -260,7 +274,7 @@ fn plan_by(
     let mut plan = sort(loaded, &reports);
     not_planned.extend(package_lines(loaded, &reports));
     plan.not_planned = not_planned;
-    Ok(plan)
+    Ok((plan, reports))
 }
 
 /// The lines that the packages of the reports add to `not_planned`: a

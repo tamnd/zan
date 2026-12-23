@@ -249,11 +249,12 @@ fn cached_packages(ws: &zan_workspace::Workspace) -> HashSet<Name> {
         .collect()
 }
 
-/// Check the plan of the targets of `command` in `project`. `moving` has
-/// the clones that are not at the commits of the manifest.
+/// Check the plan of the targets of `command` in `project`, with the
+/// reports of the trace that the plan comes from. `moving` has the clones
+/// that are not at the commits of the manifest.
 pub(crate) fn check(
     project: &Project,
-    plan: &zan_plan::Plan,
+    (plan, reports): (&zan_plan::Plan, &[Report]),
     allow: &Allow,
     command: &Command<'_>,
     moving: (&[Mover], &GlobalArgs),
@@ -318,7 +319,7 @@ pub(crate) fn check(
         });
         return Verdict::Go { allowed, unsure };
     }
-    Verdict::Stop(refuse(project, &refused, command, moving))
+    Verdict::Stop(refuse((project, reports), &refused, command, moving))
 }
 
 /// The package of `entry`, if the module is a cached module.
@@ -336,7 +337,7 @@ fn modules(n: usize) -> String {
 
 /// The error for the refused groups.
 fn refuse(
-    project: &Project,
+    (project, reports): (&Project, &[Report]),
     refused: &[Group],
     command: &Command<'_>,
     (movers, global): (&[Mover], &GlobalArgs),
@@ -373,10 +374,8 @@ fn refuse(
         diagnostic = diagnostic.detail(line);
     }
 
-    // The traces again, for the causes: the plan keeps only its lists.
-    let reports = zan_trace::trace_workspace(&project.loaded.workspace);
     if let Some(first) = refused.first().and_then(|g| g.builds.first()) {
-        let facts = Facts::new(&project.loaded, &reports, &project.root);
+        let facts = Facts::new(&project.loaded, reports, &project.root);
         if let Some(line) = facts.explain(first).line() {
             diagnostic = diagnostic.cause(line);
         }
@@ -725,9 +724,16 @@ pub(crate) fn lake(args: &[OsString], cwd: &Path, global: &GlobalArgs) -> Result
 pub(crate) enum Again {
     /// The project and the plan after Lake checked out the commits of the
     /// manifest. The gate checks this plan as usual.
-    Plan(Box<Project>, zan_plan::Plan),
+    Plan(Box<Planned>),
     /// Lake runs with no check, after this warning if there is one.
     Run(Option<String>),
+}
+
+/// A project, its plan, and the reports of the trace for the plan.
+pub(crate) struct Planned {
+    pub(crate) project: Project,
+    pub(crate) plan: zan_plan::Plan,
+    pub(crate) reports: Vec<Report>,
 }
 
 /// Lake's exit code for `--no-build` when a target needs a build.
@@ -743,7 +749,9 @@ const NO_BUILD_CODE: i32 = 3;
 /// Lake, not from its exit code: Lake also ends with 1 when it loaded the
 /// project and checked out the commits, but a job failed, such as an
 /// import that does not exist. If the clones are then at the commits of
-/// the manifest and zan can plan, the gate checks that plan. Else Lake
+/// the manifest and zan can plan, the gate checks that plan. With a
+/// failed job and a module that needs a build, Lake ends with 1 or 3 as
+/// its jobs end, and the gate gives the same stop for both. Else Lake
 /// runs with no gate: after exit code 0 or 3 with the warning `why`, and
 /// after another exit code with the output of Lake, because the real build
 /// gives the same error. If a signal stopped Lake, zan stops with the same
@@ -767,44 +775,75 @@ pub(crate) fn again(
     let Ok(output) = output else {
         return Again::Run(Some(why));
     };
-    let failed = match after(output.status) {
+    let end = after(output.status);
+    match end {
         After::Signal => crate::proxy::stop_like(output.status),
         // Lake changed `lean-toolchain` and would start again with another
         // toolchain. zan does not plan that, and the real build starts
         // again.
         After::Restart => return Again::Run(Some(why)),
-        After::Loaded => false,
-        After::Failed => true,
-    };
-    let run = |why: String| {
-        if failed {
+        After::Loaded | After::Failed => {}
+    }
+    let planned = plan_again(root, targets, global);
+    match (next(&end, planned.is_some()), planned) {
+        (Next::Plan, Some(planned)) => Again::Plan(Box::new(planned)),
+        (Next::Show, _) => {
             let mut err = std::io::stderr().lock();
             let _ = err.write_all(&output.stdout);
             let _ = err.write_all(&output.stderr);
             Again::Run(None)
-        } else {
-            Again::Run(Some(why))
         }
-    };
+        _ => Again::Run(Some(why)),
+    }
+}
+
+/// Load the project in `root` again, with the probe for a changed
+/// lakefile, and plan `targets`, if the clones are at the commits of the
+/// manifest.
+fn plan_again(root: &Path, targets: &[String], global: &GlobalArgs) -> Option<Planned> {
     let global = GlobalArgs {
         directory: Some(root.to_path_buf()),
         project: None,
         ..global.clone()
     };
-    let Ok(mut project) = crate::plan::load_with(&global, "the build", Lakefiles::Probe) else {
-        return run(why);
-    };
+    let mut project = crate::plan::load_with(&global, "the build", Lakefiles::Probe).ok()?;
     let moved = project
         .ws
         .manifest
         .as_ref()
         .is_some_and(|manifest| !movers(&project.root, manifest).is_empty());
     if moved {
-        return run(why);
+        return None;
     }
-    match zan_plan::plan(&mut project.loaded, targets) {
-        Ok(plan) => Again::Plan(Box::new(project), plan),
-        Err(_) => run(why),
+    let (plan, reports) = zan_plan::plan_with_reports(&mut project.loaded, targets).ok()?;
+    Some(Planned {
+        project,
+        plan,
+        reports,
+    })
+}
+
+/// What zan does after `lake build --no-build`.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Check the new plan.
+    Plan,
+    /// Let Lake run with the warning of the moved check.
+    Warn,
+    /// Show the output of Lake, and let Lake run, which gives the same
+    /// error.
+    Show,
+}
+
+/// What zan does after `lake build --no-build` ended as `end`, when zan
+/// could plan the state after it or not. The exit code does not count
+/// when zan can plan: with a failed job and an out-of-date module, Lake
+/// ends with 1 or 3, whichever job ends first.
+fn next(end: &After, planned: bool) -> Next {
+    match end {
+        After::Loaded | After::Failed if planned => Next::Plan,
+        After::Failed => Next::Show,
+        _ => Next::Warn,
     }
 }
 
@@ -855,6 +894,30 @@ fn with_line<T>(line: Option<String>, at_once: bool, work: impl FnOnce() -> T) -
     result
 }
 
+/// After the moved check gave `why` and could not tell, the plan from
+/// [`again`], or what the proxy does when there is no plan to check.
+fn planned(
+    moving: (&Path, &[Mover]),
+    targets: &[String],
+    global: &GlobalArgs,
+    (why, show): (String, bool),
+) -> Result<Box<Planned>, Box<Proxy>> {
+    match again(moving, targets, &[], global, (why, show)) {
+        Again::Plan(again) => match again.plan.not_planned.first() {
+            Some(part) => Err(Box::new(Proxy::Skip(format!("zan does not plan {part}")))),
+            None => Ok(again),
+        },
+        Again::Run(warning) => Err(Box::new(Proxy::Checked {
+            verdict: Verdict::Go {
+                allowed: Vec::new(),
+                unsure: None,
+            },
+            warnings: warning.into_iter().collect(),
+            notes: Vec::new(),
+        })),
+    }
+}
+
 /// The gate for `lake build TARGETS` in `root`. `words` are the
 /// arguments of `lake`.
 fn lake_build(
@@ -888,8 +951,8 @@ fn lake_build(
     if fs::canonicalize(&project.root).ok() != fs::canonicalize(root).ok() {
         return Proxy::Skip(format!("{} is not the root of a workspace", root.display()));
     }
-    let mut plan = match zan_plan::plan(&mut project.loaded, targets) {
-        Ok(plan) => plan,
+    let (mut plan, mut reports) = match zan_plan::plan_with_reports(&mut project.loaded, targets) {
+        Ok(planned) => planned,
         Err(e) => return Proxy::Skip(e.to_string()),
     };
     if let Some(part) = plan.not_planned.first() {
@@ -897,53 +960,52 @@ fn lake_build(
     }
     let allow = Allow::from_env(None);
     let command = Command::Lake(words);
-    let mut warnings = Vec::new();
     let mut notes = Vec::new();
     if !movers.is_empty() {
-        match moved(&project, &movers, &allow, &command, &global, out) {
+        match moved(
+            (&project, &reports),
+            &movers,
+            &allow,
+            &command,
+            &global,
+            out,
+        ) {
             Moved::Skip(why) => return Proxy::Skip(why),
             Moved::Stop(diagnostic) => {
                 return Proxy::Checked {
                     verdict: Verdict::Stop(diagnostic),
-                    warnings,
-                    notes,
+                    warnings: Vec::new(),
+                    notes: Vec::new(),
                 };
             }
-            Moved::Unsure(why) => match again(
-                (root, &movers),
-                targets,
-                &[],
-                &global,
-                (why, is_verbose(words)),
-            ) {
-                Again::Plan(p, again) => {
-                    if let Some(part) = again.not_planned.first() {
-                        return Proxy::Skip(format!("zan does not plan {part}"));
+            Moved::Unsure(why) => {
+                let verbose = is_verbose(words);
+                match planned((root, &movers), targets, &global, (why, verbose)) {
+                    Ok(again) => {
+                        Planned {
+                            project,
+                            plan,
+                            reports,
+                        } = *again;
+                        // Lake checked out the commits of the manifest.
+                        movers.clear();
                     }
-                    project = *p;
-                    plan = again;
-                    // Lake checked out the commits of the manifest.
-                    movers.clear();
+                    Err(proxy) => return *proxy,
                 }
-                Again::Run(warning) => {
-                    warnings.extend(warning);
-                    return Proxy::Checked {
-                        verdict: Verdict::Go {
-                            allowed: Vec::new(),
-                            unsure: None,
-                        },
-                        warnings,
-                        notes,
-                    };
-                }
-            },
+            }
             Moved::Usual(more, ignore) => {
                 notes = more;
                 ignore.apply(&mut plan);
             }
         }
     }
-    let verdict = check(&project, &plan, &allow, &command, (&movers, &global));
+    let verdict = check(
+        &project,
+        (&plan, &reports),
+        &allow,
+        &command,
+        (&movers, &global),
+    );
     if let Verdict::Go {
         unsure: Some(unsure),
         ..
@@ -953,7 +1015,7 @@ fn lake_build(
     }
     Proxy::Checked {
         verdict,
-        warnings,
+        warnings: Vec::new(),
         notes,
     }
 }
@@ -974,6 +1036,18 @@ mod tests {
         assert_eq!(after(ExitStatus::from_raw(1 << 8)), After::Failed);
         assert_eq!(after(ExitStatus::from_raw(2)), After::Signal);
         assert_eq!(after(ExitStatus::from_raw(9)), After::Signal);
+    }
+
+    #[test]
+    fn the_step_after_lake_build_no_build() {
+        // A missing import and an out-of-date module: Lake ends with 1 or
+        // with 3, as its jobs end. The state is the same, so is the step.
+        assert_eq!(next(&After::Failed, true), Next::Plan);
+        assert_eq!(next(&After::Loaded, true), Next::Plan);
+        // zan cannot plan: the output of a failed Lake gives the error.
+        assert_eq!(next(&After::Failed, false), Next::Show);
+        assert_eq!(next(&After::Loaded, false), Next::Warn);
+        assert_eq!(next(&After::Restart, true), Next::Warn);
     }
 
     fn words(line: &str) -> Vec<String> {

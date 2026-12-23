@@ -211,9 +211,10 @@ struct Found {
 }
 
 /// Decide what the gate does for the packages in `movers`, after the plan
-/// of the targets loaded `project`. `movers` must not be empty.
+/// of the targets loaded `project` and traced it into `reports`. `movers`
+/// must not be empty.
 pub(crate) fn decide(
-    project: &Project,
+    (project, reports): (&Project, &[Report]),
     movers: &[Mover],
     allow: &Allow,
     command: &Command<'_>,
@@ -285,11 +286,10 @@ pub(crate) fn decide(
         Ok(git) => git,
         Err(why) => return unsure(first, &why),
     };
-    let reports = zan_trace::trace_workspace(&project.loaded.workspace);
-    let paths = module_paths(project, &reports);
+    let paths = module_paths(project, reports);
     let mut found = Vec::new();
     for m in &inside {
-        match compare(m, &git, &reports, &paths, project, global, out) {
+        match compare(m, &git, reports, &paths, project, global, out) {
             Ok(f) => found.push((*m, f)),
             // Lake would check out the commit and can compile any module
             // of the package, so zan stops.
@@ -300,15 +300,15 @@ pub(crate) fn decide(
     // The modules of the build in the new commits: follow the imports from
     // the targets, through the modules whose file does not change.
     let changed: HashSet<usize> = found.iter().flat_map(|(_, f)| f.changed.clone()).collect();
-    let (reached, complete) = reach(project, &reports, &paths, &changed);
+    let (reached, complete) = reach(project, reports, &paths, &changed);
     let got = record.as_ref().and_then(|r| r.rev.as_deref());
-    let (stops, why) = judge(&found, (&reports, &paths), (&reached, complete), got);
+    let (stops, why) = judge(&found, (reports, &paths), (&reached, complete), got);
     if !stops.is_empty() {
         let manifest_rev = manifest_rev.as_deref();
         return Moved::Stop(refuse(
             project,
             &stops,
-            (&found, &reports),
+            (&found, reports),
             record.as_ref(),
             manifest_rev,
             command,

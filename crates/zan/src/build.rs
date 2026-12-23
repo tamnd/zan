@@ -102,16 +102,17 @@ fn check(
         }
         _ => Vec::new(),
     };
-    let mut plan = match zan_plan::plan(&mut project.loaded, &args.targets) {
-        Ok(plan) => plan,
-        Err(e) => {
-            cannot_plan(out, &e.to_string());
-            return Ok(project.root);
-        }
-    };
+    let (mut plan, mut reports) =
+        match zan_plan::plan_with_reports(&mut project.loaded, &args.targets) {
+            Ok(planned) => planned,
+            Err(e) => {
+                cannot_plan(out, &e.to_string());
+                return Ok(project.root);
+            }
+        };
     let command = Command::Zan(&args.targets);
     if !movers.is_empty() {
-        match crate::gate::moved(&project, &movers, allow, &command, global, out) {
+        match crate::gate::moved((&project, &reports), &movers, allow, &command, global, out) {
             Moved::Stop(diagnostic) => return Err(diagnostic),
             Moved::Skip(why) => {
                 cannot_plan(out, &why);
@@ -126,9 +127,12 @@ fn check(
                     global,
                     (why, global.quiet == 0),
                 ) {
-                    Again::Plan(p, again) => {
-                        project = *p;
-                        plan = again;
+                    Again::Plan(again) => {
+                        crate::gate::Planned {
+                            project,
+                            plan,
+                            reports,
+                        } = *again;
                         // Lake checked out the commits of the manifest.
                         movers.clear();
                     }
@@ -150,7 +154,13 @@ fn check(
             }
         }
     }
-    match crate::gate::check(&project, &plan, allow, &command, (&movers, global)) {
+    match crate::gate::check(
+        &project,
+        (&plan, &reports),
+        allow,
+        &command,
+        (&movers, global),
+    ) {
         Verdict::Stop(diagnostic) => Err(diagnostic),
         Verdict::Go { allowed, unsure } => {
             for diagnostic in &allowed {
