@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### For zan developers
+
+- The plan of an executable now has its root module and the imports of the root, with the settings of the executable, as Lake builds them. If a library also has the root, zan plans it only if that library is in the same package and builds it the same. The link of the executable is still not planned.
+
 ## 0.0.10 - 2026-12-23
 
 This release shows what a build will do before you start it. `zan plan` lists the modules that `lake build` would build, and `zan why-rebuild` names the input that makes a module build again. With `--mirror`, zan asks a server of your choice in place of GitHub and the Lean servers. On Linux, `--link-mode hardlink` lets a second Mathlib project share the build files of the first one. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`. You do not have to change your projects.

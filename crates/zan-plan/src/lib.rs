@@ -90,9 +90,11 @@
 //! 9. `Config/LeanExe.lean` (`LeanExe.root`, `LeanExe.toLeanLib`,
 //!    `LeanExeConfig.toLeanLibConfig`): the root module of an executable
 //!    belongs to a library that Lake makes from the configuration of the
-//!    executable. `Workspace.findModule?` looks only at the libraries, so
-//!    zan does not plan such a root yet if no library has it. The plan
-//!    names it and is not exact.
+//!    executable, with no roots. zan plans the root and its imports with
+//!    this library. If a library also has the root, the build key of the
+//!    module is the same, so zan plans it only if that library is in the
+//!    same package and builds it the same. Else the plan names the root.
+//!    The plan of an executable is not exact, as the link is not planned.
 //! 10. The ProofWidgets lakefile (`widgetJsAll`) and `Build/Common.lean`:
 //!     the libraries of ProofWidgets need the custom target `widgetJsAll`.
 //!     zan computes its job for the lakefiles that it knows (the SHA-256 of

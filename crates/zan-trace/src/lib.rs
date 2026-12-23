@@ -104,5 +104,6 @@ pub use name::{name_hash, quick_cmp};
 pub use options::{LeanOptions, OptionValue};
 pub use tree::BuildTrace;
 pub use workspace::{
-    Class, Difference, Glob, Library, Package, Report, Target, Workspace, trace_workspace,
+    Class, Difference, Executable, Glob, Library, Package, Report, Target, Workspace,
+    trace_workspace,
 };
