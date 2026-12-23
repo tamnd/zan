@@ -1,0 +1,9 @@
+{
+  "name": "vscode-flows",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@vscode/test-electron": "4.0.0",
+    "playwright-core": "1.66.1"
+  }
+}
