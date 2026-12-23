@@ -20,7 +20,9 @@ name: trace_diff
 # `zan plan` against `lake build`. Then it changes ProofWidgets: a widget
 # source, the lakefile, and ProofWidgets/Compat.lean. Then it edits the
 # project in four ways and checks that `zan why-rebuild` names the input
-# that the edit changed.
+# that the edit changed. Last, it checks the build gate of `zan build`
+# and of `ZAN_BUILD_GATE=1 lake build`: when the gate stops, when it does
+# not, the causes and hints of its error, and the flags that turn it off.
 #
 # The `widget` job builds ProofWidgets on its own with each Lake version,
 # with no npm, and checks that Lake replays the job of widgetJsAll and that
@@ -41,6 +43,9 @@ on:
       - crates/zan-dev/src/plan_check.rs
       - crates/zan/src/plan.rs
       - crates/zan/src/why_rebuild.rs
+      - crates/zan/src/explain.rs
+      - crates/zan/src/gate.rs
+      - crates/zan/src/build.rs
       - .github/workflows/trace-diff.yml
   workflow_dispatch:
   schedule:
@@ -549,6 +554,123 @@ jobs:
           plan after
           jq -e '.up_to_date == ["Main"] and (.builds | length) == 0' "$out/after.json" > /dev/null \
             || fail "after: Main is not up to date"
+          exit "$status"
+      - name: Check the build gate
+        working-directory: ${{ runner.temp }}/planproj
+        run: |
+          out="$RUNNER_TEMP/plan-cache/gate"
+          mkdir -p "$out"
+          status=0
+          fail() { echo "::error::$1"; status=1; }
+          # both CASE CODE [ENV...] -- TARGETS: run `zan build TARGETS` and
+          # `lake build TARGETS` with the gate on. Each must exit with CODE.
+          both() {
+            name=$1 code=$2
+            shift 2
+            env_vars=()
+            while [ "$1" != -- ]; do env_vars+=("$1"); shift; done
+            shift
+            got=0
+            env "${env_vars[@]}" zan build "$@" > "$out/$name-zan.out" 2> "$out/$name-zan.err" || got=$?
+            [ "$got" = "$code" ] || fail "$name: zan build exited with $got, not $code: $(tail -20 "$out/$name-zan.err")"
+            got=0
+            env "${env_vars[@]}" ZAN_BUILD_GATE=1 lake build "$@" > "$out/$name-lake.out" 2> "$out/$name-lake.err" || got=$?
+            [ "$got" = "$code" ] || fail "$name: lake build exited with $got, not $code: $(tail -20 "$out/$name-lake.err")"
+          }
+          # has CASE TEXT: both errors of CASE have TEXT.
+          has() {
+            for cmd in zan lake; do
+              grep -qF -- "$2" "$out/$1-$cmd.err" || fail "$1: the error of $cmd has no '$2': $(cat "$out/$1-$cmd.err")"
+            done
+          }
+          # lacks CASE TEXT: no error of CASE has TEXT.
+          lacks() {
+            for cmd in zan lake; do
+              ! grep -qF -- "$2" "$out/$1-$cmd.err" || fail "$1: the error of $cmd has '$2': $(cat "$out/$1-$cmd.err")"
+            done
+          }
+          record=.lake/zan/cache-get-v1.json
+          lib=.lake/packages/mathlib/.lake/build/lib/lean
+          ir=.lake/packages/mathlib/.lake/build/ir
+          [ -f "$record" ] || fail "record: zan cache get wrote no $record"
+          cat "$record" || true
+
+          # Up to date: the gate has nothing to stop.
+          both up-to-date 0 -- Planproj.Basic
+
+          # With a manifest, Lake writes neither file, so --locked lets it run.
+          sha256sum lake-manifest.json lean-toolchain > "$out/held.sum"
+          zan build --locked Planproj.Basic > /dev/null 2> "$out/locked.err" \
+            || fail "locked: zan build --locked failed: $(tail -20 "$out/locked.err")"
+          sha256sum --quiet -c "$out/held.sum" || fail "locked: a file changed"
+
+          # An edit of the root: Lake compiles it, and the gate says nothing.
+          cp Planproj/Basic.lean "$out/Basic.lean"
+          printf '\ndef zan_gate := 1\n' >> Planproj/Basic.lean
+          both root-edit 0 -- Planproj.Basic
+          lacks root-edit "Z0201"
+          cp "$out/Basic.lean" Planproj/Basic.lean
+          lake build Planproj.Basic > /dev/null 2>&1 || fail "root-edit: lake build failed"
+
+          # An edited dependency: the gate stops, and Lake does not start.
+          src=.lake/packages/mathlib/Mathlib/Order/Notation.lean
+          cp "$src" "$out/Notation.lean"
+          printf '\n-- zan\n' >> "$src"
+          both edit 1 -- Planproj.Basic
+          has edit "Refusing to compile"
+          has edit "Mathlib.Order.Notation compiles because"
+          grep -qF 'zan build --allow-build=mathlib Planproj.Basic' "$out/edit-zan.err" \
+            || fail "edit: no allow hint for zan build"
+          grep -qF 'ZAN_ALLOW_BUILD=mathlib lake build Planproj.Basic' "$out/edit-lake.err" \
+            || fail "edit: no allow hint for lake build"
+          lacks edit "zan cache get"
+          # A flag that the gate does not check: Lake runs as with no gate.
+          without=0
+          lake build --no-build Planproj.Basic > /dev/null 2>&1 || without=$?
+          with=0
+          ZAN_BUILD_GATE=1 lake build --no-build Planproj.Basic > /dev/null 2> "$out/no-build.err" || with=$?
+          [ "$with" = "$without" ] || fail "no-build: exit $with with the gate, $without without"
+          ! grep -qF Z0201 "$out/no-build.err" || fail "no-build: the gate stopped"
+          # The gate is off in the proxy with no ZAN_BUILD_GATE.
+          lake build --no-build Planproj.Basic > /dev/null 2> "$out/no-gate.err" || true
+          ! grep -qF Z0201 "$out/no-gate.err" || fail "no-gate: the gate stopped"
+          cp "$out/Notation.lean" "$src"
+          both edit-back 0 -- Planproj.Basic
+
+          # Deleted build files: the record says that `zan cache get` got them.
+          mkdir -p "$out/files"
+          cp "$lib/Mathlib/Order/Basic."* "$out/files/"
+          rm -f "$lib/Mathlib/Order/Basic."* "$ir/Mathlib/Order/Basic."*
+          both removed 1 -- Planproj.Basic
+          has removed "Refusing to compile"
+          has removed "a command removed them"
+          has removed "to get the build files of mathlib"
+
+          # The server had no files for these modules, as for a fork: the
+          # error must not ask for `zan cache get` again.
+          cp "$record" "$out/record.json"
+          jq -c '.missing = 100000' "$out/record.json" > "$record"
+          both server-has-none 1 -- Planproj.Basic
+          has server-has-none "the Mathlib cache has no files for"
+          lacks server-has-none "to get the build files of mathlib"
+
+          # No record: `zan cache get` did not run.
+          rm -f "$record"
+          both no-record 1 -- Planproj.Basic
+          has no-record "did not run for mathlib"
+          has no-record "to get the build files of mathlib"
+
+          # Let Lake compile the one module: the gate warns with Z0211 and
+          # does not stop. The unit tests check the other forms of allow.
+          zan build --allow-build=mathlib Planproj.Basic > /dev/null 2> "$out/allow.err" \
+            || fail "allow: zan build failed: $(tail -20 "$out/allow.err")"
+          grep -qF Z0211 "$out/allow.err" || fail "allow: no Z0211: $(cat "$out/allow.err")"
+          ! grep -qF Z0201 "$out/allow.err" || fail "allow: the gate stopped"
+
+          # `zan cache get` puts the files back and writes the record.
+          zan cache get > /dev/null 2>&1 || fail "zan cache get failed"
+          [ -f "$record" ] || fail "record: no $record after zan cache get"
+          both restored 0 -- Planproj.Basic
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

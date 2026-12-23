@@ -10,6 +10,7 @@
 //! The plan uses the environment of the `lake` that zan starts: zan sets
 //! `LAKE_CACHE_DIR` and `ELAN_TOOLCHAIN` for it (see the `proxy` module).
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -44,17 +45,40 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
     Ok(())
 }
 
-/// The workspace of the project, ready for a plan. `zan why-rebuild` uses
-/// it too.
+/// The workspace of the project, ready for a plan. `zan why-rebuild` and
+/// `zan build` use it too.
 pub(crate) struct Project {
     pub(crate) loaded: zan_plan::Loaded,
     /// The root directory of the workspace.
     pub(crate) root: PathBuf,
+    /// The workspace as `zan-workspace` reads it, with the manifest.
+    pub(crate) ws: zan_workspace::Workspace,
+    /// The name of the active toolchain.
+    pub(crate) toolchain: String,
+}
+
+/// How [`load_with`] reads a `lakefile.lean`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lakefiles {
+    /// Take the saved output of the probe, or run the probe.
+    Probe,
+    /// Take only the saved output of the probe. A lakefile with no saved
+    /// output is an error, and no Lean runs.
+    Saved,
 }
 
 /// Read the lakefiles with the probe and the Lake of the active toolchain.
 /// `what` names the command in a hint, such as "the plan".
 pub(crate) fn load(global: &GlobalArgs, what: &str) -> Result<Project, Diagnostic> {
+    load_with(global, what, Lakefiles::Probe)
+}
+
+/// [`load`], with the lakefiles read as `lakefiles` says.
+pub(crate) fn load_with(
+    global: &GlobalArgs,
+    what: &str,
+    lakefiles: Lakefiles,
+) -> Result<Project, Diagnostic> {
     let cx = Context::new(global)?;
     let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
         .map_err(|e| e.to_diagnostic())?;
@@ -83,7 +107,22 @@ pub(crate) fn load(global: &GlobalArgs, what: &str) -> Result<Project, Diagnosti
         .project()
         .map_err(|e| Diagnostic::new(e.code, e.message.clone()))?;
     let mut reader = zan_plan::Reader::new(probe, lean);
-    let ws = zan_workspace::Workspace::load(&found, &mut reader).map_err(|e| e.to_diagnostic())?;
+    let mut saved = Saved {
+        probe,
+        lean,
+        outputs: HashMap::new(),
+    };
+    let (ws, outputs) = match lakefiles {
+        Lakefiles::Probe => {
+            let ws = zan_workspace::Workspace::load(&found, &mut reader);
+            (ws, reader.outputs())
+        }
+        Lakefiles::Saved => {
+            let ws = zan_workspace::Workspace::load(&found, &mut saved);
+            (ws, &saved.outputs)
+        }
+    };
+    let ws = ws.map_err(|e| e.to_diagnostic())?;
     let name = active.name.to_string();
     let cache_dir = crate::proxy::lake_cache_dir(&cx.dirs.cache);
     let env = zan_plan::LakeEnv::new(
@@ -107,10 +146,45 @@ pub(crate) fn load(global: &GlobalArgs, what: &str) -> Result<Project, Diagnosti
         platform: None,
         env,
     };
-    let loaded = zan_plan::load(&ws, reader.outputs(), &setup)
+    let loaded = zan_plan::load(&ws, outputs, &setup)
         .map_err(|e| Diagnostic::new(Code::LakefileEval, e.to_string()).hint("Run `zan sync`"))?;
     Ok(Project {
         loaded,
         root: found.dir.clone(),
+        ws,
+        toolchain: name,
     })
+}
+
+/// A reader of the lakefiles that takes only the saved outputs of the
+/// probe, as [`zan_plan::Reader`] keeps them.
+struct Saved<'a> {
+    probe: &'a zan_probe::Probe,
+    lean: &'a zan_probe::Toolchain,
+    outputs: HashMap<String, zan_probe::ProbeOutput>,
+}
+
+impl zan_workspace::ConfigReader for Saved<'_> {
+    fn read(
+        &mut self,
+        at: &zan_workspace::ConfigAt<'_>,
+    ) -> Result<zan_workspace::PackageConfig, zan_workspace::ReadError> {
+        let mut request = zan_probe::Request::new(at.ws_dir, at.file);
+        request.rel_dir = PathBuf::from(at.rel_dir);
+        request.idx = at.idx;
+        request.name = at.name.map_or_else(String::new, ToString::to_string);
+        let loaded = self
+            .probe
+            .cached(self.lean, &request)
+            .map_err(zan_workspace::ReadError::Probe)?
+            .ok_or_else(|| zan_workspace::ReadError::Invalid {
+                message: format!(
+                    "zan has no saved output of the probe for {}",
+                    request.config_file().display()
+                ),
+            })?;
+        let config = zan_workspace::config_of(&loaded.output)?;
+        self.outputs.insert(at.rel_dir.to_owned(), loaded.output);
+        Ok(config)
+    }
 }

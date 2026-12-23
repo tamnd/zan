@@ -2493,3 +2493,85 @@ fn ignored_ctrl_c_stays_ignored_after_lake() {
     assert_eq!(fs::read_to_string(&log).unwrap(), "env\n");
     assert_eq!(archives(&home).len(), 1, "{stderr}");
 }
+
+/// A Lake that writes its arguments and its environment, with no
+/// `ZAN_BUILD_GATE`, and exits with `$EXIT`.
+const ECHO_LAKE: &str = r#"for arg in "$@"; do printf 'arg:%s\n' "$arg"; done
+env | grep -v '^ZAN_BUILD_GATE=' | sort
+exit "${EXIT:-0}"
+"#;
+
+// Case 13 of the build gate: with `ZAN_BUILD_GATE=1`, the proxy runs Lake
+// with no check for each flag, target and state that the gate does not
+// know. Lake then gets the same arguments and environment, and zan exits
+// with the same code, as with no gate.
+#[test]
+fn the_build_gate_lets_lake_run_when_it_cannot_check() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    home.program("v4.37.1", "lake", ECHO_LAKE);
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    let lines = [
+        "build -K x=1",
+        "build -R",
+        "build --reconfigure",
+        "build --old",
+        "build -H",
+        "build --rehash",
+        "build --no-build",
+        "build --no-cache",
+        "build --try-cache",
+        "-f other.lean build",
+        "build -U",
+        "build --unknown-flag",
+        "build -- A",
+        // The checkout of mathlib is not there.
+        "build",
+        "build -q A",
+    ];
+    let run = |line: &str, gate: bool| {
+        let mut command = home.command(&lake, &project, &[bin]);
+        command.args(line.split_whitespace()).env("EXIT", "3");
+        if gate {
+            command.env("ZAN_BUILD_GATE", "1");
+        } else {
+            command.env_remove("ZAN_BUILD_GATE");
+        }
+        command.output().unwrap()
+    };
+    let check = |line: &str| {
+        let without = run(line, false);
+        let with = run(line, true);
+        assert_eq!(without.status.code(), Some(3), "{line}");
+        assert_eq!(with.status.code(), Some(3), "{line}");
+        assert_eq!(text(&with.stdout), text(&without.stdout), "{line}");
+        assert!(
+            text(&with.stdout).contains("arg:build\n"),
+            "{line}: {}",
+            text(&with.stdout)
+        );
+        with
+    };
+    for line in lines {
+        let with = check(line);
+        assert_eq!(text(&with.stderr), "", "{line}");
+    }
+    // The clone is at the commit of the manifest, but zan has no saved
+    // output of the probe: the gate cannot plan, and Lake runs.
+    home.file(
+        "p/.lake/packages/mathlib/.git/HEAD",
+        "1111111111111111111111111111111111111111\n",
+    );
+    let with = check("build A");
+    assert_eq!(text(&with.stderr), "", "build A");
+    // With `-v`, the proxy says why it did not check the build.
+    let note = "note: the build gate of zan does not check this build: ";
+    for line in ["build -v -K x=1", "build -v", "-v build --old"] {
+        let stderr = text(&check(line).stderr);
+        assert!(stderr.starts_with(note), "{line}: {stderr}");
+    }
+}

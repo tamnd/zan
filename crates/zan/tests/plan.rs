@@ -351,3 +351,81 @@ fn why_rebuild_names_one_input() {
     let data = ws.why_rebuild("Demo");
     assert_eq!(data["cause"]["kind"], "no-trace", "{data}");
 }
+
+// `zan build` runs `lake build TARGETS` in the root, and exits with the
+// exit code of Lake. A project with no Mathlib has nothing to check.
+#[test]
+fn build_runs_lake_build_in_the_root() {
+    let ws = Ws::new();
+    let toolchain = ws
+        .root
+        .join("home/cache/toolchains-v1/leanprover--lean4---v4.36.0");
+    let log = ws.root.join("build.log");
+    let lake = format!(
+        "#!/bin/sh\nif [ \"$1\" = build ]; then echo \"$*\" > '{log}'; pwd >> '{log}'; exit 3; fi\nfor out; do :; done\ncp '{config}' \"$out\"\n",
+        log = log.display(),
+        config = ws.root.join("config.toml").display()
+    );
+    common::write_program(&toolchain.join("bin/lake"), &lake);
+    let out = ws.zan(&["build", "Demo"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(!stderr.contains("warning"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        format!("build Demo\n{}\n", ws.project().display())
+    );
+
+    for flag in ["--keep-going", "--fail-fast", "--timings"] {
+        let out = ws.zan(&["build", flag]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(2), "{flag}: {stderr}");
+        assert!(stderr.contains("is not available"), "{flag}: {stderr}");
+    }
+}
+
+// With `--locked` or `--frozen` and no manifest, `zan build` stops before
+// Lake starts, because Lake would write one. With a manifest, Lake runs
+// and the two files stay. With `--frozen` or `--offline`, the git of Lake
+// can use only a remote on the disk.
+#[test]
+fn build_holds_the_manifest() {
+    let ws = Ws::new();
+    let toolchain = ws
+        .root
+        .join("home/cache/toolchains-v1/leanprover--lean4---v4.36.0");
+    let log = ws.root.join("build.log");
+    let lake = format!(
+        "#!/bin/sh\nif [ \"$1\" = build ]; then echo \"$* ${{GIT_ALLOW_PROTOCOL-any}}\" >> '{log}'; exit 0; fi\nfor out; do :; done\ncp '{config}' \"$out\"\n",
+        log = log.display(),
+        config = ws.root.join("config.toml").display()
+    );
+    common::write_program(&toolchain.join("bin/lake"), &lake);
+    for option in ["--locked", "--frozen"] {
+        let out = ws.zan(&["build", option, "Demo"]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{option}: {stderr}");
+        assert!(stderr.contains("error[Z0308]: "), "{option}: {stderr}");
+        assert!(stderr.contains(option), "{option}: {stderr}");
+        assert!(stderr.contains("`zan lock`"), "{option}: {stderr}");
+    }
+    assert!(!log.exists(), "Lake ran");
+    assert!(!ws.project().join("lake-manifest.json").exists());
+
+    let manifest = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "demo", "lakeDir": ".lake"}"#;
+    ws.write("demo/lake-manifest.json", manifest);
+    let held = || {
+        ["lake-manifest.json", "lean-toolchain"].map(|f| fs::read(ws.project().join(f)).unwrap())
+    };
+    let before = held();
+    for option in ["--locked", "--frozen", "--offline"] {
+        let out = ws.zan(&["build", option, "Demo"]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{option}: {stderr}");
+    }
+    assert_eq!(held(), before);
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "build Demo any\nbuild Demo file\nbuild Demo file\n"
+    );
+}
