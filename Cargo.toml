@@ -53,6 +53,7 @@ zan-resolver = { path = "crates/zan-resolver", version = "0.0.8" }
 zan-self = { path = "crates/zan-self", version = "0.0.8" }
 zan-store = { path = "crates/zan-store", version = "0.0.8" }
 zan-toolchain = { path = "crates/zan-toolchain", version = "0.0.8" }
+zan-trace = { path = "crates/zan-trace", version = "0.0.8" }
 zan-version = { path = "crates/zan-version", version = "0.0.8" }
 zan-workspace = { path = "crates/zan-workspace", version = "0.0.8" }
 zstd = { version = "0.14.5", default-features = false }

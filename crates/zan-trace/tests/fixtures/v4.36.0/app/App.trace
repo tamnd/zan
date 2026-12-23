@@ -1,0 +1,29 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["a6b046ada4cad2da.olean"],
+  "m": false,
+  "i": "e1e083d37eea3d3b.ilean",
+  "c": "6fcd8798afc812fd.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/root/zan-lock-c5/real/zan-rev/.lake/packages/c/.lake/build/lib/lean:/root/zan-lock-c5/real/zan-rev/.lake/packages/a/.lake/build/lib/lean:/root/zan-lock-c5/real/zan-rev/.lake/packages/b/.lake/build/lib/lean:/root/zan-lock-c5/real/zan-rev/.lake/build/lib/lean /root/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean /root/zan-lock-c5/real/zan-rev/App.lean -o /root/zan-lock-c5/real/zan-rev/.lake/build/lib/lean/App.olean -i /root/zan-lock-c5/real/zan-rev/.lake/build/lib/lean/App.ilean -c /root/zan-lock-c5/real/zan-rev/.lake/build/ir/App.c --setup /root/zan-lock-c5/real/zan-rev/.lake/build/ir/App.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["app/App:extraDep", [["@app:extraDep", "00000000000006bb"]]],
+    ["imports", "00000000000006bb"]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.36.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+   "bd5dd4b1191d6a49"],
+  ["/root/zan-lock-c5/real/zan-rev/App.lean", "49f73cf5a0254e45"],
+  ["options", "00000000000006bb"],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: App", "d220d0a0896ee42f"],
+  ["Package.id?: (some app)", "96b0fb6aa4ccd2a3"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "93dc0b7b2e6c75f9"}
