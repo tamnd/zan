@@ -87,6 +87,9 @@ pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
 fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> {
     let mut first = prepare("lake", args, global)?;
     let name = first.name.clone();
+    // With `ZAN_BUILD_GATE=1`, the gate can stop `lake build` before Lake
+    // or zan changes a file.
+    crate::gate::lake(args, &first.cwd, global)?;
     #[cfg(unix)]
     {
         use crate::lake::Fast;

@@ -11,12 +11,15 @@ use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 mod active;
+mod build;
 mod cache;
 mod cache_get;
 mod clock;
 mod deps;
 mod doctor;
 mod elan;
+mod explain;
+mod gate;
 mod gc_data;
 mod graph;
 #[cfg(unix)]
@@ -77,6 +80,7 @@ const AVAILABLE: &[&str] = &[
     "why",
     "outdated",
     "plan",
+    "build",
     "why-rebuild",
     "lock",
     "sync",
@@ -201,6 +205,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Lock(args) => lock::run(&args, &cli.global, &out),
         Command::Sync(args) => sync::run(&args, &cli.global, &out),
         Command::Plan(args) => plan::run(&args, &cli.global, &out),
+        Command::Build(args) => build::run(&args, &cli.global, &out),
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }

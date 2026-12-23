@@ -58,6 +58,8 @@ enum Start {
     HalfUpgraded,
     /// The two files, with no lakefile.
     NoLakefile,
+    /// A lakefile and `lean-toolchain`, with no manifest.
+    NoManifest,
 }
 
 /// A command that can change one of the two files.
@@ -125,6 +127,12 @@ const ROWS: &[Row] = &[
         &["+v4.37.1", "new", "../no-lakefile"],
         Start::NoLakefile,
     ),
+    // Lake writes a manifest when there is none. The test needs a real
+    // Lake for that, so `tests/plan.rs` checks the rest.
+    Row {
+        changes: false,
+        ..row("build", &["build"], Start::NoManifest)
+    },
     // The toolchain stays, and Mathlib gives a new manifest.
     Row {
         changes: false,
@@ -193,11 +201,14 @@ impl Home {
             Start::HalfWritten => "half-written",
             Start::HalfUpgraded => "half-upgraded",
             Start::NoLakefile => "no-lakefile",
+            Start::NoManifest => "no-manifest",
         };
         let file = |rel: &str, text: &str| self.write(&format!("{name}/{rel}"), text);
         file("lean-toolchain", &format!("{V38}\n"));
         let tools = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "tools", "manifestFile": "lake-manifest.json", "inherited": false, "dir": "../tools", "configFile": "lakefile.toml"}], "name": "app", "lakeDir": ".lake"}"#;
-        file("lake-manifest.json", tools);
+        if start != Start::NoManifest {
+            file("lake-manifest.json", tools);
+        }
         if start != Start::NoLakefile {
             file(
                 "lakefile.toml",
@@ -208,7 +219,7 @@ impl Home {
         let hash = |text: &str| blake3::hash(text.as_bytes()).to_hex().to_string();
         let (old, new) = (format!("{V38}\n"), format!("{V37}\n"));
         match start {
-            Start::Drift | Start::NoLakefile => {}
+            Start::Drift | Start::NoLakefile | Start::NoManifest => {}
             Start::HalfWritten => {
                 // The packages of Mathlib are missing, so `zan cache get`
                 // clones them first.

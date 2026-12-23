@@ -440,6 +440,7 @@ fn mathlib(
             projects::note_use(home, record);
         }
         report(out, &display, &summary, options.needed, started, mirrored);
+        save_record(&project, name, &summary, options);
         return Ok(());
     }
 
@@ -497,6 +498,7 @@ fn mathlib(
         }
     }
     report(out, &display, &summary, options.needed, started, mirrored);
+    save_record(&project, name, &summary, options);
     Ok(())
 }
 
@@ -522,6 +524,33 @@ fn copy_links(root: &Path, display: &Display<'_>) -> Result<(), Diagnostic> {
 /// The process `pid` that holds a lock, for a message.
 pub(crate) fn who(pid: Option<u32>) -> String {
     pid.map_or_else(|| "another process".to_owned(), |p| format!("process {p}"))
+}
+
+/// Tell the build gate what this get did: the commit of Mathlib, the
+/// toolchain, and the files that the server did not have. Only a get of
+/// all the modules, with the files unpacked, makes a record. The gate
+/// works without a record, so an error here is not an error of the get.
+fn save_record(
+    project: &Project,
+    toolchain: &str,
+    summary: &zan_cache_mathlib::Summary,
+    options: &Options,
+) {
+    if !options.items.is_empty() || !options.unpack {
+        return;
+    }
+    let rev = if project.is_mathlib() {
+        None
+    } else {
+        crate::gate::mathlib_rev(project.manifest())
+    };
+    let record = crate::gate::Record {
+        rev,
+        toolchain: toolchain.to_owned(),
+        missing: summary.missing,
+        needed: options.needed,
+    };
+    let _ = crate::gate::save_record(project.root(), &record);
 }
 
 /// Whether `--mirror` or `ZAN_MIRROR` gives a mirror.

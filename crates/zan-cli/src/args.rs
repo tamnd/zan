@@ -275,7 +275,10 @@ pub enum Command {
     Publish,
 
     // Building and running
-    /// Build targets: plan, then fetch, then build.
+    /// Plan the build, check that no cached dependency compiles, then run `lake build`.
+    ///
+    /// With `--offline`, zan and the git of Lake use no network, but a
+    /// script in a lakefile can still use it.
     Build(BuildArgs),
     /// Show what a build would do, and do not do it.
     Plan(TargetsArgs),
@@ -572,7 +575,9 @@ pub enum ExportCommand {
 pub struct BuildArgs {
     /// The targets. The default is the default targets of the workspace.
     pub targets: Vec<String>,
-    /// Let zan compile dependencies that should come from the cache.
+    /// Let Lake compile these dependencies that should come from the cache.
+    /// With no value, all of them. `ZAN_ALLOW_BUILD=all|PKG,...` does the
+    /// same.
     #[arg(long, value_name = "PKG", num_args = 0.., value_delimiter = ',', require_equals = true)]
     pub allow_build: Option<Vec<String>>,
     /// Continue after a module fails.
