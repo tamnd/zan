@@ -32,7 +32,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
-  SHARDS: native:1:90 native:201:90 multi:3001:60 batteries:3001:15
+  SHARDS: native:1:90 native:201:90 native:9001:4 multi:3001:60 batteries:3001:15
   # Not LEAN: Lake reads that as the path of `lean`.
   LEAN_TAG: v4.37.1
   SECOND_TAG: v4.36.0
