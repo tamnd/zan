@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 
 use zan_imports::Name;
 use zan_trace::{
-    Glob, IndexConfig, IndexStats, LeanOptions, Library, OptionValue, Package, Report, Toolchain,
-    TraceFile, Workspace, trace_workspace, trace_workspace_with,
+    Glob, IndexConfig, IndexStats, LeanOptions, Library, OptionValue, Package, Report, Target,
+    Toolchain, TraceFile, Workspace, trace_workspace, trace_workspace_with,
 };
 
 const TAG: &str = "v4.36.0";
@@ -484,6 +484,36 @@ fn an_old_enough_project_comes_from_the_index() {
     std::fs::write(p.root.join("pmod/Pmod/F.lean"), "import Pmod.A\n").unwrap();
     let fourth = compare(&ws, &config, "new module");
     assert!(fourth.computed > 0, "{fourth:?}");
+}
+
+/// A module that comes in only through the shared library of its library
+/// is in the reports with the index too, also when its file is new.
+#[test]
+fn the_modules_of_a_shared_library_come_from_the_index() {
+    let p = Project::new();
+    let mut ws = workspace(&p.root);
+    let at = |name: &str| {
+        let libs = &ws.packages[1].libs;
+        libs.iter()
+            .position(|l| l.name == Name::parse(name))
+            .unwrap()
+    };
+    let (pre, user) = (at("Pre"), at("UsePre"));
+    ws.targets = Some(vec![Target::Library(1, user)]);
+    ws.packages[1].libs[pre]
+        .globs
+        .push(Glob::Submodules(Name::parse("Pre")));
+    let config = p.config();
+    no_change(&ws, &config, "before");
+    let new = p.root.join("pmod").join("Pre").join("New.lean");
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&new, "import Dep\n").unwrap();
+    compare(&ws, &config, "a new module");
+    no_change(&ws, &config, "a new module");
+    let reports = trace_workspace(&ws);
+    let mut modules: Vec<String> = reports.iter().map(|r| r.module.to_string()).collect();
+    modules.sort();
+    assert_eq!(modules, ["Dep", "Pre", "Pre.New", "UsePre"]);
 }
 
 #[test]

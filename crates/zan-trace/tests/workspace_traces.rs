@@ -257,6 +257,123 @@ fn the_root_of_an_executable_has_the_library_of_the_executable() {
     );
 }
 
+/// Lake links the shared library of a precompiled library from all of its
+/// modules, and first builds the shared libraries of the libraries that
+/// these modules import. So it builds modules that nothing imports.
+#[test]
+fn the_modules_of_a_shared_library_come_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = [
+        ("app", "App", "import Plugin.Used\n"),
+        ("app", "Other", ""),
+        ("plugin", "Plugin.Used", "import Base.Used\n"),
+        ("plugin", "Plugin.Unused", "import Far.Used\n"),
+        ("base", "Base.Used", ""),
+        ("base", "Base.Unused", ""),
+        ("far", "Far.Used", ""),
+        ("far", "Far.Unused", ""),
+        ("far", "Loose", ""),
+    ];
+    for (package, module, text) in sources {
+        let path = module
+            .split('.')
+            .fold(dir.path().join(package), |p, s| p.join(s));
+        let path = path.with_extension("lean");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let all = |package: &str, name: &str| {
+        let mut l = lib(&dir.path().join(package), name);
+        l.globs = vec![Glob::Submodules(Name::parse(name))];
+        l
+    };
+    let one = |package: &str, name: &str| lib(&dir.path().join(package), name);
+    let pkg = |name: &str, libs| package(&dir.path().join(name), name, libs);
+    let mut ws = workspace(dir.path(), "v4.37.1");
+    ws.packages = vec![
+        pkg("app", vec![one("app", "App"), one("app", "Other")]),
+        pkg("plugin", vec![all("plugin", "Plugin")]),
+        pkg("base", vec![all("base", "Base")]),
+        pkg("far", vec![all("far", "Far"), one("far", "Loose")]),
+    ];
+    ws.targets = Some(vec![Target::Library(0, 0)]);
+    let modules = |ws: &Workspace| -> Vec<String> {
+        let reports = trace_workspace(ws);
+        reports.iter().map(|r| r.module.to_string()).collect()
+    };
+    let imports = ["App", "Plugin.Used", "Base.Used"];
+    assert_eq!(modules(&ws), imports, "nothing is precompiled");
+    assert!(!ws.packages.iter().any(Package::brings_modules));
+    let linked = [
+        "App",
+        "Plugin.Unused",
+        "Plugin.Used",
+        "Base.Unused",
+        "Base.Used",
+        "Far.Unused",
+        "Far.Used",
+    ];
+    // `precompileLibrary` of the imported library.
+    ws.packages[1].libs[0].should_precompile = true;
+    assert!(ws.packages[1].brings_modules());
+    assert_eq!(modules(&ws), linked, "the import is precompiled");
+    let reports = trace_workspace(&ws);
+    assert!(matches!(
+        action_of(&reports, "Base.Unused"),
+        Action::Builds(why) if why == "it has no trace"
+    ));
+    // `precompileImports` of the library of the importer.
+    ws.packages[1].libs[0].should_precompile = false;
+    ws.packages[0].libs[0].precompile_imports = true;
+    assert_eq!(modules(&ws), linked, "the importer precompiles its imports");
+    // The precompiled library itself does not load the libraries of its
+    // imports while its modules build.
+    ws.packages[0].libs[0].precompile_imports = false;
+    ws.packages[1].libs[0].should_precompile = true;
+    ws.targets = Some(vec![Target::Module(Name::parse("Plugin.Used"))]);
+    assert_eq!(
+        modules(&ws),
+        ["Plugin.Used", "Base.Used"],
+        "no other library"
+    );
+    // A library that nothing builds asks for nothing.
+    ws.targets = Some(vec![Target::Library(0, 1)]);
+    assert_eq!(modules(&ws), ["Other"], "no import");
+}
+
+/// A module that comes in only through a shared library has its own trace,
+/// as each other module.
+#[test]
+fn a_linked_module_that_nothing_imports_has_its_trace() {
+    let tag = "v4.37.1";
+    let dir = copy(tag);
+    let new = dir.path().join("new");
+    std::fs::create_dir_all(new.join("Plugin")).unwrap();
+    std::fs::write(new.join("App.lean"), "import Plugin\n").unwrap();
+    std::fs::write(new.join("Plugin.lean"), "").unwrap();
+    std::fs::write(new.join("Plugin").join("Extra.lean"), "import Dep\n").unwrap();
+    let mut plugin = lib(&new, "Plugin");
+    plugin.globs = vec![Glob::AndSubmodules(Name::parse("Plugin"))];
+    plugin.should_precompile = true;
+    let mut ws = workspace(dir.path(), tag);
+    ws.packages
+        .push(package(&new, "new", vec![lib(&new, "App"), plugin]));
+    ws.targets = Some(vec![Target::Library(3, 0)]);
+    let reports = trace_workspace(&ws);
+    assert_eq!(reports.len(), 4, "{reports:#?}");
+    assert_eq!(class_of(&reports, "Dep"), &Class::SameTree);
+    assert_eq!(action_of(&reports, "Dep"), &Action::UpToDate);
+    for module in ["Plugin", "Plugin.Extra"] {
+        assert!(
+            matches!(action_of(&reports, module), Action::Builds(_)),
+            "{module}: {:?}",
+            action_of(&reports, module)
+        );
+    }
+    ws.packages[3].libs[1].should_precompile = false;
+    assert_eq!(trace_workspace(&ws).len(), 2, "only App and Plugin");
+}
+
 #[test]
 fn an_untested_tag_gives_unknown() {
     let dir = copy("v4.37.0");
