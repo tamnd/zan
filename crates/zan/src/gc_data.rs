@@ -16,6 +16,9 @@
 //!   [`zan_cache_mathlib::hash_list`]) goes when zan did not write it in
 //!   the keep period. A list that zan removed while a project still uses
 //!   its commits costs one more read of the sources.
+//! - A saved `lean-toolchain` of a commit in `index-v1/lean-toolchain`
+//!   goes when zan did not read it in the keep period. A removal costs
+//!   one more fetch of the commit.
 //! - zan never removes data from `lake-v1`, because it cannot see which
 //!   project uses an artifact, and a removal can cost hours of builds.
 //!   gc only reports its size and the part that is old.
@@ -183,48 +186,73 @@ fn changed(meta: &fs::Metadata) -> SystemTime {
         .unwrap_or_else(|_| SystemTime::now())
 }
 
-/// The lists of module hashes that gc removed, or would remove.
+/// The files of an index directory that gc removed, or would remove.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct SweptLists {
-    /// The number of lists.
+pub(crate) struct SweptFiles {
+    /// The number of files.
     pub(crate) removed: u64,
     /// Their disk bytes.
     pub(crate) bytes: u64,
 }
 
-/// Remove the lists of module hashes that zan did not write in the keep
-/// period, or count them in a dry run. zan reads a list in place of the
-/// sources, so a removal only costs time.
-pub(crate) fn sweep_hash_lists(
+/// An index directory whose files gc removes after the keep period.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IndexFiles {
+    /// The lists of Mathlib module hashes. zan reads a list in place of
+    /// the sources.
+    HashLists,
+    /// The saved `lean-toolchain` files of commits. zan reads one in
+    /// place of a fetch.
+    ToolchainFiles,
+}
+
+impl IndexFiles {
+    /// The directory in `index-v1/`.
+    fn dir(self) -> &'static str {
+        match self {
+            IndexFiles::HashLists => zan_cache_mathlib::hash_list::DIR,
+            IndexFiles::ToolchainFiles => zan_git::TOOLCHAIN_FILES,
+        }
+    }
+
+    /// The number of hex digits in the name of a file.
+    fn name_len(self) -> usize {
+        match self {
+            IndexFiles::HashLists => 16,
+            IndexFiles::ToolchainFiles => 64,
+        }
+    }
+}
+
+/// Remove the files of `files` that zan did not write or read in the keep
+/// period, or count them in a dry run. zan reads these files in place of
+/// slower work, so a removal only costs time.
+pub(crate) fn sweep_index(
     store: &Store,
+    files: IndexFiles,
     keep: Duration,
     now: SystemTime,
     dry_run: bool,
-) -> Result<SweptLists, Diagnostic> {
-    let mut swept = SweptLists::default();
-    let dir = store
-        .root()
-        .join(zan_store::INDEX)
-        .join(zan_cache_mathlib::hash_list::DIR);
+) -> Result<SweptFiles, Diagnostic> {
+    let mut swept = SweptFiles::default();
+    let dir = store.root().join(zan_store::INDEX).join(files.dir());
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(swept),
         Err(e) => return Err(io_error("read directory", &dir, e)),
     };
     for entry in entries.flatten() {
-        // Only the lists, not the temporary files of a list that zan
-        // writes now.
-        let list = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.len() == 16 && name.bytes().all(|b| b.is_ascii_hexdigit()));
+        // Only the files, not the temporary files that zan writes now.
+        let ours = entry.file_name().to_str().is_some_and(|name| {
+            name.len() == files.name_len() && name.bytes().all(|b| b.is_ascii_hexdigit())
+        });
         let Ok(meta) = entry.metadata() else {
             continue;
         };
         let old = meta
             .modified()
             .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= keep));
-        if !list || !meta.is_file() || !old {
+        if !ours || !meta.is_file() || !old {
             continue;
         }
         if !dry_run {
@@ -381,18 +409,52 @@ mod tests {
         ltar(&dir, "00112233445566aa", DAY * 40);
         ltar(&dir, "00112233445566bb", DAY * 2);
         ltar(&dir, ".00112233445566cc.tmp", DAY * 40);
-        let dry = sweep_hash_lists(&store, KEEP, SystemTime::now(), true).unwrap();
-        assert_eq!(dry.removed, 1);
+        let sweep = |dry_run| {
+            sweep_index(
+                &store,
+                IndexFiles::HashLists,
+                KEEP,
+                SystemTime::now(),
+                dry_run,
+            )
+            .unwrap()
+        };
+        assert_eq!(sweep(true).removed, 1);
         assert!(dir.join("00112233445566aa").exists());
-        let swept = sweep_hash_lists(&store, KEEP, SystemTime::now(), false).unwrap();
-        assert_eq!(swept.removed, 1);
+        assert_eq!(sweep(false).removed, 1);
         assert!(!dir.join("00112233445566aa").exists());
         assert!(dir.join("00112233445566bb").exists());
         assert!(dir.join(".00112233445566cc.tmp").exists());
         // No directory is no error.
         fs::remove_dir_all(&dir).unwrap();
-        let swept = sweep_hash_lists(&store, KEEP, SystemTime::now(), false).unwrap();
-        assert_eq!(swept.removed, 0);
+        assert_eq!(sweep(false).removed, 0);
+    }
+
+    #[test]
+    fn saved_toolchain_files_go_after_the_keep_period() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, _) = store(tmp.path());
+        let dir = store
+            .root()
+            .join(zan_store::INDEX)
+            .join(zan_git::TOOLCHAIN_FILES);
+        fs::create_dir_all(&dir).unwrap();
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        ltar(&dir, &old, DAY * 40);
+        ltar(&dir, &new, DAY * 2);
+        ltar(&dir, "00112233445566aa", DAY * 40);
+        let swept = sweep_index(
+            &store,
+            IndexFiles::ToolchainFiles,
+            KEEP,
+            SystemTime::now(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(swept.removed, 1);
+        assert!(!dir.join(&old).exists());
+        assert!(dir.join(&new).exists());
+        assert!(dir.join("00112233445566aa").exists());
     }
 
     #[test]

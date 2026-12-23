@@ -1,6 +1,8 @@
 //! The [`Source`] of `zan outdated`: a [`Peek`] at one remote, and
 //! Reservoir.
 
+use std::collections::HashMap;
+
 use zan_errors::Code;
 use zan_git::{Peek, Rev};
 use zan_imports::Name;
@@ -19,7 +21,8 @@ use crate::update::{git_error, reservoir_error};
 /// trip each, so the first read also fetches the commits that zan
 /// expects next: the release tag of the toolchain, the newest tag and the
 /// tip of the default branch. A read of another commit fetches the
-/// commits of rule 3 together.
+/// commits of rule 3 together. A commit whose `lean-toolchain` the store
+/// saved is not fetched, and zan reads each file once.
 pub(super) struct PeekSource<'p, 'r> {
     peek: Peek<'p>,
     reservoir: &'r Reservoir<'r>,
@@ -32,6 +35,8 @@ pub(super) struct PeekSource<'p, 'r> {
     /// The commits to fetch with the next read of a commit that zan does
     /// not have yet, first batch first.
     batches: Vec<Vec<Rev>>,
+    /// The files that zan read, by commit and path.
+    files: HashMap<(Rev, String), Option<Vec<u8>>>,
 }
 
 impl<'p, 'r> PeekSource<'p, 'r> {
@@ -48,6 +53,7 @@ impl<'p, 'r> PeekSource<'p, 'r> {
             refs: None,
             saved: None,
             batches: Vec::new(),
+            files: HashMap::new(),
         }
     }
 
@@ -99,14 +105,16 @@ impl<'p, 'r> PeekSource<'p, 'r> {
             .collect()
     }
 
-    /// Fetch `rev` and the next batch, if the peek does not have `rev`. If
-    /// the fetch of the batch fails, zan fetches `rev` alone, so that one
-    /// bad commit does not stop the others.
-    fn fetch_for(&mut self, rev: &Rev) {
+    /// Fetch `rev` and the next batch, if the peek does not have `rev`.
+    /// The batch has no commit whose file `path` the store saved. If the
+    /// fetch of the batch fails, zan fetches `rev` alone, so that one bad
+    /// commit does not stop the others.
+    fn fetch_for(&mut self, rev: &Rev, path: &str) {
         if self.peek.has(rev) || self.batches.is_empty() {
             return;
         }
         let mut batch = self.batches.remove(0);
+        batch.retain(|r| self.peek.saved_file(r, path).is_none());
         batch.push(rev.clone());
         // An error here comes again from the fetch of `rev` alone.
         let _ = self.peek.fetch(&batch);
@@ -152,8 +160,19 @@ impl Source for PeekSource<'_, '_> {
             return Err(not_here("read a file of the workspace"));
         };
         let rev = Rev::parse(commit).map_err(|e| git_error(&e))?;
-        self.fetch_for(&rev);
-        self.peek.read_file(&rev, path).map_err(|e| git_error(&e))
+        let key = (rev, path.clone());
+        if let Some(bytes) = self.files.get(&key) {
+            return Ok(bytes.clone());
+        }
+        let (rev, path) = &key;
+        let bytes = if let Some(saved) = self.peek.saved_file(rev, path) {
+            saved.into_bytes()
+        } else {
+            self.fetch_for(rev, path);
+            self.peek.read_file(rev, path).map_err(|e| git_error(&e))?
+        };
+        self.files.insert(key, bytes.clone());
+        Ok(bytes)
     }
 
     fn exists(&mut self, at: &Location) -> Result<bool, SourceError> {

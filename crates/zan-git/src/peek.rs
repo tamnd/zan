@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, NotInStore};
 use crate::git::Git;
-use crate::refs::{self, SavedRefs};
+use crate::refs::SavedRefs;
 use crate::repo::{GitStore, RemoteRefs, Repo, check_path, read_blob, saved_or_offline};
 use crate::rev::Rev;
+use crate::toolchain_file::SavedFile;
 use crate::url::RemoteUrl;
 
 /// The filter of a fetch of [`Peek`]: the commit, its trees and its small
@@ -31,11 +32,18 @@ pub const PEEK_FILTER: &str = "blob:limit=256";
 /// If offline mode is on and the remote is not on the disk, a peek reads
 /// the commits that the repository of the store has.
 ///
+/// zan saves each `lean-toolchain` that a peek reads, as
+/// [`Repo::read_file`] does, and a later read needs no fetch.
+///
 /// The directory is removed when the peek is dropped.
 #[derive(Debug)]
 pub struct Peek<'a> {
     git: &'a Git,
+    store: &'a GitStore,
     dir: PathBuf,
+    /// Whether the repository in `dir` is there. zan makes it before the
+    /// first fetch, so a run that needs no commit makes nothing.
+    made: bool,
     from: RemoteUrl,
     saved: Option<SavedRefs>,
     /// The repository of the store, if git cannot ask the remote.
@@ -49,7 +57,8 @@ impl GitStore {
     ///
     /// # Errors
     ///
-    /// The directory or the repository cannot be made.
+    /// Offline mode is on and the repository of the store cannot be
+    /// opened.
     pub fn peek(&self, from: &RemoteUrl) -> Result<Peek<'_>, Error> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -58,21 +67,14 @@ impl GitStore {
         } else {
             Some(self.open(from)?)
         };
-        let tmp = self.tmp_dir();
-        fs::create_dir_all(tmp).map_err(Error::io("create directory", tmp))?;
-        let dir = tmp.join(format!("peek-{}-{n}", std::process::id()));
-        // A directory that an earlier process with the same id left.
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(Error::io("remove", &dir))?;
-        }
-        let git = self.git();
-        let mut init = git.local();
-        init.args(["init", "--quiet", "--bare", "--template="])
-            .arg(&dir);
-        git.run(init, "init", None)?;
+        let dir = self
+            .tmp_dir()
+            .join(format!("peek-{}-{n}", std::process::id()));
         Ok(Peek {
-            git,
+            git: self.git(),
+            store: self,
             dir,
+            made: false,
             from: from.clone(),
             saved: self.saved_refs(from),
             stored,
@@ -98,14 +100,71 @@ impl Peek<'_> {
         if !self.git.can_ask(&self.from) {
             return saved_or_offline(self.git, self.saved.as_ref(), &self.from);
         }
-        let out = refs::branches_and_tags(self.git, &self.dir, &self.from)?;
+        let out = self.list()?;
         if let Some(saved) = &self.saved {
             saved.write(&out);
         }
         Ok(out)
     }
 
-    /// The directory of the repository.
+    /// `HEAD`, the branches and the tags, in one request and with no
+    /// repository.
+    ///
+    /// With the name `HEAD`, the server sends all refs, also the pull
+    /// requests, and zan keeps only these. This is as much data as the
+    /// request for `HEAD` of [`Repo::ls_remote`], which also asks for the
+    /// branches and tags in a second request. With protocol version 0,
+    /// the server sends all refs in each case.
+    ///
+    /// git needs no repository for `ls-remote`. It runs in `tmp/` of the
+    /// store, and it does not look for a repository above it, because the
+    /// top of the store has an empty `.git` file.
+    fn list(&self) -> Result<RemoteRefs, Error> {
+        let tmp = self.store.tmp_dir();
+        fs::create_dir_all(tmp).map_err(Error::io("create directory", tmp))?;
+        let mut cmd = self.git.remote(&self.from);
+        cmd.current_dir(tmp);
+        if let Some(top) = tmp.parent() {
+            cmd.env("GIT_CEILING_DIRECTORIES", top);
+        }
+        cmd.args([
+            "ls-remote",
+            "--symref",
+            "origin",
+            "HEAD",
+            "refs/heads/*",
+            "refs/tags/*",
+        ]);
+        let output = self.git.run(cmd, "ls-remote", Some(&self.from))?;
+        let mut out = RemoteRefs::parse(&String::from_utf8_lossy(&output.stdout));
+        out.refs.retain(|r| {
+            r.name == "HEAD"
+                || r.name.starts_with("refs/heads/")
+                || r.name.starts_with("refs/tags/")
+        });
+        Ok(out)
+    }
+
+    /// Makes the repository in `dir`, if it is not there.
+    fn make(&mut self) -> Result<(), Error> {
+        if self.made {
+            return Ok(());
+        }
+        let tmp = self.store.tmp_dir();
+        fs::create_dir_all(tmp).map_err(Error::io("create directory", tmp))?;
+        // A directory that an earlier process with the same id left.
+        if self.dir.exists() {
+            fs::remove_dir_all(&self.dir).map_err(Error::io("remove", &self.dir))?;
+        }
+        let mut init = self.git.local();
+        init.args(["init", "--quiet", "--bare", "--template="])
+            .arg(&self.dir);
+        self.git.run(init, "init", None)?;
+        self.made = true;
+        Ok(())
+    }
+
+    /// The directory of the repository. It is there only after a fetch.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -144,16 +203,21 @@ impl Peek<'_> {
                 missing: NotInStore::Commit(todo[0].to_string()),
             });
         }
+        self.make()?;
+        // The repository is removed at the end, so git need not clean it.
         let mut cmd = self.git.remote(&self.from);
-        cmd.arg("--git-dir").arg(&self.dir).args([
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--depth=1",
-            &format!("--filter={PEEK_FILTER}"),
-            "origin",
-        ]);
+        cmd.args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+            .arg("--git-dir")
+            .arg(&self.dir)
+            .args([
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--depth=1",
+                &format!("--filter={PEEK_FILTER}"),
+                "origin",
+            ]);
         for rev in &todo {
             cmd.arg(format!("+{rev}:refs/zan/{rev}"));
         }
@@ -172,11 +236,24 @@ impl Peek<'_> {
     /// As [`Repo::read_file`](crate::Repo::read_file).
     pub fn read_file(&mut self, rev: &Rev, path: &str) -> Result<Option<Vec<u8>>, Error> {
         check_path(path)?;
+        if let Some(saved) = self.saved_file(rev, path) {
+            return Ok(saved.into_bytes());
+        }
         if let Some(repo) = self.stored_with(rev)? {
             return repo.read_file(rev, path, &self.from);
         }
         self.fetch(std::slice::from_ref(rev))?;
-        read_blob(self.git, &self.dir, rev, path, &self.from)
+        let bytes = read_blob(self.git, &self.dir, rev, path, &self.from)?;
+        self.store
+            .save_file(&self.from, rev, path, bytes.as_deref());
+        Ok(bytes)
+    }
+
+    /// The saved `lean-toolchain` at `path` in the commit `rev`, as
+    /// [`GitStore::saved_file`] gives it. A read of a saved file needs no
+    /// fetch.
+    pub fn saved_file(&self, rev: &Rev, path: &str) -> Option<SavedFile> {
+        self.store.saved_file(&self.from, rev, path)
     }
 
     /// The commit of the object `oid` in the remote, as

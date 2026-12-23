@@ -21,6 +21,7 @@ use crate::git::{Git, GitVersion};
 use crate::pack::RevPack;
 use crate::refs::{self, SavedRefs};
 use crate::rev::Rev;
+use crate::toolchain_file::{Entry, SavedFile, is_toolchain_file};
 use crate::url::{RemoteUrl, RepoId};
 
 /// The bucket of the store that holds the git repositories.
@@ -64,6 +65,7 @@ pub struct GitStore {
     git: Git,
     dir: PathBuf,
     refs: PathBuf,
+    toolchain_files: PathBuf,
     tmp: PathBuf,
     root: PathBuf,
     sync: bool,
@@ -85,6 +87,10 @@ impl GitStore {
             git,
             dir: store.root().join(BUCKET),
             refs: store.root().join(zan_store::INDEX).join("refs"),
+            toolchain_files: store
+                .root()
+                .join(zan_store::INDEX)
+                .join(crate::TOOLCHAIN_FILES),
             tmp: store.tmp().to_path_buf(),
             root: store.root().to_path_buf(),
             sync: store.syncs(),
@@ -181,6 +187,27 @@ impl GitStore {
     /// of a mirror have their own file.
     pub(crate) fn saved_refs(&self, url: &RemoteUrl) -> Option<SavedRefs> {
         SavedRefs::new(&self.refs, &self.git.asked(url))
+    }
+
+    /// The saved file of `path` at the commit `rev` of `url`, if zan saves
+    /// that file: see [`crate::toolchain_file`].
+    fn toolchain_file(&self, url: &RemoteUrl, rev: &Rev, path: &str) -> Option<Entry> {
+        is_toolchain_file(path).then(|| Entry::new(&self.toolchain_files, url, rev, path))
+    }
+
+    /// The saved answer for the `lean-toolchain` at `path` in the commit
+    /// `rev` of `url`, or `None` if zan saved nothing. Other files than
+    /// `lean-toolchain` are not saved.
+    pub fn saved_file(&self, url: &RemoteUrl, rev: &Rev, path: &str) -> Option<SavedFile> {
+        self.toolchain_file(url, rev, path)?.read()
+    }
+
+    /// Saves the result of a read of `path` at `rev` of `url`, if it is a
+    /// `lean-toolchain`. `bytes` is `None` if the commit has no file there.
+    pub(crate) fn save_file(&self, url: &RemoteUrl, rev: &Rev, path: &str, bytes: Option<&[u8]>) {
+        if let Some(file) = self.toolchain_file(url, rev, path) {
+            file.write(bytes);
+        }
     }
 
     /// The `tmp/` directory of the store.
@@ -298,6 +325,10 @@ impl Repo<'_> {
     /// store does not have them. Gives `None` if the commit has nothing at
     /// `path`, and [`Error::NotAFile`] if it has a directory, a symbolic
     /// link or a submodule there. A failed fetch is an error, not `None`.
+    ///
+    /// zan saves each `lean-toolchain` that it reads, and also that a
+    /// commit has none. A later read gives the saved answer, with no fetch
+    /// and also offline.
     pub fn read_file(
         &self,
         rev: &Rev,
@@ -305,10 +336,15 @@ impl Repo<'_> {
         from: &RemoteUrl,
     ) -> Result<Option<Vec<u8>>, Error> {
         check_path(path)?;
+        if let Some(saved) = self.store.saved_file(from, rev, path) {
+            return Ok(saved.into_bytes());
+        }
         let _lock = self.lock()?;
         self.prepare()?;
         self.fetch_locked(rev, from)?;
-        read_blob(&self.store.git, &self.path, rev, path, from)
+        let bytes = read_blob(&self.store.git, &self.path, rev, path, from)?;
+        self.store.save_file(from, rev, path, bytes.as_deref());
+        Ok(bytes)
     }
 
     /// Whether the commit `rev` has a file, a directory, a symbolic link

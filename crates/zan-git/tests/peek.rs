@@ -5,7 +5,7 @@ mod common;
 use std::fs;
 
 use common::Fixture;
-use zan_git::{GitStore, Rev};
+use zan_git::{GitStore, Rev, SavedFile};
 
 #[test]
 fn a_peek_lists_branches_tags_and_head_only() {
@@ -88,4 +88,50 @@ fn a_peek_fetches_many_commits_at_once_and_finds_commits() {
     assert_eq!(peek.commit_of(&tag).unwrap().as_ref(), Some(&fx.revs[1]));
     let missing: Rev = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
     assert_eq!(peek.commit_of(&missing).unwrap(), None);
+}
+
+#[test]
+fn a_peek_saves_lean_toolchain_and_reads_it_again_with_no_fetch() {
+    let fx = Fixture::new();
+    let toolchain = b"leanprover/lean4:v4.37.0\n";
+    fs::write(fx.path("up").join("lean-toolchain"), toolchain).unwrap();
+    let c3 = fx.add_commit(&["add", "lean-toolchain"]);
+    let c0 = &fx.revs[0];
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let mut peek = repos.peek(&fx.remote()).unwrap();
+    // A peek makes its repository only for a fetch.
+    peek.ls_remote().unwrap();
+    assert!(!peek.dir().exists());
+    assert_eq!(
+        peek.read_file(&c3, "lean-toolchain").unwrap().unwrap(),
+        toolchain
+    );
+    assert_eq!(peek.read_file(c0, "lean-toolchain").unwrap(), None);
+    drop(peek);
+
+    // The remote is away, and the saved answers are still there.
+    fx.go_offline();
+    let mut peek = repos.peek(&fx.remote()).unwrap();
+    assert_eq!(
+        peek.saved_file(&c3, "lean-toolchain"),
+        Some(SavedFile::File(toolchain.to_vec()))
+    );
+    assert_eq!(
+        peek.read_file(&c3, "lean-toolchain").unwrap().unwrap(),
+        toolchain
+    );
+    assert_eq!(peek.read_file(c0, "lean-toolchain").unwrap(), None);
+    assert!(!peek.dir().exists());
+    // zan saves no other file.
+    assert_eq!(peek.saved_file(&c3, "Dep.lean"), None);
+    assert!(peek.read_file(&c3, "Dep.lean").is_err());
+    // The store repository reads the same saved file.
+    let repo = repos.open(&fx.remote()).unwrap();
+    assert_eq!(
+        repo.read_file(&c3, "lean-toolchain", &fx.remote())
+            .unwrap()
+            .unwrap(),
+        toolchain
+    );
 }
