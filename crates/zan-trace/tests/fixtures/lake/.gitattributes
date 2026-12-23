@@ -1,0 +1,2 @@
+# Keep the bytes that Lake read and wrote, also the CRLF line ends.
+* -text

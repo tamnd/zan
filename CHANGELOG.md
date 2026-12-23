@@ -60,6 +60,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### For zan developers
 
 - The new crate `zan-trace` reads and writes Lake's `.trace` and `.hash` files with the same bytes as Lake v4.36.0.
+- `zan-trace` computes the trace of a Lean module as `lake build` of Lake v4.32.0, v4.36.0, v4.37.0 and v4.38.0-rc2 does. For any other Lake tag, native libraries in the trace and `compiler.postponeCompile`, it gives "unknown" with a reason. A module that depends on a custom target takes the subtree of the target from the trace on the disk, and zan marks it as recorded.
 - `zan_store::store_usage` measures the store, and `StoreUsage::measure` then measures a list of directories against it. For each directory it gives the bytes that only the directory uses and the bytes of files that it shares with the store.
 - The test `an_old_git_is_a_clear_error` of `zan-git` no longer fails now and then with "Text file busy" on Linux. A child that another test thread started at the same moment could hold the write handle of the fake `git` script. Now a separate shell writes the script.
 - `cargo doc` with `-D warnings` no longer fails on links to private functions in the docs of `zan-self` and `zan-store`.

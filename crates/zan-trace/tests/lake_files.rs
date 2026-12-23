@@ -1,6 +1,6 @@
 //! Read and write `.trace` files that Lake wrote, and compare the bytes.
 //!
-//! The fixtures come from real builds with Lake v4.36.0:
+//! The fixtures in `v4.36.0` come from real builds with Lake v4.36.0:
 //!
 //! - `pmod`: a project that uses the module system, with `public import`,
 //!   `meta import`, `import all`, `leanOptions`, `moreLeanArgs`,
@@ -10,6 +10,9 @@
 //!   file is in the Git repository of `ProofWidgets`, and it has a newline at
 //!   the end that Lake did not write. Lake reads it all the same.
 //! - `taocp` (in `zan-hash`): a module that imports `Mathlib.Init`.
+//!
+//! The fixtures in `lake/<tag>` come from builds with Lake v4.32.0, v4.36.0,
+//! v4.37.0 and v4.38.0-rc2. `tests/module_traces.rs` tells what they hold.
 
 use std::path::{Path, PathBuf};
 

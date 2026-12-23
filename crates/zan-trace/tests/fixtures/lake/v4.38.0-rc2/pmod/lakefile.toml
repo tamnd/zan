@@ -1,0 +1,47 @@
+name = "pmod"
+defaultTargets = ["Pmod"]
+moreLeanArgs = ["-DmaxHeartbeats=400000"]
+weakLeanArgs = ["-DmaxRecDepth=600"]
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+pp.unicode.fun = true
+pp.proofs = true
+pp.oneline = false
+pp.mvars = true
+pp.fieldNotation.generalized = true
+pp.deepTerms.threshold = 60
+trace.profiler.output = "⋯ \"x\""
+linter.unusedVariables = false
+linter.missingDocs = false
+maxSynthPendingDepth = 3
+synthInstance.maxHeartbeats = 30000
+trace.Meta.synthInstance = false
+diagnostics.threshold = 25
+
+[[require]]
+name = "dep"
+path = "../dep"
+
+[[lean_lib]]
+name = "Pmod"
+
+[[lean_lib]]
+name = "Plain"
+platformIndependent = true
+
+[[lean_lib]]
+name = "Plat"
+platformIndependent = false
+
+[[lean_lib]]
+name = "Pre"
+precompileModules = true
+
+[[lean_lib]]
+name = "UsePre"
+
+[[lean_lib]]
+name = "Crlf"
+moreLeanArgs = ["-DmaxRecDepth=700"]

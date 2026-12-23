@@ -1,6 +1,6 @@
 [package]
 name = "zan-trace"
-description = "Read and write Lake's .trace and .hash files."
+description = "Read and write Lake's .trace and .hash files, and compute module traces."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ exclude = ["tests/**"]
 serde_json.workspace = true
 zan-errors.workspace = true
 zan-hash.workspace = true
+zan-imports.workspace = true
 
 [lints]
 workspace = true
