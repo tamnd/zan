@@ -197,6 +197,9 @@ codes! {
     /// A file of a package is not as in its pin, or a build file is not
     /// as in its trace.
     HashMismatch = ("0319", Error, "A file does not match its pin or its trace"),
+    /// Lake changes the files of a package before it builds, so the files on
+    /// the disk do not say what it builds.
+    PackagesChange = ("0320", Error, "Lake changes the packages first, so zan cannot tell what it builds"),
 
     /// No set of versions satisfies the requirements.
     NoSolution = ("0401", Error, "No set of versions satisfies the requirements"),

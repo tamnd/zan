@@ -130,6 +130,7 @@ impl Out {
             Unknown::Config(s) => (14, s),
             Unknown::Artifact(s) => (15, s),
             Unknown::CacheService(s) => (16, s),
+            Unknown::Checkout(s) => (17, s),
         };
         self.u8(tag);
         self.str(text);
@@ -355,6 +356,7 @@ impl<'a> In<'a> {
             14 => Unknown::Config(s),
             15 => Unknown::Artifact(s),
             16 => Unknown::CacheService(s),
+            17 => Unknown::Checkout(s),
             _ => return None,
         })
     }

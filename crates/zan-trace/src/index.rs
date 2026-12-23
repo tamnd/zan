@@ -196,6 +196,7 @@ fn library_key(k: &mut Key, lib: &Library) {
         custom_deps,
         known_dep,
         unknown,
+        checkout,
     } = lib;
     k.put("library", name);
     k.put("src_dir", src_dir);
@@ -209,6 +210,7 @@ fn library_key(k: &mut Key, lib: &Library) {
     k.put("custom_deps", custom_deps);
     k.put("known_dep", known_dep);
     k.put("unknown", unknown);
+    k.put("checkout", checkout);
 }
 
 /// Which facts a run may keep.
@@ -714,6 +716,7 @@ mod tests {
             custom_deps: None,
             known_dep: None,
             unknown: None,
+            checkout: None,
         };
         let pkg = Package {
             name: zan_imports::Name::parse("p"),
@@ -816,6 +819,9 @@ mod tests {
             }),
             ("unknown", |ws| {
                 ws.packages[0].libs[0].unknown = Some("u".to_owned());
+            }),
+            ("checkout", |ws| {
+                ws.packages[0].libs[0].checkout = Some("c".to_owned());
             }),
         ];
         let base = key(&sample(), "salt");

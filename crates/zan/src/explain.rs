@@ -62,6 +62,15 @@ pub(crate) struct Answer {
     cause: Option<Cause>,
 }
 
+impl Answer {
+    /// The module that zan cannot tell because Lake changes the files of a
+    /// package first, if it is the cause.
+    pub(crate) fn away(&self) -> Option<&Name> {
+        let cause = self.cause.as_ref()?;
+        (cause.unknown == Some("checkout")).then(|| self.chain.last().map(|l| &l.module))?
+    }
+}
+
 /// What the next step of the chain is.
 enum Step {
     UpToDate,
@@ -135,6 +144,10 @@ impl<'a> Facts<'a> {
     fn step(&self, r: &Report) -> Step {
         if r.action == Action::UpToDate {
             return Step::UpToDate;
+        }
+        // Lake checks out the package before it downloads a build of it.
+        if let Action::Unknown(why @ Unknown::Checkout(_)) = &r.action {
+            return Step::Cause(unknown_cause(why.kind(), why.to_string()));
         }
         let download = r.package.as_ref().and_then(|p| self.loaded.download(p));
         if let (Some(why), Some(package)) = (download, &r.package) {

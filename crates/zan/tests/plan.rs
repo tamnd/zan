@@ -10,7 +10,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -83,6 +83,10 @@ impl Ws {
     }
 
     fn zan(&self, args: &[&str]) -> Output {
+        self.zan_with(args, &[])
+    }
+
+    fn zan_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let home = self.root.join("home");
         Command::new(BIN)
             .args(args)
@@ -103,6 +107,8 @@ impl Ws {
             .env("ZAN_CACHE_DIR", home.join("cache"))
             .env("ZAN_CONFIG_DIR", home.join("config"))
             .env("ELAN_HOME", home.join("elan"))
+            .env_remove("ZAN_TRACE_INDEX")
+            .envs(env.iter().copied())
             .output()
             .unwrap()
     }
@@ -128,6 +134,11 @@ impl Ws {
     /// Make each output in the cache of the probe complete: the fields
     /// that `lake translate-config` cannot give are empty, not unknown.
     fn complete_probe_outputs(&self) {
+        self.complete_outputs(1);
+    }
+
+    /// The same for the outputs of `n` packages.
+    fn complete_outputs(&self, n: usize) {
         let dir = self.project().join(".lake/zan/probe");
         let mut changed = 0;
         for entry in fs::read_dir(&dir).unwrap() {
@@ -144,7 +155,7 @@ impl Ws {
             fs::write(&path, serde_json::to_vec(&output).unwrap()).unwrap();
             changed += 1;
         }
-        assert_eq!(changed, 1, "the outputs in {}", dir.display());
+        assert_eq!(changed, n, "the outputs in {}", dir.display());
     }
 }
 
@@ -427,5 +438,282 @@ fn build_holds_the_manifest() {
     assert_eq!(
         fs::read_to_string(&log).unwrap(),
         "build Demo any\nbuild Demo file\nbuild Demo file\n"
+    );
+}
+
+/// Run git in `dir` and give its output.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "user.name=zan",
+            "-c",
+            "user.email=zan@example.invalid",
+        ])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+const DEP: &str = "demo/.lake/packages/dep";
+const OVERRIDES: &str = "demo/.lake/package-overrides.json";
+
+impl Ws {
+    /// The project `demo`, whose module imports `Dep` of the Git package
+    /// `dep`. The clone has two commits, and the first is at `HEAD`. The
+    /// result has both.
+    fn with_dep() -> (Self, String, String) {
+        let ws = Self::new();
+        // Lake runs in a copy of the package with `-f FILE`.
+        common::write_program(
+            &ws.root
+                .join("home/cache/toolchains-v1/leanprover--lean4---v4.36.0/bin/lake"),
+            "#!/bin/sh\nfor out; do :; done\ncp \"$2\" \"$out\"\n",
+        );
+        let require = "\n[[require]]\nname = \"dep\"\ngit = \"https://example.invalid/dep\"\n";
+        ws.write("demo/lakefile.toml", &format!("{LAKEFILE}{require}"));
+        ws.write("demo/Demo.lean", "import Dep\ndef hello := 1\n");
+        ws.write(
+            &format!("{DEP}/lakefile.toml"),
+            "name = \"dep\"\n\n[[lean_lib]]\nname = \"Dep\"\n",
+        );
+        ws.write(&format!("{DEP}/Dep.lean"), "def one := 1\n");
+        ws.write(&format!("{DEP}/.gitignore"), ".lake\n");
+        let dep = ws.root.join(DEP);
+        git(&dep, &["init", "-q"]);
+        git(&dep, &["add", "-A"]);
+        git(&dep, &["commit", "-q", "-m", "one"]);
+        let one = git(&dep, &["rev-parse", "HEAD"]);
+        ws.write(&format!("{DEP}/Dep.lean"), "def two := 2\n");
+        git(&dep, &["commit", "-q", "-a", "-m", "two"]);
+        let two = git(&dep, &["rev-parse", "HEAD"]);
+        git(&dep, &["checkout", "-q", "--detach", &one]);
+        ws.write("demo/lake-manifest.json", &manifest(&git_entry(&one)));
+        ws.dep_plan(false, 0);
+        ws.complete_outputs(2);
+        (ws, one, two)
+    }
+
+    /// Run `zan --json plan Demo`, which must exit with `code`. The result
+    /// is the data of the `result` event, and stdout.
+    fn dep_plan(&self, index: bool, code: i32) -> (Value, String) {
+        let index: &[(&str, &str)] = if index {
+            &[("ZAN_TRACE_INDEX", "1")]
+        } else {
+            &[]
+        };
+        let out = self.zan_with(&["--json", "plan", "Demo"], index);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|event| event["type"] == "result");
+        let Some(result) = result else {
+            return (Value::Null, stdout);
+        };
+        assert_eq!(result["ok"], code == 0, "{stdout}");
+        assert_eq!(result["exit_code"], code, "{stdout}");
+        (result["data"].clone(), stdout)
+    }
+
+    /// zan plans the build of both modules, with and without the index.
+    fn dep_known(&self, at: &str) {
+        for index in [false, true] {
+            let (data, stdout) = self.dep_plan(index, 0);
+            assert_eq!(data["unknown"], serde_json::json!([]), "{at}: {stdout}");
+            assert_eq!(data["exact"], true, "{at}: {stdout}");
+        }
+    }
+
+    /// zan cannot tell for both modules, with and without the index, for
+    /// a reason with `why`. The error has the reason too, and the hint has
+    /// `hint`.
+    fn dep_unknown(&self, at: &str, why: &str, hint: &str) {
+        for index in [false, true] {
+            let (data, stdout) = self.dep_plan(index, 1);
+            assert_eq!(modules(&data, "unknown"), ["Demo", "Dep"], "{at}: {stdout}");
+            assert_eq!(data["up_to_date"], serde_json::json!([]), "{at}: {stdout}");
+            let dep = &data["unknown"][1];
+            assert_eq!(dep["kind"], "checkout", "{at}: {stdout}");
+            assert_eq!(dep["package"], "dep", "{at}: {stdout}");
+            let reason = dep["reason"].as_str().unwrap();
+            assert!(reason.contains(why), "{at}: {reason}");
+            assert!(stdout.contains("Z0320"), "{at}: {stdout}");
+        }
+        let out = self.zan(&["plan", "Demo"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("error[Z0320]"), "{at}: {stderr}");
+        assert!(stderr.contains(why), "{at}: {stderr}");
+        assert!(stderr.contains(hint), "{at}: {stderr}");
+    }
+}
+
+fn manifest(packages: &str) -> String {
+    format!(
+        r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "name": "demo", "lakeDir": ".lake", "packages": [{packages}]}}"#
+    )
+}
+
+fn git_entry(rev: &str) -> String {
+    format!(
+        r#"{{"type": "git", "name": "dep", "url": "https://example.invalid/dep", "rev": "{rev}", "inputRev": null, "scope": "", "subDir": null, "inherited": false, "manifestFile": "lake-manifest.json", "configFile": "lakefile.toml"}}"#
+    )
+}
+
+fn path_entry(dir: &str) -> String {
+    format!(
+        r#"{{"type": "path", "name": "dep", "dir": "{dir}", "scope": "", "inherited": false, "manifestFile": "lake-manifest.json", "configFile": "lakefile.toml"}}"#
+    )
+}
+
+#[test]
+fn a_clone_at_another_commit_is_unknown() {
+    let (ws, one, two) = Ws::with_dep();
+    let file = "demo/lake-manifest.json";
+    ws.dep_known("the commit of the manifest");
+    // Lake keeps a changed file at the right commit.
+    ws.write(&format!("{DEP}/Dep.lean"), "def mine := 1\n");
+    ws.dep_known("a changed file");
+    git(&ws.root.join(DEP), &["checkout", "-q", "-f", &one]);
+
+    ws.write(file, &manifest(&git_entry(&two)));
+    let why = format!(
+        "the clone of `dep` is at {}, and Lake checks out {} of lake-manifest.json",
+        &one[..7],
+        &two[..7]
+    );
+    // No remote branch has the commits, so `zan sync` keeps the clone.
+    let hint = format!("git -C .lake/packages/dep checkout --detach {two}");
+    ws.dep_unknown("another commit", &why, &hint);
+    let out = ws.zan(&["why-rebuild", "Demo"]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains(&why) && text.contains("Z0320"), "{text}");
+
+    // The command of the hint makes the plan exact.
+    git(&ws.root.join(DEP), &["checkout", "-q", "--detach", &two]);
+    ws.dep_known("after the checkout");
+
+    // A tag and a short hash: Lake asks the remote, also when the clone has
+    // the commit.
+    git(&ws.root.join(DEP), &["tag", "v2"]);
+    for rev in ["v2", &two[..7]] {
+        ws.write(file, &manifest(&git_entry(rev)));
+        ws.dep_unknown(rev, "Lake asks the remote", "Run `lake build`");
+    }
+
+    // The directory of a path dependency stays as it is.
+    ws.write(file, &manifest(&path_entry(".lake/packages/dep")));
+    ws.dep_known("a path dependency");
+}
+
+#[test]
+fn a_worktree_and_a_directory_with_no_git() {
+    let (ws, one, two) = Ws::with_dep();
+    let dep = ws.root.join(DEP);
+    let main = ws.root.join("main");
+    fs::rename(&dep, &main).unwrap();
+    git(&main, &["checkout", "-q", "main"]);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            dep.to_str().unwrap(),
+            &one,
+        ],
+    );
+    ws.dep_known("a worktree");
+    ws.write("demo/lake-manifest.json", &manifest(&git_entry(&two)));
+    ws.dep_unknown(
+        "a worktree at another commit",
+        "the clone of `dep` is at",
+        "Run ",
+    );
+    fs::remove_file(dep.join(".git")).unwrap();
+    ws.dep_unknown("no clone", "`dep` has no Git clone", "Run `lake build`");
+}
+
+#[test]
+fn the_package_overrides_of_lake() {
+    let (ws, one, two) = Ws::with_dep();
+    ws.write(OVERRIDES, &manifest(&git_entry(&two)));
+    let why = format!(
+        "Lake checks out {} of .lake/package-overrides.json",
+        &two[..7]
+    );
+    ws.dep_unknown("another commit", &why, "Run `lake build`");
+    // The clone has the commit of the overrides and not of the manifest.
+    git(&ws.root.join(DEP), &["checkout", "-q", "--detach", &two]);
+    ws.dep_known("the commit of the overrides");
+    git(&ws.root.join(DEP), &["checkout", "-q", "--detach", &one]);
+
+    ws.write(OVERRIDES, &manifest(&path_entry("../other")));
+    ws.dep_unknown("another directory", "another source", "Run `lake build`");
+    ws.write(OVERRIDES, &manifest(&path_entry(".lake/packages/dep")));
+    ws.dep_known("the same directory");
+    // An entry that the manifest does not have.
+    let other = git_entry(&two).replace("\"dep\"", "\"other\"");
+    ws.write(OVERRIDES, &manifest(&other));
+    ws.dep_known("another package");
+
+    // Lake stops when it cannot read the file.
+    ws.write(OVERRIDES, "{");
+    let (data, stdout) = ws.dep_plan(false, 1);
+    assert_eq!(data, Value::Null, "{stdout}");
+    assert!(stdout.contains("package-overrides.json"), "{stdout}");
+}
+
+#[test]
+fn dependencies_with_no_manifest_give_no_plan() {
+    let (ws, _, _) = Ws::with_dep();
+    let file = ws.project().join("lake-manifest.json");
+    fs::remove_file(&file).unwrap();
+    let why = "lakefile.toml has dependencies, but there is no lake-manifest.json";
+    for args in [["plan", "Demo"], ["why-rebuild", "Demo"]] {
+        let out = ws.zan(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(
+            stderr.contains("error[Z0320]") && stderr.contains(why),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Run `zan sync`"), "{stderr}");
+    }
+    let (data, stdout) = ws.dep_plan(false, 1);
+    assert_eq!(data, Value::Null, "{stdout}");
+    ws.write("demo/lake-manifest.json", &manifest(""));
+    let (_, stdout) = ws.dep_plan(true, 1);
+    assert!(
+        stdout.contains("lake-manifest.json has no package"),
+        "{stdout}"
     );
 }

@@ -453,6 +453,7 @@ fn library(
         custom_deps,
         known_dep,
         unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
+        checkout: None,
         name,
     })
 }

@@ -322,9 +322,13 @@ fn sort(loaded: &Loaded, reports: &[Report]) -> Plan {
             kind,
             job: None,
         };
+        // Lake checks out a package before it downloads a build of it, so
+        // that reason comes first.
+        let checkout = matches!(r.action, Action::Unknown(Unknown::Checkout(_)));
         let download = r
             .package
             .as_ref()
+            .filter(|_| !checkout)
             .and_then(|p| index.get(p))
             .and_then(|&p| loaded.targets[p].download.as_deref());
         match (&r.action, download) {
@@ -349,20 +353,13 @@ fn sort(loaded: &Loaded, reports: &[Report]) -> Plan {
                 plan.may_build.push(entry(why, None));
             }
             (Action::Mismatch(why), None) => plan.mismatch.push(entry(why.clone(), None)),
-            (Action::Unknown(why), None) => plan.unknown.push(unknown(r, why)),
+            (Action::Unknown(why), None) => plan.unknown.push(Entry {
+                kind: Some(why.kind()),
+                ..entry(why.to_string(), None)
+            }),
         }
     }
     plan
-}
-
-fn unknown(r: &Report, why: &Unknown) -> Entry {
-    Entry {
-        module: r.module.clone(),
-        package: r.package.clone(),
-        reason: why.to_string(),
-        kind: Some(why.kind()),
-        job: None,
-    }
 }
 
 /// The targets of `lake build SPECS`, as `parseTargetSpecs` in

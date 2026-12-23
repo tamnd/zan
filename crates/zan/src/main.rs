@@ -14,6 +14,7 @@ mod active;
 mod build;
 mod cache;
 mod cache_get;
+mod checkout;
 mod clock;
 mod deps;
 mod doctor;
