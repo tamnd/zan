@@ -10,9 +10,9 @@
 //!
 //! `zan build` always has the gate. The `lake` proxy has it only with
 //! `ZAN_BUILD_GATE=1`, and only for `lake build` with flags that the gate
-//! knows. For other flags, a checkout that is not at the commit of the
-//! manifest, or a lakefile with no saved probe output, Lake runs as it
-//! runs with no gate.
+//! knows. For other flags, or a lakefile with no saved probe output, Lake
+//! runs as it runs with no gate. A checkout that is not at the commit of
+//! the manifest has its own rules (see `moved`).
 //!
 //! `zan build --allow-build[=PKG,...]` and `ZAN_ALLOW_BUILD=all|PKG,...`
 //! let Lake compile the modules of these packages, with one Z0211 warning
@@ -34,6 +34,10 @@ use zan_trace::{Action, Class, Report};
 use crate::Output;
 use crate::explain::Facts;
 use crate::plan::{Lakefiles, Project};
+
+mod moved;
+
+pub(crate) use moved::{Moved, Mover, decide as moved, movers};
 
 /// The variable that turns on the gate of the `lake` proxy.
 const GATE_VAR: &str = "ZAN_BUILD_GATE";
@@ -241,26 +245,14 @@ fn cached_packages(ws: &zan_workspace::Workspace) -> HashSet<Name> {
         .collect()
 }
 
-/// The first Git package of the manifest whose clone is not at the commit
-/// of the manifest. Lake checks out that commit first, so the plan of the
-/// files on the disk does not tell what Lake builds.
-pub(crate) fn moved_package(root: &Path, manifest: &Manifest) -> Option<Name> {
-    let packages = manifest.packages_dir.as_deref().unwrap_or(PACKAGES_DIR);
-    manifest.packages.iter().find_map(|p| {
-        let Source::Git { rev, .. } = &p.source else {
-            return None;
-        };
-        let clone = root.join(packages).join(p.name.to_string_unescaped());
-        (crate::lock::clone_head(&clone).as_deref() != Some(rev.as_str())).then(|| p.name.clone())
-    })
-}
-
-/// Check the plan of the targets of `command` in `project`.
+/// Check the plan of the targets of `command` in `project`. `moving` has
+/// the clones that are not at the commits of the manifest.
 pub(crate) fn check(
     project: &Project,
     plan: &zan_plan::Plan,
     allow: &Allow,
     command: &Command<'_>,
+    moving: (&[Mover], &GlobalArgs),
 ) -> Verdict {
     let cached = cached_packages(&project.ws);
     let mut groups: Vec<Group> = Vec::new();
@@ -322,7 +314,7 @@ pub(crate) fn check(
         });
         return Verdict::Go { allowed, unsure };
     }
-    Verdict::Stop(refuse(project, &refused, command))
+    Verdict::Stop(refuse(project, &refused, command, moving))
 }
 
 /// The package of `entry`, if the module is a cached module.
@@ -339,7 +331,12 @@ fn modules(n: usize) -> String {
 }
 
 /// The error for the refused groups.
-fn refuse(project: &Project, refused: &[Group], command: &Command<'_>) -> Diagnostic {
+fn refuse(
+    project: &Project,
+    refused: &[Group],
+    command: &Command<'_>,
+    (movers, global): (&[Mover], &GlobalArgs),
+) -> Diagnostic {
     let total: usize = refused.iter().map(|g| g.builds.len()).sum();
     let message = match refused {
         [one] => format!(
@@ -385,10 +382,6 @@ fn refuse(project: &Project, refused: &[Group], command: &Command<'_>) -> Diagno
         .iter()
         .filter(|r| names.contains(&r.module) && has_no_files(r))
         .count();
-    let mathlib = mathlib(&project.ws);
-    let toolchain = mathlib
-        .as_ref()
-        .and_then(|m| other_toolchain(&m.dir, &project.toolchain));
     let packages: Vec<String> = refused
         .iter()
         .map(|g| g.package.to_string_unescaped())
@@ -397,6 +390,16 @@ fn refuse(project: &Project, refused: &[Group], command: &Command<'_>) -> Diagno
         "Run `{}` to compile them",
         command.allowed(&packages.join(","))
     );
+    // The plan is for the checkouts on the disk. `zan cache get` does not
+    // move a clone, and the `lean-toolchain` of Mathlib is not the one of
+    // the commit that Lake checks out.
+    if !movers.is_empty() {
+        return moved::moved_hint(diagnostic, movers, global).hint(allow_hint);
+    }
+    let mathlib = mathlib(&project.ws);
+    let toolchain = mathlib
+        .as_ref()
+        .and_then(|m| other_toolchain(&m.dir, &project.toolchain));
     if let Some(wanted) = toolchain {
         return diagnostic
             .cause(format!(
@@ -513,11 +516,34 @@ impl Record {
             needed: value["needed"].as_bool()?,
         })
     }
+
+    /// This record after `old`, the record of an earlier get. A get of
+    /// the needed modules after a full get of the same commit and
+    /// toolchain does not make the files of the full get go away, so the
+    /// record stays a full get, with the larger count of missing files.
+    fn after(self, old: Option<&Record>) -> Record {
+        match old {
+            Some(old)
+                if self.needed
+                    && !old.needed
+                    && old.rev == self.rev
+                    && old.toolchain == self.toolchain =>
+            {
+                Record {
+                    needed: false,
+                    missing: self.missing.max(old.missing),
+                    ..self
+                }
+            }
+            _ => self,
+        }
+    }
 }
 
 /// Write the record of a `zan cache get` for Mathlib in the project in
-/// `root`.
+/// `root`, after the record that is there.
 pub(crate) fn save_record(root: &Path, record: &Record) -> Result<(), zan_fs::Error> {
+    let record = record.clone().after(read_record(root).as_ref());
     let path = root.join(RECORD);
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
@@ -620,7 +646,13 @@ enum Proxy {
     /// The gate cannot check the build, for this reason.
     Skip(String),
     /// The gate checked the build.
-    Checked(Verdict),
+    Checked {
+        verdict: Verdict,
+        /// The warnings about moved packages.
+        warnings: Vec<String>,
+        /// The notes for `-v`.
+        notes: Vec<String>,
+    },
 }
 
 /// The gate of the `lake` proxy. `args[0]` is the program, and Lake runs
@@ -647,7 +679,7 @@ pub(crate) fn lake(args: &[OsString], cwd: &Path, global: &GlobalArgs) -> Result
         LakeArgs::Skip(flag) => Proxy::Skip(format!("`lake build` has `{flag}`")),
         LakeArgs::Build { targets, dir } => {
             let root = dir.map_or_else(|| cwd.to_path_buf(), |d| cwd.join(d));
-            lake_build(&root, &targets, &words, global)
+            lake_build(&root, &targets, &words, global, &out)
         }
     };
     match proxy {
@@ -660,19 +692,40 @@ pub(crate) fn lake(args: &[OsString], cwd: &Path, global: &GlobalArgs) -> Result
             }
             Ok(())
         }
-        Proxy::Checked(Verdict::Go { allowed, .. }) => {
+        Proxy::Checked {
+            verdict: Verdict::Go { allowed, .. },
+            warnings,
+            notes,
+        } => {
             for diagnostic in &allowed {
                 out.warn_diagnostic(diagnostic);
             }
+            for warning in &warnings {
+                out.warn(warning);
+            }
+            if verbose {
+                for note in &notes {
+                    out.note(note);
+                }
+            }
             Ok(())
         }
-        Proxy::Checked(Verdict::Stop(diagnostic)) => Err(diagnostic),
+        Proxy::Checked {
+            verdict: Verdict::Stop(diagnostic),
+            ..
+        } => Err(diagnostic),
     }
 }
 
 /// The gate for `lake build TARGETS` in `root`. `words` are the
 /// arguments of `lake`.
-fn lake_build(root: &Path, targets: &[String], words: &[String], global: &GlobalArgs) -> Proxy {
+fn lake_build(
+    root: &Path,
+    targets: &[String],
+    words: &[String],
+    global: &GlobalArgs,
+    out: &Output,
+) -> Proxy {
     // A project with no Mathlib costs one read of the manifest.
     let Ok(bytes) = fs::read(root.join("lake-manifest.json")) else {
         return Proxy::Silent;
@@ -683,11 +736,7 @@ fn lake_build(root: &Path, targets: &[String], words: &[String], global: &Global
     if !has_mathlib(&manifest) {
         return Proxy::Silent;
     }
-    if let Some(name) = moved_package(root, &manifest) {
-        return Proxy::Skip(format!(
-            "the checkout of `{name}` is not at the commit of the manifest"
-        ));
-    }
+    let movers = movers(root, &manifest);
     let global = GlobalArgs {
         directory: Some(root.to_path_buf()),
         project: None,
@@ -701,7 +750,7 @@ fn lake_build(root: &Path, targets: &[String], words: &[String], global: &Global
     if fs::canonicalize(&project.root).ok() != fs::canonicalize(root).ok() {
         return Proxy::Skip(format!("{} is not the root of a workspace", root.display()));
     }
-    let plan = match zan_plan::plan(&mut project.loaded, targets) {
+    let mut plan = match zan_plan::plan(&mut project.loaded, targets) {
         Ok(plan) => plan,
         Err(e) => return Proxy::Skip(e.to_string()),
     };
@@ -709,7 +758,42 @@ fn lake_build(root: &Path, targets: &[String], words: &[String], global: &Global
         return Proxy::Skip(format!("zan does not plan {part}"));
     }
     let allow = Allow::from_env(None);
-    Proxy::Checked(check(&project, &plan, &allow, &Command::Lake(words)))
+    let command = Command::Lake(words);
+    let mut warnings = Vec::new();
+    let mut notes = Vec::new();
+    if !movers.is_empty() {
+        match moved(&project, &movers, &allow, &command, &global, out) {
+            Moved::Skip(why) => return Proxy::Skip(why),
+            Moved::Stop(diagnostic) => {
+                return Proxy::Checked {
+                    verdict: Verdict::Stop(diagnostic),
+                    warnings,
+                    notes,
+                };
+            }
+            Moved::Unsure(why, ignore) => {
+                warnings.push(why);
+                ignore.apply(&mut plan);
+            }
+            Moved::Usual(more, ignore) => {
+                notes = more;
+                ignore.apply(&mut plan);
+            }
+        }
+    }
+    let verdict = check(&project, &plan, &allow, &command, (&movers, &global));
+    if let Verdict::Go {
+        unsure: Some(unsure),
+        ..
+    } = &verdict
+    {
+        notes.push(unsure.clone());
+    }
+    Proxy::Checked {
+        verdict,
+        warnings,
+        notes,
+    }
 }
 
 #[cfg(test)]
@@ -903,6 +987,30 @@ mod tests {
         };
         save_record(dir.path(), &mathlib).unwrap();
         assert_eq!(read_record(dir.path()), Some(mathlib));
+    }
+
+    // A full get and then `zan cache get --needed` for the same commit:
+    // the cause must not say that only the imported modules came.
+    #[test]
+    fn a_needed_get_after_a_full_get_stays_full() {
+        let dir = tempfile::tempdir().unwrap();
+        save_record(dir.path(), &record(REV, 7, false)).unwrap();
+        save_record(dir.path(), &record(REV, 2, true)).unwrap();
+        assert_eq!(read_record(dir.path()), Some(record(REV, 7, false)));
+        // A needed get for another commit or toolchain replaces it.
+        save_record(dir.path(), &record("0000000", 2, true)).unwrap();
+        assert_eq!(read_record(dir.path()), Some(record("0000000", 2, true)));
+        let other = Record {
+            toolchain: "leanprover/lean4:v4.37.0".to_owned(),
+            ..record("0000000", 0, true)
+        };
+        save_record(dir.path(), &record("0000000", 0, false)).unwrap();
+        save_record(dir.path(), &other).unwrap();
+        assert_eq!(read_record(dir.path()), Some(other));
+        // A full get after a needed get is a full get.
+        save_record(dir.path(), &record(REV, 0, true)).unwrap();
+        save_record(dir.path(), &record(REV, 1, false)).unwrap();
+        assert_eq!(read_record(dir.path()), Some(record(REV, 1, false)));
     }
 
     #[test]

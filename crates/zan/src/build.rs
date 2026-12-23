@@ -22,7 +22,7 @@ use zan_cli::args::{BuildArgs, GlobalArgs};
 use zan_errors::{Diagnostic, Exit};
 
 use crate::Output;
-use crate::gate::{Allow, Command, Verdict};
+use crate::gate::{Allow, Command, Moved, Verdict};
 use crate::pinned::Hold;
 
 /// `zan build TARGETS`.
@@ -89,23 +89,42 @@ fn check(
             return root(global);
         }
     };
-    if let Some(manifest) = project.ws.manifest.as_ref()
-        && crate::gate::has_mathlib(manifest)
-        && let Some(name) = crate::gate::moved_package(&project.root, manifest)
-    {
-        out.warn(&format!(
-            "the checkout of `{name}` is not at the commit of the manifest, so zan does not check the build. `zan sync` puts it at that commit"
-        ));
-        return Ok(project.root);
-    }
-    let plan = match zan_plan::plan(&mut project.loaded, &args.targets) {
+    let movers = match project.ws.manifest.as_ref() {
+        Some(manifest) if crate::gate::has_mathlib(manifest) => {
+            crate::gate::movers(&project.root, manifest)
+        }
+        _ => Vec::new(),
+    };
+    let mut plan = match zan_plan::plan(&mut project.loaded, &args.targets) {
         Ok(plan) => plan,
         Err(e) => {
             cannot_plan(out, &e.to_string());
             return Ok(project.root);
         }
     };
-    match crate::gate::check(&project, &plan, allow, &Command::Zan(&args.targets)) {
+    let command = Command::Zan(&args.targets);
+    if !movers.is_empty() {
+        match crate::gate::moved(&project, &movers, allow, &command, global, out) {
+            Moved::Stop(diagnostic) => return Err(diagnostic),
+            Moved::Skip(why) => {
+                cannot_plan(out, &why);
+                return Ok(project.root);
+            }
+            Moved::Unsure(why, ignore) => {
+                out.warn(&why);
+                ignore.apply(&mut plan);
+            }
+            Moved::Usual(notes, ignore) => {
+                if global.verbose > 0 {
+                    for note in &notes {
+                        out.note(note);
+                    }
+                }
+                ignore.apply(&mut plan);
+            }
+        }
+    }
+    match crate::gate::check(&project, &plan, allow, &command, (&movers, global)) {
         Verdict::Stop(diagnostic) => Err(diagnostic),
         Verdict::Go { allowed, unsure } => {
             for diagnostic in &allowed {

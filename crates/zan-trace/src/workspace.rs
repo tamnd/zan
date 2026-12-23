@@ -457,15 +457,21 @@ impl Context<'_> {
         *self.restorable[p]
             .get_or_init(|| {
                 Kept::of(|| {
-                    let dir = self
-                        .ws
-                        .lake_cache
-                        .join("outputs")
-                        .join(pkg.name.to_string_unescaped());
-                    probe::read_dir(&dir).is_ok_and(|mut d| d.next().is_some())
+                    cache_may_have_outputs(&self.ws.lake_cache, &pkg.name.to_string_unescaped())
                 })
             })
             .get()
+    }
+}
+
+/// Whether Lake's artifact cache `lake_cache` (`Workspace.lake_cache`) can
+/// have outputs of the package `package`: `outputs/PACKAGE` has an entry,
+/// or zan cannot read the directory. A directory that is not there has no
+/// outputs.
+pub fn cache_may_have_outputs(lake_cache: &Path, package: &str) -> bool {
+    match probe::read_dir(&lake_cache.join("outputs").join(package)) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != ErrorKind::NotFound,
     }
 }
 
@@ -1405,6 +1411,22 @@ fn walk(dir: &Path, prefix: &Name, out: &mut Vec<Name>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_outputs_in_the_artifact_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        assert!(!cache_may_have_outputs(cache, "mathlib"));
+        let outputs = cache.join("outputs");
+        std::fs::create_dir_all(outputs.join("mathlib")).unwrap();
+        assert!(!cache_may_have_outputs(cache, "mathlib"));
+        std::fs::write(outputs.join("mathlib/0123.json"), "{}").unwrap();
+        assert!(cache_may_have_outputs(cache, "mathlib"));
+        assert!(!cache_may_have_outputs(cache, "batteries"));
+        // zan cannot read it as a directory, so it can have outputs.
+        std::fs::write(outputs.join("batteries"), "").unwrap();
+        assert!(cache_may_have_outputs(cache, "batteries"));
+    }
 
     #[test]
     fn globs_match_as_in_lake() {

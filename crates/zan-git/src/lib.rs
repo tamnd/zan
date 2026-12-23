@@ -65,7 +65,7 @@ mod tree;
 mod url;
 mod verify;
 
-pub use clone::CloneState;
+pub use clone::{Change, ChangedPath, CloneState};
 pub use error::{Error, NotInStore};
 pub use files::Files;
 pub use git::{Git, GitVersion, MIN_VERSION};
