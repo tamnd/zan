@@ -1,0 +1,125 @@
+name: clone_proto_bench
+
+# Temporary: the prototype of `--link-mode clone` on XFS, btrfs and APFS:
+# time and disk of the first and the extra project, kill tests, stalls and
+# the hash proof. Not for main.
+on:
+  push:
+    branches: [clone-proto-bench]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  LEAN: v4.37.1
+  # The run of the harness: 1 round and all parts. Then 4 rounds and no
+  # other parts. APFS runs last.
+  ROUNDS: "1"
+  SECTIONS: content lake kill stall proof
+
+jobs:
+  linux:
+    name: ${{ matrix.fs }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [xfs, btrfs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Tools
+        run: |
+          command -v mkfs.xfs > /dev/null && command -v mkfs.btrfs > /dev/null \
+            || { sudo apt-get update -q && sudo apt-get install -y -q xfsprogs btrfs-progs; }
+          uname -r
+          nproc
+      - name: Build
+        run: |
+          cargo build --release --locked -p zan
+          cargo build --release --locked --manifest-path .github/scripts/cpb/clonebench/Cargo.toml
+          cp target/release/zan .github/scripts/cpb/clonebench/target/release/clonebench "$RUNNER_TEMP/"
+          rm -rf target .github/scripts/cpb/clonebench/target
+      - name: Toolchains
+        id: tc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          newest=$(gh api 'repos/leanprover/lean4/releases?per_page=20' \
+            --jq '[.[].tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-rc[0-9]+)?$"))][0]')
+          list=$(printf '%s\n' v4.29.0 "$LEAN" "$newest" | sort -u | tr '\n' ' ')
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          for v in $list; do
+            ZAN_HOME=$RUNNER_TEMP/home-keep ZAN_CACHE_DIR=$RUNNER_TEMP/keep "$RUNNER_TEMP/zan" toolchain install "leanprover/lean4:$v"
+          done
+      - name: Measure
+        env:
+          FS: ${{ matrix.fs }}
+          VERSIONS: ${{ steps.tc.outputs.list }}
+        run: |
+          set -euo pipefail
+          M=/mnt/cpb
+          img=$RUNNER_TEMP/cpb.img
+          truncate -s 80G "$img"
+          case $FS in
+            xfs) mkfs.xfs -q -f "$img" ;;
+            btrfs) mkfs.btrfs -q -f "$img" ;;
+          esac
+          sudo mkdir -p "$M"
+          sudo mount -o loop "$img" "$M"
+          sudo chown "$(id -u):$(id -g)" "$M"
+          # shellcheck disable=SC2086
+          bash .github/scripts/cpb/cpb.sh "$FS" "$M" "$RUNNER_TEMP/zan" "$RUNNER_TEMP/clonebench" \
+            "$RUNNER_TEMP/keep" ${VERSIONS//v/} | tee -a "$GITHUB_STEP_SUMMARY"
+
+  macos:
+    name: apfs
+    if: ${{ false }}
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          df -h /
+          sw_vers
+          sysctl -n hw.ncpu
+          bash --version | head -1
+          cargo build --release --locked -p zan
+          cargo build --release --locked --manifest-path .github/scripts/cpb/clonebench/Cargo.toml
+          cp target/release/zan .github/scripts/cpb/clonebench/target/release/clonebench "$RUNNER_TEMP/"
+          rm -rf target .github/scripts/cpb/clonebench/target
+      - name: Toolchains
+        id: tc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          newest=$(gh api 'repos/leanprover/lean4/releases?per_page=20' \
+            --jq '[.[].tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-rc[0-9]+)?$"))][0]')
+          list=$(printf '%s\n' v4.29.0 "$LEAN" "$newest" | sort -u | tr '\n' ' ')
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          for v in $list; do
+            ZAN_HOME=$RUNNER_TEMP/home-keep ZAN_CACHE_DIR=$RUNNER_TEMP/keep "$RUNNER_TEMP/zan" toolchain install "leanprover/lean4:$v"
+          done
+      - name: Measure
+        env:
+          VERSIONS: ${{ steps.tc.outputs.list }}
+        run: |
+          set -euo pipefail
+          M=$RUNNER_TEMP/cpb
+          mkdir -p "$M"
+          diskutil info / | grep -E 'File System Personality|Volume Name' || true
+          sudo mdutil -i off / > /dev/null 2>&1 || true
+          # shellcheck disable=SC2086
+          bash .github/scripts/cpb/cpb.sh apfs "$M" "$RUNNER_TEMP/zan" "$RUNNER_TEMP/clonebench" \
+            "$RUNNER_TEMP/keep" ${VERSIONS//v/} | tee -a "$GITHUB_STEP_SUMMARY"
