@@ -207,6 +207,7 @@ fn archives(
     let result = Project::open(ws).and_then(|project| {
         let options = Options {
             items: Vec::new(),
+            needed: false,
             force_download: false,
             force_unpack: false,
             unpack: true,

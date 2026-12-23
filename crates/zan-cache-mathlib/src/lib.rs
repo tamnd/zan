@@ -38,6 +38,7 @@ mod unpack;
 pub mod archives;
 pub mod hash;
 pub mod location;
+pub mod needed;
 pub mod project;
 pub mod roots;
 pub mod verify;
@@ -68,11 +69,15 @@ use crate::unchecked::Journal;
 use crate::unpack::{Item, Unpacker};
 
 /// What the user asks for.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Modules and paths, as `lake exe cache get` takes them. Empty means
     /// all of Mathlib.
     pub items: Vec<String>,
+    /// Get only the modules that the files of the project import, with
+    /// their imports (see [`needed`]). `items` must then be empty.
+    pub needed: bool,
     /// Download each file again, also if it is in the cache.
     pub force_download: bool,
     /// Unpack each file again, also if the build files are there.
@@ -185,6 +190,8 @@ impl fmt::Debug for Leantar<'_> {
 pub enum Event {
     /// A message for the user that does not stop the command.
     Warning(String),
+    /// A detail for the user who asks for more output.
+    Detail(String),
     /// zan has the hashes. `cached` files are in the cache and
     /// `to_download` files are not.
     Hashed {
@@ -237,6 +244,30 @@ pub struct Summary {
     pub unpacked: usize,
     /// The files that were unpacked already.
     pub up_to_date: usize,
+    /// For a get of the modules that the project needs: the modules that a
+    /// get of all would have. `None` for other gets, and when the project
+    /// imports no module of the cache.
+    pub all: Option<usize>,
+    /// For a get of the modules that the project needs: a digest of the
+    /// hashes of its modules (see [`closure_digest`]). A cache of the
+    /// build of the project can name the closure with it.
+    pub closure: Option<u64>,
+}
+
+/// The FNV-1a hash of the sorted `hashes`, as little-endian bytes. The same
+/// set of modules gives the same digest on each machine and in each
+/// version of zan.
+#[must_use]
+pub fn closure_digest(hashes: impl IntoIterator<Item = u64>) -> u64 {
+    let mut sorted: Vec<u64> = hashes.into_iter().collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in sorted.iter().flat_map(|hash| hash.to_le_bytes()) {
+        digest ^= u64::from(byte);
+        digest = digest.wrapping_mul(0x0100_0000_01b3);
+    }
+    digest
 }
 
 /// The number of threads for hashing and for stats.
@@ -250,8 +281,9 @@ fn threads() -> usize {
 /// every file up to date.
 ///
 /// This reads no source and no trace. It only stats the files that the
-/// record names. A `get` with `items`, or with `force_download`,
-/// `force_unpack` or without `unpack`, has no record, so it gives `None`.
+/// record names. A `get` with `items` or `needed`, or with
+/// `force_download`, `force_unpack` or without `unpack`, has no record, so
+/// it gives `None`.
 ///
 /// `cache_dir` and `leantar` are the paths of [`Context`].
 pub fn fresh(
@@ -277,7 +309,11 @@ pub fn fresh(
 /// A `get` with these options writes a record when it ends with every
 /// file in place.
 fn keeps_record(options: &Options) -> bool {
-    options.items.is_empty() && options.unpack && !options.force_download && !options.force_unpack
+    options.items.is_empty()
+        && !options.needed
+        && options.unpack
+        && !options.force_download
+        && !options.force_unpack
 }
 
 /// The key of the record: the version of zan and the paths that the
@@ -327,19 +363,10 @@ pub fn get(
             failed.why()
         )));
     })?;
-    let roots = roots::resolve(project, &options.items)?;
-    let hashes = hash::hash_modules(project, &roots, threads)?;
-    for path in &hashes.missing_sources {
-        report(Event::Warning(format!(
-            "{} not found. Skipping all files that depend on it.",
-            path.display()
-        )));
-    }
-    for name in &hashes.uncovered {
-        report(Event::Warning(format!(
-            "{name} is not covered by the olean cache."
-        )));
-    }
+    let Some((hashes, all)) = hash_roots(project, options, threads, report)? else {
+        return Ok(Summary::default());
+    };
+    warn_gaps(&hashes, report);
 
     fs::create_dir_all(&cx.cache_dir).map_err(|e| Error::io("create", &cx.cache_dir, e))?;
     if let Some(staging) = &cx.staging {
@@ -381,7 +408,11 @@ pub fn get(
     let mut counts = job.counts;
     counts.error(unpacked)?;
     let names = hashes.modules.iter().map(|module| ltar_name(module.hash));
-    archives::save(project.root(), names, !options.items.is_empty());
+    archives::save(
+        project.root(),
+        names,
+        !options.items.is_empty() || options.needed,
+    );
     let summary = Summary {
         modules: hashes.modules.len(),
         cached: cached.len(),
@@ -390,6 +421,10 @@ pub fn get(
         missing: counts.missing.into_inner(),
         unpacked: counts.unpacked.into_inner(),
         up_to_date: counts.up_to_date.into_inner(),
+        all,
+        closure: options
+            .needed
+            .then(|| closure_digest(hashes.modules.iter().map(|module| module.hash))),
     };
     let complete =
         summary.missing == 0 && hashes.missing_sources.is_empty() && hashes.uncovered.is_empty();
@@ -423,6 +458,82 @@ pub fn get(
         state::save(project.root(), &key, summary.modules as u64, entries);
     }
     Ok(summary)
+}
+
+/// The hashes of the modules that `options` ask for. For a get of the
+/// modules that the project needs, also the number of modules of a get of
+/// all. `None` when the project imports no module of the cache.
+fn hash_roots(
+    project: &Project,
+    options: &Options,
+    threads: usize,
+    report: &(dyn Fn(Event) + Sync),
+) -> Result<Option<(Hashes, Option<usize>)>, Error> {
+    if !options.needed {
+        let roots = roots::resolve(project, &options.items)?;
+        return Ok(Some((hash::hash_modules(project, &roots, threads)?, None)));
+    }
+    if !options.items.is_empty() {
+        return Err(Error::BadArgument {
+            argument: "--needed".to_owned(),
+            reason: "it takes no modules".to_owned(),
+        });
+    }
+    let needed = needed::find(project, threads)?;
+    report_needed(&needed, report);
+    if needed.roots.is_empty() {
+        return Ok(None);
+    }
+    let everything = roots::resolve(project, &[])?;
+    let (hashes, all) = hash::hash_and_count(project, &needed.roots, &everything, threads)?;
+    Ok(Some((hashes, Some(all))))
+}
+
+/// Warn for the sources that are missing and for the modules that the
+/// cache does not cover.
+fn warn_gaps(hashes: &Hashes, report: &(dyn Fn(Event) + Sync)) {
+    for path in &hashes.missing_sources {
+        report(Event::Warning(format!(
+            "{} not found. Skipping all files that depend on it.",
+            path.display()
+        )));
+    }
+    for name in &hashes.uncovered {
+        report(Event::Warning(format!(
+            "{name} is not covered by the olean cache."
+        )));
+    }
+}
+
+/// Tell what [`needed::find`] found.
+fn report_needed(needed: &needed::Needed, report: &(dyn Fn(Event) + Sync)) {
+    for (path, why) in &needed.unreadable {
+        report(Event::Warning(format!(
+            "zan cannot read the imports of `{}`: {why}. It gets no module for that file.",
+            path.display()
+        )));
+    }
+    for name in &needed.absent {
+        report(Event::Detail(format!(
+            "No source file has the module `{name}`, which a file of the project imports. zan does not get it."
+        )));
+    }
+    let packages = if needed.packages.is_empty() {
+        String::new()
+    } else {
+        format!(" and of {}", needed.packages.join(", "))
+    };
+    report(Event::Detail(format!(
+        "Read the imports of {} {} of the project{packages}: {} {} of the Mathlib cache.",
+        needed.files,
+        if needed.files == 1 { "file" } else { "files" },
+        needed.roots.len(),
+        if needed.roots.len() == 1 {
+            "module"
+        } else {
+            "modules"
+        },
+    )));
 }
 
 /// The stamps of the files other than sources that the hashes depend on:
@@ -896,6 +1007,13 @@ fn is_unpacked(project: &Project, module: &Module, ltar: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_closure_digest_depends_on_the_set_only() {
+        assert_eq!(closure_digest([2, 1, 2]), 0x7717_9803_63c8_e066);
+        assert_eq!(closure_digest([1, 2]), closure_digest([2, 1]));
+        assert_ne!(closure_digest([1, 2]), closure_digest([1, 3]));
+    }
 
     #[test]
     fn leantar_processes_follow_cores_and_memory() {
