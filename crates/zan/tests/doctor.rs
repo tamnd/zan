@@ -279,6 +279,29 @@ fn a_long_project_path_is_a_warning() {
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "needs a ReFS volume in ZAN_TEST_REFS"]
+fn doctor_names_the_link_mode_on_refs() {
+    let root = std::env::var_os("ZAN_TEST_REFS").expect("ZAN_TEST_REFS is not set");
+    let cache = tempfile::tempdir_in(PathBuf::from(root)).unwrap();
+    let home = Home::new();
+    home.store();
+    for name in ["VERSION", "CACHEDIR.TAG"] {
+        let from = home.root.join("cache").join(name);
+        fs::copy(from, cache.path().join(name)).unwrap();
+    }
+    let dir = cache.path().to_str().unwrap();
+    let stdout = text(&home.run(&[], &[("ZAN_CACHE_DIR", dir)]).stdout);
+    assert!(
+        stdout.contains(
+            "  ✓ link mode: hardlink works in the store; the file system can \
+             clone files, but zan does not use this on Windows yet"
+        ),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn a_bad_manifest_is_a_problem() {
     let home = Home::new();
     home.file("proj/lakefile.lean", "import Lake\n");

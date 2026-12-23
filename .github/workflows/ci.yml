@@ -89,6 +89,29 @@ jobs:
           done
           # One binary of `zan` and one of `zan-git`.
           [ "${count}" -eq 2 ]
+      # NTFS cannot clone blocks. A Dev Drive is a ReFS volume. This step
+      # fails if Windows makes none, and the tests fail if they get none.
+      - name: Make a Dev Drive
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: ./.github/scripts/dev-drive.ps1 -Letter V -Image "${env:RUNNER_TEMP}\dev.vhdx"
+      - name: Test block cloning on the Dev Drive
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        env:
+          ZAN_TEST_REFS: 'V:\'
+        run: >-
+          cargo nextest run --workspace --locked --run-ignored only --test-threads 1
+          -E 'binary(refs) or test(doctor_names_the_link_mode_on_refs)'
+      # The locks, the renames and the store on the Dev Drive.
+      - name: Test the store on the Dev Drive
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory V:\tmp | Out-Null
+          $env:TMP = "V:\tmp"
+          $env:TEMP = "V:\tmp"
+          cargo nextest run --workspace --locked -E 'package(zan-fs) or package(zan-store)'
       - run: cargo test --workspace --doc --locked
 
   installer:

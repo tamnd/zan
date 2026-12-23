@@ -646,27 +646,48 @@ pub(super) fn link_mode(d: &mut Doctor<'_>) {
         Some(dir) => format!("between the store and {}", d.show(dir)),
         None => "in the store".to_owned(),
     };
-    let check = match works.first() {
+    d.push(link_check(&works, &place, cfg!(windows)));
+}
+
+/// The check for the link modes that work at `place`, the best mode first.
+/// On Windows, no command of zan uses clones, so the check names the mode
+/// that zan uses.
+fn link_check(works: &[LinkMode], place: &str, windows: bool) -> Check {
+    let clone = works.contains(&LinkMode::Clone);
+    let used = works
+        .iter()
+        .find(|mode| !(windows && **mode == LinkMode::Clone));
+    match used {
         Some(LinkMode::Clone) => Check::ok("link mode", "probe", format!("clone works {place}")),
-        Some(LinkMode::Hardlink) => Check::ok(
-            "link mode",
-            "probe",
-            format!("hardlink works {place}; clone does not work on this file system"),
-        ),
+        Some(LinkMode::Hardlink) => {
+            let why = if clone {
+                "the file system can clone files, but zan does not use this on Windows yet"
+            } else {
+                "clone does not work on this file system"
+            };
+            Check::ok(
+                "link mode",
+                "probe",
+                format!("hardlink works {place}; {why}"),
+            )
+        }
         Some(LinkMode::Copy) => Check::warn(
             "link mode",
             "probe",
             format!("only copy works {place}, so each project uses more disk space"),
         )
-        .fix("set ZAN_CACHE_DIR to a directory on the disk of your projects")
+        .fix(if clone {
+            "keep the store and your projects on an NTFS disk, which has hard links"
+        } else {
+            "set ZAN_CACHE_DIR to a directory on the disk of your projects"
+        })
         .code(Code::LinkFallback),
         None => Check::fail(
             "link mode",
             "probe",
             format!("zan cannot put a file of the store {place}"),
         ),
-    };
-    d.push(check);
+    }
 }
 
 /// The Lake directory of the project in the current directory.
@@ -877,6 +898,7 @@ fn writable(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::doctor::Status;
 
     #[test]
     fn a_hint_becomes_a_fix_line() {
@@ -885,6 +907,33 @@ mod tests {
             "run `zan toolchain default stable`"
         );
         assert_eq!(lower_first(""), "");
+    }
+
+    #[test]
+    fn the_link_mode_is_the_one_that_zan_uses() {
+        let check = |works: &[LinkMode], windows| link_check(works, "in the store", windows);
+        let all = check(&LinkMode::ALL, false);
+        assert_eq!(all.detail, "clone works in the store");
+        let all = check(&LinkMode::ALL, true);
+        assert_eq!(all.status, Status::Ok);
+        assert_eq!(
+            all.detail,
+            "hardlink works in the store; the file system can clone files, \
+             but zan does not use this on Windows yet"
+        );
+        for windows in [false, true] {
+            let ntfs = check(&[LinkMode::Hardlink, LinkMode::Copy], windows);
+            assert_eq!(
+                ntfs.detail,
+                "hardlink works in the store; clone does not work on this file system"
+            );
+        }
+        let no_links = check(&[LinkMode::Clone, LinkMode::Copy], true);
+        assert_eq!(no_links.status, Status::Warn);
+        assert!(no_links.fix.unwrap().contains("NTFS"));
+        let copy = check(&[LinkMode::Copy], true);
+        assert!(copy.fix.unwrap().contains("ZAN_CACHE_DIR"));
+        assert_eq!(check(&[], true).status, Status::Fail);
     }
 
     #[test]
