@@ -6,9 +6,15 @@
 //! elan. `elan show`, `elan toolchain list`, `elan default` and
 //! `elan override` also give the output of elan 4.5.0. `elan default` and
 //! `elan override` change elan's `settings.toml` as elan does: the user
-//! asked elan to change it. `elan which` maps to `zan toolchain which`. For
-//! the other commands of elan, the proxy writes an error with the zan
-//! command to use.
+//! asked elan to change it. `elan which` maps to `zan toolchain which`.
+//!
+//! vscode-lean4 also runs `elan toolchain install`, `elan toolchain
+//! uninstall`, `elan self update` and `elan self uninstall -y`, and looks at
+//! the exit code and stderr. The first two install into the store of zan and
+//! remove from it. `elan self update` updates zan. `elan self uninstall`
+//! always fails: the extension has a menu entry that uninstalls elan, and
+//! it must not remove zan. For the other commands of elan, the proxy writes
+//! an error with the zan command to use.
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -17,32 +23,36 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use zan_cli::args::GlobalArgs;
-use zan_errors::{Diagnostic, Exit};
+use zan_errors::{Code, Diagnostic, Exit};
 use zan_output::Style;
 use zan_toolchain::elan::settings::{ElanSettings, override_key};
 use zan_toolchain::elan::{ELAN_COMPAT_VERSION, Gc, Net, StateDump};
-use zan_toolchain::{Request, Settings};
+use zan_toolchain::{Error, Request, Settings};
 
 use crate::toolchain::Context;
-use crate::{Output, VERSION, active, usage_error};
+use crate::{Output, VERSION, active, selfcmd, toolchain, usage_error};
 
 const HELP: &str = "\
 zan's elan proxy
 
-zan runs a small set of elan commands, with the output of elan 4.5.0.
+zan runs the elan commands that editors use, with the output of elan 4.5.0.
 
 Usage: elan <COMMAND>
 
 Commands:
-  show                     Write the installed and the active toolchains
-  default <TOOLCHAIN>      Set the default toolchain in elan's settings
-  toolchain list           Write the installed toolchains
-  toolchain gc --json      Write the used and unused toolchains as JSON
-  override list            Write the directory overrides of elan
-  override set <TOOLCHAIN> Set the override for the current directory
-  override unset           Remove the override for the current directory
-  dump-state [--no-net]    Write the state of the toolchains as JSON
-  which <COMMAND>          Write the path of a program in the active toolchain
+  show                              Write the installed and the active toolchains
+  default <TOOLCHAIN>               Set the default toolchain in elan's settings
+  toolchain list                    Write the installed toolchains
+  toolchain install <TOOLCHAIN>...  Install toolchains into the store of zan
+  toolchain uninstall <TOOLCHAIN>...
+                                    Remove toolchains from the store of zan
+  toolchain gc --json               Write the used and unused toolchains as JSON
+  override list                     Write the directory overrides of elan
+  override set <TOOLCHAIN>          Set the override for the current directory
+  override unset                    Remove the override for the current directory
+  dump-state [--no-net]             Write the state of the toolchains as JSON
+  which <COMMAND>                   Write the path of a program in the active toolchain
+  self update                       Update zan
 
 Options:
   -h, --help       Write this help
@@ -50,6 +60,10 @@ Options:
 
 Run `zan --help` for the commands of zan.
 ";
+
+/// The error of `elan self uninstall`. vscode-lean4 shows it to the user.
+const SELF_UNINSTALL: &str =
+    "this is zan's elan-compatible CLI; to remove zan run: zan self uninstall";
 
 /// Run `elan` with the arguments `args`. `args[0]` is the program name.
 pub(crate) fn run(args: &[OsString]) -> ExitCode {
@@ -95,19 +109,13 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
                 .map_err(|e| e.to_diagnostic())
         }),
         ["toolchain", "list", flag, ..] => unexpected("toolchain list", flag),
-        ["toolchain", "gc", rest @ ..] => {
-            if let Some(flag) = rest.iter().find(|w| !matches!(**w, "--json" | "--delete")) {
-                return unexpected("toolchain gc", flag);
-            }
-            if rest.contains(&"--delete") || !rest.contains(&"--json") {
-                return not_handled(
-                    "toolchain gc",
-                    "run `elan toolchain gc --json` to see the unused toolchains, \
-                     then `zan toolchain uninstall <toolchain>`",
-                );
-            }
-            gc()
+        ["install", names @ ..] | ["toolchain", "install", names @ ..] => {
+            toolchains("install", names, install)
         }
+        ["uninstall", names @ ..] | ["toolchain", "uninstall" | "remove", names @ ..] => {
+            toolchains("uninstall", names, uninstall)
+        }
+        ["toolchain", "gc", rest @ ..] => gc(rest),
         ["override", "list"] => command(|cx, _, _| list_overrides(cx)),
         ["override", "list", flag, ..] => unexpected("override list", flag),
         ["override", "set" | "add", name] if !name.starts_with('-') => {
@@ -129,13 +137,22 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
             out.finish(active::which(tool, &global, &out))
         }
         ["which", ..] => usage_error("`elan which` takes one program name"),
-        [command, rest @ ..] => match hint(command, rest) {
+        ["self", "update"] => {
+            let global = GlobalArgs::from_env();
+            let out = Output::new(&global);
+            out.finish(selfcmd::update(None, false, &global, &out))
+        }
+        ["self", "update", flag, ..] => unexpected("self update", flag),
+        ["self", "uninstall", ..] => {
+            Output::new(&GlobalArgs::from_env()).error(SELF_UNINSTALL, Exit::Failure)
+        }
+        [command, rest @ ..] => match hint(command) {
             Some(hint) => {
                 let path = match (*command, rest.first()) {
                     ("toolchain" | "override" | "self", Some(sub)) => format!("{command} {sub}"),
                     _ => (*command).to_owned(),
                 };
-                not_handled(&path, &hint)
+                not_handled(&path, hint)
             }
             None => usage_error(&format!(
                 "`{command}` is not an elan command. Run `elan --help` for the commands"
@@ -146,19 +163,102 @@ pub(crate) fn run(args: &[OsString]) -> ExitCode {
 
 /// The zan command for an elan command that the proxy does not run, or
 /// `None` if `command` is not an elan command.
-fn hint(command: &str, rest: &[&str]) -> Option<String> {
-    let zan = |c: &str| format!("run `zan {c}` instead");
-    let hint = match (command, rest.first().copied()) {
-        ("install", _) | ("toolchain", Some("install")) => zan("toolchain install <toolchain>"),
-        ("uninstall", _) | ("toolchain", Some("uninstall" | "remove")) => {
-            zan("toolchain uninstall <toolchain>")
+fn hint(command: &str) -> Option<&'static str> {
+    matches!(command, "run" | "self" | "completions" | "toolchain")
+        .then_some("run `zan --help` for the commands of zan")
+}
+
+/// Check the names after `elan toolchain install` or `uninstall`, then run
+/// `run`.
+fn toolchains(
+    command: &str,
+    names: &[&str],
+    run: fn(&[&str], &Context, &GlobalArgs, &Output) -> ExitCode,
+) -> ExitCode {
+    if let Some(flag) = names.iter().find(|n| n.starts_with('-')) {
+        return unexpected(&format!("toolchain {command}"), flag);
+    }
+    if names.is_empty() {
+        return usage_error(&format!(
+            "`elan toolchain {command}` takes one or more toolchain names"
+        ));
+    }
+    let global = GlobalArgs::from_env();
+    let out = Output::new(&global);
+    match Context::new(&global) {
+        Ok(cx) => run(names, &cx, &global, &out),
+        Err(e) => out.finish(Err(e)),
+    }
+}
+
+/// `elan toolchain install`: install each toolchain that is not installed.
+/// A toolchain of elan is installed too, because zan uses it. As with elan,
+/// it is not an error if a toolchain is installed.
+fn install(names: &[&str], cx: &Context, global: &GlobalArgs, out: &Output) -> ExitCode {
+    let mut missing = Vec::new();
+    for name in names {
+        let found = zan_toolchain::elan::lookup(name, &cx.cwd, &cx.dirs, cx.catalogue())
+            .ok()
+            .filter(|found| zan_toolchain::locate(&cx.dirs, found).is_some());
+        match found {
+            Some(found) => info(out, &format!("toolchain '{found}' is already installed")),
+            None => missing.push((*name).to_owned()),
         }
-        ("run" | "self" | "completions" | "toolchain", _) => {
-            "run `zan --help` for the commands of zan".to_owned()
-        }
-        _ => return None,
+    }
+    if missing.is_empty() {
+        return Exit::Success.into();
+    }
+    out.finish(toolchain::install(&missing, global, out))
+}
+
+/// `elan toolchain uninstall`: remove each toolchain from the store of zan.
+/// An error for one toolchain does not stop the others, because the user
+/// selects a list in vscode-lean4. As with elan, it is not an error if a
+/// toolchain is not installed. zan does not remove the toolchains of elan.
+fn uninstall(names: &[&str], cx: &Context, _: &GlobalArgs, out: &Output) -> ExitCode {
+    let store = match toolchain::open_store(&cx.dirs) {
+        Ok(store) => store,
+        Err(e) => return out.finish(Err(e)),
     };
-    Some(hint)
+    let mut code = Exit::Success.into();
+    for name in names {
+        let error = match toolchain::uninstall_one(&store, cx, name, out) {
+            Ok(()) => continue,
+            Err(Error::NotInstalled { name, elan: None }) => {
+                info(out, &format!("toolchain '{name}' is not installed"));
+                continue;
+            }
+            Err(Error::NotInstalled {
+                name,
+                elan: Some(dir),
+            }) => owned_by_elan(cx, &name, &dir),
+            Err(e) => e.to_diagnostic(),
+        };
+        code = out.finish(Err(error));
+    }
+    code
+}
+
+/// The error for a toolchain of elan. This program is `elan`, so the hint
+/// must not say to run `elan`: it names elan by its path, or the directory
+/// of the toolchain if elan is not there.
+fn owned_by_elan(cx: &Context, name: &str, dir: &Path) -> Diagnostic {
+    let elan = cx.dirs.elan_home.as_ref().map(|home| {
+        home.join("bin")
+            .join(format!("elan{}", std::env::consts::EXE_SUFFIX))
+    });
+    let hint = match elan {
+        Some(elan) if elan.is_file() && !zan_self::is_zan_binary(&elan) => {
+            format!("Run `{} toolchain uninstall {name}`", elan.display())
+        }
+        _ => format!("Remove the directory `{}`", dir.display()),
+    };
+    Diagnostic::new(
+        Code::UnknownToolchain,
+        format!("zan did not install `{name}`"),
+    )
+    .cause("elan installed this toolchain, and zan does not remove the toolchains of elan")
+    .hint(hint)
 }
 
 /// `elan dump-state`: the state as pretty JSON, with no newline at the end.
@@ -175,7 +275,17 @@ fn dump_state(no_net: bool) -> ExitCode {
 }
 
 /// `elan toolchain gc --json`: the used and unused toolchains.
-fn gc() -> ExitCode {
+fn gc(args: &[&str]) -> ExitCode {
+    if let Some(flag) = args.iter().find(|w| !matches!(**w, "--json" | "--delete")) {
+        return unexpected("toolchain gc", flag);
+    }
+    if args.contains(&"--delete") || !args.contains(&"--json") {
+        return not_handled(
+            "toolchain gc",
+            "run `elan toolchain gc --json` to see the unused toolchains, \
+             then `zan toolchain uninstall <toolchain>`",
+        );
+    }
     command(|cx, request, settings| {
         Gc::new(request, &cx.dirs, settings, cx.catalogue(), cx.offline)
             .map(|gc| Reply::text(gc.to_text()))
@@ -225,18 +335,23 @@ fn command(
         Err(diagnostic) => return out.finish(Err(diagnostic)),
     };
     let code = write_out(&reply.stdout);
-    let mut stderr = io::stderr().lock();
-    // elan writes `info: ` in bold on a terminal.
-    let info = out.painter.paint(Style::Bold, "info:");
     for line in &reply.info {
-        let _ = writeln!(stderr, "{info} {line}");
+        info(&out, line);
     }
+    let mut stderr = io::stderr().lock();
     let warning = out.painter.paint(Style::Warning, "warning");
     for line in &reply.warnings {
         let line = out.painter.paint_code_spans(line);
         let _ = writeln!(stderr, "{warning}: {line}");
     }
     code
+}
+
+/// Write an `info:` line to stderr. elan writes `info:` in bold on a
+/// terminal.
+fn info(out: &Output, line: &str) {
+    let label = out.painter.paint(Style::Bold, "info:");
+    let _ = writeln!(io::stderr().lock(), "{label} {line}");
 }
 
 /// The path of elan's `settings.toml`.

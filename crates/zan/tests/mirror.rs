@@ -377,6 +377,18 @@ fn a_toolchain_mirror() {
         .unwrap();
     check_failed(&out, &miss);
 
+    // The call of vscode-lean4 that installs a toolchain.
+    let elan = lean.with_file_name(format!("elan{}", std::env::consts::EXE_SUFFIX));
+    common::place(Path::new(BIN), &elan);
+    let out = world
+        .command(&elan, "app")
+        .env("ZAN_MIRROR", &mirrors)
+        .args(["toolchain", "install", MISSING])
+        .output()
+        .unwrap();
+    check_failed(&out, &miss);
+    assert_eq!(world.mirror.seen().len(), 3);
+
     // A wrong file at the right URL.
     let request = world.mirror.seen()[0].clone();
     let path = request.split(' ').nth(1).unwrap().to_owned();
