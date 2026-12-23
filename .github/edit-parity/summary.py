@@ -148,7 +148,7 @@ def decisions(results):
 
 def main():
     results = []
-    for path in sorted(pathlib.Path(sys.argv[1]).glob("*/scripts.jsonl")):
+    for path in sorted(pathlib.Path(sys.argv[1]).rglob("scripts.jsonl")):
         results += [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     want = sum(int(shard.split(":")[2]) for shard in sys.argv[2].split())
     bad = [r for r in results if r["faults"]]
