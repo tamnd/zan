@@ -143,7 +143,8 @@ pub struct GlobalArgs {
     /// `hardlink` links them from the store, only on Linux. `copy` replaces
     /// each linked build file of the project by its own copy, also with
     /// `--needed` or a list of modules. In all other cases zan unpacks the
-    /// files into the project.
+    /// files into the project. On Windows, a note says that zan does not
+    /// link.
     #[arg(long, global = true, value_name = "MODE", env = "ZAN_LINK_MODE")]
     pub link_mode: Option<LinkModeArg>,
 

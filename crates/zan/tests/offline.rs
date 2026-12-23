@@ -922,6 +922,35 @@ fn a_new_mathlib_project_says_what_is_missing() {
     assert_eq!(world.network(), Vec::<String>::new());
 }
 
+/// On Windows, `zan cache get` says that it does not link the Mathlib build
+/// files, one time, and unpacks them. The other systems do not say it.
+#[test]
+fn cache_get_says_that_it_does_not_link_on_windows() {
+    let world = World::new();
+    let package = "mathlib/.lake/packages/mathlib";
+    world.file(
+        &format!("{package}/.git/HEAD"),
+        &format!("{}\n", "1".repeat(40)),
+    );
+    world.file(
+        &format!("{package}/lean-toolchain"),
+        &format!("{INSTALLED}\n"),
+    );
+    world.file(&format!("{package}/lakefile.lean"), "-- Mathlib\n");
+    world.file(&format!("{package}/lake-manifest.json"), &manifest(&[]));
+    world.file(&format!("{package}/Mathlib.lean"), "");
+    let note = "note: zan does not link the Mathlib build files on Windows, so it unpacks them";
+    for (mode, says) in [("hardlink", true), ("clone", true), ("copy", false)] {
+        let args = ["--offline", "--link-mode", mode, "cache", "get"];
+        let err = text(&world.zan("mathlib", &args).stderr);
+        let count = usize::from(cfg!(windows) && says);
+        assert_eq!(err.matches(note).count(), count, "{mode}: {err}");
+        // Without links zan makes no tree in the store.
+        assert!(!err.contains("os error"), "{mode}: {err}");
+    }
+    assert_eq!(world.network(), Vec::<String>::new());
+}
+
 /// Put zan in the directory `bin` with the name `name`.
 fn place(world: &World, name: &str) -> PathBuf {
     fs::create_dir_all(world.root.join("bin")).unwrap();
