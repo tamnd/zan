@@ -22,6 +22,11 @@
 //! `as_toml_gives_it`), so the test changes both sides in the same way and
 //! prints a line for each `require` that it changed.
 //!
+//! Lake runs in a copy of the package, in `run/` of the cache. A lakefile can
+//! put its own directory in the configuration, for example with `__dir__` in
+//! a linker flag. So the test takes the path of the copy as the path of the
+//! package, and prints a line for each string that it changed.
+//!
 //! A package that neither the probe nor Lake can load counts as the same.
 //! A corpus for an old toolchain often has a few, for example a lakefile
 //! that needs a newer Lake.
@@ -98,6 +103,35 @@ fn as_toml_gives_it(r: &mut Value) -> Option<String> {
     }
 }
 
+/// Replace the path of a copy, `<run>/<id>`, with `pkg` in each string of
+/// `v`, and add the old strings to `changed`.
+fn copy_is_the_package(v: &mut Value, run: &str, pkg: &str, changed: &mut Vec<String>) {
+    match v {
+        Value::String(s) => {
+            let mut new = String::new();
+            let mut rest = s.as_str();
+            while let Some(at) = rest.find(run) {
+                let (before, tail) = rest.split_at(at);
+                let tail = &tail[run.len()..];
+                new.push_str(before);
+                new.push_str(pkg);
+                rest = tail.find('/').map_or("", |end| &tail[end..]);
+            }
+            new.push_str(rest);
+            if new != *s {
+                changed.push(std::mem::replace(s, new));
+            }
+        }
+        Value::Array(a) => a
+            .iter_mut()
+            .for_each(|v| copy_is_the_package(v, run, pkg, changed)),
+        Value::Object(o) => o
+            .values_mut()
+            .for_each(|v| copy_is_the_package(v, run, pkg, changed)),
+        _ => {}
+    }
+}
+
 fn config_file(pkg: &Path) -> Option<&'static str> {
     ["lakefile.lean", "lakefile.toml"]
         .into_iter()
@@ -116,8 +150,8 @@ fn same_as_lake(
     probe: &Probe,
     toolchain: &Toolchain,
     req: &Request,
-    name: &str,
-    file: &str,
+    (name, file): (&str, &str),
+    (run, pkg): (&str, &str),
 ) -> bool {
     let start = Instant::now();
     let loaded = probe.load(toolchain, req);
@@ -161,8 +195,12 @@ fn same_as_lake(
         format!("{:.2?}", median(times))
     };
 
-    let ((probe_view, probe_changed), (lake_view, lake_changed)) =
+    let ((mut probe_view, probe_changed), (mut lake_view, lake_changed)) =
         (view(&loaded.output), view(&lake.output));
+    let mut paths = Vec::new();
+    for v in probe_view.values_mut().chain(lake_view.values_mut()) {
+        copy_is_the_package(v, run, pkg, &mut paths);
+    }
     let same = probe_view == lake_view;
     eprintln!(
         "{name} ({file}): {} | {} {cold:.2?} | lake {lake_time:.2?} | warm hit {warm} | {} requires",
@@ -178,6 +216,9 @@ fn same_as_lake(
         for c in changed {
             eprintln!("  as TOML gives it, {side}: {c}");
         }
+    }
+    for path in &paths {
+        eprintln!("  path of the copy taken as the path of the package: {path}");
     }
     if !same {
         for k in COMMON {
@@ -251,7 +292,9 @@ fn same_configuration_as_lake() {
         let probe = Probe::new(&tools, &cache).limits(limits);
         let req = Request::new(pkg, file);
 
-        if !same_as_lake(&probe, &toolchain, &req, &name, file) {
+        let run = format!("{}/", cache.join("run").display());
+        let at = pkg.display().to_string();
+        if !same_as_lake(&probe, &toolchain, &req, (&name, file), (&run, &at)) {
             failed.push(name.into_owned());
         }
     }

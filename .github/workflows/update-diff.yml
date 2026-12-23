@@ -1,0 +1,164 @@
+name: update_diff
+
+# Compare `zan update` with the real `lake update`, and the lakefile probe
+# with Lake, on the 33 projects of .github/update-diff/corpus.json at their
+# fixed commits. No job builds a project. Each project has one job, which
+# runs .github/update-diff/run.py and probe.py. The last job runs sum.py on
+# the results of all jobs. The rules for the documented differences are in
+# .github/update-diff/rules.json.
+# Run it by hand from the Actions tab, or with
+# `gh workflow run update-diff.yml -f projects="verso cslib"`.
+on:
+  workflow_dispatch:
+    inputs:
+      projects:
+        description: Names of projects in the corpus, separated by spaces. Empty means all projects
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  PROJECTS: ${{ inputs.projects }}
+  ELAN_VERSION: v4.5.0
+  ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+
+jobs:
+  plan:
+    name: Read the projects
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          # An empty list means all projects. A name can lack its owner.
+          list=$(jq -c --arg want "$PROJECTS" '
+            ($want | split(" ") | map(select(. != ""))) as $w
+            | map(.name)
+            | if $w == [] then . else map(select(. as $n | $w | any(. == $n or . == ($n | split("/")[1])))) end
+            ' .github/update-diff/corpus.json)
+          if [ "$list" = '[]' ]; then
+            echo "::error::no project of the corpus has one of these names: $PROJECTS"
+            exit 1
+          fi
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build zan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build --release --locked -p zan
+      - name: Build the lake_diff test
+        run: |
+          mkdir bin
+          cp target/release/zan bin/zan
+          cargo test --release --locked -p zan-probe --test lake_diff --no-run \
+            --message-format json > "$RUNNER_TEMP/messages.json"
+          cp "$(jq -r 'select(.executable != null and .target.name == "lake_diff") | .executable' \
+            "$RUNNER_TEMP/messages.json")" bin/lake_diff
+          bin/zan --version
+          sha256sum bin/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin
+          path: bin
+          if-no-files-found: error
+          retention-days: 14
+
+  compare:
+    name: ${{ matrix.project }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      # The runners are shared by all tamnd repositories.
+      max-parallel: 8
+      matrix:
+        project: ${{ fromJSON(needs.plan.outputs.list) }}
+    env:
+      PROJECT: ${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bin
+          path: bin
+      - name: Install elan and the toolchain of the project
+        run: |
+          mkdir "$RUNNER_TEMP/elan" && cd "$RUNNER_TEMP/elan"
+          curl -fsSL --retry 5 -o elan.tar.gz \
+            "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$ELAN_SHA256  elan.tar.gz" | sha256sum -c
+          tar -xzf elan.tar.gz
+          ./elan-init -y --no-modify-path --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          chmod +x "$GITHUB_WORKSPACE"/bin/*
+          toolchain=$(jq -r --arg p "$PROJECT" '.[] | select(.name == $p) | .toolchain' \
+            "$GITHUB_WORKSPACE/.github/update-diff/corpus.json")
+          "$HOME/.elan/bin/elan" toolchain install "$toolchain"
+          mkdir "$RUNNER_TEMP/results"
+          echo "FILE=${PROJECT/\//__}.json" >> "$GITHUB_ENV"
+      - name: Compare the probe with Lake
+        run: |
+          python3 -I .github/update-diff/probe.py .github/update-diff/corpus.json "$PROJECT" \
+            "$PWD/bin/lake_diff" "$HOME/.elan" "$RUNNER_TEMP/probe" "$RUNNER_TEMP/results/probe-$FILE"
+          rm -rf "$RUNNER_TEMP/probe"
+      - name: Compare zan update with lake update
+        if: always()
+        env:
+          ZAN_CACHE_DIR: ${{ runner.temp }}/zan/cache
+          ZAN_CONFIG_DIR: ${{ runner.temp }}/zan/config
+        run: |
+          python3 -I .github/update-diff/run.py .github/update-diff/corpus.json "$PROJECT" \
+            "$PWD/bin/zan" "$RUNNER_TEMP/work" "$RUNNER_TEMP/results/update-$FILE"
+          df -h "$RUNNER_TEMP"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: result-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+          retention-days: 30
+
+  verdict:
+    name: Verdict
+    needs: [plan, compare]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LIST: ${{ needs.plan.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      - run: |
+          set -o pipefail
+          mapfile -t projects < <(jq -r '.[]' <<< "$LIST")
+          python3 -I .github/update-diff/sum.py results "${projects[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
