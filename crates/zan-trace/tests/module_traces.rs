@@ -1,8 +1,8 @@
 //! Compute module traces and compare them with the traces that Lake wrote.
 //!
 //! The fixtures in `tests/fixtures/lake/<tag>` come from `lake build` with
-//! Lake v4.32.0, v4.36.0, v4.37.0 and v4.38.0-rc2 on a GitHub runner, in the
-//! folder of `root.txt`:
+//! Lake v4.32.0, v4.36.0, v4.37.0, v4.37.1 and v4.38.0-rc2 on a GitHub
+//! runner, in the folder of `root.txt`:
 //!
 //! - `dep`: a module file with no imports.
 //! - `pmod`: `public import`, `meta import`, `import all`, a private
@@ -25,7 +25,7 @@ use zan_trace::{
     recorded_extra_dep,
 };
 
-const TAGS: [&str; 4] = ["v4.32.0", "v4.36.0", "v4.37.0", "v4.38.0-rc2"];
+const TAGS: [&str; 5] = ["v4.32.0", "v4.36.0", "v4.37.0", "v4.37.1", "v4.38.0-rc2"];
 
 fn fixture(tag: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -234,7 +234,7 @@ fn computed_traces_are_the_traces_that_lake_wrote() {
 
 #[test]
 fn an_untested_tag_has_no_epoch() {
-    assert_eq!(Epoch::for_tag("v4.37.1"), None);
+    assert_eq!(Epoch::for_tag("v4.37.2"), None);
     assert!(Epoch::tested_tags().eq(TAGS));
 }
 

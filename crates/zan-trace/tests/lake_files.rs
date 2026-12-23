@@ -12,7 +12,7 @@
 //! - `taocp` (in `zan-hash`): a module that imports `Mathlib.Init`.
 //!
 //! The fixtures in `lake/<tag>` come from builds with Lake v4.32.0, v4.36.0,
-//! v4.37.0 and v4.38.0-rc2. `tests/module_traces.rs` tells what they hold.
+//! v4.37.0, v4.37.1 and v4.38.0-rc2. `tests/module_traces.rs` tells what they hold.
 
 use std::path::{Path, PathBuf};
 

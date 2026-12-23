@@ -27,6 +27,9 @@ const TESTED: &[(&str, Epoch)] = &[
     ("v4.32.0", Epoch::V4_32),
     ("v4.36.0", Epoch::V4_36),
     ("v4.37.0", Epoch::V4_37),
+    // Lake has no change from v4.37.0: the tag changes only the version
+    // number and the OpenSSL of the release build.
+    ("v4.37.1", Epoch::V4_37),
     ("v4.38.0-rc2", Epoch::V4_38),
 ];
 
@@ -72,10 +75,11 @@ mod tests {
     fn only_tested_tags_have_an_epoch() {
         assert_eq!(Epoch::for_tag("v4.32.0"), Some(Epoch::V4_32));
         assert_eq!(Epoch::for_tag("v4.37.0"), Some(Epoch::V4_37));
+        assert_eq!(Epoch::for_tag("v4.37.1"), Some(Epoch::V4_37));
         assert_eq!(Epoch::for_tag("v4.38.0-rc2"), Some(Epoch::V4_38));
-        for tag in ["v4.32.1", "v4.37.1", "v4.38.0-rc1", "v4.38.0", "4.36.0", ""] {
+        for tag in ["v4.32.1", "v4.37.2", "v4.38.0-rc1", "v4.38.0", "4.36.0", ""] {
             assert_eq!(Epoch::for_tag(tag), None, "{tag}");
         }
-        assert_eq!(Epoch::tested_tags().count(), 4);
+        assert_eq!(Epoch::tested_tags().count(), 5);
     }
 }

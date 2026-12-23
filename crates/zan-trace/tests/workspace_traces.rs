@@ -15,7 +15,7 @@ use zan_trace::{
     Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
 };
 
-const TAGS: [&str; 4] = ["v4.32.0", "v4.36.0", "v4.37.0", "v4.38.0-rc2"];
+const TAGS: [&str; 5] = ["v4.32.0", "v4.36.0", "v4.37.0", "v4.37.1", "v4.38.0-rc2"];
 
 fn fixture(tag: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -247,12 +247,12 @@ fn the_root_of_an_executable_has_the_library_of_the_executable() {
 fn an_untested_tag_gives_unknown() {
     let dir = copy("v4.37.0");
     let reports = trace_workspace(&Workspace {
-        tag: "v4.37.1".to_owned(),
+        tag: "v4.37.2".to_owned(),
         ..workspace(dir.path(), "v4.37.0")
     });
     for r in &reports {
         assert!(
-            matches!(&r.class, Class::Unknown(Unknown::UntestedLake(t)) if t == "v4.37.1"),
+            matches!(&r.class, Class::Unknown(Unknown::UntestedLake(t)) if t == "v4.37.2"),
             "{}: {:?}",
             r.module,
             r.class
