@@ -69,11 +69,36 @@ pub(crate) fn fetch_revision(source: &mut dyn Source, c: &Checkout<'_>) -> Resul
             Err(e) => Err(failed(Some(e))),
         };
     }
+    if let Some(found) = branch_or_tag(source, c.url, rev) {
+        return Ok(found);
+    }
     let refs = source.refs(c.url).map_err(|e| failed(Some(e)))?;
     match find_ref(&refs, rev) {
         Some(found) => Ok(found.commit().to_owned()),
         None => Err(failed(None)),
     }
+}
+
+/// The commit of the tag or branch `rev` in the remote at `url`, from the
+/// branches and tags alone. `None` if zan needs all refs to tell.
+///
+/// Of the rules in [`RULES`], `%s` finds only `HEAD`, and `refs/%s` finds
+/// a ref such as `refs/pull/1/head` for a `rev` with a `/`. A name with
+/// no `/` would need a ref with one level under `refs/`, and `git push`
+/// cannot make such a ref, because `receive-pack` refuses it. So for a
+/// `rev` with no `/`, a tag or a branch is the ref that `git fetch` takes
+/// from a remote that gets its refs by push. A local remote can have any
+/// ref, so the source gives no branches for it.
+fn branch_or_tag(source: &mut dyn Source, url: &str, rev: &str) -> Option<String> {
+    if rev.is_empty() || rev == "HEAD" || rev.contains('/') {
+        return None;
+    }
+    // A failure is shown when the resolver asks for all refs.
+    let refs = source.branches_and_tags(url).ok()??;
+    ["refs/tags/", "refs/heads/"]
+        .iter()
+        .find_map(|kind| refs.get(&format!("{kind}{rev}")))
+        .map(|found| found.commit().to_owned())
 }
 
 /// The ref of a remote that a short name means.
@@ -210,11 +235,22 @@ mod tests {
     use crate::source::{Location, SourceError};
     use crate::{ConfigLang, Require};
 
-    struct Remote(Refs);
+    /// A remote with all its refs, and the branches and tags that
+    /// [`Source::branches_and_tags`] gives, if any.
+    struct Remote {
+        all: Refs,
+        branches: Option<Refs>,
+        /// How many times the resolver asked for all refs.
+        asked_all: usize,
+    }
 
     impl Source for Remote {
         fn refs(&mut self, _: &str) -> Result<Refs, SourceError> {
-            Ok(self.0.clone())
+            self.asked_all += 1;
+            Ok(self.all.clone())
+        }
+        fn branches_and_tags(&mut self, _: &str) -> Result<Option<Refs>, SourceError> {
+            Ok(self.branches.clone())
         }
         fn commit(&mut self, _: &str, oid: &str) -> Result<Option<String>, SourceError> {
             Ok(Some(oid.to_owned()))
@@ -249,20 +285,27 @@ mod tests {
         }
     }
 
-    fn remote() -> Remote {
-        let r = |name: &str, oid: &str| Ref {
+    fn r(name: &str, oid: &str) -> Ref {
+        Ref {
             name: name.to_owned(),
             oid: oid.to_owned(),
             peeled: None,
-        };
-        Remote(Refs {
-            head: Some("refs/heads/main".to_owned()),
-            refs: vec![
-                r("refs/heads/main", "m"),
-                r("refs/heads/v1", "branch"),
-                r("refs/tags/v1", "tag"),
-            ],
-        })
+        }
+    }
+
+    fn remote() -> Remote {
+        Remote {
+            all: Refs {
+                head: Some("refs/heads/main".to_owned()),
+                refs: vec![
+                    r("refs/heads/main", "m"),
+                    r("refs/heads/v1", "branch"),
+                    r("refs/tags/v1", "tag"),
+                ],
+            },
+            branches: None,
+            asked_all: 0,
+        }
     }
 
     fn checkout(rev: Option<&str>) -> Checkout<'_> {
@@ -285,6 +328,25 @@ mod tests {
             fetch_revision(&mut source, &checkout(None)),
             Err(Error::FetchFailed { .. })
         ));
+    }
+
+    #[test]
+    fn fetch_takes_a_branch_or_a_tag_from_the_branches_and_tags() {
+        let mut source = remote();
+        source.all.refs.push(r("refs/pull/1/head", "pull"));
+        source.all.refs.push(r("refs/remotes/x", "remote"));
+        source.branches = Some(Refs {
+            head: None,
+            refs: source.all.refs[..3].to_vec(),
+        });
+        let mut fetch = |rev| fetch_revision(&mut source, &checkout(Some(rev))).unwrap();
+        assert_eq!(fetch("v1"), "tag");
+        assert_eq!(fetch("main"), "m");
+        // These need all refs.
+        assert_eq!(fetch("pull/1/head"), "pull");
+        assert_eq!(fetch("x"), "remote");
+        assert_eq!(fetch("HEAD"), "m");
+        assert_eq!(source.asked_all, 3);
     }
 
     #[test]

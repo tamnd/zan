@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::{fs, io};
 
 use zan_errors::{Code, Diagnostic};
-use zan_git::{Git, GitStore, Origin, RemoteUrl, Repo, Rev};
+use zan_git::{Git, GitStore, Origin, RemoteUrl, Repo, Rev, Scheme};
 use zan_imports::Name;
 use zan_lakefile::{LakeVersion, Lakefile};
 use zan_probe::{Probe, Request, Toolchain};
@@ -152,6 +152,12 @@ pub(crate) struct RealSource<'s, 'a, 'p> {
     /// the root, and in `LAKE_PKG_URL_MAP`. They can be local paths.
     user_urls: BTreeSet<String>,
     refs: HashMap<String, Refs>,
+    /// The branches and tags of remotes, by URL, for
+    /// [`Source::branches_and_tags`].
+    branches: HashMap<String, Refs>,
+    /// The files that zan read from commits, by URL, commit and path. A
+    /// commit does not change, and the resolver reads some files twice.
+    files: HashMap<(String, String, String), Option<Vec<u8>>>,
     /// The text of `lean-toolchain` after an update of the toolchain that
     /// zan did not write yet.
     toolchain_file: Option<String>,
@@ -189,6 +195,8 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             toolchain_name: toolchain_name.to_owned(),
             user_urls,
             refs: HashMap::new(),
+            branches: HashMap::new(),
+            files: HashMap::new(),
             toolchain_file,
             scratch: store.tmp().join("zan-update-lakefiles"),
             next_idx: 1,
@@ -206,17 +214,23 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
     }
 
     /// Ask the remotes `urls` for their refs in parallel, and keep the
-    /// answers for [`Source::refs`]. A failure is not kept: the resolver
-    /// asks again and gives the error. So the result of the resolver is
-    /// the same with or without this call, only faster.
-    pub(crate) fn prefetch_refs(&mut self, urls: &[String]) {
-        let mut todo: Vec<(String, RemoteUrl)> = Vec::new();
-        for url in urls {
-            if self.refs.contains_key(url) || todo.iter().any(|(u, _)| u == url) {
+    /// answers for [`Source::refs`]. A URL with `true` gets only its
+    /// branches and tags, for [`Source::branches_and_tags`]. A failure is
+    /// not kept: the resolver asks again and gives the error. So the
+    /// result of the resolver is the same with or without this call, only
+    /// faster.
+    pub(crate) fn prefetch_refs(&mut self, urls: &[(String, bool)]) {
+        let mut todo: Vec<(String, RemoteUrl, bool)> = Vec::new();
+        for (url, branches) in urls {
+            if self.refs.contains_key(url)
+                || (*branches && self.branches.contains_key(url))
+                || todo.iter().any(|(u, ..)| u == url)
+            {
                 continue;
             }
             if let Ok(remote) = remote_url(self.ws, url, &self.user_urls) {
-                todo.push((url.clone(), remote));
+                let branches = *branches && remote.scheme() != Scheme::File;
+                todo.push((url.clone(), remote, branches));
             }
         }
         if todo.len() < 2 {
@@ -230,21 +244,33 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             std::thread::scope(|scope| {
                 let asks: Vec<_> = chunk
                     .iter()
-                    .map(|(url, remote)| {
+                    .map(|(url, remote, branches)| {
                         scope.spawn(move || {
-                            let refs = repos.open(remote).and_then(|repo| repo.ls_remote(remote));
-                            (url, refs)
+                            let refs = repos.open(remote).and_then(|repo| {
+                                if *branches {
+                                    repo.ls_remote_branches(remote)
+                                } else {
+                                    repo.ls_remote(remote)
+                                }
+                            });
+                            (url, *branches, refs)
                         })
                     })
                     .collect();
                 for ask in asks {
-                    if let Ok((url, Ok(listed))) = ask.join() {
-                        found.push((url.clone(), refs_of(listed)));
+                    if let Ok((url, branches, Ok(listed))) = ask.join() {
+                        found.push((url.clone(), branches, refs_of(listed)));
                     }
                 }
             });
         }
-        self.refs.extend(found);
+        for (url, branches, refs) in found {
+            if branches {
+                self.branches.insert(url, refs);
+            } else {
+                self.refs.insert(url, refs);
+            }
+        }
     }
 
     /// Use `refs` as the refs of the remote `url`, so that zan does not
@@ -326,6 +352,25 @@ impl Source for RealSource<'_, '_, '_> {
         Ok(refs)
     }
 
+    /// All refs if zan has them already. Else only the branches and tags,
+    /// but not for a local remote, which can have other refs that
+    /// [`zan_resolver`] does not expect.
+    fn branches_and_tags(&mut self, url: &str) -> Result<Option<Refs>, SourceError> {
+        if let Some(refs) = self.refs.get(url).or_else(|| self.branches.get(url)) {
+            return Ok(Some(refs.clone()));
+        }
+        let (repo, remote) = self.repo(url)?;
+        if remote.scheme() == Scheme::File {
+            return Ok(None);
+        }
+        let listed = repo
+            .ls_remote_branches(&remote)
+            .map_err(|e| git_error(&e))?;
+        let refs = refs_of(listed);
+        self.branches.insert(url.to_owned(), refs.clone());
+        Ok(Some(refs))
+    }
+
     fn commit(&mut self, url: &str, oid: &str) -> Result<Option<String>, SourceError> {
         let Ok(rev) = Rev::parse(oid) else {
             return Ok(None);
@@ -350,12 +395,7 @@ impl Source for RealSource<'_, '_, '_> {
                     Err(e) => Err(io_error("read", &disk, &e)),
                 }
             }
-            Location::Git { url, commit, path } => {
-                let rev = parse_rev(commit)?;
-                let (repo, remote) = self.repo(url)?;
-                repo.read_file(&rev, path, &remote)
-                    .map_err(|e| git_error(&e))
-            }
+            Location::Git { url, commit, path } => self.read_git(url, commit, path),
         }
     }
 
@@ -369,6 +409,10 @@ impl Source for RealSource<'_, '_, '_> {
                 disk.try_exists().map_err(|e| io_error("find", &disk, &e))
             }
             Location::Git { url, commit, path } => {
+                let key = (url.clone(), commit.clone(), path.clone());
+                if let Some(Some(_)) = self.files.get(&key) {
+                    return Ok(true);
+                }
                 let rev = parse_rev(commit)?;
                 let (repo, remote) = self.repo(url)?;
                 repo.exists(&rev, path, &remote).map_err(|e| git_error(&e))
@@ -393,13 +437,7 @@ impl Source for RealSource<'_, '_, '_> {
                 self.lean_requires(name, &ws, path, true)
             }
             (Location::Git { url, commit, path }, lang) => {
-                let rev = parse_rev(commit)?;
-                let text = {
-                    let (repo, remote) = self.repo(url)?;
-                    repo.read_file(&rev, path, &remote)
-                        .map_err(|e| git_error(&e))?
-                };
-                let Some(text) = text else {
+                let Some(text) = self.read_git(url, commit, path)? else {
                     return Err(SourceError::new(
                         Code::LakefileInvalid,
                         format!(
@@ -440,6 +478,27 @@ impl Source for RealSource<'_, '_, '_> {
 }
 
 impl RealSource<'_, '_, '_> {
+    /// The file at `path` in the commit `commit` of the remote `url`, or
+    /// `None` if there is no file. zan reads each file once.
+    fn read_git(
+        &mut self,
+        url: &str,
+        commit: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, SourceError> {
+        let key = (url.to_owned(), commit.to_owned(), path.to_owned());
+        if let Some(bytes) = self.files.get(&key) {
+            return Ok(bytes.clone());
+        }
+        let rev = parse_rev(commit)?;
+        let (repo, remote) = self.repo(url)?;
+        let bytes = repo
+            .read_file(&rev, path, &remote)
+            .map_err(|e| git_error(&e))?;
+        self.files.insert(key, bytes.clone());
+        Ok(bytes)
+    }
+
     /// Write the `lakefile.lean` of a commit to a directory of its own, so
     /// that the probe can read it. The directory depends only on the URL
     /// and the commit, so the cache of the probe finds the result of an
