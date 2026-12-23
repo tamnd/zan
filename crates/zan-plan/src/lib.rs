@@ -21,10 +21,16 @@
 //!   other artifacts, or if another input of the module changed, such as
 //!   its options. Each named import builds, unpacks an archive or may
 //!   build.
+//! - **mismatch**: zan computes the hash of a custom target (rule 10),
+//!   and the saved trace of the module has another one. A file of the
+//!   target changed, and Lake builds the module, or zan computes the hash
+//!   wrongly. zan does not try to tell the two cases apart. An importer
+//!   of such a module is unknown, with the kind `import`.
 //! - **unknown**: zan does not know what Lake does. Lake decides.
 //! - **up to date**: the trace is the same and the artifacts are there.
 //!
-//! The plan is exact if no module is unknown and zan plans each target.
+//! The plan is exact if no module has a mismatch or is unknown, and zan
+//! plans each target.
 //! The text and the JSON say if it is not, and why.
 //!
 //! # The rules
@@ -87,6 +93,14 @@
 //!    executable. `Workspace.findModule?` looks only at the libraries, so
 //!    zan does not plan such a root yet if no library has it. The plan
 //!    names it and is not exact.
+//! 10. The ProofWidgets lakefile (`widgetJsAll`) and `Build/Common.lean`:
+//!     the libraries of ProofWidgets need the custom target `widgetJsAll`.
+//!     zan computes its job for the lakefiles that it knows (the SHA-256 of
+//!     `lakefile.lean`, see `zan_trace::KnownDep`), with Lake v4.36.0,
+//!     v4.37.0 or v4.38.0-rc2. For another lakefile, the plan says so in
+//!     one line, and the modules stay unknown. If `widget/js/lake.trace`
+//!     does not match the job, Lake runs npm: the plan says so, and is not
+//!     exact. zan assumes no `--rehash` and no `--old`.
 //!
 //! The verbs in the output of `lake build -v` (`JobAction.verb` in
 //! `Build/Job/Basic.lean`) are what the real-build check in the

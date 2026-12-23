@@ -74,6 +74,7 @@ mod file;
 mod format;
 mod import;
 pub mod json;
+mod known;
 mod module;
 mod name;
 mod options;
@@ -89,6 +90,10 @@ pub use file::{
     read_hash_file, write_hash_file,
 };
 pub use import::{ExportInfo, ImportInfo, ModuleArtifacts, ResolvedImport};
+pub use known::{
+    KnownDep, KnownJob, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, is_known_widget_lakefile,
+    lakefile_digest,
+};
 pub use module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
     recorded_extra_dep,

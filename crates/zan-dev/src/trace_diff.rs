@@ -18,21 +18,28 @@
 //! module differs from its trace. An unknown module is not a failure: zan
 //! does not compute its trace, and says why.
 //!
+//! A module has a mismatch if zan computes a custom target whose hash
+//! does not give the saved trace (`Action::Mismatch`). A mismatch is a
+//! failure, except for a module that `--expect-mismatch MODULE` names: a
+//! test that edits a file of the target expects it. A named module with
+//! no mismatch is a failure too.
+//!
 //! Lake writes the commit of the toolchain in each trace, or the value of
 //! `LEAN_GITHASH` if it is set and not empty. The command does the same,
 //! so run it with the environment of the build.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
+use zan_imports::Name;
 use zan_probe::Probe;
-use zan_trace::{Class, Report, trace_workspace};
+use zan_trace::{Action, Class, Report, trace_workspace};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]";
+const USAGE: &str = "usage: zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--expect-mismatch MODULE]... [--json]";
 
 #[derive(Debug)]
 struct Options {
@@ -40,6 +47,7 @@ struct Options {
     toolchain: PathBuf,
     tools: Option<PathBuf>,
     platform: Option<String>,
+    expect_mismatch: BTreeSet<Name>,
     json: bool,
 }
 
@@ -48,6 +56,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
     let mut toolchain = None;
     let mut tools = None;
     let mut platform = None;
+    let mut expect_mismatch = BTreeSet::new();
     let mut json = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -56,6 +65,9 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--toolchain" => toolchain = Some(PathBuf::from(value()?)),
             "--tools" => tools = Some(PathBuf::from(value()?)),
             "--platform" => platform = Some(value()?.clone()),
+            "--expect-mismatch" => {
+                expect_mismatch.insert(Name::parse(value()?));
+            }
             "--json" => json = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option `{other}`\n{USAGE}").into());
@@ -69,6 +81,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         toolchain: toolchain.ok_or(USAGE)?,
         tools,
         platform,
+        expect_mismatch,
         json,
     })
 }
@@ -85,14 +98,21 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let loaded = load(&opts.workspace, &probe, &toolchain, opts.platform.clone())?;
     let (tag, githash) = (&loaded.workspace.tag, &loaded.workspace.toolchain.githash);
     let reports = trace_workspace(&loaded.workspace);
-    let summary = Summary::of(&reports);
+    let summary = Summary::of(&reports, &opts.expect_mismatch);
     if opts.json {
         println!("{}", report_json(tag, githash, &summary, &reports));
     } else {
         print_text(tag, githash, &summary, &reports);
     }
+    for name in &summary.missing {
+        eprintln!("expected a mismatch: {name}: zan has none");
+    }
     if summary.failures > 0 {
-        return Err(format!("{} modules differ from their traces", summary.failures).into());
+        return Err(format!(
+            "{} modules differ from their traces or have a mismatch that the test does not expect",
+            summary.failures
+        )
+        .into());
     }
     Ok(())
 }
@@ -138,14 +158,32 @@ struct Summary {
     recorded: usize,
     recorded_differs: usize,
     no_trace: usize,
-    /// The modules that differ, and the recorded modules that differ.
+    /// The modules with a mismatch that the test does not expect.
+    mismatch: usize,
+    /// The modules with a mismatch that the test expects.
+    mismatch_expected: usize,
+    /// The modules that the test expects a mismatch for, and that have
+    /// none.
+    missing: Vec<Name>,
+    /// The modules that differ, the recorded modules that differ, and
+    /// each mismatch that is not as the test expects.
     failures: usize,
 }
 
 impl Summary {
-    fn of(reports: &[Report]) -> Summary {
+    fn of(reports: &[Report], expect_mismatch: &BTreeSet<Name>) -> Summary {
         let mut s = Summary::default();
+        let mut found = BTreeSet::new();
         for r in reports {
+            if matches!(r.action, Action::Mismatch(_)) {
+                if expect_mismatch.contains(&r.module) {
+                    s.mismatch_expected += 1;
+                    found.insert(&r.module);
+                } else {
+                    s.mismatch += 1;
+                }
+                continue;
+            }
             match &r.class {
                 Class::SameTree => s.same_tree += 1,
                 Class::SameDepHash => s.same_dep_hash += 1,
@@ -156,7 +194,12 @@ impl Summary {
                 Class::NoTrace => s.no_trace += 1,
             }
         }
-        s.failures = s.differs + s.recorded_differs;
+        s.missing = expect_mismatch
+            .iter()
+            .filter(|n| !found.contains(n))
+            .cloned()
+            .collect();
+        s.failures = s.differs + s.recorded_differs + s.mismatch + s.missing.len();
         s
     }
 
@@ -170,6 +213,8 @@ fn print_text(tag: &str, githash: &str, s: &Summary, reports: &[Report]) {
     println!("{:>8}  same tree", s.same_tree);
     println!("{:>8}  same depHash, no tree on the disk", s.same_dep_hash);
     println!("{:>8}  differs", s.differs);
+    println!("{:>8}  mismatch", s.mismatch);
+    println!("{:>8}  mismatch, expected", s.mismatch_expected);
     println!("{:>8}  unknown", s.unknown_total());
     for (kind, n) in &s.unknown {
         println!("{n:>8}    {kind}");
@@ -178,6 +223,10 @@ fn print_text(tag: &str, githash: &str, s: &Summary, reports: &[Report]) {
     println!("{:>8}  recorded, differs", s.recorded_differs);
     println!("{:>8}  no trace", s.no_trace);
     for r in reports {
+        if let Action::Mismatch(why) = &r.action {
+            println!("mismatch: {}: {why}", r.module);
+            continue;
+        }
         match &r.class {
             Class::Differs(d) => println!("differs: {}: {d}", r.module),
             Class::Recorded(Some(d)) => println!("recorded, differs: {}: {d}", r.module),
@@ -199,12 +248,15 @@ fn report_json(tag: &str, githash: &str, s: &Summary, reports: &[Report]) -> Val
             "same_tree": s.same_tree,
             "same_dep_hash": s.same_dep_hash,
             "differs": s.differs,
+            "mismatch": s.mismatch,
+            "mismatch_expected": s.mismatch_expected,
             "unknown": s.unknown_total(),
             "unknown_by_kind": s.unknown,
             "recorded": s.recorded,
             "recorded_differs": s.recorded_differs,
             "no_trace": s.no_trace,
         },
+        "missing_mismatch": s.missing.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "modules": modules,
     })
 }
@@ -218,6 +270,10 @@ fn module_json(r: &Report) -> Value {
         Class::Recorded(d) => ("recorded", None, d.as_ref()),
         Class::NoTrace => ("no_trace", None, None),
     };
+    let mismatch = match &r.action {
+        Action::Mismatch(why) => Some(why),
+        _ => None,
+    };
     json!({
         "module": r.module.to_string(),
         "package": r.package.as_ref().map(ToString::to_string),
@@ -227,6 +283,7 @@ fn module_json(r: &Report) -> Value {
         "reason_kind": reason.map(zan_trace::Unknown::kind),
         "reason": reason.map(ToString::to_string),
         "difference": difference.map(|d| json!({"path": d.path, "zan": d.ours, "disk": d.disk})),
+        "mismatch": mismatch,
     })
 }
 
@@ -245,5 +302,42 @@ mod tests {
         assert_eq!(opts.workspace, Path::new("ws"));
         assert!(opts.json);
         assert!(parse_options(&args(&["ws", "--toolchain", "t", "--nope"])).is_err());
+        let opts = parse_options(&args(&[
+            "ws",
+            "--toolchain",
+            "t",
+            "--expect-mismatch",
+            "A.B",
+            "--expect-mismatch",
+            "C",
+        ]))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(opts.expect_mismatch.len(), 2);
+        assert!(opts.expect_mismatch.contains(&Name::parse("A.B")));
+    }
+
+    #[test]
+    fn a_mismatch_fails_unless_the_test_expects_it() {
+        let report = |module: &str, action: Action| Report {
+            module: Name::parse(module),
+            package: None,
+            library: None,
+            trace: None,
+            class: Class::SameTree,
+            action,
+        };
+        let reports = [
+            report("A", Action::Mismatch("x".to_owned())),
+            report("B", Action::UpToDate),
+        ];
+        let none = BTreeSet::new();
+        let s = Summary::of(&reports, &none);
+        assert_eq!((s.mismatch, s.same_tree, s.failures), (1, 1, 1));
+        let a: BTreeSet<Name> = [Name::parse("A")].into_iter().collect();
+        let s = Summary::of(&reports, &a);
+        assert_eq!((s.mismatch, s.mismatch_expected, s.failures), (0, 1, 0));
+        let b: BTreeSet<Name> = [Name::parse("B")].into_iter().collect();
+        let s = Summary::of(&reports, &b);
+        assert_eq!((s.mismatch, s.missing.len(), s.failures), (1, 1, 2));
     }
 }

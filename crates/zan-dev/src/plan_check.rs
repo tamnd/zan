@@ -18,7 +18,13 @@
 //! - a module of "restore" does not have the job line that the plan says
 //!   (its `job`: `Replayed`, `Reused` or `Unpacked`; with no `job`,
 //!   `Unpacked` or `Reused`), or has no job line;
-//! - a module of "up to date" is built, unpacked or restored.
+//! - a module of "up to date" is built, unpacked or restored;
+//! - a module is in "mismatch" and `--expect-mismatch MODULE` does not
+//!   name it;
+//! - a module that `--expect-mismatch` names is not in "mismatch", or
+//!   Lake does not build it. A test that edits a file of a custom target
+//!   that zan computes expects the mismatch, and Lake must then build the
+//!   module.
 //!
 //! A built module in "unknown" does not fail the check, but the check
 //! counts it.
@@ -34,7 +40,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const PLAN_USAGE: &str = "usage: zan-dev plan WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json] [TARGET]...";
 
-const CHECK_USAGE: &str = "usage: zan-dev plan-check PLAN.json LAKE.log";
+const CHECK_USAGE: &str =
+    "usage: zan-dev plan-check PLAN.json LAKE.log [--expect-mismatch MODULE]...";
 
 /// `zan-dev plan`.
 pub(crate) fn plan(args: &[String]) -> Result<()> {
@@ -76,21 +83,36 @@ pub(crate) fn plan(args: &[String]) -> Result<()> {
 
 /// `zan-dev plan-check`.
 pub(crate) fn check(args: &[String]) -> Result<()> {
-    let [plan, log] = args else {
+    let [plan, log, rest @ ..] = args else {
         return Err(CHECK_USAGE.into());
     };
+    let mut expect = BTreeSet::new();
+    let mut rest = rest.iter();
+    while let Some(arg) = rest.next() {
+        match (arg.as_str(), rest.next()) {
+            ("--expect-mismatch", Some(m)) => {
+                expect.insert(m.clone());
+            }
+            _ => return Err(CHECK_USAGE.into()),
+        }
+    }
     let plan: Value = serde_json::from_slice(&std::fs::read(plan)?)?;
     let log = std::fs::read_to_string(log)?;
     let jobs = jobs(&log);
-    let lists = Lists::of(&plan)?;
+    let lists = Lists {
+        expect_mismatch: expect,
+        ..Lists::of(&plan)?
+    };
     let problems = lists.problems(&jobs);
     let built = |list: &BTreeSet<String>| list.iter().filter(|m| is_built(&jobs, m)).count();
     println!(
-        "plan: {} build, {} restore, {} may build ({} built), {} unknown ({} built), {} up to date",
+        "plan: {} build, {} restore, {} may build ({} built), {} mismatch ({} built), {} unknown ({} built), {} up to date",
         lists.builds.len(),
         lists.restores.len(),
         lists.may_build.len(),
         built(&lists.may_build),
+        lists.mismatch.len(),
+        built(&lists.mismatch),
         lists.unknown.len(),
         built(&lists.unknown),
         lists.up_to_date.len(),
@@ -125,8 +147,11 @@ struct Lists {
     /// Each restored module, with the verb that the plan says Lake prints.
     restores: BTreeMap<String, Option<String>>,
     may_build: BTreeSet<String>,
+    mismatch: BTreeSet<String>,
     unknown: BTreeSet<String>,
     up_to_date: BTreeSet<String>,
+    /// The modules that the check expects in "mismatch".
+    expect_mismatch: BTreeSet<String>,
 }
 
 impl Lists {
@@ -157,13 +182,32 @@ impl Lists {
             builds: names("builds")?,
             restores,
             may_build: names("may_build")?,
+            mismatch: names("mismatch")?,
             unknown: names("unknown")?,
             up_to_date: names("up_to_date")?,
+            expect_mismatch: BTreeSet::new(),
         })
     }
 
     fn problems(&self, jobs: &BTreeMap<String, String>) -> Vec<String> {
         let mut out = Vec::new();
+        for m in self.mismatch.difference(&self.expect_mismatch) {
+            out.push(format!(
+                "{m}: the plan has a mismatch that the check does not expect"
+            ));
+        }
+        for m in &self.expect_mismatch {
+            if !self.mismatch.contains(m) {
+                out.push(format!(
+                    "{m}: the check expects a mismatch, the plan has none"
+                ));
+            } else if !is_built(jobs, m) {
+                let verb = jobs.get(m).map_or("no job line", String::as_str);
+                out.push(format!(
+                    "{m}: the check expects that Lake builds it, Lake: {verb}"
+                ));
+            }
+        }
         for m in &self.builds {
             if !is_built(jobs, m) {
                 let verb = jobs.get(m).map_or("no job line", String::as_str);
@@ -197,6 +241,7 @@ impl Lists {
             } else if built
                 && !self.builds.contains(m)
                 && !self.may_build.contains(m)
+                && !self.mismatch.contains(m)
                 && !self.unknown.contains(m)
             {
                 Some("nothing (the module is not in the plan)")
@@ -294,19 +339,36 @@ Build completed successfully (9 jobs).
             builds: set(&["B", "E"]),
             restores: restored(&[("D", Some("Unpacked"))]),
             may_build: set(&["C"]),
-            unknown: set(&[]),
             up_to_date: set(&["A"]),
+            ..Lists::default()
         };
         assert_eq!(good.problems(&jobs), Vec::<String>::new());
         let bad = Lists {
             builds: set(&["A"]),
             restores: restored(&[("B", None)]),
-            may_build: set(&[]),
-            unknown: set(&[]),
             up_to_date: set(&["D"]),
+            ..Lists::default()
         };
         let problems = bad.problems(&jobs);
         assert_eq!(problems.len(), 5, "{problems:?}");
+    }
+
+    #[test]
+    fn a_mismatch_must_be_expected_and_built() {
+        let jobs = jobs("✔ [1/2] Replayed A\n✔ [2/2] Built B (1.2s)\n");
+        let lists = |mismatch: &[&str], expect: &[&str]| Lists {
+            mismatch: set(mismatch),
+            expect_mismatch: set(expect),
+            ..Lists::default()
+        };
+        // B is built: right if the check expects its mismatch.
+        assert_eq!(lists(&["B"], &["B"]).problems(&jobs), Vec::<String>::new());
+        // Not expected, expected but not in the plan (and then B is built
+        // and in no list), or not built.
+        assert_eq!(lists(&["B"], &[]).problems(&jobs).len(), 1);
+        assert_eq!(lists(&[], &["B"]).problems(&jobs).len(), 2);
+        let replayed = super::jobs("✔ [1/1] Replayed A\n");
+        assert_eq!(lists(&["A"], &["A"]).problems(&replayed).len(), 1);
     }
 
     fn restored(list: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {

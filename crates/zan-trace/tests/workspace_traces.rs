@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use zan_imports::Name;
 use zan_trace::{
-    Action, Class, Glob, LeanOptions, Library, OptionValue, Package, Report, Restore, Shown,
-    Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
+    Action, Class, Glob, KnownDep, LeanOptions, Library, OptionValue, Package, Report, Restore,
+    Shown, Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
 };
 
 const TAGS: [&str; 4] = ["v4.32.0", "v4.36.0", "v4.37.0", "v4.38.0-rc2"];
@@ -41,6 +41,7 @@ fn lib(dir: &Path, name: &str) -> Library {
         should_precompile: false,
         native_libs: None,
         custom_deps: None,
+        known_dep: None,
         unknown: None,
     }
 }
@@ -467,5 +468,111 @@ fn a_module_only_in_the_lake_cache_restores() {
     assert_eq!(
         action_of(&reports, "Pmod.A"),
         &Action::MayBuild(vec![Name::parse("Dep")])
+    );
+}
+
+/// The `widget` directory of a ProofWidgets package with a replayed
+/// `widgetJsAll` job (the layout of the unit tests of `known.rs`). The
+/// hashes come from an independent script (Python), not from zan.
+fn widget_package(root: &Path) {
+    use zan_hash::Hash;
+    let write = |rel: &str, bytes: &[u8]| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let trace = |hash: u64| {
+        TraceFile::new(Hash(hash), Vec::new(), None, serde_json::json!([]))
+            .write()
+            .into_bytes()
+    };
+    write("widget/src/index.ts", b"export * from './sub/b'\n");
+    write("widget/src/sub/b.tsx", b"export const b = 2\n");
+    write("widget/src/a.js", b"let a = 1\n");
+    write("widget/rollup.config.js", b"export default {}\n");
+    write("widget/tsconfig.json", b"{}\n");
+    write("widget/package.json", b"{\"name\": \"w\"}\n");
+    write("widget/package-lock.json", b"{\"lockfileVersion\": 3}\n");
+    write(
+        "widget/package-lock.json.trace",
+        &trace(0x402a_1a5d_7ea1_1a7f),
+    );
+    write("widget/js/lake.trace", &trace(0x3be3_a45a_3080_e1ea));
+}
+
+#[test]
+fn the_job_of_widget_js_all_enters_the_trace() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let pw = dir.path().join("pw");
+    widget_package(&pw);
+    let mut ws = workspace(dir.path(), tag);
+    ws.packages[0].libs[0].known_dep = Some(KnownDep::WidgetJsAll(pw.clone()));
+
+    // The saved tree of Dep has no job in its extra input: zan computes
+    // the job, so this is a mismatch, and the importer is unknown.
+    let reports = trace_workspace(&ws);
+    let Action::Mismatch(why) = action_of(&reports, "Dep") else {
+        panic!("{:?}", action_of(&reports, "Dep"));
+    };
+    assert!(
+        why.starts_with("the computed hash of widgetJsAll does not give the saved depHash"),
+        "{why}"
+    );
+    assert!(
+        matches!(
+            class_of(&reports, "Pmod.A"),
+            Class::Unknown(Unknown::Import(_))
+        ),
+        "{:?}",
+        class_of(&reports, "Pmod.A")
+    );
+    assert!(matches!(action_of(&reports, "Pmod.A"), Action::Unknown(_)));
+
+    // A trace with only the depHash, as in the Mathlib cache: a wrong hash
+    // is a mismatch, and the computed hash is up to date.
+    let path = dir.path().join("dep").join("Dep.trace");
+    let mut file = TraceFile::parse(read(&path).as_bytes()).unwrap();
+    file.inputs.clear();
+    file.synthetic = true;
+    std::fs::write(&path, file.write()).unwrap();
+    let reports = trace_workspace(&ws);
+    let Action::Mismatch(why) = action_of(&reports, "Dep") else {
+        panic!("{:?}", action_of(&reports, "Dep"));
+    };
+    assert!(why.starts_with("the saved trace has only a hash"), "{why}");
+    let Class::Differs(d) = class_of(&reports, "Dep") else {
+        panic!("{:?}", class_of(&reports, "Dep"));
+    };
+    file.dep_hash = d.ours.parse().unwrap();
+    std::fs::write(&path, file.write()).unwrap();
+    let reports = trace_workspace(&ws);
+    assert_eq!(class_of(&reports, "Dep"), &Class::SameDepHash);
+    assert_eq!(action_of(&reports, "Dep"), &Action::UpToDate);
+    assert_eq!(action_of(&reports, "Pmod.A"), &Action::UpToDate);
+
+    // A changed source of the widget: Lake runs npm and builds Dep.
+    std::fs::write(pw.join("widget/src/a.js"), "let a = 3\n").unwrap();
+    let reports = trace_workspace(&ws);
+    let Action::Builds(why) = action_of(&reports, "Dep") else {
+        panic!("{:?}", action_of(&reports, "Dep"));
+    };
+    assert!(
+        why.ends_with("widgetJsAll builds: widget/js/lake.trace does not match"),
+        "{why}"
+    );
+    assert_eq!(
+        action_of(&reports, "Pmod.A"),
+        &Action::MayBuild(vec![Name::parse("Dep")])
+    );
+
+    // `npm install` is unknown, with the kind of a custom target.
+    std::fs::remove_file(pw.join("widget/package-lock.json")).unwrap();
+    let reports = trace_workspace(&ws);
+    assert!(
+        matches!(class_of(&reports, "Dep"), Class::Unknown(Unknown::CustomTarget(why))
+            if why.starts_with("widgetJsAll, and zan does not know its job")),
+        "{:?}",
+        class_of(&reports, "Dep")
     );
 }

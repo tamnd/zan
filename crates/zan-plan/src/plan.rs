@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 use zan_imports::Name;
-use zan_trace::{Action, Report, Restore, Target, Unknown, trace_workspace};
+use zan_trace::{Action, Epoch, Report, Restore, Target, Unknown, trace_workspace};
 
 use crate::Error;
 use crate::config::{Loaded, spec_name};
@@ -47,6 +47,11 @@ pub struct Plan {
     pub restores: Vec<Entry>,
     /// Lake builds these modules only if an import gets other artifacts.
     pub may_build: Vec<Entry>,
+    /// zan computes a custom target whose hash does not give the saved
+    /// trace of these modules. A file of the target changed, or zan
+    /// computes the hash wrongly. Lake builds these modules if a file
+    /// changed.
+    pub mismatch: Vec<Entry>,
     /// zan does not know what Lake does with these modules.
     pub unknown: Vec<Entry>,
     /// These modules are up to date.
@@ -58,9 +63,10 @@ pub struct Plan {
 
 impl Plan {
     /// Whether the plan says what Lake does with each module of the
-    /// targets: no module is unknown, and zan plans each target.
+    /// targets: no module has a mismatch or is unknown, and zan plans
+    /// each target.
     pub fn is_exact(&self) -> bool {
-        self.unknown.is_empty() && self.not_planned.is_empty()
+        self.mismatch.is_empty() && self.unknown.is_empty() && self.not_planned.is_empty()
     }
 
     /// The number of modules in the plan.
@@ -68,6 +74,7 @@ impl Plan {
         self.builds.len()
             + self.restores.len()
             + self.may_build.len()
+            + self.mismatch.len()
             + self.unknown.len()
             + self.up_to_date.len()
     }
@@ -80,6 +87,9 @@ impl Plan {
     /// Why the plan is not exact, or `None` if it is.
     pub fn why_not_exact(&self) -> Option<String> {
         let mut why = Vec::new();
+        if !self.mismatch.is_empty() {
+            why.push(format!("{} modules have a mismatch", self.mismatch.len()));
+        }
         if !self.unknown.is_empty() {
             // The kinds of the reasons. A module of kind `import` is
             // unknown only because an import is.
@@ -117,6 +127,7 @@ impl Plan {
             (self.builds.len(), "build"),
             (self.restores.len(), "restore"),
             (self.may_build.len(), "may build"),
+            (self.mismatch.len(), "mismatch"),
             (self.unknown.len(), "unknown"),
             (self.up_to_date.len(), "up to date"),
         ] {
@@ -132,6 +143,7 @@ impl Plan {
             ("build", &self.builds),
             ("restore", &self.restores),
             ("may build", &self.may_build),
+            ("mismatch", &self.mismatch),
             ("unknown", &self.unknown),
         ] {
             // The modules that are unknown for their own reason come first:
@@ -186,12 +198,14 @@ impl Plan {
                 "builds": self.builds.len(),
                 "restores": self.restores.len(),
                 "may_build": self.may_build.len(),
+                "mismatch": self.mismatch.len(),
                 "unknown": self.unknown.len(),
                 "up_to_date": self.up_to_date.len(),
             },
             "builds": list(&self.builds),
             "restores": list(&self.restores),
             "may_build": list(&self.may_build),
+            "mismatch": list(&self.mismatch),
             "unknown": list(&self.unknown),
             "up_to_date": self.up_to_date.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "not_planned": self.not_planned,
@@ -211,8 +225,46 @@ pub fn plan(loaded: &mut Loaded, specs: &[String]) -> Result<Plan, Error> {
     loaded.workspace.targets = Some(targets);
     let reports = trace_workspace(&loaded.workspace);
     let mut plan = sort(loaded, &reports);
+    not_planned.extend(package_lines(loaded, &reports));
     plan.not_planned = not_planned;
     Ok(plan)
+}
+
+/// The lines that the packages of the reports add to `not_planned`: a
+/// ProofWidgets lakefile that zan does not know, and a known custom
+/// target whose job Lake runs (npm).
+fn package_lines(loaded: &Loaded, reports: &[Report]) -> Vec<String> {
+    let ws = &loaded.workspace;
+    let epoch = Epoch::for_tag(&ws.tag);
+    let mut lines = Vec::new();
+    for (p, pkg) in ws.packages.iter().enumerate() {
+        let mine: Vec<&Report> = reports
+            .iter()
+            .filter(|r| r.package.as_ref() == Some(&pkg.name))
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        lines.extend(loaded.targets[p].not_planned.iter().cloned());
+        let mut deps = Vec::new();
+        for lib in &pkg.libs {
+            if let Some(dep) = &lib.known_dep
+                && !deps.contains(&dep)
+                && mine.iter().any(|r| r.library.as_ref() == Some(&lib.name))
+            {
+                deps.push(dep);
+            }
+        }
+        for dep in deps {
+            if dep
+                .job(epoch, pkg.cache_write)
+                .is_ok_and(|job| !job.up_to_date)
+            {
+                lines.push(dep.not_planned());
+            }
+        }
+    }
+    lines
 }
 
 /// Put each module in its list.
@@ -263,6 +315,7 @@ fn sort(loaded: &Loaded, reports: &[Report]) -> Plan {
                 let why = format!("if an import gets other artifacts: {}", names.join(", "));
                 plan.may_build.push(entry(why, None));
             }
+            (Action::Mismatch(why), None) => plan.mismatch.push(entry(why.clone(), None)),
             (Action::Unknown(why), None) => plan.unknown.push(unknown(r, why)),
         }
     }

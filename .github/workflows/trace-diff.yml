@@ -17,7 +17,16 @@ name: trace_diff
 # the build files with `zan cache get --needed`, and then with
 # `zan cache get`. Nothing is built from Mathlib. After each, it counts
 # the `.hash` files, compares the traces, and checks the plan of
-# `zan plan` against `lake build`.
+# `zan plan` against `lake build`. Then it changes ProofWidgets: a widget
+# source, the lakefile, and ProofWidgets/Compat.lean.
+#
+# The `widget` job builds ProofWidgets on its own with each Lake version,
+# with no npm, and checks that Lake replays the job of widgetJsAll and that
+# zan computes the same traces.
+#
+# Each week, the `newest` job plans all of Mathlib at its newest tag, after
+# `zan cache get`. It fails if the plan is not exact, for example for a
+# ProofWidgets lakefile that zan does not know yet, and prints its digest.
 on:
   pull_request:
     paths:
@@ -31,6 +40,8 @@ on:
       - crates/zan/src/plan.rs
       - .github/workflows/trace-diff.yml
   workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -54,6 +65,7 @@ env:
 jobs:
   mathlib:
     name: Mathlib v4.36.0
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -234,6 +246,7 @@ jobs:
 
   cache:
     name: Mathlib v4.36.0 from the cache
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -280,6 +293,7 @@ jobs:
           status=0
           fail() { echo "::error::$1"; status=1; }
           ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+          drop_caches() { sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null; }
           # stage NAME MODULE TARGET...: count the .hash files, compare
           # the traces, check that MODULE is the same tree as its trace,
           # and check the plan of `lake build TARGET...` against the build.
@@ -310,24 +324,30 @@ jobs:
               *) fail "$name: $module is ${class:-missing}, not the same as its trace" ;;
             esac
             [ "$(jq '.counts.differs' "$out/$name-trace-diff.json")" = 0 ] || fail "$name: some traces differ"
-            # The plan, two times: the second run finds the files in the
-            # page cache.
-            for run in 1 2; do
+            [ "$(jq '.counts.mismatch' "$out/$name-trace-diff.json")" = 0 ] || fail "$name: some modules have a mismatch"
+            # The plan, cold (no files in the page cache), then warm.
+            for run in cold warm; do
+              [ "$run" = cold ] && drop_caches
               start=$(date +%s%N)
               zan --json plan "$@" | jq -c 'select(.type == "result") | .data' > "$out/$name.json" \
                 || fail "$name: zan plan failed"
-              echo "zan plan, run $run: $(ms "$start") ms" | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "zan plan, $run: $(ms "$start") ms" | tee -a "$GITHUB_STEP_SUMMARY"
             done
             jq -c '.counts' "$out/$name.json"
             jq -r '"exact: \(.exact) \(.why_not_exact // "")"' "$out/$name.json"
+            drop_caches
             start=$(date +%s%N)
             if ! lake build -v "$@" > "$out/$name.log" 2>&1; then
               tail -40 "$out/$name.log"
               fail "$name: lake build failed"
             fi
-            echo "lake build: $(ms "$start") ms" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "lake build, cold: $(ms "$start") ms" | tee -a "$GITHUB_STEP_SUMMARY"
             zan-dev plan-check "$out/$name.json" "$out/$name.log" \
               || fail "$name: the plan does not match the build"
+            # The same state again (all is up to date now), warm.
+            start=$(date +%s%N)
+            lake build "$@" > /dev/null 2>&1 || fail "$name: lake build failed"
+            echo "lake build, warm: $(ms "$start") ms" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "::endgroup::"
           }
 
@@ -340,22 +360,71 @@ jobs:
 
           zan cache get
           stage all Mathlib.Order.Basic Mathlib
-          [ "$(jq '.counts.builds + .counts.restores + .counts.may_build' "$out/all.json")" = 0 ] \
-            || fail "all: the plan of Mathlib builds or restores modules"
-          # Two modules of ProofWidgets need the custom target widgetJsAll.
-          # zan takes its hash from the tree of the trace, and the traces of
-          # the cache have only the depHash (an .ltar file keeps only the
-          # hash). So these two modules and all their importers are unknown,
-          # and the plan of all of Mathlib is not exact. Check that this is
-          # the only cause.
-          [ "$(jq -c '[.unknown[] | select(.kind != "import") | .module]' "$out/all.json")" \
-            = '["ProofWidgets.Compat","ProofWidgets.Util"]' ] \
-            || fail "all: other modules are unknown for their own reason"
-          jq -e '[.unknown[] | select(.kind == "custom-target")
-                  | .reason | test("widgetJsAll.*only the depHash")] | all' "$out/all.json" > /dev/null \
-            || fail "all: the reason of the two unknown modules is not the custom target"
-          jq -e '.counts.up_to_date + .counts.unknown == 9117' "$out/all.json" > /dev/null \
-            || fail "all: the plan does not have the 9117 modules"
+          # zan computes the job of widgetJsAll, the custom target of the
+          # ProofWidgets libraries, so all of Mathlib is up to date.
+          jq -e '.exact and .counts.up_to_date == 9117' "$out/all.json" > /dev/null \
+            || fail "all: the plan is not exact with 9117 modules up to date: $(jq -c '{counts, why_not_exact}' "$out/all.json")"
+          # The traces of the cache have only the depHash. The computed
+          # hash of the two modules that need widgetJsAll must give it.
+          for m in ProofWidgets.Compat ProofWidgets.Util; do
+            class=$(jq -r --arg m "$m" '.modules[] | select(.module == $m) | .class' "$out/all-trace-diff.json")
+            echo "$m: $class"
+            [ "$class" = same_dep_hash ] || fail "all: $m is ${class:-missing}, not the same depHash as the cache"
+          done
+
+          pw=.lake/packages/proofwidgets
+          pwtargets="ProofWidgets.Compat ProofWidgets.Util"
+          # plan_only CASE: the plan of the two modules. Lake does not run
+          # here: it would need npm, or a new lakefile.
+          plan_only() {
+            # shellcheck disable=SC2086
+            zan --json plan $pwtargets | jq -c 'select(.type == "result") | .data' > "$out/$1.json" \
+              || fail "$1: zan plan failed"
+            jq -c '{counts, not_planned}' "$out/$1.json"
+          }
+
+          # A changed source of the widget: the job hash changes, Lake runs
+          # npm, and the two modules build.
+          src=$(find "$pw/widget/src" -name '*.tsx' | sort | head -1)
+          cp "$src" "$out/widget-src.bak"
+          printf '\n// zan: a changed widget source\n' >> "$src"
+          plan_only widget-src
+          jq -e '[.builds[].module] | sort == ["ProofWidgets.Compat", "ProofWidgets.Util"]' \
+            "$out/widget-src.json" > /dev/null || fail "widget-src: the two modules do not build"
+          jq -e '.builds | all(.reason | endswith("widgetJsAll builds: widget/js/lake.trace does not match"))' \
+            "$out/widget-src.json" > /dev/null || fail "widget-src: the reason does not say that widgetJsAll builds"
+          jq -e '.not_planned | index("widgetJsAll: Lake runs npm (widget/js/lake.trace does not match)")' \
+            "$out/widget-src.json" > /dev/null || fail "widget-src: the plan does not say that Lake runs npm"
+          cp "$out/widget-src.bak" "$src"
+
+          # A lakefile that zan does not know: one line, and the modules are
+          # unknown.
+          cp "$pw/lakefile.lean" "$out/lakefile.bak"
+          printf '\n-- zan: an edited lakefile\n' >> "$pw/lakefile.lean"
+          plan_only lakefile
+          jq -e '.not_planned | any(startswith("the package proofwidgets: zan does not know this version of the ProofWidgets lakefile yet (sha256 "))' \
+            "$out/lakefile.json" > /dev/null || fail "lakefile: the plan does not say that zan does not know the lakefile"
+          jq -e '[.unknown[] | select(.kind == "custom-target") | .module] | sort == ["ProofWidgets.Compat", "ProofWidgets.Util"]' \
+            "$out/lakefile.json" > /dev/null || fail "lakefile: the two modules are not unknown"
+          cp "$out/lakefile.bak" "$pw/lakefile.lean"
+          plan_only restored
+          jq -e '.exact' "$out/restored.json" > /dev/null || fail "restored: the plan is not exact again"
+
+          # A changed ProofWidgets/Compat.lean: the trace of the cache has
+          # only the depHash, so zan cannot tell this from a wrong hash of
+          # widgetJsAll. The plan has a mismatch, and Lake builds Compat.
+          printf '\n-- zan: a changed module\n' >> "$pw/ProofWidgets/Compat.lean"
+          zan --json plan ProofWidgets.Compat | jq -c 'select(.type == "result") | .data' > "$out/compat.json" \
+            || fail "compat: zan plan failed"
+          jq -c '{counts, mismatch}' "$out/compat.json"
+          jq -e '[.mismatch[].module] == ["ProofWidgets.Compat"]' "$out/compat.json" > /dev/null \
+            || fail "compat: ProofWidgets.Compat is not the one mismatch"
+          if ! lake build -v ProofWidgets.Compat > "$out/compat.log" 2>&1; then
+            tail -40 "$out/compat.log"
+            fail "compat: lake build failed"
+          fi
+          zan-dev plan-check "$out/compat.json" "$out/compat.log" --expect-mismatch ProofWidgets.Compat \
+            || fail "compat: Lake did not build ProofWidgets.Compat"
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -364,3 +433,132 @@ jobs:
           path: ${{ runner.temp }}/plan-cache
           if-no-files-found: warn
           retention-days: 14
+
+  widget:
+    name: ProofWidgets with Lake ${{ matrix.lean }}
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # zan computes the job of widgetJsAll for v4.36.0, v4.37.0 and
+        # v4.38.0-rc2. zan-trace has no epoch for v4.35.0, so there the job
+        # checks only that Lake replays widgetJsAll.
+        lean: [v4.35.0, v4.36.0, v4.37.0, v4.38.0-rc2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build zan and zan-dev
+        run: |
+          cargo build --locked -p zan -p zan-dev
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cp target/debug/zan target/debug/zan-dev "$bin/"
+          for proxy in lean lake; do ln -s zan "$bin/$proxy"; done
+          echo "LAKE_CACHE_DIR=$RUNNER_TEMP/lake-cache" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Fetch the ProofWidgets of the Mathlib tag
+        env:
+          LEAN: ${{ matrix.lean }}
+        run: |
+          manifest=$(curl -fsSL --retry 5 \
+            "https://raw.githubusercontent.com/leanprover-community/mathlib4/$LEAN/lake-manifest.json")
+          rev=$(jq -r '.packages[] | select(.name == "proofwidgets") | .rev' <<< "$manifest")
+          echo "ProofWidgets of Mathlib $LEAN: $rev"
+          pw="$RUNNER_TEMP/pw"
+          git init -q "$pw"
+          git -C "$pw" fetch -q --depth 1 https://github.com/leanprover-community/ProofWidgets4 "$rev"
+          git -C "$pw" checkout -q FETCH_HEAD
+          echo "leanprover/lean4:$LEAN" > "$pw/lean-toolchain"
+          sha256sum "$pw/lakefile.lean"
+          sha256sum "$pw/widget/js/lake.trace" | tee "$RUNNER_TEMP/lake-trace.sum"
+          echo "PW=$pw" >> "$GITHUB_ENV"
+      - name: Build ProofWidgets with no npm
+        working-directory: ${{ runner.temp }}/pw
+        run: |
+          # Lake must not run npm: the job of widgetJsAll replays.
+          for tool in npm npx; do
+            while p=$(command -v "$tool"); do sudo rm -f "$p"; hash -r; done
+          done
+          if command -v npm; then echo "::error::npm is still on PATH"; exit 1; fi
+          lake build -v ProofWidgets.Compat ProofWidgets.Util > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { tail -40 "$RUNNER_TEMP/build.log"; echo "::error::lake build failed"; exit 1; }
+          root=$(zan toolchain which lean)
+          echo "TOOLCHAIN=${root%/bin/lean}" >> "$GITHUB_ENV"
+          grep widgetJsAll "$RUNNER_TEMP/build.log" || true
+          grep -q 'Replayed [^ ]*widgetJsAll' "$RUNNER_TEMP/build.log" \
+            || { echo "::error::Lake did not replay widgetJsAll"; exit 1; }
+          sha256sum -c "$RUNNER_TEMP/lake-trace.sum" \
+            || { echo "::error::Lake wrote widget/js/lake.trace"; exit 1; }
+      - name: Compare the traces
+        if: matrix.lean != 'v4.35.0'
+        run: |
+          out="$RUNNER_TEMP/trace-diff.json"
+          zan-dev trace-diff "$PW" --toolchain "$TOOLCHAIN" --json > "$out" \
+            || echo "::error::zan-dev trace-diff failed"
+          jq -c '.counts' "$out"
+          status=0
+          for m in ProofWidgets.Compat ProofWidgets.Util; do
+            class=$(jq -r --arg m "$m" '.modules[] | select(.module == $m) | .class' "$out")
+            echo "$m: $class"
+            if [ "$class" != same_tree ]; then
+              jq -c --arg m "$m" '.modules[] | select(.module == $m)' "$out"
+              echo "::error::$m is ${class:-missing}, not the same tree as its trace"
+              status=1
+            fi
+          done
+          [ "$(jq '.counts.differs + .counts.mismatch + .counts.recorded_differs' "$out")" = 0 ] \
+            || { echo "::error::some traces differ or have a mismatch"; status=1; }
+          exit "$status"
+
+  newest:
+    name: Mathlib at its newest tag
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Build zan
+        run: |
+          cargo build --release --locked -p zan
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cp target/release/zan "$bin/"
+          for proxy in lean lake; do ln -s zan "$bin/$proxy"; done
+          rm -rf target
+          echo "LAKE_CACHE_DIR=$RUNNER_TEMP/lake-cache" >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+      - name: Plan all of Mathlib
+        run: |
+          tag=$(git ls-remote --tags https://github.com/leanprover-community/mathlib4 \
+            | sed -n 's|.*refs/tags/\(v4\.[0-9.]*\(-rc[0-9]*\)\{0,1\}\)$|\1|p' \
+            | sed 's/-rc/~rc/' | sort -V | tail -1 | sed 's/~rc/-rc/')
+          echo "the newest Mathlib tag: $tag"
+          cd "$RUNNER_TEMP"
+          zan new newproj --mathlib="$tag" --no-artifacts
+          cd newproj
+          zan cache get
+          pw=.lake/packages/proofwidgets
+          echo "ProofWidgets $(git -C "$pw" rev-parse --short HEAD)"
+          # The digest that zan computes: the SHA-256 with CRLF read as LF.
+          echo "lakefile.lean: $(sed 's/\r$//' "$pw/lakefile.lean" | sha256sum | cut -d' ' -f1)"
+          zan --json plan Mathlib | jq -c 'select(.type == "result") | .data' > plan.json
+          jq -c '.counts' plan.json
+          jq -r '.not_planned[]' plan.json
+          jq -r '.unknown[] | select(.kind != "import") | "unknown: \(.module): \(.reason)"' plan.json | head -20
+          jq -r '.mismatch[] | "mismatch: \(.module): \(.reason)"' plan.json | head -20
+          if ! jq -e .exact plan.json > /dev/null; then
+            echo "::error::the plan of Mathlib $tag is not exact: $(jq -r .why_not_exact plan.json). If the lines above say that zan does not know the ProofWidgets lakefile, test it and add its digest to crates/zan-trace/src/known.rs."
+            exit 1
+          fi
