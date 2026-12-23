@@ -120,6 +120,19 @@ fn entries(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Each file of an installed toolchain is read-only, so that an editor does
+/// not change the source of Lean.
+fn assert_read_only(toolchain: &Path) {
+    for file in ["bin/lean", "lib/Init.olean", "lib/libshared.a"] {
+        let path = toolchain.join(file);
+        assert!(
+            fs::metadata(&path).unwrap().permissions().readonly(),
+            "{} is not read-only",
+            path.display()
+        );
+    }
+}
+
 #[test]
 #[allow(clippy::too_many_lines, reason = "one story from install to uninstall")]
 fn install_list_uninstall() {
@@ -167,6 +180,7 @@ fn install_list_uninstall() {
             .mode();
         assert_eq!(mode & 0o777, 0o555);
     }
+    assert_read_only(&first.path);
     assert!(s.store.has_tree(&first.receipt.tree));
 
     // A second install does nothing.
@@ -191,6 +205,9 @@ fn install_list_uninstall() {
         second.shared_bytes,
         (b"#!/bin/sh\necho lean\n".len() + b"the same in each release".len()) as u64
     );
+
+    // A file that is a link to an object of the first release is read-only too.
+    assert_read_only(&second.path);
 
     // elan has v4.1.0 and v4.2.0. The list has zan's v4.1.0 and elan's v4.2.0.
     for version in ["4.1.0", "4.2.0"] {
@@ -274,6 +291,12 @@ fn install_list_uninstall() {
     );
     assert!(s.store.has_tree(&second.receipt.tree));
     assert_eq!(entries(s.store.tmp()), Vec::<String>::new());
+
+    // The uninstalled toolchain installs again in the same place.
+    let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let outcome = zan_toolchain::install(&s.store, &client, &target, &mut |_| {}).unwrap();
+    assert!(matches!(&outcome, Outcome::Installed(t) if t.path == first.path));
+    assert_read_only(&first.path);
 }
 
 fn assert_nothing_installed(s: &Setup) {

@@ -300,10 +300,15 @@ pub(super) fn elan(d: &mut Doctor<'_>) {
         Some(exe) => zan_self::takeover_status(&home, exe, &Version::current()),
         None => Ok(None),
     };
-    if matches!(taken, Ok(None)) && elan.is_file() && !zan_self::is_zan_binary(&elan) {
+    let elan_bin = home.join("bin");
+    let mixed = mixed(d, &elan_bin);
+    if mixed.is_none()
+        && matches!(taken, Ok(None))
+        && elan.is_file()
+        && !zan_self::is_zan_binary(&elan)
+    {
         detail.push_str("; VS Code uses elan, not zan. `zan self install --as-elan` changes it");
     }
-    let elan_bin = home.join("bin");
     let active = d
         .path
         .iter()
@@ -312,9 +317,37 @@ pub(super) fn elan(d: &mut Doctor<'_>) {
         let _ = write!(detail, "; {} comes first on PATH", d.show(&elan_bin));
     }
     d.push(Check::ok("elan", "home", detail));
+    if let Some(check) = mixed {
+        d.push(check);
+    }
     if let Some(check) = takeover(d, &elan_bin, taken) {
         d.push(check);
     }
+}
+
+/// The programs, if `elan` on `PATH` is not zan but `lean` or `lake` is. This
+/// is the normal state after an install of zan next to elan, so it is not a
+/// warning. `bin` is the directory of elan that `--as-elan` changes.
+fn mixed(d: &Doctor<'_>, bin: &Path) -> Option<Check> {
+    let elan = d
+        .which(ELAN_PROXY)
+        .filter(|path| !d.is_zan(path) && !zan_self::is_zan_binary(path))?;
+    let ours: Vec<&str> = ["lean", "lake"]
+        .into_iter()
+        .filter(|name| d.which(name).is_some_and(|path| d.is_zan(&path)))
+        .collect();
+    if ours.is_empty() {
+        return None;
+    }
+    let mut detail = format!(
+        "elan on PATH is {}, but {} zan, so VS Code uses both",
+        d.show(&elan),
+        list_is(&ours)
+    );
+    if elan.parent().is_some_and(|dir| super::same_dir(dir, bin)) {
+        detail.push_str(". `zan self install --as-elan` makes all of them zan");
+    }
+    Some(Check::ok("elan", "programs", detail))
 }
 
 /// The names of elan that `zan self install --as-elan` took. An installer of
