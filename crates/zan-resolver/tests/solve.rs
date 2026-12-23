@@ -362,6 +362,49 @@ hint: Add a `require` of `batteries` to `lakefile.toml`, so that all packages us
     );
 }
 
+/// Each version of `aesop` agrees with one version of `mathlib` on
+/// `batteries`, and with the other version on `cli`.
+#[test]
+fn no_single_cause() {
+    let mut w = two_tags();
+    for (n, tag) in [(1, "v1"), (2, "v2")] {
+        w.commit("cli", 0x50 + n, "leanprover/lean4:v4.36.0", &[]);
+        w.tag("cli", tag, 0x50 + n);
+    }
+    let batteries = [
+        ("batteries", "batteries", 0x11, Some("v4.36.0"), false),
+        ("batteries", "batteries", 0x12, Some("v4.37.0"), false),
+    ];
+    let cli = [
+        ("cli", "cli", 0x51, Some("v1"), false),
+        ("cli", "cli", 0x52, Some("v2"), false),
+    ];
+    let lean = "leanprover/lean4:v4.36.0";
+    w.commit("aesop", 0x31, lean, &[batteries[0], cli[0]]);
+    w.commit("aesop", 0x32, lean, &[batteries[1], cli[1]]);
+    w.commit("mathlib", 0x21, lean, &[batteries[0], cli[1]]);
+    w.commit("mathlib", 0x22, lean, &[batteries[1], cli[0]]);
+    for (repo, first) in [("aesop", 0x31), ("mathlib", 0x21)] {
+        w.version(repo, "1.0.0", 2024, first);
+        w.version(repo, "1.1.0", 2025, first + 1);
+    }
+    let input = input(vec![range("aesop", "^1.0"), range("mathlib", "^1.0")]);
+    assert_eq!(
+        w.conflict(&input),
+        r"error[Z0401]: `mathlib` and `aesop` have no versions that fit all the requirements
+  `mathlib` 1.1.0 needs `batteries` at `v4.37.0` (commit 0000012): see its `lake-manifest.json`
+  `mathlib` 1.1.0 needs `cli` at `v1` (commit 0000051): see its `lake-manifest.json`
+  `mathlib` 1.0.0 needs `batteries` at `v4.36.0` (commit 0000011): see its `lake-manifest.json`
+  `mathlib` 1.0.0 needs `cli` at `v2` (commit 0000052): see its `lake-manifest.json`
+  `aesop` 1.1.0 needs `batteries` at `v4.37.0` (commit 0000012): see its `lake-manifest.json`
+  `aesop` 1.1.0 needs `cli` at `v2` (commit 0000052): see its `lake-manifest.json`
+  and 2 more requirements
+  Your `lakefile.toml` requires `mathlib` in the range `^1.0` and `aesop` in the range `^1.0`
+hint: Use another `rev` of `mathlib` or `aesop` in `lakefile.toml`
+"
+    );
+}
+
 #[test]
 fn different_repositories() {
     let mut w = two_tags();

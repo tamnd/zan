@@ -288,9 +288,13 @@ impl Clash {
                 Code::ToolchainConflict,
                 format!("{all} needs another Lean version than your project"),
             ),
+            None if names.len() > 1 => (
+                Code::NoSolution,
+                format!("{all} have no versions that fit all the requirements"),
+            ),
             None => (
                 Code::NoSolution,
-                format!("No versions of {all} work together"),
+                format!("{all} has no version that fits all the requirements"),
             ),
         }
     }
