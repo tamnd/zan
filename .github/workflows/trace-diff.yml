@@ -1223,9 +1223,10 @@ jobs:
         run: |
           # A release build, so that the times mean something.
           cargo build --release --locked -p zan
+          cargo build --release --locked -p zan-trace --example stat_floor
           bin="$RUNNER_TEMP/bin"
           mkdir -p "$bin"
-          cp target/release/zan "$bin/"
+          cp target/release/zan target/release/examples/stat_floor "$bin/"
           for proxy in lean lake; do ln -s zan "$bin/$proxy"; done
           rm -rf target
           echo "$bin" >> "$GITHUB_PATH"
@@ -1328,6 +1329,9 @@ jobs:
               fail "$t: a run with no change did not use the index"
             fi
             noop=$(ZAN_TRACE_INDEX=1 times 100 "$t" | stats)
+            # The lower limit: only the stat calls of the facts.
+            echo "stat calls only, $(nproc) cores:"
+            stat_floor "$index" 100 4 | tee "$out/$t-floor.txt"
             base=$(times 20 --no-index "$t" | stats)
             # A first run writes the index. In turns with no index.
             : > "$out/first-index.txt"
@@ -1636,9 +1640,10 @@ jobs:
       - name: Build zan
         run: |
           cargo build --release --locked -p zan
+          cargo build --release --locked -p zan-trace --example stat_floor
           bin="$RUNNER_TEMP/bin"
           mkdir -p "$bin"
-          cp target/release/zan "$bin/"
+          cp target/release/zan target/release/examples/stat_floor "$bin/"
           for proxy in lean lake; do ln -s zan "$bin/$proxy"; done
           rm -rf target
           echo "LAKE_CACHE_DIR=$RUNNER_TEMP/lake-cache" >> "$GITHUB_ENV"

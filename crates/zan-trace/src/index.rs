@@ -305,7 +305,7 @@ impl Index {
         }
         let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
         file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        let body = check(&bytes, key, now)?;
+        let body = check(&bytes, Some(key), now)?;
         parse(bytes, body).ok_or_else(|| "the index is damaged".to_owned())
     }
 
@@ -342,8 +342,8 @@ impl Index {
     }
 
     /// Look at the facts `ids` that zan has not looked at, with many
-    /// threads.
-    pub(crate) fn verify(&mut self, ids: &[usize]) {
+    /// threads. The value is the number of facts that it looked at.
+    pub(crate) fn verify(&mut self, ids: &[usize]) -> usize {
         let mut todo: Vec<usize> = ids
             .iter()
             .copied()
@@ -355,6 +355,7 @@ impl Index {
         for (i, seen) in todo.into_iter().zip(ahead::map(&paths, probe::stat)) {
             self.same[i] = Some(seen == self.facts[i].seen);
         }
+        paths.len()
     }
 
     /// Whether all facts `ids` are the same now. A fact that zan has not
@@ -364,8 +365,33 @@ impl Index {
     }
 }
 
+/// The paths of all facts of the index at `path`, with any key, in the
+/// order of the index, each with the mode that the index kept (`None`
+/// for a path that is not there). Only for measurements: the time of the
+/// `stat` calls alone.
+///
+/// # Errors
+///
+/// The error says why zan cannot read the index.
+#[doc(hidden)]
+pub fn fact_paths(path: &Path) -> Result<Vec<(PathBuf, Option<u32>)>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("no index: {e}"))?;
+    let body = check(&bytes, None, SystemTime::now())?;
+    let index = parse(bytes, body).ok_or_else(|| "the index is damaged".to_owned())?;
+    let mode = |seen: Seen| match seen {
+        Seen::Here(fp) => Some(fp.mode),
+        Seen::Absent | Seen::Error(_) => None,
+    };
+    Ok(index
+        .facts
+        .into_iter()
+        .map(|f| (f.path, mode(f.seen)))
+        .collect())
+}
+
 /// Check the frame of an index, and give the range of the body.
-fn check(bytes: &[u8], key: &[u8; 32], now: SystemTime) -> Result<Range<usize>, String> {
+/// With no key, any key is right.
+fn check(bytes: &[u8], key: Option<&[u8; 32]>, now: SystemTime) -> Result<Range<usize>, String> {
     let head = MAGIC.len() + 4 + 32 + 16 + 8;
     if bytes.len() < head + 8 || !bytes.starts_with(MAGIC) {
         return Err("not an index".to_owned());
@@ -383,7 +409,8 @@ fn check(bytes: &[u8], key: &[u8; 32], now: SystemTime) -> Result<Range<usize>, 
     if format != Some(FORMAT) {
         return Err(format!("another format of the index: {format:?}"));
     }
-    if r.take(32) != Some(key.as_slice()) {
+    let read = r.take(32);
+    if read.is_none() || key.is_some_and(|k| read != Some(k.as_slice())) {
         return Err("the settings or the zan build changed".to_owned());
     }
     let start = r.u128().map(u128::cast_signed);

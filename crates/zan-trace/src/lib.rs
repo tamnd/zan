@@ -102,6 +102,8 @@ pub use file::{
     read_hash_file, write_hash_file,
 };
 pub use import::{ExportInfo, ImportInfo, ModuleArtifacts, ResolvedImport};
+#[doc(hidden)]
+pub use index::fact_paths;
 pub use index::{IndexConfig, IndexStats, SETTLE};
 pub use known::{
     KnownDep, KnownJob, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, is_known_widget_lakefile,
