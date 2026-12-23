@@ -20,6 +20,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan outdated` works with `--offline`. It uses the saved branches and tags, says how old they are, and reads the commits that are in the store. A `?` marks what zan does not know, and a warning (Z0101) names the packages.
 - `zan doctor --deep` also hashes each pack of a package revision in the store and compares it with the checksum at the end of the pack. This finds bytes that changed on the disk, not a pack that git wrote wrong. For a damaged pack, the fix names the files to delete and each package that has the same file as a hard link.
 - With `--link-mode hardlink` on Linux, `zan cache get` for Mathlib unpacks the build files once into `mathlib-trees-v1` in the store and hard links them into each project. A second project with the same Mathlib then uses about 190 MiB, not 6.7 GiB. `zan gc` removes a tree that no project uses, and `zan cache prune --ci` removes all trees. `zan cache verify` checks each tree against its traces (Z0106).
+- `zan why-rebuild MODULE` names the one input that makes `lake build` build the module again, such as the toolchain, the source file or an option. If an import must build first, it follows the import and shows the chain. If the module is up to date, or if zan does not know, it says so and why. It uses no network, writes nothing, and `--json` gives the answer in the `result` event.
 
 ### Changed
 

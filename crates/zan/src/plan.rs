@@ -11,6 +11,7 @@
 //! `LAKE_CACHE_DIR` and `ELAN_TOOLCHAIN` for it (see the `proxy` module).
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use zan_cli::args::{GlobalArgs, TargetsArgs};
@@ -27,6 +28,33 @@ pub(crate) fn run(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Exit
 }
 
 fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    let mut loaded = load(global, "the plan")?.loaded;
+    let plan = zan_plan::plan(&mut loaded, &args.targets)
+        .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?;
+    if out.mode() == Mode::Json {
+        let event = Event::new("result", out.elapsed_ms())
+            .field("ok", true)
+            .field("exit_code", Exit::Success.code())
+            .field("elapsed_ms", out.elapsed_ms())
+            .field("data", plan.to_json());
+        out.event(&event);
+    } else {
+        let _ = io::stdout().lock().write_all(plan.to_text().as_bytes());
+    }
+    Ok(())
+}
+
+/// The workspace of the project, ready for a plan. `zan why-rebuild` uses
+/// it too.
+pub(crate) struct Project {
+    pub(crate) loaded: zan_plan::Loaded,
+    /// The root directory of the workspace.
+    pub(crate) root: PathBuf,
+}
+
+/// Read the lakefiles with the probe and the Lake of the active toolchain.
+/// `what` names the command in a hint, such as "the plan".
+pub(crate) fn load(global: &GlobalArgs, what: &str) -> Result<Project, Diagnostic> {
     let cx = Context::new(global)?;
     let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
         .map_err(|e| e.to_diagnostic())?;
@@ -41,7 +69,9 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
                 active.name
             ),
         )
-        .hint("Run `zan toolchain install`, then run the plan again"));
+        .hint(format!(
+            "Run `zan toolchain install`, then run {what} again"
+        )));
     }
     let store = zan_store::Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
     // The toolchain is there, so this finds its directory and installs
@@ -77,19 +107,10 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
         platform: None,
         env,
     };
-    let mut loaded = zan_plan::load(&ws, reader.outputs(), &setup)
+    let loaded = zan_plan::load(&ws, reader.outputs(), &setup)
         .map_err(|e| Diagnostic::new(Code::LakefileEval, e.to_string()).hint("Run `zan sync`"))?;
-    let plan = zan_plan::plan(&mut loaded, &args.targets)
-        .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?;
-    if out.mode() == Mode::Json {
-        let event = Event::new("result", out.elapsed_ms())
-            .field("ok", true)
-            .field("exit_code", Exit::Success.code())
-            .field("elapsed_ms", out.elapsed_ms())
-            .field("data", plan.to_json());
-        out.event(&event);
-    } else {
-        let _ = io::stdout().lock().write_all(plan.to_text().as_bytes());
-    }
-    Ok(())
+    Ok(Project {
+        loaded,
+        root: found.dir.clone(),
+    })
 }

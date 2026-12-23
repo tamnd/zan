@@ -4,7 +4,8 @@
 //! Lean 4.36.0, and its `bin/lean` fails. The answer of Lake is a partial
 //! probe output, so the first plan is not exact. The test then makes the
 //! output in the cache of the probe complete, as the probe writes it, and
-//! the next plan is exact.
+//! the next plan is exact. The tests of `zan why-rebuild` use the same
+//! project.
 
 #![cfg(unix)]
 
@@ -207,4 +208,146 @@ fn a_plan_is_exact_only_with_a_complete_probe_output() {
     assert_eq!(modules(data, "builds"), ["Demo"], "{stdout}");
     assert_eq!(data["counts"]["builds"], 1, "{stdout}");
     same_build_dir(&ws);
+}
+
+impl Ws {
+    /// Run `zan --json why-rebuild MODULE`: it must exit with 0. The result
+    /// is the data of the `result` event.
+    fn why_rebuild(&self, module: &str) -> Value {
+        let out = self.zan(&["--json", "why-rebuild", module]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let results: Vec<Value> = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["type"] == "result")
+            .collect();
+        assert_eq!(results.len(), 1, "{stdout}");
+        results[0]["data"].clone()
+    }
+
+    /// Write the trace of `Demo` with the inputs that Lake v4.36.0 writes
+    /// before the toolchain, then these inputs.
+    fn write_tree(&self, rest: &Value) {
+        let nil = "00000000000006bb";
+        let mut inputs = vec![
+            serde_json::json!([
+                "deps",
+                [
+                    ["demo/Demo:extraDep", [["@demo:extraDep", nil]]],
+                    ["imports", nil]
+                ]
+            ]),
+            serde_json::json!([
+                "libs",
+                [
+                    ["import dynlibs", nil],
+                    ["package external libraries", nil],
+                    ["module dynlibs", nil],
+                    ["module plugins", nil]
+                ]
+            ]),
+        ];
+        inputs.extend(rest.as_array().unwrap().iter().cloned());
+        let trace = serde_json::json!({
+            "schemaVersion": "2025-09-10",
+            "depHash": "0000000000000001",
+            "inputs": inputs,
+            "outputs": null,
+            "log": [],
+            "synthetic": false
+        });
+        self.write(TRACE, &trace.to_string());
+    }
+}
+
+/// The commit of the toolchain of [`Ws`], and its input in a trace.
+fn toolchain_input() -> Value {
+    let githash = "1".repeat(40);
+    let hash = zan_hash::Hash::of_str(&githash).to_string();
+    serde_json::json!([format!("Lean 4.36.0, commit {githash}"), hash])
+}
+
+#[test]
+fn why_rebuild_names_one_input() {
+    let ws = Ws::new();
+    // The probe output is partial, so zan does not know the trace.
+    let data = ws.why_rebuild("Demo");
+    assert_eq!(data["verdict"], "unknown", "{data}");
+    assert_eq!(data["cause"]["kind"], "unknown", "{data}");
+    ws.complete_probe_outputs();
+
+    // A trace with only the depHash, as in the Mathlib cache.
+    let data = ws.why_rebuild("Demo");
+    assert_eq!(data["verdict"], "rebuilds", "{data}");
+    assert_eq!(data["module"], "Demo", "{data}");
+    assert_eq!(data["cause"]["kind"], "dep-hash", "{data}");
+    let text = data["cause"]["text"].as_str().unwrap();
+    assert!(text.contains("the recorded trace has no inputs"), "{data}");
+
+    // Another toolchain.
+    let other = format!("Lean 4.35.0, commit {}", "2".repeat(40));
+    ws.write_tree(&serde_json::json!([[other, "0000000000000003"]]));
+    let data = ws.why_rebuild("Demo");
+    assert_eq!(data["cause"]["kind"], "toolchain", "{data}");
+    assert_eq!(data["cause"]["recorded"], other.as_str(), "{data}");
+    assert_eq!(data["cause"]["current"], toolchain_input()[0], "{data}");
+    let out = ws.zan(&["why-rebuild", "Demo"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.starts_with("Demo rebuilds because its toolchain differs\n")
+            && text.contains(&format!("  recorded: {other}\n")),
+        "{text}"
+    );
+
+    // An edited source file.
+    let source = ws.project().join("Demo.lean");
+    let source = source.to_str().unwrap();
+    ws.write_tree(&serde_json::json!([
+        toolchain_input(),
+        [source, "0000000000000002"]
+    ]));
+    let data = ws.why_rebuild("Demo");
+    assert_eq!(data["cause"]["kind"], "source", "{data}");
+    assert_eq!(data["cause"]["input"], "Demo.lean", "{data}");
+
+    // An option that the lakefile does not set now.
+    let hash = zan_hash::Hash::of_text(b"def hello := 1\n").to_string();
+    ws.write_tree(&serde_json::json!([
+        toolchain_input(),
+        [source, hash],
+        ["options", [["-Dfoo=1", "0000000000000004"]]]
+    ]));
+    let data = ws.why_rebuild("Demo");
+    assert_eq!(data["cause"]["kind"], "option", "{data}");
+    assert_eq!(data["cause"]["input"], "foo", "{data}");
+    assert_eq!(data["cause"]["recorded"], "1", "{data}");
+    assert_eq!(data["cause"]["current"], Value::Null, "{data}");
+    same_build_dir(&ws);
+
+    // A name that no library has.
+    let out = ws.zan(&["why-rebuild", "Dmeo"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("`Dmeo`") && err.contains("Did you mean Demo?"),
+        "{err}"
+    );
+    // A name under the root of the library, with no source file.
+    let out = ws.zan(&["why-rebuild", "Demo.Nope"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("`Demo.Nope`"),
+        "{err}"
+    );
+
+    // No trace.
+    fs::remove_file(ws.root.join(TRACE)).unwrap();
+    let data = ws.why_rebuild("Demo");
+    assert_eq!(data["cause"]["kind"], "no-trace", "{data}");
 }

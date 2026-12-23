@@ -18,7 +18,9 @@ name: trace_diff
 # `zan cache get`. Nothing is built from Mathlib. After each, it counts
 # the `.hash` files, compares the traces, and checks the plan of
 # `zan plan` against `lake build`. Then it changes ProofWidgets: a widget
-# source, the lakefile, and ProofWidgets/Compat.lean.
+# source, the lakefile, and ProofWidgets/Compat.lean. Then it edits the
+# project in four ways and checks that `zan why-rebuild` names the input
+# that the edit changed.
 #
 # The `widget` job builds ProofWidgets on its own with each Lake version,
 # with no npm, and checks that Lake replays the job of widgetJsAll and that
@@ -38,6 +40,7 @@ on:
       - crates/zan-dev/src/trace_diff.rs
       - crates/zan-dev/src/plan_check.rs
       - crates/zan/src/plan.rs
+      - crates/zan/src/why_rebuild.rs
       - .github/workflows/trace-diff.yml
   workflow_dispatch:
   schedule:
@@ -425,6 +428,91 @@ jobs:
           fi
           zan-dev plan-check "$out/compat.json" "$out/compat.log" --expect-mismatch ProofWidgets.Compat \
             || fail "compat: Lake did not build ProofWidgets.Compat"
+          exit "$status"
+      - name: Check zan why-rebuild
+        working-directory: ${{ runner.temp }}/planproj
+        run: |
+          out="$RUNNER_TEMP/plan-cache/why-rebuild"
+          mkdir -p "$out"
+          status=0
+          fail() { echo "::error::$1"; status=1; }
+          # why CASE MODULE: the answer of `zan why-rebuild MODULE`, as text
+          # and as the data of the result event.
+          why() {
+            zan --json why-rebuild "$2" | jq -c 'select(.type == "result") | .data' > "$out/$1.json" \
+              || fail "$1: zan why-rebuild failed"
+            zan why-rebuild "$2" | tee "$out/$1.txt" || fail "$1: zan why-rebuild failed"
+          }
+          # expect CASE FILTER: the data of CASE must pass the jq FILTER.
+          expect() {
+            jq -e "$2" "$out/$1.json" > /dev/null || fail "$1: not $2: $(cat "$out/$1.json")"
+          }
+          lib=.lake/build/lib/lean
+
+          why built Planproj.Basic
+          expect built '.verdict == "up-to-date" and .cause == null'
+          why mathlib Mathlib.Order.Basic
+          expect mathlib '.verdict == "up-to-date"'
+
+          # A name that no library has.
+          if zan why-rebuild Planproj.Basik 2> "$out/unknown.txt"; then
+            fail "unknown: zan why-rebuild did not fail"
+          fi
+          grep -q 'Did you mean Planproj.Basic?' "$out/unknown.txt" \
+            || fail "unknown: no near name: $(cat "$out/unknown.txt")"
+
+          # An edited source file.
+          cp Planproj/Basic.lean "$out/Basic.lean"
+          printf '\ndef zan_edit := 1\n' >> Planproj/Basic.lean
+          why source Planproj.Basic
+          expect source '.verdict == "rebuilds" and .cause.kind == "source"
+            and .cause.input == "Planproj/Basic.lean"'
+          cp "$out/Basic.lean" Planproj/Basic.lean
+
+          # An edited option.
+          cp lakefile.toml "$out/lakefile.toml"
+          sed -i 's/^\[leanOptions\]$/&\nmaxRecDepth = 600/' lakefile.toml
+          grep -q '^maxRecDepth = 600$' lakefile.toml || fail "option: the edit did not change lakefile.toml"
+          why option Planproj.Basic
+          expect option '.cause.kind == "option" and .cause.input == "maxRecDepth"
+            and .cause.recorded == null and .cause.current == "600"'
+          cp "$out/lakefile.toml" lakefile.toml
+
+          # Another toolchain in the trace.
+          trace="$lib/Planproj/Basic.trace"
+          cp "$trace" "$out/Basic.trace"
+          other="Lean 4.35.0, commit $(printf '0%.0s' $(seq 40))"
+          # Lake checks only the depHash, so the edit changes it too.
+          sed -i -e "s/\"Lean $LEAN_VERSION, commit [0-9a-f]*\"/\"$other\"/" \
+            -e 's/"depHash": *"[0-9a-f]*"/"depHash": "0123456789abcdef"/' "$trace"
+          grep -q "$other" "$trace" || fail "toolchain: the edit did not change $trace"
+          why toolchain Planproj.Basic
+          expect toolchain ".cause.kind == \"toolchain\" and .cause.recorded == \"$other\"
+            and (.cause.current | startswith(\"Lean $LEAN_VERSION, commit \"))"
+          cp "$out/Basic.trace" "$trace"
+
+          # A changed import two levels down: A imports B, B imports C.
+          printf 'def zanC := 1\n' > Planproj/C.lean
+          printf 'import Planproj.C\n\ndef zanB := zanC\n' > Planproj/B.lean
+          printf 'import Planproj.B\n\ndef zanA := zanB\n' > Planproj/A.lean
+          lake build Planproj.A > "$out/build-a.log" 2>&1 || { cat "$out/build-a.log"; fail "import: lake build failed"; }
+          why built-a Planproj.A
+          expect built-a '.verdict == "up-to-date"'
+          printf '\ndef zanC2 := 2\n' >> Planproj/C.lean
+          why import Planproj.A
+          expect import '.verdict == "may-rebuild"
+            and ([.chain[].module] == ["Planproj.A", "Planproj.B", "Planproj.C"])
+            and .cause.kind == "source" and .cause.input == "Planproj/C.lean"'
+
+          # A trace from the Mathlib cache has only the depHash.
+          src=.lake/packages/mathlib/Mathlib/Order/Notation.lean
+          cp "$src" "$out/Notation.lean"
+          printf '\n-- zan\n' >> "$src"
+          why cache Mathlib.Order.Notation
+          expect cache '.cause.kind == "dep-hash" and (.cause.text | contains("no inputs"))'
+          cp "$out/Notation.lean" "$src"
+          why cache-back Mathlib.Order.Notation
+          expect cache-back '.verdict == "up-to-date"'
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
