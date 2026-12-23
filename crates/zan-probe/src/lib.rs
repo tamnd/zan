@@ -353,6 +353,16 @@ impl Probe {
         }
     }
 
+    /// Whether the probe program for `toolchain` is there, so that a load
+    /// runs it and compiles nothing. A toolchain with no probe, for which
+    /// zan asks Lake, gives `false`.
+    pub fn is_built(&self, toolchain: &Toolchain) -> bool {
+        match self.plan(toolchain) {
+            Plan::Probe { epoch, .. } => compile::built(&self.tools, epoch, toolchain).is_some(),
+            Plan::Lake(_) => false,
+        }
+    }
+
     /// Choose the probe epoch for a toolchain, or Lake (spec 8.6.6).
     fn plan(&self, toolchain: &Toolchain) -> Plan {
         if cfg!(windows) {

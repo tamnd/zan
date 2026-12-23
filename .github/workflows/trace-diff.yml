@@ -694,6 +694,21 @@ jobs:
           ZAN_BUILD_GATE=1 lake build --no-build Planproj.Basic > /dev/null 2> "$out/no-build.err" || with=$?
           [ "$with" = "$without" ] || fail "no-build: exit $with with the gate, $without without"
           ! grep -qF Z0201 "$out/no-build.err" || fail "no-build: the gate stopped"
+          # `--fail-level` changes only which log level fails a job, so the
+          # gate checks the build and stops, in both forms of the flag.
+          for form in "--fail-level=error" "--fail-level warning"; do
+            got=0
+            # shellcheck disable=SC2086
+            ZAN_BUILD_GATE=1 lake build $form Planproj.Basic > /dev/null 2> "$out/fail-level.err" || got=$?
+            [ "$got" = 1 ] || fail "fail-level: lake build $form exited with $got, not 1"
+            grep -qF Z0201 "$out/fail-level.err" || fail "fail-level: lake build $form did not stop: $(tail -20 "$out/fail-level.err")"
+          done
+          # zan does not plan the link of planexe, but it still checks the
+          # modules that it plans, and stops.
+          got=0
+          ZAN_BUILD_GATE=1 lake build Planproj.Basic planexe > /dev/null 2> "$out/not-planned.err" || got=$?
+          [ "$got" = 1 ] || fail "not-planned: lake build exited with $got, not 1"
+          grep -qF Z0201 "$out/not-planned.err" || fail "not-planned: lake build did not stop: $(tail -20 "$out/not-planned.err")"
           # The gate is off in the proxy with no ZAN_BUILD_GATE.
           lake build --no-build Planproj.Basic > /dev/null 2> "$out/no-gate.err" || true
           ! grep -qF Z0201 "$out/no-gate.err" || fail "no-gate: the gate stopped"

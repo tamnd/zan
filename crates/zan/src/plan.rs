@@ -130,6 +130,9 @@ pub(crate) enum Lakefiles {
     /// Take only the saved output of the probe. A lakefile with no saved
     /// output is an error, and no Lean runs.
     Saved,
+    /// As `Probe` if the probe program of the toolchain is built, else as
+    /// `Saved`. zan does not compile the probe and does not ask Lake.
+    Built,
 }
 
 /// Read the lakefiles with the probe and the Lake of the active toolchain.
@@ -177,12 +180,17 @@ pub(crate) fn load_with(
         lean,
         outputs: HashMap::new(),
     };
+    let lakefiles = match lakefiles {
+        Lakefiles::Built if probe.is_built(lean) => Lakefiles::Probe,
+        Lakefiles::Built => Lakefiles::Saved,
+        other => other,
+    };
     let (ws, outputs) = match lakefiles {
         Lakefiles::Probe => {
             let ws = zan_workspace::Workspace::load(&found, &mut reader);
             (ws, reader.outputs())
         }
-        Lakefiles::Saved => {
+        Lakefiles::Saved | Lakefiles::Built => {
             let ws = zan_workspace::Workspace::load(&found, &mut saved);
             (ws, &saved.outputs)
         }

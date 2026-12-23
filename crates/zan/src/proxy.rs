@@ -213,7 +213,8 @@ fn keep_tree(name: &str, root: &Path) -> Result<(), Diagnostic> {
 }
 
 /// The end of a run of Lake with the toolchain `name`: if Lake stopped with
-/// exit code 4 and the active toolchain changed, run Lake again.
+/// exit code 4 and the active toolchain changed, run Lake again. The gate
+/// of the proxy checks the second run as it checked the first.
 fn restart(
     status: ExitStatus,
     name: &str,
@@ -233,6 +234,8 @@ fn restart(
         io::stderr().lock(),
         "{note}: Lake changed the toolchain from {name} to {new}, so zan runs Lake again"
     );
+    // The gate checks the new toolchain and manifest, and loads all again.
+    crate::gate::lake(args, &again.cwd, global)?;
     #[cfg(unix)]
     for dir in project_dirs(args) {
         keep_tree(&new, &again.cwd.join(dir))?;
@@ -266,9 +269,28 @@ pub(crate) fn lake_with_vars_in(
     vars: &[(&str, &str)],
     global: &GlobalArgs,
 ) -> Result<ExitStatus, Diagnostic> {
-    run_lake(dir, toolchain, args, vars, global, || {
-        std::process::Stdio::from(io::stderr())
-    })
+    lake_checked_in(dir, toolchain, args, vars, global, &mut || Ok(()))
+}
+
+/// Run `lake` as [`lake_with_vars_in`] does. If Lake changes the toolchain
+/// and zan runs it again, `check` runs first, and its error stops zan
+/// before the second run.
+pub(crate) fn lake_checked_in(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    vars: &[(&str, &str)],
+    global: &GlobalArgs,
+    check: &mut dyn FnMut() -> Result<(), Diagnostic>,
+) -> Result<ExitStatus, Diagnostic> {
+    run_lake(
+        dir,
+        toolchain,
+        args,
+        (vars, global),
+        || std::process::Stdio::from(io::stderr()),
+        check,
+    )
 }
 
 /// Run `lake` with `args` in `dir` as [`lake_in`] does, but drop what
@@ -279,7 +301,14 @@ pub(crate) fn lake_quiet_in(
     args: &[&str],
     global: &GlobalArgs,
 ) -> Result<ExitStatus, Diagnostic> {
-    run_lake(dir, toolchain, args, &[], global, std::process::Stdio::null)
+    run_lake(
+        dir,
+        toolchain,
+        args,
+        (&[], global),
+        std::process::Stdio::null,
+        &mut || Ok(()),
+    )
 }
 
 /// Run `lake` with `args` in `dir` once, as [`lake_in`] does, and keep
@@ -313,7 +342,8 @@ pub(crate) fn lake_output_in(
 }
 
 /// The steps of [`lake_in`]. `vars` are added to the environment, and
-/// `stdout` gives the stdout of each run.
+/// `stdout` gives the stdout of each run. `check` runs before a second
+/// run.
 ///
 /// zan does not start a Lake command that downloads when it is offline.
 /// To be safe, the git of this Lake then can use only a remote on the
@@ -322,9 +352,9 @@ fn run_lake(
     dir: &Path,
     toolchain: Option<&str>,
     args: &[&str],
-    vars: &[(&str, &str)],
-    global: &GlobalArgs,
+    (vars, global): (&[(&str, &str)], &GlobalArgs),
     stdout: fn() -> std::process::Stdio,
+    check: &mut dyn FnMut() -> Result<(), Diagnostic>,
 ) -> Result<ExitStatus, Diagnostic> {
     let global = GlobalArgs {
         toolchain: toolchain.map(str::to_owned),
@@ -365,6 +395,7 @@ fn run_lake(
         "{note}: Lake changed the toolchain from {name} to {}, so zan runs Lake again",
         again.name
     );
+    check()?;
     start(again)
 }
 

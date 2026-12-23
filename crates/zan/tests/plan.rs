@@ -395,6 +395,47 @@ fn build_runs_lake_build_in_the_root() {
     }
 }
 
+// When Lake changes the toolchain and stops with exit code 4, `zan build`
+// loads and plans again with the new toolchain before it runs Lake again.
+// Here zan cannot read the lakefile with the new toolchain, so the second
+// check says that it cannot plan, and Lake runs.
+#[test]
+fn build_checks_again_with_the_new_toolchain() {
+    let ws = Ws::new();
+    let toolchains = ws.root.join("home/cache/toolchains-v1");
+    let log = ws.root.join("build.log");
+    let old = format!(
+        "#!/bin/sh\nif [ \"$1\" = build ]; then echo old >> '{log}'; echo leanprover/lean4:v4.37.1 > lean-toolchain; exit 4; fi\nfor out; do :; done\ncp '{config}' \"$out\"\n",
+        log = log.display(),
+        config = ws.root.join("config.toml").display()
+    );
+    common::write_program(
+        &toolchains.join("leanprover--lean4---v4.36.0/bin/lake"),
+        &old,
+    );
+    let new = toolchains.join("leanprover--lean4---v4.37.1");
+    fs::create_dir_all(new.join("bin")).unwrap();
+    common::write_program(&new.join("bin/lean"), "#!/bin/sh\nexit 1\n");
+    common::write_program(
+        &new.join("bin/lake"),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = build ]; then echo new >> '{}'; exit 0; fi\nexit 1\n",
+            log.display()
+        ),
+    );
+    let out = ws.zan(&["build", "Demo"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "old\nnew\n");
+    let note = stderr
+        .find("note: Lake changed the toolchain from leanprover/lean4:v4.36.0 to leanprover/lean4:v4.37.1")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let warning = stderr
+        .find("warning: zan cannot plan the build, so it does not check it")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(note < warning, "{stderr}");
+}
+
 // With `--locked` or `--frozen` and no manifest, `zan build` stops before
 // Lake starts, because Lake would write one. With a manifest, Lake runs
 // and the two files stay. With `--frozen` or `--offline`, the git of Lake
