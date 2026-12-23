@@ -502,26 +502,31 @@ fn graph(ws: &Workspace) -> Vec<Node> {
             Target::Library(..) => {}
         }
     }
-    while let Some(id) = queue.pop_front() {
-        load(ws, &mut nodes[id]);
-        let names: Vec<Name> = nodes[id]
-            .header
-            .imports
-            .iter()
-            .map(|i| i.module.clone())
-            .collect();
-        let mut imports = Vec::with_capacity(names.len());
-        for name in names {
-            if name == nodes[id].name {
-                nodes[id].problem = Some(Unknown::ImportsItself(name.to_string()));
-                imports.push(None);
-            } else if find(ws, &name).is_empty() {
-                imports.push(None);
-            } else {
-                imports.push(Some(intern(ws, &mut ids, &mut nodes, &mut queue, name)));
+    // One level of the search at a time, so that the sources of a level
+    // are read together. The nodes get the same ids as one by one.
+    while !queue.is_empty() {
+        let level: Vec<usize> = queue.drain(..).collect();
+        load_level(ws, &mut nodes, &level);
+        for id in level {
+            let names: Vec<Name> = nodes[id]
+                .header
+                .imports
+                .iter()
+                .map(|i| i.module.clone())
+                .collect();
+            let mut imports = Vec::with_capacity(names.len());
+            for name in names {
+                if name == nodes[id].name {
+                    nodes[id].problem = Some(Unknown::ImportsItself(name.to_string()));
+                    imports.push(None);
+                } else if find(ws, &name).is_empty() {
+                    imports.push(None);
+                } else {
+                    imports.push(Some(intern(ws, &mut ids, &mut nodes, &mut queue, name)));
+                }
             }
+            nodes[id].imports = imports;
         }
-        nodes[id].imports = imports;
     }
     nodes
 }
@@ -605,32 +610,57 @@ fn root(
     }
 }
 
-/// Read the source and the header of a module.
-fn load(ws: &Workspace, node: &mut Node) {
-    let Some((p, l)) = node.owner else {
-        return;
+/// Read and parse the sources of the nodes `level`, with many threads.
+fn load_level(ws: &Workspace, nodes: &mut [Node], level: &[usize]) {
+    let (ids, paths): (Vec<usize>, Vec<PathBuf>) = level
+        .iter()
+        .filter_map(|&id| {
+            let (p, l) = nodes[id].owner?;
+            let src_dir = &ws.packages[p].library(l).src_dir;
+            Some((id, module_path(src_dir, &nodes[id].name, Some("lean"))))
+        })
+        .unzip();
+    for ((id, path), source) in ids
+        .into_iter()
+        .zip(&paths)
+        .zip(ahead::map(&paths, read_source))
+    {
+        load(&mut nodes[id], path, source);
+    }
+}
+
+/// The bytes of a source file and its header.
+struct Source {
+    bytes: Vec<u8>,
+    header: Result<Header, Unknown>,
+}
+
+/// Read and parse a source file. `None` if the read fails.
+fn read_source(path: &Path) -> Option<Source> {
+    let bytes = std::fs::read(path).ok()?;
+    let header = match std::str::from_utf8(&bytes) {
+        Ok(text) => zan_imports::parse(text)
+            .map_err(|e| Unknown::Header(format!("{}:{e}", path.to_string_lossy()))),
+        Err(_) => Err(Unknown::NotUtf8(path.to_string_lossy().into_owned())),
     };
-    let path = module_path(&ws.packages[p].library(l).src_dir, &node.name, Some("lean"));
+    Some(Source { bytes, header })
+}
+
+/// Fill a node from its source file at `path`, as [`read_source`] read it.
+fn load(node: &mut Node, path: &Path, source: Option<Source>) {
     node.source_path = path.to_string_lossy().into_owned();
-    let Ok(source) = std::fs::read(&path) else {
+    let Some(source) = source else {
         node.problem
             .get_or_insert(Unknown::MissingSource(node.source_path.clone()));
         return;
     };
-    match std::str::from_utf8(&source) {
-        Ok(text) => match zan_imports::parse(text) {
-            Ok(header) => node.header = header,
-            Err(e) => {
-                let why = Unknown::Header(format!("{}:{e}", node.source_path));
-                node.problem.get_or_insert(why);
-            }
-        },
-        Err(_) => {
-            node.problem
-                .get_or_insert(Unknown::NotUtf8(node.source_path.clone()));
+    match source.header {
+        Ok(header) => node.header = header,
+        Err(why) => {
+            node.problem.get_or_insert(why);
         }
     }
-    node.source = source;
+    node.source = source.bytes;
 }
 
 /// The files that [`evaluate`] reads for a module, to read them ahead.

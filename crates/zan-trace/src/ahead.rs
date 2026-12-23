@@ -12,6 +12,9 @@
 //! returns. When the first modules are all fast to read, the page cache
 //! has the files already, and the threads end early, so that they do not
 //! take the cores of the evaluation.
+//!
+//! The graph reads the sources of one level of imports at a time with
+//! [`map`].
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -33,6 +36,9 @@ const SLOW_IN_WARM: usize = SAMPLE / 4;
 
 /// A module whose files take less time than this is in the page cache.
 const FAST: Duration = Duration::from_micros(250);
+
+/// [`map`] gives each thread at least this many paths.
+const MIN_PER_THREAD: usize = 16;
 
 /// The files of one module that the evaluation reads, and the paths that
 /// it looks for.
@@ -149,6 +155,52 @@ fn read_ahead(count: usize, job: &(impl Fn(usize) -> Files + Sync), progress: &P
     }
 }
 
+/// `f` of each path, in the order of the paths, with up to [`THREADS`]
+/// threads, this one included. With few paths, or if the system cannot
+/// make a thread, this thread does them all.
+pub(crate) fn map<T: Send>(paths: &[PathBuf], f: impl Fn(&Path) -> T + Sync) -> Vec<T> {
+    let threads = THREADS.min(paths.len().div_ceil(MIN_PER_THREAD));
+    if threads <= 1 {
+        return paths.iter().map(|path| f(path)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut mine = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = paths.get(i) else {
+                return mine;
+            };
+            mine.push((i, f(path)));
+        }
+    };
+    let parts: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 1..threads {
+            match std::thread::Builder::new().spawn_scoped(scope, work) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        // This thread works too, so all the paths are done even if the
+        // system cannot make a thread.
+        let mut parts = vec![work()];
+        for handle in handles {
+            parts.push(
+                handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            );
+        }
+        parts
+    });
+    let mut out: Vec<Option<T>> = (0..paths.len()).map(|_| None).collect();
+    for (i, value) in parts.into_iter().flatten() {
+        out[i] = Some(value);
+    }
+    out.into_iter().flatten().collect()
+}
+
 /// Read a file into `buf` and drop the bytes. The file is closed at once.
 fn read(path: &Path, buf: &mut [u8]) -> io::Result<()> {
     let mut file = open(path)?;
@@ -240,5 +292,19 @@ mod tests {
         // The file is closed again, so it can be written at once.
         std::fs::write(&path, b"new").unwrap_or_else(|e| panic!("{e}"));
         assert!(read(&dir.path().join("none"), &mut buf).is_err());
+    }
+
+    #[test]
+    fn map_keeps_the_order_of_the_paths() {
+        let paths: Vec<PathBuf> = (0..500_usize)
+            .map(|i| PathBuf::from(i.to_string()))
+            .collect();
+        let want: Vec<String> = (0..500_usize).map(|i| i.to_string()).collect();
+        let got = map(&paths, |p| p.to_string_lossy().into_owned());
+        assert_eq!(got, want);
+        assert_eq!(
+            map(&paths[..3], |p| p.to_string_lossy().into_owned()),
+            want[..3].to_vec()
+        );
     }
 }

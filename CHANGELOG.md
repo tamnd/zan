@@ -13,7 +13,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - On Windows, `zan doctor` now says what an administrator gives up with a Defender exclusion for the store, and that the `.lake` directory of a project is not in the store. If the real-time protection of Defender is off, it says so in place of the command. The command is now also correct for a path that contains a quote. zan only shows the command, and never runs it or changes a Defender setting.
-- `zan plan` for all of Mathlib takes 1.7 s and not 7.2 s when the build files are not in memory (4 cores, GitHub runner). While zan checks the modules, up to 16 threads read the `.trace` and `.hash` files of the next ones, so that `zan plan`, `zan why-rebuild`, `zan build` and the build gate wait less for the disk. Each check still reads the file itself, and the threads stop early when the files are already in memory.
+- `zan plan` for all of Mathlib takes 0.9 s when the build files are not in memory (4 cores, GitHub runner). zan reads the source files of one level of imports together, with up to 16 threads. While zan checks the modules, up to 16 threads read the `.trace` and `.hash` files of the next ones, so that `zan plan`, `zan why-rebuild`, `zan build` and the build gate wait less for the disk. The threads stop early when the files are already in memory.
 
 ### For zan developers
 
