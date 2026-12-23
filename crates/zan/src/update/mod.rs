@@ -487,7 +487,7 @@ pub(crate) fn update_in(
     };
     let mut hooks = Ended::Done;
     let mut last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
-        hooks = finish(last, git, job, global, out)?;
+        hooks = finish(last, git, job, global, out)?.ended;
         Ok(())
     };
     match session.rounds(job, None, &mut last, out)? {
@@ -528,9 +528,9 @@ pub(crate) fn update_in(
 /// says so. zan then waits for that install only when it needs the
 /// toolchain, for example to read the `lakefile.lean` of Mathlib.
 ///
-/// The `bool` is `true` when zan ran the `lake update` of the toolchain,
-/// because it does not know that Lake. That run has the hook of Mathlib,
-/// which gets the build files.
+/// [`NewProject::lake_ran_hook`] is `true` when zan ran the `lake update`
+/// of the toolchain, because it does not know that Lake. That run has the
+/// hook of Mathlib, which gets the build files.
 ///
 /// While the resolver waits for the toolchain or the probe, zan fetches
 /// the packages that the manifest of Mathlib names (see [`prefetch`]).
@@ -542,7 +542,7 @@ pub(crate) fn new_project(
     installing: Option<&Installing<'_>>,
     global: &GlobalArgs,
     out: &Output,
-) -> Result<(Ended, bool), Diagnostic> {
+) -> Result<NewProject, Diagnostic> {
     let job = Job {
         to_update: Vec::new(),
         update_toolchain,
@@ -567,6 +567,20 @@ pub(crate) fn new_project(
     })
 }
 
+/// How [`new_project`] ended.
+#[derive(Debug)]
+pub(crate) struct NewProject {
+    /// How the update ended.
+    pub(crate) ended: Ended,
+    /// zan ran the `lake update` of the toolchain, with the hook of
+    /// Mathlib.
+    pub(crate) lake_ran_hook: bool,
+    /// The clones with the files of their commit and no other change: the
+    /// directory, relative to the project, and the commit. The cache get
+    /// can then use the module hashes that the store saved for them.
+    pub(crate) clean: Vec<(String, String)>,
+}
+
 /// [`new_project`] with the start of the prefetch.
 #[allow(clippy::too_many_arguments)]
 fn new_project_in(
@@ -578,7 +592,7 @@ fn new_project_in(
     prefetch: prefetch::Start<'_>,
     global: &GlobalArgs,
     out: &Output,
-) -> Result<(Ended, bool), Diagnostic> {
+) -> Result<NewProject, Diagnostic> {
     let update_toolchain = job.update_toolchain;
     open_session(
         cx,
@@ -595,20 +609,36 @@ fn new_project_in(
             {
                 show_stored_tag(MATHLIB, tag, &commit, out);
             }
-            let mut hooks = Ended::Done;
+            let mut finished = None;
             let mut last = |last: &Last<'_>, git: &mut LazyGit<'_>| {
-                hooks = finish(last, git, job, global, out)?;
+                finished = Some(finish(last, git, job, global, out)?);
                 Ok(())
             };
             match session.rounds(job, None, &mut last, out)? {
-                Rounds::Done => Ok((hooks, false)),
+                Rounds::Done => Ok(finished.map_or_else(
+                    || NewProject {
+                        ended: Ended::Done,
+                        lake_ran_hook: false,
+                        clean: Vec::new(),
+                    },
+                    |finished| NewProject {
+                        ended: finished.ended,
+                        lake_ran_hook: false,
+                        clean: finished.clean,
+                    },
+                )),
                 Rounds::Unknown { toolchain } => {
                     // Lake installs no toolchain that zan installs now.
                     if let Some(installing) = installing {
                         let _ = (installing.wait)();
                     }
-                    delegate(&ws, &toolchain, &[], !update_toolchain, global, out)
-                        .map(|ended| (ended, true))
+                    delegate(&ws, &toolchain, &[], !update_toolchain, global, out).map(|ended| {
+                        NewProject {
+                            ended,
+                            lake_ran_hook: true,
+                            clean: Vec::new(),
+                        }
+                    })
                 }
             }
         },
@@ -1454,7 +1484,7 @@ fn finish(
     job: &Job,
     global: &GlobalArgs,
     out: &Output,
-) -> Result<Ended, Diagnostic> {
+) -> Result<Finished, Diagnostic> {
     let new = last.files(&[]);
     let rows = if job.plain() {
         for warning in
@@ -1504,10 +1534,13 @@ fn finish(
             });
         }
         hooks::show_plan(last, job, out);
-        return Ok(Ended::Done);
+        return Ok(Finished {
+            ended: Ended::Done,
+            clean: Vec::new(),
+        });
     }
     hooks::check(last, job, global)?;
-    let changed = run_steps(last.disk, git, &last.resolution.steps, out)?;
+    let Ran { changed, clean } = run_steps(last.disk, git, &last.resolution.steps, out)?;
     let written = commit::write_files(last.disk.ws, &new)?;
     if job.plain() {
         plain::show_changes(&rows, out);
@@ -1524,7 +1557,23 @@ fn finish(
     } else {
         show_written(&written, changed, out);
     }
-    hooks::run(last, job, &written, global, out)
+    let ended = hooks::run(last, job, &written, global, out)?;
+    // A hook can change any file, so after one no clone is known clean.
+    let clean = match ended {
+        Ended::Done => clean,
+        Ended::Lake(_) => Vec::new(),
+    };
+    Ok(Finished { ended, clean })
+}
+
+/// How [`finish`] ended.
+#[derive(Debug)]
+struct Finished {
+    /// How the update ended.
+    ended: Ended,
+    /// The clones with the files of their commit and no other change, as
+    /// [`Ran::clean`] has them. Empty when a hook ran.
+    clean: Vec<(String, String)>,
 }
 
 /// The commit of each Git package in the old manifest, by the directory of
@@ -1774,14 +1823,25 @@ pub(crate) fn clone_missing(ws: &Path, store: &Store, out: &Output) -> Result<us
     Ok(steps.len())
 }
 
-/// Run the steps of a round. Gives the number of steps that changed the
-/// disk: a clone that is at its commit does not count.
+/// What [`run_steps`] did.
+#[derive(Debug, Default)]
+pub(crate) struct Ran {
+    /// The number of steps that changed the disk. A clone that is at its
+    /// commit does not count.
+    pub(crate) changed: usize,
+    /// The clones with the files of their commit and no other change, as
+    /// [`Runner`] lists them: the directory, relative to the workspace,
+    /// and the commit.
+    pub(crate) clean: Vec<(String, String)>,
+}
+
+/// Run the steps of a round.
 pub(crate) fn run_steps(
     disk: &Disk<'_>,
     git: &mut LazyGit<'_>,
     steps: &[Step],
     out: &Output,
-) -> Result<usize, Diagnostic> {
+) -> Result<Ran, Diagnostic> {
     let packages_dir = &disk.root.packages_dir;
     let known = known_revs(disk.start.manifest.bytes.as_deref(), packages_dir);
     let mut runner = Runner::new(disk.ws, packages_dir, git, disk.user_urls, &known);
@@ -1790,7 +1850,10 @@ pub(crate) fn run_steps(
         out.warn_diagnostic(warning);
     }
     result.map_err(Diagnostic::from)?;
-    Ok(runner.changed)
+    Ok(Ran {
+        changed: runner.changed,
+        clean: runner.clean,
+    })
 }
 
 /// Run the real `lake update` of the toolchain `toolchain`.

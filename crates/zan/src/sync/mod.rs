@@ -360,7 +360,7 @@ fn artifacts(
         force: false,
         needed: false,
     };
-    crate::cache_get::get_in(ws, &get, None, global, out)?;
+    crate::cache_get::get_in(ws, &get, None, &[], global, out)?;
     Ok(Artifacts::Got)
 }
 

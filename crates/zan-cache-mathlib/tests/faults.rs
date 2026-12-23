@@ -120,6 +120,7 @@ fn two_hundred_runs_with_faults_get_every_file() {
         staging: None,
         leantar: Leantar::at(leantar),
         settings,
+        hash_dir: None,
     };
     let project = Project::open(&root).unwrap();
     let options = Options {
