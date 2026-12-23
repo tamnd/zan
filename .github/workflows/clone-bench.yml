@@ -1,0 +1,95 @@
+name: clone_bench
+
+# Temporary: the Mathlib build files of a second project with an unpack,
+# hard links and clones, on APFS, XFS and btrfs. Not for main.
+on:
+  push:
+    branches: [clone-bench]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  LEAN: v4.37.1
+
+jobs:
+  linux:
+    name: ${{ matrix.fs }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [xfs, btrfs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Tools
+        run: |
+          command -v mkfs.xfs > /dev/null && command -v mkfs.btrfs > /dev/null \
+            || { sudo apt-get update -q && sudo apt-get install -y -q xfsprogs btrfs-progs; }
+          uname -r
+          nproc
+      - name: Build
+        run: |
+          cargo build --release --locked -p zan
+          cargo build --release --locked --manifest-path .github/scripts/clb/clonebench/Cargo.toml
+          cp target/release/zan .github/scripts/clb/clonebench/target/release/clonebench "$RUNNER_TEMP/"
+          rm -rf target .github/scripts/clb/clonebench/target
+      - name: Toolchain
+        run: |
+          ZAN_HOME=$RUNNER_TEMP/home-keep ZAN_CACHE_DIR=$RUNNER_TEMP/keep "$RUNNER_TEMP/zan" toolchain install "leanprover/lean4:$LEAN"
+      - name: Measure
+        env:
+          FS: ${{ matrix.fs }}
+        run: |
+          set -euo pipefail
+          M=/mnt/clb
+          img=$RUNNER_TEMP/clb.img
+          truncate -s 64G "$img"
+          case $FS in
+            xfs) mkfs.xfs -q -f "$img" ;;
+            btrfs) mkfs.btrfs -q -f "$img" ;;
+          esac
+          sudo mkdir -p "$M"
+          sudo mount -o loop "$img" "$M"
+          sudo chown "$(id -u):$(id -g)" "$M"
+          bash .github/scripts/clb/clb.sh "$FS" "$M" "$RUNNER_TEMP/zan" "$RUNNER_TEMP/clonebench" \
+            "$RUNNER_TEMP/keep" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  macos:
+    name: apfs
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          df -h /
+          sw_vers
+          sysctl -n hw.ncpu
+          cargo build --release --locked -p zan
+          cargo build --release --locked --manifest-path .github/scripts/clb/clonebench/Cargo.toml
+          cp target/release/zan .github/scripts/clb/clonebench/target/release/clonebench "$RUNNER_TEMP/"
+          rm -rf target .github/scripts/clb/clonebench/target
+      - name: Toolchain
+        run: |
+          ZAN_HOME=$RUNNER_TEMP/home-keep ZAN_CACHE_DIR=$RUNNER_TEMP/keep "$RUNNER_TEMP/zan" toolchain install "leanprover/lean4:$LEAN"
+      - name: Measure
+        run: |
+          set -euo pipefail
+          M=$RUNNER_TEMP/clb
+          mkdir -p "$M"
+          diskutil info / | grep -E 'File System Personality|Volume Name' || true
+          sudo mdutil -i off / > /dev/null 2>&1 || true
+          bash .github/scripts/clb/clb.sh apfs "$M" "$RUNNER_TEMP/zan" "$RUNNER_TEMP/clonebench" \
+            "$RUNNER_TEMP/keep" | tee -a "$GITHUB_STEP_SUMMARY"
