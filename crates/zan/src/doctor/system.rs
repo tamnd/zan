@@ -283,7 +283,9 @@ fn defender(store: &Path, disabled: Option<u32>) -> Check {
         format!(
             "if Defender scans the store, installs can be slow; an admin can exclude the store with \
              `Add-MpPreference -ExclusionPath {}`, but Defender then does not check the toolchains \
-             and packages in it; the `.lake` directory of a project is not in the store",
+             and packages in it; the `.lake` directory of a project is not in the store; \
+             `zan cache get --needed` writes only the Mathlib files that the project imports, \
+             so there is less to scan",
             powershell_quote(&store.display().to_string())
         )
     };
@@ -480,6 +482,13 @@ mod tests {
                     "with `Add-MpPreference -ExclusionPath 'C:/Users/O''Neil/zan'`, \
                      but Defender then does not check the toolchains and packages in it"
                 ),
+                "{}",
+                check.detail
+            );
+            assert!(
+                check
+                    .detail
+                    .contains("`zan cache get --needed` writes only"),
                 "{}",
                 check.detail
             );

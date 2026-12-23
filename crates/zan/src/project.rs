@@ -393,7 +393,7 @@ fn mathlib_steps(
 /// The last line when the project has no build files of Mathlib.
 fn no_build_files(dir: &Path) -> String {
     format!(
-        "Run `zan cache get` in {} before `lake build`. Without the build files of Mathlib, Lake builds Mathlib from source, and that takes hours",
+        "Before `lake build` in {}, run `zan cache get` for all of Mathlib, or `zan cache get --needed` for only the modules that you import",
         dir.display()
     )
 }
