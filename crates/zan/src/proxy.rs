@@ -48,7 +48,7 @@ const RECURSION_MAX: u32 = 5;
 
 /// The exit code of Lake when it changed `lean-toolchain` and must start
 /// again (`restartCode` in Lake).
-const LAKE_RESTART: i32 = 4;
+pub(crate) const LAKE_RESTART: i32 = 4;
 
 /// Run the program `program` of the active toolchain with the arguments
 /// after `args[0]`.
@@ -280,6 +280,36 @@ pub(crate) fn lake_quiet_in(
     global: &GlobalArgs,
 ) -> Result<ExitStatus, Diagnostic> {
     run_lake(dir, toolchain, args, &[], global, std::process::Stdio::null)
+}
+
+/// Run `lake` with `args` in `dir` once, as [`lake_in`] does, and keep
+/// all that it writes. zan does not run it again after exit code 4. With
+/// `ZAN_BUILD_GATE=1`, this runs the real Lake, so the gate does not check
+/// it again.
+pub(crate) fn lake_output_in(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    vars: &[(&str, &str)],
+    global: &GlobalArgs,
+) -> Result<std::process::Output, Diagnostic> {
+    let global = GlobalArgs {
+        toolchain: toolchain.map(str::to_owned),
+        directory: Some(dir.to_path_buf()),
+        ..global.clone()
+    };
+    let line = [std::env::args_os().next().unwrap_or_default()];
+    let prepared = prepare("lake", &line, &global)?;
+    #[cfg(unix)]
+    keep_tree(&prepared.name, dir)?;
+    let mut command = prepared.command;
+    command
+        .args(args)
+        .envs(vars.iter().copied())
+        .envs(global.offline.then_some(("GIT_ALLOW_PROTOCOL", "file")))
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null());
+    command.output().map_err(|e| run_error(&command, e))
 }
 
 /// The steps of [`lake_in`]. `vars` are added to the environment, and
@@ -758,6 +788,12 @@ pub(crate) fn exit(status: ExitStatus) -> ExitCode {
     std::process::exit(status.code().unwrap_or(1));
 }
 
+/// Stop zan at once as the program stopped: with its exit code.
+#[cfg(windows)]
+pub(crate) fn stop_like(status: ExitStatus) -> ! {
+    std::process::exit(status.code().unwrap_or(1));
+}
+
 /// Start the command and wait for it. Ctrl+C and Ctrl+\ go to all the
 /// processes of the terminal, so zan catches them and waits for the
 /// program to stop. The program gets the default handlers. When zan was
@@ -833,6 +869,19 @@ pub(crate) fn exit(status: ExitStatus) -> ExitCode {
     status.code().map_or(ExitCode::FAILURE, |code| {
         ExitCode::from(u8::try_from(code).unwrap_or(1))
     })
+}
+
+/// Stop zan at once as the program stopped: with the same signal, or
+/// else with its exit code. A signal that zan ignores gives the exit code
+/// of the shell, 128 and the signal.
+#[cfg(unix)]
+pub(crate) fn stop_like(status: ExitStatus) -> ! {
+    use std::os::unix::process::ExitStatusExt as _;
+    if let Some(signal) = status.signal() {
+        let _ = exit(status);
+        std::process::exit(128 + signal);
+    }
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 #[cfg(all(test, unix))]

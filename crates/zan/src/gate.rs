@@ -12,7 +12,10 @@
 //! `ZAN_BUILD_GATE=1`, and only for `lake build` with flags that the gate
 //! knows. For other flags, or a lakefile with no saved probe output, Lake
 //! runs as it runs with no gate. A checkout that is not at the commit of
-//! the manifest has its own rules (see `moved`).
+//! the manifest has its own rules (see `moved`). When these cannot tell,
+//! zan lets the real Lake check out the commits with
+//! `lake build --no-build TARGETS`, plans again and checks that plan (see
+//! [`again`]).
 //!
 //! `zan build --allow-build[=PKG,...]` and `ZAN_ALLOW_BUILD=all|PKG,...`
 //! let Lake compile the modules of these packages, with one Z0211 warning
@@ -21,6 +24,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -717,6 +721,140 @@ pub(crate) fn lake(args: &[OsString], cwd: &Path, global: &GlobalArgs) -> Result
     }
 }
 
+/// What the gate does after the moved check could not tell.
+pub(crate) enum Again {
+    /// The project and the plan after Lake checked out the commits of the
+    /// manifest. The gate checks this plan as usual.
+    Plan(Box<Project>, zan_plan::Plan),
+    /// Lake runs with no check, after this warning if there is one.
+    Run(Option<String>),
+}
+
+/// Lake's exit code for `--no-build` when a target needs a build.
+const NO_BUILD_CODE: i32 = 3;
+
+/// After the moved check gave `why` and could not tell, let the real Lake
+/// make the state exact: `lake build --no-build TARGETS` loads the project
+/// and checks out the commits of `moving`, as `lake build` does first, and
+/// compiles nothing. Then zan loads the project again, with the probe for
+/// a changed lakefile, and plans `targets`.
+///
+/// The output of Lake stays hidden. zan decides from the state after
+/// Lake, not from its exit code: Lake also ends with 1 when it loaded the
+/// project and checked out the commits, but a job failed, such as an
+/// import that does not exist. If the clones are then at the commits of
+/// the manifest and zan can plan, the gate checks that plan. Else Lake
+/// runs with no gate: after exit code 0 or 3 with the warning `why`, and
+/// after another exit code with the output of Lake, because the real build
+/// gives the same error. If a signal stopped Lake, zan stops with the same
+/// signal. With `show`, zan says what it does when Lake takes more than
+/// one second, or at once when Lake must fetch.
+pub(crate) fn again(
+    (root, moving): (&Path, &[Mover]),
+    targets: &[String],
+    vars: &[(&str, &str)],
+    global: &GlobalArgs,
+    (why, show): (String, bool),
+) -> Again {
+    let mut args = vec!["build", "--no-build"];
+    args.extend(targets.iter().map(String::as_str));
+    let toolchain = global.toolchain.as_deref();
+    let line = show.then(|| moved::checkout_line(moving));
+    let at_once = show && moved::lake_fetches(moving, global);
+    let output = with_line(line, at_once, || {
+        crate::proxy::lake_output_in(root, toolchain, &args, vars, global)
+    });
+    let Ok(output) = output else {
+        return Again::Run(Some(why));
+    };
+    let failed = match after(output.status) {
+        After::Signal => crate::proxy::stop_like(output.status),
+        // Lake changed `lean-toolchain` and would start again with another
+        // toolchain. zan does not plan that, and the real build starts
+        // again.
+        After::Restart => return Again::Run(Some(why)),
+        After::Loaded => false,
+        After::Failed => true,
+    };
+    let run = |why: String| {
+        if failed {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(&output.stdout);
+            let _ = err.write_all(&output.stderr);
+            Again::Run(None)
+        } else {
+            Again::Run(Some(why))
+        }
+    };
+    let global = GlobalArgs {
+        directory: Some(root.to_path_buf()),
+        project: None,
+        ..global.clone()
+    };
+    let Ok(mut project) = crate::plan::load_with(&global, "the build", Lakefiles::Probe) else {
+        return run(why);
+    };
+    let moved = project
+        .ws
+        .manifest
+        .as_ref()
+        .is_some_and(|manifest| !movers(&project.root, manifest).is_empty());
+    if moved {
+        return run(why);
+    }
+    match zan_plan::plan(&mut project.loaded, targets) {
+        Ok(plan) => Again::Plan(Box::new(project), plan),
+        Err(_) => run(why),
+    }
+}
+
+/// How `lake build --no-build` ended.
+#[derive(Debug, PartialEq, Eq)]
+enum After {
+    /// A signal stopped it.
+    Signal,
+    /// Lake changed `lean-toolchain` and must start again.
+    Restart,
+    /// Exit code 0, or 3 for "a target needs a build".
+    Loaded,
+    /// Another exit code: Lake may have loaded the project, and a job
+    /// failed, or the load failed.
+    Failed,
+}
+
+fn after(status: std::process::ExitStatus) -> After {
+    match status.code() {
+        None => After::Signal,
+        Some(crate::proxy::LAKE_RESTART) => After::Restart,
+        Some(0 | NO_BUILD_CODE) => After::Loaded,
+        Some(_) => After::Failed,
+    }
+}
+
+/// Run `work`, and write `line` to stderr if `work` takes more than one
+/// second, or at once with `at_once`.
+fn with_line<T>(line: Option<String>, at_once: bool, work: impl FnOnce() -> T) -> T {
+    let Some(line) = line else {
+        return work();
+    };
+    if at_once {
+        let _ = writeln!(std::io::stderr(), "{line}");
+        return work();
+    }
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let timer = std::thread::spawn(move || {
+        if wait.recv_timeout(std::time::Duration::from_secs(1))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+    });
+    let result = work();
+    drop(done);
+    let _ = timer.join();
+    result
+}
+
 /// The gate for `lake build TARGETS` in `root`. `words` are the
 /// arguments of `lake`.
 fn lake_build(
@@ -736,7 +874,7 @@ fn lake_build(
     if !has_mathlib(&manifest) {
         return Proxy::Silent;
     }
-    let movers = movers(root, &manifest);
+    let mut movers = movers(root, &manifest);
     let global = GlobalArgs {
         directory: Some(root.to_path_buf()),
         project: None,
@@ -771,10 +909,34 @@ fn lake_build(
                     notes,
                 };
             }
-            Moved::Unsure(why, ignore) => {
-                warnings.push(why);
-                ignore.apply(&mut plan);
-            }
+            Moved::Unsure(why) => match again(
+                (root, &movers),
+                targets,
+                &[],
+                &global,
+                (why, is_verbose(words)),
+            ) {
+                Again::Plan(p, again) => {
+                    if let Some(part) = again.not_planned.first() {
+                        return Proxy::Skip(format!("zan does not plan {part}"));
+                    }
+                    project = *p;
+                    plan = again;
+                    // Lake checked out the commits of the manifest.
+                    movers.clear();
+                }
+                Again::Run(warning) => {
+                    warnings.extend(warning);
+                    return Proxy::Checked {
+                        verdict: Verdict::Go {
+                            allowed: Vec::new(),
+                            unsure: None,
+                        },
+                        warnings,
+                        notes,
+                    };
+                }
+            },
             Moved::Usual(more, ignore) => {
                 notes = more;
                 ignore.apply(&mut plan);
@@ -799,6 +961,20 @@ fn lake_build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_end_of_lake_build_no_build() {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::ExitStatus;
+        // A wait status: the exit code in the second byte, or the signal.
+        assert_eq!(after(ExitStatus::from_raw(0)), After::Loaded);
+        assert_eq!(after(ExitStatus::from_raw(3 << 8)), After::Loaded);
+        assert_eq!(after(ExitStatus::from_raw(4 << 8)), After::Restart);
+        assert_eq!(after(ExitStatus::from_raw(1 << 8)), After::Failed);
+        assert_eq!(after(ExitStatus::from_raw(2)), After::Signal);
+        assert_eq!(after(ExitStatus::from_raw(9)), After::Signal);
+    }
 
     fn words(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_owned).collect()

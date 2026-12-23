@@ -28,10 +28,25 @@
 //!
 //! If zan cannot compare the two commits, for example offline when the
 //! clone does not have the commit, it stops, because Lake can compile any
-//! module of the package after the checkout. In the other cases with a
-//! difference, zan plans and checks the build as usual and gives a
-//! warning: a changed lakefile, a new `.lean` file, a file that is not a
-//! `.lean` file, or build files that can be for the new commit.
+//! module of the package after the checkout. zan cannot tell in the other
+//! cases with a difference: a changed lakefile, a new `.lean` file, a file
+//! that is not a `.lean` file, or build files that can be for the new
+//! commit. Then the gate lets the real Lake check out the commits with
+//! `lake build --no-build`, which compiles nothing, and checks the new
+//! plan (see `gate::again`).
+//!
+//! What `lake build --no-build` writes (Lake v4.36.0): Lake runs each
+//! compile step of a module, a C file, a library, an executable and a
+//! custom target such as the widget JavaScript of ProofWidgets through
+//! `buildAction`, which stops with `--no-build` before it runs. It still
+//! does what a load does: it clones, fetches and checks out the packages,
+//! runs `git clean -xf` in a clone that it checks out (from v4.29.0), and
+//! elaborates a changed `lakefile.lean` into `.lake/lakefile.olean`. In
+//! the build, it writes `.hash` files, a `.trace.nobuild` file next to the
+//! trace of each target that needs a build, takes modules from its
+//! artifact cache or from an `.ltar` archive, and can download the build
+//! of a package that has no build directory. A custom target that runs a
+//! program outside of `buildAction` runs also with `--no-build`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -108,15 +123,47 @@ pub(crate) fn movers(root: &Path, manifest: &Manifest) -> Vec<Mover> {
         .collect()
 }
 
+/// The line that zan shows while the real Lake checks out the commits of
+/// `movers`, such as "Checking out mathlib b19a33d to see what this build
+/// needs". `movers` must not be empty.
+pub(crate) fn checkout_line(movers: &[Mover]) -> String {
+    let first = &movers[0];
+    let more = match movers.len() - 1 {
+        0 => String::new(),
+        1 => " and 1 more package".to_owned(),
+        n => format!(" and {n} more packages"),
+    };
+    format!(
+        "Checking out {} {}{more} to see what this build needs",
+        first.name,
+        short(&first.rev)
+    )
+}
+
+/// Whether Lake must fetch to check out the commits of `movers`: a clone
+/// does not have its commit, or zan cannot tell.
+pub(crate) fn lake_fetches(movers: &[Mover], global: &GlobalArgs) -> bool {
+    let Ok(git) = Git2::new(global) else {
+        return true;
+    };
+    movers.iter().any(|m| {
+        Rev::parse(&m.rev).ok().is_none_or(|rev| {
+            !git.git
+                .has_commit_at(&m.clone.join(".git"), &rev)
+                .unwrap_or(false)
+        })
+    })
+}
+
 /// What the gate does when packages moved.
 #[derive(Debug)]
 pub(crate) enum Moved {
     /// Check the plan as usual, without the modules that the plan cannot
     /// know. The notes are for `-v`.
     Usual(Vec<String>, Ignore),
-    /// Check the plan as usual, without the modules that the plan cannot
-    /// know, and give this warning.
-    Unsure(String, Ignore),
+    /// zan cannot tell, for the reason in this warning. The gate lets
+    /// Lake check out the commits and plans again.
+    Unsure(String),
     /// Do not check the build, for this reason.
     Skip(String),
     /// Lake must not run.
@@ -127,8 +174,6 @@ pub(crate) enum Moved {
 /// files at the old commit.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Ignore {
-    /// All modules of these packages.
-    packages: HashSet<Name>,
     /// These modules.
     modules: HashSet<Name>,
 }
@@ -136,13 +181,7 @@ pub(crate) struct Ignore {
 impl Ignore {
     /// Remove the modules from the lists of `plan` that the gate checks.
     pub(crate) fn apply(&self, plan: &mut zan_plan::Plan) {
-        let keep = |e: &zan_plan::Entry| {
-            !self.modules.contains(&e.module)
-                && !e
-                    .package
-                    .as_ref()
-                    .is_some_and(|p| self.packages.contains(p))
-        };
+        let keep = |e: &zan_plan::Entry| !self.modules.contains(&e.module);
         for list in [
             &mut plan.builds,
             &mut plan.may_build,
@@ -218,13 +257,7 @@ pub(crate) fn decide(
             short(&m.rev)
         )
     };
-    // Before zan knows which files change, the plan of no module of the
-    // moved packages counts.
-    let whole = Ignore {
-        packages: inside.iter().map(|m| m.name.clone()).collect(),
-        modules: HashSet::new(),
-    };
-    let unsure = |m: &Mover, why: &str| Moved::Unsure(warning(m, why), whole.clone());
+    let unsure = |m: &Mover, why: &str| Moved::Unsure(warning(m, why));
 
     // The checks with no git come first.
     let manifest_rev = project.ws.manifest.as_ref().and_then(mathlib_rev);
@@ -282,13 +315,14 @@ pub(crate) fn decide(
             &git,
         ));
     }
-    let ignore = Ignore {
-        packages: HashSet::new(),
-        modules: changed.iter().map(|&i| reports[i].module.clone()).collect(),
-    };
     match why {
-        Some((m, why)) => Moved::Unsure(warning(m, &why), ignore),
-        None => Moved::Usual(notes, ignore),
+        Some((m, why)) => Moved::Unsure(warning(m, &why)),
+        None => Moved::Usual(
+            notes,
+            Ignore {
+                modules: changed.iter().map(|&i| reports[i].module.clone()).collect(),
+            },
+        ),
     }
 }
 
@@ -1038,6 +1072,13 @@ mod tests {
             Some(&mover.rev),
         );
         assert!(stops.is_empty());
+        // `zan cache get` ran for an older commit, and then `lake update`
+        // moved the checkout and `lake exe cache get` got other build
+        // files: the record is old, so zan cannot tell.
+        let older = "fedcba9876543210fedcba9876543210fedcba98";
+        let (stops, why) = judge(&found, (&reports, &paths), (&reached, true), Some(older));
+        assert!(stops.is_empty());
+        assert!(why.is_some());
         // `zan cache get` ran for the checkout: the build files are for
         // the old file, and Lake compiles the module.
         let (stops, why) = judge(&found, (&reports, &paths), (&reached, true), Some(head));
@@ -1100,5 +1141,28 @@ mod tests {
         assert!(stops.is_empty());
         assert!(why.is_some());
         let _ = zan_fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_line_of_the_checkout() {
+        let mover = |name: &str| Mover {
+            name: Name::from_strs([name]),
+            clone: PathBuf::from(".lake/packages").join(name),
+            rel_clone: format!(".lake/packages/{name}"),
+            head: None,
+            rev: "b19a33db3379b26e9dd8e640ee93c4f0548fca0a".to_owned(),
+            url: "https://example.com/m".to_owned(),
+            sub_dir: String::new(),
+        };
+        let one = [mover("mathlib")];
+        assert_eq!(
+            checkout_line(&one),
+            "Checking out mathlib b19a33d to see what this build needs"
+        );
+        let three = [mover("mathlib"), mover("batteries"), mover("Qq")];
+        assert_eq!(
+            checkout_line(&three),
+            "Checking out mathlib b19a33d and 2 more packages to see what this build needs"
+        );
     }
 }
