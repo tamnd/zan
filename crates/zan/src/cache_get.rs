@@ -17,9 +17,9 @@ use std::time::{Duration, Instant, SystemTime};
 use zan_cache_mathlib::location::Settings as MathlibSettings;
 use zan_cache_mathlib::{
     Context as MathlibContext, Error as MathlibError, Event as MathlibEvent, Leantar, Options,
-    Project,
+    Project, Shared, tree,
 };
-use zan_cli::args::{CacheGetArgs, GlobalArgs};
+use zan_cli::args::{CacheGetArgs, GlobalArgs, LinkModeArg};
 use zan_errors::{Code, Diagnostic};
 use zan_fs::LockOptions;
 use zan_output::{Event, Mode, Style, format};
@@ -395,17 +395,22 @@ fn mathlib(
         options
     };
 
-    let (cache_dir, staging) = if let Some(dir) = user_cache_dir() {
-        (dir, None)
+    let (cache_dir, staging, store) = if let Some(dir) = user_cache_dir() {
+        (dir, None, None)
     } else {
         let store = Store::open(store_root).map_err(|e| e.to_diagnostic())?;
-        (cache_dir(store.root()), Some(store.tmp().to_path_buf()))
+        (
+            cache_dir(store.root()),
+            Some(store.tmp().to_path_buf()),
+            Some(store),
+        )
     };
 
     let display = Display::new(out, name);
     for warning in &warnings {
         display.warning(warning);
     }
+    let shared = shared(global, store.as_ref(), name, &display);
     let started = Instant::now();
     let mirrored = has_mirrors(global);
     // The record of the last `get` says if anything changed. If nothing
@@ -417,8 +422,10 @@ fn mathlib(
         toolchain: name,
         now,
     };
-    // A toolchain that is not installed yet had no record.
+    // A toolchain that is not installed yet had no record. A project that
+    // links a build tree for the first time needs the full `get`.
     if let Some(dir) = toolchain.known()
+        && (shared.is_none() || tree::record(project.root()).is_some())
         && let Some(summary) =
             zan_cache_mathlib::fresh(&project, options, &cache_dir, &leantar_in(dir))
     {
@@ -441,6 +448,7 @@ fn mathlib(
                 .join(zan_store::INDEX)
                 .join(zan_cache_mathlib::hash_list::DIR),
         ),
+        shared,
     };
 
     // Only the store has a lock file, because only gc removes files. The
@@ -491,6 +499,47 @@ fn has_mirrors(global: &GlobalArgs) -> bool {
     global.mirrors().next().is_some()
 }
 
+/// The settings to link the build files from a tree in the store, when
+/// the user asks for hard links with `--link-mode hardlink` or
+/// `ZAN_LINK_MODE=hardlink`. Other link modes unpack into the project.
+fn shared<'s>(
+    global: &GlobalArgs,
+    store: Option<&'s Store>,
+    toolchain: &str,
+    display: &Display<'_>,
+) -> Option<Shared<'s>> {
+    if global.link_mode != Some(LinkModeArg::Hardlink) {
+        return None;
+    }
+    if !cfg!(target_os = "linux") {
+        display.note("zan links Mathlib build trees only on Linux, so it unpacks into the project");
+        return None;
+    }
+    let Some(store) = store else {
+        display.note("MATHLIB_CACHE_DIR is set, so the cache is not in the store and zan unpacks into the project");
+        return None;
+    };
+    Some(Shared {
+        store,
+        toolchain: toolchain.to_owned(),
+        private_hashes: is_root(),
+    })
+}
+
+/// The process runs as root, which can write into a read-only file.
+#[cfg(unix)]
+fn is_root() -> bool {
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for geteuid")]
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    euid == 0
+}
+
+#[cfg(not(unix))]
+fn is_root() -> bool {
+    false
+}
+
 /// Print what a `get` did.
 fn report(
     out: &Output,
@@ -519,6 +568,7 @@ fn report(
             .field("missing", summary.missing)
             .field("unpacked", summary.unpacked)
             .field("up_to_date", summary.up_to_date)
+            .field("linked", summary.linked)
             .field("seconds", elapsed.as_secs_f64()),
     );
     let mut parts = Vec::new();
@@ -531,6 +581,12 @@ fn report(
     }
     if summary.unpacked > 0 {
         parts.push(format!("unpacked {}", files(summary.unpacked)));
+    }
+    if summary.linked > 0 {
+        parts.push(format!(
+            "linked {} from the store",
+            format::count(summary.linked as u64, "module", "modules")
+        ));
     }
     if summary.up_to_date > 0 {
         parts.push(format!("{} up to date", files(summary.up_to_date)));
@@ -866,6 +922,36 @@ impl<'a> Display<'a> {
                     &Event::new("cache.unpacked", self.out.elapsed_ms()).field("files", files),
                 );
             }
+            MathlibEvent::Note(message) => self.note(&message),
+            MathlibEvent::WaitingForTree { pid } => {
+                self.out.event(
+                    &Event::new("cache.waiting_for_tree", self.out.elapsed_ms())
+                        .field("pid", pid.map(u64::from)),
+                );
+                if self.out.mode() != Mode::Json {
+                    let who = pid
+                        .map_or_else(|| "another process".to_owned(), |p| format!("process {p}"));
+                    self.clear();
+                    self.out.summary(&format!(
+                        "Waiting for {who} to finish the Mathlib build tree"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Write a detail, such as why zan does not link a build tree. Only
+    /// `-v` shows it.
+    fn note(&self, message: &str) {
+        match self.out.mode() {
+            Mode::Json => self
+                .out
+                .event(&Event::new("cache.note", self.out.elapsed_ms()).field("message", message)),
+            Mode::Verbose => {
+                self.clear();
+                self.out.note(message);
+            }
             _ => {}
         }
     }
@@ -972,7 +1058,8 @@ pub(crate) fn from_lake(
         repo: None,
         clean: Vec::new(),
     };
-    let global = GlobalArgs::from_env();
+    let mut global = GlobalArgs::from_env();
+    global.link_mode = link_mode_from_env();
     let out = Output::new(&global);
     let toolchain = Toolchain::Lake(&lake.dir);
     let result = mathlib(
@@ -985,6 +1072,20 @@ pub(crate) fn from_lake(
         &out,
     );
     Ok(Ran::Done(out.finish(result)))
+}
+
+/// The link mode in `ZAN_LINK_MODE`, for the `lake` proxy, which has no
+/// command line of zan. A value that zan does not know is not set.
+#[cfg(unix)]
+fn link_mode_from_env() -> Option<LinkModeArg> {
+    let value = std::env::var("ZAN_LINK_MODE").ok()?;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "clone" => Some(LinkModeArg::Clone),
+        "hardlink" => Some(LinkModeArg::Hardlink),
+        "copy" => Some(LinkModeArg::Copy),
+        "symlink" => Some(LinkModeArg::Symlink),
+        _ => None,
+    }
 }
 
 /// Lake would not change the workspace in `root` before it runs

@@ -17,11 +17,12 @@ use common::server::{Reply, Server};
 use zan_cache_mathlib::hash::{content_hash, file_hash, ltar_name, path_hash, root_hash};
 use zan_cache_mathlib::location::{CANONICAL_REPO, Settings};
 use zan_cache_mathlib::{
-    Context, Error, Event, Leantar, Options, Project, Summary, archives, fresh, get,
+    Context, Error, Event, Leantar, Options, Project, Shared, Summary, archives, fresh, get, tree,
 };
 use zan_errors::Code;
 use zan_http::{Client, Config};
 use zan_imports::Name;
+use zan_store::Store;
 
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0\n";
 const MATHLIB_REV: &str = "1111111111111111111111111111111111111111";
@@ -215,6 +216,34 @@ impl Fixture {
         config: Config,
         leantar: Leantar<'_>,
     ) -> (Result<Summary, Error>, Vec<Event>) {
+        self.run_cx(server, options, config, leantar, None)
+    }
+
+    /// A full `get` that links the build files from a tree in `store`.
+    fn run_shared(
+        &self,
+        server: &Server,
+        store: &Store,
+        leantar: &Path,
+        private_hashes: bool,
+    ) -> (Result<Summary, Error>, Vec<Event>) {
+        let shared = Shared {
+            store,
+            toolchain: TOOLCHAIN.trim().to_owned(),
+            private_hashes,
+        };
+        let leantar = Leantar::at(leantar.to_path_buf());
+        self.run_cx(server, &options(), config(), leantar, Some(shared))
+    }
+
+    fn run_cx(
+        &self,
+        server: &Server,
+        options: &Options,
+        config: Config,
+        leantar: Leantar<'_>,
+        shared: Option<Shared<'_>>,
+    ) -> (Result<Summary, Error>, Vec<Event>) {
         let base = server.url("");
         let (settings, _) =
             Settings::from_lookup(|name| (name == "MATHLIB_CACHE_BASE_URL").then(|| base.clone()))
@@ -227,6 +256,7 @@ impl Fixture {
             leantar,
             settings,
             hash_dir: Some(self.hash_dir()),
+            shared,
         };
         let project = Project::open(&self.root).unwrap();
         let events = Mutex::new(Vec::new());
@@ -943,7 +973,8 @@ fn module_ltar(module: &str, hash: u64, bytes: &[u8]) -> Vec<u8> {
 }
 
 /// A `leantar` that unpacks the files of [`module_ltar`] and writes down
-/// what it gets.
+/// what it gets. As the real `leantar`, it writes each file to a new name
+/// and renames it.
 fn unpacking_leantar(fx: &Fixture) -> PathBuf {
     let leantar = fx.log.with_file_name("unpacking-leantar");
     write_program(
@@ -956,8 +987,8 @@ for f in $(printf '%s' "$list" | grep -o '[^"]*\.ltar'); do
   tail -c +14 "$f" | {{
     read -r trace; read -r json; read -r olean
     mkdir -p "$(dirname "$trace")"
-    cat > "$olean"
-    printf '%s' "$json" > "$trace"
+    cat > "$olean.new" && mv -f "$olean.new" "$olean"
+    printf '%s' "$json" > "$trace.new" && mv -f "$trace.new" "$trace"
   }}
 done
 "#,
@@ -1228,4 +1259,443 @@ fn a_needed_get_of_a_project_without_mathlib_imports_gets_nothing() {
     };
     let (result, _) = fx.run(&server, &both, config());
     assert!(matches!(result, Err(Error::BadArgument { .. })));
+}
+
+/// A store for the build trees, which does not sync, as on a CI runner.
+fn tree_store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("zan")).unwrap().sync(false);
+    (dir, store)
+}
+
+/// The one tree in the store, and its marker.
+fn the_tree(store: &Store) -> (PathBuf, PathBuf) {
+    let dirs = store.shared_dirs(zan_store::MATHLIB_TREES).unwrap();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    (
+        dirs[0].path().to_path_buf(),
+        dirs[0].marker_path().to_path_buf(),
+    )
+}
+
+fn trace_path(fx: &Fixture, module: &str) -> PathBuf {
+    olean_path(fx, module).with_extension("trace")
+}
+
+fn links(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path).unwrap().nlink()
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn notes(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Note(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn two_projects_link_one_tree() {
+    let (_store_dir, store) = tree_store();
+    let one = Fixture::new();
+    let two = Fixture::new();
+    let hashes = one.hashes();
+    assert_eq!(hashes, two.hashes());
+    let server = module_server(&hashes, 0);
+
+    let leantar = unpacking_leantar(&one);
+    let (result, events) = one.run_shared(&server, &store, &leantar, false);
+    let summary = result.unwrap();
+    assert_eq!(notes(&events), Vec::<&str>::new());
+    assert_eq!((summary.unpacked, summary.linked), (3, 3), "{summary:?}");
+    let (tree_dir, marker) = the_tree(&store);
+    assert!(marker.is_file());
+    let id = tree_dir.file_name().unwrap().to_str().unwrap();
+    assert_eq!(tree::record(&one.root).as_deref(), Some(id));
+    for (module, package, path) in MODULES {
+        let file = olean_path(&one, module);
+        assert_eq!(fs::read(&file).unwrap(), olean(module));
+        let in_tree = tree_dir
+            .join(package)
+            .join(".lake/build/lib/lean")
+            .join(format!("{path}.olean"));
+        assert_eq!(links(&in_tree), 2, "{module}");
+        assert_eq!(mode(&in_tree), 0o444);
+        // Lake writes the trace in place, so each project has its own.
+        let trace = trace_path(&one, module);
+        assert_eq!((links(&trace), mode(&trace)), (1, 0o644), "{module}");
+    }
+    // No staging directory stays.
+    assert_eq!(fs::read_dir(store.tmp()).unwrap().count(), 0);
+
+    // The second project runs no `leantar` and downloads nothing.
+    let leantar = unpacking_leantar(&two);
+    let requests = server.requests().len();
+    let (result, _) = two.run_shared(&server, &store, &leantar, false);
+    let summary = result.unwrap();
+    assert_eq!((summary.unpacked, summary.linked), (0, 3), "{summary:?}");
+    assert_eq!(two.log(), "");
+    assert_eq!(server.requests().len(), requests);
+    assert_eq!(links(&olean_path(&two, "Mathlib.A")), 3);
+    assert_eq!(
+        fs::read(olean_path(&two, "Mathlib.A")).unwrap(),
+        olean("Mathlib.A")
+    );
+    assert_eq!(tree::record(&two.root).as_deref(), Some(id));
+
+    // A third run finds each link in place.
+    let (result, _) = one.run_shared(&server, &store, &leantar, false);
+    let summary = result.unwrap();
+    assert_eq!((summary.linked, summary.up_to_date), (0, 3), "{summary:?}");
+    assert_eq!(links(&olean_path(&two, "Mathlib.A")), 3);
+
+    // The check of the tree finds nothing wrong.
+    let marker = fs::read(&marker).unwrap();
+    let reports = tree::verify_tree(&tree_dir, &marker, 2).unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(
+        reports.iter().all(|r| r.report.bad.is_empty()),
+        "{reports:?}"
+    );
+    assert_eq!(reports.iter().map(|r| r.report.checked).sum::<usize>(), 3);
+}
+
+#[test]
+fn a_project_that_unpacked_before_gets_links() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    let (result, _) = fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    result.unwrap();
+    assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 1);
+    let (result, _) = fx.run_shared(&server, &store, &leantar, false);
+    let summary = result.unwrap();
+    assert_eq!((summary.linked, summary.up_to_date), (3, 0), "{summary:?}");
+    assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 2);
+    assert!(tree::record(&fx.root).is_some());
+}
+
+// A process that is killed during the build leaves a tree with no marker.
+// One that is killed during the links leaves a module with no trace.
+#[test]
+fn a_killed_get_is_finished_by_the_next_one() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    fx.run_shared(&server, &store, &leantar, false).0.unwrap();
+    let (tree_dir, marker) = the_tree(&store);
+
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(trace_path(&fx, "Mathlib.A")).unwrap();
+    let (result, _) = fx.run_shared(&server, &store, &leantar, false);
+    let summary = result.unwrap();
+    // The tree is built again from the cache, and each module is linked
+    // again, because the old links are to the old tree.
+    assert_eq!(
+        (summary.unpacked, summary.downloaded),
+        (3, 0),
+        "{summary:?}"
+    );
+    assert_eq!(summary.linked, 3, "{summary:?}");
+    assert!(marker.is_file());
+    assert_eq!(the_tree(&store).0, tree_dir);
+    assert_eq!(
+        fs::read(olean_path(&fx, "Mathlib.A")).unwrap(),
+        olean("Mathlib.A")
+    );
+    assert!(trace_path(&fx, "Mathlib.A").is_file());
+
+    // A module with no trace is linked again. The others stay.
+    fs::remove_file(trace_path(&fx, "Batteries.B")).unwrap();
+    let (result, _) = fx.run_shared(&server, &store, &leantar, false);
+    let summary = result.unwrap();
+    assert_eq!((summary.linked, summary.up_to_date), (1, 2), "{summary:?}");
+    assert!(trace_path(&fx, "Batteries.B").is_file());
+}
+
+#[test]
+fn a_missing_file_unpacks_into_the_project() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let mut some = hashes.clone();
+    some.remove("Mathlib");
+    let server = module_server(&some, 0);
+    let leantar = unpacking_leantar(&fx);
+    let (result, events) = fx.run_shared(&server, &store, &leantar, false);
+    let summary = result.unwrap();
+    assert_eq!((summary.missing, summary.linked), (1, 0), "{summary:?}");
+    assert_eq!(summary.unpacked, 2, "{summary:?}");
+    assert_eq!(summary.downloaded, 2, "{summary:?}");
+    let notes = notes(&events);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("No location has 1 of the files"),
+        "{}",
+        notes[0]
+    );
+    assert!(
+        store
+            .shared_dirs(zan_store::MATHLIB_TREES)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 1);
+    assert_eq!(tree::record(&fx.root), None);
+    assert_eq!(fs::read_dir(store.tmp()).unwrap().count(), 0);
+}
+
+#[test]
+fn modules_on_the_command_line_do_not_use_a_tree() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    let shared = Shared {
+        store: &store,
+        toolchain: TOOLCHAIN.trim().to_owned(),
+        private_hashes: false,
+    };
+    let only_a = Options {
+        items: vec!["Mathlib.A".to_owned()],
+        ..options()
+    };
+    let (result, events) = fx.run_cx(
+        &server,
+        &only_a,
+        config(),
+        Leantar::at(leantar),
+        Some(shared),
+    );
+    let summary = result.unwrap();
+    assert_eq!(summary.linked, 0, "{summary:?}");
+    assert_eq!(notes(&events).len(), 1, "{events:?}");
+    assert!(
+        store
+            .shared_dirs(zan_store::MATHLIB_TREES)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn two_gets_at_the_same_time_build_one_tree() {
+    let (_store_dir, store) = tree_store();
+    let one = Fixture::new();
+    let two = Fixture::new();
+    let hashes = one.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar_one = unpacking_leantar(&one);
+    let leantar_two = unpacking_leantar(&two);
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| one.run_shared(&server, &store, &leantar_one, false));
+        let b = scope.spawn(|| two.run_shared(&server, &store, &leantar_two, false));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (a, b) = (a.0.unwrap(), b.0.unwrap());
+    assert_eq!(a.unpacked + b.unpacked, 3, "{a:?} {b:?}");
+    assert_eq!((a.linked, b.linked), (3, 3), "{a:?} {b:?}");
+    let (tree_dir, _) = the_tree(&store);
+    let in_tree = tree_dir.join(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/A.olean");
+    assert_eq!(links(&in_tree), 3);
+}
+
+// Root can write into a read-only file, so for root the `.hash` files are
+// copies. `lake build --rehash` writes them in place, so the proxy makes
+// them private first.
+#[test]
+fn hash_files_can_be_private() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    // This `leantar` also writes a `.hash` file next to each `.olean`, with
+    // the hash from the trace, as Lake does.
+    let leantar = unpacking_leantar(&fx);
+    let hashing = fx.log.with_file_name("hashing-leantar");
+    write_program(
+        &hashing,
+        &format!(
+            r#"#!/bin/sh
+'{}' "$@" || exit 1
+find . -name '*.olean' -exec sh -c 'sed -n "s/.*\[\"\([0-9a-f]*\)\.olean.*/\1/p" "${{1%.olean}}.trace" | tr -d "\n" > "$1.hash"' sh {{}} \;
+"#,
+            leantar.display()
+        ),
+    );
+    fx.run_shared(&server, &store, &hashing, true).0.unwrap();
+    let hash = olean_path(&fx, "Mathlib.A").with_extension("olean.hash");
+    assert_eq!((links(&hash), mode(&hash)), (1, 0o644));
+    assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 2);
+
+    let two = Fixture::new();
+    two.run_shared(&server, &store, &hashing, false).0.unwrap();
+    let hash = olean_path(&two, "Mathlib.A").with_extension("olean.hash");
+    assert_eq!(links(&hash), 2);
+    assert_eq!(tree::unshare_hashes(&two.root).unwrap(), 3);
+    assert_eq!((links(&hash), mode(&hash)), (1, 0o644));
+    assert_eq!(
+        fs::read_to_string(&hash).unwrap(),
+        zan_hash::Hash::of_bytes(&olean("Mathlib.A")).to_string()
+    );
+    assert_eq!(tree::unshare_hashes(&two.root).unwrap(), 0);
+}
+
+// A tool that writes into a file of the project as root writes into the
+// tree. The check of the tree finds it.
+#[test]
+fn the_check_of_a_tree_finds_a_changed_file() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    fx.run_shared(&server, &store, &leantar, false).0.unwrap();
+    let olean = olean_path(&fx, "Mathlib.A");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&olean, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let mut bytes = fs::read(&olean).unwrap();
+    bytes[0] ^= 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&olean)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+        .unwrap();
+    let (tree_dir, marker) = the_tree(&store);
+    let reports = tree::verify_tree(&tree_dir, &fs::read(marker).unwrap(), 2).unwrap();
+    let bad: Vec<_> = reports.iter().flat_map(|r| &r.report.bad).collect();
+    assert_eq!(bad.len(), 1, "{reports:?}");
+    assert_eq!(bad[0].module, "Mathlib.A");
+    assert!(tree::describe(&reports).contains("Mathlib/A.olean"));
+}
+
+/// The bytes, the mode and the number of names of a file.
+fn state(path: &Path) -> (Vec<u8>, u32, u64) {
+    (fs::read(path).unwrap(), mode(path), links(path))
+}
+
+// `get!` unpacks into the project over the links. The new files replace
+// the links, so the tree keeps its bytes and its mode, and the project no
+// longer names the tree.
+#[test]
+fn a_forced_get_leaves_the_tree_alone() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    fx.run_shared(&server, &store, &leantar, false).0.unwrap();
+    let (tree_dir, _) = the_tree(&store);
+    let in_tree = tree_dir.join(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/A.olean");
+    let before = state(&in_tree);
+    assert_eq!((before.1, before.2), (0o444, 2));
+
+    let shared = Shared {
+        store: &store,
+        toolchain: TOOLCHAIN.trim().to_owned(),
+        private_hashes: false,
+    };
+    let forced = Options {
+        force_unpack: true,
+        ..options()
+    };
+    let (result, events) = fx.run_cx(
+        &server,
+        &forced,
+        config(),
+        Leantar::at(leantar),
+        Some(shared),
+    );
+    let summary = result.unwrap();
+    assert_eq!((summary.unpacked, summary.linked), (3, 0), "{summary:?}");
+    assert!(
+        notes(&events).iter().any(|n| n.contains("`get!`")),
+        "{events:?}"
+    );
+    let after = state(&in_tree);
+    assert_eq!(after.0, before.0);
+    assert_eq!(after.1, 0o444);
+    // The project has its own file now, so only the tree has this one.
+    assert_eq!(after.2, 1);
+    assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 1);
+    assert_eq!(tree::record(&fx.root), None);
+}
+
+// A module with a missing file is linked again, also when its trace is
+// in place.
+#[test]
+fn a_missing_ilean_file_is_linked_again() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    // This `leantar` also writes an `.ilean` file next to each `.olean`.
+    let leantar = unpacking_leantar(&fx);
+    let with_ilean = fx.log.with_file_name("ilean-leantar");
+    write_program(
+        &with_ilean,
+        &format!(
+            r#"#!/bin/sh
+'{}' "$@" || exit 1
+find . -name '*.olean' -exec sh -c 'cp "$1" "${{1%.olean}}.ilean"' sh {{}} \;
+"#,
+            leantar.display()
+        ),
+    );
+    fx.run_shared(&server, &store, &with_ilean, false)
+        .0
+        .unwrap();
+    let ilean = olean_path(&fx, "Mathlib.A").with_extension("ilean");
+    assert_eq!(links(&ilean), 2);
+    fs::remove_file(&ilean).unwrap();
+    let (result, _) = fx.run_shared(&server, &store, &with_ilean, false);
+    let summary = result.unwrap();
+    assert_eq!((summary.linked, summary.up_to_date), (1, 2), "{summary:?}");
+    assert_eq!(links(&ilean), 2);
+}
+
+// A store that zan cannot write is not an error. zan unpacks into the
+// project.
+#[test]
+fn a_read_only_store_unpacks_into_the_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    // The probe file is there, so the probe works, but zan cannot make the
+    // lock of the tree.
+    let bucket = store.root().join(zan_store::MATHLIB_TREES);
+    fs::create_dir_all(&bucket).unwrap();
+    fs::write(bucket.join("link-probe"), "").unwrap();
+    fs::set_permissions(&bucket, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(bucket.join("root-can-write"), "").is_ok() {
+        // Root can write into the directory, so this test has no meaning.
+        return;
+    }
+    let (result, events) = fx.run_shared(&server, &store, &leantar, false);
+    fs::set_permissions(&bucket, fs::Permissions::from_mode(0o755)).unwrap();
+    let summary = result.unwrap();
+    assert_eq!((summary.unpacked, summary.linked), (3, 0), "{summary:?}");
+    let notes = notes(&events);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].starts_with("The store failed"), "{}", notes[0]);
+    assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 1);
+    assert_eq!(tree::record(&fx.root), None);
 }

@@ -1,5 +1,5 @@
-//! `zan cache dir`, `size`, `clean` and `prune`, and `zan gc`: the commands
-//! that read and maintain the store.
+//! `zan cache dir`, `size`, `clean`, `prune` and `verify`, and `zan gc`: the
+//! commands that read and maintain the store.
 //!
 //! The commands that remove data open the store with
 //! [`Store::open_existing`], so they never remove data in a directory that
@@ -30,10 +30,11 @@ use crate::{Output, gc_data};
 
 /// The buckets that `zan cache prune --ci` clears, because zan can download
 /// or make their data again.
-const CI_BUCKETS: [&str; 4] = [
+const CI_BUCKETS: [&str; 5] = [
     "git-v1",
     zan_store::LAKE_PROXY,
     zan_store::MATHLIB,
+    zan_store::MATHLIB_TREES,
     "sources-v1",
 ];
 
@@ -293,6 +294,99 @@ fn bucket_label(name: &str, files: u64, dirs: u64) -> String {
     }
 }
 
+/// `zan cache verify`: hash the files of each complete Mathlib build tree
+/// again and compare them with the traces.
+///
+/// A file can change if a tool writes into a linked file in a project, for
+/// example `lean -o` by hand, or any tool that runs as root. zan removes
+/// the marker of a damaged tree, so the next `zan cache get` builds it
+/// again and links the new files. The result is an error if a tree was
+/// damaged.
+pub(crate) fn verify(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let Some(store) = Store::open_existing(&cx.dirs.cache).map_err(|e| e.to_diagnostic())? else {
+        out.summary("The store is empty. Nothing to check");
+        return Ok(());
+    };
+    let jobs = global.jobs.map_or_else(
+        || std::thread::available_parallelism().map_or(4, std::num::NonZero::get),
+        std::num::NonZero::get,
+    );
+    let mut checked: u64 = 0;
+    let mut modules: u64 = 0;
+    let mut damaged: u64 = 0;
+    let dirs = store
+        .shared_dirs(zan_store::MATHLIB_TREES)
+        .map_err(|e| e.to_diagnostic())?;
+    for dir in dirs
+        .iter()
+        .filter(|d| zan_cache_mathlib::tree::is_id(d.name()))
+    {
+        // The shared lock lets `get` link from the tree, but not build it
+        // again while zan reads it.
+        let _lock = dir
+            .lock_shared(|pid| {
+                let who =
+                    pid.map_or_else(|| "another process".to_owned(), |p| format!("process {p}"));
+                out.summary(&format!("Waiting for {who} to finish a Mathlib build tree"));
+            })
+            .map_err(|e| e.to_diagnostic())?;
+        let Some(marker) = dir.marker().filter(|_| dir.is_complete()) else {
+            continue;
+        };
+        let short = dir.name().get(..12).unwrap_or(dir.name());
+        let reports = zan_cache_mathlib::tree::verify_tree(dir.path(), &marker, jobs)
+            .map_err(|e| gc_data::io_error("check", dir.path(), e))?;
+        let bad = reports
+            .iter()
+            .map(|r| r.report.bad.len() as u64)
+            .sum::<u64>();
+        let count = reports.iter().map(|r| r.report.checked as u64).sum::<u64>();
+        checked += 1;
+        modules += count;
+        out.event(
+            &Event::new("cache.verify.tree", out.elapsed_ms())
+                .field("id", dir.name())
+                .field("modules", count)
+                .field("bad", bad),
+        );
+        if bad > 0 {
+            damaged += 1;
+            dir.invalidate().map_err(|e| e.to_diagnostic())?;
+            out.warn(&format!(
+                "the Mathlib build tree {} has {} that changed: {}. zan removed its marker, so the next `zan cache get` builds it again",
+                short,
+                format::count(bad, "file", "files"),
+                zan_cache_mathlib::tree::describe(&reports),
+            ));
+        }
+    }
+    out.event(
+        &Event::new("cache.verified", out.elapsed_ms())
+            .field("trees", checked)
+            .field("modules", modules)
+            .field("damaged", damaged),
+    );
+    if damaged > 0 {
+        return Err(Diagnostic::new(
+            Code::VerifyFailed,
+            format!(
+                "{} of {} changed",
+                damaged,
+                format::count(checked, "Mathlib build tree", "Mathlib build trees")
+            ),
+        )
+        .hint("Run `zan cache get` in each project that uses Mathlib to link the new files"));
+    }
+    out.summary(&format!(
+        "Checked {} ({}) in {}: no file changed",
+        format::count(checked, "Mathlib build tree", "Mathlib build trees"),
+        format::count(modules, "module", "modules"),
+        elapsed(out)
+    ));
+    Ok(())
+}
+
 /// `zan cache clean`: remove all cached data.
 pub(crate) fn clean(
     packages: &[String],
@@ -517,7 +611,7 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             .prune(&lock, &options)
             .map_err(|e| e.to_diagnostic())?;
         let freed = freed_bytes(&trees, &pruned, &own);
-        let data = ProjectData::collect(&store, &cx, &recorded, keep, now, true)?;
+        let data = ProjectData::collect(&store, &lock, &cx, &recorded, keep, now, true)?;
         report_plan(
             &cx,
             out,
@@ -548,7 +642,7 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
         .map(|(own, done)| if done.is_some() { *own } else { 0 })
         .collect();
     let freed = freed_bytes(&trees, &pruned, &own);
-    let data = ProjectData::collect(&store, &cx, &recorded, keep, now, false)?;
+    let data = ProjectData::collect(&store, &lock, &cx, &recorded, keep, now, false)?;
 
     let mut removed = 0;
     for ((candidate, done), bytes) in plan.removals().zip(&released).zip(&freed.each) {
@@ -603,6 +697,8 @@ fn read_projects(
 struct ProjectData {
     /// The Mathlib archives that gc removed, or would remove.
     archives: gc_data::Swept,
+    /// The Mathlib build trees that gc removed, or would remove.
+    trees: zan_store::SharedSweep,
     /// The git packs and the store trees of their revisions that gc
     /// removed, or would remove.
     packs: zan_git::RemovedPacks,
@@ -617,10 +713,11 @@ struct ProjectData {
 }
 
 impl ProjectData {
-    /// Sweep the archives and the packs, or count them in a dry run, and
-    /// measure the Lake cache.
+    /// Sweep the archives, the build trees and the packs, or count them in
+    /// a dry run, and measure the Lake cache.
     fn collect(
         store: &Store,
+        lock: &StoreLock,
         cx: &Context,
         recorded: &[projects::Project],
         keep: Duration,
@@ -635,6 +732,7 @@ impl ProjectData {
         };
         Ok(Self {
             archives: gc_data::sweep_archives(store, users, keep, now, dry_run)?,
+            trees: gc_data::sweep_trees(store, lock, &users()?, keep, now, dry_run)?,
             packs: gc_data::sweep_packs(store, dry_run)?,
             hash_lists: gc_data::sweep_hash_lists(store, keep, now, dry_run)?,
             lake: gc_data::lake_cache(store, keep, now),
@@ -643,10 +741,14 @@ impl ProjectData {
         })
     }
 
-    /// The bytes of the archives, the packs, the store trees and the hash
-    /// lists that gc removed, or would remove.
+    /// The bytes of the archives, the trees, the packs, the store trees of
+    /// the packs and the hash lists that gc removed, or would remove.
     fn bytes(&self) -> u64 {
-        self.archives.bytes + self.packs.bytes + self.packs.tree_bytes + self.hash_lists.bytes
+        self.archives.bytes
+            + self.trees.bytes
+            + self.packs.bytes
+            + self.packs.tree_bytes
+            + self.hash_lists.bytes
     }
 
     /// Add the fields of the data to an event.
@@ -657,6 +759,11 @@ impl ProjectData {
             .field("archives_kept_unknown", self.archives.unlisted)
             .field("archives_kept_unknown_bytes", self.archives.unlisted_bytes)
             .field("archives_busy", self.archives.busy)
+            .field("trees", self.trees.removed)
+            .field("tree_bytes", self.trees.bytes)
+            .field("trees_kept_unused", self.trees.unused)
+            .field("trees_kept_unused_bytes", self.trees.unused_bytes)
+            .field("trees_busy", self.trees.busy)
             .field("packs", self.packs.packs)
             .field("pack_bytes", self.packs.bytes)
             .field("package_trees", self.packs.trees)
@@ -677,6 +784,13 @@ impl ProjectData {
                 self.archives.removed,
                 "Mathlib archive",
                 "Mathlib archives",
+            ));
+        }
+        if self.trees.removed > 0 {
+            parts.push(format::count(
+                self.trees.removed,
+                "Mathlib build tree",
+                "Mathlib build trees",
             ));
         }
         if self.packs.packs > 0 {
@@ -714,6 +828,20 @@ impl ProjectData {
                 "{would} {} ({}) that no project lists, because they are newer than {}. `zan gc --keep-days 0` removes them.",
                 format::count(self.archives.unlisted, "Mathlib archive", "Mathlib archives"),
                 format::bytes(self.archives.unlisted_bytes),
+                format::count(u64::from(keep_days), "day", "days"),
+            ));
+        }
+        if self.trees.busy > 0 {
+            lines.push(format!(
+                "{would} {}, because a `zan cache get` uses them.",
+                format::count(self.trees.busy, "Mathlib build tree", "Mathlib build trees"),
+            ));
+        }
+        if self.trees.unused > 0 {
+            lines.push(format!(
+                "{would} {} ({}) that no project links, because a `get` used them in the last {}. `zan gc --keep-days 0` removes them.",
+                format::count(self.trees.unused, "Mathlib build tree", "Mathlib build trees"),
+                format::bytes(self.trees.unused_bytes),
                 format::count(u64::from(keep_days), "day", "days"),
             ));
         }

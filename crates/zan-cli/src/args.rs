@@ -728,7 +728,8 @@ pub enum CacheCommand {
     Size,
     /// Show hit rates, bytes saved and the slowest downloads.
     Stats,
-    /// Hash the store objects again, and report or repair damage.
+    /// Hash the Mathlib build trees in the store again, and mark a damaged
+    /// tree to build again.
     Verify,
 }
 

@@ -36,7 +36,7 @@ use crate::verify::{self, Bad, BadKind, IR_DIR};
 pub(crate) const DIR: &str = ".lake/zan/mathlib-unchecked-v1";
 
 /// The extensions of the build files of a module that `leantar` writes.
-const EXTENSIONS: [&str; 9] = [
+pub(crate) const EXTENSIONS: [&str; 9] = [
     "olean",
     "olean.server",
     "olean.private",
@@ -222,7 +222,7 @@ pub(crate) fn check(root: &Path, items: &[Item], jobs: usize) -> Result<Vec<Fail
 
 /// Remove the trace of `module` in the package at `dir`, and then its
 /// build files and their `.hash` files.
-fn remove_module(dir: &Path, module: &str) -> Result<(), Error> {
+pub(crate) fn remove_module(dir: &Path, module: &str) -> Result<(), Error> {
     let name = Name::parse(module);
     // The trace goes first, so that Lake and zan see the module as not built
     // if zan stops here.

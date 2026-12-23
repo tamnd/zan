@@ -142,7 +142,11 @@ impl Store {
                 continue;
             };
             if let Some(base) = name.strip_suffix(&format!(".{SHARED_MARKER_EXT}")) {
-                names.push(base.to_owned());
+                // A stray file `.ok` has the empty base name, and the
+                // directory of that name is the bucket itself.
+                if is_shared_name(base) {
+                    names.push(base.to_owned());
+                }
             } else if is_shared_name(&name) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 names.push(name);
             }

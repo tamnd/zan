@@ -1,0 +1,813 @@
+//! Build trees that projects share with hard links.
+//!
+//! With the link mode `hardlink`, a full `get` does not unpack the `.ltar`
+//! files into the project. It unpacks them one time into a tree in the
+//! store, `mathlib-trees-v1/<id>`, and hard links the build files of each
+//! module from there into the project. A second project with the same
+//! Mathlib then needs no unpack.
+//!
+//! The id is a BLAKE3 hash of the toolchain, the Mathlib directory and the
+//! package, name and hash of each module. The tree has the layout of the
+//! project, for example
+//! `<id>/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib/Init.olean`.
+//! The store keeps the tree as a [`zan_store::SharedDir`]: zan builds it in
+//! `tmp/`, checks each module against its trace, makes the files read-only
+//! (0444), renames it into place and writes the marker last.
+//!
+//! Lake writes most build files to a new name and renames it. That leaves
+//! the tree alone. Lake writes the `.trace` files in place, so each
+//! project gets its own copy of them (0644). Root may write into a
+//! read-only file, so for root the `.hash` files are copies too. `lake
+//! build --rehash` writes `.hash` files in place, so the `lake` proxy calls
+//! [`unshare_hashes`] first. Lake also writes a `.hash` file in place
+//! when it cannot read it, so the tree drops the few short `.hash` files
+//! of the Mathlib cache (see [`drop_short_hashes`]).
+//!
+//! The project keeps the id of its tree in [`RECORD`]. gc keeps the trees
+//! that a project names.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use zan_imports::Name;
+use zan_store::{SharedDir, Store};
+
+use crate::error::Error;
+use crate::hash::{Hashes, module_path};
+use crate::parallel;
+use crate::project::{LIB_DIR, Project};
+use crate::unchecked::{self, EXTENSIONS};
+use crate::unpack::trace_dep_hash;
+use crate::verify::{self, IR_DIR};
+use crate::{Event, Options};
+
+/// The file in a project that names the tree that it links, relative to
+/// the project.
+pub const RECORD: &str = ".lake/zan/mathlib-tree-v1";
+
+/// The version of the layout of a tree, in its marker.
+const FORMAT: u64 = 1;
+
+/// The threads that make the links.
+const LINK_THREADS: usize = 8;
+
+/// The file in the bucket that the link probe links.
+const PROBE: &str = "link-probe";
+
+/// The settings of the shared build trees. Put them in
+/// [`crate::Context::shared`] to link the build files from the store.
+#[derive(Debug)]
+pub struct Shared<'a> {
+    /// The store. The trees are in its `mathlib-trees-v1` bucket.
+    pub store: &'a Store,
+    /// The name of the toolchain. Its `leantar` writes the files, so it is
+    /// part of the id of the tree.
+    pub toolchain: String,
+    /// Copy the `.hash` files into the project instead of linking them.
+    /// Set this for root, which may write into a read-only file.
+    pub private_hashes: bool,
+}
+
+/// What [`Shared`] gives for one project.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    /// The tree in the store.
+    pub(crate) dir: SharedDir,
+    /// Each module with its package directory, relative to the project.
+    modules: Vec<(Name, PathBuf)>,
+    /// The text of the marker.
+    marker: String,
+}
+
+/// What [`link`] did.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Linked {
+    /// The modules that zan linked.
+    pub(crate) linked: usize,
+    /// The modules whose files were in place already.
+    pub(crate) up_to_date: usize,
+}
+
+/// The tree for `project`, or why zan does not use one. The reason is a
+/// note for `-v`.
+pub(crate) fn plan(
+    project: &Project,
+    options: &Options,
+    shared: &Shared<'_>,
+    hashes: &Hashes,
+) -> Result<Plan, String> {
+    if !options.unpack {
+        return Err("zan only downloads the files, so it uses no build tree".to_owned());
+    }
+    if !options.items.is_empty() || options.needed {
+        return Err(
+            "zan links a build tree only for the full cache, so it unpacks these modules into the project"
+                .to_owned(),
+        );
+    }
+    if options.force_download || options.force_unpack {
+        return Err("`get!` unpacks each file again into the project".to_owned());
+    }
+    if project.is_mathlib() {
+        return Err(
+            "the project is Mathlib, and its own build files change often, so zan unpacks into the project"
+                .to_owned(),
+        );
+    }
+    if !hashes.missing_sources.is_empty() || !hashes.uncovered.is_empty() {
+        return Err("some modules have no cache file, so zan unpacks into the project".to_owned());
+    }
+    let mut modules = Vec::with_capacity(hashes.modules.len());
+    let mut lines = Vec::with_capacity(hashes.modules.len());
+    let mut packages = BTreeSet::new();
+    for module in &hashes.modules {
+        let Some(package) = project.source_dir(&module.name) else {
+            return Err(format!(
+                "no package has the module `{}`, so zan unpacks into the project",
+                module.name
+            ));
+        };
+        lines.push((package.to_path_buf(), module.name.to_string(), module.hash));
+        packages.insert(package.to_path_buf());
+        modules.push((module.name.clone(), package.to_path_buf()));
+    }
+    let id = tree_id(&shared.toolchain, project.mathlib_dir(), &lines);
+    let marker = serde_json::json!({
+        "format": FORMAT,
+        "toolchain": shared.toolchain,
+        "mathlib": project.mathlib_dir().to_string_lossy(),
+        "modules": modules.len(),
+        "packages": packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let dir = shared.store.shared_dir(zan_store::MATHLIB_TREES, &id);
+    probe(shared.store, project)?;
+    Ok(Plan {
+        dir,
+        modules,
+        marker,
+    })
+}
+
+/// The id of a tree: a BLAKE3 hash, in hex, of the toolchain, the Mathlib
+/// directory and the package, the name and the hash of each module.
+pub fn tree_id(toolchain: &str, mathlib_dir: &Path, modules: &[(PathBuf, String, u64)]) -> String {
+    let mut lines: Vec<String> = modules
+        .iter()
+        .map(|(package, name, hash)| format!("{}\t{name}\t{hash:016x}\n", package.display()))
+        .collect();
+    lines.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(format!("zan mathlib tree v{FORMAT}\n").as_bytes());
+    hasher.update(format!("{toolchain}\n{}\n", mathlib_dir.display()).as_bytes());
+    for line in &lines {
+        hasher.update(line.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Make a hard link from the bucket of the trees into the Mathlib package
+/// of the project. A failure is the reason not to use a tree.
+fn probe(store: &Store, project: &Project) -> Result<(), String> {
+    let bucket = store.root().join(zan_store::MATHLIB_TREES);
+    let source = bucket.join(PROBE);
+    let target_dir = project.root().join(project.mathlib_dir()).join(".lake");
+    let target = target_dir.join(format!("zan-link-probe-{}", std::process::id()));
+    let why = if let Err(e) = fs::create_dir_all(&bucket).and_then(|()| {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&source)
+    }) {
+        format!("zan cannot write {}: {e}", source.display())
+    } else if let Err(e) = fs::create_dir_all(&target_dir) {
+        format!("zan cannot write {}: {e}", target_dir.display())
+    } else {
+        let _ = fs::remove_file(&target);
+        let linked = fs::hard_link(&source, &target);
+        let _ = fs::remove_file(&target);
+        match linked {
+            Ok(()) => return Ok(()),
+            Err(e) => match e.kind() {
+                io::ErrorKind::CrossesDevices => {
+                    "the store and the project are on different file systems".to_owned()
+                }
+                io::ErrorKind::Unsupported => {
+                    "the file system of the project has no hard links".to_owned()
+                }
+                _ => format!(
+                    "a hard link from {} to {} failed: {e}",
+                    source.display(),
+                    target.display()
+                ),
+            },
+        }
+    };
+    Err(format!("{why}, so zan unpacks into the project"))
+}
+
+impl Plan {
+    /// The tree is complete and has the layout of this version of zan.
+    pub(crate) fn complete(&self) -> bool {
+        let Some(marker) = self.dir.marker() else {
+            return false;
+        };
+        serde_json::from_slice::<serde_json::Value>(&marker)
+            .ok()
+            .and_then(|json| json.get("format")?.as_u64())
+            == Some(FORMAT)
+    }
+
+    /// The text of the marker, for [`zan_store::SharedBuild::publish`].
+    pub(crate) fn marker(&self) -> &[u8] {
+        self.marker.as_bytes()
+    }
+
+    /// The first module whose trace is not in the staging tree at `root`.
+    pub(crate) fn first_missing(&self, root: &Path) -> Option<&Name> {
+        self.modules
+            .iter()
+            .find(|(name, package)| {
+                !root
+                    .join(package)
+                    .join(LIB_DIR)
+                    .join(module_path(name, "trace"))
+                    .is_file()
+            })
+            .map(|(name, _)| name)
+    }
+}
+
+/// Take the lock of the tree: shared to link, exclusive to build.
+/// `report` gets [`Event::WaitingForTree`] when another process holds it.
+pub(crate) fn lock(
+    plan: &Plan,
+    exclusive: bool,
+    report: &(dyn Fn(Event) + Sync),
+) -> Result<zan_fs::LockFile, Error> {
+    let wait = |pid| report(Event::WaitingForTree { pid });
+    let locked = if exclusive {
+        plan.dir.lock_exclusive(wait)
+    } else {
+        plan.dir.lock_shared(wait)
+    };
+    locked.map_err(Error::Store)
+}
+
+/// The files and the directories of a tree, relative to it.
+#[derive(Debug, Default)]
+struct Listing {
+    files: HashSet<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+/// List the tree at `root`. Symbolic links are not followed.
+fn list(root: &Path) -> io::Result<Listing> {
+    let mut listing = Listing::default();
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        for entry in fs::read_dir(root.join(&rel))? {
+            let entry = entry?;
+            let path = rel.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                listing.dirs.push(path.clone());
+                stack.push(path);
+            } else if kind.is_file() {
+                listing.files.insert(path);
+            }
+        }
+    }
+    listing.dirs.sort();
+    Ok(listing)
+}
+
+/// Remove each `.hash` file in the new tree at `root` that has fewer than
+/// 16 bytes, and give their number.
+///
+/// Lake v4.25.0 and later reads only 16 hex digits. A few `.hash` files in
+/// the Mathlib cache lost a leading zero, for example `862738888366786`
+/// for `0862738888366786`. On the first replay Lake hashes such a file
+/// again and writes the `.hash` file in place, and it cannot write into a
+/// read-only file of the tree. With no `.hash` file, Lake writes a new one
+/// in the project. An older Lake reads a decimal number, and for a short
+/// one it only hashes the file again.
+pub(crate) fn drop_short_hashes(root: &Path) -> Result<usize, Error> {
+    let listing = list(root).map_err(|e| Error::io("read directory", root, e))?;
+    let mut dropped = 0;
+    for file in &listing.files {
+        if file.extension().is_none_or(|ext| ext != "hash") {
+            continue;
+        }
+        let path = root.join(file);
+        let meta = fs::metadata(&path).map_err(|e| Error::io("read", &path, e))?;
+        if meta.len() < 16 {
+            fs::remove_file(&path).map_err(|e| Error::io("remove", &path, e))?;
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
+}
+
+/// Link the build files of the tree of `plan` into the project.
+///
+/// zan first writes [`RECORD`]. A module whose trace has the hash of the
+/// tree's trace and whose `.olean` is the file of the tree stays as it is.
+/// For each other module, also one that a plain unpack wrote, zan removes
+/// the trace and the build files, links the build files and copies the
+/// trace last. If zan stops in between, the module has no trace, and the
+/// next `get` links it again.
+pub(crate) fn link(
+    project: &Project,
+    plan: &Plan,
+    private_hashes: bool,
+    threads: usize,
+) -> Result<Linked, Error> {
+    let tree = plan.dir.path();
+    let listing = list(tree).map_err(|e| Error::io("read", tree, e))?;
+    let root = project.root();
+    write_record(root, plan.dir.name())?;
+    for dir in &listing.dirs {
+        let path = root.join(dir);
+        fs::create_dir_all(&path).map_err(|e| Error::io("create", &path, e))?;
+    }
+    let cx = LinkCx {
+        root,
+        tree,
+        files: &listing.files,
+        private_hashes,
+        hard_link: zan_fs::hard_link,
+    };
+    let jobs = LINK_THREADS.min(threads.max(1));
+    let results = parallel::map(&plan.modules, jobs, |(name, package)| {
+        cx.module(name, package)
+    });
+    let mut linked = Linked::default();
+    for result in results {
+        if result? {
+            linked.linked += 1;
+        } else {
+            linked.up_to_date += 1;
+        }
+    }
+    plan.dir.touch();
+    Ok(linked)
+}
+
+/// What the threads of [`link`] share.
+struct LinkCx<'a> {
+    root: &'a Path,
+    tree: &'a Path,
+    files: &'a HashSet<PathBuf>,
+    private_hashes: bool,
+    /// Makes a hard link. A test gives one that fails.
+    hard_link: fn(&Path, &Path) -> io::Result<()>,
+}
+
+impl LinkCx<'_> {
+    /// Link one module. The result is `false` if its files were in place.
+    fn module(&self, name: &Name, package: &Path) -> Result<bool, Error> {
+        let lib = package.join(LIB_DIR);
+        let trace = lib.join(module_path(name, "trace"));
+        if !self.files.contains(&trace) {
+            let path = self.tree.join(&trace);
+            return Err(Error::io(
+                "read",
+                &path,
+                io::Error::new(io::ErrorKind::NotFound, "the tree has no trace"),
+            ));
+        }
+        let files = self.module_files(name, package);
+        if self.in_place(&trace, &files) {
+            return Ok(false);
+        }
+        unchecked::remove_module(&self.root.join(package), &name.to_string())?;
+        for (file, is_hash) in &files {
+            let (from, to) = (self.tree.join(file), self.root.join(file));
+            if *is_hash && self.private_hashes {
+                copy_private(&from, &to, false)?;
+            } else {
+                link_file(&from, &to, self.hard_link)?;
+            }
+        }
+        copy_private(&self.tree.join(&trace), &self.root.join(&trace), false)?;
+        Ok(true)
+    }
+
+    /// The build files of the module in the tree, except the trace, each
+    /// with `true` for a `.hash` file.
+    fn module_files(&self, name: &Name, package: &Path) -> Vec<(PathBuf, bool)> {
+        let mut files = Vec::new();
+        for ext in EXTENSIONS {
+            for build in [LIB_DIR, IR_DIR] {
+                let file = package.join(build).join(module_path(name, ext));
+                let mut hash = file.clone().into_os_string();
+                hash.push(".hash");
+                for (path, is_hash) in [(file, false), (PathBuf::from(hash), true)] {
+                    if self.files.contains(&path) {
+                        files.push((path, is_hash));
+                    }
+                }
+            }
+        }
+        files
+    }
+
+    /// The files of the module in the project are those of the tree: the
+    /// trace has the hash of the tree's trace, and each file of the tree
+    /// is in the project. A build file must be the file of the tree, or a
+    /// copy with its size and its time. A `.hash` file only has to be
+    /// there, because it can be a copy that Lake wrote again. zan only
+    /// reads the metadata of the files.
+    fn in_place(&self, trace: &Path, files: &[(PathBuf, bool)]) -> bool {
+        let (Some(have), Some(want)) = (
+            trace_dep_hash(&self.root.join(trace)),
+            trace_dep_hash(&self.tree.join(trace)),
+        ) else {
+            return false;
+        };
+        if have != want {
+            return false;
+        }
+        files.iter().all(|(file, is_hash)| {
+            let Ok(mine) = fs::symlink_metadata(self.root.join(file)) else {
+                return false;
+            };
+            if !mine.is_file() {
+                return false;
+            }
+            if *is_hash {
+                return true;
+            }
+            fs::metadata(self.tree.join(file)).is_ok_and(|theirs| {
+                same_file(&mine, &theirs)
+                    || (mine.len() == theirs.len()
+                        && mine.modified().ok().is_some()
+                        && mine.modified().ok() == theirs.modified().ok())
+            })
+        })
+    }
+}
+
+#[cfg(unix)]
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    false
+}
+
+/// A plain file with one name.
+#[cfg(unix)]
+fn private(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_file() && meta.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn private(meta: &fs::Metadata) -> bool {
+    meta.is_file()
+}
+
+/// Hard link `from` to `to` with `hard_link`. A file with too many
+/// links, or a file system that refuses this link, gets a copy of the file
+/// that Lake can write (0644), with the time of `from`, so that the next
+/// `get` sees that it is in place.
+fn link_file(
+    from: &Path,
+    to: &Path,
+    hard_link: fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), Error> {
+    let linked = match hard_link(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(to);
+            hard_link(from, to)
+        }
+        result => result,
+    };
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TooManyLinks
+                    | io::ErrorKind::CrossesDevices
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+            ) =>
+        {
+            copy_private(from, to, true)
+        }
+        Err(e) => Err(Error::io("hard link", to, e)),
+    }
+}
+
+/// Copy `from` to `to` as a file of the project, with mode 0644: first to
+/// a new name, then with a rename, so that `to` is never half written.
+/// With `keep_time`, the copy gets the modification time of `from`.
+fn copy_private(from: &Path, to: &Path, keep_time: bool) -> Result<(), Error> {
+    let mut temp = to.as_os_str().to_owned();
+    temp.push(format!(".zan-{}", std::process::id()));
+    let temp = PathBuf::from(temp);
+    let _ = fs::remove_file(&temp);
+    let copied = fs::copy(from, &temp)
+        .and_then(|_| set_writable(&temp))
+        .and_then(|()| {
+            if keep_time {
+                let time = fs::metadata(from)?.modified()?;
+                fs::File::options()
+                    .write(true)
+                    .open(&temp)?
+                    .set_modified(time)?;
+            }
+            Ok(())
+        })
+        .and_then(|()| fs::rename(&temp, to));
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::io("copy", to, e));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_writable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+}
+
+#[cfg(not(unix))]
+fn set_writable(path: &Path) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    #[allow(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows has no mode bits"
+    )]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+}
+
+/// Write [`RECORD`] with the id of the tree.
+fn write_record(root: &Path, id: &str) -> Result<(), Error> {
+    let path = root.join(RECORD);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
+    }
+    zan_fs::write_atomic(&path, format!("{id}\n").as_bytes()).map_err(|e| Error::fs(&e))
+}
+
+/// Remove [`RECORD`] from the project at `root`, after a `get` that
+/// unpacked into the project. gc then does not keep the tree for it.
+pub(crate) fn forget(root: &Path) -> Result<(), Error> {
+    let path = root.join(RECORD);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io("remove", &path, e)),
+    }
+}
+
+/// The id of the tree that the project at `root` linked last, from
+/// [`RECORD`]. `None` if it linked none, or if the file is not valid.
+pub fn record(root: &Path) -> Option<String> {
+    let text = fs::read_to_string(root.join(RECORD)).ok()?;
+    let id = text.lines().next()?.trim();
+    is_id(id).then(|| id.to_owned())
+}
+
+/// The name is the id of a tree: 64 hex digits in lower case.
+pub fn is_id(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Replace each `.hash` file of the project at `root` that has more than
+/// one name by a copy of its own, so that a tool that writes it in place,
+/// as `lake build --rehash` does, cannot change the tree. zan looks also
+/// when [`RECORD`] is gone, because a plain `get` removes it and can keep
+/// some links. The result is the number of files.
+///
+/// # Errors
+///
+/// An error of the file system, for example a directory that zan cannot
+/// read.
+pub fn unshare_hashes(root: &Path) -> io::Result<usize> {
+    let mut packages = vec![root.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(root.join(crate::project::PACKAGES_DIR)) {
+        packages.extend(entries.flatten().map(|entry| entry.path()));
+    }
+    let mut count = 0;
+    for package in packages {
+        for build in [LIB_DIR, IR_DIR] {
+            let dir = package.join(build);
+            let listing = match list(&dir) {
+                Ok(listing) => listing,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            for file in listing.files {
+                if file.extension().is_none_or(|ext| ext != "hash") {
+                    continue;
+                }
+                let path = dir.join(&file);
+                if fs::symlink_metadata(&path).is_ok_and(|meta| !private(&meta)) {
+                    copy_private(&path, &path, false)
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    count += 1;
+                }
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// What [`verify_tree`] found in one package of a tree.
+#[derive(Debug, Clone)]
+pub struct PackageReport {
+    /// The package directory, relative to the tree.
+    pub package: PathBuf,
+    /// The check of its modules.
+    pub report: verify::Report,
+}
+
+/// Hash the build files of each package of the tree at `path` and compare
+/// them with the traces. The packages come from the marker text `marker`.
+///
+/// # Errors
+///
+/// A marker that zan cannot read, or an error of [`verify::check_tree`].
+pub fn verify_tree(path: &Path, marker: &[u8], jobs: usize) -> io::Result<Vec<PackageReport>> {
+    let json: serde_json::Value = serde_json::from_slice(marker)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let packages = json
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the marker has no packages"))?;
+    let mut reports = Vec::new();
+    for package in packages {
+        let Some(package) = package.as_str() else {
+            continue;
+        };
+        let package = PathBuf::from(package);
+        let report = verify::check_tree(&path.join(&package), jobs)?;
+        reports.push(PackageReport { package, report });
+    }
+    Ok(reports)
+}
+
+/// A short text of the reports, for a message: the first bad files.
+pub fn describe(reports: &[PackageReport]) -> String {
+    let mut text = String::new();
+    for report in reports {
+        for bad in report.report.bad.iter().take(3) {
+            let _ = write!(
+                text,
+                "{}{}",
+                if text.is_empty() { "" } else { ", " },
+                slashes(&report.package.join(&bad.path))
+            );
+        }
+    }
+    text
+}
+
+/// The path with `/` between its parts on each platform, so that a message
+/// reads the same on Windows.
+fn slashes(path: &Path) -> String {
+    let parts: Vec<_> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    parts.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_id_depends_on_each_input() {
+        let modules = vec![
+            (
+                PathBuf::from(".lake/packages/mathlib"),
+                "Mathlib.A".to_owned(),
+                1,
+            ),
+            (
+                PathBuf::from(".lake/packages/batteries"),
+                "Batteries.B".to_owned(),
+                2,
+            ),
+        ];
+        let dir = Path::new(".lake/packages/mathlib");
+        let id = tree_id("v4.9.0", dir, &modules);
+        assert!(is_id(&id));
+        let mut reversed = modules.clone();
+        reversed.reverse();
+        assert_eq!(tree_id("v4.9.0", dir, &reversed), id);
+        assert_ne!(tree_id("v4.10.0", dir, &modules), id);
+        assert_ne!(tree_id("v4.9.0", Path::new("mathlib"), &modules), id);
+        let mut changed = modules.clone();
+        changed[0].2 = 3;
+        assert_ne!(tree_id("v4.9.0", dir, &changed), id);
+    }
+
+    #[test]
+    fn ids_are_hex() {
+        assert!(is_id(&"a".repeat(64)));
+        assert!(!is_id(&"A".repeat(64)));
+        assert!(!is_id("abc"));
+    }
+
+    #[test]
+    fn short_hash_files_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join(LIB_DIR).join("Mathlib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("A.olean.hash"), "862738888366786").unwrap();
+        fs::write(lib.join("B.olean.hash"), "0862738888366786").unwrap();
+        fs::write(lib.join("C.olean"), "short").unwrap();
+        assert_eq!(drop_short_hashes(dir.path()).unwrap(), 1);
+        assert!(!lib.join("A.olean.hash").exists());
+        assert!(lib.join("B.olean.hash").exists());
+        assert!(lib.join("C.olean").exists());
+    }
+
+    #[test]
+    fn a_message_path_has_slashes() {
+        let path = Path::new(".lake").join("build").join("Mathlib/Init.olean");
+        assert_eq!(slashes(&path), ".lake/build/Mathlib/Init.olean");
+    }
+
+    #[test]
+    fn a_record_names_a_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(record(dir.path()), None);
+        let id = "b".repeat(64);
+        write_record(dir.path(), &id).unwrap();
+        assert_eq!(record(dir.path()), Some(id));
+        fs::write(dir.path().join(RECORD), "../../etc\n").unwrap();
+        assert_eq!(record(dir.path()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_copy_breaks_the_link() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree.hash");
+        fs::write(&tree, "0123456789abcdef").unwrap();
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o444)).unwrap();
+        let mine = dir.path().join("mine.hash");
+        link_file(&tree, &mine, zan_fs::hard_link).unwrap();
+        assert_eq!(fs::metadata(&tree).unwrap().nlink(), 2);
+        copy_private(&mine, &mine, false).unwrap();
+        assert_eq!(fs::metadata(&tree).unwrap().nlink(), 1);
+        let meta = fs::metadata(&mine).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read_to_string(&mine).unwrap(), "0123456789abcdef");
+    }
+
+    #[cfg(unix)]
+    fn refuse(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::CrossesDevices.into())
+    }
+
+    // A link that fails gives a copy that Lake can write. The copy has
+    // the time of the tree file, so the next `get` finds it in place.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_instead_of_a_link_stays_in_place() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, root) = (dir.path().join("tree"), dir.path().join("project"));
+        let package = Path::new(".lake/packages/mathlib");
+        let name = Name::parse("Mathlib.A");
+        let lib = package.join(LIB_DIR);
+        let trace = lib.join(module_path(&name, "trace"));
+        let olean = lib.join(module_path(&name, "olean"));
+        fs::create_dir_all(tree.join(&lib).join("Mathlib")).unwrap();
+        fs::create_dir_all(root.join(&lib).join("Mathlib")).unwrap();
+        fs::write(tree.join(&trace), r#"{"depHash": "0000000000000001"}"#).unwrap();
+        fs::write(tree.join(&olean), "olean").unwrap();
+        fs::set_permissions(tree.join(&olean), fs::Permissions::from_mode(0o444)).unwrap();
+        let files: HashSet<PathBuf> = [trace, olean.clone()].into_iter().collect();
+        let cx = LinkCx {
+            root: &root,
+            tree: &tree,
+            files: &files,
+            private_hashes: false,
+            hard_link: refuse,
+        };
+        assert!(cx.module(&name, package).unwrap());
+        let meta = fs::metadata(root.join(&olean)).unwrap();
+        assert_eq!((meta.nlink(), meta.mode() & 0o777), (1, 0o644));
+        assert_eq!(fs::read(root.join(&olean)).unwrap(), b"olean");
+        assert!(!cx.module(&name, package).unwrap());
+    }
+}

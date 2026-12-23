@@ -194,6 +194,44 @@ fn gc_keeps_used_young_and_busy_directories() {
     drop(held);
 }
 
+// A stray file `.ok` has the empty base name. The directory of that name
+// is the bucket, so gc must skip it, even when the file is old.
+#[test]
+fn an_old_stray_marker_keeps_the_bucket() {
+    let (_tmp, store) = store();
+    build(&store, "used", "data");
+    let bucket = store.root().join(BUCKET);
+    let past = SystemTime::now() - Duration::from_hours(30 * 24);
+    for name in [".ok", "x.ok.ok"] {
+        fs::write(bucket.join(name), "").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(bucket.join(name))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+    let lock = store.lock(|_| {}).unwrap();
+    let swept = store
+        .sweep_shared(
+            &lock,
+            BUCKET,
+            &|name| name == "used",
+            Duration::ZERO,
+            SystemTime::now(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(swept, SharedSweep::default());
+    assert!(store.shared_dir(BUCKET, "used").is_complete());
+    assert_eq!(
+        fs::read_to_string(bucket.join("used/sub/file")).unwrap(),
+        "data"
+    );
+    assert!(bucket.join(".ok").is_file());
+    assert!(bucket.join("x.ok.ok").is_file());
+}
+
 #[test]
 fn a_linked_file_frees_nothing() {
     let (tmp, store) = store();

@@ -61,6 +61,7 @@ const AVAILABLE: &[&str] = &[
     "cache get",
     "cache clean",
     "cache prune",
+    "cache verify",
     "cache dir",
     "cache size",
     "gc",
@@ -160,6 +161,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Cache(CacheCommand::Prune { ci, dry_run }) => {
             out.finish(maintain::prune(ci, dry_run, &cli.global, &out))
         }
+        Command::Cache(CacheCommand::Verify) => out.finish(maintain::verify(&cli.global, &out)),
         Command::Gc(args) => out.finish(maintain::gc(&args, &cli.global, &out)),
         Command::Zan(SelfCommand::Update { version, dry_run }) => out.finish(selfcmd::update(
             version.as_deref(),
