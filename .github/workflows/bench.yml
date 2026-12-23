@@ -183,7 +183,14 @@ jobs:
           xargs -a "$RUNNER_TEMP/list" cp -t "$RUNNER_TEMP/set"
           find "$RUNNER_TEMP/set" -type f | sort > "$RUNNER_TEMP/list"
           echo "files: $(wc -l < "$RUNNER_TEMP/list"), bytes: $(du -sb "$RUNNER_TEMP/set" | cut -f1)"
-          echo "tree of the get: $(python3 -I .github/bench/tree.py --packages bench), reference: $REFERENCE"
+          bench=$GITHUB_WORKSPACE/.github/bench
+          echo "tree of the get: $(TREE_LIST=$RUNNER_TEMP/get.lines python3 -I "$bench/tree.py" --packages bench)"
+          mkdir -p ref
+          python3 -I "$bench/unpack.py" "$RUNNER_TEMP/bin/leantar-official" "$RUNNER_TEMP/list" "$RUNNER_TEMP/ref" 2
+          echo "tree of one leantar run: $(TREE_LIST=$RUNNER_TEMP/ref.lines python3 -I "$bench/tree.py" ref), reference: $REFERENCE"
+          diff ref.lines get.lines | head -n 40 || true
+          echo "lines that differ: $(diff ref.lines get.lines | grep -c '^[<>]' || true)"
+          rm -rf ref
           rm -rf "$HOME/.cache/mathlib"
           ls -la "$ZAN_CACHE_DIR" bench/.lake
           df -h /

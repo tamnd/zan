@@ -8,6 +8,9 @@ With --packages, the files are those of `.lake/build` in each package of
 PROJECT, each with the path `.lake/build/...`. This is the tree that one
 leantar run gives for the whole list of `.ltar` files, so the two hashes
 can be compared. A path that two packages have is an error.
+
+If TREE_LIST is set, the "mode path sha256" line of each file goes to the
+file that it names.
 """
 
 import hashlib
@@ -39,6 +42,7 @@ else:
     walk(sys.argv[1], "", files)
 
 total = hashlib.sha256()
+lines = open(os.environ["TREE_LIST"], "w") if os.environ.get("TREE_LIST") else None
 for path in sorted(files):
     full = files[path]
     mode = os.lstat(full).st_mode & 0o7777
@@ -46,5 +50,8 @@ for path in sorted(files):
     with open(full, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
-    total.update(f"{mode:o} {path} {h.hexdigest()}\n".encode())
+    line = f"{mode:o} {path} {h.hexdigest()}\n"
+    total.update(line.encode())
+    if lines:
+        lines.write(line)
 print(len(files), total.hexdigest()[:16])
