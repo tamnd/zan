@@ -9,7 +9,7 @@ use zan_resolver::select::{TAGS_TO_CHECK, sorted_tags};
 use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError};
 use zan_version::lake::ToolchainVer;
 
-use crate::update::{git_error, source_error};
+use crate::update::{git_error, reservoir_error};
 
 /// The answers for one package. The commits come from a [`Peek`], so
 /// zan fetches no history and writes nothing to the Git store.
@@ -169,13 +169,13 @@ impl Source for PeekSource<'_, '_> {
     ) -> Result<Option<Package>, SourceError> {
         self.reservoir
             .package(scope, name)
-            .map_err(|e| source_error(&e.to_diagnostic()))
+            .map_err(|e| reservoir_error(&e))
     }
 
     fn reservoir_versions(&mut self, scope: &str, name: &str) -> Result<Vec<Version>, SourceError> {
         self.reservoir
             .versions(scope, name)
-            .map_err(|e| source_error(&e.to_diagnostic()))
+            .map_err(|e| reservoir_error(&e))
     }
 }
 

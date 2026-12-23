@@ -322,7 +322,13 @@ impl<'a> Getter<'a> {
         if jobs.is_empty() {
             return Ok(summary);
         }
-        if let Some(endpoint) = service.artifact_urls_endpoint(scope) {
+        // The endpoint gives signed URLs of the upstream storage. A mirror
+        // has the files themselves, at the URL of each artifact.
+        let mirrors = &self.client.config().mirrors;
+        if let Some(endpoint) = service
+            .artifact_urls_endpoint(scope)
+            .filter(|endpoint| mirrors.find(endpoint).is_none())
+        {
             let hashes: Vec<Hash> = jobs
                 .iter()
                 .filter(|job| job.sibling.is_none())

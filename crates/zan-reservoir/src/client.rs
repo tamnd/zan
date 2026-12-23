@@ -122,11 +122,21 @@ impl<'a> Reservoir<'a> {
         Ok(found.unwrap_or_default())
     }
 
+    /// The URL that the server for `url` has: on a mirror, or `url`. The
+    /// saved answers and the messages use it. It has no password.
+    fn shown(&self, url: &str) -> String {
+        self.http.config().mirrors.find(url).map_or_else(
+            || url.to_owned(),
+            |mirrored| zan_http::redact_url(&mirrored.url),
+        )
+    }
+
     /// Use the saved answer or ask the server.
     fn lookup<T>(&self, ask: &Ask<T>) -> Result<Option<T>, Error> {
-        let file = cache::path(&self.dir, &ask.url);
+        let shown = self.shown(&ask.url);
+        let file = cache::path(&self.dir, &shown);
         // A saved answer that no longer passes the checks counts as none.
-        let saved = cache::read(&file, &ask.url)?.and_then(|entry| {
+        let saved = cache::read(&file, &shown)?.and_then(|entry| {
             let data = response_data(decode(entry.body.as_bytes()).ok()?).ok()?;
             (ask.read)(&data).ok().map(|found| (entry, found))
         });
@@ -139,17 +149,21 @@ impl<'a> Reservoir<'a> {
             }
             None if offline => Err(Error::Offline {
                 package: ask.package.clone(),
-                url: ask.url.clone(),
+                url: shown,
             }),
-            saved => self.fetch(ask, &file, saved),
+            saved => self.fetch(ask, &shown, &file, saved),
         }
     }
 
     /// Ask the server. With a saved answer that has an `ETag`, the server
     /// can answer 304 to say that the saved answer is still good.
+    ///
+    /// The API answers 404 for an unknown package. A mirror also answers
+    /// 404 for a package that it did not copy, so that is an error.
     fn fetch<T>(
         &self,
         ask: &Ask<T>,
+        shown: &str,
         file: &Path,
         saved: Option<(Entry, T)>,
     ) -> Result<Option<T>, Error> {
@@ -167,11 +181,12 @@ impl<'a> Reservoir<'a> {
             Ok(body) => body,
             Err(e) => {
                 let not_modified = matches!(e.kind(), ErrorKind::NotModified);
-                let missing = matches!(e.kind(), ErrorKind::NotFound(404));
+                let missing =
+                    matches!(e.kind(), ErrorKind::NotFound(404)) && e.mirror_of().is_none();
                 return match saved {
                     Some((mut entry, found)) if not_modified => {
                         entry.time = cache::now();
-                        cache::write(file, &ask.url, &entry)?;
+                        cache::write(file, shown, &entry)?;
                         Ok(Some(found))
                     }
                     _ if missing && ask.missing_ok => Ok(None),
@@ -181,7 +196,7 @@ impl<'a> Reservoir<'a> {
         };
         let bytes = body.read_all().map_err(http)?;
         let bad = |message: String| Error::BadData {
-            url: ask.url.clone(),
+            url: shown.to_owned(),
             message,
         };
         let data = match response_data(decode(&bytes).map_err(bad)?) {
@@ -200,7 +215,7 @@ impl<'a> Reservoir<'a> {
             etag: cache::usable_etag(body.etag()),
             body: String::from_utf8(bytes).map_err(|_| bad(NOT_UTF8.to_owned()))?,
         };
-        cache::write(file, &ask.url, &entry)?;
+        cache::write(file, shown, &entry)?;
         Ok(Some(found))
     }
 }

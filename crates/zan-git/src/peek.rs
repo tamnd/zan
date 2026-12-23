@@ -85,7 +85,7 @@ impl Peek<'_> {
     /// [`Repo::ls_remote`]: crate::Repo::ls_remote
     pub fn ls_remote(&self) -> Result<RemoteRefs, Error> {
         if !self.git.can_ask(&self.from) {
-            return saved_or_offline(self.saved.as_ref(), &self.from);
+            return saved_or_offline(self.git, self.saved.as_ref(), &self.from);
         }
         let out = refs::branches_and_tags(self.git, &self.dir, &self.from)?;
         if let Some(saved) = &self.saved {
@@ -120,7 +120,7 @@ impl Peek<'_> {
         }
         if !self.git.can_ask(&self.from) {
             return Err(Error::Offline {
-                url: self.from.redacted(),
+                url: self.git.shown(&self.from),
                 missing: NotInStore::Commit(todo[0].to_string()),
             });
         }

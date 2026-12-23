@@ -415,3 +415,49 @@ fn the_api_url_comes_from_the_environment() {
     let api = api_url(|name| (name == "RESERVOIR_API_URL").then(|| other.clone()));
     assert_eq!(api, setup.server.url("/other/v1"));
 }
+
+#[test]
+fn a_mirror_answers_in_place_of_the_api() {
+    let setup = Setup::new(reservoir_like);
+    let api = "https://up.invalid/api/v1";
+    let with_mirror = |offline: bool| {
+        let mut config = client(offline).config().clone();
+        let url = setup.server.url("").replace("//", "//me:secret@");
+        config.mirrors.add("https://up.invalid", &url).unwrap();
+        Client::new(config).unwrap()
+    };
+    let http = with_mirror(false);
+    let reservoir = Reservoir::new(&http, api, &setup.store);
+    let package = reservoir.package("leanprover-community", "batteries");
+    assert_eq!(package.unwrap().unwrap().name, "batteries");
+    let paths: Vec<_> = setup
+        .server
+        .requests()
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(paths, [PACKAGE_PATH]);
+
+    // The saved answer is an answer of the mirror, with no password.
+    let files = setup.cache_files();
+    assert_eq!(files.len(), 1);
+    let saved = fs::read_to_string(&files[0]).unwrap();
+    assert!(saved.contains(&setup.server.url(PACKAGE_PATH)), "{saved}");
+    assert!(!saved.contains("secret"), "{saved}");
+    let offline = with_mirror(true);
+    let again = Reservoir::new(&offline, api, &setup.store);
+    assert!(again.package("leanprover-community", "batteries").is_ok());
+    let direct = client(true);
+    let e = Reservoir::new(&direct, api, &setup.store)
+        .package("leanprover-community", "batteries")
+        .unwrap_err();
+    assert!(matches!(e, Error::Offline { .. }), "{e:?}");
+
+    // A package that the mirror does not have is an error, because the API
+    // can have it.
+    let e = reservoir.package("someone", "nothing").unwrap_err();
+    assert!(matches!(e, Error::Http { .. }), "{e:?}");
+    let text = format!("{:?}", e.to_diagnostic());
+    assert!(text.contains("a mirror of https://up.invalid"), "{text}");
+    assert!(!text.contains("secret"), "{text}");
+}

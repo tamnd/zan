@@ -123,7 +123,7 @@ pub(crate) use plain::{
     show_changes,
 };
 use source::RealSource;
-pub(crate) use source::{LazyGit, Prober, git_error, remote, source_diagnostic, source_error};
+pub(crate) use source::{LazyGit, Prober, git_error, remote, reservoir_error, source_diagnostic};
 pub(crate) use steps::{Keep, Removal, Runner, tidy};
 
 /// The newest release of Lean whose `lake update` zan knows, as
@@ -447,7 +447,7 @@ fn update(args: &UpdateArgs, global: &GlobalArgs, out: &Output) -> Result<Ended,
     }
     let cx = Context::new(global)?;
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
-    let prefetch = prefetch::Prefetch::new(&store);
+    let prefetch = prefetch::Prefetch::new(&store, crate::mirror::mirrors(global)?);
     std::thread::scope(|scope| {
         let start = |url: &str, commit: &str| prefetch.start(scope, url, commit);
         let result = open_session(
@@ -554,7 +554,7 @@ pub(crate) fn new_project(
     let mut cx = Context::new(global)?;
     cx.cwd = dir.to_path_buf();
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
-    let prefetch = prefetch::Prefetch::new(&store);
+    let prefetch = prefetch::Prefetch::new(&store, crate::mirror::mirrors(global)?);
     // With `LAKE_PKG_URL_MAP`, the resolver fetches from other URLs than
     // the manifest names, so a prefetch would be wasted.
     let use_prefetch = !global.offline && url_map()?.is_empty();
@@ -758,7 +758,7 @@ fn open_session<T>(
         url_map: &url_map,
         store: &store,
         reservoir: &reservoir,
-        git: LazyGit::new(&store, global.offline),
+        git: LazyGit::for_command(&store, global)?,
         known_refs: BTreeMap::new(),
         installing,
         prefetch,
@@ -1781,12 +1781,12 @@ pub(crate) fn url_map() -> Result<BTreeMap<Name, String>, Error> {
 /// disk stays as it is, and zan writes no manifest. Gives the number of
 /// clones that zan made.
 ///
-/// With `offline`, zan makes the clones from the store. If the store does
+/// With `--offline`, zan makes the clones from the store. If the store does
 /// not have a commit, the error names the package, the commit and its URL.
 pub(crate) fn clone_missing(
     ws: &Path,
     store: &Store,
-    offline: bool,
+    global: &GlobalArgs,
     out: &Output,
 ) -> Result<usize, Diagnostic> {
     let _lock = lock_workspace(ws, out)?;
@@ -1834,7 +1834,7 @@ pub(crate) fn clone_missing(
             })
         })
         .collect();
-    let git = LazyGit::new(store, offline);
+    let git = LazyGit::for_command(store, global)?;
     let mut runner = Runner::new(ws, &packages_dir, &git, &user_urls, &known);
     let result = runner.run_all(&steps);
     for warning in &runner.warnings {

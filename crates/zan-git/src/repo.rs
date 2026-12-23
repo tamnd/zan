@@ -95,9 +95,10 @@ impl GitStore {
         self.link
     }
 
-    /// The file with the last refs of `url`, if zan saves them.
+    /// The file with the last refs of `url`, if zan saves them. The refs
+    /// of a mirror have their own file.
     pub(crate) fn saved_refs(&self, url: &RemoteUrl) -> Option<SavedRefs> {
-        SavedRefs::new(&self.refs, url)
+        SavedRefs::new(&self.refs, &self.git.asked(url))
     }
 
     /// The `tmp/` directory of the store.
@@ -359,7 +360,7 @@ impl Repo<'_> {
     ) -> Result<RemoteRefs, Error> {
         let saved = self.store.saved_refs(&self.url);
         if !self.store.git.can_ask(from) {
-            return saved_or_offline(saved.as_ref(), from);
+            return saved_or_offline(&self.store.git, saved.as_ref(), from);
         }
         {
             let _lock = self.lock()?;
@@ -576,7 +577,7 @@ impl Repo<'_> {
             }
             if !git.can_ask(from) {
                 return Err(Error::Offline {
-                    url: from.redacted(),
+                    url: git.shown(from),
                     missing: NotInStore::Files(rev.to_string()),
                 });
             }
@@ -614,7 +615,7 @@ impl Repo<'_> {
             fetched?;
         }
         Err(Error::NotFetched {
-            url: from.redacted(),
+            url: git.shown(from),
             rev: rev.to_string(),
         })
     }
@@ -764,7 +765,7 @@ impl Repo<'_> {
                 return Ok(false);
             }
             return Err(Error::Offline {
-                url: from.redacted(),
+                url: self.store.git.shown(from),
                 missing: NotInStore::Commit(rev.to_string()),
             });
         }
@@ -793,7 +794,7 @@ impl Repo<'_> {
         }
         if !self.has(rev) {
             return Err(Error::NotFetched {
-                url: from.redacted(),
+                url: self.store.git.shown(from),
                 rev: rev.to_string(),
             });
         }
@@ -1053,13 +1054,14 @@ impl RemoteRefs {
 
 /// The saved refs, or the error for offline mode.
 pub(crate) fn saved_or_offline(
+    git: &Git,
     saved: Option<&SavedRefs>,
     from: &RemoteUrl,
 ) -> Result<RemoteRefs, Error> {
     saved
         .and_then(SavedRefs::read)
         .ok_or_else(|| Error::Offline {
-            url: from.redacted(),
+            url: git.shown(from),
             missing: NotInStore::Refs,
         })
 }

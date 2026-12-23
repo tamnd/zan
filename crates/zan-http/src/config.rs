@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::error::{Error, ErrorKind};
+use crate::mirror::Mirrors;
 
 /// The settings of a [`Client`](crate::Client).
 ///
@@ -52,6 +53,9 @@ pub struct Config {
     /// set this. Without it, zan takes `http://` only for this computer
     /// (see [`is_loopback`](crate::is_loopback)), and never in a redirect.
     pub allow_http: bool,
+    /// The servers that zan asks in place of upstream servers. The zan
+    /// command sets it from `--mirror` and `ZAN_MIRROR`.
+    pub mirrors: Mirrors,
     /// The shortest time between two progress reports.
     pub progress_interval: Duration,
 }
@@ -74,6 +78,7 @@ impl Default for Config {
             native_tls: false,
             cert_file: None,
             allow_http: false,
+            mirrors: Mirrors::default(),
             progress_interval: Duration::from_millis(100),
         }
     }

@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use zan_http::{Client, Config, ErrorKind};
+use zan_http::{Client, Config, ErrorKind, Mirrors};
 
 use super::{Check, Doctor};
 
@@ -22,7 +22,7 @@ const READ: Duration = Duration::from_secs(4);
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Host {
     /// What zan gets from the host, for example `toolchains`.
-    what: &'static str,
+    what: String,
     /// The root URL of the host, for example `https://github.com/`.
     url: String,
 }
@@ -46,15 +46,17 @@ pub(super) fn reach(d: &mut Doctor<'_>) {
     let Ok(config) = crate::net::config(d.global) else {
         return;
     };
-    for check in probe_all(&quick(config), &hosts(d)) {
+    let hosts = hosts(d, &config.mirrors);
+    for check in probe_all(&quick(config), &hosts) {
         d.push(check);
     }
 }
 
 /// The hosts of the toolchains, the release list, the nightlies, Reservoir
 /// and the Mathlib cache. The variables of Lake and Mathlib change the last
-/// two.
-fn hosts(d: &Doctor<'_>) -> Vec<Host> {
+/// two. A mirror stands in for its upstream host, and each other mirror is
+/// in the list too. zan does not check a mirror for ssh or on the disk.
+fn hosts(d: &Doctor<'_>, mirrors: &Mirrors) -> Vec<Host> {
     let lookup = |name: &str| std::env::var(name).ok();
     let reservoir =
         zan_cache_lake::config::LakeEnv::from_lookup(lookup, d.home.as_deref()).reservoir_api;
@@ -62,18 +64,36 @@ fn hosts(d: &Doctor<'_>) -> Vec<Host> {
         |_| zan_cache_mathlib::location::DEFAULT_BASE_URL.to_owned(),
         |(settings, _)| settings.get_url.unwrap_or(settings.base_url),
     );
-    let mut hosts: Vec<Host> = Vec::new();
-    for (what, url) in [
+    let upstream = [
         ("toolchains", zan_catalogue::LEAN4_TEMPLATE),
         ("release list", zan_catalogue::upstream::INDEX_URL),
         ("nightlies", zan_catalogue::LEAN4_NIGHTLY_TEMPLATE),
         ("Reservoir", reservoir.as_str()),
         ("Mathlib cache", mathlib.as_str()),
-    ] {
-        let Some(url) = origin(url) else {
+    ];
+    list(&upstream, mirrors)
+}
+
+/// Each host one time, for the URLs that zan asks for `upstream`, and for
+/// the mirrors.
+fn list(upstream: &[(&str, &str)], mirrors: &Mirrors) -> Vec<Host> {
+    let asked = upstream
+        .iter()
+        .map(|(what, url)| match mirrors.find(url) {
+            Some(found) => (format!("mirror for {what}"), found.url),
+            None => ((*what).to_owned(), (*url).to_owned()),
+        })
+        .chain(
+            mirrors
+                .iter()
+                .map(|(upstream, url)| (format!("mirror of {upstream}"), url.to_owned())),
+        );
+    let mut hosts: Vec<Host> = Vec::new();
+    for (what, url) in asked {
+        let Some(url) = origin(&url) else {
             continue;
         };
-        if !hosts.iter().any(|h| h.url == url) {
+        if url.starts_with("http") && !hosts.iter().any(|h| h.url == url) {
             hosts.push(Host { what, url });
         }
     }
@@ -129,7 +149,8 @@ fn probe(config: &Config, host: &Host) -> Check {
             | ErrorKind::NotFound(_)
             | ErrorKind::Auth(_)
             | ErrorKind::RateLimited(_)
-            | ErrorKind::Redirect => None,
+            | ErrorKind::Redirect
+            | ErrorKind::RedirectToUpstream { .. } => None,
             _ => Some(e),
         },
     };
@@ -175,6 +196,36 @@ mod tests {
         assert_eq!(origin("cache.example.org"), None);
     }
 
+    #[test]
+    fn a_mirror_stands_in_for_its_host() {
+        let mut mirrors = Mirrors::default();
+        for (upstream, url) in [
+            ("https://up.example/a", "https://me:pw@m.example/x"),
+            ("https://git.example", "https://g.example/y"),
+            ("https://ssh.example", "ssh://git@g.example"),
+            ("https://disk.example", "file:///srv/git"),
+        ] {
+            mirrors.add(upstream, url).unwrap();
+        }
+        let upstream = [
+            ("A", "https://up.example/a/{tag}/f"),
+            ("B", "https://up.example/b"),
+        ];
+        let hosts: Vec<(String, String)> = list(&upstream, &mirrors)
+            .into_iter()
+            .map(|h| (h.what, h.url))
+            .collect();
+        let pair = |what: &str, url: &str| (what.to_owned(), url.to_owned());
+        assert_eq!(
+            hosts,
+            [
+                pair("mirror for A", "https://m.example/"),
+                pair("B", "https://up.example/"),
+                pair("mirror of https://git.example", "https://g.example/"),
+            ]
+        );
+    }
+
     fn local() -> Config {
         Config {
             allow_http: true,
@@ -197,7 +248,7 @@ mod tests {
                 .unwrap();
         });
         let host = Host {
-            what: "toolchains",
+            what: "toolchains".to_owned(),
             url,
         };
         let checks = probe_all(&local(), &[host]);
@@ -217,7 +268,7 @@ mod tests {
         let check = probe(
             &local(),
             &Host {
-                what: "toolchains",
+                what: "toolchains".to_owned(),
                 url,
             },
         );

@@ -142,15 +142,7 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
     };
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
     let start_bytes = start.as_ref().map(|(bytes, _)| bytes.as_slice());
-    sources(
-        ws,
-        &manifest,
-        start_bytes,
-        &store,
-        &mut done,
-        global.offline,
-        out,
-    )?;
+    sources(ws, &manifest, start_bytes, &store, &mut done, global, out)?;
     let artifacts = artifacts(ws, args, toolchain_dir.as_deref(), global, out)?;
     last_line(&manifest_file, &manifest, &written, &done, artifacts, out);
     if global.locked && !done.away.is_empty() {
@@ -250,7 +242,7 @@ fn sources(
     start: Option<&[u8]>,
     store: &Store,
     done: &mut Done,
-    offline: bool,
+    global: &GlobalArgs,
     out: &Output,
 ) -> Result<(), Diagnostic> {
     let (pins, user_urls) = pins(manifest)?;
@@ -263,8 +255,8 @@ fn sources(
             commit: pin.rev.clone(),
         })
         .collect();
-    let mut git = LazyGit::new(store, offline);
-    if offline {
+    let mut git = LazyGit::for_command(store, global)?;
+    if global.offline {
         let missing = not_here(ws, &pins, &user_urls, &mut git);
         if !missing.is_empty() {
             let names: Vec<&str> = missing.iter().map(|pin| pin.name.as_str()).collect();

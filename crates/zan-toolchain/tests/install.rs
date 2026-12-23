@@ -318,3 +318,54 @@ fn wrong_checksum_installs_nothing() {
     assert_eq!(server.requests().len(), 2);
     assert_nothing_installed(&s);
 }
+
+/// The archive comes from the mirror only, and the catalogue has its
+/// SHA-256.
+#[test]
+fn a_mirror_serves_the_archive_and_the_catalogue_checks_it() {
+    let good = archive("4.0.0");
+    let mut bad = good.clone();
+    let middle = bad.len() / 2;
+    bad[middle] ^= 1;
+    let path = "/m/leanprover/lean4/v4.0.0/lean-4.0.0-linux.tar.zst";
+    let server_with = |bytes: &[u8]| serve(vec![(path.to_owned(), bytes.to_vec())]);
+    let install = |server: &Server| {
+        let mut catalogue = catalogue(server, &[("4.0.0", &good)], None);
+        catalogue.origins[0].url_template =
+            "https://up.invalid/lean4/{tag}/lean-{version}-{platform}.tar.zst".into();
+        let mut config = client().config().clone();
+        config
+            .mirrors
+            .add(
+                "https://up.invalid/lean4",
+                &server.url("/m/leanprover/lean4"),
+            )
+            .unwrap();
+        let client = Client::new(config).unwrap();
+        let s = setup();
+        let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+        zan_toolchain::install(&s.store, &client, &target, &mut |_| {})
+    };
+
+    let server = server_with(&good);
+    assert!(matches!(install(&server), Ok(Outcome::Installed(_))));
+    assert_eq!(server.requests().len(), 1);
+
+    let e = install(&server_with(&bad)).unwrap_err();
+    // The unpack can fail before zan has the SHA-256 of the whole file.
+    let refused = [Code::ChecksumMismatch, Code::VerifyFailed];
+    assert!(refused.contains(&e.code()), "{e:?}");
+
+    let server = serve(Vec::new());
+    let e = install(&server).unwrap_err().to_diagnostic();
+    let text = format!("{e:?}");
+    assert!(
+        text.contains(&server.url("/m/leanprover/lean4/v4.0.0")),
+        "{text}"
+    );
+    assert!(
+        text.contains("a mirror of https://up.invalid/lean4"),
+        "{text}"
+    );
+    assert!(e.hints().iter().any(|h| h.contains("mirror")), "{text}");
+}

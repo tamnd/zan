@@ -407,6 +407,7 @@ fn mathlib(
         display.warning(warning);
     }
     let started = Instant::now();
+    let mirrored = has_mirrors(global);
     // The record of the last `get` says if anything changed. If nothing
     // did, zan needs no HTTP client and reads no file of the cache.
     let home = zan_self::zan_home(|name| std::env::var_os(name)).ok();
@@ -424,7 +425,7 @@ fn mathlib(
         if let Some(home) = &home {
             projects::note_use(home, record);
         }
-        report(out, &display, &summary, options.needed, started.elapsed());
+        report(out, &display, &summary, options.needed, started, mirrored);
         return Ok(());
     }
 
@@ -481,8 +482,13 @@ fn mathlib(
             display.warning(&e.to_string());
         }
     }
-    report(out, &display, &summary, options.needed, started.elapsed());
+    report(out, &display, &summary, options.needed, started, mirrored);
     Ok(())
+}
+
+/// Whether `--mirror` or `ZAN_MIRROR` gives a mirror.
+fn has_mirrors(global: &GlobalArgs) -> bool {
+    global.mirrors().next().is_some()
 }
 
 /// Print what a `get` did.
@@ -491,8 +497,10 @@ fn report(
     display: &Display<'_>,
     summary: &zan_cache_mathlib::Summary,
     needed: bool,
-    elapsed: Duration,
+    started: Instant,
+    mirrored: bool,
 ) {
+    let elapsed = started.elapsed();
     let mut event = Event::new("cache.got", out.elapsed_ms())
         .field("backend", "mathlib")
         .field("needed", needed);
@@ -552,8 +560,13 @@ fn report(
         ));
     }
     if summary.missing > 0 {
+        let server = if mirrored {
+            "the cache server, or its mirror,"
+        } else {
+            "the cache server"
+        };
         display.warning(&format!(
-            "the cache server does not have {}. `lake build` builds these modules",
+            "{server} does not have {}. `lake build` builds these modules",
             files(summary.missing)
         ));
     }
@@ -573,6 +586,9 @@ fn report(
 /// Lake downloads when it clones. So an offline zan makes the clones
 /// itself, from its Git store, also in the `lake` proxy. If only Lake can
 /// make them, zan gives Z0101 and does not start Lake.
+///
+/// Lake does not know the mirrors of zan, so zan also makes the clones
+/// itself when there is a mirror.
 fn open_project(
     root: &Path,
     toolchain: &Toolchain<'_, '_>,
@@ -586,10 +602,10 @@ fn open_project(
     };
     let in_lake = matches!(toolchain, Toolchain::Lake(_));
     let toolchain = match toolchain {
-        _ if (global.offline || !in_lake) && zan_can_clone(root) => {
+        _ if (global.offline || has_mirrors(global) || !in_lake) && zan_can_clone(root) => {
             out.note(&format!("{missing}, so zan clones the packages first"));
             let store = Store::open(store_root).map_err(|e| e.to_diagnostic())?;
-            crate::update::clone_missing(root, &store, global.offline, out)?;
+            crate::update::clone_missing(root, &store, global, out)?;
             return Project::open(root).map_err(|e| e.to_diagnostic());
         }
         _ if global.offline => return Err(offline_missing(root, &missing)),

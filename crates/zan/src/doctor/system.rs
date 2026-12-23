@@ -207,19 +207,24 @@ pub(super) fn network(d: &mut Doctor<'_>) {
         format!("proxy variables {}", proxies.join(", "))
     }];
     match crate::net::config(d.global) {
-        Ok(config) => match &config.cert_file {
-            Some(file) if !file.is_file() => d.push(
-                Check::fail(
-                    "network",
-                    "ca",
-                    format!("the CA bundle {} does not exist", d.show(file)),
-                )
-                .fix("set --cert, ZAN_CA_BUNDLE or SSL_CERT_FILE to a PEM file"),
-            ),
-            Some(file) => parts.push(format!("CA bundle {}", d.show(file))),
-            None if config.native_tls => parts.push("the CA roots of the system".to_owned()),
-            None => parts.push("the CA roots in zan".to_owned()),
-        },
+        Ok(config) => {
+            for (upstream, url) in config.mirrors.iter() {
+                parts.push(format!("{upstream} from the mirror {url}"));
+            }
+            match &config.cert_file {
+                Some(file) if !file.is_file() => d.push(
+                    Check::fail(
+                        "network",
+                        "ca",
+                        format!("the CA bundle {} does not exist", d.show(file)),
+                    )
+                    .fix("set --cert, ZAN_CA_BUNDLE or SSL_CERT_FILE to a PEM file"),
+                ),
+                Some(file) => parts.push(format!("CA bundle {}", d.show(file))),
+                None if config.native_tls => parts.push("the CA roots of the system".to_owned()),
+                None => parts.push("the CA roots in zan".to_owned()),
+            }
+        }
         Err(e) => d.push(Check::fail("network", "settings", e.message())),
     }
     d.push(Check::ok("network", "settings", parts.join(", ")));

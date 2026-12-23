@@ -62,29 +62,74 @@ impl FromStr for MemLimit {
     }
 }
 
-/// The value of `--mirror`: a name and a URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One mirror of `--mirror`: what it stands in for and its URL.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Mirror {
-    /// What the mirror serves, for example `toolchains`.
+    /// What the mirror serves: a known name, for example `toolchains`, or
+    /// an upstream URL, for example `https://github.com`.
     pub name: String,
-    /// The base URL.
+    /// The base URL. It can hold a password.
     pub url: String,
+}
+
+/// Only the name, because the URL can hold a password.
+impl fmt::Debug for Mirror {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mirror")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FromStr for Mirror {
     type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.split_once('=') {
-            Some((name, url)) if !name.is_empty() && !url.is_empty() => Ok(Self {
-                name: name.to_owned(),
-                url: url.to_owned(),
-            }),
-            _ => Err(InvalidValue(format!(
+        let (name, url) = s.split_once('=').unwrap_or((s, ""));
+        let (name, url) = (name.trim(), url.trim());
+        if name.is_empty() || url.is_empty() {
+            return Err(InvalidValue(format!(
                 "`{s}` is not a mirror (use NAME=URL, for example toolchains=https://mirror.example/lean)"
-            ))),
+            )));
         }
+        Ok(Self {
+            name: name.to_owned(),
+            url: url.to_owned(),
+        })
     }
+}
+
+/// The value of `--mirror` and `ZAN_MIRROR`: mirrors with `;` between
+/// them. Empty parts do not count, so the empty value is no mirror.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MirrorList(pub Vec<Mirror>);
+
+impl FromStr for MirrorList {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parts(s).map(str::parse).collect::<Result<_, _>>().map(Self)
+    }
+}
+
+impl MirrorList {
+    /// The value of `ZAN_MIRROR` for the proxies, which report no usage
+    /// errors. A part that is not a mirror is a mirror with no URL, so that
+    /// the first download gives an error and does not go to the upstream
+    /// server.
+    pub fn from_env_text(s: &str) -> Self {
+        let mirror = |part: &str| {
+            part.parse().unwrap_or_else(|_| Mirror {
+                name: part.to_owned(),
+                url: String::new(),
+            })
+        };
+        Self(parts(s).map(mirror).collect())
+    }
+}
+
+fn parts(s: &str) -> impl Iterator<Item = &str> {
+    s.split(';').map(str::trim).filter(|part| !part.is_empty())
 }
 
 /// `true` if the value of an environment variable turns a flag on.
@@ -159,5 +204,29 @@ mod tests {
         assert_eq!(m.url, "https://m.example/lean");
         assert!("toolchains".parse::<Mirror>().is_err());
         assert!("=https://x".parse::<Mirror>().is_err());
+        // The debug text of the options has no password.
+        let m: Mirror = "https://h.example=https://me:pw@m.example".parse().unwrap();
+        assert_eq!(m.url, "https://me:pw@m.example");
+        assert!(!format!("{m:?}").contains("pw"));
+    }
+
+    #[test]
+    fn mirror_lists() {
+        let urls = |s: &str| {
+            let list: MirrorList = s.parse().unwrap();
+            assert_eq!(MirrorList::from_env_text(s), list);
+            list.0.into_iter().map(|m| m.url).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls("toolchains=https://m.example/a,b?c=d ; https://github.com = https://g.example;"),
+            ["https://m.example/a,b?c=d", "https://g.example"]
+        );
+        for empty in ["", " ", ";", " ; "] {
+            assert!(urls(empty).is_empty(), "{empty:?}");
+        }
+        assert!("a=https://x;b".parse::<MirrorList>().is_err());
+        let list = MirrorList::from_env_text("a=https://x;b");
+        assert_eq!(list.0[1].name, "b");
+        assert_eq!(list.0[1].url, "");
     }
 }

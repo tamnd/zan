@@ -643,3 +643,68 @@ fn unsafe_names_are_refused() {
     assert_eq!(err.code(), zan_errors::Code::SettingInvalid);
     assert!(server.requests().is_empty());
 }
+
+/// A mirror has the artifacts at their own URLs, so zan does not ask for
+/// the signed URLs of the upstream storage.
+#[test]
+fn a_mirror_of_reservoir_serves_the_files() {
+    let artifacts = Arc::new(Artifacts::new(3));
+    let mappings = artifacts.mappings(&["olean"]);
+    let wrong = artifacts.hashes()[1];
+    let server_with = |bad: bool| {
+        let artifacts = Arc::clone(&artifacts);
+        let mappings = mappings.clone();
+        Server::start(move |r| {
+            let base = "/m/api/v1/packages/leanprover-community/batteries";
+            let Some(path) = r.path.strip_prefix(base) else {
+                return Reply::status(404);
+            };
+            if path.starts_with("/build-outputs?") {
+                return Reply::ok(mappings.as_bytes());
+            }
+            match path
+                .strip_prefix("/artifacts/")
+                .and_then(|p| artifacts.serve(p))
+            {
+                Some(mut bytes) => {
+                    if bad && path.contains(&wrong.to_string()) {
+                        bytes[0] ^= 1;
+                    }
+                    Reply::ok(&bytes)
+                }
+                None => Reply::status(404),
+            }
+        })
+    };
+    for bad in [false, true] {
+        let server = server_with(bad);
+        let mut fx = Fixture::new();
+        let mut config = fx.client.config().clone();
+        config
+            .mirrors
+            .add("https://reservoir.invalid", &server.url("/m"))
+            .unwrap();
+        fx.client = Client::new(config).unwrap();
+        let getter = fx.getter();
+        let service = Service::reservoir("https://reservoir.invalid/api/v1");
+        let scope = Scope::Str("leanprover-community/batteries".into());
+        let mut q = query(scope.clone());
+        q.package = "batteries".into();
+        let fetched = getter.fetch_revision(&service, &q).unwrap().unwrap();
+        let descrs = fetched.loaded.map.descriptors().unwrap();
+        let result = getter.download(&service, &scope, &descrs);
+        assert_eq!(count(&server, |r| r.method != "GET"), 0);
+        if !bad {
+            assert_eq!(result.unwrap().placed, 3);
+            assert_eq!(server.requests().len(), 4);
+            continue;
+        }
+        let Err(Error::Downloads { failed, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0.hash, wrong);
+        assert!(matches!(failed[0].1, Error::Mismatch { .. }), "{failed:?}");
+        assert!(!fx.cache().artifact_path(&failed[0].0).exists());
+    }
+}

@@ -33,6 +33,15 @@ pub enum ErrorKind {
     Transport,
     /// The server redirected too many times, or to a URL that is not HTTPS.
     Redirect,
+    /// The server redirected to an upstream server that has a mirror. zan
+    /// does not ask that server.
+    RedirectToUpstream {
+        /// The URL of the redirect, without credentials and without the
+        /// query.
+        to: String,
+        /// The upstream URL prefix that has a mirror.
+        upstream: String,
+    },
     /// The server returned a status that zan does not retry, or the
     /// retries did not help.
     Status(u16),
@@ -86,19 +95,27 @@ impl ErrorKind {
 #[derive(Debug)]
 pub struct Error {
     kind: ErrorKind,
-    url: String,
+    // `Box<str>` keeps the error small, because each `Result` has its size.
+    url: Box<str>,
     attempts: u32,
     source: Option<Source>,
+    mirror_of: Option<Box<str>>,
 }
 
 impl Error {
     pub(crate) fn new(kind: ErrorKind, url: String) -> Self {
         Self {
             kind,
-            url,
+            url: url.into(),
             attempts: 0,
             source: None,
+            mirror_of: None,
         }
+    }
+
+    pub(crate) fn with_mirror_of(mut self, upstream: Option<String>) -> Self {
+        self.mirror_of = upstream.map(Into::into);
+        self
     }
 
     pub(crate) fn with_source(mut self, source: impl Into<Source>) -> Self {
@@ -119,6 +136,11 @@ impl Error {
     /// The URL, without credentials and without the query.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The upstream URL prefix, if the request went to a mirror of it.
+    pub fn mirror_of(&self) -> Option<&str> {
+        self.mirror_of.as_deref()
     }
 
     /// The number of requests that zan sent.
@@ -150,6 +172,13 @@ impl Error {
         rest.split('/').next().unwrap_or(rest)
     }
 
+    /// The scheme and the host of the URL, for example `https://h.example`.
+    fn origin(&self) -> &str {
+        let start = self.url.find("://").map_or(0, |at| at + 3);
+        let end = self.url[start..].find('/');
+        end.map_or(&*self.url, |end| &self.url[..start + end])
+    }
+
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self.kind {
@@ -175,7 +204,7 @@ impl Error {
         if let Some(source) = &self.source {
             diagnostic = diagnostic.cause_chain(source.as_ref());
         }
-        let hint = match self.kind {
+        let hint = match &self.kind {
             ErrorKind::Offline => "Run the same command once without --offline",
             ErrorKind::Tls if cfg!(target_os = "linux") => {
                 "Set ZAN_NATIVE_TLS=1 to use the system certificate store. Behind a proxy with its own certificate, give the certificate file with --cert, ZAN_CA_BUNDLE or SSL_CERT_FILE"
@@ -186,6 +215,18 @@ impl Error {
             ErrorKind::Proxy => "Check HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY",
             ErrorKind::Unreachable => "Check the network connection and the proxy settings",
             ErrorKind::RateLimited(_) => "Wait a few minutes and run the command again",
+            ErrorKind::NotFound(_) if self.mirror_of.is_some() => {
+                "Add the file to the mirror, or remove the mirror from --mirror and ZAN_MIRROR"
+            }
+            ErrorKind::RedirectToUpstream { .. } if self.mirror_of.is_some() => {
+                "Let the mirror send the file itself"
+            }
+            ErrorKind::RedirectToUpstream { .. } => {
+                return diagnostic.hint(format!(
+                    "Add a mirror of {} to --mirror or ZAN_MIRROR too. For toolchains, add `toolchains=URL`",
+                    self.origin()
+                ));
+            }
             ErrorKind::Auth(_) | ErrorKind::NotFound(_) => "Check the URL and the credentials",
             ErrorKind::Setting { .. } | ErrorKind::BadUrl | ErrorKind::Insecure => {
                 return diagnostic;
@@ -198,6 +239,19 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write_message(f)?;
+        match &self.mirror_of {
+            // The message has the upstream server and the mirror.
+            _ if matches!(self.kind, ErrorKind::RedirectToUpstream { .. }) => Ok(()),
+            Some(upstream) => write!(f, "; zan uses a mirror of {upstream}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Error {
+    /// The message, without the note about a mirror.
+    fn write_message(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let url = &self.url;
         match &self.kind {
             ErrorKind::Offline => write!(f, "offline mode is on, so zan cannot download {url}"),
@@ -215,7 +269,11 @@ impl fmt::Display for Error {
             ErrorKind::Transport => write!(f, "the connection failed during the request for {url}"),
             ErrorKind::Redirect => write!(
                 f,
-                "{url} redirects too many times or to a URL that is not HTTPS"
+                "{url} redirects too many times or to a URL that zan does not follow"
+            ),
+            ErrorKind::RedirectToUpstream { to, upstream } => write!(
+                f,
+                "{url} redirects to {to}, but zan asks only the mirror of {upstream}"
             ),
             ErrorKind::Status(status) => write!(f, "{url} returned HTTP {status}"),
             ErrorKind::NotFound(status) => write!(f, "{url} does not exist (HTTP {status})"),
