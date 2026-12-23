@@ -26,7 +26,7 @@ pub use cachedir::{
     CACHEDIR_TAG, CONTENT as CACHEDIR_CONTENT, SIGNATURE as CACHEDIR_SIGNATURE,
     ensure_cachedir_tag, is_cachedir,
 };
-pub use clone::{CloneGroup, clone_group, loaded_by_dyld};
+pub use clone::{CloneGroup, clone_dir, clone_group, loaded_by_dyld};
 pub use error::{Error, Result};
 pub use link::{LinkMode, Linker, UnknownLinkMode, clone_or_copy, hard_link, link_or_copy};
 pub use lock::{

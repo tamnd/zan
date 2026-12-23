@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use zan_cache_mathlib::location::Settings as MathlibSettings;
 use zan_cache_mathlib::{
-    Context as MathlibContext, Error as MathlibError, Event as MathlibEvent, Leantar, Options,
-    Project, Shared, tree,
+    Context as MathlibContext, Error as MathlibError, Event as MathlibEvent, First, Leantar,
+    Options, Project, Shared, TreeKind, tree,
 };
 use zan_cli::args::{CacheGetArgs, GlobalArgs, LinkModeArg};
 use zan_errors::{Code, Diagnostic};
@@ -560,15 +560,34 @@ fn has_mirrors(global: &GlobalArgs) -> bool {
 
 /// The settings to link the build files from a tree in the store, when
 /// the user asks for hard links with `--link-mode hardlink` or
-/// `ZAN_LINK_MODE=hardlink`. Other link modes, and a toolchain whose Lake
-/// may write into the links (see [`links_safely`]), unpack into the
-/// project.
+/// `ZAN_LINK_MODE=hardlink`, or for clones with `--link-mode clone`.
+/// Other link modes, and for hard links a toolchain whose Lake may write
+/// into the links (see [`links_safely`]), unpack into the project.
+///
+/// Clones are a test for now. `ZAN_CLONE_FIRST=defer` makes the first
+/// project only unpack and the second project fill the tree (see
+/// [`First`]).
 fn shared<'s>(
     global: &GlobalArgs,
     store: Option<&'s Store>,
     toolchain: &str,
     display: &Display<'_>,
 ) -> Option<Shared<'s>> {
+    if global.link_mode == Some(LinkModeArg::Clone) {
+        let Some(store) = store else {
+            display.note("MATHLIB_CACHE_DIR is set, so the cache is not in the store and zan unpacks into the project");
+            return None;
+        };
+        let first = match std::env::var("ZAN_CLONE_FIRST").as_deref() {
+            Ok("defer") => First::Defer,
+            _ => First::Clone,
+        };
+        return Some(Shared {
+            store,
+            toolchain: toolchain.to_owned(),
+            kind: TreeKind::Clone(first),
+        });
+    }
     if global.link_mode != Some(LinkModeArg::Hardlink) {
         return None;
     }
@@ -589,6 +608,7 @@ fn shared<'s>(
     Some(Shared {
         store,
         toolchain: toolchain.to_owned(),
+        kind: TreeKind::Hardlink,
     })
 }
 

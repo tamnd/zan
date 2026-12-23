@@ -66,7 +66,7 @@ use zan_imports::{Name, Part};
 pub use download::MAX_FILE_SIZE;
 pub use error::{Error, Mismatch};
 pub use project::Project;
-pub use tree::Shared;
+pub use tree::{First, Shared, TreeKind};
 pub use unpack::{MAGICS, is_ltar, ltar_dep_hash, trace_dep_hash};
 
 use crate::download::{Downloader, Fetched};
@@ -914,8 +914,28 @@ impl Work<'_> {
         if !plan.complete() {
             drop(lock);
             lock = tree::lock(plan, true, self.report)?;
-            if !plan.complete() && !self.build(shared, plan, &lock, modules, summary)? {
-                return Ok(false);
+            if !plan.complete() {
+                match plan.kind {
+                    TreeKind::Hardlink => {
+                        if !self.build(shared, plan, &lock, modules, summary)? {
+                            return Ok(false);
+                        }
+                    }
+                    TreeKind::Clone(First::Defer) => {
+                        if !plan.wanted() {
+                            plan.want();
+                            return Ok(false);
+                        }
+                        if !self.build(shared, plan, &lock, modules, summary)? {
+                            return Ok(false);
+                        }
+                        plan.unwant();
+                    }
+                    TreeKind::Clone(First::Clone) => {
+                        self.clone_first(shared, plan, &lock, modules, summary)?;
+                        return Ok(true);
+                    }
+                }
             }
         }
         let linked = tree::link(self.project, plan, self.threads, &project_lock)?;
@@ -937,8 +957,10 @@ impl Work<'_> {
         summary: &mut Summary,
     ) -> Result<bool, Error> {
         let build = plan.dir.build(shared.store, lock).map_err(Error::Store)?;
+        let links = plan.kind == TreeKind::Hardlink;
         let job = Job {
-            hashes: Some(Mutex::default()),
+            // A tree for clones needs no pack.
+            hashes: links.then(Mutex::default),
             ..Job::new(
                 self.project,
                 self.options,
@@ -970,10 +992,76 @@ impl Work<'_> {
             return Ok(false);
         }
         summary.unpacked += *counts.unpacked.get_mut();
-        tree::write_pack(build.path(), plan.dir.name(), &hashes, self.threads)?;
-        build.seal().map_err(Error::Store)?;
+        if links {
+            tree::write_pack(build.path(), plan.dir.name(), &hashes, self.threads)?;
+            build.seal().map_err(Error::Store)?;
+        }
         build.publish(plan.marker()).map_err(Error::Store)?;
         Ok(true)
+    }
+
+    /// Unpack into the project, and clone each module into a new tree for
+    /// clones right after its check ([`First::Clone`]). The project needs
+    /// no link after this. A failure in the tree only stops the tree: the
+    /// project still gets its files, and the next `get` tries the tree
+    /// again. `lock` is the exclusive lock of the tree.
+    fn clone_first(
+        self,
+        shared: &Shared<'_>,
+        plan: &tree::Plan,
+        lock: &zan_fs::LockFile,
+        (cached, to_download): (&[&Module], &[&Module]),
+        summary: &mut Summary,
+    ) -> Result<(), Error> {
+        let build = plan.dir.build(shared.store, lock).map_err(Error::Store)?;
+        let root = self.project.root();
+        let job = Job {
+            clone_into: Some(build.path()),
+            ..Job::new(
+                self.project,
+                self.options,
+                self.cx,
+                self.report,
+                root,
+                Some(Journal::open(root)?),
+            )
+        };
+        let ran = job.run(cached, to_download, self.threads);
+        let failed = job
+            .clone_failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut counts = job.counts;
+        counts.error(ran)?;
+        let missing = *counts.missing.get_mut();
+        counts.add_to(summary);
+        let why = if let Some(e) = failed {
+            format!("zan could not clone the files into the store: {e}")
+        } else if missing > 0 {
+            format!("no location has {missing} of the files")
+        } else {
+            // The modules that were in place before the unpack.
+            let filled = plan
+                .modules()
+                .iter()
+                .filter(|(name, package)| !tree::has_trace(build.path(), package, name))
+                .try_for_each(|(name, package)| {
+                    tree::clone_module(root, build.path(), package, &name.to_string())
+                });
+            match (filled, plan.first_missing(build.path())) {
+                (Err(e), _) => format!("zan could not clone the files into the store: {e}"),
+                (Ok(()), Some(module)) => format!("the project has no trace for `{module}`"),
+                (Ok(()), None) => match build.publish(plan.marker()) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => format!("zan could not publish the tree: {e}"),
+                },
+            }
+        };
+        (self.report)(Event::Note(format!(
+            "The files are in the project, but {why}, so zan builds no tree."
+        )));
+        Ok(())
     }
 }
 
@@ -1008,6 +1096,12 @@ struct Job<'a> {
     /// The `.hash` files that zan read after the check of each module,
     /// for the pack of a new tree. `None` when zan builds no tree.
     hashes: Option<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    /// The new tree for clones that gets a clone of each module after its
+    /// check ([`First::Clone`]).
+    clone_into: Option<&'a Path>,
+    /// The first clone into [`Job::clone_into`] that failed. zan then
+    /// stops the clones, but not the unpack.
+    clone_failed: Mutex<Option<Error>>,
 }
 
 impl<'a> Job<'a> {
@@ -1031,6 +1125,8 @@ impl<'a> Job<'a> {
             journal,
             retry: Mutex::new(Vec::new()),
             hashes: None,
+            clone_into: None,
+            clone_failed: Mutex::new(None),
         }
     }
 
@@ -1226,6 +1322,25 @@ impl<'a> Job<'a> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend(read);
+        }
+        if let Some(into) = self.clone_into {
+            // The lock is short, so that the threads clone at the same time.
+            let clone_failed = || {
+                self.clone_failed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            };
+            for (index, item) in batch.iter().enumerate() {
+                if clone_failed().is_some() {
+                    break;
+                }
+                if let Some(package) = &item.package
+                    && !failed.iter().any(|failed| failed.index == index)
+                    && let Err(e) = tree::clone_module(self.root, into, package, &item.module)
+                {
+                    clone_failed().get_or_insert(e);
+                }
+            }
         }
         (self.report)(Event::Unpacked { files });
         let mut retry = self.retry.lock().unwrap_or_else(PoisonError::into_inner);

@@ -97,6 +97,43 @@ pub fn clone_group(_path: &Path) -> Option<CloneGroup> {
     None
 }
 
+/// Clone the directory `src` with all its entries to the new path `dst`
+/// with one `clonefile` call. This is for APFS on macOS. The entries keep
+/// their modes and times, and they belong to the caller. `dst` must not
+/// exist. Other systems give [`std::io::ErrorKind::Unsupported`].
+///
+/// The call ends only when the whole tree is cloned, also after a kill
+/// signal. If the process stops in another way, `dst` can be half made, so
+/// clone to a temporary name and rename it into place.
+#[cfg(target_os = "macos")]
+pub fn clone_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    /// `CLONE_NOFOLLOW` and `CLONE_NOOWNERCOPY` of `<sys/clonefile.h>`,
+    /// which libc does not have.
+    const NOFOLLOW: u32 = 0x0001;
+    const NOOWNERCOPY: u32 = 0x0002;
+    let to_c = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (src, dst) = (to_c(src)?, to_c(dst)?);
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for clonefile")]
+    // SAFETY: `src` and `dst` are valid C strings that live for the call.
+    let done = unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), NOFOLLOW | NOOWNERCOPY) };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Clone a directory with one call. This system cannot do that.
+#[cfg(not(target_os = "macos"))]
+pub fn clone_dir(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(target_os = "macos")]
 fn read_u32(buf: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(buf.get(at..at + 4)?.try_into().ok()?))

@@ -269,7 +269,9 @@ pub(crate) fn sweep_index(
 }
 
 /// Remove the Mathlib build trees that no project links (see the module
-/// documentation), or count them in a dry run.
+/// documentation), or count them in a dry run. A tree for clones has no
+/// users: a project keeps its clones when the tree goes. So it goes when
+/// nobody used it for `keep`.
 pub(crate) fn sweep_trees(
     store: &Store,
     lock: &StoreLock,
@@ -279,9 +281,26 @@ pub(crate) fn sweep_trees(
     dry_run: bool,
 ) -> Result<SharedSweep, Diagnostic> {
     let used = |id: &str| users.trees.contains(id);
-    store
+    let links = store
         .sweep_shared(lock, zan_store::MATHLIB_TREES, &used, keep, now, dry_run)
-        .map_err(|e| e.to_diagnostic())
+        .map_err(|e| e.to_diagnostic())?;
+    let clones = store
+        .sweep_shared(
+            lock,
+            zan_store::MATHLIB_CLONE_TREES,
+            &|_| false,
+            keep,
+            now,
+            dry_run,
+        )
+        .map_err(|e| e.to_diagnostic())?;
+    Ok(SharedSweep {
+        removed: links.removed + clones.removed,
+        bytes: links.bytes + clones.bytes,
+        unused: links.unused + clones.unused,
+        unused_bytes: links.unused_bytes + clones.unused_bytes,
+        busy: links.busy + clones.busy,
+    })
 }
 
 /// Remove the packs that no package links and the store trees of their

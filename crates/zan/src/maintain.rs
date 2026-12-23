@@ -31,10 +31,11 @@ use crate::{Output, gc_data};
 
 /// The buckets that `zan cache prune --ci` clears, because zan can download
 /// or make their data again.
-const CI_BUCKETS: [&str; 5] = [
+const CI_BUCKETS: [&str; 6] = [
     "git-v1",
     zan_store::LAKE_PROXY,
     zan_store::MATHLIB,
+    zan_store::MATHLIB_CLONE_TREES,
     zan_store::MATHLIB_TREES,
     "sources-v1",
 ];

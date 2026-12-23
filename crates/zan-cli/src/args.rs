@@ -51,7 +51,7 @@ pub enum ColorArg {
 /// The value of `--link-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LinkModeArg {
-    /// No effect in this version: zan unpacks the files into the project.
+    /// Copy-on-write clones of one copy in the store, for the build files of Mathlib. A test for now.
     Clone,
     /// Hard links to one copy in the store, for the build files of Mathlib on Linux.
     Hardlink,
@@ -140,10 +140,11 @@ pub struct GlobalArgs {
 
     /// How `zan cache get` puts the Mathlib build files into a project.
     ///
-    /// `hardlink` links them from the store, only on Linux. `copy` replaces
-    /// each linked build file of the project by its own copy, also with
-    /// `--needed` or a list of modules. In all other cases zan unpacks the
-    /// files into the project.
+    /// `hardlink` links them from the store, only on Linux. `clone` makes
+    /// copy-on-write clones of a tree in the store, on file systems that
+    /// have clones (a test for now). `copy` replaces each linked build file
+    /// of the project by its own copy, also with `--needed` or a list of
+    /// modules. In all other cases zan unpacks the files into the project.
     #[arg(long, global = true, value_name = "MODE", env = "ZAN_LINK_MODE")]
     pub link_mode: Option<LinkModeArg>,
 

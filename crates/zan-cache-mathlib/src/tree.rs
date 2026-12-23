@@ -85,6 +85,32 @@ pub struct Shared<'a> {
     /// The name of the toolchain. Its `leantar` writes the files, so it is
     /// part of the id of the tree.
     pub toolchain: String,
+    /// Hard links or clones.
+    pub kind: TreeKind,
+}
+
+/// How a project gets the build files of a tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeKind {
+    /// Hard links to a read-only tree in [`zan_store::MATHLIB_TREES`].
+    Hardlink,
+    /// Copy-on-write clones of a tree in
+    /// [`zan_store::MATHLIB_CLONE_TREES`]. The tree is not read-only,
+    /// because a clone is a file of its own. A change of the tree never
+    /// changes a project, and a change in a project never changes the tree.
+    Clone(First),
+}
+
+/// How the first project with a given Mathlib fills a tree for clones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum First {
+    /// zan unpacks into the project, and right after the check of each
+    /// module it clones the files of the module into a new tree.
+    Clone,
+    /// zan unpacks into the project and only notes that a project wants
+    /// the tree. The next project with this Mathlib unpacks into a new
+    /// tree and clones its files from there.
+    Defer,
 }
 
 /// What [`Shared`] gives for one project.
@@ -92,6 +118,8 @@ pub struct Shared<'a> {
 pub(crate) struct Plan {
     /// The tree in the store.
     pub(crate) dir: SharedDir,
+    /// Hard links or clones.
+    pub(crate) kind: TreeKind,
     /// Each module with its package directory, relative to the project.
     modules: Vec<(Name, PathBuf)>,
     /// The text of the marker.
@@ -159,10 +187,15 @@ pub(crate) fn plan(
         "packages": packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
     })
     .to_string();
-    let dir = shared.store.shared_dir(zan_store::MATHLIB_TREES, &id);
-    probe(shared.store, project)?;
+    let bucket = match shared.kind {
+        TreeKind::Hardlink => zan_store::MATHLIB_TREES,
+        TreeKind::Clone(_) => zan_store::MATHLIB_CLONE_TREES,
+    };
+    let dir = shared.store.shared_dir(bucket, &id);
+    probe(shared.store, project, bucket, shared.kind)?;
     Ok(Plan {
         dir,
+        kind: shared.kind,
         modules,
         marker,
     })
@@ -185,10 +218,11 @@ pub fn tree_id(toolchain: &str, mathlib_dir: &Path, modules: &[(PathBuf, String,
     hasher.finalize().to_hex().to_string()
 }
 
-/// Make a hard link from the bucket of the trees into the Mathlib package
-/// of the project. A failure is the reason not to use a tree.
-fn probe(store: &Store, project: &Project) -> Result<(), String> {
-    let bucket = store.root().join(zan_store::MATHLIB_TREES);
+/// Make a hard link or a clone from the bucket of the trees into the
+/// Mathlib package of the project. A failure is the reason not to use a
+/// tree.
+fn probe(store: &Store, project: &Project, bucket: &str, kind: TreeKind) -> Result<(), String> {
+    let bucket = store.root().join(bucket);
     let source = bucket.join(PROBE);
     let target_dir = project.root().join(project.mathlib_dir()).join(".lake");
     let target = target_dir.join(format!("zan-link-probe-{}", std::process::id()));
@@ -203,7 +237,12 @@ fn probe(store: &Store, project: &Project) -> Result<(), String> {
         format!("zan cannot write {}: {e}", target_dir.display())
     } else {
         zan_fs::clean_file(&target);
-        let linked = fs::hard_link(&source, &target);
+        let linked = match kind {
+            TreeKind::Hardlink => fs::hard_link(&source, &target),
+            TreeKind::Clone(_) => zan_fs::LinkMode::Clone
+                .link(&source, &target)
+                .map_err(io::Error::from),
+        };
         zan_fs::clean_file(&target);
         match linked {
             Ok(()) => return Ok(()),
@@ -211,11 +250,19 @@ fn probe(store: &Store, project: &Project) -> Result<(), String> {
                 io::ErrorKind::CrossesDevices => {
                     "the store and the project are on different file systems".to_owned()
                 }
-                io::ErrorKind::Unsupported => {
+                io::ErrorKind::Unsupported if kind == TreeKind::Hardlink => {
                     "the file system of the project has no hard links".to_owned()
                 }
+                io::ErrorKind::Unsupported => {
+                    "the file system of the project has no clones".to_owned()
+                }
                 _ => format!(
-                    "a hard link from {} to {} failed: {e}",
+                    "a {} from {} to {} failed: {e}",
+                    if kind == TreeKind::Hardlink {
+                        "hard link"
+                    } else {
+                        "clone"
+                    },
                     source.display(),
                     target.display()
                 ),
@@ -237,6 +284,35 @@ impl Plan {
             == Some(FORMAT)
     }
 
+    /// Each module with its package directory, relative to the project.
+    pub(crate) fn modules(&self) -> &[(Name, PathBuf)] {
+        &self.modules
+    }
+
+    /// The file that says that a project wants this tree for clones
+    /// ([`First::Defer`]).
+    fn want_path(&self) -> PathBuf {
+        let mut path = self.dir.path().as_os_str().to_owned();
+        path.push(".want");
+        PathBuf::from(path)
+    }
+
+    /// An earlier project wanted this tree.
+    pub(crate) fn wanted(&self) -> bool {
+        self.want_path().is_file()
+    }
+
+    /// Note that this project wants the tree. A failure only means that
+    /// the next project does not build it either.
+    pub(crate) fn want(&self) {
+        let _ = fs::write(self.want_path(), b"");
+    }
+
+    /// The tree is there, so nobody waits for it.
+    pub(crate) fn unwant(&self) {
+        zan_fs::clean_file(self.want_path());
+    }
+
     /// The text of the marker, for [`zan_store::SharedBuild::publish`].
     pub(crate) fn marker(&self) -> &[u8] {
         self.marker.as_bytes()
@@ -246,15 +322,18 @@ impl Plan {
     pub(crate) fn first_missing(&self, root: &Path) -> Option<&Name> {
         self.modules
             .iter()
-            .find(|(name, package)| {
-                !root
-                    .join(package)
-                    .join(LIB_DIR)
-                    .join(module_path(name, "trace"))
-                    .is_file()
-            })
+            .find(|(name, package)| !has_trace(root, package, name))
             .map(|(name, _)| name)
     }
+}
+
+/// The module `name` of the package directory `package` has its trace in
+/// the root `root`. zan writes the trace last, so the module is complete.
+pub(crate) fn has_trace(root: &Path, package: &Path, name: &Name) -> bool {
+    root.join(package)
+        .join(LIB_DIR)
+        .join(module_path(name, "trace"))
+        .is_file()
 }
 
 /// Take the lock of the tree: shared to link, exclusive to build.
@@ -340,6 +419,11 @@ fn list(root: &Path) -> io::Result<Listing> {
 /// `.hash` files and copies the trace last. If zan stops in between, the
 /// module has no trace, and the next `get` links it again. The caller
 /// holds the lock of the project.
+///
+/// A tree for clones needs no [`RECORD`], because the project keeps its
+/// clones when the tree goes. zan clones each file, the trace last. On
+/// macOS a package with no build directory in the project gets its whole
+/// build directory with one clone (see [`clone_packages`]).
 pub(crate) fn link(
     project: &Project,
     plan: &Plan,
@@ -349,8 +433,17 @@ pub(crate) fn link(
     let tree = plan.dir.path();
     let listing = list(tree).map_err(|e| Error::io("read", tree, e))?;
     let root = project.root();
-    write_record(root, plan.dir.name())?;
+    let clone = plan.kind != TreeKind::Hardlink;
+    let cloned = if clone {
+        clone_packages(tree, root, &plan.modules)?
+    } else {
+        write_record(root, plan.dir.name())?;
+        HashSet::new()
+    };
     for dir in &listing.dirs {
+        if cloned.iter().any(|package| dir.starts_with(package)) {
+            continue;
+        }
         let path = root.join(dir);
         fs::create_dir_all(&path).map_err(|e| Error::io("create", &path, e))?;
     }
@@ -362,12 +455,18 @@ pub(crate) fn link(
         pack: OnceLock::new(),
         hard_link: zan_fs::hard_link,
         read_trace: trace_dep_hash,
+        clone,
     };
     let jobs = LINK_THREADS.min(threads.max(1));
-    let results = parallel::map(&plan.modules, jobs, |(name, package)| {
-        cx.module(name, package)
-    });
-    let mut linked = Linked::default();
+    let (whole, single): (Vec<_>, Vec<_>) = plan
+        .modules
+        .iter()
+        .partition(|(_, package)| cloned.contains(package));
+    let results = parallel::map(&single, jobs, |(name, package)| cx.module(name, package));
+    let mut linked = Linked {
+        linked: whole.len(),
+        up_to_date: 0,
+    };
     for result in results {
         if result? {
             linked.linked += 1;
@@ -395,6 +494,9 @@ struct LinkCx<'a> {
     /// Reads the dependency hash of a trace. A test gives one that keeps
     /// the paths.
     read_trace: fn(&Path) -> Option<u64>,
+    /// Clone each file, also the `.hash` files and the trace, in place of
+    /// the hard links and the copies.
+    clone: bool,
 }
 
 impl LinkCx<'_> {
@@ -415,6 +517,13 @@ impl LinkCx<'_> {
             return Ok(false);
         }
         unchecked::remove_module(&self.root.join(package), &name.to_string())?;
+        if self.clone {
+            for (file, _) in &files {
+                clone_file(&self.tree.join(file), &self.root.join(file))?;
+            }
+            clone_file(&self.tree.join(&trace), &self.root.join(&trace))?;
+            return Ok(true);
+        }
         for (file, is_hash) in &files {
             let (from, to) = (self.tree.join(file), self.root.join(file));
             if *is_hash {
@@ -476,6 +585,12 @@ impl LinkCx<'_> {
             }
             if *is_hash {
                 return true;
+            }
+            if self.clone {
+                // A clone has a time of its own, and the trace says that
+                // the content is the same.
+                return fs::metadata(self.tree.join(file))
+                    .is_ok_and(|theirs| mine.len() == theirs.len());
             }
             fs::metadata(self.tree.join(file)).is_ok_and(|theirs| {
                 same_file(&mine, &theirs)
@@ -601,6 +716,114 @@ fn copy_hash(from: &Path, to: &Path, bytes: Option<&[u8]>) -> Result<(), Error> 
     };
     file.and_then(|mut file| io::Write::write_all(&mut file, bytes))
         .map_err(|e| Error::io("write", to, e))
+}
+
+/// Clone `from` to `to`, or copy it if the file system refuses this
+/// clone. An old `to` is replaced.
+fn clone_file(from: &Path, to: &Path) -> Result<(), Error> {
+    let cloned = match zan_fs::clone_or_copy(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            zan_fs::remove_file(to).map_err(|e| Error::io("remove", to, e))?;
+            zan_fs::clone_or_copy(from, to)
+        }
+        result => result,
+    };
+    cloned
+        .map(drop)
+        .map_err(|e| Error::io("clone", to, io::Error::from(e)))
+}
+
+/// Clone the build files of `module` in the package directory `package`
+/// from the root `from` to the root `to`, the trace last. A module with
+/// no trace in `from` is not complete, so it gets no files in `to`.
+pub(crate) fn clone_module(
+    from: &Path,
+    to: &Path,
+    package: &Path,
+    module: &str,
+) -> Result<(), Error> {
+    let name = Name::parse(module);
+    let trace = package.join(LIB_DIR).join(module_path(&name, "trace"));
+    if !from.join(&trace).is_file() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    for ext in EXTENSIONS {
+        for build in [LIB_DIR, IR_DIR] {
+            let file = package.join(build).join(module_path(&name, ext));
+            let mut hash = file.clone().into_os_string();
+            hash.push(".hash");
+            files.push(file);
+            files.push(PathBuf::from(hash));
+        }
+    }
+    files.push(trace);
+    for file in files {
+        let source = from.join(&file);
+        if !source.is_file() {
+            continue;
+        }
+        let target = to.join(&file);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
+        }
+        clone_file(&source, &target)?;
+    }
+    Ok(())
+}
+
+/// The suffix of the temporary names of [`clone_packages`].
+const CLONE_TEMP: &str = ".zan-clone-";
+
+/// On macOS, clone the whole build directory of each package of `modules`
+/// from the tree into the project with one `clonefile`, if the project has
+/// no build directory for the package yet. The clone goes to a temporary
+/// name first and then is renamed into place, so the project never has a
+/// half cloned directory. The result is the packages that got a clone. A
+/// package with a build directory, or a clone that fails, gets its files
+/// one by one.
+fn clone_packages(
+    tree: &Path,
+    root: &Path,
+    modules: &[(Name, PathBuf)],
+) -> Result<HashSet<PathBuf>, Error> {
+    let mut cloned = HashSet::new();
+    if !cfg!(target_os = "macos") {
+        return Ok(cloned);
+    }
+    let packages: BTreeSet<&PathBuf> = modules.iter().map(|(_, package)| package).collect();
+    for package in packages {
+        let from = tree.join(package).join(".lake/build");
+        let to = root.join(package).join(".lake/build");
+        let Some(parent) = to.parent() else {
+            continue;
+        };
+        if !from.is_dir() || fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
+        // A clone that stopped leaves its temporary name.
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("build{CLONE_TEMP}"))
+                {
+                    zan_fs::clean_dir(entry.path());
+                }
+            }
+        }
+        let temp = parent.join(format!("build{CLONE_TEMP}{}", std::process::id()));
+        match zan_fs::clone_dir(&from, &temp) {
+            Ok(()) => {
+                zan_fs::rename(&temp, &to).map_err(|e| Error::io("rename", &temp, e))?;
+                cloned.insert(package.clone());
+            }
+            Err(_) => zan_fs::clean_dir(&temp),
+        }
+    }
+    Ok(cloned)
 }
 
 #[cfg(unix)]
@@ -1144,6 +1367,7 @@ mod tests {
             pack: OnceLock::new(),
             hard_link: refuse,
             read_trace: trace_dep_hash,
+            clone: false,
         };
         assert!(cx.module(&name, package).unwrap());
         let meta = fs::metadata(root.join(&olean)).unwrap();
@@ -1185,6 +1409,7 @@ mod tests {
             pack: OnceLock::new(),
             hard_link: zan_fs::hard_link,
             read_trace: read_and_keep,
+            clone: false,
         };
         assert!(cx.module(&name, package).unwrap());
         let read = READ.take();
@@ -1235,6 +1460,7 @@ mod tests {
                 pack: OnceLock::new(),
                 hard_link: zan_fs::hard_link,
                 read_trace: trace_dep_hash,
+                clone: false,
             };
             zan_fs::clean_file(root.join(&trace));
             assert!(cx.module(&name, package).unwrap());
