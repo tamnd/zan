@@ -1,0 +1,38 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"rs": "839699fc859a61bc.ir.sig",
+  "r": "757db8bd1cd5cf33.ir",
+  "o":
+  ["4c02bb6bbbc8c6e4.olean",
+   "288b1a469290c28a.olean.server",
+   "781858e69ec06f5b.olean.private"],
+  "m": true,
+  "i": "61ca76d12df902f6.ilean",
+  "c": "004e1fd9f5ad1769.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/root/zan-lock-c5/trace/dep/.lake/build/lib/lean:/root/zan-lock-c5/trace/pmod/.lake/build/lib/lean /root/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean -DmaxRecDepth=600 -DmaxHeartbeats=400000 /root/zan-lock-c5/trace/pmod/Pmod/A.lean -o /root/zan-lock-c5/trace/pmod/.lake/build/lib/lean/Pmod/A.olean -i /root/zan-lock-c5/trace/pmod/.lake/build/lib/lean/Pmod/A.ilean -c /root/zan-lock-c5/trace/pmod/.lake/build/ir/Pmod/A.c --setup /root/zan-lock-c5/trace/pmod/.lake/build/ir/Pmod/A.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["pmod/Pmod:extraDep", [["@pmod:extraDep", "00000000000006bb"]]],
+    ["imports",
+     [["Dep transitive imports (public)", "00000000000006bb"],
+      ["Dep:importArts", "8588b20e9dd9f65b"]]]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.36.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+   "bd5dd4b1191d6a49"],
+  ["/root/zan-lock-c5/trace/pmod/Pmod/A.lean", "dad0c6e10cc324d5"],
+  ["options",
+   [["-Dpp.unicode.fun=true", "9b94070140457fab"],
+    ["-DautoImplicit=false", "4a85acb881fd49d0"]]],
+  ["isModule: true", "760fcc16989f4b9b"],
+  ["Module.name: Pmod.A", "d7df5fbe19d5b5ae"],
+  ["Package.id?: (some pmod)", "3d1fedc406ccafe4"],
+  ["Module.leanArgs: #[-DmaxHeartbeats=400000]", "0d428b60ec306c10"]],
+ "depHash": "f288336822271679"}
