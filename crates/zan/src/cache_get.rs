@@ -411,6 +411,12 @@ fn mathlib(
     for warning in &warnings {
         display.warning(warning);
     }
+    // With `--link-mode copy`, a project that links a tree gets its own
+    // build files back. This needs no network. With no link mode, zan
+    // keeps the links, so a shell without `ZAN_LINK_MODE` copies nothing.
+    if global.link_mode == Some(LinkModeArg::Copy) {
+        copy_links(project.root(), &display)?;
+    }
     let shared = shared(global, store.as_ref(), name, &display);
     let started = Instant::now();
     let mirrored = has_mirrors(global);
@@ -462,10 +468,9 @@ fn mathlib(
         let _ = fs::create_dir_all(&cx.cache_dir);
         let lock = LockOptions::shared()
             .lock(&cx.cache_dir.join(USE_LOCK), |pid| {
-                let who =
-                    pid.map_or_else(|| "another process".to_owned(), |p| format!("process {p}"));
                 out.summary(&format!(
-                    "Waiting for {who} to finish with the Mathlib archives"
+                    "Waiting for {} to finish with the Mathlib archives",
+                    who(pid)
                 ));
             })
             .map_err(|e| zan_toolchain::Error::Lock(e).to_diagnostic())?;
@@ -493,6 +498,30 @@ fn mathlib(
     }
     report(out, &display, &summary, options.needed, started, mirrored);
     Ok(())
+}
+
+/// Replace each build file of the project at `root` that a Mathlib build
+/// tree links by a copy of its own, and remove the record of the tree. A
+/// project with no record costs one check for a file.
+fn copy_links(root: &Path, display: &Display<'_>) -> Result<(), Diagnostic> {
+    let copied = tree::unshare(root, |pid| {
+        display.event(MathlibEvent::WaitingForProject { pid });
+    })
+    .map_err(|e| e.to_diagnostic())?;
+    if let Some(files) = copied {
+        let out = display.out;
+        out.event(&Event::new("cache.copied_links", out.elapsed_ms()).field("files", files));
+        out.summary(&format!(
+            "Copied {} that a Mathlib build tree linked into the project",
+            format::count(files as u64, "build file", "build files")
+        ));
+    }
+    Ok(())
+}
+
+/// The process `pid` that holds a lock, for a message.
+pub(crate) fn who(pid: Option<u32>) -> String {
+    pid.map_or_else(|| "another process".to_owned(), |p| format!("process {p}"))
 }
 
 /// Whether `--mirror` or `ZAN_MIRROR` gives a mirror.
@@ -948,20 +977,32 @@ impl<'a> Display<'a> {
             }
             MathlibEvent::Note(message) => self.note(&message),
             MathlibEvent::WaitingForTree { pid } => {
-                self.out.event(
-                    &Event::new("cache.waiting_for_tree", self.out.elapsed_ms())
-                        .field("pid", pid.map(u64::from)),
+                self.waiting(
+                    "cache.waiting_for_tree",
+                    pid,
+                    "finish the Mathlib build tree",
                 );
-                if self.out.mode() != Mode::Json {
-                    let who = pid
-                        .map_or_else(|| "another process".to_owned(), |p| format!("process {p}"));
-                    self.clear();
-                    self.out.summary(&format!(
-                        "Waiting for {who} to finish the Mathlib build tree"
-                    ));
-                }
+            }
+            MathlibEvent::WaitingForProject { pid } => {
+                self.waiting(
+                    "cache.waiting_for_project",
+                    pid,
+                    "finish with the build files of the project",
+                );
             }
             _ => {}
+        }
+    }
+
+    /// Say that zan waits for the process `pid`, which holds a lock, to do
+    /// `what`. The JSON event has the type `kind`.
+    fn waiting(&self, kind: &str, pid: Option<u32>, what: &str) {
+        self.out
+            .event(&Event::new(kind, self.out.elapsed_ms()).field("pid", pid.map(u64::from)));
+        if self.out.mode() != Mode::Json {
+            self.clear();
+            self.out
+                .summary(&format!("Waiting for {} to {what}", who(pid)));
         }
     }
 

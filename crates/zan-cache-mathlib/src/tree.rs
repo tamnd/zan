@@ -32,7 +32,8 @@
 //! by default, so this can occur only after you set `hardlink`.
 //!
 //! The project keeps the id of its tree in [`RECORD`]. gc keeps the trees
-//! that a project names.
+//! that a project names. A project has a lock, [`LOCK`], for its record
+//! and its links (see [`ProjectLock`]).
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -55,6 +56,10 @@ use crate::{Event, Options};
 /// The file in a project that names the tree that it links, relative to
 /// the project.
 pub const RECORD: &str = ".lake/zan/mathlib-tree-v1";
+
+/// The lock file of [`RECORD`] and of the linked files of a project,
+/// relative to the project.
+pub const LOCK: &str = ".lake/zan/tree.lock";
 
 /// The version of the layout of a tree, in its marker.
 const FORMAT: u64 = 1;
@@ -262,6 +267,36 @@ pub(crate) fn lock(
     locked.map_err(Error::Store)
 }
 
+/// The lock of [`RECORD`] and of the linked files of one project, in
+/// [`LOCK`]. zan holds it while it links a tree into the project, while it
+/// replaces the links by copies, and while it removes [`RECORD`]. So a
+/// project never has a linked file and no [`RECORD`], and the `lake` proxy
+/// sees each project that links a tree.
+///
+/// The lock order is: first this lock, then the lock of the tree in the
+/// store (see [`lock`]). A process takes this lock only when it holds no
+/// lock of a tree and not this lock. So the functions that need it get the
+/// guard from their caller. zan does not delete the lock file.
+#[derive(Debug)]
+pub(crate) struct ProjectLock {
+    _file: zan_fs::LockFile,
+}
+
+impl ProjectLock {
+    /// Take the lock of the project at `root`. If another process holds
+    /// it, `on_wait` gets its process id, and zan waits.
+    pub(crate) fn take(root: &Path, on_wait: impl FnOnce(Option<u32>)) -> Result<Self, Error> {
+        let path = root.join(LOCK);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
+        }
+        let file = zan_fs::LockOptions::exclusive()
+            .lock(&path, on_wait)
+            .map_err(Error::ProjectLock)?;
+        Ok(Self { _file: file })
+    }
+}
+
 /// The files and the directories of a tree, relative to it.
 #[derive(Debug, Default)]
 struct Listing {
@@ -297,8 +332,14 @@ fn list(root: &Path) -> io::Result<Listing> {
 /// For each other module, also one that a plain unpack wrote, zan removes
 /// the trace and the build files, links the build files, copies the
 /// `.hash` files and copies the trace last. If zan stops in between, the
-/// module has no trace, and the next `get` links it again.
-pub(crate) fn link(project: &Project, plan: &Plan, threads: usize) -> Result<Linked, Error> {
+/// module has no trace, and the next `get` links it again. The caller
+/// holds the lock of the project.
+pub(crate) fn link(
+    project: &Project,
+    plan: &Plan,
+    threads: usize,
+    _lock: &ProjectLock,
+) -> Result<Linked, Error> {
     let tree = plan.dir.path();
     let listing = list(tree).map_err(|e| Error::io("read", tree, e))?;
     let root = project.root();
@@ -561,8 +602,14 @@ fn write_record(root: &Path, id: &str) -> Result<(), Error> {
 /// Remove [`RECORD`] from the project at `root`, after a `get` that
 /// unpacked into the project. gc then does not keep the tree for it. A
 /// project that still has a file with more than one name keeps the
-/// record, so that the `lake` proxy knows that it may link a tree.
-pub(crate) fn forget(root: &Path) -> Result<(), Error> {
+/// record, so that the `lake` proxy knows that it may link a tree. A
+/// project with no record needs no lock and no walk of its files.
+pub(crate) fn forget(root: &Path, report: &(dyn Fn(Event) + Sync)) -> Result<(), Error> {
+    if !root.join(RECORD).exists() {
+        return Ok(());
+    }
+    let _lock = ProjectLock::take(root, |pid| report(Event::WaitingForProject { pid }))?;
+    // Another process can have changed the project during the wait.
     let path = root.join(RECORD);
     if !path.exists() {
         return Ok(());
@@ -597,22 +644,38 @@ pub fn is_id(name: &str) -> bool {
 /// one name by a copy of its own (0644, with the time of the file), and
 /// then remove [`RECORD`]. After this, a Lake that writes its files in
 /// place cannot change a tree. The `lake` proxy calls this before it runs
-/// a Lake older than v4.29.0-rc1 in a project that has a record. The
-/// result is the number of files.
+/// a Lake older than v4.29.0-rc1 in a project that has a record, and
+/// `zan cache get --link-mode copy` calls it too.
+///
+/// zan holds the lock of the project (see [`LOCK`]) for this work. If
+/// another process holds it, `on_wait` gets its process id, and zan waits.
+/// The result is the number of files, or `None` when the project has no
+/// record. Then zan takes no lock and reads no directory.
 ///
 /// # Errors
 ///
-/// An error of the file system, for example a directory that zan cannot
-/// read or a copy that fails for lack of space.
-pub fn unshare(root: &Path) -> Result<usize, Error> {
+/// The lock, or an error of the file system, for example a directory that
+/// zan cannot read or a copy that fails for lack of space. Each file is
+/// a link or a full copy, and the record stays until all files are
+/// copies. So after an error the project still works, and the next call
+/// copies the rest.
+pub fn unshare(root: &Path, on_wait: impl FnOnce(Option<u32>)) -> Result<Option<usize>, Error> {
+    if !root.join(RECORD).exists() {
+        return Ok(None);
+    }
+    let _lock = ProjectLock::take(root, on_wait)?;
+    // Another process can have changed the project during the wait.
+    let record = root.join(RECORD);
+    if !record.exists() {
+        return Ok(None);
+    }
     let files = linked_files(root).map_err(|e| Error::io("read", root, e))?;
     for path in &files {
         copy_private(path, path, true)?;
     }
-    let record = root.join(RECORD);
     match zan_fs::remove_file(&record) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("remove", &record, e)),
-        _ => Ok(files.len()),
+        _ => Ok(Some(files.len())),
     }
 }
 
@@ -791,13 +854,106 @@ mod tests {
         fs::hard_link(&tree, lib.join("A.olean")).unwrap();
         fs::write(lib.join("A.trace"), "{}").unwrap();
         write_record(&root, &"c".repeat(64)).unwrap();
-        forget(&root).unwrap();
+        forget(&root, &|_| {}).unwrap();
         assert!(record(&root).is_some());
         assert_eq!(linked_files(&root).unwrap(), vec![lib.join("A.olean")]);
         fs::remove_file(&tree).unwrap();
-        forget(&root).unwrap();
+        forget(&root, &|_| {}).unwrap();
         assert_eq!(record(&root), None);
-        forget(&root).unwrap();
+        forget(&root, &|_| {}).unwrap();
+    }
+
+    /// A project at `dir/project` with one build file that is a link of
+    /// `dir/tree.olean`, and a record.
+    #[cfg(unix)]
+    fn linked_project(dir: &Path) -> (PathBuf, PathBuf) {
+        let root = dir.join("project");
+        let lib = root.join(".lake/packages/mathlib").join(LIB_DIR);
+        fs::create_dir_all(&lib).unwrap();
+        let tree = dir.join("tree.olean");
+        fs::write(&tree, "olean").unwrap();
+        fs::hard_link(&tree, lib.join("A.olean")).unwrap();
+        write_record(&root, &"c".repeat(64)).unwrap();
+        (root, lib.join("A.olean"))
+    }
+
+    // unshare waits for the lock of the project. It reads the record again
+    // after the wait, so it does nothing when another process copied the
+    // files and removed the record in the meantime.
+    #[cfg(unix)]
+    #[test]
+    fn unshare_waits_for_the_project_and_looks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, olean) = linked_project(dir.path());
+        let lock = ProjectLock::take(&root, |_| panic!("the lock is free")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn({
+            let root = root.clone();
+            move || unshare(&root, |pid| tx.send(pid).unwrap())
+        });
+        assert_eq!(rx.recv().unwrap(), Some(std::process::id()));
+        copy_private(&olean, &olean, true).unwrap();
+        zan_fs::remove_file(root.join(RECORD)).unwrap();
+        drop(lock);
+        assert_eq!(waiter.join().unwrap().unwrap(), None);
+        // The lock file stays.
+        assert!(root.join(LOCK).is_file());
+    }
+
+    // With no record, unshare takes no lock and makes no file.
+    #[cfg(unix)]
+    #[test]
+    fn unshare_of_a_project_with_no_record_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, olean) = linked_project(dir.path());
+        fs::remove_file(root.join(RECORD)).unwrap();
+        assert_eq!(unshare(&root, |_| panic!("no wait")).unwrap(), None);
+        assert!(!root.join(LOCK).exists());
+        assert_eq!(linked_files(&root).unwrap(), vec![olean]);
+    }
+
+    // A copy that fails leaves the link and the record, so the project
+    // still works, and the next unshare copies the file.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_copy_keeps_the_link_and_the_record() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if runs_as_root() {
+            #[allow(clippy::print_stderr, reason = "the test says why it does not run")]
+            {
+                eprintln!("skipped: root can write into a directory with mode 0555");
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, olean) = linked_project(dir.path());
+        // Make the lock file first, then let nobody write into the
+        // directory of the build file.
+        drop(ProjectLock::take(&root, |_| {}).unwrap());
+        let lib = olean.parent().unwrap().to_path_buf();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+        let failed = unshare(&root, |_| {});
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(failed, Err(Error::Io { op: "copy", .. })),
+            "{failed:?}"
+        );
+        assert_eq!(linked_files(&root).unwrap(), vec![olean.clone()]);
+        assert!(record(&root).is_some());
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+        assert_eq!(unshare(&root, |_| {}).unwrap(), Some(1));
+        assert_eq!(linked_files(&root).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(record(&root), None);
+        assert_eq!(fs::read(&olean).unwrap(), b"olean");
+    }
+
+    /// The test runs as root, who can write where the mode says no. A new
+    /// directory belongs to the user of the process.
+    #[cfg(unix)]
+    fn runs_as_root() -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        fs::metadata(dir.path()).unwrap().uid() == 0
     }
 
     #[cfg(unix)]
