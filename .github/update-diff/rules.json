@@ -1,0 +1,199 @@
+{
+  "about": [
+    "The written rules of update_diff: which difference between `zan update` and `lake update` is a documented one.",
+    "A difference has a path, a field, the value of Lake and the value of zan. A rule names it when each regular expression of the rule matches the whole value. A key that is absent matches all values.",
+    "`where` is `project` for the files of the project, `package` for the files of one package, and `message` for a line of the output.",
+    "The value `absent` means that the side has no such file. `modes` says for which run of zan the rule is valid. `hooks` is true for a rule that is valid only in a case with hooks.",
+    "The files, the packages and the exit code decide pass or fail. The lines of the output are counted apart. A line with no rule is a failure, and no rule matches a warning or an error of Lake. So a warning of Lake that zan does not show is a failure.",
+    "No rule can match lake-manifest.json, the set of packages, the commit, the URL or the source files of a package."
+  ],
+  "rules": [
+    {
+      "id": "D-9",
+      "spec": "14.12 D-9",
+      "modes": [
+        "compat",
+        "plain"
+      ],
+      "where": "package",
+      "path": "\\.git",
+      "field": "clone"
+    },
+    {
+      "id": "D-11",
+      "spec": "14.12 D-11, 8.5.4 newline policy",
+      "modes": [
+        "plain"
+      ],
+      "where": "project",
+      "path": "lean-toolchain",
+      "field": "final newline",
+      "lake": "no",
+      "zan": "yes"
+    },
+    {
+      "id": "zan-dir",
+      "spec": "14.2.1, the row `.lake/zan/`",
+      "modes": [
+        "compat",
+        "plain"
+      ],
+      "where": "project",
+      "path": "\\.lake/zan/.*",
+      "field": "file",
+      "lake": "absent"
+    },
+    {
+      "id": "lake-config",
+      "spec": "14.2.1, the rows `.lake/config/` and `.lake/lakefile.olean`",
+      "modes": [
+        "compat",
+        "plain"
+      ],
+      "path": "\\.lake/(config/.*|lakefile\\.olean(\\.lock|\\.trace)?)",
+      "field": "file",
+      "zan": "absent"
+    },
+    {
+      "id": "lake-config",
+      "spec": "14.2.1, the rows `.lake/config/` and `.lake/lakefile.olean`. With hooks, zan starts the real Lake, which writes them",
+      "modes": [
+        "compat",
+        "plain"
+      ],
+      "hooks": true,
+      "path": "\\.lake/(config/.*|lakefile\\.olean(\\.lock|\\.trace)?)",
+      "field": "file"
+    },
+    {
+      "id": "8.5.1-2",
+      "spec": "8.5.1 item 2, unknown names",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in zan",
+      "zan": "error\\[Z0303\\].*"
+    },
+    {
+      "id": "8.5.1-3-4",
+      "spec": "8.5.1 items 3 and 4, warnings about pins",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in zan",
+      "zan": "warning\\[Z0408\\].*|\\S+: .+ pins [0-9a-f]{7}( \\(inputRev \"[^\"]*\"\\))?, .+ pins [0-9a-f]{7}( \\(inputRev \"[^\"]*\"\\))?|Mathlib pins \\S+(, \\S+)* too\\. With another pin, the Mathlib cache does not fit, .*|Lake does not use the pins of Mathlib for \\S+(, \\S+)*, so the Mathlib cache does not fit, .*|hint: To choose the pins? yourself, make (it a direct dependency|them direct dependencies): `zan update .+ --promote`|hint: Or change the order of the `require`s: Lake uses the pin that it meets first|hint: Or run `zan update --resolver pubgrub` \\(a preview\\): .*"
+    },
+    {
+      "id": "8.5.1-1",
+      "spec": "8.5.1 item 1, nothing to do",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in zan",
+      "zan": "Already up to date \\(\\d+ packages? checked in [^)]*\\)"
+    },
+    {
+      "id": "8.5.1-5",
+      "spec": "8.5.1 item 5, the change table",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in zan",
+      "zan": "Package +Old +New +Why|\\S+ +(-|[0-9a-f]{7}|\\.\\S*) +(-|[0-9a-f]{7}|\\.\\S*) +(new(, (follows the manifest of|required by) \\S+)?|follows the manifest of \\S+|the (URL|path|source) changed|inputRev is now \"[^\"]*\"|inputRev \"[^\"]*\" moved|the default branch moved|removed)"
+    },
+    {
+      "id": "8.5.1-6",
+      "spec": "8.5.1 item 6 and 8.5.4, no restart of Lake through elan",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in Lake",
+      "lake": "info: (restarting Lake via Elan|downloading https://releases\\.lean-lang\\.org/\\S+|installing \\S*/toolchains/\\S+)"
+    },
+    {
+      "id": "8.5.1-6",
+      "spec": "8.5.1 item 6 and 8.5.4, no restart of Lake through elan",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in zan",
+      "zan": "note: the toolchain is now \\S+, so zan runs the update again"
+    },
+    {
+      "id": "8.5.1-7",
+      "spec": "8.5.1 item 7 and 8.5.7, hooks",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in zan",
+      "zan": "warning: zan did not run the `post_update` hook of `mathlib`; it only gets the build cache, so run `zan cache get`|Running post_update hooks via Lake: .*"
+    },
+    {
+      "id": "8.5.1-7",
+      "spec": "8.5.1 item 7 and 8.5.7, hooks",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in Lake",
+      "lake": "info: [^ :]+: running post-update hooks"
+    },
+    {
+      "id": "text-git",
+      "spec": "8.5.1, the new entry on messages: the messages of zan are its own, not the messages of `lake update`",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in Lake",
+      "lake": "info: [^ :]+: (materializing new dependency|cloning \\S+|fetching revision '[^']*' from \\S+|checking out revision '[0-9a-f]+'|updating .*)"
+    },
+    {
+      "id": "text-same-toolchain",
+      "spec": "8.5.1, the new entry on messages: the messages of zan are its own, not the messages of `lake update`",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in Lake",
+      "lake": "info: toolchain not updated; already up-to-date"
+    },
+    {
+      "id": "text-written",
+      "spec": "8.5.1, the new entry on messages: the messages of zan are its own, not the messages of `lake update`",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in zan",
+      "zan": "the manifest is up to date|wrote (lake-manifest\\.json|lean-toolchain)( and (lake-manifest\\.json|lean-toolchain))?"
+    },
+    {
+      "id": "text-path",
+      "spec": "8.5.1, the new entry on messages: the messages of zan are its own, not the messages of `lake update`",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in Lake",
+      "lake": "PROJECT/\\.lake/packages/\\S+"
+    },
+    {
+      "id": "text-path",
+      "spec": "8.5.1, the new entry on messages: the messages of zan are its own, not the messages of `lake update`",
+      "modes": [
+        "plain"
+      ],
+      "where": "message",
+      "field": "only in zan",
+      "zan": "\\.lake/packages/\\S+"
+    }
+  ]
+}

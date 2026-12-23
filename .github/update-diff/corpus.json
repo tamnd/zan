@@ -1,0 +1,347 @@
+[
+  {
+    "name": "lean-dojo/LeanCopilot",
+    "url": "https://github.com/lean-dojo/LeanCopilot",
+    "rev": "4e12e03b20a97a65a595c8a68770ec7f1c308665",
+    "toolchain": "leanprover/lean4:v4.37.1",
+    "config": "lakefile.lean",
+    "older": {
+      "rev": "7e6c34f9489de7336688745e7ca7e59a50aab7c1",
+      "toolchain": "leanprover/lean4:v4.36.0"
+    }
+  },
+  {
+    "name": "Paper-Proof/paperproof",
+    "url": "https://github.com/Paper-Proof/paperproof",
+    "rev": "86dd2b804aec63768b6f2359f570c912abfdbf06",
+    "toolchain": "leanprover/lean4:v4.29.0-rc8",
+    "config": "lakefile.lean"
+  },
+  {
+    "name": "verse-lab/veil",
+    "url": "https://github.com/verse-lab/veil",
+    "rev": "d618dab314bf67d96f78e1ef226e9b2eb45f9080",
+    "toolchain": "leanprover/lean4:v4.36.0",
+    "config": "lakefile.lean",
+    "older": {
+      "rev": "578ec0b77a0936cb502e15bdb468047211abd6b9",
+      "toolchain": "leanprover/lean4:v4.35.0"
+    }
+  },
+  {
+    "name": "leanprover/verso",
+    "url": "https://github.com/leanprover/verso",
+    "rev": "f04420487e7fef86817dccfd6083ea51f408f3c7",
+    "toolchain": "leanprover/lean4:v4.38.0-rc2",
+    "config": "lakefile.lean",
+    "hooks": "added",
+    "older": {
+      "rev": "80551c0bc4ff3bdf8c7f5b7f64f801f306dc1ab9",
+      "toolchain": "leanprover/lean4:v4.38.0-rc1"
+    }
+  },
+  {
+    "name": "leanprover-community/lean4-metaprogramming-book",
+    "url": "https://github.com/leanprover-community/lean4-metaprogramming-book",
+    "rev": "00398dd3782fb7612ab91851476c2b981ed22830",
+    "toolchain": "leanprover/lean4:v4.37.0",
+    "config": "lakefile.lean",
+    "older": {
+      "rev": "1e0a8c5b9e7b92484a7565c3b9105efeee518160",
+      "toolchain": "leanprover/lean4:v4.37.0-rc2"
+    }
+  },
+  {
+    "name": "leanprover-community/ProofWidgets4",
+    "url": "https://github.com/leanprover-community/ProofWidgets4",
+    "rev": "1e899575261fdacba2dfae571817964af264aee9",
+    "toolchain": "leanprover/lean4:v4.38.0-rc2",
+    "config": "lakefile.lean"
+  },
+  {
+    "name": "cmu-l3/llmlean",
+    "url": "https://github.com/cmu-l3/llmlean",
+    "rev": "dd16b8c85eff4bb59f89741fb2d25893614f67ed",
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "config": "lakefile.lean"
+  },
+  {
+    "name": "leanprover-community/lean-auto",
+    "url": "https://github.com/leanprover-community/lean-auto",
+    "rev": "5243d4b87ca694e93b5d9732abc00df0c6d8fe62",
+    "toolchain": "leanprover/lean4:v4.37.0",
+    "config": "lakefile.lean"
+  },
+  {
+    "name": "leanprover-community/batteries",
+    "url": "https://github.com/leanprover-community/batteries",
+    "rev": "d733b2eca872d90737392186b2180126595e9420",
+    "toolchain": "leanprover/lean4:v4.38.0-rc2",
+    "config": "lakefile.toml"
+  },
+  {
+    "name": "leanprover-community/aesop",
+    "url": "https://github.com/leanprover-community/aesop",
+    "rev": "f87ccd51e281863b9c2122609584fed4e6146ead",
+    "toolchain": "leanprover/lean4:v4.38.0-rc2",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "81b3292c3757f0e7ba906c9ddfd36aa22f6bccd6",
+      "toolchain": "leanprover/lean4:v4.38.0-rc1"
+    }
+  },
+  {
+    "name": "strata-org/Strata",
+    "url": "https://github.com/strata-org/Strata",
+    "rev": "f4cb7326176c5fba373d7ee8f4a207147ca47157",
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "085caf19227bed69550b049ff44b5e71b1a74b85",
+      "toolchain": "leanprover/lean4:v4.35.0"
+    }
+  },
+  {
+    "name": "digama0/lean4lean",
+    "url": "https://github.com/digama0/lean4lean",
+    "rev": "d0d21c1f65677ea6b6cbf302e3c5f4b5d55c1436",
+    "toolchain": "leanprover/lean4:v4.36.0",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "b73a4e74c5a6ac59800d64c08f79d3f3b746dd0c",
+      "toolchain": "leanprover/lean4:v4.35.0"
+    }
+  },
+  {
+    "name": "konne88/functorio",
+    "url": "https://github.com/konne88/functorio",
+    "rev": "d4d09d0c7ee9d76eedf852b322022a979ec7063f",
+    "toolchain": "leanprover/lean4:v4.20.1",
+    "config": "lakefile.toml"
+  },
+  {
+    "name": "leanprover/comparator",
+    "url": "https://github.com/leanprover/comparator",
+    "rev": "865edc14486c3388e9225daa971da8e157488c3e",
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "ca04cfc72b550331658ec314bf47685281bfd4bf",
+      "toolchain": "leanprover/lean4:v4.35.0-rc4"
+    }
+  },
+  {
+    "name": "plclub/sf-in-lean",
+    "url": "https://github.com/plclub/sf-in-lean",
+    "rev": "a911f31c05703c3028a2c6a922c8044ca71514f6",
+    "toolchain": "leanprover/lean4:v4.34.0",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "7e37b1c62d2c836658f4d3a858cfc2ac41824bb5",
+      "toolchain": "leanprover/lean4:v4.34.0"
+    }
+  },
+  {
+    "name": "leanprover-community/repl",
+    "url": "https://github.com/leanprover-community/repl",
+    "rev": "2fcea87375902135ed734335dfbe21f2025ce548",
+    "toolchain": "leanprover/lean4:v4.38.0-rc2",
+    "config": "lakefile.toml"
+  },
+  {
+    "name": "leanprover-community/mathlib4",
+    "url": "https://github.com/leanprover-community/mathlib4",
+    "rev": "c10f854c9b9a25b59f38fb7c358cfac0b3ef2d39",
+    "toolchain": "leanprover/lean4:v4.38.0-rc2",
+    "config": "lakefile.lean",
+    "older": {
+      "rev": "59eeb892afd065d2c2235b764388c2ea2f47e00b",
+      "toolchain": "leanprover/lean4:v4.38.0-rc1"
+    }
+  },
+  {
+    "name": "teorth/analysis",
+    "url": "https://github.com/teorth/analysis",
+    "rev": "554b68e71ada4b4af7d48e860179a67400fc4ec7",
+    "toolchain": "leanprover/lean4:v4.36.0",
+    "config": "lakefile.lean",
+    "older": {
+      "rev": "928448a594a68a365df6958bcfa14d8a1c91cb1a",
+      "toolchain": "leanprover/lean4:v4.35.0"
+    }
+  },
+  {
+    "name": "anthropics/fermats-last-theorem",
+    "url": "https://github.com/anthropics/fermats-last-theorem",
+    "rev": "6e837e75355538c7f80bab5b956861e86c4eacc2",
+    "toolchain": "leanprover/lean4:v4.33.1",
+    "config": "lakefile.lean",
+    "older": {
+      "revs": {
+        "mathlib": "641fbd329d4ffb62bef83c51f54088469056bd36"
+      }
+    }
+  },
+  {
+    "name": "lecopivo/SciLean",
+    "url": "https://github.com/lecopivo/SciLean",
+    "rev": "587126a7fa3ae36eedf92b4e997bbd9046f99397",
+    "toolchain": "leanprover/lean4:v4.28.0-rc1",
+    "config": "lakefile.lean",
+    "older": {
+      "rev": "6398120c66718d8d992fd454d6bc03b8054ced53",
+      "toolchain": "leanprover/lean4:v4.20.1"
+    }
+  },
+  {
+    "name": "leanprover-community/NNG4",
+    "url": "https://github.com/leanprover-community/NNG4",
+    "rev": "7d84b801ceb2e768adedd185b3bda8d0130f0cb6",
+    "toolchain": "leanprover/lean4:v4.37.0",
+    "config": "lakefile.lean",
+    "hooks": "packages",
+    "older": {
+      "rev": "e64e9a071b654e1c1b71d72f2f8b43cfee92e414",
+      "toolchain": "leanprover/lean4:v4.37.0"
+    }
+  },
+  {
+    "name": "ufmg-smite/lean-smt",
+    "url": "https://github.com/ufmg-smite/lean-smt",
+    "rev": "412049cbdcb2c2c099462254dcecb7b7ae20d55e",
+    "toolchain": "leanprover/lean4:v4.37.0",
+    "config": "lakefile.lean",
+    "older": {
+      "rev": "253c9233ae636fb2665b44f05f72909019eb8f7d",
+      "toolchain": "leanprover/lean4:v4.36.0"
+    }
+  },
+  {
+    "name": "lean-dojo/TorchLean",
+    "url": "https://github.com/lean-dojo/TorchLean",
+    "rev": "4da8d63bb7072b85f0b76188a965ed9668245e76",
+    "toolchain": "leanprover/lean4:v4.37.0",
+    "config": "lakefile.lean",
+    "older": {
+      "rev": "e4115f83febfc4d298603b596db44d2a7e4ac0b9",
+      "toolchain": "leanprover/lean4:v4.37.0"
+    }
+  },
+  {
+    "name": "midspiral/LemmaScript",
+    "url": "https://github.com/midspiral/LemmaScript",
+    "rev": "c1e81164d2233379e67e2ba4d910b7a801cfbf8c",
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "config": "lakefile.lean",
+    "replaces": "ImperialCollegeLondon/formalising-mathematics-2024",
+    "reason": "formalising-mathematics-2024 pins leanprover/lean4:v4.5.0-rc1, and GitHub publishes no SHA-256 for that release, so zan declines to install it (Z0503) and elan has no lake to compare. The replacement is the next package of the same cell (mathlib, lakefile.lean) by the rule of select.py on the same reservoir-index checkout.",
+    "older": {
+      "rev": "e621f548607e9e09f083912ccf663da246e7a07c",
+      "toolchain": "leanprover/lean4:v4.34.0"
+    }
+  },
+  {
+    "name": "openai/NavierStokesAndEuler",
+    "url": "https://github.com/openai/NavierStokesAndEuler",
+    "rev": "f9e8bc5b38b6e212696e8a30e3e91517af887bbd",
+    "toolchain": "leanprover/lean4:v4.34.0-rc2",
+    "config": "lakefile.toml",
+    "older": {
+      "revs": {
+        "Comparator": "5f2b56b4395b3561a5ec72c1a0c93d17ced9a3ce",
+        "mathlib": "dc30148764c51703bf88996506d6731c04393b85"
+      }
+    }
+  },
+  {
+    "name": "google-deepmind/formal-conjectures",
+    "url": "https://github.com/google-deepmind/formal-conjectures",
+    "rev": "2b2948b71928c7ed08fd6f32622d83f8379fc77b",
+    "toolchain": "leanprover/lean4:v4.34.1",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "1888ddd409b7063999cf825847611f92f786f481",
+      "toolchain": "leanprover/lean4:v4.34.1"
+    }
+  },
+  {
+    "name": "ulfjack/ryu",
+    "url": "https://github.com/ulfjack/ryu",
+    "rev": "4c0618b0e44f7ef027ebae05d2cc7812048f7c8f",
+    "toolchain": "leanprover/lean4:v4.27.0-rc1",
+    "config": "lakefile.toml",
+    "older": {
+      "revs": {
+        "mathlib": "ec195f6866c5ad252ae73db27bb94c4289eaf17d"
+      }
+    }
+  },
+  {
+    "name": "ImperialCollegeLondon/FLT",
+    "url": "https://github.com/ImperialCollegeLondon/FLT",
+    "rev": "86225c8a025d5407116db2fa120845c56600b885",
+    "toolchain": "leanprover/lean4:v4.37.0-rc1",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "d8c19373a2800e8c658e5a8aa59d87f565ef30c7",
+      "toolchain": "leanprover/lean4:v4.36.0"
+    }
+  },
+  {
+    "name": "leanprover-community/physlib",
+    "url": "https://github.com/leanprover-community/physlib",
+    "rev": "99654613faec4515bf9e8bbf7f9eed101784b78d",
+    "toolchain": "leanprover/lean4:v4.37.1",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "1086452ebb02c5a1390630040c8ccf2f857d510e",
+      "toolchain": "leanprover/lean4:v4.37.0"
+    }
+  },
+  {
+    "name": "leanprover/cslib",
+    "url": "https://github.com/leanprover/cslib",
+    "rev": "9f38e78873843c91d6cdd65feb01e715844091e2",
+    "toolchain": "leanprover/lean4:v4.38.0-rc2",
+    "config": "lakefile.toml",
+    "hooks": "packages",
+    "older": {
+      "rev": "700f9ee9b42ef678a1aaa54c66761092be790a32",
+      "toolchain": "leanprover/lean4:v4.38.0-rc1"
+    }
+  },
+  {
+    "name": "leanprover-community/mathematics_in_lean",
+    "url": "https://github.com/leanprover-community/mathematics_in_lean",
+    "rev": "cff01285931648054c4fe6817baed0ccd45c0372",
+    "toolchain": "leanprover/lean4:v4.34.0",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "61e5f3805be00ad08835cc6643c3a64081ed8f02",
+      "toolchain": "leanprover/lean4:v4.31.0"
+    }
+  },
+  {
+    "name": "teorth/equational_theories",
+    "url": "https://github.com/teorth/equational_theories",
+    "rev": "c680a76783d26778c910823416cc40a48df7518d",
+    "toolchain": "leanprover/lean4:v4.29.1",
+    "config": "lakefile.toml",
+    "older": {
+      "rev": "4de9edc31039067b55003794b06a34c483e143bf",
+      "toolchain": "leanprover/lean4:v4.20.1"
+    }
+  },
+  {
+    "name": "Verilean/sparkle",
+    "url": "https://github.com/Verilean/sparkle",
+    "rev": "5818b1460bd0221a798fe880a1e02a950503eb4d",
+    "toolchain": "leanprover/lean4:v4.36.0",
+    "config": "lakefile.lean",
+    "reason": "Extra package, not in the 0.0.6 corpus. The rule of select.py gives it today in the cell (no mathlib, lakefile.lean) in place of leanprover-community/lean-auto. Probable cause: the HEAD request for its lakefile at raw.githubusercontent.com failed during the selection of Dec 22, so select.py skipped it then. lean-auto stays, so the other packages are the same as in the 0.0.6 run.",
+    "older": {
+      "rev": "fc2b148938fe21a6214c4dc38fe29b3303edbc82",
+      "toolchain": "leanprover/lean4:v4.28.0"
+    }
+  }
+]

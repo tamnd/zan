@@ -10,15 +10,16 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan build --allow-build[=PKG,...]` and `ZAN_ALLOW_BUILD=all|PKG,...` let Lake compile these dependencies, with one warning (Z0211) for each package. `zan cache get` for Mathlib now writes `.lake/zan/cache-get-v1.json`, so that the error can say whether a get ran for this Mathlib commit and toolchain.
 - `ZAN_BUILD_GATE=1` is a preview that adds the same check to `lake build` through the proxy, for the flags that the check knows; for other flags, targets and states of the project, Lake runs as before.
 
-### For zan developers
-
-- The plan of an executable now has its root module and the imports of the root, with the settings of the executable, as Lake builds them. If a library also has the root, zan plans it only if that library is in the same package and builds it the same. The link of the executable is still not planned.
-- CI on Windows tests block cloning on a Dev Drive (ReFS). No command of zan uses clones on Windows, and `zan doctor` now says so in place of "clone works".
-
 ### Changed
 
 - On Windows, `zan doctor` now says what an administrator gives up with a Defender exclusion for the store, and that the `.lake` directory of a project is not in the store. If the real-time protection of Defender is off, it says so in place of the command. The command is now also correct for a path that contains a quote. zan only shows the command, and never runs it or changes a Defender setting.
 - `zan plan` for all of Mathlib takes 1.7 s and not 7.2 s when the build files are not in memory (4 cores, GitHub runner). While zan checks the modules, up to 16 threads read the `.trace` and `.hash` files of the next ones, so that `zan plan`, `zan why-rebuild`, `zan build` and the build gate wait less for the disk. Each check still reads the file itself, and the threads stop early when the files are already in memory.
+
+### For zan developers
+
+- The plan of an executable now has its root module and the imports of the root, with the settings of the executable, as Lake builds them. If a library also has the root, zan plans it only if that library is in the same package and builds it the same. The link of the executable is still not planned.
+- CI on Windows tests block cloning on a Dev Drive (ReFS). No command of zan uses clones on Windows, and `zan doctor` now says so in place of "clone works".
+- A new workflow, `update_diff`, compares `zan update` and `zan update --lake-compat` with `lake update`, and the lakefile probe with Lake, on 33 pinned projects. Each difference must match a written rule for a documented divergence. Start it with `gh workflow run update-diff.yml`.
 
 ## 0.0.10 - 2026-12-23
 
