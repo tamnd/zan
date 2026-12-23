@@ -41,7 +41,7 @@ use crate::plan::{Lakefiles, Project};
 
 mod moved;
 
-pub(crate) use moved::{Moved, Mover, decide as moved, movers};
+pub(crate) use moved::{Git2, Moved, Mover, OVERRIDES, by_hand, decide as moved, movers};
 
 /// The variable that turns on the gate of the `lake` proxy.
 const GATE_VAR: &str = "ZAN_BUILD_GATE";
@@ -484,7 +484,7 @@ fn files_cause(
 }
 
 /// The first 7 characters of a commit.
-fn short(rev: &str) -> &str {
+pub(crate) fn short(rev: &str) -> &str {
     rev.get(..7).unwrap_or(rev)
 }
 

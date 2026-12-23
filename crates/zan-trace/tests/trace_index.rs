@@ -45,6 +45,7 @@ fn lib(dir: &Path, name: &str) -> Library {
         custom_deps: None,
         known_dep: None,
         unknown: None,
+        checkout: None,
     }
 }
 
@@ -302,7 +303,7 @@ fn step(p: &Project, ws: &mut Workspace, rng: &mut Rng, n: usize) -> String {
         return "checkout".to_owned();
     }
     let file = files[rng.below(files.len())].clone();
-    match rng.below(14) {
+    match rng.below(15) {
         k @ 0..=6 => change_file(p, &file, k, rng),
         7 => {
             checkout(p);
@@ -326,6 +327,14 @@ fn step(p: &Project, ws: &mut Workspace, rng: &mut Rng, n: usize) -> String {
                 githash.push('0');
             }
             "toolchain".to_owned()
+        }
+        13 => {
+            let checkout = &mut ws.packages[0].libs[0].checkout;
+            *checkout = match checkout {
+                None => Some("another commit".to_owned()),
+                Some(_) => None,
+            };
+            "commit of the package dep".to_owned()
         }
         _ => "nothing".to_owned(),
     }
