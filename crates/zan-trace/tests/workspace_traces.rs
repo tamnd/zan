@@ -597,6 +597,154 @@ fn a_changed_source_differs_and_its_importers_may_build() {
     assert_eq!(class_of(&reports, "Pre"), &Class::SameTree);
 }
 
+/// An option of the library changed, and each module of it builds, also the
+/// modules whose imports build first.
+#[test]
+fn a_module_with_a_changed_option_builds_whatever_its_imports_get() {
+    for tag in TAGS {
+        let dir = copy(tag);
+        let mut ws = workspace(dir.path(), tag);
+        for lib in ws.packages.iter_mut().flat_map(|p| &mut p.libs) {
+            lib.options
+                .insert(Name::parse("maxRecDepth"), OptionValue::Nat(1000));
+        }
+        for r in trace_workspace(&ws) {
+            let at = format!("{tag} {}", r.module);
+            let (Class::Differs(d) | Class::Recorded(Some(d))) = &r.class else {
+                panic!("{at}: {:?}", r.class);
+            };
+            assert_eq!(
+                d.path.first().map(String::as_str),
+                Some("options"),
+                "{at}: {d}"
+            );
+            assert!(
+                matches!(&r.action, Action::Builds(why) if why.contains("options")),
+                "{at}: {:?}",
+                r.action
+            );
+        }
+    }
+}
+
+/// With another `Lean`, each module builds because of the toolchain, also
+/// if the two versions of Lake write the trace in different forms.
+#[test]
+fn another_toolchain_is_the_first_difference() {
+    for old in TAGS {
+        for new in TAGS.iter().filter(|new| **new != old) {
+            let dir = copy(old);
+            let mut ws = workspace(dir.path(), old);
+            let now = workspace(dir.path(), new);
+            (ws.tag, ws.toolchain) = (now.tag, now.toolchain);
+            for r in trace_workspace(&ws) {
+                let at = format!("{old} to {new}: {}", r.module);
+                let (Class::Differs(d) | Class::Recorded(Some(d))) = &r.class else {
+                    panic!("{at}: {:?}", r.class);
+                };
+                assert!(
+                    d.path.is_empty() && d.ours.starts_with("\"Lean "),
+                    "{at}: {d}"
+                );
+                assert!(d.disk.starts_with("\"Lean "), "{at}: {d}");
+                assert!(
+                    matches!(r.action, Action::Builds(_)),
+                    "{at}: {:?}",
+                    r.action
+                );
+            }
+        }
+    }
+}
+
+/// Each setting of a module is an input of its own, and a module with none
+/// changed waits for its imports.
+#[test]
+fn the_own_inputs_of_a_module_whose_import_builds() {
+    type Edit = fn(&mut Workspace, &Path);
+    let tag = "v4.37.0";
+    let edits: [(&str, Edit, &str); 6] = [
+        ("nothing", |_, _| {}, ""),
+        ("source", |_, b| append(b), "B.lean: zan"),
+        (
+            "leanArgs",
+            |ws, _| ws.packages[1].libs[0].lean_args.push("-q".to_owned()),
+            "Module.leanArgs: #[-DmaxHeartbeats=400000, -q]",
+        ),
+        (
+            "package id",
+            |ws, _| ws.packages[1].id = Some("other".to_owned()),
+            "Package.id?: (some other)",
+        ),
+        (
+            "platform",
+            |ws, _| ws.packages[1].libs[0].platform_independent = Some(false),
+            "zan \"x86_64-unknown-linux-gnu\", disk no input",
+        ),
+        // zan does not know the options, and the source is the same.
+        (
+            "unknown setting",
+            |ws, _| {
+                let lib = &mut ws.packages[1].libs[0];
+                lib.options = LeanOptions::new();
+                lib.unknown = Some("`buildType`".to_owned());
+            },
+            "",
+        ),
+    ];
+    for (what, edit, wanted) in edits {
+        let dir = copy(tag);
+        append(&dir.path().join("pmod").join("Pmod").join("A.lean"));
+        let mut ws = workspace(dir.path(), tag);
+        edit(
+            &mut ws,
+            &dir.path().join("pmod").join("Pmod").join("B.lean"),
+        );
+        let reports = trace_workspace(&ws);
+        match action_of(&reports, "Pmod.B") {
+            Action::Builds(why) => {
+                assert!(!wanted.is_empty() && why.contains(wanted), "{what}: {why}");
+                assert!(matches!(class_of(&reports, "Pmod.B"), Class::Differs(_)));
+            }
+            Action::Unknown(Unknown::Config(_)) if what == "unknown setting" => {}
+            other => assert!(
+                wanted.is_empty() && matches!(other, Action::MayBuild(_)),
+                "{what}: {other:?}"
+            ),
+        }
+    }
+}
+
+/// With outputs of the package in Lake's artifact cache, Lake can restore
+/// the module, so zan does not say that it builds.
+#[test]
+fn a_changed_module_may_build_if_the_cache_has_outputs() {
+    let tag = "v4.37.0";
+    let dir = copy(tag);
+    let pmod = dir.path().join("pmod").join("Pmod");
+    append(&pmod.join("A.lean"));
+    append(&pmod.join("B.lean"));
+    let mut ws = workspace(dir.path(), tag);
+    ws.packages[1].cache_read = true;
+    let may = |ws: &Workspace| {
+        let reports = trace_workspace(ws);
+        assert!(matches!(class_of(&reports, "Pmod.B"), Class::Differs(_)));
+        matches!(action_of(&reports, "Pmod.B"), Action::MayBuild(_))
+    };
+    // The outputs in the trace are for the old source.
+    assert!(!may(&ws));
+    let outputs = ws.lake_cache.join("outputs").join("pmod");
+    std::fs::create_dir_all(&outputs).unwrap();
+    std::fs::write(outputs.join("0123456789abcdef.json"), "{}").unwrap();
+    assert!(may(&ws));
+}
+
+fn append(source: &Path) {
+    let mut text = read(source);
+    text.push_str("\ndef changed := 1\n");
+    std::fs::write(source, text).unwrap();
+}
+
 /// Lake checks out another commit of `dep` before it builds, so the files on
 /// the disk say nothing: zan cannot tell for the package and its importers.
 #[test]

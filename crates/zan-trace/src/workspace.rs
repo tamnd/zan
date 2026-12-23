@@ -473,13 +473,15 @@ impl Context<'_> {
 
     /// Whether Lake can find the outputs of a module of the package in
     /// its artifact cache: the package reads the cache, and the cache has
-    /// outputs for the package or the trace names outputs.
-    fn may_restore(&self, p: usize, saved: &Saved) -> bool {
+    /// outputs for the package or the trace names outputs. With `changed`,
+    /// the input hash is surely not the one of the trace, so the outputs of
+    /// the trace do not count.
+    fn may_restore(&self, p: usize, saved: &Saved, changed: bool) -> bool {
         let pkg = &self.ws.packages[p];
         if !pkg.cache_read {
             return false;
         }
-        if saved.file().is_some_and(|f| f.outputs.is_some()) {
+        if !changed && saved.file().is_some_and(|f| f.outputs.is_some()) {
             return true;
         }
         *self.restorable[p]
@@ -1092,7 +1094,8 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
         probe::spoil();
     }
     let computed = compute(cx, id, (pi, lib), saved.file(), done);
-    let class = class_of(&saved, &computed, &path, &node.source_path);
+    let own = own_change(cx, node, (pkg, lib), saved.file(), &computed);
+    let class = class_of(&saved, &computed, own.as_ref(), &path, &node.source_path);
     let notes: Vec<&str> = imports().filter_map(|d| d.note.as_deref()).collect();
     let item = fetch::Item {
         name: &node.name,
@@ -1101,7 +1104,16 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
         epoch: cx.epoch.unwrap_or(Epoch::V4_36),
         trace: &path,
     };
-    let (fetched, info) = act(cx, pi, lib, &item, &saved, &class, computed, &notes);
+    let (fetched, info) = act(
+        cx,
+        pi,
+        lib,
+        &item,
+        &saved,
+        (&class, own.as_ref()),
+        computed,
+        &notes,
+    );
     let export = match (&fetched.artifacts, info, cx.epoch) {
         (Some(arts), Some(info), Some(epoch)) => {
             match ExportInfo::new(
@@ -1129,10 +1141,62 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
     }
 }
 
-/// How the computed trace compares with the trace on the disk.
+/// The first input of the module itself that changed since the trace on the
+/// disk: the toolchain, the source, the options or another setting, but not
+/// an import. With another value there, Lake computes another `depHash`,
+/// whatever the imports get, so this needs no artifacts of the imports.
+fn own_change(
+    cx: &Context<'_>,
+    node: &Node,
+    (pkg, lib): (&Package, &Library),
+    file: Option<&TraceFile>,
+    computed: &Result<(Outcome, ImportInfo), Blocked>,
+) -> Option<Difference> {
+    let file = file.filter(|f| !f.inputs.is_empty())?;
+    match computed {
+        Ok((Outcome::Known(t) | Outcome::Recorded(t), _)) => {
+            return (t.hash != file.dep_hash)
+                .then(|| own_difference(t, file, &node.source_path, true))?;
+        }
+        Ok((Outcome::Unknown(why), _)) | Err(Blocked::Unknown(why))
+            if !builds_without_hash(why) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    let source = source_bytes(node).ok()?;
+    let input = ModuleInput {
+        name: &node.name,
+        source_path: &node.source_path,
+        source: &source,
+        is_module: node.header.is_module,
+        imports: &ImportInfo::new(&node.name, node.header.is_module, &[]),
+        package: &pkg.name,
+        package_id: pkg.id.as_deref(),
+        library: &lib.name,
+        extra_dep: ExtraDep::Plain,
+        options: &lib.options,
+        lean_args: &lib.lean_args,
+        platform_independent: lib.platform_independent,
+        platform_target: cx.ws.platform_target.as_deref(),
+        native_libs: None,
+        toolchain: &cx.ws.toolchain,
+    };
+    match module_trace(cx.epoch?, &input) {
+        // With a setting that zan does not know, only the toolchain and the
+        // source are sure.
+        Outcome::Known(t) => own_difference(&t, file, &node.source_path, lib.unknown.is_none()),
+        _ => None,
+    }
+}
+
+/// How the computed trace compares with the trace on the disk. `own` is the
+/// result of [`own_change`].
 fn class_of(
     saved: &Saved,
     computed: &Result<(Outcome, ImportInfo), Blocked>,
+    own: Option<&Difference>,
     path: &Path,
     source_path: &str,
 ) -> Class {
@@ -1141,6 +1205,10 @@ fn class_of(
         (Saved::Invalid(e), _) => {
             Class::Unknown(Unknown::Trace(format!("{}: {e}", path.display())))
         }
+        (Saved::Ok(_), Ok((Outcome::Recorded(_), _))) if own.is_some() => {
+            Class::Recorded(own.cloned())
+        }
+        (Saved::Ok(_), _) if let Some(own) = own => Class::Differs(own.clone()),
         (Saved::Ok(file), Ok((Outcome::Known(t), _))) => classify(true, t, file, source_path),
         (Saved::Ok(file), Ok((Outcome::Recorded(t), _))) => classify(false, t, file, source_path),
         (Saved::Ok(_), Ok((Outcome::Unknown(why), _)) | Err(Blocked::Unknown(why))) => {
@@ -1153,7 +1221,7 @@ fn class_of(
 }
 
 /// What Lake does with the module, and the import information of the
-/// module if its trace is computed.
+/// module if its trace is computed. `own` is the result of [`own_change`].
 #[allow(clippy::too_many_arguments)]
 fn act(
     cx: &Context<'_>,
@@ -1161,7 +1229,7 @@ fn act(
     lib: &Library,
     item: &fetch::Item<'_>,
     saved: &Saved,
-    class: &Class,
+    (class, own): (&Class, Option<&Difference>),
     computed: Result<(Outcome, ImportInfo), Blocked>,
     notes: &[&str],
 ) -> (Fetched, Option<ImportInfo>) {
@@ -1203,25 +1271,27 @@ fn act(
         Ok((Outcome::Recorded(t), info)) => {
             // The importers are recorded too, so they ask Lake as well.
             let what = lib.custom_deps.clone().unwrap_or_default();
+            let ask = Action::Unknown(Unknown::CustomTarget(what));
+            let action = match own {
+                Some(_) => no_hash(cx, pi, item, saved, own, ask),
+                None => ask,
+            };
             let fetched = fetch::fetch(item, cache, t.hash, saved, String::new).map_or_else(
                 |why| Fetched::of(Action::Unknown(why)),
-                |f| Fetched {
-                    action: Action::Unknown(Unknown::CustomTarget(what)),
-                    ..f
-                },
+                |f| Fetched { action, ..f },
             );
             (fetched, Some(info))
         }
         Ok((Outcome::Unknown(why), _)) | Err(Blocked::Unknown(why)) => {
             let action = if builds_without_hash(&why) {
-                no_hash(cx, pi, item, saved, Action::Unknown(why))
+                no_hash(cx, pi, item, saved, own, Action::Unknown(why))
             } else {
                 Action::Unknown(why)
             };
             (Fetched::of(action), None)
         }
         Err(Blocked::Pending(names, _)) => (
-            Fetched::of(no_hash(cx, pi, item, saved, Action::MayBuild(names))),
+            Fetched::of(no_hash(cx, pi, item, saved, own, Action::MayBuild(names))),
             None,
         ),
     }
@@ -1280,20 +1350,26 @@ fn builds_without_hash(why: &Unknown) -> bool {
 }
 
 /// What Lake does with a module whose input hash zan does not know. If
-/// the trace is not valid or an artifact is missing, and Lake cannot find
-/// the outputs in its cache, Lake builds the module whatever the hash is.
+/// the trace is not valid, an input of the module itself changed (`own`) or
+/// an artifact is missing, and Lake cannot find the outputs in its cache,
+/// Lake builds the module whatever the hash is.
 fn no_hash(
     cx: &Context<'_>,
     p: usize,
     m: &fetch::Item<'_>,
     saved: &Saved,
+    own: Option<&Difference>,
     otherwise: Action,
 ) -> Action {
-    if cx.may_restore(p, saved) {
+    // The outputs that the trace names are only for the hash in the trace.
+    if cx.may_restore(p, saved, own.is_some()) {
         return otherwise;
     }
     if saved.file().is_none() {
         return Action::Builds(saved.why_not());
+    }
+    if let Some(d) = own {
+        return Action::Builds(format!("its trace differs: {d}"));
     }
     match fetch::stale(m) {
         Some(why) => Action::Builds(why),
@@ -1535,6 +1611,73 @@ fn classify(known: bool, ours: &BuildTrace, file: &TraceFile, source_path: &str)
         None if file.inputs.is_empty() => Class::SameDepHash,
         None => Class::SameTree,
     }
+}
+
+/// The first input of the module itself that has another hash than in the
+/// trace on the disk, with the toolchain first. The imports and the targets
+/// of the library do not count: they come before the toolchain in the tree,
+/// and Lake v4.32 to v4.38 write them in different forms. Without
+/// `settings`, only the toolchain and the source count.
+fn own_difference(
+    ours: &BuildTrace,
+    file: &TraceFile,
+    source_path: &str,
+    settings: bool,
+) -> Option<Difference> {
+    let ours = ours.to_inputs();
+    let disk = &file.inputs;
+    let lean = |inputs: &[Input]| {
+        inputs
+            .iter()
+            .position(|i| i.caption.starts_with("Lean ") && i.caption.contains(", commit "))
+    };
+    let (a, b) = (lean(&ours)?, lean(disk)?);
+    let differs = |x: Option<&Input>, y: Option<&Input>| {
+        let (x, y) = (x?, y?);
+        if BuildTrace::from_input(x)?.hash == BuildTrace::from_input(y)?.hash {
+            return None;
+        }
+        let (x, y) = (std::slice::from_ref(x), std::slice::from_ref(y));
+        first_difference(x, y, source_path, &mut Vec::new())
+    };
+    if let Some(d) = differs(ours.get(a), disk.get(b)) {
+        return Some(d);
+    }
+    // The source is between the toolchain and the options. Its caption is a
+    // path, which can be another one.
+    let options = disk.get(b + 2).filter(|i| i.caption == "options")?;
+    if let Some(d) = differs(ours.get(a + 1), disk.get(b + 1)) {
+        return Some(d);
+    }
+    if !settings {
+        return None;
+    }
+    if let Some(d) = differs(ours.get(a + 2), Some(options)) {
+        return Some(d);
+    }
+    let setting = ours.iter().skip(a + 3).find_map(|x| {
+        let key = x.caption.split_once(": ")?.0;
+        let same = |y: &&Input| y.caption.split_once(": ").is_some_and(|(k, _)| k == key);
+        differs(Some(x), disk.iter().skip(b + 3).find(same))
+    });
+    // The platform is before the toolchain, if the module depends on it.
+    let platform = |inputs: &[Input], lean: usize| {
+        let input = inputs.get(lean.checked_sub(1)?)?;
+        let other = input.caption == "libs" || input.caption.ends_with("deps");
+        (!other).then(|| input.caption.clone())
+    };
+    setting.or_else(|| {
+        let (x, y) = (platform(&ours, a), platform(disk, b));
+        let say = |c: &Option<String>| {
+            c.as_ref()
+                .map_or("no input".to_owned(), |c| format!("{c:?}"))
+        };
+        (x != y).then(|| Difference {
+            path: Vec::new(),
+            ours: say(&x),
+            disk: say(&y),
+        })
+    })
 }
 
 /// The first input that is not the same, in the order of the trees. The
