@@ -13,6 +13,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### For zan developers
 
 - The plan of an executable now has its root module and the imports of the root, with the settings of the executable, as Lake builds them. If a library also has the root, zan plans it only if that library is in the same package and builds it the same. The link of the executable is still not planned.
+- CI on Windows tests block cloning on a Dev Drive (ReFS). No command of zan uses clones on Windows yet, and `zan doctor` now says so in place of "clone works".
 
 ## 0.0.10 - 2026-12-23
 
