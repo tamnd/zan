@@ -1483,3 +1483,167 @@ fn the_solver_needs_a_toolchain_that_zan_knows() {
         assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     }
 }
+
+/// A `git` for `PATH` that runs the real one. With `$STOP_ZAN`, its first
+/// `read-tree` kills zan, as a kill in the middle of the checkouts does.
+/// With `$FAIL_IN`, a list of package names, the `read-tree` of a
+/// checkout of these packages fails. Each run writes its process ID to
+/// `$GIT_PIDS`.
+#[cfg(unix)]
+fn git_wrapper(home: &Home) -> PathBuf {
+    let real = Command::new("/bin/sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = text(&real.stdout).trim().to_owned();
+    let bin = home.dir("wrapper");
+    let script = format!(
+        r#"#!/bin/sh
+echo $$ >> "$GIT_PIDS"
+case " $* " in
+*" read-tree "*)
+    if [ -n "$STOP_ZAN" ]; then
+        kill -9 $PPID
+        exit 1
+    fi
+    for name in $FAIL_IN; do
+        case "$*" in
+        *"/.$name.zan-"*)
+            echo "zan test: no checkout of $name" >&2
+            exit 1
+            ;;
+        esac
+    done
+    ;;
+esac
+exec '{real}' "$@"
+"#
+    );
+    common::write_program(&bin.join("git"), &script);
+    bin
+}
+
+/// The variables for a run of zan with the `git` of [`git_wrapper`].
+#[cfg(unix)]
+fn with_wrapper(home: &Home, bin: &Path) -> Vec<(&'static str, String)> {
+    let path = std::env::var("PATH").unwrap_or_default();
+    vec![
+        ("PATH", format!("{}:{path}", bin.display())),
+        (
+            "GIT_PIDS",
+            home.root.join("git-pids").to_string_lossy().into_owned(),
+        ),
+    ]
+}
+
+/// Wait until each git that the wrapper started has ended. A git that zan
+/// started can outlive a killed zan.
+#[cfg(unix)]
+fn wait_for_git(home: &Home) {
+    let pids = fs::read_to_string(home.root.join("git-pids")).unwrap_or_default();
+    for pid in pids.lines() {
+        for _ in 0..600 {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+/// Three packages at a first commit, a workspace that requires them, and
+/// a second commit of each one after the first update. Gives the
+/// workspace and the directories of the packages.
+#[cfg(unix)]
+fn three_packages(home: &Home, vars: &[(&str, &str)]) -> (PathBuf, Vec<PathBuf>) {
+    let mut dirs = Vec::new();
+    let mut deps = Vec::new();
+    for name in ["a", "b", "c"] {
+        let (dir, url) = home.package(name, V38);
+        dirs.push(dir);
+        deps.push((name, url));
+    }
+    let deps: Vec<(&str, &str)> = deps.iter().map(|(n, u)| (*n, u.as_str())).collect();
+    let (ws, _) = package_with(home, "app", &deps);
+    ok(&home.zan_with(&ws, &["update"], vars));
+    for (dir, name) in dirs.iter().zip(["a", "b", "c"]) {
+        bump(home, dir, name);
+    }
+    (ws, dirs)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kill_in_the_parallel_checkouts_loses_no_clone() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let bin = git_wrapper(&home);
+    let vars = with_wrapper(&home, &bin);
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (ws, dirs) = three_packages(&home, &vars);
+
+    let mut stop = vars.clone();
+    stop.push(("STOP_ZAN", "1"));
+    let out = home.zan_with(&ws, &["update"], &stop);
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&out.status),
+        Some(9)
+    );
+    wait_for_git(&home);
+
+    let stderr = ok(&home.zan_with(&ws, &["update"], &vars));
+    assert!(!stderr.contains("Z0311"), "{stderr}");
+    let packages = ws.join(".lake").join("packages");
+    for (dir, name) in dirs.iter().zip(["a", "b", "c"]) {
+        let head = home.git(dir, &["rev-parse", "HEAD"]);
+        assert_eq!(home.git(&packages.join(name), &["rev-parse", "HEAD"]), head);
+        assert_eq!(rev_of(&ws, name), head);
+    }
+    let mut left: Vec<String> = fs::read_dir(&packages)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["a", "b", "c"]);
+    assert_eq!(kept(&ws), Vec::<PathBuf>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_checkout_does_not_hide_the_others() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let bin = git_wrapper(&home);
+    let vars = with_wrapper(&home, &bin);
+    let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (ws, dirs) = three_packages(&home, &vars);
+    let old = fs::read(ws.join("lake-manifest.json")).unwrap();
+
+    let mut fail = vars.clone();
+    fail.push(("FAIL_IN", "a c"));
+    let out = home.zan_with(&ws, &["update"], &fail);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("no checkout of a"), "{stderr}");
+    assert!(stderr.contains("no checkout of c"), "{stderr}");
+    // The checkout of `b` ran, and the other clones are at their old
+    // commits. zan wrote no manifest.
+    let packages = ws.join(".lake").join("packages");
+    let b_head = home.git(&dirs[1], &["rev-parse", "HEAD"]);
+    assert_eq!(
+        home.git(&packages.join("b"), &["rev-parse", "HEAD"]),
+        b_head
+    );
+    let a_old = home.git(&dirs[0], &["rev-parse", "HEAD~1"]);
+    assert_eq!(home.git(&packages.join("a"), &["rev-parse", "HEAD"]), a_old);
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), old);
+}

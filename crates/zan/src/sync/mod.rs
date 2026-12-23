@@ -119,11 +119,7 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
             let known = update::known_revs(last.disk.start.manifest.bytes.as_deref(), dir);
             let mut runner =
                 Runner::new(last.disk.ws, dir, git, last.disk.user_urls, &known).keep_in_place();
-            let result = last
-                .resolution
-                .steps
-                .iter()
-                .try_for_each(|step| runner.run(step));
+            let result = runner.run_all(&last.resolution.steps);
             done.add(&mut runner, out);
             result.map_err(Diagnostic::from)
         };
@@ -283,8 +279,8 @@ fn sources(
     }
     let packages_dir = packages_dir(Some(manifest));
     let known = update::known_revs(start, &packages_dir);
-    let mut runner = Runner::new(ws, &packages_dir, &mut git, &user_urls, &known).keep_in_place();
-    let result = steps.iter().try_for_each(|step| runner.run(step));
+    let mut runner = Runner::new(ws, &packages_dir, &git, &user_urls, &known).keep_in_place();
+    let result = runner.run_all(&steps);
     done.add(&mut runner, out);
     result.map_err(Diagnostic::from)
 }
