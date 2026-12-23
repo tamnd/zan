@@ -127,6 +127,14 @@ pub enum Error {
         /// The number of files in the batch.
         files: usize,
     },
+    /// zan cannot read the cache key from the Mathlib checkout (see
+    /// [`crate::key`]), so it cannot name the `.ltar` files. Mathlib's own
+    /// `lake exe cache get` can.
+    CacheKey {
+        /// What zan did not find, for example ``Mathlib has no
+        /// `Cache/IO.lean` ``.
+        why: String,
+    },
     /// The store failed, for example while it built or locked a tree.
     Store(zan_store::Error),
     /// zan could not take the lock of the links of the project (see
@@ -179,7 +187,7 @@ impl Error {
             Error::ProjectLock(_) => Code::LockTimeout,
             Error::NotLtar { .. } | Error::Damaged { .. } => Code::VerifyFailed,
             Error::NoLeantar(_) | Error::NoToolchain => Code::ArtifactMissing,
-            Error::Leantar { .. } => Code::ToolOutput,
+            Error::Leantar { .. } | Error::CacheKey { .. } => Code::ToolOutput,
             Error::Io { source, .. } => Code::of_io(source),
         }
     }
@@ -327,6 +335,10 @@ impl fmt::Display for Error {
                 write!(f, "the toolchain has no `leantar` at `{}`", path.display())
             }
             Error::NoToolchain => write!(f, "there is no toolchain to unpack the files with"),
+            Error::CacheKey { why } => write!(
+                f,
+                "zan cannot compute the names of the Mathlib cache files: {why}"
+            ),
             Error::Damaged { module, path, .. } => write!(
                 f,
                 "the file `{}` of `{module}` does not match its trace, also after a new download",

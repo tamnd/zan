@@ -19,7 +19,8 @@ use std::path::{Component, Path, PathBuf};
 use zan_imports::Name;
 
 use crate::error::Error;
-use crate::hash::{Finder, is_cached};
+use crate::hash::Finder;
+use crate::key::Key;
 use crate::parallel::map;
 use crate::project::{MANIFEST, PACKAGES_DIR, Project};
 
@@ -61,6 +62,7 @@ fn covered(project: &Project) -> HashSet<String> {
 
 /// Find the cached modules that the project in `project` imports.
 pub fn find(project: &Project, jobs: usize) -> Result<Needed, Error> {
+    let key = Key::read(&project.root().join(project.mathlib_dir()))?;
     let covered = covered(project);
     let packages_dir = project
         .manifest()
@@ -105,7 +107,7 @@ pub fn find(project: &Project, jobs: usize) -> Result<Needed, Error> {
                     .imports
                     .into_iter()
                     .map(|import| import.module)
-                    .filter(is_cached)
+                    .filter(|import| key.covers(import))
                     .collect::<Vec<Name>>()
             })
             .map_err(|e| e.to_string()))

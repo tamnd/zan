@@ -15,10 +15,10 @@
 //! does not check the files itself, because that costs as much as the
 //! hashes.
 //!
-//! The key of a list has the version of zan and of these rules,
-//! [`ROOT_HASH_GENERATION`], the root hash, the toolchain of the project,
-//! and for each root of the cache the entry of the search path that has
-//! it, with the commit of that entry. The name of the file is a hash of the
+//! The key of a list has the version of zan and of these rules, the cache
+//! key of the Mathlib checkout ([`Key`]), the root hash, the toolchain of
+//! the project, and for each root of the cache the entry of the search
+//! path that has it, with the commit of that entry. The name of the file is a hash of the
 //! key. The file has the full key, and zan compares it byte by byte.
 
 use std::fs;
@@ -28,7 +28,8 @@ use zan_hash::bytes_hash;
 use zan_imports::{Name, Part};
 
 use crate::error::Error;
-use crate::hash::{CACHE_ROOTS, Hashes, Module, ROOT_HASH_GENERATION, root_hash};
+use crate::hash::{Hashes, Module, root_hash};
+use crate::key::Key;
 use crate::project::{Project, TOOLCHAIN};
 
 /// The directory of the lists in the `index-v1` bucket of the store.
@@ -36,8 +37,9 @@ pub const DIR: &str = "mathlib-hashes";
 
 /// The version of the rules that give the hashes and the names of the
 /// `.ltar` files. Change it when a change of zan gives other hashes for
-/// the same files.
-const RULES: u64 = 1;
+/// the same files. Version 2 reads the generation and the roots from the
+/// checkout: version 1 took generation 5 for each Mathlib.
+const RULES: u64 = 2;
 
 /// The first bytes of a list. The last byte is the version of the format.
 const MAGIC: &[u8; 8] = b"zanmlh\0\x01";
@@ -50,13 +52,16 @@ pub(crate) fn key(
     project: &Project,
     clean: &[(PathBuf, String)],
 ) -> Result<Option<Vec<u8>>, Error> {
+    let mathlib = project.root().join(project.mathlib_dir());
+    let cache_key = Key::read(&mathlib)?;
     let mut parts: Vec<Vec<u8>> = vec![
         env!("CARGO_PKG_VERSION").as_bytes().to_vec(),
         RULES.to_le_bytes().to_vec(),
-        ROOT_HASH_GENERATION.to_le_bytes().to_vec(),
+        cache_key.generation.to_le_bytes().to_vec(),
+        cache_key.roots.join("\0").into_bytes(),
     ];
-    for root in CACHE_ROOTS {
-        let Some(entry) = project.source_dir(&Name::from_strs([root])) else {
+    for root in &cache_key.roots {
+        let Some(entry) = project.source_dir(&Name::from_strs([root.as_str()])) else {
             parts.push(root.as_bytes().to_vec());
             continue;
         };
@@ -75,7 +80,7 @@ pub(crate) fn key(
         };
         parts.push(format!("{root}\0{entry}\0{rev}").into_bytes());
     }
-    let root = root_hash(&project.root().join(project.mathlib_dir()))?;
+    let root = root_hash(&mathlib, cache_key.generation)?;
     parts.push(root.to_le_bytes().to_vec());
     let toolchain = project.root().join(TOOLCHAIN);
     let toolchain = fs::read(&toolchain).map_err(|e| Error::io("read", &toolchain, e))?;

@@ -45,6 +45,7 @@ mod unpack;
 pub mod archives;
 pub mod hash;
 pub mod hash_list;
+pub mod key;
 pub mod location;
 pub mod needed;
 pub mod project;
@@ -70,7 +71,8 @@ pub use tree::Shared;
 pub use unpack::{MAGICS, is_ltar, ltar_dep_hash, trace_dep_hash};
 
 use crate::download::{Downloader, Fetched};
-use crate::hash::{CACHE_ROOTS, Hashes, Module, ltar_name, module_path};
+use crate::hash::{Hashes, Module, ltar_name, module_path};
+use crate::key::Key;
 use crate::location::{CANONICAL_REPO, Location, Settings};
 use crate::project::{LIB_DIR, MANIFEST, TOOLCHAIN};
 use crate::stamp::Stamp;
@@ -640,8 +642,8 @@ fn settled_outputs(root: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Vec
 
 /// The stamps of the files other than sources that the hashes depend on:
 /// the toolchain and manifest files of the project and of Mathlib,
-/// Mathlib's `lakefile.lean`, and the paths that decide where the sources
-/// of each library are.
+/// Mathlib's `lakefile.lean`, the files of the cache key ([`key::FILES`]),
+/// and the paths that decide where the sources of each library are.
 fn input_stamps(project: &Project) -> Vec<Entry> {
     let mathlib = project.mathlib_dir();
     let mut paths = vec![
@@ -651,11 +653,15 @@ fn input_stamps(project: &Project) -> Vec<Entry> {
         mathlib.join(TOOLCHAIN),
         mathlib.join(MANIFEST),
     ];
+    paths.extend(key::FILES.iter().map(|file| mathlib.join(file)));
+    // The roots only choose the paths to stat. If zan cannot read the key,
+    // the get stops with that error before it keeps a record.
+    let roots = Key::read(&project.root().join(mathlib)).map_or_else(|_| Vec::new(), |k| k.roots);
     for dir in project.search_path() {
         if dir.as_os_str() == "." {
             // The project directory changes for many reasons, such as an
             // editor's swap file, so zan stats only the paths that count.
-            for root in CACHE_ROOTS {
+            for root in &roots {
                 paths.push(PathBuf::from(root));
                 paths.push(PathBuf::from(format!("{root}.lean")));
             }

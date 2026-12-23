@@ -13,6 +13,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - On a machine with no elan, the installers and `zan self install` also make `elan`, next to `zan`. VS Code and other programs that run `elan` then use zan. If you have zan 0.0.10 or older, run `zan self install` once after the update. If elan is installed, zan does not change it and makes no `elan`, and says that VS Code keeps using elan.
 - `zan self install --as-elan` lets VS Code use zan on a machine with elan. zan puts itself at the names in `~/.elan/bin` and keeps the files of elan. `install.sh --as-elan` and `install.ps1 -AsElan` do the same. `zan elan restore` and `zan self uninstall` give each file back.
 - zan now knows `<owner>/<repository>:lean-toolchain`, the toolchain that a GitHub repository names on its default branch. VS Code uses `leanprover-community/mathlib4:lean-toolchain` to make a Mathlib project. For a mirror, set `https://raw.githubusercontent.com=URL`. For a private repository, set `GITHUB_TOKEN`.
+- `zan build --allow-build[=PKG,...]` and `ZAN_ALLOW_BUILD=all|PKG,...` let Lake compile these dependencies, with one warning (Z0211) for each package. `zan cache get` for Mathlib now writes `.lake/zan/cache-get-v2.json`, so that the error can say whether a get ran for this Mathlib commit and toolchain.
 
 ### Changed
 
@@ -40,6 +41,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - A kill of `zan upgrade --no-build` during the checkouts no longer leaves the new lakefile with old packages. zan now keeps the old files in a journal in this mode too, and the next `zan upgrade` or `zan sync` repairs the project.
 - `zan upgrade` no longer says "already" when only the lakefile is at the target. If `lean-toolchain`, the manifest or a checkout has another revision, zan stops with Z0402 and names the command that completes the upgrade.
 - A kill of a command such as `zan update` or `zan upgrade`, before it changes the project, no longer leaves temporary files such as `.lean-toolchain.zan-update` in the project. The next command that writes the project, also `zan sync`, removes them.
+- `zan cache get` got no file of the Mathlib cache for Mathlib v4.30.0, v4.31.0, v4.32.0, v4.32.1 and v4.32.2, because zan named the files with generation 5 of the cache names, and these versions use generation 4. zan now reads `rootHashGeneration` and the roots of the cache from `Cache/IO.lean` of the Mathlib checkout. If zan cannot read them, or if the hash code of Mathlib is not the code that zan knows, zan says so in one line and runs Mathlib's own `lake exe cache get`. It does the same when the cache server of Mathlib has none of the files.
+- `zan cache get` no longer says "Got the Mathlib cache for N modules" when files are missing. With some files missing, it says how many modules it got, of how many. When a server or a mirror that you set has none of the files, zan stops with an error (Z0206) and exit code 1.
 
 ## 0.0.10 - 2026-12-23
 

@@ -17,15 +17,18 @@ use zan_hash::{bytes_hash, crlf_to_lf, list_hash, str_hash};
 use zan_imports::{Name, Part};
 
 use crate::error::Error;
+use crate::key::Key;
 use crate::parallel::map;
 use crate::project::{MANIFEST, Project, TOOLCHAIN};
 
-/// The generation of the root hash (`rootHashGeneration`). Mathlib changes
-/// it to make every file hash new.
-pub const ROOT_HASH_GENERATION: u64 = 5;
-
-/// The roots of the modules that the Mathlib cache has
-/// (`isPartOfMathlibCache`).
+/// The roots of `isPartOfMathlibCache` in Mathlib v4.30.0 to v4.38.0-rc2,
+/// all together.
+///
+/// The hashes never use this list: they use the roots of the checkout,
+/// [`Key::roots`]. Only the build gate of zan uses it, to find the
+/// modules that should come from the cache. A root that a Mathlib version
+/// does not have adds no module there, and a root that zan does not know
+/// never stops a build.
 pub const CACHE_ROOTS: [&str; 22] = [
     "Mathlib",
     "Batteries",
@@ -51,7 +54,8 @@ pub const CACHE_ROOTS: [&str; 22] = [
     "Hammer",
 ];
 
-/// The module is part of the Mathlib cache: its root is in [`CACHE_ROOTS`].
+/// The root of the module is in [`CACHE_ROOTS`]. For the build gate only:
+/// see [`Key::covers`] for the hashes.
 pub fn is_cached(module: &Name) -> bool {
     matches!(module.parts().first(), Some(Part::Str(root)) if CACHE_ROOTS.contains(&root.as_str()))
 }
@@ -62,10 +66,11 @@ pub fn content_hash(text: &[u8]) -> u64 {
     bytes_hash(&crlf_to_lf(text))
 }
 
-/// The root hash: the generation, then the hashes of `lakefile.lean`,
-/// `lean-toolchain` and `lake-manifest.json` of the Mathlib package.
-pub fn root_hash(mathlib: &Path) -> Result<u64, Error> {
-    let mut hashes = vec![ROOT_HASH_GENERATION];
+/// The root hash: `generation` ([`Key::generation`]), then the hashes of
+/// `lakefile.lean`, `lean-toolchain` and `lake-manifest.json` of the
+/// Mathlib package.
+pub fn root_hash(mathlib: &Path, generation: u64) -> Result<u64, Error> {
+    let mut hashes = vec![generation];
     for name in ["lakefile.lean", TOOLCHAIN, MANIFEST] {
         let path = mathlib.join(name);
         let text = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
@@ -227,10 +232,12 @@ pub fn hash_and_count(
     more: &[(Name, PathBuf)],
     jobs: usize,
 ) -> Result<(Hashes, usize), Error> {
-    let root = root_hash(&project.root().join(project.mathlib_dir()))?;
+    let mathlib = project.root().join(project.mathlib_dir());
+    let key = Key::read(&mathlib)?;
+    let root = root_hash(&mathlib, key.generation)?;
     let finder = Finder::new(project);
     let all: Vec<(Name, PathBuf)> = roots.iter().chain(more).cloned().collect();
-    let nodes = read_all(project, &finder, &all, jobs)?;
+    let nodes = read_all(project, &finder, &key, &all, jobs)?;
     let mut memo: HashMap<&Name, Option<u64>> = HashMap::with_capacity(nodes.len());
     for (name, _) in &all {
         compute(name, &nodes, root, &mut memo)?;
@@ -295,6 +302,7 @@ fn closure<'n>(
 fn read_all(
     project: &Project,
     finder: &Finder<'_>,
+    key: &Key,
     roots: &[(Name, PathBuf)],
     jobs: usize,
 ) -> Result<HashMap<Name, Node>, Error> {
@@ -307,7 +315,9 @@ fn read_all(
         }
     }
     while !level.is_empty() {
-        let results = map(&level, jobs, |(_, path)| read_node(project, finder, path));
+        let results = map(&level, jobs, |(_, path)| {
+            read_node(project, finder, key, path)
+        });
         let mut next = Vec::new();
         for ((name, _), result) in level.into_iter().zip(results) {
             let node = result?;
@@ -326,8 +336,14 @@ fn read_all(
     Ok(nodes)
 }
 
-/// Read one source file: the hash of its text and its cached imports.
-fn read_node(project: &Project, finder: &Finder<'_>, path: &Path) -> Result<Node, Error> {
+/// Read one source file: the hash of its text and its imports that
+/// `key` covers.
+fn read_node(
+    project: &Project,
+    finder: &Finder<'_>,
+    key: &Key,
+    path: &Path,
+) -> Result<Node, Error> {
     let full = project.root().join(path);
     let bytes = match fs::read(&full) {
         Ok(bytes) => bytes,
@@ -347,7 +363,7 @@ fn read_node(project: &Project, finder: &Finder<'_>, path: &Path) -> Result<Node
         .imports
         .into_iter()
         .map(|import| import.module)
-        .filter(is_cached)
+        .filter(|import| key.covers(import))
         .collect();
     // Check each import now, so that an unknown prefix stops the command as
     // in `getFileImports`.

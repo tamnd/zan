@@ -94,6 +94,7 @@ fn two_hundred_runs_with_faults_get_every_file() {
         );
     }
     write(&mathlib.join("Mathlib.lean"), &top);
+    zan_cache_mathlib::key::sample::write(&mathlib, 5).unwrap();
     let leantar = dir.path().join("leantar");
     write(&leantar, "#!/bin/sh\ncat > /dev/null\n");
     fs::set_permissions(&leantar, fs::Permissions::from_mode(0o755)).unwrap();

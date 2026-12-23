@@ -600,7 +600,7 @@ jobs:
               ! grep -qF -- "$2" "$out/$1-$cmd.err" || fail "$1: the error of $cmd has '$2': $(cat "$out/$1-$cmd.err")"
             done
           }
-          record=.lake/zan/cache-get-v1.json
+          record=.lake/zan/cache-get-v2.json
           lib=.lake/packages/mathlib/.lake/build/lib/lean
           ir=.lake/packages/mathlib/.lake/build/ir
           [ -f "$record" ] || fail "record: zan cache get wrote no $record"
@@ -792,11 +792,9 @@ jobs:
       matrix:
         # One tag of each group with the same Lake source. The patch
         # releases v4.33.1, v4.34.1 and v4.37.1 do not change src/lake.
-        # Not v4.32.2: `zan cache get` finds none of the build files of
-        # Mathlib v4.32.2 on the cache server, so Lake would build all of
-        # Mathlib. The v4.32 group is tested with its fixtures and the
-        # widget job, but not with the whole of Mathlib.
-        tag: [v4.33.1, v4.34.1, v4.35.0, v4.37.1, v4.38.0-rc2]
+        # Mathlib v4.32.2 uses generation 4 of the cache names, which zan
+        # reads from Cache/IO.lean of the checkout.
+        tag: [v4.32.2, v4.33.1, v4.34.1, v4.35.0, v4.37.1, v4.38.0-rc2]
     env:
       TAG: ${{ matrix.tag }}
     steps:
@@ -827,6 +825,7 @@ jobs:
           printf 'import Mathlib.Order.Basic\n\ndef hello := "world"\n' > tagproj/Tagproj/Basic.lean
           cd tagproj
           grep -qx "leanprover/lean4:$TAG" lean-toolchain || { echo "::error::the toolchain is not $TAG: $(cat lean-toolchain)"; exit 1; }
+          set -o pipefail
           zan cache get 2>&1 | tee "$RUNNER_TEMP/cache-get.log"
           # With files missing, Lake would build Mathlib for hours.
           if grep -q 'the cache server does not have' "$RUNNER_TEMP/cache-get.log"; then
