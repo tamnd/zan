@@ -30,6 +30,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - The `lake` proxy can give its own answer to `lake setup-file` with `ZAN_SETUP_FILE_NATIVE=on`, when every import is up to date and zan models the whole workspace. In all other cases Lake runs as before. With `check`, zan computes its answer, runs Lake and compares the two, and `zan-dev replay-setup-file --native` counts the results. The path is off by default for every toolchain, and a weekly replay compares it with Lake.
 - `zan_trace::setup` also gives the answer of `lake setup-file` for Lake v4.37.1, the toolchain of a new project. Its answers to the 23 requests of `tests/setup_answers.rs` have the same bytes as those of v4.37.0. The weekly replay now uses v4.37.1 for Mathlib and the multi project, and keeps v4.37.0 for Batteries.
 
+### Fixed
+
+- On Windows, `zan cache prune` and `zan gc` could stop with Z0508 "failed to read the metadata of `store\tmp\object-....part`: Access is denied", because another process had deleted that temporary file but still had it open. Now these commands, `zan cache clean` and `zan cache size` wait a short time for such a file and then skip it, and the next prune tries again. With `-v`, prune and gc say "Kept 1 temporary file that another process still has open." A failed download in zan now also closes its part file before it deletes it.
+
 ## 0.0.10 - 2026-12-23
 
 This release shows what a build will do before you start it. `zan plan` lists the modules that `lake build` would build, and `zan why-rebuild` names the input that makes a module build again. With `--mirror`, zan asks a server of your choice in place of GitHub and the Lean servers. On Linux, `--link-mode hardlink` lets a second Mathlib project share the build files of the first one. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`. You do not have to change your projects.

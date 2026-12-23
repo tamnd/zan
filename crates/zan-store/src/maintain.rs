@@ -167,6 +167,11 @@ pub struct Pruned {
     pub released_bytes: u64,
     /// The objects that prune removed, with their disk bytes.
     pub removed: HashMap<(ObjectId, bool), u64>,
+    /// The entries of `tmp/` that another process still had open on
+    /// Windows, for example the part file of a download that failed a
+    /// moment ago. zan could not read or remove them. Prune keeps them, and
+    /// they are not in `tmp`. The next prune tries again.
+    pub busy: Vec<PathBuf>,
 }
 
 impl Pruned {
@@ -188,7 +193,9 @@ pub struct Cleaned {
     /// The disk bytes that the removal freed. A file with a hard link
     /// outside the store, for example in a project, frees nothing.
     pub bytes: u64,
-    /// The entries that another process holds a lock on. Clean keeps them.
+    /// The entries that another process holds a lock on, and the entries
+    /// of `tmp/` that another process still had open on Windows. Clean
+    /// keeps them.
     pub busy: Vec<PathBuf>,
 }
 
@@ -458,15 +465,18 @@ impl Store {
             if name.starts_with(TRASH) {
                 continue;
             }
-            let Some(meta) = stat(&path)? else { continue };
+            let Some(meta) = tmp_stat(&path, &mut pruned.busy)? else {
+                continue;
+            };
             if touched(&meta) > tmp_cutoff {
                 continue;
             }
-            pruned.tmp += 1;
-            pruned.tmp_bytes += tree_bytes(&path)?;
-            if !options.dry_run {
-                remove_tree(&path).map_err(Error::io("remove", &path))?;
+            let bytes = tree_bytes(&path)?;
+            if !options.dry_run && !remove_tmp(&path, &mut pruned.busy)? {
+                continue;
             }
+            pruned.tmp += 1;
+            pruned.tmp_bytes += bytes;
         }
         Ok(())
     }
@@ -560,11 +570,15 @@ impl Store {
             .checked_sub(GRACE)
             .unwrap_or(SystemTime::UNIX_EPOCH);
         for (path, name) in entries(self.tmp())? {
-            let Some(meta) = stat(&path)? else { continue };
+            let Some(meta) = tmp_stat(&path, &mut cleaned.busy)? else {
+                continue;
+            };
             if name.starts_with(TRASH) || touched(&meta) <= cutoff {
-                cleaned.bytes += tree_bytes(&path)?;
-                cleaned.entries += 1;
-                remove_tree(&path).map_err(Error::io("remove", &path))?;
+                let bytes = tree_bytes(&path)?;
+                if remove_tmp(&path, &mut cleaned.busy)? {
+                    cleaned.bytes += bytes;
+                    cleaned.entries += 1;
+                }
             }
         }
         Ok(cleaned)
@@ -904,12 +918,46 @@ fn files(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
 }
 
 /// The metadata of a path, without a follow of symlinks. `None` if another
-/// process removed the path.
+/// process removed the path. On Windows zan tries again while another
+/// process still has the path open (see [`zan_fs::symlink_metadata`]).
 fn stat(path: &Path) -> Result<Option<fs::Metadata>, Error> {
-    match fs::symlink_metadata(path) {
+    match zan_fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Error::io("read the metadata of", path)(e)),
+    }
+}
+
+/// Like [`stat`], for an entry of `tmp/`. On Windows another process can
+/// still have the entry open after a delete of it, for example when a
+/// download fails, or while a virus scanner reads a new file. If the entry
+/// stays busy after the wait, it goes into `busy`, and the result is
+/// `None`. The entry is a temporary file of another process, so zan does not
+/// stop for it. Errors for objects and trees use [`stat`], and they stay
+/// errors.
+fn tmp_stat(path: &Path, busy: &mut Vec<PathBuf>) -> Result<Option<fs::Metadata>, Error> {
+    match zan_fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if busy_in_trash(&e) => {
+            busy.push(path.to_path_buf());
+            Ok(None)
+        }
+        Err(e) => Err(Error::io("read the metadata of", path)(e)),
+    }
+}
+
+/// Remove an entry of `tmp/` with [`remove_tree`]. The result is `false`
+/// if the entry stays busy after the wait. The entry then goes into `busy`
+/// (see [`tmp_stat`]).
+fn remove_tmp(path: &Path, busy: &mut Vec<PathBuf>) -> Result<bool, Error> {
+    match remove_tree(path) {
+        Ok(()) => Ok(true),
+        Err(e) if busy_in_trash(&e) => {
+            busy.push(path.to_path_buf());
+            Ok(false)
+        }
+        Err(e) => Err(Error::io("remove", path)(e)),
     }
 }
 

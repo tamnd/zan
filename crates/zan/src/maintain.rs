@@ -420,6 +420,17 @@ pub(crate) fn clean(
             .field("busy", busy),
     );
     for path in &cleaned.busy {
+        // On Windows a temporary file that another process deleted but
+        // still has open stays until the next clean or prune.
+        if path.starts_with(store.tmp()) {
+            if global.verbose > 0 {
+                out.summary(&format!(
+                    "Kept {}, because another process still has it open",
+                    show(&cx, path)
+                ));
+            }
+            continue;
+        }
         out.summary(&format!(
             "Kept {}, because another zan process uses it",
             show(&cx, path)
@@ -1087,6 +1098,7 @@ fn report_plan(
     lines.extend(young_line(pruned, "zan gc", true));
     if verbose {
         lines.extend(kept_counts(pruned));
+        lines.extend(busy_line(pruned, true));
     }
     lines.extend(data.lines(keep_days, true, verbose));
     let mut stdout = io::stdout().lock();
@@ -1204,6 +1216,7 @@ fn pruned_event(kind: &str, out: &Output, pruned: &Pruned) -> Event {
         .field("young", pruned.young)
         .field("young_bytes", pruned.young_bytes)
         .field("young_until_ms", until)
+        .field("busy", pruned.busy.len())
 }
 
 /// Write the lines about the data that a prune kept: the young data, and
@@ -1212,10 +1225,13 @@ fn report_kept(out: &Output, global: &GlobalArgs, pruned: &Pruned, command: &str
     if let Some(line) = young_line(pruned, command, dry_run) {
         out.summary(&line);
     }
-    if global.verbose > 0
-        && let Some(line) = kept_counts(pruned)
-    {
-        out.summary(&line);
+    if global.verbose > 0 {
+        for line in kept_counts(pruned)
+            .into_iter()
+            .chain(busy_line(pruned, dry_run))
+        {
+            out.summary(&line);
+        }
     }
 }
 
@@ -1255,6 +1271,26 @@ fn kept_counts(pruned: &Pruned) -> Option<String> {
         format::thousands(pruned.young),
         format::thousands(pruned.linked)
     ))
+}
+
+/// The line about the temporary files that another process still had open
+/// on Windows, for `-v`, for example "Kept 2 temporary files that another
+/// process still has open. The next prune tries again." `None` if there
+/// are none.
+fn busy_line(pruned: &Pruned, dry_run: bool) -> Option<String> {
+    if pruned.busy.is_empty() {
+        return None;
+    }
+    let files = format::count(
+        pruned.busy.len() as u64,
+        "temporary file",
+        "temporary files",
+    );
+    Some(if dry_run {
+        format!("Would keep {files} that another process still has open.")
+    } else {
+        format!("Kept {files} that another process still has open. The next prune tries again.")
+    })
 }
 
 /// The parts of a prune for a summary line, for example `3 trees`.

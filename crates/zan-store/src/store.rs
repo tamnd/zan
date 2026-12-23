@@ -164,8 +164,13 @@ impl Store {
         exec: bool,
         expect: Option<ObjectId>,
     ) -> Result<Object, Error> {
-        let (mut file, part) = self.part_file()?;
+        let (file, part) = self.part_file()?;
         let mut guard = Remove(Some(part.clone()));
+        // Locals drop in the reverse order, so after an error the file
+        // closes before the guard deletes the part. On Windows a delete of
+        // an open file leaves it "delete pending", and a prune of another
+        // process can then not open or remove it.
+        let mut file = file;
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; 256 * 1024];
         let mut size = 0u64;

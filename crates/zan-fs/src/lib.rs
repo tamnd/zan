@@ -20,7 +20,7 @@ pub use atomic::{
 };
 pub use busy::{
     BUSY_LIMIT, BUSY_WAIT, BusyWait, clean_dir, clean_file, is_busy, remove_dir_all, remove_file,
-    rename, retry_busy,
+    rename, retry_busy, symlink_metadata,
 };
 pub use cachedir::{
     CACHEDIR_TAG, CONTENT as CACHEDIR_CONTENT, SIGNATURE as CACHEDIR_SIGNATURE,

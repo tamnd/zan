@@ -163,7 +163,7 @@ fn measure_store(root: &Path) -> Result<(Usage, Seen), Error> {
     for entry in top {
         let entry = entry.map_err(Error::io("read directory", root))?;
         let path = entry.path();
-        let Some(meta) = metadata(&path)? else {
+        let Some(meta) = metadata(&path, false)? else {
             continue;
         };
         if meta.is_dir() {
@@ -281,9 +281,10 @@ fn measure(dir: &Path, name: String, index: usize, seen: &mut Seen) -> Result<Bu
         shared: 0,
     };
     let objects = bucket.name == OBJECTS;
+    let tmp = bucket.name == TMP;
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     while let Some((path, depth)) = stack.pop() {
-        let Some(meta) = metadata(&path)? else {
+        let Some(meta) = metadata(&path, tmp)? else {
             continue;
         };
         if !seen.first_time(&path, &meta, Some(index), objects) {
@@ -300,6 +301,7 @@ fn measure(dir: &Path, name: String, index: usize, seen: &mut Seen) -> Result<Bu
         let iter = match fs::read_dir(&path) {
             Ok(iter) => iter,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if tmp && zan_fs::is_busy(&e) => continue,
             Err(e) => return Err(Error::io("read directory", path)(e)),
         };
         for entry in iter {
@@ -311,10 +313,21 @@ fn measure(dir: &Path, name: String, index: usize, seen: &mut Seen) -> Result<Bu
 }
 
 /// The metadata of a path, or `None` if another process removed it.
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Error> {
-    match fs::symlink_metadata(path) {
+///
+/// On Windows a stat of a file that another process deletes at the same
+/// time can fail with "access denied" (see [`zan_fs::symlink_metadata`]).
+/// zan tries again. In `tmp/` (`tmp` is true) such a file is a temporary
+/// file that is about to go, so it counts as gone at once.
+fn metadata(path: &Path, tmp: bool) -> Result<Option<fs::Metadata>, Error> {
+    let result = if tmp {
+        fs::symlink_metadata(path)
+    } else {
+        zan_fs::symlink_metadata(path)
+    };
+    match result {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) if tmp && zan_fs::is_busy(&e) => Ok(None),
         Err(e) => Err(Error::io("read the metadata of", path)(e)),
     }
 }
