@@ -1,0 +1,80 @@
+name: Mirrors
+
+# Install a real Lean release through a mirror, on a machine that can reach
+# nothing but the mirror. The tests of zan use small archives and a server in
+# the test. This workflow uses the archive of about 630 MB that users get.
+#
+# What it covers, on x86_64 Linux and for toolchains only:
+# - `zan toolchain install --mirror` and the `lean` proxy with `ZAN_MIRROR`
+#   install from the mirror. zan runs in a network namespace that has only
+#   the loopback interface.
+# - zan refuses an archive with one changed byte, an archive that is longer,
+#   and a valid archive of the same size with other files. For the last one,
+#   the error must name the two SHA-256 digests.
+# - zan connects to no address but the one of the mirror. `strace` records
+#   each connect call of zan and of its child processes.
+# - With a mirror of github.com only, zan stops before it asks github.com.
+#
+# What it does not cover:
+# - Mirrors of Reservoir, of the Mathlib cache and of Git remotes.
+# - macOS and Windows.
+# - A mirror with TLS, a login, a redirect, or range requests.
+# - Lake. It does not know the mirrors.
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirrors
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  # A release in the zan catalogue, so zan knows its size and its SHA-256.
+  TAG: v4.37.1
+
+jobs:
+  toolchain:
+    name: Toolchain
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build -p zan --locked
+      - name: Get strace and zstd
+        run: |
+          if ! command -v strace > /dev/null || ! command -v zstd > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y strace zstd
+          fi
+      - name: Download the release one time
+        run: |
+          curl -fsSL --retry 5 -o "${RUNNER_TEMP}/release.tar.zst" \
+            "https://releases.lean-lang.org/lean4/${TAG}/lean-${TAG#v}-linux.tar.zst"
+          ls -l "${RUNNER_TEMP}/release.tar.zst"
+      - name: Install with no network but the mirror
+        run: |
+          mkdir "${RUNNER_TEMP}/mirror"
+          sudo unshare -n env "PATH=${PATH}" bash .github/scripts/mirror-install.sh \
+            "${PWD}/target/debug/zan" "${TAG}" "${RUNNER_TEMP}/release.tar.zst" "${RUNNER_TEMP}/mirror"
+      - name: A mirror of github.com only
+        run: |
+          export ZAN_HOME="${RUNNER_TEMP}/home2" ZAN_CACHE_DIR="${RUNNER_TEMP}/cache2"
+          if target/debug/zan toolchain install "leanprover/lean4:${TAG}" \
+            --mirror https://github.com=http://127.0.0.1:9/gh 2> err; then
+            cat err
+            echo "::error::zan installed the toolchain"
+            exit 1
+          fi
+          cat err
+          grep -F "asks only the mirror of https://github.com" err
+          grep -F "Add a mirror of https://releases.lean-lang.org" err
