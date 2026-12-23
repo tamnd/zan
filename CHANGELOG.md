@@ -33,6 +33,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Fixed
 
 - After the first `zan cache get` or `zan sync` in new clones, the next run uses the record of the Mathlib cache again. Before, `leantar` made the `.lake` directory of each new package after zan took the stamp of the package, so the next run read all files again. For Mathlib on a busy host, that took 1m47s instead of 0.2s.
+- `zan cache get` for Mathlib keeps its record also when it downloads archives and has nothing to unpack. Before, a fast machine kept no usable record then, and the next run did the work again.
 - The note of `zan sync --check` about the build of one package now says "a cloud release of it", not "of one of them".
 - An empty `MATHLIB_CACHE_DIR` is the same as no `MATHLIB_CACHE_DIR` for `lake exe cache` too. Before, Lake got the empty value, but `zan cache get` used the directory in the store.
 - zan repairs a damaged repository in its Git store. Before, a repository with no `config` file stopped each command that needed the package, with an internal error, until you removed the directory. This could happen when zan was killed and `zan cache clean` ran while its `git` was still at work.
