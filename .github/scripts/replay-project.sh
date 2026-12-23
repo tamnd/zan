@@ -7,7 +7,8 @@
 #
 # CORPUS is one of:
 #   mathlib    a project that requires Mathlib $LEAN, with the cache from
-#              `zan cache get`, and small files that import Mathlib modules;
+#              `zan cache get`, small files that import Mathlib modules, and
+#              one file that imports all of Mathlib;
 #   batteries  Batteries at the tag $BATTERIES, built with Lake;
 #   multi      a small project of nine modules on Lean $LEAN, with a second
 #              toolchain $SECOND for the toolchain changes of the replay. One
@@ -64,10 +65,14 @@ import Bench.Light.B
 import Lean
 def Bench.Light.c : Nat := Bench.Light.b + 1
 EOF
+  put Bench/All.lean <<'EOF'
+import Mathlib
+example : (2 : ℕ) + 2 = 4 := rfl
+EOF
   # Build the new modules by name: the root file of the library does not
   # import them.
   zan cache get
-  files="Bench/Real.lean Bench/Group.lean Bench/List.lean Bench/Order.lean Bench/Local.lean Bench/Light/A.lean Bench/Light/B.lean Bench/Light/C.lean"
+  files="Bench/Real.lean Bench/Group.lean Bench/List.lean Bench/Order.lean Bench/Local.lean Bench/Light/A.lean Bench/Light/B.lean Bench/Light/C.lean Bench/All.lean"
   modules=""
   for f in $files; do m=${f%.lean}; modules="$modules ${m//\//.}"; done
   # shellcheck disable=SC2086

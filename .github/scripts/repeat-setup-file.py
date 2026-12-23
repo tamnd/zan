@@ -31,6 +31,15 @@ Linux only. Usage:
 
 A request is `FILE=MODULE[,MODULE]...`: the file and the modules that its
 header imports.
+
+With `--lake-b`, a second `lake` proxy, of another build of zan, takes turns
+with the first and with the floor, so that the two builds are compared on the
+same machine at the same time. Each answer of the second proxy has the same
+checks. With `--split`, the proxies run with `ZAN_DEBUG_SETUP_FILE` set, the
+script reads the time of each part of a native answer from their stderr, and
+it fails if a run of a proxy gave no native answer. A run with a native answer
+did not start Lake, so the 64 MB check is only for the other runs: zan can
+use more for the closure of `import Mathlib`.
 """
 
 import argparse
@@ -46,6 +55,11 @@ import time
 # A run with a larger peak resident set started Lake.
 LAKE_RSS = 64 << 20
 
+# The line of a native answer on stderr, with ZAN_DEBUG_SETUP_FILE set, and
+# the line with the time of each part.
+NATIVE_ANSWERED = "zan: setup-file: native: answered "
+NATIVE_SPLIT = "zan: setup-file: native: split: "
+
 
 def header(modules):
     imports = [
@@ -56,18 +70,38 @@ def header(modules):
     return (text + "\n").encode()
 
 
-def run(command, cwd, stdin_path):
-    """Run `command` with `stdin_path` on stdin. Returns the wall time in
-    seconds, the exit code, the stdout, and the rusage of the process."""
+def run(command, cwd, stdin_path, stderr=None):
+    """Run `command` with `stdin_path` on stdin, and its stderr to the file
+    `stderr` if one is given. Returns the wall time in seconds, the exit
+    code, the stdout, and the rusage of the process."""
+    if stderr is not None:
+        stderr.seek(0)
+        stderr.truncate()
     with open(stdin_path, "rb") as stdin:
         start = time.perf_counter()
-        process = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=subprocess.PIPE)
+        process = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=subprocess.PIPE, stderr=stderr)
         stdout = process.stdout.read()
         _, status, usage = os.wait4(process.pid, 0)
         wall = time.perf_counter() - start
     process.stdout.close()
     process.returncode = os.waitstatus_to_exitcode(status)
     return wall, process.returncode, stdout, usage
+
+
+def native_split(stderr):
+    """The time of each part of the native answer in the file `stderr`, as
+    a dict of milliseconds, or None if zan gave no native answer."""
+    stderr.seek(0)
+    lines = stderr.read().decode(errors="replace").splitlines()
+    if not any(line.startswith(NATIVE_ANSWERED) for line in lines):
+        return None
+    parts = {}
+    for line in lines:
+        if line.startswith(NATIVE_SPLIT):
+            for part in line[len(NATIVE_SPLIT):].split(", "):
+                name, _, value = part.rpartition(" ")
+                parts[name] = float(value)
+    return parts
 
 
 def quantile(values, q):
@@ -100,11 +134,13 @@ def modules_of(stdout):
 
 def measure(args, file, modules, floor):
     """Measure one request. Returns its part of the report."""
+    proxies = [("zan", [args.lake])]
+    if args.lake_b:
+        proxies.append(("b", [args.lake_b]))
     with tempfile.NamedTemporaryFile(prefix="header-", suffix=".json", delete=False) as f:
         f.write(header(modules))
         stdin_path = f.name
     request = ["setup-file", file, "-"]
-    zan = [args.lake] + request
 
     _, lake_code, lake_out, lake_usage = run([args.real_lake] + request, args.project, stdin_path)
     errors = []
@@ -117,36 +153,58 @@ def measure(args, file, modules, floor):
         lake_walls.append(wall)
         if (code, stdout) != (lake_code, lake_out):
             errors.append(f"{file}: Lake gave two different answers")
-    # The first runs of the proxy run Lake and record its answer.
-    for _ in range(args.warmup):
-        run(zan, args.project, stdin_path)
+    # The first runs of a proxy run Lake and record its answer.
+    for _, proxy in proxies:
+        for _ in range(args.warmup):
+            run(proxy + request, args.project, stdin_path)
 
     load_before = os.getloadavg()
-    walls = {"zan": [], "floor": []}
-    cpus = {"zan": [], "floor": []}
-    peak = {"zan": 0, "floor": 0}
-    with_lake = 0
-    different = 0
+    sides = [(side, proxy + request) for side, proxy in proxies] + [("floor", floor)]
+    walls = {side: [] for side, _ in sides}
+    cpus = {side: [] for side, _ in sides}
+    peak = {side: 0 for side, _ in sides}
+    with_lake = {side: 0 for side, _ in proxies}
+    different = {side: 0 for side, _ in proxies}
+    not_native = {side: 0 for side, _ in proxies}
+    splits = {side: {} for side, _ in proxies}
+    stderr = tempfile.TemporaryFile() if args.split else None
     for i in range(args.repeats):
-        order = [("zan", zan), ("floor", floor)]
+        order = list(sides)
         if i % 2:
             order.reverse()
         for side, command in order:
-            wall, code, stdout, usage = run(command, args.project, stdin_path)
+            proxy = side != "floor"
+            wall, code, stdout, usage = run(command, args.project, stdin_path, stderr if proxy else None)
             walls[side].append(wall)
             cpus[side].append(usage.ru_utime + usage.ru_stime)
             rss = usage.ru_maxrss * 1024
             peak[side] = max(peak[side], rss)
-            if side == "zan":
-                with_lake += rss > LAKE_RSS
-                different += (code, stdout) != (lake_code, lake_out)
+            if not proxy:
+                continue
+            different[side] += (code, stdout) != (lake_code, lake_out)
+            if stderr is None:
+                with_lake[side] += rss > LAKE_RSS
+                continue
+            # A native answer ends the run with no Lake, but it can use more
+            # than LAKE_RSS for a large closure.
+            parts = native_split(stderr)
+            if parts is None:
+                not_native[side] += 1
+                with_lake[side] += rss > LAKE_RSS
+            for name, value in (parts or {}).items():
+                splits[side].setdefault(name, []).append(value)
     load_after = os.getloadavg()
     os.unlink(stdin_path)
+    if stderr is not None:
+        stderr.close()
 
-    if with_lake:
-        errors.append(f"{file}: {with_lake} of {args.repeats} runs of the proxy started Lake")
-    if different:
-        errors.append(f"{file}: {different} of {args.repeats} answers of the proxy are not the answer of Lake")
+    for side, _ in proxies:
+        if with_lake[side]:
+            errors.append(f"{file}: {with_lake[side]} of {args.repeats} runs of the proxy {side} started Lake")
+        if different[side]:
+            errors.append(f"{file}: {different[side]} of {args.repeats} answers of the proxy {side} are not the answer of Lake")
+        if not_native[side]:
+            errors.append(f"{file}: {not_native[side]} of {args.repeats} runs of the proxy {side} gave no native answer")
     return {
         "file": file,
         "imports": modules,
@@ -159,6 +217,9 @@ def measure(args, file, modules, floor):
         "wall_ms": {side: stats_ms(values) for side, values in walls.items()},
         "cpu_ms": {side: stats_ms(values) for side, values in cpus.items()},
         "peak_rss_bytes": peak,
+        "split_ms": {
+            side: {name: quantile(values, 0.5) for name, values in parts.items()} for side, parts in splits.items() if parts
+        },
         "errors": errors,
     }
 
@@ -167,6 +228,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--zan", required=True, help="the zan binary, for its version")
     parser.add_argument("--lake", required=True, help="the lake proxy of zan")
+    parser.add_argument("--zan-b", help="a second zan binary, for its version")
+    parser.add_argument("--lake-b", help="the lake proxy of the second zan, in turns with the first")
+    parser.add_argument("--split", action="store_true", help="read the time of each part of a native answer")
     parser.add_argument("--real-lake", required=True, help="the Lake of the toolchain")
     parser.add_argument("--project", required=True)
     parser.add_argument("--request", action="append", required=True, help="FILE=MODULE[,MODULE]...")
@@ -183,12 +247,20 @@ def main():
         if not file or not modules:
             parser.error(f"bad request {text}")
         requests.append((file, modules.split(",")))
+    if bool(args.zan_b) != bool(args.lake_b):
+        parser.error("give --zan-b and --lake-b together")
+    if args.split:
+        os.environ["ZAN_DEBUG_SETUP_FILE"] = "1"
     version = subprocess.run([args.zan, "--version"], capture_output=True, text=True, check=True).stdout.strip()
+    version_b = None
+    if args.zan_b:
+        version_b = subprocess.run([args.zan_b, "--version"], capture_output=True, text=True, check=True).stdout.strip()
 
     results = [measure(args, file, modules, [args.floor]) for file, modules in requests]
     errors = [error for result in results for error in result["errors"]]
     report = {
         "zan": version,
+        "zan_b": version_b,
         "machine": {"cores": os.cpu_count(), "kernel": platform.release()},
         "repeats": args.repeats,
         "warmup": args.warmup,
@@ -204,6 +276,8 @@ def main():
     print("## `lake setup-file` requests, repeated")
     print()
     print(f"- zan: {version}")
+    if version_b:
+        print(f"- zan b: {version_b}, in turns with zan")
     print(f"- {args.repeats} measured runs of each process for each request, after {args.warmup} runs of the proxy that are not measured; the proxy and `{args.floor}` take turns")
     print(f"- {os.cpu_count()} cores; wall time of the whole process, from the spawn to the wait")
     print()
@@ -213,7 +287,11 @@ def main():
         name = f"`{r['file']}`: `import {' '.join(r['imports'])}`"
         size = f"{r['answer_bytes']:,} bytes, {r['modules']} modules"
         load = f"{r['load_before'][0]:.2f}, {r['load_after'][0]:.2f}"
-        for side, process in [("zan", "`lake` proxy"), ("floor", f"`{args.floor}`")]:
+        processes = [("zan", "`lake` proxy")]
+        if version_b:
+            processes.append(("b", "`lake` proxy b"))
+        processes.append(("floor", f"`{args.floor}`"))
+        for side, process in processes:
             w, c = r["wall_ms"][side], r["cpu_ms"][side]
             print(f"| {name} | {size} | {process} | {ms(w['median'])} | {ms(w['p95'])} | {ms(w['min'])} | {ms(w['max'])} | {ms(c['median'])} | {ms(c['p95'])} | {load} |")
     print()
@@ -221,6 +299,9 @@ def main():
         lake = r["lake_wall_ms"]
         times = f", wall median {ms(lake['median'])} of {lake['n']} warm runs (min {ms(lake['min'])}, max {ms(lake['max'])})" if lake else ""
         print(f"- `{r['file']}`: Lake of the toolchain itself, peak RSS {r['lake_peak_rss_bytes'] / 1e6:.0f} MB{times}")
+        for side, parts in r["split_ms"].items():
+            text = ", ".join(f"{name} {value:.2f}" for name, value in parts.items())
+            print(f"- `{r['file']}`: median of each part of the native answer of {side}, in ms: {text}")
     print("- On Linux a child starts with the peak RSS of this script, so the 64 MB check tells a run of Lake, but a small peak RSS is the script, not the process.")
     for error in errors:
         print(f"::error::{error}")

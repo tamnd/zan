@@ -20,6 +20,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - The plan of an executable now has its root module and the imports of the root, with the settings of the executable, as Lake builds them. If a library also has the root, zan plans it only if that library is in the same package and builds it the same. The link of the executable is still not planned.
 - CI on Windows tests block cloning on a Dev Drive (ReFS). No command of zan uses clones on Windows, and `zan doctor` now says so in place of "clone works".
 - A new workflow, `update_diff`, compares `zan update` and `zan update --lake-compat` with `lake update`, and the lakefile probe with Lake, on 33 pinned projects. Each difference must match a written rule for a documented divergence. Start it with `gh workflow run update-diff.yml`.
+- The `lake` proxy can give its own answer to `lake setup-file` with `ZAN_SETUP_FILE_NATIVE=on`, when every import is up to date and zan models the whole workspace. In all other cases Lake runs as before. With `check`, zan computes its answer, runs Lake and compares the two, and `zan-dev replay-setup-file --native` counts the results. The path is off by default for every toolchain, and a weekly replay compares it with Lake.
 
 ## 0.0.10 - 2026-12-23
 

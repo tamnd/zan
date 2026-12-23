@@ -5,8 +5,9 @@
 //! workspace, builds the imports and writes a `ModuleSetup` as JSON. This
 //! takes seconds on a large project, also when nothing changed.
 //!
-//! zan does not compute this answer itself yet. When Lake answers with exit
-//! code 0, zan records the answer. The next time, zan gives the recorded
+//! zan can compute this answer itself (see [`native`]), but that path is
+//! off by default. When Lake answers with exit code 0, zan records the
+//! answer. The next time, zan gives the recorded
 //! answer and does not start Lake, if all the inputs of Lake are the same:
 //!
 //! - the request: the arguments, the header and the environment variables
@@ -102,13 +103,15 @@ use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use zan_errors::Diagnostic;
 
 use crate::lake::{self, Ran};
 use crate::proxy::{Prepared, exit, run_error, wait};
+
+pub(crate) mod native;
 
 /// The name of the directory of the records in `.lake/zan`. A record of an
 /// older version is in another directory, and zan does not read it.
@@ -194,6 +197,7 @@ pub(crate) fn parse(args: &[OsString]) -> Option<Request> {
 /// Run `lake setup-file` for the arguments `args` of `lake`, from the
 /// record if it is valid.
 pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> {
+    let entered = Instant::now();
     let request = args.get(2..).and_then(parse);
     let has_config = ["lakefile.lean", "lakefile.toml"]
         .iter()
@@ -224,7 +228,23 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
         &real_path(&lake, &request),
     );
 
-    if let Some(code) = from_record(&file, &key) {
+    let mode = native::Mode::get();
+    let ours = || native_answer(&lake, &given, &request, stdin.as_deref(), mode, entered);
+    if mode.answers() {
+        match ours() {
+            (Ok(answer), took) => {
+                debug(&format!("native: answered (zan {:.1} ms)", ms(took)));
+                return Ok(Ran::Done(lake::write_stdout(answer.as_bytes())));
+            }
+            (Err(why), took) => debug(&format!("native: declined: {why} (zan {:.1} ms)", ms(took))),
+        }
+    }
+    // In `check` mode zan computes its answer before Lake runs, and Lake
+    // always runs, also when the record is valid.
+    let checked = (mode == native::Mode::Check).then(ours);
+    if checked.is_none()
+        && let Some(code) = from_record(&file, &key)
+    {
         debug("from the record");
         return Ok(Ran::Done(code));
     }
@@ -246,6 +266,17 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     let output = child
         .wait_with_output()
         .map_err(|e| run_error(&command, e))?;
+    if let Some((ours, took)) = &checked {
+        native::compare(
+            &lake.cwd,
+            &name,
+            ours,
+            *took,
+            &output.stdout,
+            output.status,
+            debug,
+        );
+    }
     let code = lake::write_stdout(&output.stdout);
     if code != ExitCode::SUCCESS {
         return Ok(Ran::Done(code));
@@ -265,6 +296,37 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
 /// answer of Lake, and if not, why. Lake does not read it, so it is not
 /// part of the key.
 pub(crate) const DEBUG: &str = "ZAN_DEBUG_SETUP_FILE";
+
+/// The native answer for `request` and the time that zan took for it.
+/// When zan has an answer, tell the time of each part with `debug`, after
+/// the time from `entered` (the start of [`run`]) to the start of the
+/// native answer.
+fn native_answer(
+    lake: &Prepared,
+    given: &BTreeMap<OsString, OsString>,
+    request: &Request,
+    stdin: Option<&[u8]>,
+    mode: native::Mode,
+    entered: Instant,
+) -> (Result<String, native::Decline>, Duration) {
+    let begun = Instant::now();
+    let mut split = native::Split::new();
+    let ours = native::answer(lake, given, request, stdin, mode, &mut split);
+    let took = begun.elapsed();
+    if ours.is_ok() {
+        debug(&format!(
+            "native: split: before {:.2}, {}",
+            ms(begun - entered),
+            split.text()
+        ));
+    }
+    (ours, took)
+}
+
+/// `took` in milliseconds.
+fn ms(took: Duration) -> f64 {
+    took.as_secs_f64() * 1000.0
+}
 
 /// Write `text` on stderr after `zan: setup-file: `, if [`DEBUG`] is set.
 fn debug(text: &str) {
