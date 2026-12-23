@@ -193,7 +193,8 @@ fn parse_entry(line: &str) -> Result<(Hash, Value), String> {
 fn parse_hash(value: &Value) -> Result<Hash, String> {
     match value {
         Value::String(s) => {
-            if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // Lake's `isHex` accepts lowercase digits only.
+            if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return Err("invalid hash: expected hexadecimal string".to_owned());
             }
             Hash::parse_hex(s)
@@ -272,6 +273,14 @@ mod tests {
     fn an_empty_file_is_an_error() {
         let e = CacheMap::parse("f", "", SCHEMA).unwrap_err();
         assert_eq!(e.to_string(), "f: expected schema version on line 1");
+    }
+
+    #[test]
+    fn an_uppercase_hash_is_not_hexadecimal() {
+        assert_eq!(
+            parse_hash(&Value::String("000000000000000A".to_owned())),
+            Err("invalid hash: expected hexadecimal string".to_owned())
+        );
     }
 
     #[test]

@@ -84,7 +84,9 @@ mod tests {
 
     #[test]
     fn parses_names_as_lake_does() {
-        let a = ArtifactDescr::parse("267C41449060BEF5.olean").unwrap();
+        // Lake's `isHex` accepts lowercase digits only.
+        assert!(ArtifactDescr::parse("267C41449060BEF5.olean").is_err());
+        let a = ArtifactDescr::parse("267c41449060bef5.olean").unwrap();
         assert_eq!(a.hash, Hash(0x267c_4144_9060_bef5));
         assert_eq!(a.file_name(), "267c41449060bef5.olean");
         let bare = ArtifactDescr::parse("267c41449060bef5").unwrap();

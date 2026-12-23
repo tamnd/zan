@@ -60,12 +60,15 @@ impl Hash {
         Self::of_hashable(bytes_hash(bytes))
     }
 
-    /// `Hash.ofHex?`: parse exactly 16 hex digits.
+    /// `Hash.ofHex?`: parse exactly 16 lowercase hex digits.
     ///
-    /// Lake accepts lowercase and uppercase digits. Any other length or any
-    /// other character gives `None`.
+    /// Lake accepts lowercase digits only: in `isHex` (`Lake/Util/String.lean`),
+    /// the branch for `'A'..'F'` comes after a test that is false for every
+    /// uppercase letter. So an uppercase digit, any other character, or any
+    /// other length gives `None`. Lake reads `depHash`, `.hash` files and
+    /// artifact names with this rule.
     pub fn parse_hex(s: &str) -> Option<Hash> {
-        if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if s.len() != 16 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
         }
         u64::from_str_radix(s, 16).ok().map(Hash)
@@ -92,7 +95,7 @@ pub struct InvalidHash;
 
 impl fmt::Display for InvalidHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a Lake hash has exactly 16 hex digits")
+        f.write_str("a Lake hash has exactly 16 lowercase hex digits")
     }
 }
 
@@ -143,9 +146,13 @@ mod tests {
     fn parse_hex() {
         assert_eq!(Hash::parse_hex("00000000000006bb"), Some(Hash::NIL));
         assert_eq!(
-            Hash::parse_hex("D689F986371E4DE6"),
+            Hash::parse_hex("d689f986371e4de6"),
             Some(Hash(0xd689_f986_371e_4de6))
         );
+        // Lake does not accept uppercase, so zan does not either.
+        assert_eq!(Hash::parse_hex("D689F986371E4DE6"), None);
+        assert_eq!(Hash::parse_hex("d689f986371e4dE6"), None);
+        assert_eq!("D689F986371E4DE6".parse::<Hash>(), Err(InvalidHash));
         assert_eq!(Hash::parse_hex("6bb"), None);
         assert_eq!(Hash::parse_hex("+000000000006bb0"), None);
         assert_eq!(Hash::parse_hex("00000000000006bg"), None);
