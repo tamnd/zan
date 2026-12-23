@@ -368,6 +368,32 @@ fn a_leantar_that_comes_later_is_asked_for_once() {
     assert!(fx.fresh(&options()).is_some());
 }
 
+// A new clone has no `.lake` directory. `leantar` makes it when it unpacks
+// the first file of the package, and the next check must still hold.
+#[test]
+fn the_record_holds_after_the_first_unpack_into_a_new_clone() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let all: Vec<u64> = hashes.values().copied().collect();
+    let server = server(&all);
+    let mathlib = fx.mathlib();
+    let batteries = fx.root.join(".lake/packages/batteries");
+    write_program(
+        &fx.leantar,
+        &format!(
+            "#!/bin/sh\ncat > /dev/null\nmkdir -p '{}/.lake/build' '{}/.lake/build'\n",
+            mathlib.display(),
+            batteries.display()
+        ),
+    );
+    assert!(!mathlib.join(".lake").exists());
+    settle();
+    let (result, _) = fx.run(&server, &options(), config());
+    assert_eq!(result.unwrap().unpacked, 3);
+    assert!(batteries.join(".lake/build").is_dir());
+    assert!(fx.fresh(&options()).is_some());
+}
+
 /// How many times `get` said that it waits for the toolchain. Each wait
 /// must also say that it is over.
 fn waits(events: &[Event]) -> usize {

@@ -419,7 +419,7 @@ fn check_passes_when_the_machine_has_all() {
         "{text}"
     );
     assert!(
-        text.contains("zan did not check the build of app and a"),
+        text.contains("zan did not check the build of app and a: `lake build` can need the network for a cloud release of one of them"),
         "{text}"
     );
 }
@@ -643,6 +643,10 @@ fn sync_gets_the_mathlib_cache_and_then_does_nothing() {
     let text = r.ok(&ws, &["sync", "--check"]);
     assert!(
         last(&text).starts_with("This machine has what zan sync --offline needs: the toolchain"),
+        "{text}"
+    );
+    assert!(
+        text.contains("zan did not check the build of app: `lake build` can need the network for a cloud release of it"),
         "{text}"
     );
 }
