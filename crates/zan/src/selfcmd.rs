@@ -45,6 +45,21 @@ fn warn(out: &Output, message: &str) {
     }
 }
 
+/// The error of `zan self update` if a mirror stands in for the download
+/// URL of the releases. Then the SHA-256 of a release would also come from
+/// the mirror, so zan cannot check the release. `zan doctor` uses this too.
+pub(crate) fn mirror_error(mirrors: &zan_http::Mirrors, source: &Source) -> Option<Diagnostic> {
+    let found = mirrors.find(&source.download)?;
+    Some(
+        Diagnostic::new(
+            Code::SettingInvalid,
+            format!("`zan self update` cannot use the mirror of {}", found.upstream),
+        )
+        .cause("the SHA-256 of a release would also come from the mirror, so zan cannot check the release")
+        .hint("Set `ZAN_INSTALLER_DOWNLOAD_URL` to the URL of the releases on a server that you trust"),
+    )
+}
+
 /// `zan self update`.
 pub(crate) fn update(
     version: Option<&str>,
@@ -66,13 +81,8 @@ pub(crate) fn update(
         .and_then(|receipt| receipt.download_url);
     let source = Source::from_lookup(env, receipt_url.as_deref());
     let client = crate::net::client(global)?;
-    if let Some(found) = client.config().mirrors.find(&source.download) {
-        return Err(Diagnostic::new(
-            Code::SettingInvalid,
-            format!("`zan self update` cannot use the mirror of {}", found.upstream),
-        )
-        .cause("the SHA-256 of a release would also come from the mirror, so zan cannot check the release")
-        .hint("Set `ZAN_INSTALLER_DOWNLOAD_URL` to the URL of the releases on a server that you trust"));
+    if let Some(e) = mirror_error(&client.config().mirrors, &source) {
+        return Err(e);
     }
     let current = Version::current();
     let options = UpdateOptions { version, dry_run };

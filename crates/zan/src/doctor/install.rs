@@ -87,7 +87,8 @@ fn copies_on_path(d: &Doctor<'_>) -> Vec<PathBuf> {
     copies
 }
 
-/// Ask GitHub for the newest release of zan. See [`Source::latest`].
+/// Ask GitHub for the newest release of zan. See [`Source::latest`]. With
+/// a mirror for the releases, ask nothing and give a note.
 fn latest(d: &mut Doctor<'_>) {
     if d.global.offline {
         d.push(Check::warn(
@@ -97,13 +98,33 @@ fn latest(d: &mut Doctor<'_>) {
         ));
         return;
     }
+    let url = d.receipt.as_ref().and_then(|r| r.download_url.clone());
+    let source = Source::from_lookup(env, url.as_deref());
+    let config = crate::net::config(d.global);
+    // With a mirror for the releases, `zan self update` stops, so zan asks
+    // no host. This is a note, not a problem.
+    if let Some(e) = config
+        .as_ref()
+        .ok()
+        .and_then(|config| crate::selfcmd::mirror_error(&config.mirrors, &source))
+    {
+        let mut check = Check::warn(
+            "install",
+            "latest",
+            format!("{}, so zan did not ask for a new release", e.message()),
+        )
+        .code(e.code());
+        if let Some(hint) = e.hints().first() {
+            check = check.fix(hint.clone());
+        }
+        d.push(check);
+        return;
+    }
     let Some(target) = zan_self::TARGET else {
         return;
     };
-    let url = d.receipt.as_ref().and_then(|r| r.download_url.clone());
-    let source = Source::from_lookup(env, url.as_deref());
     let current = Version::current();
-    let result = crate::net::config(d.global)
+    let result = config
         .map_err(|e| e.message().to_owned())
         .and_then(|config| {
             zan_http::Client::new(super::hosts::quick(config)).map_err(|e| e.to_string())

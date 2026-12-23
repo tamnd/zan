@@ -401,6 +401,105 @@ fn self_update_does_not_use_a_mirror() {
     assert_eq!(world.upstream.seen(), Vec::<String>::new());
 }
 
+/// Run `zan doctor --network` with `mirrors` and with no variable that
+/// changes the hosts or the releases of zan.
+fn doctor(world: &World, mirrors: &str, json: bool) -> String {
+    let mut command = world.command(Path::new(BIN), "app");
+    for name in [
+        "MATHLIB_CACHE_BASE_URL",
+        "MATHLIB_CACHE_GET_URL",
+        "ZAN_RELEASES_URL",
+        "ZAN_INSTALLER_DOWNLOAD_URL",
+    ] {
+        command.env_remove(name);
+    }
+    if json {
+        command.arg("--json");
+    }
+    let out = command
+        .env("ZAN_MIRROR", mirrors)
+        .args(["doctor", "--network"])
+        .output()
+        .unwrap();
+    assert_eq!(stderr(&out), "");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// With a mirror for each host, `zan doctor` asks only the mirror. It says
+/// that it does not check an ssh or a file mirror, and that `zan self
+/// update` cannot use a mirror of github.com.
+#[test]
+fn doctor_asks_the_mirrors_and_no_upstream_host() {
+    let world = World::new();
+    world.project("path = \"dep\"");
+    let mirror = world.mirror.url("");
+    let mirrors = format!(
+        "toolchains={mirror}/lean; https://github.com={mirror}/gh; reservoir={mirror}/r; \
+         mathlib-cache={mirror}/c; https://ssh.invalid=ssh://git@s.invalid/r; {}",
+        world.git_mirror()
+    );
+    let stdout = doctor(&world, &mirrors, false);
+    assert_eq!(world.upstream.seen(), Vec::<String>::new(), "{stdout}");
+    assert_eq!(world.mirror.seen().len(), 1, "{stdout}");
+    let host = mirror.trim_start_matches("http://");
+    let line = |start: &str| stdout.lines().find(|l| l.starts_with(start)).unwrap_or("");
+    let answers = line(&format!("  ✓ network: {host} answers ("));
+    for what in [
+        "mirror of releases.lean-lang.org/lean4 for toolchains",
+        "mirror of github.com/leanprover/lean4-nightly/releases/download for nightlies",
+        "mirror of reservoir.lean-lang.org for Reservoir",
+        "mirror of cache.mathlib.org for Mathlib cache",
+    ] {
+        assert!(answers.contains(what), "no {what:?} in\n{stdout}");
+    }
+    for url in ["ssh://s.invalid/r", "file://"] {
+        let found = line(&format!("  ! network: {url}"));
+        assert!(found.contains(" is not checked (mirror of "), "{stdout}");
+    }
+    assert!(!stdout.contains("  ✗ network"), "{stdout}");
+    assert!(
+        line("  ! install: `zan self update` cannot use the mirror of https://github.com")
+            .ends_with("so zan did not ask for a new release"),
+        "{stdout}"
+    );
+
+    let stdout = doctor(&world, &mirrors, true);
+    let result: serde_json::Value = stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .find(|v: &serde_json::Value| v["type"] == "result")
+        .unwrap();
+    let latest = result["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "latest")
+        .unwrap();
+    assert_eq!(latest["status"], "warn", "{latest}");
+    assert_eq!(latest["code"], "Z0309", "{latest}");
+    assert_eq!(world.upstream.seen(), Vec::<String>::new());
+}
+
+/// No command of zan asks the release list of `release.lean-lang.org`, so
+/// `zan doctor` does not ask it either. A host with no mirror is checked.
+#[test]
+fn doctor_checks_only_the_hosts_that_zan_asks() {
+    let world = World::new();
+    world.project("path = \"dep\"");
+    let mirrors = format!("toolchains={}", world.mirror.url("/lean"));
+    let stdout = doctor(&world, &mirrors, false);
+    let seen = world.upstream.seen().join("\n");
+    assert!(seen.contains("reservoir.lean-lang.org"), "{seen}\n{stdout}");
+    for host in [
+        "release.lean-lang.org",
+        "releases.lean-lang.org",
+        "lean4-nightly",
+    ] {
+        assert!(!seen.contains(host), "{host} in\n{seen}\n{stdout}");
+    }
+    assert!(!stdout.contains("release list"), "{stdout}");
+}
+
 #[test]
 fn a_mirror_that_is_not_valid() {
     let world = World::new();
