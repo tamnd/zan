@@ -49,6 +49,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan update --dry-run` shows only what the real run then does, also with `--lake-compat`. Before, `--lake-compat --dry-run` named each package and `lake-manifest.json`, also when the project was up to date. A plain dry run said nothing about a clone that is missing or at another commit.
 - `ZAN_NO_SYNC=no` and `ZAN_NO_SYNC=off` keep the syncs on, as for the other flag variables of zan. Before, only `0`, `false` and an empty value did.
 - `zan why` names the file and the package in one order in all places, for example "pinned by lakefile.toml:5 of proofs". Before, it wrote "pinned by proofs's lakefile.toml:5".
+- `zan cache get` for Mathlib no longer reads an artifact name with uppercase hex digits in a trace, as Lake does not. Before, zan took such a name as a hash, and could call good a file that Lake would build again. `zan_hash::Hash::parse_hex` now accepts 16 lowercase hex digits only, and its doc no longer says that Lake accepts uppercase.
 
 ### For zan developers
 
