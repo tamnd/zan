@@ -114,6 +114,9 @@ pub struct Library {
     /// The one custom target that the library needs, if zan computes its
     /// job. It comes before [`Library::custom_deps`].
     pub known_dep: Option<KnownDep>,
+    /// The targets of `needs` that have modules. Lake builds them before
+    /// it builds a module of the library, so their modules come in too.
+    pub needs: Vec<Target>,
     /// A value of the configuration that zan does not compute.
     pub unknown: Option<String>,
     /// What Lake does with the files of the package before it builds, such
@@ -141,6 +144,7 @@ impl Library {
             native_libs,
             custom_deps,
             known_dep,
+            needs,
             unknown,
             checkout,
         } = self;
@@ -153,6 +157,7 @@ impl Library {
             && *native_libs == other.native_libs
             && *custom_deps == other.custom_deps
             && *known_dep == other.known_dep
+            && *needs == other.needs
             && *unknown == other.unknown
             && *checkout == other.checkout
     }
@@ -160,7 +165,7 @@ impl Library {
     /// Whether a build of a module of this library, or of an importer of
     /// it, can also build modules that nothing imports.
     pub fn brings_modules(&self) -> bool {
-        self.precompile_imports || self.should_precompile
+        self.precompile_imports || self.should_precompile || !self.needs.is_empty()
     }
 
     /// `LeanLibConfig.isBuildableModule`.
@@ -231,7 +236,7 @@ impl Package {
 
 /// A library of a package: one of [`Package::libs`], or the library of
 /// one of [`Package::exes`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LibId {
     Lib(usize),
     Exe(usize),
@@ -260,6 +265,9 @@ pub struct Workspace {
 pub enum Target {
     /// The modules of a library, as (package, library) indices.
     Library(usize, usize),
+    /// The modules of a library whose shared library Lake builds, and of
+    /// the other libraries that this shared library needs.
+    Shared(usize, usize),
     /// One module, such as `lake build Mathlib.Order.Basic` builds.
     Module(Name),
     /// The root module of an executable, as (package, executable)
@@ -373,7 +381,7 @@ pub fn trace_workspace_with(ws: &Workspace, config: &IndexConfig) -> (Vec<Report
 
 /// [`trace_workspace`], with an index if there is a session.
 fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Report> {
-    let nodes = graph(ws, session.as_deref_mut());
+    let (nodes, before) = graph(ws, session.as_deref_mut());
     let skip = session
         .as_deref_mut()
         .map_or_else(|| vec![false; nodes.len()], |s| s.prepare(&nodes));
@@ -384,7 +392,7 @@ fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Report> {
         restorable: (0..ws.packages.len()).map(|_| OnceCell::new()).collect(),
         jobs: (0..ws.packages.len()).map(|_| OnceCell::new()).collect(),
     };
-    let order = order(&nodes);
+    let order = order(&nodes, &need_cycles(&nodes, &before));
     let epoch = cx.epoch;
     // A module that will likely come from the index reads nothing.
     let job = |i: usize| {
@@ -569,47 +577,132 @@ fn find(ws: &Workspace, module: &Name) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The modules of the libraries, all their imports in the workspace, and
-/// the modules of the libraries whose shared library Lake builds for them.
-fn graph(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Node> {
+/// The modules that Lake builds before it builds a module of a library
+/// with `needs`.
+type Before = HashMap<(usize, LibId), Vec<usize>>;
+
+/// The modules of the libraries, all their imports in the workspace, the
+/// modules of the libraries whose shared library Lake builds for them, and
+/// the modules of the targets that the libraries need.
+fn graph(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> (Vec<Node>, Before) {
     let mut ids: HashMap<Name, usize> = HashMap::new();
     let mut nodes: Vec<Node> = Vec::new();
     let mut queue = VecDeque::new();
     for (p, pkg) in ws.packages.iter().enumerate() {
         for l in 0..pkg.libs.len() {
-            let target = Target::Library(p, l);
-            if ws.targets.as_ref().is_some_and(|t| !t.contains(&target)) {
+            let is_it = |t: &Target| matches!(t, Target::Library(q, m) | Target::Shared(q, m) if (*q, *m) == (p, l));
+            if ws.targets.as_ref().is_some_and(|t| !t.iter().any(is_it)) {
                 continue;
             }
             let session = session.as_deref_mut();
             library_modules(ws, session, &mut ids, &mut nodes, &mut queue, (p, l));
         }
     }
+    let mut shared = HashSet::new();
     for target in ws.targets.iter().flatten() {
         match target {
             Target::Module(name) => {
                 intern(ws, &mut ids, &mut nodes, &mut queue, name.clone());
             }
-            Target::Executable(p, e) => root(ws, &mut ids, &mut nodes, &mut queue, (*p, *e)),
+            Target::Executable(p, e) => {
+                root(ws, &mut ids, &mut nodes, &mut queue, (*p, *e));
+            }
+            Target::Shared(p, l) => {
+                shared.insert((*p, *l));
+            }
             Target::Library(..) => {}
         }
     }
-    let mut shared = HashSet::new();
+    let mut before = Before::new();
     loop {
         let old = session.as_deref().and_then(Session::old);
         load_imports(ws, old, &mut ids, &mut nodes, &mut queue);
         let more = shared_libs(ws, &nodes, &mut shared);
-        if more.is_empty() {
-            return nodes;
+        let needs = needed(ws, &nodes, &mut before);
+        if more.is_empty() && needs.is_empty() {
+            return (nodes, before);
         }
         for id in more {
             let session = session.as_deref_mut();
             library_modules(ws, session, &mut ids, &mut nodes, &mut queue, id);
         }
+        for (owner, target) in needs {
+            let session = session.as_deref_mut();
+            let modules = match target {
+                Target::Module(name) => {
+                    vec![intern(ws, &mut ids, &mut nodes, &mut queue, name.clone())]
+                }
+                Target::Executable(p, e) => {
+                    vec![root(ws, &mut ids, &mut nodes, &mut queue, (*p, *e))]
+                }
+                Target::Library(p, l) | Target::Shared(p, l) => {
+                    if matches!(target, Target::Shared(..)) {
+                        shared.insert((*p, *l));
+                    }
+                    library_modules(ws, session, &mut ids, &mut nodes, &mut queue, (*p, *l))
+                }
+            };
+            before.entry(owner).or_default().extend(modules);
+        }
     }
 }
 
-/// Add the modules of the globs of the library `l` of the package `p`.
+/// The targets that the libraries of the modules `nodes` need, for each
+/// library with `needs` that is not in `before` yet. The function adds these
+/// libraries to `before`. Lake asks for the `extraDep` facet of the library
+/// before it builds a module of it.
+fn needed<'a>(
+    ws: &'a Workspace,
+    nodes: &[Node],
+    before: &mut Before,
+) -> Vec<((usize, LibId), &'a Target)> {
+    let mut targets = Vec::new();
+    for owner in nodes.iter().filter_map(|n| n.owner) {
+        let needs = &ws.packages[owner.0].library(owner.1).needs;
+        if !needs.is_empty() && !before.contains_key(&owner) {
+            before.insert(owner, Vec::new());
+            targets.extend(needs.iter().map(|target| (owner, target)));
+        }
+    }
+    targets
+}
+
+/// The libraries that need a module of their own through `needs` and
+/// imports, or that need a module of such a library. Lake stops with a build
+/// cycle there, and builds no module of these libraries.
+fn need_cycles(nodes: &[Node], before: &Before) -> HashSet<(usize, LibId)> {
+    // The libraries with `needs` that each of them reaches.
+    let reached: HashMap<(usize, LibId), HashSet<(usize, LibId)>> = before
+        .iter()
+        .map(|(&owner, first)| {
+            let mut libs = HashSet::new();
+            let mut seen = HashSet::new();
+            let mut queue = first.clone();
+            while let Some(id) = queue.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                queue.extend(nodes[id].imports.iter().flatten());
+                if let Some(lib) = nodes[id].owner
+                    && let Some(more) = before.get(&lib)
+                    && libs.insert(lib)
+                {
+                    queue.extend(more);
+                }
+            }
+            (owner, libs)
+        })
+        .collect();
+    let own = |lib: &(usize, LibId)| reached.get(lib).is_some_and(|libs| libs.contains(lib));
+    reached
+        .iter()
+        .filter(|&(lib, libs)| own(lib) || libs.iter().any(own))
+        .map(|(&lib, _)| lib)
+        .collect()
+}
+
+/// Add the modules of the globs of the library `l` of the package `p`, and
+/// give their nodes.
 fn library_modules(
     ws: &Workspace,
     mut session: Option<&mut Session<'_>>,
@@ -617,7 +710,7 @@ fn library_modules(
     nodes: &mut Vec<Node>,
     queue: &mut VecDeque<usize>,
     (p, l): (usize, usize),
-) {
+) -> Vec<usize> {
     let lib = &ws.packages[p].libs[l];
     let mut names = Vec::new();
     for (g, glob) in lib.globs.iter().enumerate() {
@@ -628,8 +721,10 @@ fn library_modules(
             _ => glob.modules(&lib.src_dir, &mut names),
         }
     }
+    let mut out = Vec::with_capacity(names.len());
     for name in names {
         let id = intern(ws, ids, nodes, queue, name);
+        out.push(id);
         let node = &mut nodes[id];
         if let Some((op, ol)) = node.owner.filter(|&o| o != (p, LibId::Lib(l))) {
             let other = &ws.packages[op].library(ol).name;
@@ -637,6 +732,7 @@ fn library_modules(
             node.problem.get_or_insert(why);
         }
     }
+    out
 }
 
 /// Read the headers of the modules in the queue, and add their imports in
@@ -693,7 +789,7 @@ fn shared_libs(
     shared: &mut HashSet<(usize, usize)>,
 ) -> Vec<(usize, usize)> {
     let mut new = Vec::new();
-    if !ws.packages.iter().any(Package::brings_modules) {
+    if shared.is_empty() && !ws.packages.iter().any(Package::brings_modules) {
         return new;
     }
     loop {
@@ -784,19 +880,18 @@ fn push(
 /// The node of the root module of the executable `e` of the package `p`,
 /// with the library of the executable. If another target has the root
 /// too, the root is unknown: Lake builds it once, with the library that
-/// it takes first.
+/// it takes first. The value is the node.
 fn root(
     ws: &Workspace,
     ids: &mut HashMap<Name, usize>,
     nodes: &mut Vec<Node>,
     queue: &mut VecDeque<usize>,
     (p, e): (usize, usize),
-) {
+) -> usize {
     let exe = &ws.packages[p].exes[e];
     let owner = (p, LibId::Exe(e));
     let Some(&id) = ids.get(&exe.root) else {
-        push(ids, nodes, queue, exe.root.clone(), Some(owner), None);
-        return;
+        return push(ids, nodes, queue, exe.root.clone(), Some(owner), None);
     };
     let node = &mut nodes[id];
     if let Some((op, ol)) = node.owner.filter(|&o| o != owner) {
@@ -804,6 +899,7 @@ fn root(
         let what = format!("two targets: {other} and {}", exe.lib.name);
         node.problem.get_or_insert(Unknown::Ambiguous(what));
     }
+    id
 }
 
 /// Read and parse the sources of the nodes `level`, with many threads. A
@@ -925,8 +1021,9 @@ fn files(ws: &Workspace, epoch: Option<Epoch>, node: &Node) -> Files {
 }
 
 /// The modules with their imports first. A module in an import cycle, or
-/// that imports one, is not in the order.
-fn order(nodes: &[Node]) -> Vec<usize> {
+/// that imports one, is not in the order, and also not a module of the
+/// libraries `cycles`.
+fn order(nodes: &[Node], cycles: &HashSet<(usize, LibId)>) -> Vec<usize> {
     let mut waiting: Vec<usize> = nodes
         .iter()
         .map(|n| n.imports.iter().flatten().count())
@@ -935,6 +1032,11 @@ fn order(nodes: &[Node]) -> Vec<usize> {
     for (id, node) in nodes.iter().enumerate() {
         for &imp in node.imports.iter().flatten() {
             importers[imp].push(id);
+        }
+    }
+    for (id, node) in nodes.iter().enumerate() {
+        if node.owner.is_some_and(|lib| cycles.contains(&lib)) {
+            waiting[id] += 1; // Nothing takes this one away.
         }
     }
     let mut ready: VecDeque<usize> = (0..nodes.len()).filter(|&i| waiting[i] == 0).collect();

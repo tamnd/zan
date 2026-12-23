@@ -763,7 +763,7 @@ fn reach(
         };
         match &ws.targets {
             Some(targets) => targets.iter().any(|t| match t {
-                Target::Library(p, l) => in_lib(*p, *l),
+                Target::Library(p, l) | Target::Shared(p, l) => in_lib(*p, *l),
                 Target::Module(name) => name == &r.module,
                 Target::Executable(p, e) => {
                     let package = &ws.packages[*p];

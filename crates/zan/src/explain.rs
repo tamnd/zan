@@ -128,7 +128,7 @@ impl<'a> Facts<'a> {
                 Step::Import(next) if seen.contains(&next) => {
                     let cause = unknown_cause(
                         "cycle",
-                        format!("{next} is in an import cycle or imports one"),
+                        format!("{next} is in a build cycle or imports a module of one"),
                     );
                     return Answer {
                         chain,

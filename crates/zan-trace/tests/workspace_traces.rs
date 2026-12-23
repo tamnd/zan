@@ -55,6 +55,7 @@ fn lib(dir: &Path, name: &str) -> Library {
         native_libs: None,
         custom_deps: None,
         known_dep: None,
+        needs: Vec::new(),
         unknown: None,
         checkout: None,
     }
@@ -339,6 +340,117 @@ fn the_modules_of_a_shared_library_come_in() {
     // A library that nothing builds asks for nothing.
     ws.targets = Some(vec![Target::Library(0, 1)]);
     assert_eq!(modules(&ws), ["Other"], "no import");
+}
+
+/// Lake builds the targets that a library needs before it builds a module
+/// of the library, and then the targets that those libraries need.
+#[test]
+fn the_modules_of_the_needs_come_in() {
+    let dir = tempfile::tempdir().unwrap();
+    for (module, text) in [
+        ("A", ""),
+        ("B", ""),
+        ("C", "import D\n"),
+        ("D", ""),
+        ("E", ""),
+        ("Main", "import B\n"),
+        ("Free", ""),
+    ] {
+        std::fs::write(dir.path().join(format!("{module}.lean")), text).unwrap();
+    }
+    let mut ws = workspace(dir.path(), "v4.37.1");
+    let libs = ["A", "B", "C", "D", "E", "Free"].map(|n| lib(dir.path(), n));
+    ws.packages = vec![package(dir.path(), "demo", libs.to_vec())];
+    let mut main = lib(dir.path(), "tool");
+    main.roots.clear();
+    main.globs.clear();
+    ws.packages[0].exes = vec![Executable {
+        root: Name::parse("Main"),
+        lib: main,
+    }];
+    let modules = |ws: &Workspace, target: Target| -> Vec<String> {
+        let mut ws = ws.clone();
+        ws.targets = Some(vec![target]);
+        let reports = trace_workspace(&ws);
+        let mut names: Vec<_> = reports.iter().map(|r| r.module.to_string()).collect();
+        names.sort();
+        names
+    };
+    let a = || Target::Library(0, 0);
+    assert_eq!(modules(&ws, a()), ["A"]);
+    // `A` needs `C`, and `C` imports `D`, which needs `E`.
+    ws.packages[0].libs[0].needs = vec![Target::Library(0, 2)];
+    ws.packages[0].libs[3].needs = vec![Target::Library(0, 4)];
+    assert!(ws.packages[0].brings_modules());
+    assert_eq!(modules(&ws, a()), ["A", "C", "D", "E"]);
+    assert_eq!(
+        modules(&ws, Target::Module(Name::parse("A"))),
+        ["A", "C", "D", "E"]
+    );
+    assert_eq!(modules(&ws, Target::Library(0, 1)), ["B"]);
+    // Two libraries need the same library, and two need each other.
+    ws.packages[0].libs[1].needs = vec![Target::Library(0, 2)];
+    ws.packages[0].libs[4].needs = vec![Target::Library(0, 1)];
+    assert_eq!(modules(&ws, a()), ["A", "B", "C", "D", "E"]);
+    // One module, and the root module of an executable.
+    ws.packages[0].libs[0].needs = vec![Target::Module(Name::parse("B"))];
+    ws.packages[0].libs[1].needs.clear();
+    assert_eq!(modules(&ws, a()), ["A", "B"]);
+    ws.packages[0].libs[0].needs = vec![Target::Executable(0, 0)];
+    assert_eq!(modules(&ws, a()), ["A", "B", "Main"]);
+    // What an executable needs.
+    ws.packages[0].exes[0].lib.needs = vec![Target::Library(0, 5)];
+    assert_eq!(
+        modules(&ws, Target::Executable(0, 0)),
+        ["B", "Free", "Main"]
+    );
+    // A shared library also needs the shared libraries of its imports.
+    ws.packages[0].libs[2].globs = vec![Glob::One(Name::parse("C"))];
+    ws.packages[0].libs[3].globs = ["D", "Free"].map(|n| Glob::One(Name::parse(n))).to_vec();
+    ws.packages[0].libs[3].needs.clear();
+    ws.packages[0].libs[0].needs = vec![Target::Library(0, 2)];
+    assert_eq!(modules(&ws, a()), ["A", "C", "D"]);
+    ws.packages[0].libs[0].needs = vec![Target::Shared(0, 2)];
+    assert_eq!(modules(&ws, a()), ["A", "C", "D", "Free"]);
+}
+
+/// Lake stops with a build cycle when a library needs a library that imports
+/// it. It builds no module of the cycle.
+#[test]
+fn needs_that_make_a_cycle_are_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    for (module, text) in [
+        ("A", ""),
+        ("B", "import A\n"),
+        ("C", ""),
+        ("D", "import C\n"),
+        ("Free", ""),
+    ] {
+        std::fs::write(dir.path().join(format!("{module}.lean")), text).unwrap();
+    }
+    let mut ws = workspace(dir.path(), "v4.37.1");
+    let libs = ["A", "B", "C", "D", "Free"].map(|n| lib(dir.path(), n));
+    ws.packages = vec![package(dir.path(), "demo", libs.to_vec())];
+    let cycle = |ws: &Workspace| -> Vec<String> {
+        trace_workspace(ws)
+            .iter()
+            .filter(|r| matches!(&r.action, Action::Unknown(Unknown::Cycle(_))))
+            .map(|r| r.module.to_string())
+            .collect()
+    };
+    // `B` needs its own import.
+    ws.packages[0].libs[1].needs = vec![Target::Library(0, 0)];
+    assert_eq!(cycle(&ws), [""; 0]);
+    // `A` needs `B`, which imports `A`. `C` needs the cycle, and `D` imports
+    // `C`.
+    ws.packages[0].libs[0].needs = vec![Target::Library(0, 1)];
+    ws.packages[0].libs[2].needs = vec![Target::Module(Name::parse("B"))];
+    assert_eq!(cycle(&ws), ["A", "B", "C", "D"]);
+    // A library that needs itself.
+    ws.packages[0].libs[0].needs = vec![Target::Library(0, 0)];
+    ws.packages[0].libs[1].needs.clear();
+    ws.packages[0].libs[2].needs.clear();
+    assert_eq!(cycle(&ws), ["A", "B"]);
 }
 
 /// A module that comes in only through a shared library has its own trace,
