@@ -66,6 +66,9 @@ pub enum BadKind {
     },
     /// The trace is missing or zan cannot read it. The text says why.
     Trace(String),
+    /// The pack of the `.hash` files of a tree is damaged, or it does not
+    /// match a `.hash` file of the tree. The text says why.
+    Pack(String),
 }
 
 /// Hash the build files of each module in `modules` and compare them with

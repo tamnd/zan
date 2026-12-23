@@ -1668,6 +1668,16 @@ fn hash_files_are_copies() {
     );
     assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 2);
 
+    // The tree has a pack of its `.hash` files, and the check of the tree
+    // finds nothing wrong with it.
+    let (tree_dir, marker) = the_tree(&store);
+    assert_eq!(mode(&tree_dir.join(tree::HASH_PACK)), 0o444);
+    let reports = tree::verify_tree(&tree_dir, &fs::read(&marker).unwrap(), 2).unwrap();
+    assert!(
+        reports.iter().all(|r| r.report.bad.is_empty()),
+        "{reports:?}"
+    );
+
     // A `get` that was killed after the copy of a `.hash` file and before
     // the trace left a module with no trace. The next `get` copies the
     // `.hash` file again over the old one.
@@ -1680,6 +1690,109 @@ fn hash_files_are_copies() {
         fs::read_to_string(&hash).unwrap(),
         zan_hash::Hash::of_bytes(&olean("Mathlib.A")).to_string()
     );
+    // A tree from an older zan has no pack. Its links read the single
+    // `.hash` files.
+    fs::remove_file(tree_dir.join(tree::HASH_PACK)).unwrap();
+    fs::remove_file(trace_path(&fx, "Mathlib.A")).unwrap();
+    fs::write(&hash, "01").unwrap();
+    let (result, _) = fx.run_shared(&server, &store, &hashing);
+    let summary = result.unwrap();
+    assert_eq!((summary.linked, summary.up_to_date), (1, 2), "{summary:?}");
+    assert_eq!(
+        fs::read_to_string(&hash).unwrap(),
+        zan_hash::Hash::of_bytes(&olean("Mathlib.A")).to_string()
+    );
+}
+
+// zan reads a pack only if it is whole and is the pack of its tree. With
+// any other pack, a link reads the single `.hash` files, with no note and
+// no warning, and the project gets the same private copy as with no pack.
+#[test]
+fn a_bad_pack_is_not_used() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let hashing = hashing_leantar(&fx);
+    fx.run_shared(&server, &store, &hashing).0.unwrap();
+    let (tree_dir, _) = the_tree(&store);
+    let id = tree_dir.file_name().unwrap().to_str().unwrap().to_owned();
+    let hash = olean_path(&fx, "Mathlib.A").with_extension("olean.hash");
+    let file = hash.strip_prefix(&fx.root).unwrap();
+    let in_tree = tree_dir.join(file);
+    let right = fs::read(&in_tree).unwrap();
+    let real = fs::read(tree_dir.join(tree::HASH_PACK)).unwrap();
+    let text = file
+        .components()
+        .map(|part| part.as_os_str().to_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("/");
+    let text = text.as_str();
+    let packed: &[u8] = b"packed";
+
+    // A link from the tree after a kill of `get` before the trace.
+    let link = |pack: &[u8]| {
+        zan_fs::clean_file(tree_dir.join(tree::HASH_PACK));
+        fs::write(tree_dir.join(tree::HASH_PACK), pack).unwrap();
+        fs::remove_file(trace_path(&fx, "Mathlib.A")).unwrap();
+        fs::write(&hash, "01").unwrap();
+        let (result, events) = fx.run_shared(&server, &store, &hashing);
+        let summary = result.unwrap();
+        assert_eq!((summary.linked, summary.up_to_date), (1, 2), "{summary:?}");
+        assert_eq!((links(&hash), mode(&hash)), (1, 0o644));
+        assert_eq!(fs::read(&in_tree).unwrap(), right);
+        let said: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Note(text) | Event::Warning(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        (fs::read(&hash).unwrap(), said)
+    };
+
+    // A whole pack of the tree is used, so the cases below test the pack.
+    let (bytes, said) = link(&made_pack(&id, &[(text, packed)]));
+    assert_eq!(bytes, b"packed");
+    let (bytes, quiet) = link(&real);
+    assert_eq!(bytes, right);
+    assert_eq!(said, quiet);
+
+    let mut changed = real.clone();
+    changed[real.len() / 2] ^= 1;
+    let bad = [
+        ("cut", real[..real.len() / 2].to_vec()),
+        ("changed", changed),
+        ("of another tree", made_pack("other", &[(text, packed)])),
+        (
+            "with a path out of the tree",
+            made_pack(&id, &[("../out.olean.hash", packed), (text, packed)]),
+        ),
+    ];
+    for (what, pack) in bad {
+        let (bytes, said) = link(&pack);
+        assert_eq!(bytes, right, "a pack {what}");
+        assert_eq!(said, quiet, "a pack {what}");
+    }
+    assert!(!tree_dir.with_file_name("out.olean.hash").exists());
+}
+
+/// A whole pack of the tree `id` with `files`: the format of the pack
+/// module, written again here so that the test does not trust it.
+fn made_pack(id: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+    fn field(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    let mut out = b"zan hashes v1\n".to_vec();
+    field(&mut out, id.as_bytes());
+    for (path, bytes) in files {
+        field(&mut out, path.as_bytes());
+        field(&mut out, bytes);
+    }
+    let hash = blake3::hash(&out);
+    out.extend_from_slice(hash.as_bytes());
+    out
 }
 
 /// A `leantar` that also writes a `.hash` file next to each `.olean`,
