@@ -53,7 +53,9 @@ mod floor {
         };
         let runs = number(args.next(), 100)?.max(1);
         let threads = number(args.next(), 4)?.max(1);
-        let mut paths = zan_trace::fact_paths(Path::new(&index))?;
+        let facts = zan_trace::fact_paths(Path::new(&index))?;
+        kinds(&facts);
+        let mut paths: Vec<PathBuf> = facts.iter().map(|(p, _)| p.clone()).collect();
         let facts = paths.len();
         paths.sort();
         paths.dedup();
@@ -103,6 +105,34 @@ mod floor {
             );
         }
         Ok(())
+    }
+
+    /// Print the number of facts of each kind, inside and outside the
+    /// package checkouts (`.lake/packages`).
+    fn kinds(facts: &[(PathBuf, Option<u32>)]) {
+        let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for (path, mode) in facts {
+            let place = if path
+                .components()
+                .zip(path.components().skip(1))
+                .any(|(a, b)| a.as_os_str() == ".lake" && b.as_os_str() == "packages")
+            {
+                "in .lake/packages"
+            } else {
+                "elsewhere"
+            };
+            // The type bits of a mode, the same on Linux and macOS.
+            let kind = match mode.map(|m| m & 0o170_000) {
+                None => "absent",
+                Some(0o040_000) => "directories",
+                Some(0o100_000) => "files",
+                Some(_) => "other",
+            };
+            *counts.entry((place, kind)).or_default() += 1;
+        }
+        for ((place, kind), n) in counts {
+            println!("{place}: {n} {kind}");
+        }
     }
 
     /// The paths by their directory.

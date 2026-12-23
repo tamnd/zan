@@ -366,18 +366,27 @@ impl Index {
 }
 
 /// The paths of all facts of the index at `path`, with any key, in the
-/// order of the index. Only for measurements: the time of the `stat`
-/// calls alone.
+/// order of the index, each with the mode that the index kept (`None`
+/// for a path that is not there). Only for measurements: the time of the
+/// `stat` calls alone.
 ///
 /// # Errors
 ///
 /// The error says why zan cannot read the index.
 #[doc(hidden)]
-pub fn fact_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
+pub fn fact_paths(path: &Path) -> Result<Vec<(PathBuf, Option<u32>)>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("no index: {e}"))?;
     let body = check(&bytes, None, SystemTime::now())?;
     let index = parse(bytes, body).ok_or_else(|| "the index is damaged".to_owned())?;
-    Ok(index.facts.into_iter().map(|f| f.path).collect())
+    let mode = |seen: Seen| match seen {
+        Seen::Here(fp) => Some(fp.mode),
+        Seen::Absent | Seen::Error(_) => None,
+    };
+    Ok(index
+        .facts
+        .into_iter()
+        .map(|f| (f.path, mode(f.seen)))
+        .collect())
 }
 
 /// Check the frame of an index, and give the range of the body.
