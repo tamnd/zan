@@ -456,6 +456,7 @@ fn make_mathlib(home: &Home, lean: bool) -> Mathlib {
     fs::write(dir.join("lean-toolchain"), format!("{V36}\n")).unwrap();
     fs::write(dir.join(".gitignore"), "/.lake\n").unwrap();
     fs::write(dir.join("Mathlib.lean"), "").unwrap();
+    zan_cache_mathlib::key::sample::write(&dir, 5).unwrap();
     // The manifest of Mathlib, made with a store of its own.
     let fixture_cache = home.root.join("fixture-cache");
     ok(&home.run_with(

@@ -675,6 +675,7 @@ impl Repos {
         fs::write(dir.join("lean-toolchain"), format!("{V36}\n")).unwrap();
         fs::write(dir.join(".gitignore"), "/.lake\n").unwrap();
         fs::write(dir.join("Mathlib.lean"), "").unwrap();
+        zan_cache_mathlib::key::sample::write(&dir, 5).unwrap();
         // The cache step reads the manifest of Mathlib.
         fs::write(
             dir.join("lake-manifest.json"),

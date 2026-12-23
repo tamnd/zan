@@ -113,6 +113,7 @@ impl Fixture {
             &manifest("mathlib", &[git_entry("batteries", BATTERIES_REV, false)]),
         );
         write(&mathlib.join("Mathlib.lean"), "import Mathlib.A\r\n");
+        zan_cache_mathlib::key::sample::write(&mathlib, 5).unwrap();
         write(
             &mathlib.join("Mathlib/A.lean"),
             "module\n\npublic import Batteries.B\nimport Lean.Elab\n\ndef a := 1\n",
@@ -161,7 +162,7 @@ impl Fixture {
 
     /// The hashes that `lake exe cache` gives, from the formula.
     fn hashes(&self) -> HashMap<&'static str, u64> {
-        let root = root_hash(&self.mathlib()).unwrap();
+        let root = root_hash(&self.mathlib(), 5).unwrap();
         let read = |path: PathBuf| content_hash(&fs::read(path).unwrap());
         let b = file_hash(
             root,

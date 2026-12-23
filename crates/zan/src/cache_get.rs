@@ -14,14 +14,14 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use zan_cache_mathlib::location::Settings as MathlibSettings;
+use zan_cache_mathlib::location::{DEFAULT_BASE_URL, Settings as MathlibSettings};
 use zan_cache_mathlib::{
     Context as MathlibContext, Error as MathlibError, Event as MathlibEvent, Leantar, Options,
     Project, Shared, tree,
 };
 use zan_cli::args::{CacheGetArgs, GlobalArgs, LinkModeArg};
 use zan_errors::{Code, Diagnostic};
-use zan_fs::LockOptions;
+use zan_fs::{LockFile, LockOptions};
 use zan_output::{Event, Mode, Style, format};
 use zan_store::Store;
 use zan_toolchain::{GcRequest, Settings, projects};
@@ -150,7 +150,7 @@ fn get_with(
             let name = found.name.to_string();
             if let Some((dir, _)) = &found.location {
                 let toolchain = Toolchain::Ready(dir);
-                return mathlib(
+                return get_mathlib(
                     &cx.cwd,
                     &toolchain,
                     &name,
@@ -164,7 +164,7 @@ fn get_with(
                 && running == name
             {
                 let toolchain = Toolchain::Installing(install);
-                return mathlib(
+                return get_mathlib(
                     &cx.cwd,
                     &toolchain,
                     &name,
@@ -179,7 +179,7 @@ fn get_with(
             thread::scope(|scope| {
                 let install = Install::start(scope, cx, global, &found);
                 let toolchain = Toolchain::Installing(&install);
-                let result = mathlib(
+                let result = get_mathlib(
                     &cx.cwd,
                     &toolchain,
                     &name,
@@ -369,8 +369,18 @@ pub(crate) fn cache_dir(store_root: &Path) -> PathBuf {
     user_cache_dir().unwrap_or_else(|| store_root.join(MATHLIB_DIR))
 }
 
-/// Get the Mathlib cache for the project in `root`.
-fn mathlib(
+/// What a Mathlib [`mathlib`] did.
+enum Got {
+    /// zan did the work.
+    Done,
+    /// zan cannot compute the names of the `.ltar` files, for the reason
+    /// in the text. Mathlib's own `lake exe cache get` must do the work.
+    Mathlib(String),
+}
+
+/// [`mathlib`], and Mathlib's own `lake exe cache get` when zan cannot
+/// compute the names of the files.
+fn get_mathlib(
     root: &Path,
     toolchain: &Toolchain<'_, '_>,
     name: &str,
@@ -379,6 +389,61 @@ fn mathlib(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<(), Diagnostic> {
+    let Got::Mathlib(why) = mathlib(root, toolchain, name, store_root, options, global, out)?
+    else {
+        return Ok(());
+    };
+    out.warn(&format!(
+        "{why}. zan runs Mathlib's own `lake exe cache get`"
+    ));
+    // Lake needs the toolchain, so this waits for the install.
+    toolchain.dir()?;
+    let command = if options.force_download {
+        "get!"
+    } else {
+        "get"
+    };
+    let mut args = vec!["exe", "cache", command];
+    // Mathlib's `get` has no `--needed`: with no items it gets all.
+    if !options.needed {
+        args.extend(options.items.iter().map(String::as_str));
+    }
+    let status = crate::proxy::lake_in(root, global.toolchain.as_deref(), &args, global)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Diagnostic::new(
+            Code::ArtifactMissing,
+            format!("Mathlib's `lake exe cache get` failed ({status})"),
+        ))
+    }
+}
+
+/// The text of [`Got::Mathlib`] when the default cache server has none of
+/// the `n` files that zan asked for. The network works, as the server
+/// answered each request, so the names are wrong.
+fn none_on_server(n: usize) -> String {
+    format!(
+        "the cache server has none of the {} that zan asked for, which is the sign of a wrong name",
+        files(n)
+    )
+}
+
+/// Get the Mathlib cache for the project in `root`.
+///
+/// If zan cannot compute the names of the files, it gives
+/// [`Got::Mathlib`], and nothing is done. It gives the same when the
+/// default cache server has none of the files: the names are wrong. With
+/// another server or a mirror, a get of no file is an error.
+fn mathlib(
+    root: &Path,
+    toolchain: &Toolchain<'_, '_>,
+    name: &str,
+    store_root: &Path,
+    options: &Options,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Got, Diagnostic> {
     let lookup = |name: &str| std::env::var(name).ok();
     let (settings, warnings) =
         MathlibSettings::from_lookup(lookup).map_err(|e| e.to_diagnostic())?;
@@ -441,9 +506,16 @@ fn mathlib(
         }
         report(out, &display, &summary, options.needed, started, mirrored);
         save_record(&project, name, &summary, options);
-        return Ok(());
+        return Ok(Got::Done);
     }
 
+    // Mathlib's own `get` reads the same servers. It does not know the
+    // mirrors of zan, and offline it cannot work.
+    let own_server = settings.get_url.is_none()
+        && settings.cache_from.is_none()
+        && settings.base_url == DEFAULT_BASE_URL
+        && !mirrored
+        && !global.offline;
     let client = crate::net::client(global)?;
     let cx = MathlibContext {
         client: &client,
@@ -459,36 +531,13 @@ fn mathlib(
         shared,
     };
 
-    // Only the store has a lock file, because only gc removes files. The
-    // get holds it until the end, also while it waits for the toolchain
-    // install. That install can wait for the store lock of a gc, but gc
-    // only tries this lock and does not wait for it, so the two cannot
-    // wait for each other.
-    let _use_lock = if cx.staging.is_some() {
-        // If zan cannot make the directory, the lock gives the error.
-        let _ = fs::create_dir_all(&cx.cache_dir);
-        let lock = LockOptions::shared()
-            .lock(&cx.cache_dir.join(USE_LOCK), |pid| {
-                out.summary(&format!(
-                    "Waiting for {} to finish with the Mathlib archives",
-                    who(pid)
-                ));
-            })
-            .map_err(|e| zan_toolchain::Error::Lock(e).to_diagnostic())?;
-        Some(lock)
-    } else {
-        None
-    };
+    let _use_lock = use_lock(&cx, out)?;
     let result = zan_cache_mathlib::get(&project, options, &cx, &|event| display.event(event));
     display.clear();
-    let summary = result.map_err(|e| match e {
-        // The install failed. Its error says why.
-        MathlibError::NoToolchain => toolchain
-            .dir()
-            .err()
-            .unwrap_or_else(|| MathlibError::NoToolchain.to_diagnostic()),
-        e => e.to_diagnostic(),
-    })?;
+    let summary = match checked(result, toolchain, global.offline, own_server, mirrored)? {
+        Ok(summary) => summary,
+        Err(got) => return Ok(got),
+    };
     if let Some(home) = &home {
         // The record of projects tells `zan gc` that this project uses the
         // `.ltar` files of its list.
@@ -499,7 +548,83 @@ fn mathlib(
     }
     report(out, &display, &summary, options.needed, started, mirrored);
     save_record(&project, name, &summary, options);
-    Ok(())
+    Ok(Got::Done)
+}
+
+/// The shared lock on the Mathlib archives of the store, which the get
+/// holds until its end.
+///
+/// Only the store has a lock file, because only gc removes files. The
+/// get holds it until the end, also while it waits for the toolchain
+/// install. That install can wait for the store lock of a gc, but gc
+/// only tries this lock and does not wait for it, so the two cannot
+/// wait for each other.
+fn use_lock(cx: &MathlibContext<'_>, out: &Output) -> Result<Option<LockFile>, Diagnostic> {
+    if cx.staging.is_none() {
+        return Ok(None);
+    }
+    // If zan cannot make the directory, the lock gives the error.
+    let _ = fs::create_dir_all(&cx.cache_dir);
+    let lock = LockOptions::shared()
+        .lock(&cx.cache_dir.join(USE_LOCK), |pid| {
+            out.summary(&format!(
+                "Waiting for {} to finish with the Mathlib archives",
+                who(pid)
+            ));
+        })
+        .map_err(|e| zan_toolchain::Error::Lock(e).to_diagnostic())?;
+    Ok(Some(lock))
+}
+
+/// The summary of a get, or what [`mathlib`] gives in its place: Mathlib's
+/// own `get` when zan cannot compute the names, or an error.
+fn checked(
+    result: Result<zan_cache_mathlib::Summary, MathlibError>,
+    toolchain: &Toolchain<'_, '_>,
+    offline: bool,
+    own_server: bool,
+    mirrored: bool,
+) -> Result<Result<zan_cache_mathlib::Summary, Got>, Diagnostic> {
+    let summary = match result {
+        Ok(summary) => summary,
+        Err(e @ MathlibError::CacheKey { .. }) if !offline => {
+            return Ok(Err(Got::Mathlib(e.to_string())));
+        }
+        Err(e @ MathlibError::CacheKey { .. }) => {
+            return Err(e
+                .to_diagnostic()
+                .hint("Run `zan cache get` without `--offline`, so that Mathlib's own `lake exe cache get` gets the files"));
+        }
+        // The install failed. Its error says why.
+        Err(MathlibError::NoToolchain) => {
+            return Err(toolchain
+                .dir()
+                .err()
+                .unwrap_or_else(|| MathlibError::NoToolchain.to_diagnostic()));
+        }
+        Err(e) => return Err(e.to_diagnostic()),
+    };
+    // Each request had an answer, and no answer had a file. Mathlib's CI
+    // uploads the files of a release, so the names of zan are wrong.
+    if summary.modules > 0 && summary.missing == summary.modules {
+        if own_server {
+            return Ok(Err(Got::Mathlib(none_on_server(summary.missing))));
+        }
+        let server = if mirrored {
+            "the cache server, or its mirror,"
+        } else {
+            "the cache server"
+        };
+        return Err(Diagnostic::new(
+            Code::ArtifactMissing,
+            format!(
+                "{server} does not have any of the {}, so zan got no file",
+                files(summary.missing)
+            ),
+        )
+        .hint("Check MATHLIB_CACHE_GET_URL, MATHLIB_CACHE_BASE_URL, MATHLIB_CACHE_FROM and the mirrors, or unset them to use the cache server of Mathlib"));
+    }
+    Ok(Ok(summary))
 }
 
 /// Replace each build file of the project at `root` that a Mathlib build
@@ -688,24 +813,29 @@ fn report(
     } else {
         format!(": {}", parts.join(", "))
     };
-    if needed {
-        match summary.all {
-            None => out.summary(
-                "No file of the project imports a module of the Mathlib cache, so zan got nothing",
-            ),
-            Some(all) => out.summary(&format!(
-                "Got {} of {} modules in {}{detail}. Run `zan cache get` to get all",
-                format::thousands(summary.modules as u64),
-                format::thousands(all as u64),
-                format::duration(elapsed),
-            )),
-        }
-    } else {
-        out.summary(&format!(
-            "Got the Mathlib cache for {} in {}{detail}",
+    // The modules that have their files now. A missing file is a module
+    // that zan did not get.
+    let got = format::thousands(summary.modules.saturating_sub(summary.missing) as u64);
+    let modules = format::thousands(summary.modules as u64);
+    let elapsed_text = format::duration(elapsed);
+    match (needed, summary.all) {
+        (true, None) => out.summary(
+            "No file of the project imports a module of the Mathlib cache, so zan got nothing",
+        ),
+        (true, Some(_)) if summary.missing > 0 => out.summary(&format!(
+            "Got {got} of the {modules} modules that the project needs in {elapsed_text}{detail}"
+        )),
+        (true, Some(all)) => out.summary(&format!(
+            "Got {modules} of {} modules in {elapsed_text}{detail}. Run `zan cache get` to get all",
+            format::thousands(all as u64),
+        )),
+        (false, _) if summary.missing > 0 => out.summary(&format!(
+            "Got the Mathlib cache for {got} of {modules} modules in {elapsed_text}{detail}"
+        )),
+        (false, _) => out.summary(&format!(
+            "Got the Mathlib cache for {} in {elapsed_text}{detail}",
             format::count(summary.modules as u64, "module", "modules"),
-            format::duration(elapsed),
-        ));
+        )),
     }
     if summary.missing > 0 {
         let server = if mirrored {
@@ -714,7 +844,7 @@ fn report(
             "the cache server"
         };
         display.warning(&format!(
-            "{server} does not have {}. `lake build` builds these modules",
+            "{server} does not have {}. `lake build` builds these modules, or run `zan cache get` again later to try once more",
             files(summary.missing)
         ));
     }
@@ -1151,14 +1281,18 @@ pub(crate) fn from_lake(
 ) -> Result<crate::lake::Ran, Diagnostic> {
     use crate::lake::Ran;
 
-    let words: Option<Vec<&str>> = args.iter().skip(3).map(|a| a.to_str()).collect();
-    let (true, Some(words)) = (ready(&lake.cwd, &lake.dir), words) else {
+    // Lake runs the command as the user gave it.
+    let run_lake = |lake: crate::proxy::Prepared| -> Result<Ran, Diagnostic> {
         let before = workspace_hash(&lake.cwd, &lake.dir);
         let mut command = lake.command;
         command.args(args.iter().skip(1));
         let status = crate::proxy::wait(command)?;
         remember_workspace(&lake.cwd, &lake.dir, before.filter(|_| status.success()));
-        return Ok(Ran::Lake(status));
+        Ok(Ran::Lake(status))
+    };
+    let words: Option<Vec<&str>> = args.iter().skip(3).map(|a| a.to_str()).collect();
+    let (true, Some(words)) = (ready(&lake.cwd, &lake.dir), words) else {
+        return run_lake(lake);
     };
     let (command, items) = words
         .split_first()
@@ -1185,7 +1319,14 @@ pub(crate) fn from_lake(
         &global,
         &out,
     );
-    Ok(Ran::Done(out.finish(result)))
+    match result {
+        Ok(Got::Mathlib(why)) => {
+            out.warn(&format!("{why}. zan runs Mathlib's own `lake exe cache`"));
+            run_lake(lake)
+        }
+        Ok(Got::Done) => Ok(Ran::Done(out.finish(Ok(())))),
+        Err(e) => Ok(Ran::Done(out.finish(Err(e)))),
+    }
 }
 
 /// The link mode in `ZAN_LINK_MODE`, for the `lake` proxy, which has no

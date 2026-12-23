@@ -39,6 +39,8 @@ impl Home {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
+        // The cache files of a small Mathlib, which `CLONING_LAKE` copies.
+        zan_cache_mathlib::key::sample::write(&root.join("cache-key"), 5).unwrap();
         Self { _tmp: tmp, root }
     }
 
@@ -119,6 +121,7 @@ impl Home {
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ELAN_HOME", self.root.join("elan"))
+            .env("ZAN_TEST_CACHE_KEY", self.root.join("cache-key"))
             .env(
                 "PATH",
                 std::env::join_paths(
@@ -1772,6 +1775,7 @@ printf 'v4.37.1\n' > "$m/lean-toolchain"
 echo '-- Mathlib' > "$m/lakefile.lean"
 printf '{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "mathlib", "lakeDir": ".lake"}' > "$m/lake-manifest.json"
 : > "$m/Mathlib.lean"
+cp -R "$ZAN_TEST_CACHE_KEY/Cache" "$m/"
 echo "LAKE=on-stdout"
 "#;
 
@@ -1956,6 +1960,7 @@ fn mathlib_repo(home: &Home) -> (String, String) {
     home.file("up/mathlib/lakefile.lean", "-- Mathlib\n");
     home.file("up/mathlib/lake-manifest.json", EMPTY_MANIFEST);
     home.file("up/mathlib/Mathlib.lean", "");
+    zan_cache_mathlib::key::sample::write(&dir, 5).unwrap();
     git(home, &dir, &["add", "-A"]);
     git(home, &dir, &["commit", "-q", "-m", "first"]);
     let rev = git(home, &dir, &["rev-parse", "HEAD"]);
@@ -1973,6 +1978,7 @@ fn mathlib_on_disk(home: &Home, toolchain: &str) {
     home.file(&format!("{m}/lakefile.lean"), "-- Mathlib\n");
     home.file(&format!("{m}/lake-manifest.json"), EMPTY_MANIFEST);
     home.file(&format!("{m}/Mathlib.lean"), "");
+    zan_cache_mathlib::key::sample::write(&home.root.join(m), 5).unwrap();
 }
 
 /// The `.ltar` files in the Mathlib cache of the store.
@@ -2002,6 +2008,9 @@ enum Answer {
     Stall,
     /// Read the request and send nothing, as a proxy that hangs.
     Hang,
+    /// Send the body for the first `n` requests, and `404 Not Found` for
+    /// the rest.
+    First(usize),
 }
 
 /// A small HTTP server on this computer.
@@ -2033,7 +2042,7 @@ impl Server {
                             break;
                         }
                     }
-                    count.fetch_add(1, Ordering::SeqCst);
+                    let number = count.fetch_add(1, Ordering::SeqCst);
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -2054,6 +2063,15 @@ impl Server {
                             std::thread::sleep(Duration::from_secs(120));
                         }
                         Answer::Hang => std::thread::sleep(Duration::from_secs(120)),
+                        Answer::First(n) if number < n => {
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                        Answer::First(_) => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
                     }
                 });
             }
@@ -2363,6 +2381,104 @@ fn get_from(home: &Home, server: &Server, proxy: &str) -> Command {
         .env_remove("no_proxy")
         .env("ZAN_HTTP_TIMEOUT", "5");
     command
+}
+
+// The server answers each request, and has no file: zan got nothing, so
+// that is an error and not a summary of the plan.
+#[test]
+fn a_get_of_no_file_is_an_error() {
+    let home = Home::new();
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    mathlib_on_disk(&home, "v4.36.0");
+    home.program("v4.36.0", "leantar", "cat > /dev/null\n");
+    let server = Server::start(&ltar_body(), Answer::First(0));
+    let out = output_within(&mut get_from(&home, &server, "http://127.0.0.1:9"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(errors(&stderr), 1, "{stderr}");
+    assert!(
+        stderr.contains("the cache server does not have any of the 1 file, so zan got no file"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Got the Mathlib cache"), "{stderr}");
+    assert_eq!(server.requests(), 1, "{stderr}");
+}
+
+// The server has 1 of the 3 files. The summary gives the true numbers.
+#[test]
+fn a_get_with_missing_files_says_how_many_it_got() {
+    let home = Home::new();
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    mathlib_on_disk(&home, "v4.36.0");
+    let m = "p/.lake/packages/mathlib";
+    home.file(
+        &format!("{m}/Mathlib.lean"),
+        "import Mathlib.A\nimport Mathlib.B\n",
+    );
+    home.file(&format!("{m}/Mathlib/A.lean"), "-- A\n");
+    home.file(&format!("{m}/Mathlib/B.lean"), "-- B\n");
+    home.program("v4.36.0", "leantar", "cat > /dev/null\n");
+    let server = Server::start(&ltar_body(), Answer::First(1));
+    let out = output_within(&mut get_from(&home, &server, "http://127.0.0.1:9"));
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(server.requests(), 3, "{stderr}");
+    assert!(
+        stderr.contains("Got the Mathlib cache for 1 of 3 modules"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the cache server does not have 2 files"),
+        "{stderr}"
+    );
+}
+
+// Without `Cache/IO.lean`, zan cannot compute the names of the files. It
+// says so in one line and runs Mathlib's own `lake exe cache get`, with
+// its exit code.
+#[test]
+fn without_the_cache_key_mathlib_gets_the_files() {
+    let warning = "Mathlib has no `Cache/IO.lean`. zan runs Mathlib's own `lake exe cache get`";
+    for (lake_exit, code) in [(0, Some(0)), (7, Some(1))] {
+        let home = Home::new();
+        home.file("p/lean-toolchain", "v4.36.0\n");
+        home.file("p/lakefile.lean", "-- p\n");
+        home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+        mathlib_on_disk(&home, "v4.36.0");
+        fs::remove_dir_all(home.root.join("p/.lake/packages/mathlib/Cache")).unwrap();
+        let log = home.root.join("lake.log");
+        home.program(
+            "v4.36.0",
+            "lake",
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\nexit {lake_exit}\n",
+                log.display()
+            ),
+        );
+        home.program("v4.36.0", "leantar", "cat > /dev/null\n");
+        let server = Server::start(&ltar_body(), Answer::Body);
+        let out = output_within(&mut get_from(&home, &server, "http://127.0.0.1:9"));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), code, "{stderr}");
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "exe cache get\n",
+            "{stderr}"
+        );
+        assert_eq!(server.requests(), 0, "{stderr}");
+        assert!(!stderr.contains("Got the Mathlib cache"), "{stderr}");
+        if lake_exit != 0 {
+            assert!(
+                stderr.contains("Mathlib's `lake exe cache get` failed"),
+                "{stderr}"
+            );
+        }
+    }
 }
 
 // The toolchain install fails while the files download. zan starts no

@@ -42,7 +42,9 @@ const GATE_VAR: &str = "ZAN_BUILD_GATE";
 const ALLOW_VAR: &str = "ZAN_ALLOW_BUILD";
 
 /// The record of the last `zan cache get` for Mathlib, in the project.
-const RECORD: &str = ".lake/zan/cache-get-v1.json";
+/// Version 1 came from a zan that took generation 5 of the cache names for
+/// each Mathlib, so its count of missing files can be wrong.
+const RECORD: &str = ".lake/zan/cache-get-v2.json";
 
 /// The directory of the packages when the manifest does not name one.
 const PACKAGES_DIR: &str = ".lake/packages";
