@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use zan_hash::Hash;
 use zan_imports::Name;
+use zan_trace::Artifact;
 
 use crate::hash::module_path;
 use crate::parallel;
@@ -164,14 +165,6 @@ fn check_traces(root: &Path, traces: &[(String, PathBuf)], jobs: usize) -> io::R
     Ok(report)
 }
 
-/// One build file that a trace names.
-struct Output {
-    /// The hash in the trace.
-    want: u64,
-    /// The extension, such as `olean` or `ir.sig`.
-    ext: String,
-}
-
 fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> {
     let lib = Path::new(LIB_DIR);
     let bad = |path: PathBuf, kind: BadKind| Bad {
@@ -204,6 +197,7 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
     let dir = trace.parent().unwrap_or(Path::new(""));
     let mut found = Vec::new();
     for output in outputs {
+        let want = output.hash.0;
         let name = dir.join(format!("{stem}.{}", output.ext));
         // Lake puts C files in `ir` and the other files in `lib/lean`.
         let mut places = [lib.join(&name), Path::new(IR_DIR).join(&name)];
@@ -217,7 +211,7 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
                     // Lake hashes some text files, such as C files, after
                     // it changes each CRLF to LF.
                     let mut got = Hash::of_bytes(&bytes).0;
-                    if got != output.want && bytes.contains(&b'\r') {
+                    if got != want && bytes.contains(&b'\r') {
                         got = Hash::of_text(&bytes).0;
                     }
                     hashed = Some((place.clone(), got));
@@ -231,11 +225,8 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
             found.push(bad(places[0].clone(), BadKind::Missing));
             continue;
         };
-        if got != output.want {
-            let kind = BadKind::Differs {
-                want: output.want,
-                got,
-            };
+        if got != want {
+            let kind = BadKind::Differs { want, got };
             found.push(bad(path.clone(), kind));
         }
         // Lake reads the `.hash` file in place of the file when it is
@@ -248,12 +239,9 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
                 // Lake computes the hash again when it cannot read the
                 // file, so only a value that it can read counts.
                 if let Some(got) = hash_file(&text)
-                    && got != output.want
+                    && got != want
                 {
-                    let kind = BadKind::Differs {
-                        want: output.want,
-                        got,
-                    };
+                    let kind = BadKind::Differs { want, got };
                     found.push(bad(hash_path, kind));
                 }
             }
@@ -267,35 +255,17 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
 /// The outputs of a trace, `None` if it has no names of outputs, or why
 /// zan cannot read it.
 ///
-/// `outputs` is an object. Each value is a name such as
-/// `"47b9a79f0c14f079.olean"`, a list of names, or another value that is
-/// not a file, such as `"m": true`. Lake v4.24.0 and older write numbers
-/// with no extension, which zan cannot check.
-fn outputs(text: &[u8]) -> Result<Option<Vec<Output>>, String> {
+/// zan reads only `outputs`, with [`zan_trace::output_artifacts`]. The
+/// other fields do not matter for this check. Lake v4.24.0 and older write
+/// numbers with no extension, which zan cannot check.
+fn outputs(text: &[u8]) -> Result<Option<Vec<Artifact>>, String> {
     let json: serde_json::Value =
         serde_json::from_slice(text).map_err(|e| format!("the trace is not JSON: {e}"))?;
     let Some(outputs) = json.get("outputs") else {
         return Ok(None);
     };
-    let Some(outputs) = outputs.as_object() else {
-        return Ok(None);
-    };
-    let mut found = Vec::new();
-    for (key, value) in outputs {
-        let names: Vec<&str> = match value {
-            serde_json::Value::String(name) => vec![name.as_str()],
-            serde_json::Value::Array(names) => {
-                names.iter().filter_map(serde_json::Value::as_str).collect()
-            }
-            _ => continue,
-        };
-        for name in names {
-            found.push(output(name).ok_or_else(|| {
-                format!("`outputs.{key}` has `{name}`, which is not a hash and an extension")
-            })?);
-        }
-    }
-    Ok((!found.is_empty()).then_some(found))
+    let found = zan_trace::output_artifacts(outputs)?;
+    Ok(found.map(|found| found.into_iter().map(|(_, artifact)| artifact).collect()))
 }
 
 /// The value that Lake reads from a `.hash` file, or `None` if Lake cannot
@@ -303,27 +273,13 @@ fn outputs(text: &[u8]) -> Result<Option<Vec<Output>>, String> {
 ///
 /// A Lake that writes the hashes of the outputs into the trace (v4.25.0 and
 /// later) reads only 16 lowercase hex digits, with nothing before or after
-/// them. Older versions read a decimal number, but their traces have no
-/// hashes that zan can check. Some `.hash` files in the Mathlib cache have
-/// 15 decimal digits, for example `862738888366786` for the hash
-/// `0862738888366786`. Lake does not read them, so they are not wrong.
+/// them ([`zan_trace::read_hash_file`]). Older versions read a decimal
+/// number, but their traces have no hashes that zan can check. Some `.hash`
+/// files in the Mathlib cache have 15 decimal digits, for example
+/// `862738888366786` for the hash `0862738888366786`. Lake does not read
+/// them, so they are not wrong.
 fn hash_file(text: &[u8]) -> Option<u64> {
-    if text.len() != 16 || !text.iter().all(|&b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    u64::from_str_radix(std::str::from_utf8(text).ok()?, 16).ok()
-}
-
-/// Read `<16 hex digits>.<extension>`.
-fn output(name: &str) -> Option<Output> {
-    let (hash, ext) = name.split_once('.')?;
-    if ext.is_empty() || ext.contains(['/', '\\']) {
-        return None;
-    }
-    Some(Output {
-        want: Hash::parse_hex(hash)?.0,
-        ext: ext.to_owned(),
-    })
+    zan_trace::read_hash_file(text).map(|hash| hash.0)
 }
 
 fn with_path(e: &io::Error, path: &Path) -> io::Error {

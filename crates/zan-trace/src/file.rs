@@ -193,31 +193,13 @@ impl TraceFile {
         json::pretty(&self.to_json())
     }
 
-    /// The artifacts that `outputs` names, or `None` if it names none.
-    ///
-    /// Each value of `outputs` is a name such as `"47b9a79f0c14f079.olean"`,
-    /// a list of names, or a value that is not a file, such as `"m": true`.
-    /// Lake v4.24.0 and older wrote numbers with no extension, which name
-    /// no file.
+    /// The artifacts that `outputs` names, or `None` if it names none. See
+    /// [`output_artifacts`].
     pub fn artifacts(&self) -> Result<Option<Vec<(String, Artifact)>>, String> {
-        let Some(Value::Object(outputs)) = &self.outputs else {
-            return Ok(None);
-        };
-        let mut found = Vec::new();
-        for (key, value) in outputs {
-            let names: Vec<&str> = match value {
-                Value::String(name) => vec![name.as_str()],
-                Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
-                _ => continue,
-            };
-            for name in names {
-                let artifact = Artifact::parse(name).ok_or_else(|| {
-                    format!("`outputs.{key}` has `{name}`, which is not a hash and an extension")
-                })?;
-                found.push((key.clone(), artifact));
-            }
+        match &self.outputs {
+            Some(outputs) => output_artifacts(outputs),
+            None => Ok(None),
         }
-        Ok((!found.is_empty()).then_some(found))
     }
 }
 
@@ -320,6 +302,35 @@ fn parse_decimal(s: &str) -> Option<Hash> {
     Some(Hash(s.bytes().fold(0u64, |n, b| {
         n.wrapping_mul(10).wrapping_add(u64::from(b - b'0'))
     })))
+}
+
+/// The artifacts that the `outputs` value of a trace names, with the key
+/// of each, or `None` if it names none.
+///
+/// `outputs` is an object. Each value is a name such as
+/// `"47b9a79f0c14f079.olean"`, a list of names, or a value that is not a
+/// file, such as `"m": true`. Lake v4.24.0 and older wrote numbers with no
+/// extension, which name no file. An `outputs` that is not an object names
+/// no file. A string that is not a hash and an extension is an error.
+pub fn output_artifacts(outputs: &Value) -> Result<Option<Vec<(String, Artifact)>>, String> {
+    let Value::Object(outputs) = outputs else {
+        return Ok(None);
+    };
+    let mut found = Vec::new();
+    for (key, value) in outputs {
+        let names: Vec<&str> = match value {
+            Value::String(name) => vec![name.as_str()],
+            Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+            _ => continue,
+        };
+        for name in names {
+            let artifact = Artifact::parse(name).ok_or_else(|| {
+                format!("`outputs.{key}` has `{name}`, which is not a hash and an extension")
+            })?;
+            found.push((key.clone(), artifact));
+        }
+    }
+    Ok((!found.is_empty()).then_some(found))
 }
 
 /// Parse a hash as Lake's `Hash.ofHex?` does: exactly 16 hex digits.
@@ -505,6 +516,13 @@ mod tests {
         assert_eq!(t.artifacts(), Ok(None));
         t.outputs = Some(json!({"o": ["00000000000000AB.olean"]}));
         assert!(t.artifacts().is_err());
+        t.outputs = Some(json!(["0000000000000001.olean"]));
+        assert_eq!(t.artifacts(), Ok(None));
+        assert_eq!(output_artifacts(&json!(null)), Ok(None));
+        assert_eq!(
+            output_artifacts(&json!({"o": "nothex.olean"})),
+            Err("`outputs.o` has `nothex.olean`, which is not a hash and an extension".to_owned())
+        );
         assert_eq!(
             Artifact::parse("0000000000000001.ir.sig").unwrap().ext,
             "ir.sig"

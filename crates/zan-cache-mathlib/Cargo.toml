@@ -19,6 +19,7 @@ zan-hash.workspace = true
 zan-http.workspace = true
 zan-imports.workspace = true
 zan-manifest.workspace = true
+zan-trace.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

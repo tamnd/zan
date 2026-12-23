@@ -1922,6 +1922,7 @@ dependencies = [
  "zan-http",
  "zan-imports",
  "zan-manifest",
+ "zan-trace",
 ]
 
 [[package]]
