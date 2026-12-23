@@ -7,7 +7,12 @@ name: Bench
 # The `repeat` job sends `lake setup-file` requests with Mathlib imports to the
 # proxy many times, `import Mathlib.Data.Real.Basic` and `import Mathlib`,
 # with `/bin/true` in the same loop as the floor. Set
-# `runs` to 0 to run only this job, and `repeats` to 0 to skip it.
+# `runs` to 0 to run only this job, and `repeats` to 0 to skip it. With
+# `compare-ref`, a second zan built from that commit takes turns with the
+# first, for `rounds` rounds, and the job also asks for a file that imports
+# only a Batteries module. With `native`, the proxies run with
+# ZAN_SETUP_FILE_NATIVE set to it, and with `on` the job reads the time of
+# each part of the native answers and fails if a run gave none.
 #
 # The `update` job times `zan update` against `lake update`, cold and warm,
 # for each commit in `update-refs`. Each commit can hold one change, so that
@@ -52,6 +57,18 @@ on:
         description: "The commits for the update job, separated by spaces. Empty: the ref only."
         required: false
         default: ""
+      native:
+        description: "ZAN_SETUP_FILE_NATIVE for the proxies of the repeat job: empty, off, check or on."
+        required: false
+        default: ""
+      compare-ref:
+        description: "A branch, a tag or a full commit hash of zan to build for the repeat job as a second proxy, in turns with the first. Empty: none."
+        required: false
+        default: ""
+      rounds:
+        description: "Rounds of the repeat job, each with all requests."
+        required: false
+        default: "1"
       dirty-background-mb:
         description: "An experiment: each zan run also runs once with vm.dirty_background_bytes set to this many MB, in turns with the default. Empty: no such runs."
         required: false
@@ -342,12 +359,19 @@ jobs:
           ZAN_VERSION: ${{ inputs.zan-version }}
           LEAN: ${{ inputs.lean }}
           REPEATS: ${{ inputs.repeats }}
+          NATIVE: ${{ inputs.native }}
+          COMPARE_REF: ${{ inputs.compare-ref }}
+          ROUNDS: ${{ inputs.rounds }}
         run: |
           [[ -z "$ZAN_VERSION" || "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
           [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
           [[ "$REPEATS" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "bad repeats"; exit 1; }
+          [[ "$NATIVE" =~ ^(|off|check|on)$ ]] || { echo "bad native"; exit 1; }
+          [[ "$COMPARE_REF" =~ ^[0-9A-Za-z._/-]{0,100}$ ]] || { echo "bad compare-ref"; exit 1; }
+          [[ "$ROUNDS" =~ ^[1-9]$ ]] || { echo "bad rounds"; exit 1; }
           {
             echo "ZAN_BIN=$RUNNER_TEMP/zan-bin"
+            echo "ZAN_BIN_B=$RUNNER_TEMP/zan-bin-b"
             echo "PROJECT=$RUNNER_TEMP/bench"
             echo "TOOLCHAIN=leanprover/lean4:$LEAN"
           } >> "$GITHUB_ENV"
@@ -368,6 +392,25 @@ jobs:
           for proxy in lean lake elan; do ln -s zan "$ZAN_BIN/$proxy"; done
           "$ZAN_BIN/zan" --version
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ inputs.compare-ref != '' }}
+        with:
+          ref: ${{ inputs.compare-ref }}
+          path: zan-b-src
+          persist-credentials: false
+
+      - name: Build the second zan
+        if: ${{ inputs.compare-ref != '' }}
+        working-directory: zan-b-src
+        run: |
+          cargo build --release --locked -p zan
+          mkdir -p "$ZAN_BIN_B"
+          cp target/release/zan "$ZAN_BIN_B/zan"
+          rm -rf target
+          for proxy in lean lake elan; do ln -s zan "$ZAN_BIN_B/$proxy"; done
+          git log --oneline -1
+          "$ZAN_BIN_B/zan" --version
+
       - name: Make the Mathlib project and get the cache with zan
         env:
           LEAN: ${{ inputs.lean }}
@@ -378,6 +421,7 @@ jobs:
           cd "$PROJECT"
           printf 'import Mathlib.Data.Real.Basic\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/Real.lean
           printf 'import Mathlib\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Bench/All.lean
+          printf 'import Batteries.Data.Bool\n' > Bench/Bat.lean
           PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" cache get
           du -sh "$PROJECT"
 
@@ -406,20 +450,33 @@ jobs:
       - name: Repeat the requests
         env:
           REPEATS: ${{ inputs.repeats }}
+          NATIVE: ${{ inputs.native }}
+          COMPARE_REF: ${{ inputs.compare-ref }}
+          ROUNDS: ${{ inputs.rounds }}
         run: |
           set -o pipefail
           real_lake=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lake)
-          PATH="$ZAN_BIN:$PATH" python3 -I .github/scripts/repeat-setup-file.py --zan "$ZAN_BIN/zan" \
-            --lake "$ZAN_BIN/lake" --real-lake "$real_lake" --project "$PROJECT" \
-            --request Bench/Real.lean=Mathlib.Data.Real.Basic --request Bench/All.lean=Mathlib \
-            --repeats "$REPEATS" --out "$RUNNER_TEMP/repeat.json" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+          options=()
+          if [ -n "$COMPARE_REF" ]; then
+            options+=(--zan-b "$ZAN_BIN_B/zan" --lake-b "$ZAN_BIN_B/lake" --request Bench/Bat.lean=Batteries.Data.Bool)
+          fi
+          if [ -n "$NATIVE" ]; then export ZAN_SETUP_FILE_NATIVE="$NATIVE"; fi
+          if [ "$NATIVE" = on ]; then options+=(--split); fi
+          for round in $(seq "$ROUNDS"); do
+            echo "### Round $round of $ROUNDS" >> "$GITHUB_STEP_SUMMARY"
+            PATH="$ZAN_BIN:$PATH" python3 -I .github/scripts/repeat-setup-file.py --zan "$ZAN_BIN/zan" \
+              --lake "$ZAN_BIN/lake" --real-lake "$real_lake" --project "$PROJECT" \
+              --request Bench/Real.lean=Mathlib.Data.Real.Basic --request Bench/All.lean=Mathlib \
+              --repeats "$REPEATS" --out "$RUNNER_TEMP/repeat-$round.json" "${options[@]}" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          cp "$RUNNER_TEMP/repeat-1.json" "$RUNNER_TEMP/repeat.json"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: repeat
-          path: ${{ runner.temp }}/repeat.json
+          path: ${{ runner.temp }}/repeat*.json
 
   update:
     name: Update

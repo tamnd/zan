@@ -35,6 +35,19 @@
 //! Lake or why not. The replay counts these lines. A proxy that does not
 //! write them is counted from its resident set and processor time.
 //!
+//! With `--native MODE`, the proxy runs with `ZAN_SETUP_FILE_NATIVE=MODE`.
+//! In `check` mode the proxy computes its own answer, runs Lake, and tells
+//! on stderr if the two are the same. In `on` mode it gives its own answer
+//! when it has one. The replay counts these lines and fails if one says
+//! that the answers differ.
+//!
+//! With `--settle N`, about one request in N first waits until 2.1 s have
+//! passed since the last write to the project: a change, or a run of Lake
+//! or of the proxy. The native path declines for a file that changed in the
+//! last 2 s, so these requests get a native answer more often. The replay
+//! counts the native results of the requests that waited apart from the
+//! others, and counts the same answers for each Lean tag.
+//!
 //! The command writes to the files of the project and puts them back at the
 //! end. Run it on a copy of the project.
 
@@ -87,6 +100,19 @@ const DEBUG_LINE: &str = "zan: setup-file: ";
 /// The line of [`DEBUG`] for an answer from the record.
 const FROM_RECORD: &str = "from the record";
 
+/// The variable that selects the native answer of the proxy.
+const NATIVE: &str = "ZAN_SETUP_FILE_NATIVE";
+
+/// The start of the lines of [`DEBUG`] about the native answer.
+const NATIVE_LINE: &str = "native: ";
+
+/// The line of [`DEBUG`] for a native answer, with no run of Lake.
+const NATIVE_ANSWERED: &str = "native: answered";
+
+/// The line of [`DEBUG`] in `check` mode when the native answer is not the
+/// answer of Lake.
+const NATIVE_DIFFERS: &str = "differs";
+
 /// The endings that a body edit puts at the end of a file.
 const BODIES: [&str; 3] = [
     "",
@@ -101,7 +127,7 @@ const LEAN_OPTIONS: [&str; 3] = [
     "synthInstance.maxHeartbeats = 40000",
 ];
 
-const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--check-changes] [--toolchain NAME] [--file FILE]... [--out FILE]";
+const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--check-changes] [--toolchain NAME] [--native off|check|on] [--settle N] [--file FILE]... [--out FILE]";
 
 /// The comment that a lakefile edit with no change of the options adds.
 const LAKEFILE_COMMENT_TOML: &str = "\n# zan-dev replay-setup-file: lakefile edit\n";
@@ -109,6 +135,14 @@ const LAKEFILE_COMMENT_LEAN: &str = "\n-- zan-dev replay-setup-file: lakefile ed
 
 /// With `--check-changes`, at least one change for each this many requests.
 const REQUESTS_PER_CHANGE: usize = 10;
+
+/// With `--settle`, the wait after the last write to the project: more than
+/// the 2 s in which the native path takes a file as possibly changing.
+const SETTLE: Duration = Duration::from_millis(2100);
+
+/// The line of [`DEBUG`] in `check` mode when the native answer is the
+/// answer of Lake, after [`NATIVE_LINE`].
+const NATIVE_SAME: &str = "same";
 
 #[derive(Debug)]
 struct Options {
@@ -123,6 +157,11 @@ struct Options {
     /// Fail if there were too few changes, or a possible kind is missing.
     check_changes: bool,
     toolchain: Option<String>,
+    /// The value of [`NATIVE`] for the proxy.
+    native: Option<String>,
+    /// About one request in this many waits until [`SETTLE`] has passed
+    /// since the last write to the project. 0 for none.
+    settle: usize,
     files: Vec<PathBuf>,
     out: Option<PathBuf>,
 }
@@ -141,6 +180,8 @@ fn parse_options(args: &[String]) -> Result<Options> {
         edit_during: 0,
         check_changes: false,
         toolchain: None,
+        native: None,
+        settle: 0,
         files: Vec::new(),
         out: None,
     };
@@ -155,7 +196,15 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--edit-every" => options.edit_every = value()?.parse::<usize>()?.max(1),
             "--edit-during" => options.edit_during = value()?.parse()?,
             "--check-changes" => options.check_changes = true,
+            "--settle" => options.settle = value()?.parse()?,
             "--toolchain" => options.toolchain = Some(value()?.clone()),
+            "--native" => {
+                let mode = value()?;
+                if !["off", "check", "on"].contains(&mode.as_str()) {
+                    return Err(format!("`--native` needs off, check or on\n{USAGE}").into());
+                }
+                options.native = Some(mode.clone());
+            }
             "--file" => options.files.push(PathBuf::from(value()?)),
             "--out" => options.out = Some(PathBuf::from(value()?)),
             other => return Err(format!("unknown option `{other}`\n{USAGE}").into()),
@@ -373,6 +422,13 @@ impl Project {
                 })
             })
             .collect()
+    }
+
+    /// The text of `lean-toolchain` now, such as `leanprover/lean4:v4.37.0`.
+    fn toolchain_now(&self) -> Result<String> {
+        Ok(fs::read_to_string(self.root.join("lean-toolchain"))?
+            .trim()
+            .to_owned())
     }
 
     /// `true` if the project uses the toolchain of `--toolchain` now.
@@ -979,6 +1035,76 @@ fn outcome(stderr: &[u8]) -> Option<&str> {
     Some(line.split(" (").next().unwrap_or(line))
 }
 
+/// The [`DEBUG`] lines of the proxy about its native answer, each as a
+/// kind and the time of zan in milliseconds: `answered`, `same`, `differs`,
+/// or `declined: ` and the kind of the reason.
+fn native_lines(stderr: &[u8]) -> Vec<(String, Option<f64>)> {
+    let Ok(text) = std::str::from_utf8(stderr) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| line.strip_prefix(DEBUG_LINE)?.strip_prefix(NATIVE_LINE))
+        .filter(|line| !line.starts_with(SPLIT_LINE))
+        .map(|line| {
+            let (what, time) = match line.rsplit_once(" (zan ") {
+                Some((what, rest)) => (what, rest.strip_suffix(" ms)")),
+                None => (line, None),
+            };
+            let kind = match what.strip_prefix("declined: ") {
+                Some(why) => format!("declined: {}", why.split(':').next().unwrap_or(why)),
+                None => what.to_owned(),
+            };
+            (kind, time.and_then(|t| t.parse().ok()))
+        })
+        .collect()
+}
+
+/// The start of the [`DEBUG`] line of the proxy, after [`NATIVE_LINE`],
+/// with the time of each part of a native answer.
+const SPLIT_LINE: &str = "split: ";
+
+/// The time of each part of each native answer in `stderr`, in
+/// milliseconds, from the lines `split: before 0.10, request 0.02, ...`.
+fn native_split(stderr: &[u8]) -> Vec<(String, f64)> {
+    let Ok(text) = std::str::from_utf8(stderr) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            line.strip_prefix(DEBUG_LINE)?
+                .strip_prefix(NATIVE_LINE)?
+                .strip_prefix(SPLIT_LINE)
+        })
+        .flat_map(|line| line.split(", "))
+        .filter_map(|part| {
+            let (name, ms) = part.rsplit_once(' ')?;
+            Some((name.to_owned(), ms.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The reasons of the native path to decline, from the [`DEBUG`] lines of
+/// the proxy, each with no time and at most 300 bytes.
+fn native_declines(stderr: &[u8]) -> Vec<String> {
+    let Ok(text) = std::str::from_utf8(stderr) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let why = line
+                .strip_prefix(DEBUG_LINE)?
+                .strip_prefix(NATIVE_LINE)?
+                .strip_prefix("declined: ")?;
+            let why = why.rsplit_once(" (zan ").map_or(why, |(why, _)| why);
+            let mut end = why.len().min(300);
+            while !why.is_char_boundary(end) {
+                end -= 1;
+            }
+            Some(why[..end].to_owned())
+        })
+        .collect()
+}
+
 /// A difference between the proxy and Lake.
 #[derive(Debug)]
 struct Difference {
@@ -1007,20 +1133,152 @@ struct Tally {
     during: Vec<String>,
     /// What the proxy did with the requests, from its [`DEBUG`] lines.
     outcomes: BTreeMap<String, usize>,
+    /// What the native path did, from its [`DEBUG`] lines.
+    native: BTreeMap<String, usize>,
+    /// The time that zan took for each native answer, in `check` and `on`
+    /// mode, in milliseconds.
+    native_ms: Vec<Duration>,
+    /// The time that zan took to decline, in milliseconds.
+    declined_ms: Vec<Duration>,
+    /// The wall time of each request that the proxy answered with its
+    /// native answer.
+    native_answers: Vec<Duration>,
+    /// The same times for each file.
+    files: BTreeMap<PathBuf, FileTimes>,
+    /// Each reason of the native path to decline, with its count.
+    declines: BTreeMap<String, usize>,
+    /// The time of each part of the native answers.
+    split: Split,
+    /// The native results of the requests with no edit while the proxy
+    /// ran, for those that waited for [`SETTLE`] and for the others.
+    settled: BTreeMap<String, usize>,
+    unsettled: BTreeMap<String, usize>,
+    /// The native answers that were the same as Lake's, by the text of
+    /// `lean-toolchain`. Only these count toward a tag.
+    same_by_tag: BTreeMap<String, usize>,
     differences: Vec<Difference>,
+}
+
+/// The times of each part of the native answers, in the order of the
+/// parts.
+#[derive(Debug, Default)]
+struct Split(Vec<(String, Vec<Duration>)>);
+
+impl Split {
+    fn add(&mut self, part: &str, took: Duration) {
+        if let Some(i) = self.0.iter().position(|(name, _)| name == part) {
+            self.0[i].1.push(took);
+        } else {
+            self.0.push((part.to_owned(), vec![took]));
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        self.0
+            .iter()
+            .map(|(part, times)| {
+                let times = Samples::new(times.iter().copied()).to_json();
+                json!({ "part": part, "ms": times })
+            })
+            .collect()
+    }
+
+    /// The median of each part, as `part 1.25 ms, part 0.50 ms`.
+    fn text(&self) -> String {
+        let parts: Vec<String> = self
+            .0
+            .iter()
+            .map(|(part, times)| {
+                let times = Samples::new(times.iter().copied());
+                format!("{part} {}", measure::ms_text(times.median()))
+            })
+            .collect();
+        parts.join(", ")
+    }
+}
+
+/// The times of the requests for one file.
+#[derive(Debug, Default)]
+struct FileTimes {
+    /// The runs of Lake.
+    lake: Vec<Duration>,
+    /// The time that zan took for each native answer.
+    native: Vec<Duration>,
+    /// The time that zan took to decline.
+    declined: Vec<Duration>,
+    /// The wall time of each native answer of the proxy.
+    answers: Vec<Duration>,
+    /// The time of each part of the native answers.
+    split: Split,
 }
 
 impl Tally {
     /// `true` if the call `run` of the proxy started Lake: from its
     /// [`DEBUG`] line, which is counted, or else from [`ran_lake`].
-    fn ran_lake(&mut self, run: &Run, own_peak: Option<u64>) -> bool {
+    fn ran_lake(&mut self, file: &Path, run: &Run, own_peak: Option<u64>) -> bool {
+        let times = self.files.entry(file.to_owned()).or_default();
+        for (kind, ms) in native_lines(&run.stderr) {
+            let took = ms.map(|ms| Duration::from_secs_f64(ms / 1000.0));
+            if kind.starts_with("declined") {
+                self.declined_ms.extend(took);
+                times.declined.extend(took);
+            } else {
+                self.native_ms.extend(took);
+                times.native.extend(took);
+            }
+            *self.native.entry(kind).or_default() += 1;
+        }
+        for why in native_declines(&run.stderr) {
+            *self.declines.entry(why).or_default() += 1;
+        }
+        for (part, ms) in native_split(&run.stderr) {
+            let took = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+            self.split.add(&part, took);
+            times.split.add(&part, took);
+        }
         match outcome(&run.stderr) {
             Some(outcome) => {
                 *self.outcomes.entry(outcome.to_owned()).or_default() += 1;
-                outcome != FROM_RECORD
+                if outcome == NATIVE_ANSWERED {
+                    self.native_answers.push(run.wall);
+                    times.answers.push(run.wall);
+                }
+                outcome != FROM_RECORD && outcome != NATIVE_ANSWERED
             }
             None => ran_lake(run, own_peak),
         }
+    }
+
+    /// Count the native results in `stderr` of a request with no edit
+    /// while the proxy ran, with the Lean `tag` of the project, and if the
+    /// request waited for [`SETTLE`].
+    fn count_native(&mut self, stderr: &[u8], tag: &str, settled: bool) {
+        for (kind, _) in native_lines(stderr) {
+            if kind == NATIVE_SAME {
+                *self.same_by_tag.entry(tag.to_owned()).or_default() += 1;
+            }
+            let line = if settled {
+                &mut self.settled
+            } else {
+                &mut self.unsettled
+            };
+            *line.entry(kind).or_default() += 1;
+        }
+    }
+
+    /// Keep the time of a run of Lake for `file`.
+    fn lake_run(&mut self, file: &Path, wall: Duration) {
+        self.lake.push(wall);
+        self.files
+            .entry(file.to_owned())
+            .or_default()
+            .lake
+            .push(wall);
+    }
+
+    /// The count of native answers that were not the answer of Lake.
+    fn native_differences(&self) -> usize {
+        self.native.get(NATIVE_DIFFERS).copied().unwrap_or(0)
     }
 
     /// Show and keep a difference at `step` between the answer `lake` of
@@ -1075,6 +1333,8 @@ struct Runner {
     /// The real `lake` of each toolchain, by the contents of
     /// `lean-toolchain`.
     lakes: HashMap<String, PathBuf>,
+    /// The value of [`NATIVE`] for the proxy.
+    native: Option<String>,
 }
 
 impl Runner {
@@ -1121,6 +1381,9 @@ impl Runner {
     fn zan(&self, request: &Request, header: &[u8]) -> Result<(Answer, Run)> {
         let mut command = self.command(&self.proxy, request);
         command.env(DEBUG, "1");
+        if let Some(mode) = &self.native {
+            command.env(NATIVE, mode);
+        }
         let run = measure::run(&mut command, Some(header), true)?;
         let answer = Answer {
             code: run.code,
@@ -1139,6 +1402,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         proxy: options.lake.clone(),
         zan: fs::canonicalize(&options.lake)?,
         lakes: HashMap::new(),
+        native: options.native.clone(),
     };
     let load_before = measure::load();
     println!(
@@ -1167,6 +1431,13 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         return Err(format!(
             "the proxy and Lake gave {} different answers",
             tally.differences.len()
+        )
+        .into());
+    }
+    if tally.native_differences() > 0 {
+        return Err(format!(
+            "the native answer and Lake gave {} different answers",
+            tally.native_differences()
         )
         .into());
     }
@@ -1213,25 +1484,14 @@ fn replay(
     for event in &possible {
         tally.events.insert(event.name(), 0);
     }
+    // The end of the last write to the project.
+    let mut quiet = Instant::now();
     for step in 0..options.requests {
-        if rng.below(options.edit_every) == 0 {
-            // A kind that is not possible now, such as the other toolchain
-            // for a file that needs a dependency, gives another try.
-            for _ in 0..10 {
-                let event = possible[rng.below(possible.len())];
-                let text = if event == Event::Rebuild {
-                    let lake = runner.real_lake()?;
-                    project.rebuild(&lake, rng)?
-                } else {
-                    project.change(event, rng)?
-                };
-                if let Some(text) = text {
-                    *tally.events.entry(event.name()).or_default() += 1;
-                    tally.history.push(format!("{step}: {text}"));
-                    epoch += 1;
-                    break;
-                }
-            }
+        if rng.below(options.edit_every) == 0
+            && change(project, runner, rng, &possible, &mut tally, step)?
+        {
+            epoch += 1;
+            quiet = Instant::now();
         }
         let alternative = project.on_alternative()?;
         let allowed: Vec<usize> = (0..requests.len())
@@ -1241,6 +1501,7 @@ fn replay(
             // No file can be asked for with the other toolchain. Go back.
             project.change(Event::Toolchain, rng)?;
             epoch += 1;
+            quiet = Instant::now();
             continue;
         };
         let request = &requests[index];
@@ -1251,17 +1512,12 @@ fn replay(
         let key = (index, hasher.finish(), project.state());
         if let Entry::Vacant(entry) = answers.entry(key) {
             let (answer, run) = runner.lake(request, &header)?;
-            tally.lake.push(run.wall);
+            quiet = Instant::now();
+            tally.lake_run(&request.file, run.wall);
             entry.insert(answer.seal());
         }
         let own_peak = measure::own_peak();
-        if !warned && own_peak.is_some_and(|own| own >= LAKE_RSS) {
-            warned = true;
-            eprintln!(
-                "zan-dev uses more than {} MB: from step {step}, the processor time tells if the proxy ran Lake",
-                LAKE_RSS >> 20
-            );
-        }
+        warn_peak(&mut warned, own_peak, step);
         let during = options.edit_during > 0 && rng.below(options.edit_during) == 0;
         let (zan, run) = if during {
             tally.during_tries += 1;
@@ -1275,16 +1531,26 @@ fn replay(
                 tally.during.push(format!("{step}: {text}"));
                 epoch += 1;
                 asked.insert(index, epoch);
-                tally.ran_lake(&run, own_peak);
+                tally.ran_lake(&request.file, &run, own_peak);
                 tally.misses.push(run.wall);
+                quiet = Instant::now();
                 continue;
             }
             (zan, run)
         } else {
-            runner.zan(request, &header)?
+            let settle = options.settle > 0 && rng.below(options.settle) == 0;
+            zan_settled(
+                runner,
+                project,
+                request,
+                &header,
+                &mut tally,
+                settle.then_some(quiet),
+            )?
         };
+        quiet = Instant::now();
         let repeat = asked.insert(index, epoch) == Some(epoch);
-        let ran_lake = tally.ran_lake(&run, own_peak);
+        let ran_lake = tally.ran_lake(&request.file, &run, own_peak);
         if repeat {
             tally.repeats += 1;
             tally.repeats_with_lake += usize::from(ran_lake);
@@ -1296,7 +1562,8 @@ fn replay(
         }
         if answers[&key] != zan.seal() {
             let (fresh, lake_run) = runner.lake(request, &header)?;
-            tally.lake.push(lake_run.wall);
+            quiet = Instant::now();
+            tally.lake_run(&request.file, lake_run.wall);
             if fresh == zan {
                 tally.refreshed += 1;
             } else {
@@ -1309,6 +1576,65 @@ fn replay(
         }
     }
     Ok(tally)
+}
+
+/// Tell once that zan-dev itself uses as much memory as Lake, so that from
+/// `step` the memory of a run does not tell if the proxy ran Lake.
+fn warn_peak(warned: &mut bool, own_peak: Option<u64>, step: usize) {
+    if !*warned && own_peak.is_some_and(|own| own >= LAKE_RSS) {
+        *warned = true;
+        eprintln!(
+            "zan-dev uses more than {} MB: from step {step}, the processor time tells if the proxy ran Lake",
+            LAKE_RSS >> 20
+        );
+    }
+}
+
+/// Run the proxy for `request`, and count its native answer. With `quiet`,
+/// first wait until `SETTLE` has gone by since that last write to the project.
+fn zan_settled(
+    runner: &Runner,
+    project: &Project,
+    request: &Request,
+    header: &[u8],
+    tally: &mut Tally,
+    quiet: Option<Instant>,
+) -> Result<(Answer, Run)> {
+    if let Some(quiet) = quiet {
+        std::thread::sleep((quiet + SETTLE).saturating_duration_since(Instant::now()));
+    }
+    let (zan, run) = runner.zan(request, header)?;
+    tally.count_native(&run.stderr, &project.toolchain_now()?, quiet.is_some());
+    Ok((zan, run))
+}
+
+/// Make a change of a kind in `possible` at random, and keep it in `tally`.
+/// `false` if no change was possible in 10 tries.
+fn change(
+    project: &mut Project,
+    runner: &mut Runner,
+    rng: &mut Rng,
+    possible: &[Event],
+    tally: &mut Tally,
+    step: usize,
+) -> Result<bool> {
+    // A kind that is not possible now, such as the other toolchain for a
+    // file that needs a dependency, gives another try.
+    for _ in 0..10 {
+        let event = possible[rng.below(possible.len())];
+        let text = if event == Event::Rebuild {
+            let lake = runner.real_lake()?;
+            project.rebuild(&lake, rng)?
+        } else {
+            project.change(event, rng)?
+        };
+        if let Some(text) = text {
+            *tally.events.entry(event.name()).or_default() += 1;
+            tally.history.push(format!("{step}: {text}"));
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Run the proxy for `request`, and edit the imports or the body of a source
@@ -1382,6 +1708,23 @@ fn report(
             })
         })
         .collect();
+    let files: BTreeMap<String, Value> = tally
+        .files
+        .iter()
+        .map(|(file, times)| {
+            let samples = |list: &[Duration]| Samples::new(list.iter().copied()).to_json();
+            (
+                file.display().to_string(),
+                json!({
+                    "lake": samples(&times.lake),
+                    "native_zan": samples(&times.native),
+                    "declined_zan": samples(&times.declined),
+                    "native_answers": samples(&times.answers),
+                    "native_split": times.split.to_json(),
+                }),
+            )
+        })
+        .collect();
     json!({
         "seed": options.seed,
         "project": options.project,
@@ -1404,6 +1747,18 @@ fn report(
         "during_tries": tally.during_tries,
         "edits_during_run": tally.during,
         "outcomes": tally.outcomes,
+        "native": options.native,
+        "native_outcomes": tally.native,
+        "native_zan_ms": Samples::new(tally.native_ms.iter().copied()).to_json(),
+        "declined_zan_ms": Samples::new(tally.declined_ms.iter().copied()).to_json(),
+        "native_answers_ms": Samples::new(tally.native_answers.iter().copied()).to_json(),
+        "files_ms": files,
+        "native_declines": tally.declines,
+        "native_split_ms": tally.split.to_json(),
+        "settle": options.settle,
+        "native_settled": tally.settled,
+        "native_unsettled": tally.unsettled,
+        "native_same_by_tag": tally.same_by_tag,
         "differences": differences,
         "history": tally.history,
     })
@@ -1456,11 +1811,88 @@ fn print_summary(tally: &Tally, load_after: Option<[f64; 3]>) {
             .collect();
         println!("the proxy says: {}", outcomes.join(", "));
     }
+    if !tally.native.is_empty() {
+        let native: Vec<String> = tally
+            .native
+            .iter()
+            .map(|(kind, n)| format!("{kind} {n}"))
+            .collect();
+        let zan = Samples::new(tally.native_ms.iter().copied());
+        let declined = Samples::new(tally.declined_ms.iter().copied());
+        let answers = Samples::new(tally.native_answers.iter().copied());
+        println!("native: {}", native.join(", "));
+        println!(
+            "native answers in zan: {}, median {}, 95% {}; declines: median {}; native answers of the proxy: {}, median {}, 95% {}",
+            zan.len(),
+            measure::ms_text(zan.median()),
+            measure::ms_text(zan.quantile(0.95)),
+            measure::ms_text(declined.median()),
+            answers.len(),
+            measure::ms_text(answers.median()),
+            measure::ms_text(answers.quantile(0.95)),
+        );
+        print_counts("native with no wait", &tally.unsettled);
+        print_counts("native after a wait of 2.1 s", &tally.settled);
+        print_counts("native same as Lake, by toolchain", &tally.same_by_tag);
+        print_files(tally);
+        print_split(tally);
+        print_declines(tally);
+    }
     println!(
         "differences: {}, load after {}",
         tally.differences.len(),
         measure::load_text(load_after)
     );
+}
+
+/// One line for each file: the median times of Lake, of zan for a native
+/// answer and to decline, and of the proxy when it gave its native answer.
+fn print_files(tally: &Tally) {
+    for (file, times) in &tally.files {
+        let lake = Samples::new(times.lake.iter().copied());
+        let native = Samples::new(times.native.iter().copied());
+        let declined = Samples::new(times.declined.iter().copied());
+        let answers = Samples::new(times.answers.iter().copied());
+        println!(
+            "  {}: Lake {} runs, median {}; zan {}, median {}; declined {}, median {}; proxy {}, median {}",
+            file.display(),
+            lake.len(),
+            measure::ms_text(lake.median()),
+            native.len(),
+            measure::ms_text(native.median()),
+            declined.len(),
+            measure::ms_text(declined.median()),
+            answers.len(),
+            measure::ms_text(answers.median()),
+        );
+        if !times.split.0.is_empty() {
+            println!("    split: {}", times.split.text());
+        }
+    }
+}
+
+/// One line `what: key n, key n`, if `counts` has a key.
+fn print_counts(what: &str, counts: &BTreeMap<String, usize>) {
+    if !counts.is_empty() {
+        let counts: Vec<String> = counts.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        println!("{what}: {}", counts.join(", "));
+    }
+}
+
+/// The median time of each part of a native answer.
+fn print_split(tally: &Tally) {
+    if !tally.split.0.is_empty() {
+        println!("native split, median of each part: {}", tally.split.text());
+    }
+}
+
+/// The 20 most frequent reasons of the native path to decline.
+fn print_declines(tally: &Tally) {
+    let mut declines: Vec<(&String, &usize)> = tally.declines.iter().collect();
+    declines.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+    for (why, n) in declines.into_iter().take(20) {
+        println!("  declined {n}: {why}");
+    }
 }
 
 #[cfg(test)]
@@ -1500,6 +1932,55 @@ mod tests {
             Some(FROM_RECORD)
         );
         assert_eq!(outcome(b"error: unknown module\n"), None);
+    }
+
+    #[test]
+    fn native_lines_are_counted_by_kind() {
+        let stderr = b"zan: setup-file: native: declined: trace: Mathlib.A: Builds (zan 3.5 ms)\n\
+            zan: setup-file: recorded\n\
+            zan: setup-file: native: same (zan 12.0 ms)\n\
+            zan: setup-file: native: split: before 0.50, request 0.02, stat again 1.25\n\
+            zan: setup-file: native: answered (zan 8.25 ms)\n";
+        assert_eq!(
+            native_lines(stderr),
+            [
+                ("declined: trace".to_owned(), Some(3.5)),
+                ("same".to_owned(), Some(12.0)),
+                ("answered".to_owned(), Some(8.25)),
+            ]
+        );
+        let answered = b"zan: setup-file: native: answered (zan 8.25 ms)\n";
+        assert_eq!(outcome(answered), Some(NATIVE_ANSWERED));
+        let mut tally = Tally::default();
+        let run = Run {
+            wall: Duration::from_millis(400),
+            cpu: None,
+            max_rss: None,
+            code: Some(0),
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+        };
+        assert!(!tally.ran_lake(Path::new("A.lean"), &run, None));
+        assert_eq!(tally.native_ms.len(), 2);
+        assert_eq!(tally.files[Path::new("A.lean")].native.len(), 2);
+        assert_eq!(tally.declined_ms.len(), 1);
+        assert_eq!(tally.declines["trace: Mathlib.A: Builds"], 1);
+        assert_eq!(tally.native_differences(), 0);
+        let parts: Vec<&str> = tally.split.0.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(parts, ["before", "request", "stat again"]);
+        assert_eq!(tally.split.0[2].1.len(), 1);
+        assert!((tally.split.0[2].1[0].as_secs_f64() - 0.00125).abs() < 1e-9);
+        assert_eq!(tally.files[Path::new("A.lean")].split.0.len(), 3);
+        let tag = "leanprover/lean4:v4.37.0";
+        tally.count_native(stderr, tag, false);
+        tally.count_native(answered, tag, true);
+        tally.count_native(b"zan: setup-file: native: same (zan 1.0 ms)\n", tag, true);
+        assert_eq!(tally.unsettled["declined: trace"], 1);
+        assert_eq!(tally.unsettled["same"], 1);
+        assert_eq!(tally.settled["answered"], 1);
+        assert_eq!(tally.settled["same"], 1);
+        assert_eq!(tally.same_by_tag[tag], 2);
+        assert_eq!(tally.same_by_tag.len(), 1);
     }
 
     #[test]

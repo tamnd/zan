@@ -463,6 +463,7 @@ pub(crate) fn is_input(name: &[u8]) -> bool {
     const NAMES: [&[u8]; 5] = [b"HOME", b"XDG_CACHE_HOME", b"XDG_CONFIG_HOME", b"AR", b"CC"];
     name != b"LEAN_RECURSION_COUNT"
         && name != crate::setup::DEBUG.as_bytes()
+        && name != crate::setup::native::MODE.as_bytes()
         && (PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || NAMES.contains(&name))
 }
 
@@ -755,6 +756,7 @@ mod tests {
         for name in [
             "LEAN_RECURSION_COUNT",
             "ZAN_DEBUG_SETUP_FILE",
+            "ZAN_SETUP_FILE_NATIVE",
             "TERM",
             "SSH_CLIENT",
             "CCACHE",
