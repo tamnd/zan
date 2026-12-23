@@ -445,6 +445,30 @@ fn the_proxy_reads_the_flags_and_the_cert_file() {
     }
 }
 
+// The output of `lean` and `lake` stays as it is, so the proxies do not
+// warn about the variables of options that have no effect.
+#[test]
+fn the_proxies_do_not_warn_about_variables_with_no_effect() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    home.program("v4.36.0", "lake", "echo built\n");
+    for name in ["lean", "lake"] {
+        let program = home.proxy("bin", name);
+        let out = home
+            .command(&program, &project, &[program.parent().unwrap()])
+            .args(["build"])
+            .env("ZAN_MEM", "many")
+            .env("ZAN_REFRESH", "1")
+            .env("ZAN_PREVIEW", "1")
+            .env("ZAN_CONFIG_FILE", "zan.toml")
+            .output()
+            .unwrap();
+        assert!(!ok(&out).is_empty(), "{name}");
+        assert_eq!(text(&out.stderr), "", "{name}");
+    }
+}
+
 #[test]
 fn no_toolchain_is_an_error() {
     let home = Home::new();

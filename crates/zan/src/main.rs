@@ -136,6 +136,16 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
     if !AVAILABLE.contains(&path.as_str()) {
         return not_available(&path, &out);
     }
+    if let Some(option) = &cli.unavailable.option {
+        return out.error(&missing(option), Exit::Usage);
+    }
+    // The script or the help stays the only output.
+    if !matches!(
+        cli.command,
+        Command::GenerateShellCompletion(_) | Command::Help(_)
+    ) {
+        warn_variables(&cli.unavailable.variables, &out);
+    }
     match cli.command {
         Command::GenerateShellCompletion(args) => {
             // A closed pipe, as in `| head`, is not an error of zan.
@@ -227,10 +237,27 @@ fn toolchain_command(command: ToolchainCommand, global: &GlobalArgs, out: &Outpu
 
 /// The error for a command that this version of zan does not have yet.
 fn not_available(path: &str, out: &Output) -> ExitCode {
-    out.error(
-        &format!("`zan {path}` is not available in zan {VERSION}. See {PLAN_URL} for the plan"),
-        Exit::Failure,
-    )
+    out.error(&missing(&format!("zan {path}")), Exit::Failure)
+}
+
+/// The message for a command or an option that this version does not have.
+fn missing(what: &str) -> String {
+    format!("`{what}` is not available in zan {VERSION}. See {PLAN_URL} for the plan")
+}
+
+/// One warning for the environment variables of options that this version
+/// does not have. It is not an error, because a CI image can set them for
+/// a later version.
+fn warn_variables(names: &[String], out: &Output) {
+    if names.is_empty() {
+        return;
+    }
+    let list: Vec<String> = names.iter().map(|name| format!("`{name}`")).collect();
+    let have = if names.len() == 1 { "has" } else { "have" };
+    out.warn(&format!(
+        "{} {have} no effect in zan {VERSION}",
+        list.join(", ")
+    ));
 }
 
 /// Writes events, summaries and errors in the output mode of the command.
@@ -354,5 +381,7 @@ fn usage_error(message: &str) -> ExitCode {
     Exit::Usage.into()
 }
 
+#[cfg(test)]
+mod global_options;
 #[cfg(test)]
 mod hint_commands;
