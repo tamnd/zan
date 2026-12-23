@@ -122,6 +122,9 @@ pub(crate) fn translate(
     // no code, and Lake's sandbox refuses `-f`. With both variables set,
     // Lake has no sandbox, and the removal changes nothing.
     cmd.env_remove(crate::LAKE_SANDBOX);
+    if let Some(path) = toolchain.path_env() {
+        cmd.env("PATH", path);
+    }
     if req.lean_path.is_empty() {
         cmd.env_remove("LEAN_PATH");
     } else {

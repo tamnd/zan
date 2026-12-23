@@ -162,7 +162,7 @@ fn the_program_gets_the_arguments_and_the_environment() {
     let home = Home::new();
     let project = home.dir("p");
     home.file("p/lean-toolchain", "leanprover/lean4:v4.37.1\n");
-    home.installed("v4.37.1");
+    let toolchain = home.installed("v4.37.1");
     let lean = home.proxy("bin", "lean");
     let bin = lean.parent().unwrap();
 
@@ -184,10 +184,14 @@ fn the_program_gets_the_arguments_and_the_environment() {
     let stdout = text(&out.stdout);
     assert_eq!(line(&stdout, "ZAN_TOOLCHAIN="), "leanprover/lean4:v4.37.1");
     assert_eq!(line(&stdout, "LEAN_RECURSION_COUNT="), "1");
+    // The proxies come first on `PATH`, as with elan, and then the
+    // toolchain.
     let path = line(&stdout, "PATH=");
+    let first: Vec<&str> = path.split(':').take(2).collect();
+    let want = [bin.to_path_buf(), toolchain.join("bin")];
     assert_eq!(
-        path.split(':').next(),
-        Some(bin.to_str().unwrap()),
+        first,
+        want.iter().map(|d| d.to_str().unwrap()).collect::<Vec<_>>(),
         "{path}"
     );
 }
@@ -470,6 +474,69 @@ fn the_proxies_do_not_warn_about_variables_with_no_effect() {
         assert!(!ok(&out).is_empty(), "{name}");
         assert_eq!(text(&out.stderr), "", "{name}");
     }
+}
+
+// A hook of a package can start `lean` from `PATH`: the post-update hook
+// of Mathlib v4.30.0 runs `lean --print-prefix` to find `leantar`. With no
+// `lean` on `PATH`, the program still gets the `lean` of its toolchain.
+#[test]
+fn lake_finds_the_lean_of_its_toolchain_with_no_lean_on_path() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    // `program` writes the default `lean` again, so `lean` comes last.
+    home.program("v4.37.1", "lake", "exec lean --print-prefix\n");
+    home.program(
+        "v4.37.1",
+        "lean",
+        "[ \"$1\" = --print-prefix ] && cd \"$(dirname \"$0\")/..\" && echo \"prefix:$(pwd)\"\n",
+    );
+    let dir = home
+        .root
+        .join("cache/toolchains-v1/leanprover--lean4---v4.37.1");
+    let want = format!("prefix:{}\n", dir.display());
+
+    // The `lake` proxy, in a directory with no `lean` proxy.
+    let lake = home.proxy("bin", "lake");
+    let out = home
+        .command(&lake, &project, &[lake.parent().unwrap()])
+        .arg("build")
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out), want);
+
+    // `zan build`, with no proxy on `PATH`. zan puts the output of Lake on
+    // stderr.
+    let out = home
+        .command(Path::new(BIN), &project, &[])
+        .arg("build")
+        .output()
+        .unwrap();
+    ok(&out);
+    assert!(text(&out.stderr).contains(&want), "{}", text(&out.stderr));
+}
+
+// A hook that runs `lean +v4.36.0` gets that toolchain through the `lean`
+// proxy, as with elan. The `lean` of the toolchain of Lake does not know
+// `+`.
+#[test]
+fn lake_gets_the_toolchain_that_it_names_with_a_plus() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.program("v4.37.1", "lake", "exec lean +v4.36.0 --version\n");
+    home.program("v4.36.0", "lean", "echo \"v4.36.0 $*\"\n");
+    let lake = home.proxy("bin", "lake");
+    home.proxy("bin", "lean");
+
+    let out = home
+        .command(&lake, &project, &[lake.parent().unwrap()])
+        .arg("build")
+        .output()
+        .unwrap();
+    assert_eq!(ok(&out), "v4.36.0 --version\n");
 }
 
 /// `ZAN_LOCKED` and `ZAN_FROZEN` are for the commands of zan. The user can
@@ -1030,6 +1097,14 @@ fn fake_lake(home: &Home) -> (PathBuf, PathBuf) {
     (project, lake)
 }
 
+/// The `bin` directory of the toolchain of [`fake_lake`].
+fn toolchain_bin(home: &Home) -> String {
+    home.root
+        .join("cache/toolchains-v1/leanprover--lean4---v4.37.1/bin")
+        .display()
+        .to_string()
+}
+
 fn calls(home: &Home) -> usize {
     fs::read_to_string(home.root.join("lake.log"))
         .unwrap_or_default()
@@ -1071,8 +1146,10 @@ fn lake_env_is_recorded() {
     };
 
     let first = env(&[bin], &[]);
-    // The proxy puts its directory first on `PATH`, as elan does.
-    let path = format!("/t/bin:{0}:{0}:/usr/bin:/bin", bin.display());
+    // The proxy puts its own directory and then the toolchain first on
+    // `PATH`.
+    let tc = toolchain_bin(&home);
+    let path = format!("/t/bin:{0}:{tc}:{0}:/usr/bin:/bin", bin.display());
     assert_eq!(first, format!("NEW=new\nLEAN_PATH=/t/lib\nPATH={path}\n"));
     assert_eq!(env(&[bin], &[]), first);
     assert_eq!(calls(&home), 1);
@@ -1083,7 +1160,7 @@ fn lake_env_is_recorded() {
     let out = env(&[bin, &other], &[("LEAN_PATH", "/x")]);
     assert_eq!(calls(&home), 2, "LEAN_PATH was not set before");
     let path = format!(
-        "/t/bin:{0}:{0}:{1}:/usr/bin:/bin",
+        "/t/bin:{0}:{tc}:{0}:{1}:/usr/bin:/bin",
         bin.display(),
         other.display()
     );
@@ -1121,8 +1198,10 @@ fn lake_env_runs_the_program_with_the_recorded_environment() {
     };
     let first = run("x");
     assert_eq!(first.status.code(), Some(3), "{}", text(&first.stderr));
-    // The proxy puts its directory first on `PATH`, as elan does.
-    let path = format!("/t/bin:{0}:{0}:/usr/bin:/bin", bin.display());
+    // The proxy puts its own directory and then the toolchain first on
+    // `PATH`.
+    let tc = toolchain_bin(&home);
+    let path = format!("/t/bin:{0}:{tc}:{0}:/usr/bin:/bin", bin.display());
     assert_eq!(
         text(&first.stdout),
         format!("new|/t/lib|unset|{path}|a b\n")

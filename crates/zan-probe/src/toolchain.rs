@@ -93,6 +93,14 @@ impl Toolchain {
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
 
+    /// `PATH` with `bin/` first, as in `lake env`. A lakefile that starts
+    /// `lean` then gets this toolchain, also when no `lean` is on `PATH`.
+    pub(crate) fn path_env(&self) -> Option<std::ffi::OsString> {
+        let old = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(self.dir.join("bin")).chain(std::env::split_paths(&old));
+        std::env::join_paths(dirs).ok()
+    }
+
     /// `lib/lean/`, with the `.olean` files and the shared libraries.
     pub(crate) fn lib_dir(&self) -> PathBuf {
         self.dir.join("lib").join("lean")

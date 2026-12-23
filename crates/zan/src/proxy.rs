@@ -7,9 +7,10 @@
 //! the exit status and signals of the program are the result of the proxy.
 //! On Windows, zan starts the program, waits, and exits with its exit code.
 //!
-//! The environment of the program is the same as with elan:
-//! `ELAN_TOOLCHAIN` names the toolchain, `LEAN_RECURSION_COUNT` goes up by
-//! one, and the directory of the proxies is first on `PATH`.
+//! The environment of the program is nearly the same as with elan:
+//! `ELAN_TOOLCHAIN` names the toolchain, and `LEAN_RECURSION_COUNT` goes up
+//! by one. `PATH` starts with the directory of the proxies, and then the
+//! `bin` directory of the toolchain.
 //!
 //! `lake` is different in two ways. Its cache is in the cache of zan
 //! (`LAKE_CACHE_DIR`). And `ELAN` is empty, so when `lake update` changes
@@ -558,12 +559,13 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
         }
         _ => {}
     }
-    let mut first = Vec::new();
-    first.extend(proxies.clone());
-    if cfg!(windows) {
-        // Windows finds the DLLs of the toolchain through `PATH`.
-        first.push(bin);
-    }
+    // The proxies come first, so that a program that runs `lean +v4.x`
+    // gets that toolchain, as with elan. With no proxy of that name, the
+    // program finds `lean` and `lake` in the toolchain: the post-update
+    // hook of Mathlib v4.30.0 runs `lean --print-prefix` to find `leantar`.
+    // Windows also finds the DLLs of the toolchain here.
+    let mut first: Vec<PathBuf> = proxies.iter().cloned().collect();
+    first.push(bin);
     if let Some(path) = prepend_path(first) {
         command.env("PATH", path);
     }
