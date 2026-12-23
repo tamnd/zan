@@ -109,6 +109,17 @@ impl Loaded {
             .position(|pkg| &pkg.name == package)?;
         self.targets[p].download.as_deref()
     }
+
+    /// Whether Lake's `translate-config` read the lakefile of the package
+    /// in place of the probe. Its output leaves out custom targets, so zan
+    /// cannot be sure what Lake builds for the package.
+    pub fn partial(&self, package: &Name) -> bool {
+        self.workspace
+            .packages
+            .iter()
+            .position(|pkg| &pkg.name == package)
+            .is_some_and(|p| self.targets[p].partial)
+    }
 }
 
 /// The targets of a package that `lake build` can name.
@@ -132,6 +143,10 @@ pub(crate) struct Targets {
     /// What the plan says it does not plan when a module of the package
     /// is in the plan.
     pub(crate) not_planned: Vec<String>,
+    /// Whether Lake's `translate-config` read the lakefile in place of
+    /// the probe. Its output leaves out custom targets, so zan cannot be
+    /// sure what Lake builds for the package.
+    pub(crate) partial: bool,
 }
 
 /// The workspace of `zan-trace` for the workspace that `ws` loaded, with
@@ -335,6 +350,7 @@ fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
         others,
         download,
         not_planned: Vec::new(),
+        partial: output.is_partial(),
     }
 }
 
@@ -735,6 +751,14 @@ mod tests {
         assert_eq!(l.native_libs, None);
         assert_eq!(l.custom_deps, None);
         assert_eq!(l.unknown, None);
+    }
+
+    #[test]
+    fn a_package_that_lake_read_is_partial() {
+        let loaded = loaded(&[("app", ""), ("mathlib", r#""partial": true"#)]);
+        assert!(!loaded.partial(&Name::from_strs(["app"])));
+        assert!(loaded.partial(&Name::from_strs(["mathlib"])));
+        assert!(!loaded.partial(&Name::from_strs(["other"])));
     }
 
     #[test]
