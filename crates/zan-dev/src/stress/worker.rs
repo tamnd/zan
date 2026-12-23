@@ -242,9 +242,14 @@ pub(super) fn run(args: &[String]) -> Result<()> {
 }
 
 /// The HTTP client of the workers: short waits between the retries.
+///
+/// The server gives a fault to one request in ten, by chance. With the five
+/// attempts of zan, one download in 100,000 gets only faults, and a long
+/// run then fails with no fault in zan.
 pub(super) fn client() -> Result<Client> {
     Ok(Client::new(Config {
         allow_http: true,
+        attempts: 12,
         backoff_base: Duration::from_millis(5),
         backoff_max: Duration::from_millis(50),
         ..Config::default()
