@@ -24,6 +24,7 @@ mod maintain;
 mod mirror;
 mod net;
 mod outdated;
+mod plan;
 mod project;
 mod proxy;
 mod screen;
@@ -70,6 +71,7 @@ const AVAILABLE: &[&str] = &[
     "tree",
     "why",
     "outdated",
+    "plan",
     "lock",
     "sync",
     "self update",
@@ -181,6 +183,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Outdated => outdated::run(&cli.global, &out),
         Command::Lock(args) => lock::run(&args, &cli.global, &out),
         Command::Sync(args) => sync::run(&args, &cli.global, &out),
+        Command::Plan(args) => plan::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }

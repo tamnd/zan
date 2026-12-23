@@ -48,6 +48,7 @@ zan-imports = { path = "crates/zan-imports", version = "0.0.9" }
 zan-lakefile = { path = "crates/zan-lakefile", version = "0.0.9" }
 zan-manifest = { path = "crates/zan-manifest", version = "0.0.9" }
 zan-output = { path = "crates/zan-output", version = "0.0.9" }
+zan-plan = { path = "crates/zan-plan", version = "0.0.9" }
 zan-probe = { path = "crates/zan-probe", version = "0.0.9" }
 zan-reservoir = { path = "crates/zan-reservoir", version = "0.0.9" }
 zan-resolver = { path = "crates/zan-resolver", version = "0.0.9" }

@@ -20,6 +20,7 @@ zan-http.workspace = true
 zan-imports.workspace = true
 zan-lakefile.workspace = true
 zan-manifest.workspace = true
+zan-plan.workspace = true
 zan-probe.workspace = true
 zan-store.workspace = true
 zan-toolchain.workspace = true

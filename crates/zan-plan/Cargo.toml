@@ -1,0 +1,24 @@
+[package]
+name = "zan-plan"
+description = "Tell what `lake build` will do from the files on the disk: build, restore, or nothing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../INTERNAL.md"
+
+[dependencies]
+serde_json.workspace = true
+zan-imports.workspace = true
+zan-probe.workspace = true
+zan-trace.workspace = true
+zan-workspace.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

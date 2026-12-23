@@ -8,6 +8,8 @@
 //! zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]
 //! zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--toolchain NAME] [--file FILE]... [--out FILE]
 //! zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]
+//! zan-dev plan WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json] [TARGET]...
+//! zan-dev plan-check PLAN.json LAKE.log
 //! zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N]
 //!                [--no-faults] [--dir DIR] [--keep]
 //! ```
@@ -35,6 +37,9 @@
 //! `trace-diff` computes the trace of each module of a workspace and
 //! compares it with the `.trace` file that Lake wrote. See the
 //! `trace_diff` module.
+//! `plan` prints the plan of `zan-plan` for a workspace, and `plan-check`
+//! compares a plan with the output of the `lake build -v` that ran after
+//! it. See the `plan_check` module.
 //! `stress` runs many processes on one store, kills some of them, and
 //! checks the store at the end. See the `stress` module.
 
@@ -45,6 +50,7 @@ mod catalogue;
 mod lakefile_corpus;
 mod manifest_corpus;
 mod measure;
+mod plan_check;
 mod replay;
 mod stress;
 mod trace_diff;
@@ -61,8 +67,10 @@ fn main() -> ExitCode {
         Some("replay-setup-file") => replay::run(&args[1..]),
         Some("stress") => stress::run(&args[1..]),
         Some("trace-diff") => trace_diff::run(&args[1..]),
+        Some("plan") => plan_check::plan(&args[1..]),
+        Some("plan-check") => plan_check::check(&args[1..]),
         _ => Err(
-            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
+            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev plan WORKSPACE --toolchain DIR [...] [TARGET]...\n       zan-dev plan-check PLAN.json LAKE.log\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
                 .into(),
         ),
     };

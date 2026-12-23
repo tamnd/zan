@@ -3,14 +3,16 @@
 //!
 //! The fixtures are those of `tests/module_traces.rs`. The `.trace` files
 //! are next to the sources, so the library directory of each package is
-//! its source directory.
+//! its source directory. The fixtures have no artifacts, so each test
+//! copies them and writes an artifact and its `.hash` file for each
+//! output of each trace, as a build leaves them.
 
 use std::path::{Path, PathBuf};
 
 use zan_imports::Name;
 use zan_trace::{
-    Class, Glob, LeanOptions, Library, OptionValue, Package, Report, Toolchain, Unknown, Workspace,
-    trace_workspace,
+    Action, Class, Glob, LeanOptions, Library, OptionValue, Package, Report, Restore, Shown,
+    Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
 };
 
 const TAGS: [&str; 4] = ["v4.32.0", "v4.36.0", "v4.37.0", "v4.38.0-rc2"];
@@ -48,6 +50,9 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
         name: Name::parse(name),
         id: Some(name.to_owned()),
         lib_dir: dir.to_path_buf(),
+        ir_dir: dir.to_path_buf(),
+        cache_read: false,
+        cache_write: false,
         libs,
         extern_libs: false,
     }
@@ -128,22 +133,32 @@ fn workspace(root: &Path, tag: &str) -> Workspace {
                 .to_owned(),
         },
         platform_target: Some("x86_64-unknown-linux-gnu".to_owned()),
+        lake_cache: root.join(".lake").join("cache"),
+        targets: None,
     }
 }
 
-fn class_of<'a>(reports: &'a [Report], module: &str) -> &'a Class {
+fn report<'a>(reports: &'a [Report], module: &str) -> &'a Report {
     let name = Name::parse(module);
-    &reports
+    reports
         .iter()
         .find(|r| r.module == name)
         .unwrap_or_else(|| panic!("no report for {module}"))
-        .class
+}
+
+fn class_of<'a>(reports: &'a [Report], module: &str) -> &'a Class {
+    &report(reports, module).class
+}
+
+fn action_of<'a>(reports: &'a [Report], module: &str) -> &'a Action {
+    &report(reports, module).action
 }
 
 #[test]
 fn the_fixture_workspace_is_the_same_as_its_traces() {
     for tag in TAGS {
-        let reports = trace_workspace(&workspace(&fixture(tag), tag));
+        let dir = copy(tag);
+        let reports = trace_workspace(&workspace(dir.path(), tag));
         assert_eq!(reports.len(), 15, "{tag}: {reports:#?}");
         for r in &reports {
             let at = format!("{tag} {}", r.module);
@@ -153,18 +168,45 @@ fn the_fixture_workspace_is_the_same_as_its_traces() {
                     "{at}: {:?}",
                     r.class
                 ),
-                "Lf" | "Lg" => assert_eq!(r.class, Class::Recorded(None), "{at}"),
-                _ => assert_eq!(r.class, Class::SameTree, "{at}"),
+                "Lf" | "Lg" => {
+                    assert_eq!(r.class, Class::Recorded(None), "{at}");
+                    assert!(
+                        matches!(r.action, Action::Unknown(Unknown::CustomTarget(_))),
+                        "{at}: {:?}",
+                        r.action
+                    );
+                }
+                _ => {
+                    assert_eq!(r.class, Class::SameTree, "{at}");
+                    assert_eq!(r.action, Action::UpToDate, "{at}");
+                }
             }
         }
     }
 }
 
 #[test]
+fn a_workspace_with_no_artifacts_builds() {
+    let tag = "v4.36.0";
+    let reports = trace_workspace(&workspace(&fixture(tag), tag));
+    let Action::Builds(why) = action_of(&reports, "Dep") else {
+        panic!("{:?}", action_of(&reports, "Dep"));
+    };
+    assert!(why.ends_with("Dep.olean is missing"), "{why}");
+    // The hash of the import is not known, but an artifact is missing, so
+    // Lake builds whatever the hash is.
+    let Action::Builds(why) = action_of(&reports, "Pmod.A") else {
+        panic!("{:?}", action_of(&reports, "Pmod.A"));
+    };
+    assert!(why.ends_with("A.olean is missing"), "{why}");
+}
+
+#[test]
 fn an_untested_tag_gives_unknown() {
+    let dir = copy("v4.37.0");
     let reports = trace_workspace(&Workspace {
         tag: "v4.37.1".to_owned(),
-        ..workspace(&fixture("v4.37.0"), "v4.37.0")
+        ..workspace(dir.path(), "v4.37.0")
     });
     for r in &reports {
         assert!(
@@ -176,7 +218,8 @@ fn an_untested_tag_gives_unknown() {
     }
 }
 
-/// Copy the fixtures of a tag to a new directory.
+/// Copy the fixtures of a tag to a new directory, with the artifacts of
+/// each trace.
 fn copy(tag: &str) -> tempfile::TempDir {
     fn walk(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -186,7 +229,10 @@ fn copy(tag: &str) -> tempfile::TempDir {
             if entry.file_type().unwrap().is_dir() {
                 walk(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), target).unwrap();
+                std::fs::copy(entry.path(), &target).unwrap();
+                if target.extension().is_some_and(|e| e == "trace") {
+                    write_artifacts(&target);
+                }
             }
         }
     }
@@ -195,8 +241,35 @@ fn copy(tag: &str) -> tempfile::TempDir {
     dir
 }
 
+/// The artifacts that the `outputs` of a trace name, as `(path, hash)`.
+/// The library directory and the IR directory of each package are the
+/// directory of its sources.
+fn artifacts(trace: &Path) -> Vec<(PathBuf, zan_hash::Hash)> {
+    let file = TraceFile::parse(read(trace).as_bytes()).unwrap();
+    file.artifacts()
+        .unwrap()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, a)| (trace.with_extension(&a.ext), a.hash))
+        .collect()
+}
+
+/// Write each artifact of a trace and its `.hash` file.
+fn write_artifacts(trace: &Path) {
+    for (path, hash) in artifacts(trace) {
+        std::fs::write(&path, format!("bytes of {}", path.display())).unwrap();
+        std::fs::write(hash_file(&path), hash.to_string()).unwrap();
+    }
+}
+
+fn hash_file(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".hash");
+    PathBuf::from(name)
+}
+
 #[test]
-fn a_changed_source_differs_and_its_importers_are_unknown() {
+fn a_changed_source_differs_and_its_importers_may_build() {
     let tag = "v4.37.0";
     let dir = copy(tag);
     // Each part on its own, so that the path has the separators of the
@@ -216,7 +289,19 @@ fn a_changed_source_differs_and_its_importers_are_unknown() {
     assert_eq!(d.path, [a.to_string_lossy().into_owned()]);
     assert!(matches!(
         class_of(&reports, "Pmod.B"),
-        Class::Unknown(Unknown::Import(why)) if why == "Pmod.A differs from its trace"
+        Class::Unknown(Unknown::Import(why)) if why == "Pmod.A builds"
+    ));
+    assert!(matches!(action_of(&reports, "Pmod.A"), Action::Builds(_)));
+    assert_eq!(
+        action_of(&reports, "Pmod.B"),
+        &Action::MayBuild(vec![Name::parse("Pmod.A")])
+    );
+    assert!(
+        matches!(action_of(&reports, "Plain"), Action::Builds(why) if why == "it has no trace")
+    );
+    assert!(matches!(
+        action_of(&reports, "Plat"),
+        Action::Builds(why) if why.starts_with("Lake cannot read its trace")
     ));
     assert_eq!(class_of(&reports, "Plain"), &Class::NoTrace);
     assert!(matches!(
@@ -257,4 +342,130 @@ fn a_trace_that_cannot_be_read_is_unknown_and_not_missing() {
         class_of(&reports, "Pmod.A"),
         Class::Unknown(Unknown::Import(_))
     ));
+}
+
+#[test]
+fn a_changed_hash_file_goes_to_the_importers() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let olean = dir.path().join("dep").join("Dep.olean");
+    std::fs::write(hash_file(&olean), "00000000000000ff").unwrap();
+    let reports = trace_workspace(&workspace(dir.path(), tag));
+    // Lake trusts the `.hash` file and gives its hash to the importers.
+    assert_eq!(action_of(&reports, "Dep"), &Action::UpToDate);
+    assert!(matches!(class_of(&reports, "Pmod.A"), Class::Differs(_)));
+    let Action::Builds(why) = action_of(&reports, "Pmod.A") else {
+        panic!("{:?}", action_of(&reports, "Pmod.A"));
+    };
+    let note = format!(
+        "the .hash file of {} does not match its trace",
+        olean.display()
+    );
+    assert!(why.ends_with(&note), "{why}");
+    assert_eq!(
+        action_of(&reports, "Pmod.B"),
+        &Action::MayBuild(vec![Name::parse("Pmod.A")])
+    );
+}
+
+#[test]
+fn a_missing_hash_file_hashes_the_artifact() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let olean = dir.path().join("dep").join("Dep.olean");
+    std::fs::remove_file(hash_file(&olean)).unwrap();
+    let reports = trace_workspace(&workspace(dir.path(), tag));
+    // The bytes of the fixture artifact do not have the hash of the trace,
+    // so the importer builds, as with Lake.
+    assert_eq!(action_of(&reports, "Dep"), &Action::UpToDate);
+    let Action::Builds(why) = action_of(&reports, "Pmod.A") else {
+        panic!("{:?}", action_of(&reports, "Pmod.A"));
+    };
+    assert!(
+        why.ends_with(&format!("{} does not match its trace", olean.display())),
+        "{why}"
+    );
+    // A `.hash` file that Lake cannot read is the same as no file.
+    std::fs::write(hash_file(&olean), "0000000000000ff").unwrap();
+    let again = trace_workspace(&workspace(dir.path(), tag));
+    assert_eq!(action_of(&again, "Pmod.A"), action_of(&reports, "Pmod.A"));
+}
+
+#[test]
+fn a_deleted_olean_builds_or_unpacks_the_archive() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let dep = dir.path().join("dep");
+    std::fs::remove_file(dep.join("Dep.olean")).unwrap();
+    let reports = trace_workspace(&workspace(dir.path(), tag));
+    let Action::Builds(why) = action_of(&reports, "Dep") else {
+        panic!("{:?}", action_of(&reports, "Dep"));
+    };
+    assert!(why.ends_with("Dep.olean is missing"), "{why}");
+    assert_eq!(
+        action_of(&reports, "Pmod.A"),
+        &Action::MayBuild(vec![Name::parse("Dep")])
+    );
+    // With an `.ltar` archive, Lake unpacks it.
+    let ltar = dep.join("Dep.ltar");
+    std::fs::write(&ltar, "archive").unwrap();
+    let reports = trace_workspace(&workspace(dir.path(), tag));
+    assert_eq!(
+        action_of(&reports, "Dep"),
+        &Action::Restores(Restore::Archive(ltar, Shown::Replayed))
+    );
+    assert!(matches!(
+        class_of(&reports, "Pmod.A"),
+        Class::Unknown(Unknown::Import(why)) if why == "Dep unpacks an archive"
+    ));
+    assert_eq!(
+        action_of(&reports, "Pmod.A"),
+        &Action::MayBuild(vec![Name::parse("Dep")])
+    );
+}
+
+#[test]
+fn a_module_only_in_the_lake_cache_restores() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let trace = dir.path().join("dep").join("Dep.trace");
+    let file = TraceFile::parse(read(&trace).as_bytes()).unwrap();
+    let cache = dir.path().join("lake-cache");
+    let outputs = cache.join("outputs").join("dep");
+    let arts = cache.join("artifacts");
+    std::fs::create_dir_all(&outputs).unwrap();
+    std::fs::create_dir_all(&arts).unwrap();
+    let out = outputs.join(format!("{}.json", file.dep_hash));
+    let json = serde_json::json!({"schemaVersion": "2026-02-25", "data": file.outputs});
+    std::fs::write(&out, json.to_string()).unwrap();
+    let mut in_cache = Vec::new();
+    for (path, hash) in artifacts(&trace) {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let ext = name.split_once('.').unwrap().1;
+        let to = arts.join(format!("{hash}.{ext}"));
+        std::fs::rename(&path, &to).unwrap();
+        std::fs::remove_file(hash_file(&path)).unwrap();
+        in_cache.push(to);
+    }
+    std::fs::remove_file(&trace).unwrap();
+    let mut ws = workspace(dir.path(), tag);
+    ws.lake_cache = cache;
+    ws.packages[0].cache_read = true;
+    let reports = trace_workspace(&ws);
+    assert_eq!(class_of(&reports, "Dep"), &Class::NoTrace);
+    assert_eq!(
+        action_of(&reports, "Dep"),
+        &Action::Restores(Restore::Cache(out, Shown::Reused))
+    );
+    // The outputs give the hashes, so the importers are known.
+    assert_eq!(class_of(&reports, "Pmod.A"), &Class::SameTree);
+    assert_eq!(action_of(&reports, "Pmod.A"), &Action::UpToDate);
+    // One artifact is not in the cache: Lake builds.
+    std::fs::remove_file(&in_cache[0]).unwrap();
+    let reports = trace_workspace(&ws);
+    assert!(matches!(action_of(&reports, "Dep"), Action::Builds(why) if why == "it has no trace"));
+    assert_eq!(
+        action_of(&reports, "Pmod.A"),
+        &Action::MayBuild(vec![Name::parse("Dep")])
+    );
 }

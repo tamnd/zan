@@ -16,15 +16,18 @@
 //! disk. If Lake builds an import again, the artifacts of the import can
 //! change, and so can the trace of the module.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use zan_imports::{Header, Name, Part};
 
 use crate::epoch::Epoch;
+use crate::fetch::{self, Action, Fetched, Restore, Saved};
 use crate::file::{Input, InputValue, TraceFile};
-use crate::import::{ExportInfo, ImportInfo, ModuleArtifacts, ResolvedImport};
+use crate::import::{ExportInfo, ImportInfo, ResolvedImport};
 use crate::module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
     recorded_extra_dep,
@@ -125,6 +128,15 @@ pub struct Package {
     /// The directory of the `.olean` and `.trace` files: the package
     /// directory, then `buildDir`, then `leanLibDir`.
     pub lib_dir: PathBuf,
+    /// The directory of the `.c` and `.ltar` files: the package directory,
+    /// then `buildDir`, then `irDir`.
+    pub ir_dir: PathBuf,
+    /// `Package.isArtifactCacheReadable`: Lake looks for the artifacts in
+    /// its artifact cache before it builds.
+    pub cache_read: bool,
+    /// `Package.isArtifactCacheWritable`: Lake saves the artifacts in its
+    /// artifact cache, and looks there first.
+    pub cache_write: bool,
     /// The libraries, in the order of the configuration.
     pub libs: Vec<Library>,
     /// Whether the package has `extern_lib` targets.
@@ -142,6 +154,20 @@ pub struct Workspace {
     pub toolchain: Toolchain,
     /// `System.Platform.target` of the toolchain, if it is known.
     pub platform_target: Option<String>,
+    /// The directory of Lake's artifact cache (`Workspace.lakeCache`).
+    pub lake_cache: PathBuf,
+    /// What `lake build` builds, or `None` for all libraries of all
+    /// packages. The imports of the modules come in too.
+    pub targets: Option<Vec<Target>>,
+}
+
+/// A target of `lake build` whose modules zan follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The modules of a library, as (package, library) indices.
+    Library(usize, usize),
+    /// One module, such as `lake build Mathlib.Order.Basic` builds.
+    Module(Name),
 }
 
 /// The first place where a computed trace and the trace on the disk are
@@ -201,32 +227,41 @@ pub struct Report {
     pub trace: Option<PathBuf>,
     /// The comparison.
     pub class: Class,
+    /// What `lake build` does with the module.
+    pub action: Action,
 }
 
 /// Compute the trace of each module of the libraries of the workspace and
-/// of their imports, and compare it with the trace on the disk.
+/// of their imports, compare it with the trace on the disk, and follow
+/// what `lake build` does with the module (see [`Action`]).
 ///
 /// The reports come in the order of the packages, then of the names.
 ///
-/// The function compares traces only. It does not check that the `.olean`
-/// and other artifacts are on the disk, or that they have the hashes of the
-/// trace. So [`Class::SameTree`] alone does not mean "up to date": a build
-/// plan must also check the artifacts.
+/// [`Class::SameTree`] alone does not mean "up to date": the artifacts must
+/// be there too. [`Report::action`] checks them, as Lake does.
 pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
     let nodes = graph(ws);
-    let epoch = Epoch::for_tag(&ws.tag);
+    let cx = Context {
+        ws,
+        epoch: Epoch::for_tag(&ws.tag),
+        nodes: &nodes,
+        restorable: vec![OnceCell::new(); ws.packages.len()],
+    };
     let mut done: Vec<Option<Done>> = vec![None; nodes.len()];
     for id in order(&nodes) {
-        done[id] = Some(evaluate(ws, epoch, &nodes, id, &done));
+        done[id] = Some(evaluate(&cx, id, &done));
     }
     let mut reports: Vec<(usize, Report)> = nodes
         .iter()
         .zip(done)
         .map(|(node, d)| {
-            let class = match d {
-                Some(d) => d.class,
-                None => Class::Unknown(Unknown::Cycle(node.name.to_string())),
-            };
+            let (class, action) = d.map_or_else(
+                || {
+                    let why = Unknown::Cycle(node.name.to_string());
+                    (Class::Unknown(why.clone()), Action::Unknown(why))
+                },
+                |d| (d.class, d.action),
+            );
             let owner = node
                 .owner
                 .map(|(p, l)| (p, &ws.packages[p], &ws.packages[p].libs[l]));
@@ -236,6 +271,7 @@ pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
                 library: owner.map(|(_, _, l)| l.name.clone()),
                 trace: owner.map(|(_, p, _)| module_path(&p.lib_dir, &node.name, Some("trace"))),
                 class,
+                action,
             };
             (owner.map_or(usize::MAX, |(p, _, _)| p), report)
         })
@@ -245,6 +281,38 @@ pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
             .then_with(|| x.module.to_string().cmp(&y.module.to_string()))
     });
     reports.into_iter().map(|(_, r)| r).collect()
+}
+
+/// What all modules share.
+struct Context<'a> {
+    ws: &'a Workspace,
+    epoch: Option<Epoch>,
+    nodes: &'a [Node],
+    /// For each package, whether Lake's artifact cache has outputs of it.
+    restorable: Vec<OnceCell<bool>>,
+}
+
+impl Context<'_> {
+    /// Whether Lake can find the outputs of a module of the package in
+    /// its artifact cache: the package reads the cache, and the cache has
+    /// outputs for the package or the trace names outputs.
+    fn may_restore(&self, p: usize, saved: &Saved) -> bool {
+        let pkg = &self.ws.packages[p];
+        if !pkg.cache_read {
+            return false;
+        }
+        if saved.file().is_some_and(|f| f.outputs.is_some()) {
+            return true;
+        }
+        *self.restorable[p].get_or_init(|| {
+            let dir = self
+                .ws
+                .lake_cache
+                .join("outputs")
+                .join(pkg.name.to_string_unescaped());
+            std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some())
+        })
+    }
 }
 
 /// A module of the workspace.
@@ -267,11 +335,36 @@ struct Node {
 #[derive(Debug, Clone)]
 struct Done {
     class: Class,
-    /// The export information, or why the importers are unknown.
-    export: Result<ExportInfo, String>,
+    action: Action,
+    export: Export,
     /// Whether the module or one of its imports is precompiled, so that
     /// the dynamic library enters the traces of the importers.
     native: bool,
+    /// Why the hashes that the importers get are not the `outputs` of the
+    /// trace, if they are not.
+    note: Option<String>,
+}
+
+/// The export information of a module, as its importers see it before
+/// Lake runs.
+#[derive(Debug, Clone)]
+enum Export {
+    /// It is known.
+    Ready(Box<ExportInfo>),
+    /// Lake changes the artifacts first. The value says how, such as
+    /// "builds".
+    Pending(&'static str),
+    /// zan does not know it. The value says why.
+    Unknown(String),
+}
+
+/// Why the input hash of a module is not known before Lake runs.
+enum Blocked {
+    /// zan does not know it.
+    Unknown(Unknown),
+    /// These imports build, unpack an archive, or may build. The text says
+    /// what the first one does.
+    Pending(Vec<Name>, &'static str),
 }
 
 /// `Workspace.findModules`: for each package that has the module, the
@@ -294,6 +387,10 @@ fn graph(ws: &Workspace) -> Vec<Node> {
     let mut queue = VecDeque::new();
     for (p, pkg) in ws.packages.iter().enumerate() {
         for (l, lib) in pkg.libs.iter().enumerate() {
+            let target = Target::Library(p, l);
+            if ws.targets.as_ref().is_some_and(|t| !t.contains(&target)) {
+                continue;
+            }
             let mut names = Vec::new();
             for glob in &lib.globs {
                 glob.modules(&lib.src_dir, &mut names);
@@ -308,6 +405,11 @@ fn graph(ws: &Workspace) -> Vec<Node> {
                     node.problem.get_or_insert(why);
                 }
             }
+        }
+    }
+    for target in ws.targets.iter().flatten() {
+        if let Target::Module(name) = target {
+            intern(ws, &mut ids, &mut nodes, &mut queue, name.clone());
         }
     }
     while let Some(id) = queue.pop_front() {
@@ -431,128 +533,295 @@ fn order(nodes: &[Node]) -> Vec<usize> {
     out
 }
 
-/// Compute and compare the trace of one module. Its imports are done.
-fn evaluate(
-    ws: &Workspace,
-    epoch: Option<Epoch>,
-    nodes: &[Node],
-    id: usize,
-    done: &[Option<Done>],
-) -> Done {
-    let node = &nodes[id];
+/// Compute and compare the trace of one module, and follow what Lake does
+/// with it. Its imports are done.
+fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
+    let node = &cx.nodes[id];
     let imports = || {
         node.imports
             .iter()
             .flatten()
             .filter_map(|&i| done[i].as_ref())
     };
-    let Some((p, l)) = node.owner else {
+    let Some((pi, li)) = node.owner else {
         let why = node
             .problem
             .clone()
             .unwrap_or(Unknown::Ambiguous(String::new()));
         return Done::unknown(why, imports().any(|d| d.native));
     };
-    let pkg = &ws.packages[p];
-    let lib = &pkg.libs[l];
+    let pkg = &cx.ws.packages[pi];
+    let lib = &pkg.libs[li];
     let native = lib.should_precompile || imports().any(|d| d.native);
     let path = module_path(&pkg.lib_dir, &node.name, Some("trace"));
-    let file = match std::fs::read(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Done {
-                class: Class::NoTrace,
-                export: Err("has no trace".to_owned()),
-                native,
-            };
-        }
+    let saved = match std::fs::read(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Saved::Missing,
         // A trace that is there but cannot be read, such as a directory,
-        // is not a missing trace.
+        // is a Lake error, not a missing trace.
         Err(e) => {
             return Done::unknown(Unknown::Trace(format!("{}: {e}", path.display())), native);
         }
         Ok(bytes) => match TraceFile::parse(&bytes) {
-            Ok(file) => file,
-            Err(e) => {
-                return Done::unknown(Unknown::Trace(format!("{}: {e}", path.display())), native);
-            }
+            Ok(file) => Saved::Ok(file),
+            Err(e) => Saved::Invalid(e.to_string()),
         },
     };
-    let (class, info) = match compute(ws, epoch, nodes, id, (pkg, lib), &file, done) {
-        Ok((Outcome::Known(t), info)) => (classify(true, &t, &file, &node.source_path), Some(info)),
-        Ok((Outcome::Recorded(t), info)) => {
-            (classify(false, &t, &file, &node.source_path), Some(info))
-        }
-        Ok((Outcome::Unknown(why), _)) | Err(why) => (Class::Unknown(why), None),
+    let computed = compute(cx, id, (pkg, lib), saved.file(), done);
+    let class = class_of(&saved, &computed, &path, &node.source_path);
+    let notes: Vec<&str> = imports().filter_map(|d| d.note.as_deref()).collect();
+    let item = fetch::Item {
+        name: &node.name,
+        is_module: node.header.is_module,
+        pkg,
+        epoch: cx.epoch.unwrap_or(Epoch::V4_36),
+        trace: &path,
     };
-    let export = match (&class, info, epoch) {
-        (Class::SameTree | Class::SameDepHash | Class::Recorded(None), Some(info), Some(epoch)) => {
-            export(
+    let (fetched, info) = act(cx, pi, lib, &item, &saved, &class, computed, &notes);
+    let export = match (&fetched.artifacts, info, cx.epoch) {
+        (Some(arts), Some(info), Some(epoch)) => {
+            match ExportInfo::new(
                 epoch,
-                node,
-                lib,
+                &node.name,
                 &info,
-                &file,
-                matches!(class, Class::Recorded(_)),
-            )
+                arts,
+                postpones_compile(&lib.options),
+            ) {
+                Ok(e) if matches!(class, Class::Recorded(_)) => {
+                    Export::Ready(Box::new(e.recorded()))
+                }
+                Ok(e) => Export::Ready(Box::new(e)),
+                Err(why) => Export::Unknown(format!("is unknown ({})", why.kind())),
+            }
         }
-        (Class::Unknown(why), _, _) => Err(format!("is unknown ({})", why.kind())),
-        _ => Err("differs from its trace".to_owned()),
+        _ => Export::of(&fetched.action),
     };
     Done {
         class,
+        action: fetched.action,
         export,
         native,
+        note: fetched.note,
+    }
+}
+
+/// How the computed trace compares with the trace on the disk.
+fn class_of(
+    saved: &Saved,
+    computed: &Result<(Outcome, ImportInfo), Blocked>,
+    path: &Path,
+    source_path: &str,
+) -> Class {
+    match (saved, computed) {
+        (Saved::Missing, _) => Class::NoTrace,
+        (Saved::Invalid(e), _) => {
+            Class::Unknown(Unknown::Trace(format!("{}: {e}", path.display())))
+        }
+        (Saved::Ok(file), Ok((Outcome::Known(t), _))) => classify(true, t, file, source_path),
+        (Saved::Ok(file), Ok((Outcome::Recorded(t), _))) => classify(false, t, file, source_path),
+        (Saved::Ok(_), Ok((Outcome::Unknown(why), _)) | Err(Blocked::Unknown(why))) => {
+            Class::Unknown(why.clone())
+        }
+        (Saved::Ok(_), Err(Blocked::Pending(names, how))) => {
+            Class::Unknown(Unknown::Import(format!("{} {how}", names[0])))
+        }
+    }
+}
+
+/// What Lake does with the module, and the import information of the
+/// module if its trace is computed.
+#[allow(clippy::too_many_arguments)]
+fn act(
+    cx: &Context<'_>,
+    pi: usize,
+    lib: &Library,
+    item: &fetch::Item<'_>,
+    saved: &Saved,
+    class: &Class,
+    computed: Result<(Outcome, ImportInfo), Blocked>,
+    notes: &[&str],
+) -> (Fetched, Option<ImportInfo>) {
+    let cache = &cx.ws.lake_cache;
+    match computed {
+        Ok((Outcome::Known(t), info)) => {
+            let differs = || {
+                let mut why = match class {
+                    Class::Differs(d) => format!("its trace differs: {d}"),
+                    _ => "its depHash differs".to_owned(),
+                };
+                for note in notes {
+                    why.push_str("; ");
+                    why.push_str(note);
+                }
+                why
+            };
+            let fetched = fetch::fetch(item, cache, t.hash, saved, differs)
+                .unwrap_or_else(|why| Fetched::of(Action::Unknown(why)));
+            (fetched, Some(info))
+        }
+        Ok((Outcome::Recorded(t), info)) => {
+            // The importers are recorded too, so they ask Lake as well.
+            let what = lib.custom_deps.clone().unwrap_or_default();
+            let fetched = fetch::fetch(item, cache, t.hash, saved, String::new).map_or_else(
+                |why| Fetched::of(Action::Unknown(why)),
+                |f| Fetched {
+                    action: Action::Unknown(Unknown::CustomTarget(what)),
+                    ..f
+                },
+            );
+            (fetched, Some(info))
+        }
+        Ok((Outcome::Unknown(why), _)) | Err(Blocked::Unknown(why)) => {
+            let action = if builds_without_hash(&why) {
+                no_hash(cx, pi, item, saved, Action::Unknown(why))
+            } else {
+                Action::Unknown(why)
+            };
+            (Fetched::of(action), None)
+        }
+        Err(Blocked::Pending(names, _)) => (
+            Fetched::of(no_hash(cx, pi, item, saved, Action::MayBuild(names))),
+            None,
+        ),
+    }
+}
+
+impl Export {
+    /// The export information of a module with no known artifacts.
+    fn of(action: &Action) -> Export {
+        match action {
+            Action::Builds(_) => Export::Pending("builds"),
+            Action::MayBuild(_) => Export::Pending("may build"),
+            Action::Restores(Restore::Archive(..)) => Export::Pending("unpacks an archive"),
+            Action::Unknown(why) => Export::Unknown(format!("is unknown ({})", why.kind())),
+            Action::UpToDate | Action::Restores(Restore::Cache(..)) => {
+                Export::Unknown("has no artifacts".to_owned())
+            }
+        }
+    }
+}
+
+/// Whether Lake builds a module with this reason when it has no trace. A
+/// module whose source Lake cannot load fails instead.
+fn builds_without_hash(why: &Unknown) -> bool {
+    matches!(
+        why,
+        Unknown::CustomTarget(_)
+            | Unknown::NativeLibs(_)
+            | Unknown::PostponeCompile(_)
+            | Unknown::PlatformTarget
+            | Unknown::MissingArtifact(_)
+            | Unknown::Import(_)
+            | Unknown::Config(_)
+    )
+}
+
+/// What Lake does with a module whose input hash zan does not know. If
+/// the trace is not valid or an artifact is missing, and Lake cannot find
+/// the outputs in its cache, Lake builds the module whatever the hash is.
+fn no_hash(
+    cx: &Context<'_>,
+    p: usize,
+    m: &fetch::Item<'_>,
+    saved: &Saved,
+    otherwise: Action,
+) -> Action {
+    if cx.may_restore(p, saved) {
+        return otherwise;
+    }
+    if saved.file().is_none() {
+        return Action::Builds(saved.why_not());
+    }
+    match fetch::stale(m) {
+        Some(why) => Action::Builds(why),
+        None => otherwise,
     }
 }
 
 impl Done {
     fn unknown(why: Unknown, native: bool) -> Done {
-        let export = Err(format!("is unknown ({})", why.kind()));
+        let export = Export::Unknown(format!("is unknown ({})", why.kind()));
         Done {
-            class: Class::Unknown(why),
+            class: Class::Unknown(why.clone()),
+            action: Action::Unknown(why),
             export,
             native,
+            note: None,
         }
     }
 }
 
-/// The trace of a module whose trace file was read.
+/// The trace of a module. `file` is the trace on the disk, if Lake can
+/// read it.
 fn compute(
-    ws: &Workspace,
-    epoch: Option<Epoch>,
-    nodes: &[Node],
+    cx: &Context<'_>,
     id: usize,
     (pkg, lib): (&Package, &Library),
-    file: &TraceFile,
+    file: Option<&TraceFile>,
     done: &[Option<Done>],
-) -> Result<(Outcome, ImportInfo), Unknown> {
+) -> Result<(Outcome, ImportInfo), Blocked> {
+    let nodes = cx.nodes;
     let node = &nodes[id];
     if let Some(why) = &node.problem {
-        return Err(why.clone());
+        return Err(Blocked::Unknown(why.clone()));
     }
-    let epoch = epoch.ok_or_else(|| Unknown::UntestedLake(ws.tag.clone()))?;
+    let epoch = cx
+        .epoch
+        .ok_or_else(|| Blocked::Unknown(Unknown::UntestedLake(cx.ws.tag.clone())))?;
     if let Some(what) = &lib.unknown {
-        return Err(Unknown::Config(what.clone()));
+        return Err(Blocked::Unknown(Unknown::Config(what.clone())));
     }
     let mut resolved = Vec::new();
+    let mut unknown = None;
+    let mut pending: Vec<Name> = Vec::new();
+    let mut first_how = "";
     for (import, imp) in node.header.imports.iter().zip(&node.imports) {
         let Some(imp) = *imp else {
             continue;
         };
         let d = done[imp]
             .as_ref()
-            .ok_or_else(|| Unknown::Cycle(nodes[imp].name.to_string()))?;
-        let export = d
-            .export
-            .as_ref()
-            .map_err(|why| Unknown::Import(format!("{} {why}", import.module)))?;
-        resolved.push(ResolvedImport { import, export });
+            .ok_or_else(|| Blocked::Unknown(Unknown::Cycle(nodes[imp].name.to_string())))?;
+        match &d.export {
+            Export::Ready(export) => resolved.push(ResolvedImport {
+                import,
+                export: export.as_ref(),
+            }),
+            Export::Pending(how) => {
+                if pending.is_empty() {
+                    first_how = how;
+                }
+                if !pending.contains(&import.module) {
+                    pending.push(import.module.clone());
+                }
+            }
+            Export::Unknown(why) => {
+                unknown.get_or_insert_with(|| Unknown::Import(format!("{} {why}", import.module)));
+            }
+        }
+    }
+    if let Some(why) = unknown {
+        return Err(Blocked::Unknown(why));
+    }
+    if !pending.is_empty() {
+        return Err(Blocked::Pending(pending, first_how));
     }
     let native = native_libs(nodes, id, pkg, lib, done);
     let extra_dep = match &lib.custom_deps {
         None => ExtraDep::Plain,
         Some(what) => ExtraDep::Recorded(
-            recorded_extra_dep(epoch, file).ok_or_else(|| Unknown::CustomTarget(what.clone()))?,
+            file.and_then(|f| recorded_extra_dep(epoch, f))
+                .ok_or_else(|| {
+                    // The `.ltar` files of a cache keep only the hash of the
+                    // trace, so a trace from them has no tree.
+                    let what = match file {
+                        Some(f) if f.inputs.is_empty() => format!(
+                            "{what}, and its trace has only the depHash, so zan cannot \
+                             read the hash of {what}"
+                        ),
+                        _ => what.clone(),
+                    };
+                    Blocked::Unknown(Unknown::CustomTarget(what))
+                })?,
         ),
     };
     let info = ImportInfo::new(&node.name, node.header.is_module, &resolved);
@@ -569,9 +838,9 @@ fn compute(
         options: &lib.options,
         lean_args: &lib.lean_args,
         platform_independent: lib.platform_independent,
-        platform_target: ws.platform_target.as_deref(),
+        platform_target: cx.ws.platform_target.as_deref(),
         native_libs: native.as_deref(),
-        toolchain: &ws.toolchain,
+        toolchain: &cx.ws.toolchain,
     };
     Ok((module_trace(epoch, &input), info))
 }
@@ -606,31 +875,6 @@ fn native_libs(
         "import dynlibs: {} or one of its imports is precompiled",
         nodes[imp].name
     ))
-}
-
-/// The export information of a module that is the same as its trace.
-fn export(
-    epoch: Epoch,
-    node: &Node,
-    lib: &Library,
-    info: &ImportInfo,
-    file: &TraceFile,
-    recorded: bool,
-) -> Result<ExportInfo, String> {
-    let arts = file
-        .outputs
-        .as_ref()
-        .and_then(ModuleArtifacts::from_outputs)
-        .ok_or_else(|| "has no artifacts in its trace".to_owned())?;
-    let export = ExportInfo::new(
-        epoch,
-        &node.name,
-        info,
-        &arts,
-        postpones_compile(&lib.options),
-    )
-    .map_err(|why| format!("is unknown ({})", why.kind()))?;
-    Ok(if recorded { export.recorded() } else { export })
 }
 
 /// Compare a computed trace with the trace on the disk.
@@ -723,7 +967,7 @@ fn is_prefix(prefix: &Name, name: &Name) -> bool {
 
 /// `modToFilePath`: the file of a module under a directory, with an
 /// extension added to the last part.
-fn module_path(base: &Path, module: &Name, ext: Option<&str>) -> PathBuf {
+pub(crate) fn module_path(base: &Path, module: &Name, ext: Option<&str>) -> PathBuf {
     let parts = module.parts();
     let mut path = base.to_path_buf();
     for (i, part) in parts.iter().enumerate() {

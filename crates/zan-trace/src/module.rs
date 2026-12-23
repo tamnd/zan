@@ -36,7 +36,8 @@ pub enum Unknown {
     /// The Lake version was not compared with real traces.
     UntestedLake(String),
     /// The module depends on a custom target, a `needs` entry or a script,
-    /// and there is no trace on the disk to take its subtree from.
+    /// and there is no trace on the disk to take its subtree from, or the
+    /// trace has only the `depHash`.
     CustomTarget(String),
     /// Native libraries enter the trace: precompiled imports, `extern_lib`
     /// targets, `dynlibs` or `plugins`.
@@ -68,6 +69,12 @@ pub enum Unknown {
     /// A value of the configuration that zan does not compute, such as a
     /// `buildType` other than `release`.
     Config(String),
+    /// An artifact, its `.hash` file or a file of Lake's artifact cache
+    /// cannot be read.
+    Artifact(String),
+    /// Lake downloads an artifact from a cache service, so the result
+    /// depends on the network.
+    CacheService(String),
 }
 
 impl Unknown {
@@ -90,6 +97,8 @@ impl Unknown {
             Unknown::Cycle(_) => "cycle",
             Unknown::Trace(_) => "trace",
             Unknown::Config(_) => "config",
+            Unknown::Artifact(_) => "artifact",
+            Unknown::CacheService(_) => "cache-service",
         }
     }
 }
@@ -114,6 +123,10 @@ impl fmt::Display for Unknown {
             Unknown::Cycle(m) => write!(f, "{m} is in an import cycle or imports one"),
             Unknown::Trace(what) => write!(f, "the trace cannot be read: {what}"),
             Unknown::Config(what) => write!(f, "zan does not compute {what}"),
+            Unknown::Artifact(what) => write!(f, "{what} cannot be read"),
+            Unknown::CacheService(what) => {
+                write!(f, "Lake downloads {what} from a cache service")
+            }
         }
     }
 }
