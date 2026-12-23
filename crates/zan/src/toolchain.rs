@@ -1,8 +1,11 @@
 //! `zan toolchain install`, `list` and `uninstall`, and the helpers of the
 //! other toolchain commands.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use zan_catalogue::{Catalogue, Platform};
@@ -11,8 +14,9 @@ use zan_cli::value::is_on;
 use zan_errors::{Code, Diagnostic};
 use zan_output::{Event, Mode, format};
 use zan_store::Store;
-use zan_toolchain::{Dirs, Outcome, Source};
-use zan_version::{Channel, ToolchainName};
+use zan_toolchain::elan::Channels;
+use zan_toolchain::{ChannelFileError, Dirs, Error, GitHub, Outcome, Source};
+use zan_version::{Channel, Remote, ToolchainName};
 
 use crate::{Output, active};
 
@@ -35,6 +39,11 @@ pub(crate) struct Context {
     pub(crate) offline: bool,
     /// The data directory of zan (`$ZAN_HOME`), if zan can find it.
     pub(crate) home: Option<PathBuf>,
+    /// The options for the HTTP client of [`Context::channel_file`].
+    global: GlobalArgs,
+    /// The `lean-toolchain` files of other repositories that this command
+    /// read, by origin.
+    channel_files: Mutex<HashMap<String, String>>,
 }
 
 impl Context {
@@ -52,6 +61,8 @@ impl Context {
             cwd,
             offline: global.offline,
             home,
+            global: global.clone(),
+            channel_files: Mutex::default(),
         })
     }
 
@@ -63,6 +74,65 @@ impl Context {
     )]
     pub(crate) fn catalogue(&self) -> &'static Catalogue {
         zan_catalogue::embedded()
+    }
+
+    /// Replace a channel with the release that it names now. For
+    /// `<origin>:lean-toolchain`, zan downloads that file. The other
+    /// channels come from the catalogue.
+    pub(crate) fn resolve_channel(&self, remote: Remote) -> Result<Remote, Error> {
+        let remote = zan_toolchain::follow(remote, &|origin| self.channel_file(origin))?;
+        zan_toolchain::resolve_channel(remote, self.catalogue())
+    }
+
+    /// The sources of the channels, for the `elan` proxy. `read_file` is
+    /// [`Context::channel_file`].
+    pub(crate) fn channels<'a>(
+        &self,
+        read_file: &'a dyn Fn(&str) -> Result<String, Error>,
+    ) -> Channels<'a> {
+        Channels {
+            catalogue: self.catalogue(),
+            read_file,
+        }
+    }
+
+    /// The name of a toolchain to install or to remove, with
+    /// `<origin>:lean-toolchain` replaced by the name in that file. Other
+    /// text does not change, also if it is not a name.
+    fn follow<'a>(&self, name: &'a str) -> Result<Cow<'a, str>, Error> {
+        match zan_toolchain::parse(name, &self.cwd) {
+            Ok(ToolchainName::Remote(remote)) if remote.channel == Some(Channel::LeanToolchain) => {
+                let remote = zan_toolchain::follow(remote, &|origin| self.channel_file(origin))?;
+                Ok(Cow::Owned(remote.to_string()))
+            }
+            _ => Ok(Cow::Borrowed(name)),
+        }
+    }
+
+    /// The text of the `lean-toolchain` file on the default branch of
+    /// `origin`. One command downloads each file once.
+    pub(crate) fn channel_file(&self, origin: &str) -> Result<String, Error> {
+        if self.offline {
+            let remote = Remote {
+                origin: origin.to_owned(),
+                release: Channel::LeanToolchain.to_string(),
+                channel: Some(Channel::LeanToolchain),
+            };
+            return Err(active::offline_error(self, &remote));
+        }
+        let mut files = self
+            .channel_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(text) = files.get(origin) {
+            return Ok(text.clone());
+        }
+        let client = crate::net::client(&self.global)
+            .map_err(|e| Error::ChannelFile(ChannelFileError::Client(Box::new(e))))?;
+        let github = GitHub::from_lookup(|name| std::env::var_os(name));
+        let text = zan_toolchain::channel_file(&client, origin, &github)?;
+        files.insert(origin.to_owned(), text.clone());
+        Ok(text)
     }
 }
 
@@ -137,8 +207,9 @@ pub(crate) fn uninstall_one(
     cx: &Context,
     name: &str,
     out: &Output,
-) -> Result<(), zan_toolchain::Error> {
-    let remote = zan_toolchain::canonical(name, &cx.cwd, cx.catalogue())?;
+) -> Result<(), Error> {
+    let name = cx.follow(name)?;
+    let remote = zan_toolchain::canonical(&name, &cx.cwd, cx.catalogue())?;
     let removed = zan_toolchain::uninstall(store, &cx.dirs, &remote)?;
     out.event(
         &Event::new("toolchain.removed", out.elapsed_ms())
@@ -195,7 +266,7 @@ fn installed_offline(
 ) -> Result<(String, PathBuf), Diagnostic> {
     let remote = match zan_toolchain::parse(name, &cx.cwd).map_err(|e| e.to_diagnostic())? {
         ToolchainName::Remote(remote) => remote,
-        other => return Err(zan_toolchain::Error::NotRelease(other.to_string()).to_diagnostic()),
+        other => return Err(Error::NotRelease(other.to_string()).to_diagnostic()),
     };
     let name = match remote.channel {
         Some(channel) => {
@@ -232,7 +303,8 @@ fn install_one(
         show_present(&name, &path, out);
         return Ok(path);
     }
-    let target = zan_toolchain::resolve(name, &cx.cwd, cx.catalogue(), platform)
+    let name = cx.follow(name).map_err(|e| e.to_diagnostic())?;
+    let target = zan_toolchain::resolve(&name, &cx.cwd, cx.catalogue(), platform)
         .map_err(|e| e.to_diagnostic())?;
     let canonical = target.name.to_string();
     let mut bar = Bar::new(out, &canonical, target.asset.size);

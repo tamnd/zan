@@ -79,7 +79,7 @@ pub(crate) fn find_with(
                     offline_channel(cx, remote, c).map_err(|e| e.to_diagnostic())?
                 }
                 _ => ToolchainName::Remote(
-                    zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
+                    cx.resolve_channel(remote.clone())
                         .map_err(|e| e.to_diagnostic())?,
                 ),
             };
@@ -506,7 +506,8 @@ pub(crate) fn default(
     let text = name.to_string();
     let (resolved, label) = match name {
         ToolchainName::Remote(remote) => {
-            let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
+            let resolved = cx
+                .resolve_channel(remote.clone())
                 .map_err(|e| e.to_diagnostic())?;
             install_if_missing(&resolved, &cx, global, out)?;
             let label = label(&remote, &resolved);
@@ -549,7 +550,8 @@ fn release(given: &str, keep_channel: bool, cx: &Context) -> Result<ToWrite, Dia
                 return Err(zan_toolchain::Error::NotRelease(other.to_string()).to_diagnostic());
             }
         };
-    let resolved = zan_toolchain::resolve_channel(remote.clone(), cx.catalogue())
+    let resolved = cx
+        .resolve_channel(remote.clone())
         .map_err(|e| e.to_diagnostic())?;
     let text = if keep_channel {
         remote.to_string()
@@ -566,6 +568,7 @@ fn release(given: &str, keep_channel: bool, cx: &Context) -> Result<ToWrite, Dia
 /// `stable (v4.37.1)` for a channel, else the release.
 fn label(given: &Remote, resolved: &Remote) -> String {
     match given.channel {
+        Some(Channel::LeanToolchain) => format!("{given} ({resolved})"),
         Some(channel) => format!("{channel} ({})", resolved.release),
         None => resolved.to_string(),
     }

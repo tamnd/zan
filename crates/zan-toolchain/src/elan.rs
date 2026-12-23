@@ -19,7 +19,9 @@ use zan_catalogue::Catalogue;
 use zan_version::{Channel, DEFAULT_ORIGIN, ToolchainName};
 
 use crate::active::command_line_base;
-use crate::{Dirs, Error, InstalledToolchain, Reason, Request, Settings, Source, active, parse_in};
+use crate::{
+    Dirs, Error, InstalledToolchain, Reason, Request, Settings, Source, active, follow, parse_in,
+};
 
 pub mod settings;
 mod show;
@@ -91,6 +93,21 @@ impl OverrideReason {
     }
 }
 
+/// What zan asks for the release of a channel.
+#[derive(Clone, Copy)]
+pub struct Channels<'a> {
+    /// The releases of `stable`, `beta` and `nightly`.
+    pub catalogue: &'a Catalogue,
+    /// Reads the `lean-toolchain` file of a repository. See [`follow`].
+    pub read_file: &'a dyn Fn(&str) -> Result<String, Error>,
+}
+
+impl std::fmt::Debug for Channels<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Channels").finish_non_exhaustive()
+    }
+}
+
 /// The state that `elan dump-state` writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateDump {
@@ -109,7 +126,8 @@ impl StateDump {
     ///
     /// With `net.no_net`, a channel does not resolve, as in elan. Without
     /// it, zan resolves a channel from the catalogue and does not use the
-    /// network. When zan is offline, a channel fails as it fails in elan
+    /// network. Only `<origin>:lean-toolchain` always needs the network, as
+    /// in elan. When zan is offline, a channel fails as it fails in elan
     /// with no network.
     ///
     /// As elan, the function adds the project of a `lean-toolchain` file
@@ -118,7 +136,7 @@ impl StateDump {
         request: &Request<'_>,
         dirs: &Dirs,
         settings: &Settings,
-        catalogue: &Catalogue,
+        channels: Channels<'_>,
         net: Net,
     ) -> Result<Self, Error> {
         // The order of the steps is the order of elan, so that the first
@@ -140,7 +158,7 @@ impl StateDump {
         };
         let installed = installed(dirs)?;
         let names: Vec<&str> = installed.iter().map(|t| t.name.as_str()).collect();
-        let resolve = |name: &ToolchainName| resolve(name, &names, catalogue, net);
+        let resolve = |name: &ToolchainName| resolve(name, &names, channels, net);
         let resolved_active = active_override
             .as_ref()
             .map(|(name, _)| name)
@@ -214,7 +232,7 @@ impl Gc {
         request: &Request<'_>,
         dirs: &Dirs,
         settings: &Settings,
-        catalogue: &Catalogue,
+        channels: Channels<'_>,
         offline: bool,
     ) -> Result<Self, Error> {
         let installed = installed(dirs)?;
@@ -233,7 +251,7 @@ impl Gc {
             let Some(name) = project_toolchain(dir, dirs) else {
                 continue;
             };
-            let resolved = resolve(&name, &names, catalogue, net);
+            let resolved = resolve(&name, &names, channels, net);
             if let Some(toolchain) = resolved.live.ok().or(resolved.cached) {
                 used.push((root, toolchain));
             }
@@ -248,7 +266,7 @@ impl Gc {
         };
         let mut cached = |user: &str, text: &str| -> Result<(), Error> {
             let name = parse_in(text, &base, dirs)?;
-            if let Some(toolchain) = resolve(&name, &names, catalogue, cached_net).cached {
+            if let Some(toolchain) = resolve(&name, &names, channels, cached_net).cached {
                 used.push((user.to_owned(), toolchain));
             }
             Ok(())
@@ -284,7 +302,7 @@ impl Gc {
         // reads its own overrides with no lookup, so they need nothing more.
         for (dir, text) in &settings.zan_overrides {
             if let Ok(name) = parse_in(text, Path::new(dir), dirs) {
-                let resolved = resolve(&name, &names, catalogue, net);
+                let resolved = resolve(&name, &names, channels, net);
                 names_used.extend(resolved.live.ok().into_iter().chain(resolved.cached));
             }
         }
@@ -452,7 +470,7 @@ pub const NO_DOWNLOAD: &str = "error during download";
 
 /// Resolve a name as elan's `mk_toolchain_resolution`. `installed` is in
 /// elan's order.
-fn resolve(name: &ToolchainName, installed: &[&str], catalogue: &Catalogue, net: Net) -> Resolved {
+fn resolve(name: &ToolchainName, installed: &[&str], channels: Channels<'_>, net: Net) -> Resolved {
     let itself = || Resolved {
         live: Ok(name.to_string()),
         cached: Some(name.to_string()),
@@ -470,16 +488,13 @@ fn resolve(name: &ToolchainName, installed: &[&str], catalogue: &Catalogue, net:
     let elan_index = remote.origin == DEFAULT_ORIGIN
         || remote.origin.strip_suffix("-nightly") == Some(DEFAULT_ORIGIN);
     match channel {
-        // elan reads the file from GitHub. zan has no such file in the
-        // catalogue.
-        // elan reads this file from GitHub even with `--no-net`.
+        // elan reads this file from GitHub even with `--no-net`. The name in
+        // the file is not `lean-toolchain`, so this calls itself once.
         Channel::LeanToolchain if net.offline => failed(NO_DOWNLOAD.to_owned()),
-        Channel::LeanToolchain => failed(
-            crate::resolve_channel(remote.clone(), catalogue).map_or_else(
-                |e| e.to_string(),
-                |_| "the `lean-toolchain` channel is not supported".to_owned(),
-            ),
-        ),
+        Channel::LeanToolchain => match follow(remote.clone(), channels.read_file) {
+            Ok(found) => resolve(&ToolchainName::Remote(found), installed, channels, net),
+            Err(e) => failed(e.to_string()),
+        },
         Channel::Beta if !elan_index => failed(format!(
             "channel 'beta' is not supported for custom origin '{}'",
             remote.origin
@@ -490,7 +505,7 @@ fn resolve(name: &ToolchainName, installed: &[&str], catalogue: &Catalogue, net:
             } else if net.offline {
                 Err(NO_DOWNLOAD.to_owned())
             } else {
-                crate::resolve_channel(remote.clone(), catalogue)
+                crate::resolve_channel(remote.clone(), channels.catalogue)
                     .map(|r| r.to_string())
                     .map_err(|e| e.to_string())
             };
@@ -898,19 +913,22 @@ mod tests {
             channel: Some(Channel::Stable),
         });
         let installed = ["leanprover/lean4:v4.9.0"];
-        let catalogue = zan_catalogue::embedded();
+        let channels = Channels {
+            catalogue: zan_catalogue::embedded(),
+            read_file: &|origin| panic!("zan read the file of {origin}"),
+        };
         let offline = Net {
             no_net: false,
             offline: true,
         };
-        let resolved = resolve(&stable, &installed, catalogue, offline);
+        let resolved = resolve(&stable, &installed, channels, offline);
         assert_eq!(resolved.live, Err(NO_DOWNLOAD.to_owned()));
         assert_eq!(resolved.cached.as_deref(), Some("leanprover/lean4:v4.9.0"));
         // `--no-net` wins, as in elan.
         let resolved = resolve(
             &stable,
             &installed,
-            catalogue,
+            channels,
             Net {
                 no_net: true,
                 offline: true,
@@ -920,7 +938,7 @@ mod tests {
         // A name that is not a channel resolves to itself.
         let local = ToolchainName::Local("mytc".to_owned());
         assert_eq!(
-            resolve(&local, &installed, catalogue, offline).live,
+            resolve(&local, &installed, channels, offline).live,
             Ok("mytc".to_owned())
         );
     }

@@ -8,6 +8,8 @@ use zan_catalogue::Platform;
 use zan_errors::{Code, Diagnostic};
 use zan_version::{Channel, NameError};
 
+use crate::channel_file::ChannelFileError;
+
 /// How many installed toolchains [`Error::Offline`] names.
 const OFFLINE_INSTALLED: usize = 5;
 
@@ -137,6 +139,8 @@ pub enum Error {
         /// The `bin` directory of the toolchain.
         dir: PathBuf,
     },
+    /// `<origin>:lean-toolchain` names no toolchain.
+    ChannelFile(ChannelFileError),
     /// A lock was not free.
     Lock(zan_fs::LockError),
     /// The download or the extraction failed.
@@ -186,6 +190,7 @@ impl Error {
             Error::TreeMismatch { .. } => Code::VerifyFailed,
             Error::Lock(zan_fs::LockError::Io(e)) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
+            Error::ChannelFile(e) => e.code(),
             Error::Fetch(e) => e.code(),
             Error::Store(e) => e.code(),
         }
@@ -194,6 +199,7 @@ impl Error {
     /// Make a diagnostic with the code, the message, the causes and a hint.
     pub fn to_diagnostic(&self) -> Diagnostic {
         match self {
+            Error::ChannelFile(e) => return e.to_diagnostic(),
             Error::Fetch(e) => return e.to_diagnostic(),
             Error::Store(e) => return e.to_diagnostic(),
             _ => {}
@@ -380,6 +386,7 @@ impl fmt::Display for Error {
                 write!(f, "`{name}` has no program `{program}`")
             }
             Error::Lock(e) => e.fmt(f),
+            Error::ChannelFile(e) => e.fmt(f),
             Error::Fetch(e) => e.fmt(f),
             Error::Store(e) => e.fmt(f),
             Error::Io { op, path, .. } => write!(f, "failed to {op} `{}`", path.display()),
@@ -391,6 +398,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Lock(e) => e.source(),
+            Error::ChannelFile(e) => e.source(),
             Error::Fetch(e) => e.source(),
             Error::Store(e) => e.source(),
             Error::Io { source, .. } => Some(source),

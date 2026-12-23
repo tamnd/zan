@@ -37,6 +37,7 @@
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
 mod active;
+mod channel_file;
 mod dirs;
 pub mod elan;
 mod error;
@@ -53,6 +54,7 @@ mod settings;
 mod uninstall;
 
 pub use active::{Active, Check, Reason, Request, Resolution, active, canonical_dir, locate};
+pub use channel_file::{ChannelFileError, GitHub, channel_file, follow};
 pub use dirs::Dirs;
 pub use error::Error;
 pub use gc::{

@@ -576,8 +576,7 @@ fn choose(
             };
             match name {
                 ToolchainName::Remote(remote) => ToolchainName::Remote(
-                    zan_toolchain::resolve_channel(remote, cx.catalogue())
-                        .map_err(|e| e.to_diagnostic())?,
+                    cx.resolve_channel(remote).map_err(|e| e.to_diagnostic())?,
                 ),
                 other => other,
             }
