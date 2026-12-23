@@ -105,7 +105,7 @@ pub(crate) fn list(
 /// A request for `HEAD` alone gets all refs too, because `ls-remote`
 /// matches a name against the end of each ref name, and the server cannot
 /// filter it. So two requests, one for `HEAD` and one with `--heads` and
-/// `--tags`, get the same bytes and take the same time as this one.
+/// `--tags`, get the same bytes as this one.
 pub(crate) fn branches_and_tags(
     git: &Git,
     git_dir: &Path,
