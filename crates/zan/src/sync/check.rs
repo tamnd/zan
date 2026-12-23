@@ -318,8 +318,9 @@ fn show(missing: &[Diagnostic], checked: &Checked, toolchain: bool, out: &Output
     }
     if !checked.unchecked.is_empty() {
         out.note(&format!(
-            "zan did not check the build of {}: `lake build` can need the network for a cloud release of one of them",
-            super::and_list(&checked.unchecked)
+            "zan did not check the build of {}: `lake build` can need the network for a cloud release of {}",
+            super::and_list(&checked.unchecked),
+            if checked.unchecked.len() == 1 { "it" } else { "one of them" }
         ));
     }
     if missing.is_empty() {

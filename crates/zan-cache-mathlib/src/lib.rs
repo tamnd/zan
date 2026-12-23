@@ -311,7 +311,7 @@ pub fn get(
 ) -> Result<Summary, Error> {
     // The stamps of the inputs come from before zan reads them, so that a
     // change while zan works shows in the next check.
-    state::forget(project.root());
+    reset_record(project, options);
     let started = SystemTime::now();
     let inputs = input_stamps(project);
     project.check()?;
@@ -453,6 +453,37 @@ fn input_stamps(project: &Project) -> Vec<Entry> {
         }
     }
     stamps(project.root(), paths).collect()
+}
+
+/// Remove the record of the last `get`. When this `get` keeps a record,
+/// also make the `.lake` directory in each package directory of the
+/// search path that has none.
+///
+/// The record stamps each package directory, and a new `.lake` in it
+/// changes that stamp. `leantar` makes the directory when it unpacks the
+/// first file of a package, as after a new clone. If zan stamped the
+/// package before that, the record of this `get` would never hold. When
+/// zan makes a directory, it waits [`stamp::RACY`], so that the record can
+/// trust the new stamp of the package.
+fn reset_record(project: &Project, options: &Options) {
+    state::forget(project.root());
+    if !keeps_record(options) {
+        return;
+    }
+    let mut made = false;
+    for dir in project.search_path() {
+        // The record stamps no project directory, only paths in it.
+        if dir.as_os_str() == "." {
+            continue;
+        }
+        let dir = project.root().join(dir);
+        if dir.is_dir() && fs::create_dir(dir.join(".lake")).is_ok() {
+            made = true;
+        }
+    }
+    if made {
+        thread::sleep(stamp::RACY);
+    }
 }
 
 /// The stamp of each path, relative to `root`.
