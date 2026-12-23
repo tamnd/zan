@@ -367,12 +367,14 @@ jobs:
             start=$(date +%s.%N)
             if (cd "$project" && env -u MATHLIB_CACHE_DIR ZAN_HOME="$run/home" ZAN_CACHE_DIR="$run/cache" \
               ZAN_CONFIG_DIR="$run/config" /usr/bin/time -f '%U %S %M' -o "$run/cpu" \
-              "$RUNNER_TEMP/bin-$side/zan" cache get) > "$run/out-$side-$kind-$r" 2>&1; then status=0; else status=$?; fi
+              "$RUNNER_TEMP/bin-$side/zan" --json cache get) > "$run/out-$side-$kind-$r" 2>&1; then status=0; else status=$?; fi
             wall=$(echo "$(date +%s.%N) - $start" | bc)
             read -r user sys rss < "$run/cpu" || true
+            # The leantar of the unpack, if this zan tells it.
+            used=$(grep -o '"leantar":"[a-z]*"' "$run/out-$side-$kind-$r" | tail -n 1 | cut -d'"' -f4)
             tree=$(python3 -I .github/bench/tree.py --packages "$project")
             [ "$tree" = "$REFERENCE" ] && same=same || same="DIFFERENT $tree"
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$side" "$kind" "$r" "$status" "$wall" "$user" "$sys" "$rss" "$load" "$same" | tee -a "$results"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$side" "$kind" "$r" "$status" "$wall" "$user" "$sys" "$rss" "$load" "$same" "${used:--}" | tee -a "$results"
             tail -n 2 "$run/out-$side-$kind-$r"
           }
           for ((r = 1; r <= ROUNDS; r++)); do
@@ -389,8 +391,8 @@ jobs:
             echo
             echo "cold: no .ltar files, no build files, empty page cache. unpack: the .ltar files are there, no build files, empty page cache."
             echo
-            echo "| side | kind | round | exit | wall s | user s | sys s | peak KiB | load | tree |"
-            echo "|---|---|---|---|---|---|---|---|---|---|"
+            echo "| side | kind | round | exit | wall s | user s | sys s | peak KiB | load | tree | leantar |"
+            echo "|---|---|---|---|---|---|---|---|---|---|---|"
             awk -F'\t' -v OFS=' | ' '{ $1 = $1; print "| " $0 " |" }' "$results"
             echo
             echo "| side | kind | median wall s | median user+sys s |"
