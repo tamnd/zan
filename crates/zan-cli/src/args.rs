@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::value::{FlagParser, MemLimit, Mirror, env_flag};
+use crate::value::{FlagParser, MemLimit, Mirror, MirrorList, env_flag};
 
 /// An extremely fast Lean toolchain and package manager.
 #[derive(Debug, Parser)]
@@ -141,15 +141,15 @@ pub struct GlobalArgs {
     #[arg(long, global = true, value_name = "SIZE", env = "ZAN_MEM")]
     pub mem: Option<MemLimit>,
 
-    /// Get data from a mirror first, for example `toolchains=https://mirror.example/lean`.
-    #[arg(
-        long,
-        global = true,
-        value_name = "NAME=URL",
-        env = "ZAN_MIRROR",
-        value_delimiter = ','
-    )]
-    pub mirror: Vec<Mirror>,
+    /// Get data from a mirror in place of its server, for example `toolchains=https://mirror.example/lean`.
+    ///
+    /// The name is `toolchains`, `reservoir`, `mathlib-cache`, or the start
+    /// of an upstream URL, for example `https://github.com=https://git.example`.
+    /// This does not cover ssh remotes such as `git@github.com:a/b`: for
+    /// them, give `ssh://github.com=URL` too. zan then asks only the mirror.
+    /// Put `;` between two mirrors, or give the option again.
+    #[arg(long, global = true, value_name = "NAME=URL", env = "ZAN_MIRROR")]
+    pub mirror: Vec<MirrorList>,
 
     /// Use the TLS stack and the certificates of the operating system.
     #[arg(long, global = true, env = "ZAN_NATIVE_TLS", value_parser = FlagParser)]
@@ -189,12 +189,22 @@ pub struct GlobalArgs {
 }
 
 impl GlobalArgs {
+    /// The mirrors of all `--mirror` options, or of `ZAN_MIRROR`.
+    pub fn mirrors(&self) -> impl Iterator<Item = &Mirror> {
+        self.mirror.iter().flat_map(|list| &list.0)
+    }
+
     /// The global options that the environment sets: `ZAN_OFFLINE`,
-    /// `ZAN_NATIVE_TLS` and `ZAN_CA_BUNDLE`. The proxies use this, because
-    /// they give all arguments to the tool and parse no options.
+    /// `ZAN_MIRROR`, `ZAN_NATIVE_TLS` and `ZAN_CA_BUNDLE`. The proxies use
+    /// this, because they give all arguments to the tool and parse no
+    /// options.
     pub fn from_env() -> Self {
         Self {
             offline: env_flag("ZAN_OFFLINE"),
+            mirror: std::env::var_os("ZAN_MIRROR")
+                .map(|value| MirrorList::from_env_text(&value.to_string_lossy()))
+                .into_iter()
+                .collect(),
             native_tls: env_flag("ZAN_NATIVE_TLS"),
             cert: std::env::var_os("ZAN_CA_BUNDLE")
                 .filter(|value| !value.is_empty())

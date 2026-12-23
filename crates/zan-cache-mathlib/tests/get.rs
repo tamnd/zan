@@ -640,6 +640,25 @@ fn a_file_that_no_location_has_is_missing() {
     assert_eq!(summary.unpacked, 2);
 }
 
+/// `MATHLIB_CACHE_BASE_URL` chooses the URL, and then a mirror stands in for
+/// it.
+#[test]
+fn a_mirror_serves_the_files() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let mirror = server(&[hashes["Mathlib"], hashes["Batteries.B"]]);
+    let upstream = server(&hashes.values().copied().collect::<Vec<_>>());
+    let mut config = config();
+    config
+        .mirrors
+        .add(&upstream.url(""), &mirror.url(""))
+        .unwrap();
+    let (result, _) = fx.run(&upstream, &options(), config);
+    let summary = result.unwrap();
+    assert_eq!((summary.downloaded, summary.missing), (2, 1));
+    assert!(upstream.requests().is_empty());
+}
+
 #[test]
 fn modules_on_the_command_line_limit_the_files() {
     let fx = Fixture::new();

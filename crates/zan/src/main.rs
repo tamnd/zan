@@ -21,6 +21,7 @@ mod graph;
 mod lake;
 mod lock;
 mod maintain;
+mod mirror;
 mod net;
 mod outdated;
 mod project;

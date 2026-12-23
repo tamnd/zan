@@ -66,6 +66,14 @@ pub(crate) fn update(
         .and_then(|receipt| receipt.download_url);
     let source = Source::from_lookup(env, receipt_url.as_deref());
     let client = crate::net::client(global)?;
+    if let Some(found) = client.config().mirrors.find(&source.download) {
+        return Err(Diagnostic::new(
+            Code::SettingInvalid,
+            format!("`zan self update` cannot use the mirror of {}", found.upstream),
+        )
+        .cause("the SHA-256 of a release would also come from the mirror, so zan cannot check the release")
+        .hint("Set `ZAN_INSTALLER_DOWNLOAD_URL` to the URL of the releases on a server that you trust"));
+    }
     let current = Version::current();
     let options = UpdateOptions { version, dry_run };
     let result = zan_self::update(&client, &source, &home, &exe, &current, &options)

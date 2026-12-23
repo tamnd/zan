@@ -8,12 +8,12 @@ use bytes::Bytes;
 use reqwest::header::{
     CONTENT_RANGE, ETAG, HeaderMap, HeaderValue, IF_RANGE, LAST_MODIFIED, RANGE,
 };
-use reqwest::{Method, Response, Url};
+use reqwest::{Method, Response};
 
 use crate::config::Config;
 use crate::error::{Error, ErrorKind};
 use crate::retry::{self, Failure};
-use crate::{Client, Permits};
+use crate::{Client, Permits, Target};
 
 /// How much of a body zan has received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,8 +45,7 @@ enum State {
 /// A read error holds an [`Error`]. Use [`Error::from_io`] to get it back.
 pub struct Body<'c> {
     client: &'c Client,
-    url: Url,
-    shown: String,
+    target: Target,
     method: Method,
     payload: Option<Bytes>,
     headers: HeaderMap,
@@ -70,7 +69,7 @@ pub struct Body<'c> {
 impl fmt::Debug for Body<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Body")
-            .field("url", &self.shown)
+            .field("url", &self.target.shown)
             .field("received", &self.received)
             .field("total", &self.total)
             .field("attempts", &self.attempts)
@@ -82,15 +81,13 @@ impl fmt::Debug for Body<'_> {
 impl<'c> Body<'c> {
     pub(crate) fn new(
         client: &'c Client,
-        url: Url,
-        shown: String,
+        target: Target,
         headers: HeaderMap,
         limit: Option<u64>,
     ) -> Self {
         Self {
             client,
-            url,
-            shown,
+            target,
             method: Method::GET,
             payload: None,
             headers,
@@ -144,7 +141,7 @@ impl<'c> Body<'c> {
 
     /// The URL, without credentials and without the query.
     pub fn url(&self) -> &str {
-        &self.shown
+        &self.target.shown
     }
 
     /// The `ETag` header of the response, weak or strong. Send it back in
@@ -159,15 +156,14 @@ impl<'c> Body<'c> {
         let capacity = self.total.unwrap_or(0).min(1 << 26);
         let mut out = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
         self.read_to_end(&mut out).map_err(|e| {
-            Error::from_io(e).unwrap_or_else(|e| {
-                Error::new(ErrorKind::Transport, self.shown.clone()).with_source(e)
-            })
+            Error::from_io(e)
+                .unwrap_or_else(|e| self.target.error(ErrorKind::Transport).with_source(e))
         })?;
         Ok(out)
     }
 
     pub(crate) async fn open(&mut self) -> Result<(), Error> {
-        let host = self.url.host_str().unwrap_or_default().to_owned();
+        let host = self.target.url.host_str().unwrap_or_default().to_owned();
         self.permits = Some(self.client.permits(&host).await);
         self.connect().await
     }
@@ -189,8 +185,8 @@ impl<'c> Body<'c> {
     async fn request(&mut self) -> Result<Response, Failure> {
         let mut request = self
             .client
-            .http_for(&self.url)
-            .request(self.method.clone(), self.url.clone())
+            .http_for(&self.target.url)
+            .request(self.method.clone(), self.target.url.clone())
             .headers(self.headers.clone());
         if let Some(payload) = &self.payload {
             request = request.body(payload.clone());
@@ -268,7 +264,7 @@ impl<'c> Body<'c> {
     }
 
     fn error(&self, failure: Failure) -> Error {
-        let error = Error::new(failure.kind, self.shown.clone()).with_attempts(self.attempts);
+        let error = self.target.error(failure.kind).with_attempts(self.attempts);
         match failure.source {
             Some(source) => error.with_source(source),
             None => error,

@@ -8,6 +8,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - `zan_trace::setup` gives the answer of `lake setup-file` for a module of a library, from the headers of the edited file and of its imports, the output paths and `leanOptions`, with the same bytes as Lake v4.37.0 and v4.38.0-rc2. For a name with `«»` escapes, a name that two modules have, a name of a library with no source file, an import of the edited module, and dynamic libraries or plugins, it gives no answer and the reason. zan does not use it yet. `tests/setup_answers.rs` compares it with 23 requests to the real Lake of each tag.
 
+### Added
+
+- `--mirror` and `ZAN_MIRROR` make zan ask a mirror in place of an upstream server, for example `toolchains=https://mirror.example/lean`. The name is `toolchains`, `reservoir`, `mathlib-cache` or the start of an upstream URL such as `https://github.com` or `ssh://github.com`, also for Git remotes, and `;` separates two mirrors. zan never falls back to the upstream server, sends no upstream credentials to a mirror, and checks each SHA-256 as before. Lake does not know the mirrors, so a `lake` that you run still asks the upstream servers.
+
 ## 0.0.9 - 2026-12-23
 
 This release adds the commands for the packages of a project. `zan sync` makes a clone ready to build, `zan lock` repairs `lake-manifest.json`, `zan outdated` shows what is old, and `zan upgrade` moves Mathlib to its newest release and puts the old files back if the build fails. `zan update` no longer needs `--lake-compat`, and with `--offline` zan makes no request. Update with `zan self update`, `brew upgrade zan` or `scoop update zan`. You do not have to change your projects.

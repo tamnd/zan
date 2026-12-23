@@ -188,6 +188,41 @@ impl RemoteUrl {
         Some(user.split_once(':').map_or(user, |(name, _)| name))
     }
 
+    /// The URL with the path as given, the host in lower case, `ssh://`
+    /// for the short ssh form, no user name and no password. `None` for a
+    /// path on the disk.
+    pub(crate) fn address(&self) -> Option<String> {
+        let (host, path) = match self.text.find("://") {
+            Some(at) => {
+                let rest = &self.text[at + 3..];
+                rest.split_at(rest.find('/').unwrap_or(rest.len()))
+            }
+            None => scp_like(&self.text)?,
+        };
+        if self.scheme == Scheme::File {
+            return None;
+        }
+        let host = host.rfind('@').map_or(host, |at| &host[at + 1..]);
+        let slash = if path.is_empty() || path.starts_with('/') {
+            ""
+        } else {
+            "/"
+        };
+        let host = host.to_ascii_lowercase();
+        Some(format!("{}://{host}{slash}{path}", self.scheme))
+    }
+
+    /// The URL of a mirror, which the user wrote. A URL that zan cannot
+    /// read stays as it is, so that git fails and does not ask the
+    /// upstream remote.
+    pub(crate) fn of_mirror(url: String) -> Self {
+        Self::parse(&url, Origin::User).unwrap_or_else(|_| Self {
+            scheme: Scheme::Https,
+            normalized: redact(&url),
+            text: url,
+        })
+    }
+
     /// A warning for a protocol with no encryption, or `None`.
     pub fn warning(&self) -> Option<String> {
         match self.scheme {

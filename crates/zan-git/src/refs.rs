@@ -112,7 +112,7 @@ pub(crate) fn branches_and_tags(
     git_dir: &Path,
     from: &RemoteUrl,
 ) -> Result<RemoteRefs, Error> {
-    if from.scheme() == Scheme::Ssh {
+    if git.asked(from).scheme() == Scheme::Ssh {
         let mut out = list(git, git_dir, from, &["origin"])?;
         out.refs.retain(|r| {
             r.name == "HEAD"

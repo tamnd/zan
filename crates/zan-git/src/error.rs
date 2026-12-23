@@ -149,15 +149,20 @@ pub enum NotInStore {
     Lfs(String),
 }
 
+/// What git says if it has to ask a remote and no protocol is allowed.
+const NO_REMOTE: [&str; 3] = ["not allowed", "promisor remote", "lazy fetching disabled"];
+
+/// What git says if it has to download an LFS file and has no LFS filter.
+const NO_LFS: &str = "filter lfs failed";
+
 impl Error {
     /// The error for a git command that failed because offline mode is on
     /// and the store does not have all files of `rev`. Each other error
     /// stays as it is.
     pub(crate) fn or_offline(self, git: &Git, rev: &Rev, from: &RemoteUrl) -> Self {
-        let words = ["not allowed", "promisor remote", "lazy fetching disabled"];
-        if git.is_offline() && self.git_says(&words) {
+        if git.is_offline() && self.git_says(&NO_REMOTE) {
             return Error::Offline {
-                url: from.redacted(),
+                url: git.shown(from),
                 missing: NotInStore::Files(rev.to_string()),
             };
         }
@@ -167,13 +172,18 @@ impl Error {
     /// Like [`Error::or_offline`], only for the files of Git LFS, which are
     /// not in the objects of `rev`.
     pub(crate) fn or_lfs_offline(self, git: &Git, rev: &Rev, from: &RemoteUrl) -> Self {
-        if git.is_offline() && self.git_says(&["filter lfs failed"]) {
+        if git.is_offline() && self.git_says(&[NO_LFS]) {
             return Error::Offline {
-                url: from.redacted(),
+                url: git.shown(from),
                 missing: NotInStore::Lfs(rev.to_string()),
             };
         }
         self
+    }
+
+    /// Whether git failed because it was allowed to use no protocol.
+    pub(crate) fn has_no_network(&self) -> bool {
+        self.git_says(&NO_REMOTE) || self.git_says(&[NO_LFS])
     }
 
     /// Whether git failed and its output has one of `words`.

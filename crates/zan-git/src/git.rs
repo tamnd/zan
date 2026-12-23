@@ -1,6 +1,7 @@
 //! The `git` program: find it, check its version and run it with safe
 //! settings.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::Read;
@@ -92,6 +93,20 @@ pub struct Git {
     /// Set for [`Git::unattended`]: git stops when this is `true`.
     stop: Option<Arc<AtomicBool>>,
     offline: bool,
+    mirrors: Option<Mirrors>,
+}
+
+/// Gives the URL to ask in place of an upstream URL, or `None`.
+type FindMirror = dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync;
+
+/// The mirrors of the remotes.
+#[derive(Clone)]
+struct Mirrors(Arc<FindMirror>);
+
+impl fmt::Debug for Mirrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Mirrors")
+    }
 }
 
 impl Git {
@@ -114,6 +129,7 @@ impl Git {
             env,
             stop: None,
             offline: false,
+            mirrors: None,
         };
         let output = git
             .base()
@@ -163,6 +179,56 @@ impl Git {
         self
     }
 
+    /// Sets the mirrors of the remotes. `find` gets the URL of a remote
+    /// with no user name and no password, and with `ssh://` for the short
+    /// ssh form. It gives the URL to ask in place of it, or `None`.
+    ///
+    /// Then git asks only the mirror. The URLs in the checkouts do not
+    /// change.
+    ///
+    /// If `find` cannot read the URL, it gives the reason as an error. Then
+    /// git asks no remote for that URL, and a command that has to ask one
+    /// is [`Error::BadUrl`]. There are such URLs, because
+    /// [`RemoteUrl::parse`] accepts each port and nearly each host.
+    #[must_use]
+    pub fn mirrors(
+        mut self,
+        find: impl Fn(&str) -> Result<Option<String>, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.mirrors = Some(Mirrors(Arc::new(find)));
+        self
+    }
+
+    /// The remote that git asks for `from`: its mirror, or `from`.
+    pub(crate) fn asked<'u>(&self, from: &'u RemoteUrl) -> Cow<'u, RemoteUrl> {
+        match self.find_mirror(from) {
+            Ok(Some(url)) => Cow::Owned(RemoteUrl::of_mirror(url)),
+            _ => Cow::Borrowed(from),
+        }
+    }
+
+    fn find_mirror(&self, from: &RemoteUrl) -> Result<Option<String>, String> {
+        match (&self.mirrors, from.address()) {
+            (Some(mirrors), Some(address)) => (mirrors.0)(&address),
+            _ => Ok(None),
+        }
+    }
+
+    /// The error for a remote that git must not ask, because the mirrors
+    /// cannot read its URL.
+    fn unreadable(&self, from: &RemoteUrl) -> Option<Error> {
+        let reason = self.find_mirror(from).err()?;
+        Some(Error::BadUrl {
+            url: from.redacted(),
+            reason: format!("zan cannot tell if a mirror covers it ({reason})"),
+        })
+    }
+
+    /// The URL that git asks for `from`, with no password, for messages.
+    pub(crate) fn shown(&self, from: &RemoteUrl) -> String {
+        self.asked(from).redacted()
+    }
+
     /// Whether offline mode is on.
     pub fn is_offline(&self) -> bool {
         self.offline
@@ -171,7 +237,7 @@ impl Git {
     /// Whether git can ask the remote `from`: it is on the disk, or offline
     /// mode is off.
     pub(crate) fn can_ask(&self, from: &RemoteUrl) -> bool {
-        !self.offline || from.scheme() == Scheme::File
+        !self.offline || self.asked(from).scheme() == Scheme::File
     }
 
     /// The path or name of the program.
@@ -220,11 +286,7 @@ impl Git {
     /// `from`. In offline mode this is only `file`, if `from` uses it.
     fn protocols(&self, cmd: &mut Command, from: Option<Scheme>) {
         if self.offline {
-            let file = from.filter(|scheme| *scheme == Scheme::File);
-            protocols(cmd, file.as_slice());
-            // With no command for a filter that the user's config requires,
-            // git stops at the first LFS file.
-            cmd.args(["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge="]);
+            no_network(cmd, from);
             return;
         }
         let mut allowed = vec![Scheme::Https, Scheme::Ssh];
@@ -232,10 +294,11 @@ impl Git {
         protocols(cmd, &allowed);
     }
 
-    /// A command that can fetch from `from`. It allows https and ssh, and
-    /// the protocol of `from` when that is http, git or file. The rule holds
-    /// after `insteadOf` and for the fetches that git starts by itself,
-    /// because `-c` and the environment go to each git child process.
+    /// A command that can fetch from `from`, or from its mirror. It allows
+    /// https and ssh, and the protocol of that remote when it is http, git
+    /// or file. The rule holds after `insteadOf` and for the fetches that
+    /// git starts by itself, because `-c` and the environment go to each
+    /// git child process.
     ///
     /// The command uses protocol version 2, which git before 2.26 does not
     /// use by default. With version 0, a server gives only the commits at
@@ -244,7 +307,13 @@ impl Git {
     /// server has no version 2, git uses version 0.
     pub(crate) fn remote(&self, from: &RemoteUrl) -> Command {
         let mut cmd = self.base();
-        self.protocols(&mut cmd, Some(from.scheme()));
+        let readable = self.unreadable(from).is_none();
+        let from = self.asked(from);
+        if readable {
+            self.protocols(&mut cmd, Some(from.scheme()));
+        } else {
+            no_network(&mut cmd, None);
+        }
         cmd.args(["-c", "protocol.version=2", "-c"])
             .arg(config_arg("remote.origin.url", from.as_str()));
         cmd
@@ -280,12 +349,17 @@ impl Git {
         if output.status.success() {
             return Ok(output);
         }
-        Err(Error::Git {
+        let asked = url.map(|url| self.asked(url));
+        let error = Error::Git {
             op,
-            url: url.map(RemoteUrl::redacted),
+            url: asked.as_deref().map(RemoteUrl::redacted),
             status: output.status.code(),
-            stderr: clean_stderr(&output.stderr, url),
-        })
+            stderr: clean_stderr(&output.stderr, asked.as_deref()),
+        };
+        Err(url
+            .filter(|_| !self.offline && error.has_no_network())
+            .and_then(|url| self.unreadable(url))
+            .unwrap_or(error))
     }
 }
 
@@ -345,6 +419,15 @@ fn read_all(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>>
         let _ = pipe.read_to_end(&mut bytes);
         bytes
     })
+}
+
+/// Lets git use no protocol, or only `file` if `from` uses it.
+fn no_network(cmd: &mut Command, from: Option<Scheme>) {
+    let file = from.filter(|scheme| *scheme == Scheme::File);
+    protocols(cmd, file.as_slice());
+    // With no command for a filter that the user's config requires, git
+    // stops at the first LFS file.
+    cmd.args(["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge="]);
 }
 
 /// Sets the allowed protocols. All other protocols, also `ext`, are not
@@ -442,6 +525,7 @@ mod tests {
             env: Vec::new(),
             stop: None,
             offline: false,
+            mirrors: None,
         }
     }
 

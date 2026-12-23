@@ -17,16 +17,22 @@
 //! zan could check. A request to this computer never goes through a proxy
 //! (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`), and it does not follow a
 //! redirect to another computer.
+//!
+//! [`Config::mirrors`] can name a [mirror](Mirrors) for an upstream URL
+//! prefix. Then zan asks only the mirror, and gives it no credentials of
+//! the upstream server.
 
 mod body;
 mod config;
 mod error;
+mod mirror;
 mod retry;
 mod tls;
 
 pub use body::{Body, Progress};
 pub use config::Config;
 pub use error::{Error, ErrorKind, redact_url};
+pub use mirror::{Mirrored, Mirrors};
 pub use reqwest::header;
 
 use std::collections::HashMap;
@@ -34,7 +40,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{
+    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION,
+};
 use reqwest::{Method, Url};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -81,6 +89,23 @@ pub struct Client {
     config: Config,
     global: Arc<Semaphore>,
     hosts: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+/// The URL of a request after the checks of [`Client::check`].
+#[derive(Debug)]
+pub(crate) struct Target {
+    /// The URL to ask, which is on a mirror if there is one.
+    pub(crate) url: Url,
+    /// The text to show for the URL.
+    pub(crate) shown: String,
+    /// The upstream prefix that the mirror stands in for.
+    pub(crate) mirror_of: Option<String>,
+}
+
+impl Target {
+    pub(crate) fn error(&self, kind: ErrorKind) -> Error {
+        Error::new(kind, self.shown.clone()).with_mirror_of(self.mirror_of.clone())
+    }
 }
 
 /// The permits for one open request: one for the host, one for the process.
@@ -150,26 +175,29 @@ impl Client {
         }
     }
 
-    /// Parse and check a URL. Give the URL and the text to show for it.
-    fn check(&self, url: &str) -> Result<(Url, String), Error> {
-        let parsed = Url::parse(url)
-            .map_err(|e| Error::new(ErrorKind::BadUrl, redact_url(url)).with_source(e))?;
-        let shown = redact(&parsed);
+    /// Parse and check a URL, and find its mirror.
+    fn check(&self, url: &str) -> Result<Target, Error> {
+        let (url, mirror_of) = mirror::resolve(&self.config.mirrors, url)?;
+        let target = Target {
+            shown: redact(&url),
+            url,
+            mirror_of,
+        };
         if self.config.offline {
-            return Err(Error::new(ErrorKind::Offline, shown));
+            return Err(target.error(ErrorKind::Offline));
         }
-        let loopback = url_is_loopback(&parsed);
-        match parsed.scheme() {
+        let loopback = url_is_loopback(&target.url);
+        match target.url.scheme() {
             "https" => {}
             "http" if self.config.allow_http || loopback => {}
-            _ => return Err(Error::new(ErrorKind::Insecure, shown)),
+            _ => return Err(target.error(ErrorKind::Insecure)),
         }
         if loopback && self.direct.get().is_none() {
             // Two threads can both get here. Then one of the clients is
             // dropped, which does no harm.
             let _ = self.direct.set(build(&self.config, true)?);
         }
-        Ok((parsed, shown))
+        Ok(target)
     }
 
     async fn permits(&self, host: &str) -> Permits {
@@ -201,11 +229,14 @@ fn build(config: &Config, direct: bool) -> Result<reqwest::Client, Error> {
         Error::new(ErrorKind::Setup, String::new()).with_source(e)
     };
     let allow_http = config.allow_http;
+    let mirrors = config.mirrors.clone();
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         let scheme = attempt.url().scheme();
         // The first URL in the list is the request, not a redirect.
         if attempt.previous().len() > MAX_REDIRECTS {
             attempt.error("too many redirects")
+        } else if let Some(refused) = mirrors.refuse_redirect(attempt.url()) {
+            attempt.error(refused)
         } else if direct && !url_is_loopback(attempt.url()) {
             // This client has no proxy, so it must not leave this computer.
             attempt.error("a redirect from this computer to another computer")
@@ -246,7 +277,8 @@ pub struct Get<'c> {
 
 impl<'c> Get<'c> {
     /// Add a header. zan does not send it to a different host after a
-    /// redirect if it is `Authorization` or `Cookie`.
+    /// redirect if it is `Authorization` or `Cookie`. It never sends these
+    /// to a mirror.
     #[must_use]
     pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
         self.headers.insert(name, value);
@@ -264,10 +296,16 @@ impl<'c> Get<'c> {
     ///
     /// Transient failures are retried. The [`Body`] retries failures that
     /// come later.
-    pub fn send(self) -> Result<Body<'c>, Error> {
+    pub fn send(mut self) -> Result<Body<'c>, Error> {
         let client = self.client;
-        let (url, shown) = client.check(&self.url)?;
-        let mut body = Body::new(client, url, shown, self.headers, self.limit)
+        let target = client.check(&self.url)?;
+        if target.mirror_of.is_some() {
+            // They are for the upstream server.
+            for name in [AUTHORIZATION, PROXY_AUTHORIZATION, COOKIE] {
+                self.headers.remove(name);
+            }
+        }
+        let mut body = Body::new(client, target, self.headers, self.limit)
             .with_payload(self.method, self.payload);
         client.runtime.block_on(body.open())?;
         Ok(body)

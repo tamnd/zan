@@ -8,6 +8,7 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 
 use crate::config::Config;
 use crate::error::{ErrorKind, find};
+use crate::mirror::RefusedRedirect;
 
 /// One failed attempt.
 #[derive(Debug)]
@@ -27,6 +28,13 @@ impl Failure {
     }
 
     pub(crate) fn from_reqwest(error: reqwest::Error) -> Self {
+        if let Some(refused) = find::<RefusedRedirect>(&error) {
+            // The message of this kind says all, so it has no source.
+            return Self::new(ErrorKind::RedirectToUpstream {
+                to: refused.to.clone(),
+                upstream: refused.upstream.clone(),
+            });
+        }
         let kind = if find::<rustls::Error>(&error).is_some() {
             ErrorKind::Tls
         } else if error.is_redirect() {

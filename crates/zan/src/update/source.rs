@@ -2,14 +2,17 @@
 //! the disk, lakefiles, and Reservoir.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error as _;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 use std::{fs, io};
 
+use zan_cli::args::GlobalArgs;
 use zan_errors::{Code, Diagnostic};
 use zan_git::{Git, GitStore, Origin, RemoteUrl, Repo, Rev, Scheme};
+use zan_http::Mirrors;
 use zan_imports::Name;
 use zan_lakefile::{LakeVersion, Lakefile};
 use zan_output::format;
@@ -121,10 +124,27 @@ impl<'a> Prober<'a> {
 pub(crate) struct LazyGit<'a> {
     store: &'a Store,
     offline: bool,
+    mirrors: Mirrors,
     repos: OnceLock<GitStore>,
     /// The time of the saved refs that zan used in place of an answer, in
     /// seconds since the Unix epoch, by the URL of the remote.
     saved: BTreeMap<String, u64>,
+}
+
+/// The git program, which asks `mirrors` in place of the remotes that they
+/// cover.
+pub(crate) fn find_git(mirrors: &Mirrors) -> Result<Git, zan_git::Error> {
+    let git = Git::find("git")?;
+    if mirrors.is_empty() {
+        return Ok(git);
+    }
+    let mirrors = mirrors.clone();
+    Ok(git.mirrors(move |url| match mirrors.try_find(url) {
+        Ok(found) => Ok(found.map(|found| found.url)),
+        Err(e) => Err(e
+            .source()
+            .map_or_else(|| e.to_string(), ToString::to_string)),
+    }))
 }
 
 impl<'a> LazyGit<'a> {
@@ -134,9 +154,19 @@ impl<'a> LazyGit<'a> {
         LazyGit {
             store,
             offline,
+            mirrors: Mirrors::default(),
             repos: OnceLock::new(),
             saved: BTreeMap::new(),
         }
+    }
+
+    /// The Git store of `store` with the options `--offline` and
+    /// `--mirror` of a command.
+    pub(crate) fn for_command(store: &'a Store, global: &GlobalArgs) -> Result<Self, Diagnostic> {
+        Ok(LazyGit {
+            mirrors: crate::mirror::mirrors(global)?,
+            ..LazyGit::new(store, global.offline)
+        })
     }
 
     /// The Git store. It finds git the first time.
@@ -145,7 +175,8 @@ impl<'a> LazyGit<'a> {
             return Ok(repos);
         }
         // Two threads can both find git. The first one keeps its store.
-        let made = GitStore::new(self.store, Git::find("git")?.offline(self.offline));
+        let git = find_git(&self.mirrors)?.offline(self.offline);
+        let made = GitStore::new(self.store, git);
         Ok(self.repos.get_or_init(|| made))
     }
 
@@ -505,13 +536,13 @@ impl Source for RealSource<'_, '_, '_> {
     ) -> Result<Option<Package>, SourceError> {
         self.reservoir
             .package(scope, name)
-            .map_err(|e| source_error(&e.to_diagnostic()))
+            .map_err(|e| reservoir_error(&e))
     }
 
     fn reservoir_versions(&mut self, scope: &str, name: &str) -> Result<Vec<Version>, SourceError> {
         self.reservoir
             .versions(scope, name)
-            .map_err(|e| source_error(&e.to_diagnostic()))
+            .map_err(|e| reservoir_error(&e))
     }
 }
 
@@ -666,12 +697,24 @@ fn age(time: u64, now: SystemTime) -> String {
 }
 
 /// A [`SourceError`] with the code, the message and the hints of `d`.
-pub(crate) fn source_error(d: &Diagnostic) -> SourceError {
+fn source_error(d: &Diagnostic) -> SourceError {
     d.hints()
         .iter()
         .fold(SourceError::new(d.code(), d.message()), |error, hint| {
             error.hint(hint.clone())
         })
+}
+
+/// The error of a Reservoir lookup. The causes name the server that did not
+/// answer, and a [`SourceError`] has no causes, so they go in its message.
+pub(crate) fn reservoir_error(e: &zan_reservoir::Error) -> SourceError {
+    let diagnostic = e.to_diagnostic();
+    let mut error = source_error(&diagnostic);
+    for cause in diagnostic.causes() {
+        error.message.push_str(": ");
+        error.message.push_str(cause);
+    }
+    error
 }
 
 /// The diagnostic of `e`, with its hints. `prefix` comes before the message.

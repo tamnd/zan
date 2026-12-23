@@ -36,8 +36,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, Scope};
 use std::time::Duration;
 
-use zan_git::{Git, GitStore, Origin, RemoteUrl, Rev, Scheme};
+use zan_git::{GitStore, Origin, RemoteUrl, Rev, Scheme};
+use zan_http::Mirrors;
 use zan_store::Store;
+
+use super::source::find_git;
 
 /// Starts the prefetch of a Git package, with its URL and its commit.
 /// `None` means no prefetch.
@@ -76,6 +79,7 @@ struct Queue {
 #[derive(Debug)]
 pub(crate) struct Prefetch<'a> {
     store: &'a Store,
+    mirrors: Mirrors,
     stop: Arc<AtomicBool>,
     /// The Git store with the unattended git. `None` if git is missing.
     repos: OnceLock<Option<GitStore>>,
@@ -89,10 +93,12 @@ pub(crate) struct Prefetch<'a> {
 }
 
 impl<'a> Prefetch<'a> {
-    /// A prefetch into the Git store of `store`. It starts nothing.
-    pub(crate) fn new(store: &'a Store) -> Self {
+    /// A prefetch into the Git store of `store`, from `mirrors` for the
+    /// remotes that they cover. It starts nothing.
+    pub(crate) fn new(store: &'a Store, mirrors: Mirrors) -> Self {
         Prefetch {
             store,
+            mirrors,
             stop: Arc::new(AtomicBool::new(false)),
             repos: OnceLock::new(),
             seen: Mutex::new(HashSet::new()),
@@ -263,7 +269,9 @@ impl<'a> Prefetch<'a> {
     fn repos(&self) -> Option<&GitStore> {
         self.repos
             .get_or_init(|| {
-                let git = Git::find("git").ok()?.unattended(Arc::clone(&self.stop));
+                let git = find_git(&self.mirrors)
+                    .ok()?
+                    .unattended(Arc::clone(&self.stop));
                 Some(GitStore::new(self.store, git).with_lock_timeout(Some(Duration::ZERO)))
             })
             .as_ref()
