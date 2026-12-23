@@ -14,6 +14,11 @@ name: Bench
 # ZAN_SETUP_FILE_NATIVE set to it, and with `on` the job reads the time of
 # each part of the native answers and fails if a run gave none.
 #
+# The `env` job starts `lake env true` through the proxy many times, with
+# `true` and the Lake of the toolchain in the same loop, from a small C
+# program, so that the peak resident set of each run is the peak of the
+# command and not of the loop. Set `env-runs` to a number above 0 to run it.
+#
 # The `update` job times `zan update` against `lake update`, cold and warm,
 # for each commit in `update-refs`. Each commit can hold one change, so that
 # the job measures each change on its own.
@@ -37,6 +42,10 @@ on:
         description: "Repeats of each setup-file request in the repeat job. 0: no repeat job."
         required: false
         default: "200"
+      env-runs:
+        description: "Runs of `lake env true` through the proxy in the env job, with `true` as the floor. 0: no env job."
+        required: false
+        default: "0"
       warmup:
         description: "Warm-up runs for each scenario."
         required: false
@@ -477,6 +486,110 @@ jobs:
         with:
           name: repeat
           path: ${{ runner.temp }}/repeat*.json
+
+  env:
+    name: Repeat lake env
+    if: ${{ inputs.env-runs != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        env:
+          ZAN_VERSION: ${{ inputs.zan-version }}
+          LEAN: ${{ inputs.lean }}
+          ENV_RUNS: ${{ inputs.env-runs }}
+        run: |
+          [[ -z "$ZAN_VERSION" || "$ZAN_VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad zan-version"; exit 1; }
+          [[ "$LEAN" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || { echo "bad lean"; exit 1; }
+          [[ "$ENV_RUNS" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "bad env-runs"; exit 1; }
+          {
+            echo "ZAN_BIN=$RUNNER_TEMP/zan-bin"
+            echo "PROJECT=$RUNNER_TEMP/bench"
+            echo "TOOLCHAIN=leanprover/lean4:$LEAN"
+          } >> "$GITHUB_ENV"
+
+      - name: Get zan, released or built from the ref
+        env:
+          ZAN_VERSION: ${{ inputs.zan-version }}
+        run: |
+          mkdir -p "$ZAN_BIN"
+          if [ -z "$ZAN_VERSION" ]; then
+            cargo build --release --locked -p zan
+            cp target/release/zan "$ZAN_BIN/zan"
+            rm -rf target
+          else
+            ZAN_UNMANAGED_INSTALL="$RUNNER_TEMP/zan-install" sh installer/install.sh --version "$ZAN_VERSION" --no-proxies -y
+            cp "$RUNNER_TEMP/zan-install/zan" "$ZAN_BIN/zan"
+          fi
+          for proxy in lean lake elan; do ln -s zan "$ZAN_BIN/$proxy"; done
+          "$ZAN_BIN/zan" --version
+          cc -O2 -Wall -Werror -o "$RUNNER_TEMP/repeat-env" .github/scripts/repeat-env.c
+
+      - name: Make the Mathlib project
+        env:
+          LEAN: ${{ inputs.lean }}
+        run: |
+          cd "$RUNNER_TEMP"
+          "$ZAN_BIN/zan" toolchain install "$TOOLCHAIN"
+          PATH="$ZAN_BIN:$PATH" "$ZAN_BIN/zan" new bench --mathlib="$LEAN"
+          ls "$PROJECT/.lake/packages"
+
+      - name: Warm the page cache
+        run: |
+          zan_root=$(cd "$PROJECT" && "$ZAN_BIN/zan" toolchain which lean)
+          find -L "$PROJECT" "${zan_root%/bin/lean}" "$ZAN_BIN" -type f -print0 2>/dev/null \
+            | xargs -0 cat > /dev/null
+          cat /proc/loadavg
+
+      - name: Wait until the load falls
+        run: |
+          limit=$(awk -v cores="$(nproc)" 'BEGIN { print cores / 4 }')
+          for _ in $(seq 60); do
+            read -r now _ < /proc/loadavg
+            rc=0
+            awk -v now="$now" -v limit="$limit" 'BEGIN { exit !(now < limit) }' || rc=$?
+            [ "$rc" -eq 0 ] && break
+            [ "$rc" -eq 1 ] || { echo "::error::awk failed"; exit 1; }
+            sleep 5
+          done
+          cat /proc/loadavg
+
+      - name: Repeat lake env true
+        env:
+          ENV_RUNS: ${{ inputs.env-runs }}
+          ZAN_VERSION: ${{ inputs.zan-version }}
+        run: |
+          set -o pipefail
+          cd "$PROJECT"
+          real_lake=$("$ZAN_BIN/zan" toolchain which lake)
+          true_bin=$(type -P true)
+          {
+            echo "### \`lake env true\` in a Mathlib project"
+            echo
+            echo "- zan ${ZAN_VERSION:-built from $GITHUB_SHA}, $TOOLCHAIN, $(nproc) cores, load $(cut -d' ' -f1-3 /proc/loadavg)"
+            echo "- $ENV_RUNS measured rounds after 5 warm-up rounds; each round starts \`$true_bin\` (floor), the \`lake\` proxy (zan) and the Lake of the toolchain (lake) once, in turns"
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          rc=0
+          "$RUNNER_TEMP/repeat-env" "$ENV_RUNS" 5 \
+            -- floor "$true_bin" \
+            -- zan "$ZAN_BIN/lake" env true \
+            -- lake "$real_lake" env true > "$RUNNER_TEMP/env-runs.tsv" || rc=$?
+          python3 -I "$GITHUB_WORKSPACE/.github/scripts/repeat-env.py" --out "$RUNNER_TEMP/env-repeat.json" \
+            < "$RUNNER_TEMP/env-runs.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: env-repeat
+          path: |
+            ${{ runner.temp }}/env-runs.tsv
+            ${{ runner.temp }}/env-repeat.json
 
   update:
     name: Update
