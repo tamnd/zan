@@ -227,6 +227,9 @@ pub(crate) struct RealSource<'s, 'a, 'p> {
     refs: HashMap<String, Refs>,
     /// The URLs whose answer in `refs` has all refs of the remote.
     all_refs: BTreeSet<String>,
+    /// The URLs whose answer in `refs` has no `HEAD`, because zan did not
+    /// ask for it.
+    no_head: BTreeSet<String>,
     /// The refs that zan asks for while the resolver runs.
     early: Option<&'s EarlyRefs>,
     /// The files that zan read from commits, by URL, commit and path. A
@@ -270,6 +273,7 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             user_urls,
             refs: HashMap::new(),
             all_refs: BTreeSet::new(),
+            no_head: BTreeSet::new(),
             early: None,
             files: HashMap::new(),
             toolchain_file,
@@ -297,12 +301,35 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
     /// of the remote.
     fn keep_refs(&mut self, url: &str, listed: zan_git::RemoteRefs, all: bool) -> Refs {
         self.git.note_saved(url, listed.saved);
+        if listed.head_unknown {
+            self.no_head.insert(url.to_owned());
+        } else {
+            self.no_head.remove(url);
+        }
         let refs = refs_of(listed);
         self.refs.insert(url.to_owned(), refs.clone());
         if all {
             self.all_refs.insert(url.to_owned());
         }
         refs
+    }
+
+    /// The refs of the remote `url`. With `head`, they have `HEAD`. Else
+    /// they can be only the branches and the tags.
+    fn refs_with(&mut self, url: &str, head: bool) -> Result<Refs, SourceError> {
+        if let Some(refs) = self.refs.get(url) {
+            if !head || !self.no_head.contains(url) {
+                return Ok(refs.clone());
+            }
+        } else if let Some((listed, all)) = self.early.and_then(|early| early.answer(url)) {
+            let refs = self.keep_refs(url, listed, all);
+            if !head || !self.no_head.contains(url) {
+                return Ok(refs);
+            }
+        }
+        let (repo, remote) = self.repo(url)?;
+        let (listed, all) = list_refs(&repo, &remote, head).map_err(|e| git_error(&e))?;
+        Ok(self.keep_refs(url, listed, all))
     }
 
     /// Use `refs` as the refs of the remote `url`, so that zan does not
@@ -374,27 +401,31 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
 
 impl Source for RealSource<'_, '_, '_> {
     fn refs(&mut self, url: &str) -> Result<Refs, SourceError> {
-        if let Some(refs) = self.refs.get(url) {
-            return Ok(refs.clone());
-        }
-        if let Some((listed, all)) = self.early.and_then(|early| early.answer(url)) {
-            return Ok(self.keep_refs(url, listed, all));
-        }
-        let (repo, remote) = self.repo(url)?;
-        let (listed, all) = list_refs(&repo, &remote).map_err(|e| git_error(&e))?;
-        Ok(self.keep_refs(url, listed, all))
+        self.refs_with(url, true)
     }
 
     /// A pull request of GitHub is not in the short answer, so zan asks
     /// again for all refs. Offline, the saved refs are all that zan has.
+    ///
+    /// The request for `HEAD` gets all refs of the remote, so zan asks for
+    /// `HEAD` only when `rev` is `HEAD` or the refs do not have `rev`.
+    /// Then the resolver can need the default branch.
     fn refs_for(&mut self, url: &str, rev: &str) -> Result<Refs, SourceError> {
-        let refs = self.refs(url)?;
-        if !zan_resolver::names_other_ref(rev) || self.git.offline || self.all_refs.contains(url) {
-            return Ok(refs);
+        let refs = self.refs_with(url, rev == "HEAD")?;
+        if zan_resolver::names_other_ref(rev) && !self.git.offline && !self.all_refs.contains(url) {
+            let (repo, remote) = self.repo(url)?;
+            let listed = repo.ls_remote_all(&remote).map_err(|e| git_error(&e))?;
+            return Ok(self.keep_refs(url, listed, true));
         }
-        let (repo, remote) = self.repo(url)?;
-        let listed = repo.ls_remote_all(&remote).map_err(|e| git_error(&e))?;
-        Ok(self.keep_refs(url, listed, true))
+        // Offline, the saved refs do not have `rev`, and the resolver says
+        // so. It does not need `HEAD` for that error.
+        if self.no_head.contains(url)
+            && !self.git.offline
+            && zan_resolver::find_ref(&refs, rev).is_none()
+        {
+            return self.refs_with(url, true);
+        }
+        Ok(refs)
     }
 
     fn missing_ref(&mut self, url: &str, rev: &str) -> Option<SourceError> {
@@ -635,15 +666,19 @@ pub(crate) fn remote(
 
 /// The refs of `remote` for [`Source::refs`], and whether they are all its
 /// refs. A remote on the disk gives all of them: it can have refs that no
-/// `git push` makes, and the answer is fast.
+/// `git push` makes, and the answer is fast. With no `head`, the answer
+/// can be only the branches and the tags.
 fn list_refs(
     repo: &Repo<'_>,
     remote: &RemoteUrl,
+    head: bool,
 ) -> Result<(zan_git::RemoteRefs, bool), zan_git::Error> {
     if remote.scheme() == Scheme::File {
         Ok((repo.ls_remote_all(remote)?, true))
-    } else {
+    } else if head {
         Ok((repo.ls_remote(remote)?, false))
+    } else {
+        Ok((repo.ls_remote_no_head(remote)?, false))
     }
 }
 
@@ -666,6 +701,8 @@ pub(crate) struct EarlyRefs {
 struct EarlyAsk {
     url: String,
     remote: RemoteUrl,
+    /// Whether the resolver can need `HEAD` of the remote.
+    head: bool,
     /// The answer of `list_refs`. `None` if the question failed.
     answer: OnceLock<Option<(zan_git::RemoteRefs, bool)>>,
 }
@@ -682,22 +719,25 @@ impl Drop for NoAnswer<'_> {
 
 impl EarlyRefs {
     /// The questions for the remotes `urls` of the workspace `ws`, with
-    /// the Git store of `git`. A URL that is not valid gets no question.
+    /// the Git store of `git`. Each URL comes with whether the resolver
+    /// can need `HEAD` of it. A URL that is not valid gets no question.
     pub(crate) fn new(
         ws: &Path,
         user_urls: &BTreeSet<String>,
-        urls: &[String],
+        urls: &[(String, bool)],
         git: &LazyGit<'_>,
     ) -> Self {
         let mut asks: Vec<EarlyAsk> = Vec::new();
-        for url in urls {
-            if asks.iter().any(|ask| &ask.url == url) {
+        for (url, head) in urls {
+            if let Some(ask) = asks.iter_mut().find(|ask| &ask.url == url) {
+                ask.head |= head;
                 continue;
             }
             if let Ok(remote) = remote_url(ws, url, user_urls) {
                 asks.push(EarlyAsk {
                     url: url.clone(),
                     remote,
+                    head: *head,
                     answer: OnceLock::new(),
                 });
             }
@@ -746,7 +786,7 @@ impl EarlyRefs {
             let no_answer = NoAnswer(ask);
             let listed = repos
                 .open(&ask.remote)
-                .and_then(|repo| list_refs(&repo, &ask.remote));
+                .and_then(|repo| list_refs(&repo, &ask.remote, ask.head));
             let _ = ask.answer.set(listed.ok());
             drop(no_answer);
         }

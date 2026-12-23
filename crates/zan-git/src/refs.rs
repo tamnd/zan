@@ -9,6 +9,13 @@
 //! for all refs ([`Repo::ls_remote_all`]). The last line has the number of
 //! the ref lines, so a file that is cut is not valid.
 //!
+//! A file whose first line is `zan-refs 2` has no `HEAD`, because zan did
+//! not ask for it ([`RemoteRefs::head_unknown`]). zan 0.0.9 and older read
+//! such a file as no file, so they do not take the missing `HEAD` as a
+//! remote with no default branch. An answer with no `HEAD` takes the
+//! place of a file with `HEAD`: zan keeps no `HEAD` whose age it cannot
+//! tell.
+//!
 //! [`Repo::ls_remote_all`]: crate::Repo::ls_remote_all
 //!
 //! ```text
@@ -36,8 +43,11 @@ use crate::git::Git;
 use crate::repo::RemoteRefs;
 use crate::url::{RemoteUrl, Scheme};
 
-/// The first line of each file.
+/// The first line of a file with `HEAD`.
 const FORMAT: &str = "zan-refs 1";
+
+/// The first line of a file with no `HEAD`.
+const FORMAT_NO_HEAD: &str = "zan-refs 2";
 
 /// The saved refs of one URL.
 #[derive(Debug, Clone)]
@@ -139,6 +149,23 @@ pub(crate) fn branches_and_tags(
     Ok(out)
 }
 
+/// The branches and the tags of `from`, as [`branches_and_tags`] gives
+/// them, with no `HEAD`. For `ssh`, the one request gets `HEAD` too, so
+/// this is [`branches_and_tags`].
+pub(crate) fn branches_and_tags_no_head(
+    git: &Git,
+    git_dir: &Path,
+    from: &RemoteUrl,
+) -> Result<RemoteRefs, Error> {
+    if git.asked(from).scheme() == Scheme::Ssh {
+        return branches_and_tags(git, git_dir, from);
+    }
+    let mut out = list(git, git_dir, from, &["--heads", "--tags", "origin"])?;
+    out.head = None;
+    out.head_unknown = true;
+    Ok(out)
+}
+
 fn render(url: &str, time: u64, refs: &RemoteRefs) -> String {
     let mut lines = Vec::new();
     if let Some(head) = &refs.head {
@@ -150,7 +177,12 @@ fn render(url: &str, time: u64, refs: &RemoteRefs) -> String {
             lines.push(format!("{peeled}\t{}^{{}}", r.name));
         }
     }
-    let mut out = format!("{FORMAT}\nurl {url}\ntime {time}\n");
+    let format = if refs.head_unknown {
+        FORMAT_NO_HEAD
+    } else {
+        FORMAT
+    };
+    let mut out = format!("{format}\nurl {url}\ntime {time}\n");
     for line in &lines {
         out.push_str(line);
         out.push('\n');
@@ -160,7 +192,11 @@ fn render(url: &str, time: u64, refs: &RemoteRefs) -> String {
 }
 
 fn parse(text: &str, url: &str) -> Option<RemoteRefs> {
-    let rest = text.strip_prefix(FORMAT)?.strip_prefix("\nurl ")?;
+    let (head_unknown, rest) = match text.strip_prefix(FORMAT) {
+        Some(rest) => (false, rest),
+        None => (true, text.strip_prefix(FORMAT_NO_HEAD)?),
+    };
+    let rest = rest.strip_prefix("\nurl ")?;
     let (saved_url, rest) = rest.split_once('\n')?;
     let (time, rest) = rest.strip_prefix("time ")?.split_once('\n')?;
     let time = time.parse().ok()?;
@@ -174,7 +210,11 @@ fn parse(text: &str, url: &str) -> Option<RemoteRefs> {
         return None;
     }
     let mut refs = RemoteRefs::parse(lines);
+    if head_unknown && (refs.head.is_some() || refs.refs.iter().any(|r| r.name == "HEAD")) {
+        return None;
+    }
     refs.saved = Some(time);
+    refs.head_unknown = head_unknown;
     Some(refs)
 }
 
@@ -227,9 +267,33 @@ mod tests {
             None
         );
         assert_eq!(
+            parse(&good.replace("refs 1", "refs 3"), "https://h/a"),
+            None
+        );
+        // A file with no `HEAD` cannot have a `HEAD` line.
+        assert_eq!(
             parse(&good.replace("refs 1", "refs 2"), "https://h/a"),
             None
         );
+    }
+
+    #[test]
+    fn a_file_tells_that_it_has_no_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = SavedRefs::new(dir.path(), &url("https://h/a")).unwrap();
+        let mut refs = some_refs();
+        refs.head = None;
+        refs.refs.retain(|r| r.name != "HEAD");
+        refs.head_unknown = true;
+        saved.write(&refs);
+        let text = fs::read_to_string(&saved.path).unwrap();
+        assert!(text.starts_with("zan-refs 2\n"), "{text}");
+        let mut got = saved.read().unwrap();
+        assert!(got.saved.take().is_some());
+        assert_eq!(got, refs);
+        // An answer with `HEAD` takes the place of the file.
+        saved.write(&some_refs());
+        assert!(!saved.read().unwrap().head_unknown);
     }
 
     #[test]

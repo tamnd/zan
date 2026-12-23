@@ -18,6 +18,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - `zan update` asks the remotes for refs while the resolver runs, and takes the URL of a Reservoir package from the old manifest. So the refs of Mathlib come while zan asks Reservoir.
+- zan asks a remote for `HEAD` only when it needs the default branch. The request for `HEAD` gets all refs of the remote, also the pull requests. Saved refs with no `HEAD` start with `zan-refs 2`, and offline zan then says that it does not know the default branch (Z0101).
 
 ## 0.0.9 - 2026-12-23
 

@@ -337,9 +337,25 @@ impl Repo<'_> {
     ///
     /// # Errors
     ///
-    /// git fails, or offline mode is on and there is no saved answer.
+    /// git fails, or offline mode is on and there is no saved answer with
+    /// `HEAD`.
     pub fn ls_remote(&self, from: &RemoteUrl) -> Result<RemoteRefs, Error> {
-        self.ask_refs(from, refs::branches_and_tags)
+        self.ask_refs(from, true, refs::branches_and_tags)
+    }
+
+    /// Like [`Repo::ls_remote`], with no `HEAD`: the result has
+    /// [`RemoteRefs::head_unknown`]. git does not filter the request for
+    /// `HEAD` on the server, so that request gets all refs of the remote.
+    /// This request does not, except for `ssh`, where the answer has
+    /// `HEAD` too.
+    ///
+    /// In offline mode, this gives the last answer, also one with `HEAD`.
+    ///
+    /// # Errors
+    ///
+    /// git fails, or offline mode is on and there is no saved answer.
+    pub fn ls_remote_no_head(&self, from: &RemoteUrl) -> Result<RemoteRefs, Error> {
+        self.ask_refs(from, false, refs::branches_and_tags_no_head)
     }
 
     /// Like [`Repo::ls_remote`], with all refs of the remote.
@@ -348,19 +364,22 @@ impl Repo<'_> {
     ///
     /// The errors of [`Repo::ls_remote`].
     pub fn ls_remote_all(&self, from: &RemoteUrl) -> Result<RemoteRefs, Error> {
-        self.ask_refs(from, |git, dir, from| {
+        self.ask_refs(from, true, |git, dir, from| {
             refs::list(git, dir, from, &["origin"])
         })
     }
 
+    /// The answer of `ask`, which zan saves. In offline mode, the saved
+    /// answer. With `head`, a saved answer must have `HEAD`.
     fn ask_refs(
         &self,
         from: &RemoteUrl,
+        head: bool,
         ask: impl FnOnce(&Git, &Path, &RemoteUrl) -> Result<RemoteRefs, Error>,
     ) -> Result<RemoteRefs, Error> {
         let saved = self.store.saved_refs(&self.url);
         if !self.store.git.can_ask(from) {
-            return saved_or_offline(&self.store.git, saved.as_ref(), from);
+            return saved_or_offline(&self.store.git, saved.as_ref(), from, head);
         }
         {
             let _lock = self.lock()?;
@@ -1005,6 +1024,9 @@ pub struct RemoteRefs {
     /// The time of the answer, in seconds since the Unix epoch, if these
     /// are saved refs. `None` if the remote answered now.
     pub saved: Option<u64>,
+    /// zan did not ask for `HEAD`. Then `head` is `None` and tells
+    /// nothing, and the list has no `HEAD`.
+    pub head_unknown: bool,
 }
 
 impl RemoteRefs {
@@ -1052,18 +1074,25 @@ impl RemoteRefs {
     }
 }
 
-/// The saved refs, or the error for offline mode.
+/// The saved refs, or the error for offline mode. With `head`, saved refs
+/// with no `HEAD` are an error too: zan does not guess the default branch.
 pub(crate) fn saved_or_offline(
     git: &Git,
     saved: Option<&SavedRefs>,
     from: &RemoteUrl,
+    head: bool,
 ) -> Result<RemoteRefs, Error> {
-    saved
+    let offline = |missing| Error::Offline {
+        url: git.shown(from),
+        missing,
+    };
+    let refs = saved
         .and_then(SavedRefs::read)
-        .ok_or_else(|| Error::Offline {
-            url: git.shown(from),
-            missing: NotInStore::Refs,
-        })
+        .ok_or_else(|| offline(NotInStore::Refs))?;
+    if head && refs.head_unknown {
+        return Err(offline(NotInStore::Head));
+    }
+    Ok(refs)
 }
 
 /// Reads the file `path` at the commit `rev` in the repository `git_dir`,

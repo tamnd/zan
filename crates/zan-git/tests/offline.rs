@@ -259,6 +259,47 @@ fn a_commit_with_no_files_gives_an_error_and_no_connection() {
     assert!(!w.network());
 }
 
+/// Saved refs with no `HEAD` do not tell the default branch. Offline, zan
+/// says so and does not guess it.
+#[test]
+fn saved_refs_with_no_head_give_no_default_branch() {
+    let w = World::new();
+    let file = w.fx.remote();
+    for url in w.urls() {
+        let online = w.repos(false);
+        let repo = online.open(&url).unwrap();
+        let refs = repo.ls_remote_no_head(&file).unwrap();
+        assert!(refs.head_unknown);
+        assert_eq!(refs.head, None);
+        assert!(refs.refs.iter().all(|r| r.name != "HEAD"));
+
+        let repos = w.repos(true);
+        let repo = repos.open(&url).unwrap();
+        let err = repo.ls_remote(&url).unwrap_err();
+        assert_eq!(*missing(&err), NotInStore::Head);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "zan does not know the default branch of {url}: it saved only the branches \
+                 and tags, and offline mode is on"
+            )
+        );
+        let err = repos.peek(&url).unwrap().ls_remote().unwrap_err();
+        assert_eq!(*missing(&err), NotInStore::Head);
+        let mut saved = repo.ls_remote_no_head(&url).unwrap();
+        assert!(saved.saved.take().is_some());
+        assert_eq!(saved, refs);
+
+        // An answer with `HEAD` takes the place of the saved refs.
+        let with_head = online.open(&url).unwrap().ls_remote(&file).unwrap();
+        assert!(!with_head.head_unknown);
+        let mut saved = repo.ls_remote(&url).unwrap();
+        assert!(saved.saved.take().is_some());
+        assert_eq!(saved, with_head);
+    }
+    assert!(!w.network());
+}
+
 /// A remote on the disk needs no network. A rule of the user that turns its
 /// URL into an https URL does not work.
 #[test]

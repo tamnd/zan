@@ -1041,7 +1041,14 @@ impl<'a> Session<'a> {
         let mut urls = refs_wanted(input);
         urls.extend(reservoir_refs_wanted(input, old.as_ref()));
         let known = epoch.fetches_revisions();
-        urls.retain(|url| !(known && self.known_refs.contains_key(url)));
+        urls.retain(|(url, _)| !(known && self.known_refs.contains_key(url)));
+        // Lake before v4.35 makes a clone, and the resolver reads `HEAD`
+        // of the clone.
+        if !epoch.fetches_revisions() {
+            for (_, head) in &mut urls {
+                *head = true;
+            }
+        }
         EarlyRefs::new(&self.found.dir, user_urls, &urls, &self.git)
     }
 
@@ -1672,8 +1679,9 @@ fn read_root(
 
 /// The Git URLs of the `require`s of the root whose refs the resolver
 /// asks for: each one that it updates, with a revision that is not a
-/// commit. `LAKE_PKG_URL_MAP` changes the URL, as in the resolver.
-fn refs_wanted(input: &Input) -> Vec<String> {
+/// commit. `LAKE_PKG_URL_MAP` changes the URL, as in the resolver. Each
+/// URL comes with whether the resolver can need `HEAD` of the remote.
+fn refs_wanted(input: &Input) -> Vec<(String, bool)> {
     input
         .root
         .requires
@@ -1684,7 +1692,8 @@ fn refs_wanted(input: &Input) -> Vec<String> {
                 let commit = rev.as_deref().is_some_and(|rev| {
                     rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
                 });
-                (!commit).then(|| input.url_map.get(&r.name).unwrap_or(url).clone())
+                let url = input.url_map.get(&r.name).unwrap_or(url);
+                (!commit).then(|| (url.clone(), needs_head(rev.as_deref())))
             }
             _ => None,
         })
@@ -1712,7 +1721,10 @@ fn give_known_refs(
 /// `old` has for it. The resolver asks Reservoir and the remote one after
 /// the other, and with this guess zan asks the remote while the resolver
 /// waits for Reservoir. A guess that is wrong costs one question.
-fn reservoir_refs_wanted(input: &Input, old: Option<&zan_manifest::Manifest>) -> Vec<String> {
+fn reservoir_refs_wanted(
+    input: &Input,
+    old: Option<&zan_manifest::Manifest>,
+) -> Vec<(String, bool)> {
     let Some(old) = old else {
         return Vec::new();
     };
@@ -1741,9 +1753,17 @@ fn reservoir_refs_wanted(input: &Input, old: Option<&zan_manifest::Manifest>) ->
             let zan_manifest::Source::Git { url, .. } = &entry.source else {
                 return None;
             };
-            Some(input.url_map.get(&r.name).unwrap_or(url).clone())
+            let url = input.url_map.get(&r.name).unwrap_or(url);
+            Some((url.clone(), needs_head(rev)))
         })
         .collect()
+}
+
+/// Whether the resolver can need `HEAD` of a remote for the revision
+/// `rev` of a `require`. With no revision, it can need the default
+/// branch. A tag or a branch is in the answer with no `HEAD`.
+fn needs_head(rev: Option<&str>) -> bool {
+    rev.is_none_or(|rev| rev == "HEAD")
 }
 
 /// Where the lakefile of the root is.
@@ -2113,14 +2133,19 @@ mod tests {
             url_map: BTreeMap::new(),
             clones: BTreeMap::new(),
         };
-        let none: Vec<String> = Vec::new();
+        let none: Vec<(String, bool)> = Vec::new();
         let tag = || InputVer::Git("v4.37.0".to_owned());
         let wanted = |input: &Input| reservoir_refs_wanted(input, Some(&old));
+        // A tag is in the answer with no `HEAD`.
         input.root.requires = vec![require("leanprover-community", tag())];
-        assert_eq!(wanted(&input), [url]);
+        assert_eq!(wanted(&input), [(url.to_owned(), false)]);
         assert_eq!(reservoir_refs_wanted(&input, None), none);
+        // With no revision, the resolver can need the default branch.
         input.root.requires = vec![require("leanprover-community", InputVer::None)];
-        assert_eq!(wanted(&input), [url]);
+        assert_eq!(wanted(&input), [(url.to_owned(), true)]);
+        let head = InputVer::Git("HEAD".to_owned());
+        input.root.requires = vec![require("leanprover-community", head)];
+        assert_eq!(wanted(&input), [(url.to_owned(), true)]);
         // Another scope is another package.
         input.root.requires = vec![require("other", tag())];
         assert_eq!(wanted(&input), none);
@@ -2132,7 +2157,7 @@ mod tests {
         input
             .url_map
             .insert(Name::parse("mathlib"), mapped.to_owned());
-        assert_eq!(wanted(&input), [mapped]);
+        assert_eq!(wanted(&input), [(mapped.to_owned(), false)]);
         input.to_update = vec![Name::parse("batteries")];
         assert_eq!(wanted(&input), none);
     }

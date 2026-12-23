@@ -141,6 +141,9 @@ pub enum Error {
 pub enum NotInStore {
     /// The branches and tags.
     Refs,
+    /// The branch that `HEAD` of the remote points to. The saved refs have
+    /// only the branches and the tags.
+    Head,
     /// This commit.
     Commit(String),
     /// The files of this commit, or a part of them.
@@ -399,6 +402,10 @@ impl fmt::Display for Error {
             Error::Offline { url, missing } => {
                 match missing {
                     NotInStore::Refs => write!(f, "zan has no saved refs of {url}"),
+                    NotInStore::Head => write!(
+                        f,
+                        "zan does not know the default branch of {url}: it saved only the branches and tags"
+                    ),
                     NotInStore::Commit(rev) => {
                         write!(f, "the commit {rev} of {url} is not in the store")
                     }

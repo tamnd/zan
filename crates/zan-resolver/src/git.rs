@@ -94,8 +94,22 @@ pub fn names_other_ref(rev: &str) -> bool {
     !known && (rest.is_some() || name.contains('/'))
 }
 
-/// The ref of a remote that a short name means.
-pub(crate) fn find_ref<'a>(refs: &'a Refs, rev: &str) -> Option<&'a Ref> {
+/// The ref of a remote that a short name means, as `git fetch` finds it:
+/// the name itself, then under `refs/`, `refs/tags/`, `refs/heads/` and
+/// `refs/remotes/`. Only the name `HEAD` needs [`Refs::head`].
+///
+/// ```
+/// use zan_resolver::{Ref, Refs, find_ref};
+/// let tag = Ref {
+///     name: "refs/tags/v1".to_owned(),
+///     oid: "1".repeat(40),
+///     peeled: None,
+/// };
+/// let refs = Refs { head: None, refs: vec![tag] };
+/// assert_eq!(find_ref(&refs, "v1").map(|r| r.name.as_str()), Some("refs/tags/v1"));
+/// assert_eq!(find_ref(&refs, "HEAD"), None);
+/// ```
+pub fn find_ref<'a>(refs: &'a Refs, rev: &str) -> Option<&'a Ref> {
     RULES
         .iter()
         .find_map(|rule| refs.get(&rule.replace("%s", rev)))
@@ -119,9 +133,13 @@ pub(crate) fn clone_revision(
         cause,
     };
     let old = clones.get(c.dir).filter(|old| old.url == c.url).cloned();
-    let refs = source
+    // A clone has `HEAD` of the remote, also when the search of the
+    // revision does not need it.
+    let head = source.refs(c.url).map_err(failed)?.head;
+    let mut refs = source
         .refs_for(c.url, c.rev.unwrap_or(UPSTREAM_BRANCH))
         .map_err(failed)?;
+    refs.head = head;
     let commit = match (&old, c.rev) {
         (None, None) => refs
             .get("HEAD")

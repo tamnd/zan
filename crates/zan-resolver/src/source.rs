@@ -164,7 +164,8 @@ pub trait Source {
     /// The refs of the Git remote at `url`, for a search of `rev` in them.
     /// If [`names_other_ref`] is true for `rev`, a source whose
     /// [`Source::refs`] gives only the branches and the tags must give all
-    /// refs here. The default answer is [`Source::refs`].
+    /// refs here. If `rev` is not `HEAD` and the refs have it, the answer
+    /// can have no [`Refs::head`]. The default answer is [`Source::refs`].
     ///
     /// [`names_other_ref`]: crate::names_other_ref
     fn refs_for(&mut self, url: &str, rev: &str) -> Result<Refs, SourceError> {

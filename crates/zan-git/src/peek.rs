@@ -91,12 +91,12 @@ impl Peek<'_> {
     /// # Errors
     ///
     /// git fails, for example with no network, or offline mode is on and
-    /// there is no saved answer.
+    /// there is no saved answer with `HEAD`.
     ///
     /// [`Repo::ls_remote`]: crate::Repo::ls_remote
     pub fn ls_remote(&self) -> Result<RemoteRefs, Error> {
         if !self.git.can_ask(&self.from) {
-            return saved_or_offline(self.git, self.saved.as_ref(), &self.from);
+            return saved_or_offline(self.git, self.saved.as_ref(), &self.from, true);
         }
         let out = refs::branches_and_tags(self.git, &self.dir, &self.from)?;
         if let Some(saved) = &self.saved {
