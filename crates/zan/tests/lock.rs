@@ -1323,6 +1323,9 @@ fn zan_lock_stops_when_the_new_pins_need_another_toolchain() {
         text.contains("Run `zan update a` to change the pins and lean-toolchain together"),
         "{text}"
     );
+    // `zan lock` writes no lean-toolchain, so it does not say that it
+    // updates it.
+    assert!(!text.contains("toolchain to '"), "{text}");
     assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
     assert_eq!(
         fs::read_to_string(ws.join("lean-toolchain")).unwrap(),

@@ -1306,7 +1306,7 @@ impl<'a> Session<'a> {
             _ => true,
         };
         for event in &events {
-            show_event(event, wanted.job.style, out);
+            show_event(event, wanted.job, out);
         }
         Ok(Round {
             outcome: result?,
@@ -1980,9 +1980,26 @@ fn delegate(
 }
 
 /// Show a message of the resolver as Lake prints it, if [`shows`] says so.
-fn show_event(event: &zan_resolver::Event, style: Style, out: &Output) {
-    if shows(event, style, out.mode() == zan_output::Mode::Json) {
-        show_message(event.level(), &event.to_string(), out);
+fn show_event(event: &zan_resolver::Event, job: &Job, out: &Output) {
+    if !shows(event, job.style, out.mode() == zan_output::Mode::Json) {
+        return;
+    }
+    if let Some(text) = event_text(event, job) {
+        show_message(event.level(), &text, out);
+    }
+}
+
+/// The text of `event` for `job`: Lake's text, except for a new
+/// toolchain when `job` does not write `lean-toolchain`. `zan lock` then
+/// stops with an error, so it says nothing here, and a dry run says that
+/// it would update the toolchain.
+fn event_text(event: &zan_resolver::Event, job: &Job) -> Option<String> {
+    match event {
+        zan_resolver::Event::ToolchainUpdate { .. } if job.style == Style::Lock => None,
+        zan_resolver::Event::ToolchainUpdate { toolchain } if job.dry_run => {
+            Some(format!("would update toolchain to '{toolchain}'"))
+        }
+        _ => Some(event.to_string()),
     }
 }
 
@@ -2086,6 +2103,39 @@ mod tests {
         }
         let none = zan_resolver::Event::ToolchainNoInfo;
         assert!(shows(&none, Style::Edit, false));
+    }
+
+    #[test]
+    fn only_a_job_that_writes_lean_toolchain_says_that_it_updates_it() {
+        let toolchain = ToolchainVer::from_file("leanprover/lean4:v4.38.0-rc2");
+        let event = zan_resolver::Event::ToolchainUpdate { toolchain };
+        let job = |style, dry_run| Job {
+            to_update: Vec::new(),
+            update_toolchain: true,
+            dry_run,
+            hooks: HookMode::Run,
+            style,
+            resolver: ResolverArg::Lake,
+        };
+        let lake = "updating toolchain to 'leanprover/lean4:v4.38.0-rc2'";
+        let would = "would update toolchain to 'leanprover/lean4:v4.38.0-rc2'";
+        for style in [Style::Plain, Style::Lake, Style::Edit] {
+            assert_eq!(
+                event_text(&event, &job(style, false)).as_deref(),
+                Some(lake)
+            );
+            assert_eq!(
+                event_text(&event, &job(style, true)).as_deref(),
+                Some(would)
+            );
+        }
+        assert_eq!(event_text(&event, &job(Style::Lock, false)), None);
+        assert_eq!(event_text(&event, &job(Style::Lock, true)), None);
+        let same = zan_resolver::Event::ToolchainUpToDate;
+        assert_eq!(
+            event_text(&same, &job(Style::Lock, true)).as_deref(),
+            Some("toolchain not updated; already up-to-date")
+        );
     }
 
     #[test]
