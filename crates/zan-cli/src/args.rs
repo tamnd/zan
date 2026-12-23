@@ -589,7 +589,9 @@ pub struct BuildArgs {
     pub targets: Vec<String>,
     /// Let Lake compile these dependencies that should come from the cache.
     /// With no value, all of them. `ZAN_ALLOW_BUILD=all|PKG,...` does the
-    /// same.
+    /// same. For each build, add `allow-build = ["PKG"]` to the zan.toml
+    /// next to the lakefile. `ZAN_BUILD_GATE=0` turns this check off, but
+    /// Lake can then compile Mathlib for hours.
     #[arg(long, value_name = "PKG", num_args = 0.., value_delimiter = ',', require_equals = true)]
     pub allow_build: Option<Vec<String>>,
     /// Continue after a module fails.

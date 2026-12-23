@@ -330,6 +330,7 @@ pub(crate) fn run(args: &DoctorArgs, global: &GlobalArgs, out: &Output) -> ExitC
     store::store(&mut doctor);
     store::link_mode(&mut doctor);
     store::project(&mut doctor);
+    build_gate(&mut doctor);
     system::system(&mut doctor);
     system::lock_timeout(&mut doctor);
     system::network(&mut doctor);
@@ -375,6 +376,21 @@ pub(crate) fn run(args: &DoctorArgs, global: &GlobalArgs, out: &Output) -> ExitC
         let _ = io::stdout().lock().write_all(text.as_bytes());
     }
     exit.into()
+}
+
+/// A warning when `ZAN_BUILD_GATE=0` turns the build gate off. Then
+/// `zan build` and `lake build` can compile Mathlib for hours.
+fn build_gate(d: &mut Doctor<'_>) {
+    if crate::gate::is_off() {
+        d.push(
+            Check::warn(
+                "project",
+                "build gate",
+                "the build gate is off: the environment has ZAN_BUILD_GATE=0, so Lake can compile modules that should come from the cache",
+            )
+            .fix("Unset ZAN_BUILD_GATE to turn the build gate on again"),
+        );
+    }
 }
 
 /// The areas in the order of the output.

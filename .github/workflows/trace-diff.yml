@@ -684,6 +684,7 @@ jobs:
           grep -qF 'ZAN_ALLOW_BUILD=mathlib lake build Planproj.Basic' "$out/edit-lake.err" \
             || fail "edit: no allow hint for lake build"
           lacks edit "zan cache get"
+          has edit "to allow this in each build, or set \`ZAN_BUILD_GATE=0\` to turn the build gate off"
           # A flag that the gate does not check: Lake runs as with no gate.
           without=0
           lake build --no-build Planproj.Basic > /dev/null 2>&1 || without=$?
@@ -719,6 +720,40 @@ jobs:
           both no-record 1 -- Planproj.Basic
           has no-record "did not run for mathlib"
           has no-record "to get the build files of mathlib"
+
+          # A name in `allow-build` of zan.toml that is no package: a warning
+          # names the nearest package, and the gate stops.
+          printf 'allow-build = ["mathlb"]\n' > zan.toml
+          both typo 1 -- Planproj.Basic
+          has typo "names \`mathlb\`, which is not a package of this workspace. Did you mean \`mathlib\`?"
+
+          # A key that is not an array: zan build stops with Z0309. The proxy
+          # warns, and checks as if the file had no key.
+          printf 'allow-build = "mathlib"\n' > zan.toml
+          got=0
+          zan build Planproj.Basic > /dev/null 2> "$out/bad-zan.err" || got=$?
+          { [ "$got" != 0 ] && grep -qF Z0309 "$out/bad-zan.err"; } \
+            || fail "bad: zan build exited with $got and no Z0309: $(cat "$out/bad-zan.err")"
+          got=0
+          ZAN_BUILD_GATE=1 lake build Planproj.Basic > /dev/null 2> "$out/bad-lake.err" || got=$?
+          { [ "$got" = 1 ] && grep -qF Z0201 "$out/bad-lake.err" \
+            && grep -qF "so the build gate does not use it in this run" "$out/bad-lake.err"; } \
+            || fail "bad: lake build exited with $got, or without the warning: $(cat "$out/bad-lake.err")"
+
+          # `allow-build` in zan.toml: Lake compiles the one module, and Z0211
+          # names the file.
+          printf 'allow-build = ["mathlib"]\n' > zan.toml
+          ZAN_BUILD_GATE=1 lake build Planproj.Basic > /dev/null 2> "$out/file.err" \
+            || fail "file: lake build failed: $(tail -20 "$out/file.err")"
+          grep -qF "zan.toml allows it" "$out/file.err" || fail "file: Z0211 does not name zan.toml: $(cat "$out/file.err")"
+          rm zan.toml
+          rm -f "$lib/Mathlib/Order/Basic."* "$ir/Mathlib/Order/Basic."*
+
+          # ZAN_BUILD_GATE=0 turns the gate of zan build off, with no output.
+          ZAN_BUILD_GATE=0 zan build Planproj.Basic > /dev/null 2> "$out/off.err" \
+            || fail "off: zan build failed: $(tail -20 "$out/off.err")"
+          ! grep -qE 'Z0201|Z0211' "$out/off.err" || fail "off: the gate is not off: $(cat "$out/off.err")"
+          rm -f "$lib/Mathlib/Order/Basic."* "$ir/Mathlib/Order/Basic."*
 
           # Let Lake compile the one module: the gate warns with Z0211 and
           # does not stop. The unit tests check the other forms of allow.

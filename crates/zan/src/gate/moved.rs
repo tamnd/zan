@@ -293,7 +293,10 @@ pub(crate) fn decide(
             Ok(f) => found.push((*m, f)),
             // Lake would check out the commit and can compile any module
             // of the package, so zan stops.
-            Err(why) => return Moved::Stop(cannot_compare((m, &inside), &why, command, &git)),
+            Err(why) => {
+                let diagnostic = cannot_compare((m, &inside), &why, command, &git, &project.root);
+                return Moved::Stop(diagnostic);
+            }
         }
     }
 
@@ -872,7 +875,7 @@ fn refuse(
         diagnostic,
         (&movers, &names),
         command,
-        git,
+        (git, &project.root),
         "to compile them",
     )
 }
@@ -885,6 +888,7 @@ fn cannot_compare(
     why: &str,
     command: &Command<'_>,
     git: &Git2,
+    root: &Path,
 ) -> Diagnostic {
     let diagnostic = Diagnostic::new(
         Code::RefuseBuild,
@@ -899,29 +903,31 @@ fn cannot_compare(
         diagnostic,
         (all, &[m]),
         command,
-        git,
+        (git, root),
         "to let Lake check out the commit and compile what it must",
     )
 }
 
 /// The causes of a stop for the clones `movers`, and the hints: how to
-/// check out the commits of the manifest, and how to let Lake compile the
-/// packages `allowed` (`allow` says what that does).
+/// check out the commits of the manifest, how to let Lake compile the
+/// packages `allowed` (`allow` says what that does) in this run and in
+/// each build of the project in `root`, and how to turn the gate off.
 fn ways_out(
     diagnostic: Diagnostic,
     (movers, allowed): (&[&Mover], &[&Mover]),
     command: &Command<'_>,
-    git: &Git2,
+    (git, root): (&Git2, &Path),
     allow: &str,
 ) -> Diagnostic {
     let names: Vec<String> = allowed
         .iter()
         .map(|m| m.name.to_string_unescaped())
         .collect();
-    move_hint(diagnostic, movers, git).hint(format!(
+    let diagnostic = move_hint(diagnostic, movers, git).hint(format!(
         "Run `{}` {allow}",
         command.allowed(&names.join(","))
-    ))
+    ));
+    super::lasting_hint(diagnostic, root, &names)
 }
 
 /// The causes for the clones of `movers`, and the hint that moves them to

@@ -19,7 +19,12 @@
 //!
 //! `zan build --allow-build[=PKG,...]` and `ZAN_ALLOW_BUILD=all|PKG,...`
 //! let Lake compile the modules of these packages, with one Z0211 warning
-//! for each package.
+//! for each package. When neither is set, `allow-build = ["PKG", ...]` in
+//! the `zan.toml` of the project does the same, else the one in
+//! `$ZAN_CONFIG_DIR`. `ZAN_BUILD_GATE=0` turns the gate off for `zan build`
+//! and for the proxy, whatever the other settings say. Lake then compiles
+//! what it must, which for all of Mathlib takes hours. Each stop names
+//! these ways out, so that no one must read the docs to go on.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -43,8 +48,17 @@ mod moved;
 
 pub(crate) use moved::{Git2, Moved, Mover, OVERRIDES, by_hand, decide as moved, movers};
 
-/// The variable that turns on the gate of the `lake` proxy.
+/// The variable that turns on the gate of the `lake` proxy with `1`, and
+/// turns off the gate of `zan build` and of the proxy with `0`.
 const GATE_VAR: &str = "ZAN_BUILD_GATE";
+
+/// The key of `zan.toml` with the packages that Lake can compile.
+const ALLOW_KEY: &str = "allow-build";
+
+/// Whether `ZAN_BUILD_GATE=0` turns the build gate off.
+pub(crate) fn is_off() -> bool {
+    std::env::var(GATE_VAR).is_ok_and(|v| v.trim() == "0")
+}
 
 /// The variable that lets Lake compile cached packages.
 const ALLOW_VAR: &str = "ZAN_ALLOW_BUILD";
@@ -73,14 +87,36 @@ const KNOWN_FLAGS: &[&str] = &[
 /// `-K` and `-f`.
 const SKIP_WITH_VALUE: &[&str] = &["-K", "-f", "--file", "--fail-level"];
 
+/// What lets Lake compile a package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum By {
+    /// `--allow-build`.
+    Flag,
+    /// `ZAN_ALLOW_BUILD`.
+    Var,
+    /// `allow-build` in this `zan.toml`.
+    File(PathBuf),
+}
+
+impl std::fmt::Display for By {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            By::Flag => f.write_str("`--allow-build`"),
+            By::Var => write!(f, "`{ALLOW_VAR}`"),
+            By::File(path) => write!(f, "`{ALLOW_KEY}` in {}", path.display()),
+        }
+    }
+}
+
 /// The packages that Lake can compile, and what lets it.
 #[derive(Debug, Default)]
 pub(crate) struct Allow {
-    /// All packages, and the option or the variable that lets Lake compile
-    /// them.
-    all: Option<&'static str>,
-    /// Some packages, and the option or the variable for each.
-    packages: Vec<(String, &'static str)>,
+    /// All packages, and what lets Lake compile them.
+    all: Option<By>,
+    /// Some packages, and what lets Lake compile each.
+    packages: Vec<(String, By)>,
+    /// What gave `*`, which is not a package.
+    star: Option<By>,
 }
 
 impl Allow {
@@ -91,44 +127,131 @@ impl Allow {
         let mut allow = Allow::default();
         if let Some(names) = flag {
             if names.is_empty() {
-                allow.all = Some("--allow-build");
+                allow.all = Some(By::Flag);
             }
-            allow.add(names.iter().map(String::as_str), "--allow-build");
+            allow.add(names.iter().map(String::as_str), &By::Flag);
         }
         if let Some(var) = var {
             if var.trim() == "1" {
-                allow.all.get_or_insert(ALLOW_VAR);
+                allow.all.get_or_insert(By::Var);
             } else {
-                allow.add(var.split(','), ALLOW_VAR);
+                allow.add(var.split(','), &By::Var);
             }
         }
         allow
     }
 
-    /// The packages of `--allow-build` and of the environment.
-    pub(crate) fn from_env(flag: Option<&[String]>) -> Self {
-        Self::new(flag, std::env::var(ALLOW_VAR).ok().as_deref())
+    /// The packages that Lake can compile in the workspace in `root`:
+    /// those of `--allow-build` and `ZAN_ALLOW_BUILD`, or if neither is
+    /// set, `allow-build` in the `zan.toml` of the project, else in the
+    /// `zan.toml` of the user. A file that zan cannot read, a value that
+    /// is not an array of strings, and `*` are errors.
+    pub(crate) fn load(flag: Option<&[String]>, root: &Path) -> Result<Self, Diagnostic> {
+        let var = std::env::var(ALLOW_VAR).ok();
+        let mut files = vec![root.join(zan_toolchain::ZAN_TOML)];
+        if let Ok(dirs) = zan_toolchain::Dirs::from_lookup(None, |name| std::env::var_os(name)) {
+            files.push(dirs.config.join(zan_toolchain::ZAN_TOML));
+        }
+        Self::load_from(flag, var.as_deref(), &files)
     }
 
-    fn add<'a>(&mut self, names: impl Iterator<Item = &'a str>, by: &'static str) {
+    /// [`Allow::load`] with the value of `ZAN_ALLOW_BUILD` and the
+    /// `zan.toml` files, the first one first.
+    fn load_from(
+        flag: Option<&[String]>,
+        var: Option<&str>,
+        files: &[PathBuf],
+    ) -> Result<Self, Diagnostic> {
+        let allow = if flag.is_some() || var.is_some() {
+            Self::new(flag, var)
+        } else {
+            let mut allow = Allow::default();
+            for file in files {
+                let names =
+                    zan_toolchain::string_array(file, ALLOW_KEY).map_err(|e| e.to_diagnostic())?;
+                if let Some(names) = names {
+                    allow.add(names.iter().map(String::as_str), &By::File(file.clone()));
+                    break;
+                }
+            }
+            allow
+        };
+        match &allow.star {
+            Some(by) => Err(Diagnostic::new(
+                Code::SettingInvalid,
+                format!("{by} names `*`, which is not a package"),
+            )
+            .hint("Write `all` to let Lake compile all packages")),
+            None => Ok(allow),
+        }
+    }
+
+    fn add<'a>(&mut self, names: impl Iterator<Item = &'a str>, by: &By) {
         for name in names.map(str::trim).filter(|n| !n.is_empty()) {
             if name == "all" {
-                self.all.get_or_insert(by);
+                self.all.get_or_insert_with(|| by.clone());
+            } else if name == "*" {
+                self.star.get_or_insert_with(|| by.clone());
             } else if !self.packages.iter().any(|(n, _)| n == name) {
-                self.packages.push((name.to_owned(), by));
+                self.packages.push((name.to_owned(), by.clone()));
             }
         }
     }
 
-    /// The option or the variable that lets Lake compile the package
-    /// `name`, if one does.
-    fn by(&self, name: &str) -> Option<&'static str> {
+    /// What lets Lake compile the package `name`, if something does.
+    fn by(&self, name: &str) -> Option<&By> {
         self.packages
             .iter()
             .find(|(n, _)| n == name)
-            .map(|(_, by)| *by)
-            .or(self.all)
+            .map(|(_, by)| by)
+            .or(self.all.as_ref())
     }
+
+    /// A warning for each name in `allow-build` of the project's
+    /// `zan.toml` in `root` that is not a package of `ws`, so that a typo
+    /// does not look as if it works. The file of the user is for many
+    /// projects, so its names give no warning.
+    pub(crate) fn unknown(&self, ws: &zan_workspace::Workspace, root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = ws
+            .packages
+            .iter()
+            .map(|p| p.entry.name.to_string_unescaped())
+            .collect();
+        names.extend(ws.manifest.as_ref().map(|m| m.name.to_string_unescaped()));
+        let known: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.unknown_in(&root.join(zan_toolchain::ZAN_TOML), &known)
+    }
+
+    /// The warnings of [`Allow::unknown`] for the project file `project`
+    /// and the packages `known`.
+    fn unknown_in(&self, project: &Path, known: &[&str]) -> Vec<String> {
+        self.packages
+            .iter()
+            .filter(|(name, by)| {
+                matches!(by, By::File(file) if file == project) && !known.contains(&name.as_str())
+            })
+            .map(|(name, by)| {
+                let near = zan_lakefile::nearest(name, known).map_or_else(
+                    || ". Remove it".to_owned(),
+                    |n| format!(". Did you mean `{n}`?"),
+                );
+                format!("{by} names `{name}`, which is not a package of this workspace{near}")
+            })
+            .collect()
+    }
+}
+
+/// The hint that lets Lake compile `packages` in each build of the
+/// project in `root`, or that turns the gate off. It comes after the hint
+/// for one run. It is one hint, because a stop can have a fix and the
+/// hint for one run before it, and zan shows at most three hints.
+fn lasting_hint(diagnostic: Diagnostic, root: &Path, packages: &[String]) -> Diagnostic {
+    let list: Vec<String> = packages.iter().map(|p| format!("\"{p}\"")).collect();
+    diagnostic.hint(format!(
+        "Add `{ALLOW_KEY} = [{}]` to {} to allow this in each build, or set `{GATE_VAR}=0` to turn the build gate off",
+        list.join(", "),
+        root.join(zan_toolchain::ZAN_TOML).display()
+    ))
 }
 
 /// The command that the gate checks. The hints give it again.
@@ -299,16 +422,16 @@ pub(crate) fn check(
     if refused.is_empty() {
         let allowed = allowed
             .iter()
-            .map(|g| {
-                let by = allow.by(&g.package.to_string_unescaped()).unwrap_or(ALLOW_VAR);
-                Diagnostic::new(
+            .filter_map(|g| {
+                let by = allow.by(&g.package.to_string_unescaped())?;
+                Some(Diagnostic::new(
                     Code::BuildAllowed,
                     format!(
-                        "Lake compiles {} of `{}` that should come from the cache, because `{by}` allows it",
+                        "Lake compiles {} of `{}` that should come from the cache, because {by} allows it",
                         modules(g.builds.len()),
                         g.package
                     ),
-                )
+                ))
             })
             .collect();
         let unsure = (unsure > 0).then(|| {
@@ -319,7 +442,12 @@ pub(crate) fn check(
         });
         return Verdict::Go { allowed, unsure };
     }
-    Verdict::Stop(refuse((project, reports), &refused, command, moving))
+    let packages: Vec<String> = refused
+        .iter()
+        .map(|g| g.package.to_string_unescaped())
+        .collect();
+    let diagnostic = refuse((project, reports), &refused, command, moving);
+    Verdict::Stop(lasting_hint(diagnostic, &project.root, &packages))
 }
 
 /// The package of `entry`, if the module is a cached module.
@@ -918,6 +1046,28 @@ fn planned(
     }
 }
 
+/// The packages that Lake can compile in the build of `project` through
+/// the proxy. The proxy must not fail for a fault that Lake does not have,
+/// so a `zan.toml` that zan cannot read gives a warning, and the gate
+/// checks as if it had no `allow-build`.
+fn proxy_allow(project: &Project, out: &Output) -> Allow {
+    let allow = Allow::load(None, &project.root).unwrap_or_else(|d| {
+        let mut warning = format!(
+            "{}, so the build gate does not use it in this run",
+            d.message()
+        );
+        if let Some(fix) = d.hints().first() {
+            warning = format!("{warning}. {fix}");
+        }
+        out.warn(&warning);
+        Allow::default()
+    });
+    for warning in allow.unknown(&project.ws, &project.root) {
+        out.warn(&warning);
+    }
+    allow
+}
+
 /// The gate for `lake build TARGETS` in `root`. `words` are the
 /// arguments of `lake`.
 fn lake_build(
@@ -958,7 +1108,7 @@ fn lake_build(
     if let Some(part) = plan.not_planned.first() {
         return Proxy::Skip(format!("zan does not plan {part}"));
     }
-    let allow = Allow::from_env(None);
+    let allow = proxy_allow(&project, out);
     let command = Command::Lake(words);
     let mut notes = Vec::new();
     if !movers.is_empty() {
@@ -1059,20 +1209,118 @@ mod tests {
         let none = Allow::new(None, None);
         assert_eq!(none.by("mathlib"), None);
         let all = Allow::new(Some(&[]), None);
-        assert_eq!(all.by("mathlib"), Some("--allow-build"));
+        assert_eq!(all.by("mathlib"), Some(&By::Flag));
         let some = Allow::new(Some(&["batteries".to_owned()]), Some("mathlib, aesop"));
-        assert_eq!(some.by("batteries"), Some("--allow-build"));
-        assert_eq!(some.by("aesop"), Some(ALLOW_VAR));
+        assert_eq!(some.by("batteries"), Some(&By::Flag));
+        assert_eq!(some.by("aesop"), Some(&By::Var));
         assert_eq!(some.by("qq"), None);
         for value in ["1", "all", " all "] {
             assert_eq!(
                 Allow::new(None, Some(value)).by("qq"),
-                Some(ALLOW_VAR),
+                Some(&By::Var),
                 "{value}"
             );
         }
+        let star = Allow::new(None, Some("mathlib,*"));
+        assert_eq!(star.star, Some(By::Var));
+        assert_eq!(star.by("qq"), None);
         assert_eq!(Allow::new(None, Some("")).by("qq"), None);
         assert_eq!(Allow::new(None, Some("0")).by("qq"), None);
+    }
+
+    #[test]
+    fn allow_build_in_zan_toml() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("p/zan.toml");
+        let user = tmp.path().join("u/zan.toml");
+        let files = [project.clone(), user.clone()];
+        fs::create_dir_all(tmp.path().join("p")).unwrap();
+        fs::create_dir_all(tmp.path().join("u")).unwrap();
+        fs::write(&user, "allow-build = [\"aesop\"]\n").unwrap();
+        // With no project file, the file of the user counts.
+        let allow = Allow::load_from(None, None, &files).unwrap();
+        assert_eq!(allow.by("aesop"), Some(&By::File(user.clone())));
+        // The project file replaces it.
+        fs::write(
+            &project,
+            "allow-build = [\"mathlib\", \"mathlb\", \"xyzzyxyzzy\"]\n",
+        )
+        .unwrap();
+        let allow = Allow::load_from(None, None, &files).unwrap();
+        assert_eq!(allow.by("mathlib"), Some(&By::File(project.clone())));
+        assert_eq!(allow.by("aesop"), None);
+        assert_eq!(
+            allow.by("mathlib").unwrap().to_string(),
+            format!("`allow-build` in {}", project.display())
+        );
+        // A name that is no package gives a warning, with the nearest one.
+        assert_eq!(
+            allow.unknown_in(&project, &["mathlib", "aesop"]),
+            [
+                format!(
+                    "`allow-build` in {} names `mathlb`, which is not a package of this workspace. Did you mean `mathlib`?",
+                    project.display()
+                ),
+                format!(
+                    "`allow-build` in {} names `xyzzyxyzzy`, which is not a package of this workspace. Remove it",
+                    project.display()
+                ),
+            ]
+        );
+        // The file of the user is for many projects: no warning.
+        let user_only = Allow::load_from(None, None, &files[1..]).unwrap();
+        assert_eq!(user_only.by("aesop"), Some(&By::File(user.clone())));
+        assert_eq!(
+            user_only.unknown_in(&project, &["mathlib"]),
+            Vec::<String>::new()
+        );
+        // The flag or the variable, even when empty, comes first.
+        let allow = Allow::load_from(None, Some(""), &files).unwrap();
+        assert_eq!(allow.by("mathlib"), None);
+        let allow = Allow::load_from(Some(&[]), None, &files).unwrap();
+        assert_eq!(allow.by("qq"), Some(&By::Flag));
+        // `all` is the word for all packages, and `*` is an error.
+        fs::write(&project, "allow-build = [\"all\"]\n").unwrap();
+        let allow = Allow::load_from(None, None, &files).unwrap();
+        assert_eq!(allow.by("qq"), Some(&By::File(project.clone())));
+        fs::write(&project, "allow-build = [\"*\"]\n").unwrap();
+        let e = Allow::load_from(None, None, &files).unwrap_err();
+        assert_eq!(e.code(), Code::SettingInvalid);
+        assert_eq!(e.hints(), ["Write `all` to let Lake compile all packages"]);
+        let e = Allow::load_from(None, Some("*"), &files).unwrap_err();
+        assert!(
+            e.message().starts_with("`ZAN_ALLOW_BUILD` names `*`"),
+            "{}",
+            e.message()
+        );
+        // A file that is not TOML, or a key that is not a list of names.
+        for bad in ["allow-build = [\n", "allow-build = \"mathlib\"\n"] {
+            fs::write(&project, bad).unwrap();
+            let e = Allow::load_from(None, None, &files).unwrap_err();
+            assert_eq!(e.code(), Code::SettingInvalid, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_stop_names_the_lasting_ways_out() {
+        // A fix and the hint for one run come first, and the lasting ways
+        // out still fit.
+        let d = Diagnostic::new(Code::RefuseBuild, "Refusing")
+            .hint("Run `zan cache get`")
+            .hint("Run `zan build --allow-build=mathlib,aesop`");
+        let d = lasting_hint(
+            d,
+            Path::new("/p"),
+            &["mathlib".to_owned(), "aesop".to_owned()],
+        );
+        assert_eq!(
+            d.hints().last().unwrap(),
+            &format!(
+                "Add `allow-build = [\"mathlib\", \"aesop\"]` to {} to allow this in each build, or set `ZAN_BUILD_GATE=0` to turn the build gate off",
+                Path::new("/p").join("zan.toml").display()
+            )
+        );
+        assert_eq!(d.hints().len(), 3);
     }
 
     #[test]

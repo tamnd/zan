@@ -38,11 +38,7 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
             return out.error(&crate::missing(&format!("zan build {flag}")), Exit::Usage);
         }
     }
-    if let Err(diagnostic) = root(global).and_then(|root| hold(&root, global)) {
-        return out.finish(Err(diagnostic));
-    }
-    let allow = Allow::from_env(args.allow_build.as_deref());
-    let root = match check(args, global, out, &allow) {
+    let root = match gated(args, global, out) {
         Ok(root) => root,
         Err(diagnostic) => return out.finish(Err(diagnostic)),
     };
@@ -54,6 +50,18 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
         Ok(status) => crate::proxy::exit(status),
         Err(diagnostic) => out.finish(Err(diagnostic)),
     }
+}
+
+/// The directory where Lake runs, after the checks before the build. With
+/// `ZAN_BUILD_GATE=0`, zan does not check the plan.
+fn gated(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> Result<PathBuf, Diagnostic> {
+    let root = root(global)?;
+    hold(&root, global)?;
+    if crate::gate::is_off() {
+        return Ok(root);
+    }
+    let allow = Allow::load(args.allow_build.as_deref(), &root)?;
+    check(args, global, out, &allow)
 }
 
 /// The environment of Lake: `--frozen` uses the packages as they are, so
@@ -96,6 +104,9 @@ fn check(
             return root(global);
         }
     };
+    for warning in allow.unknown(&project.ws, &project.root) {
+        out.warn(&warning);
+    }
     let mut movers = match project.ws.manifest.as_ref() {
         Some(manifest) if crate::gate::has_mathlib(manifest) => {
             crate::gate::movers(&project.root, manifest)
