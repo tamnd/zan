@@ -1,0 +1,479 @@
+//! The plan: the targets that `lake build` gets, and what Lake does with
+//! each module.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use serde_json::{Value, json};
+use zan_imports::Name;
+use zan_trace::{Action, Report, Restore, Target, Unknown, trace_workspace};
+
+use crate::Error;
+use crate::config::{Loaded, spec_name};
+
+/// The number of modules of a list that the text shows.
+const TEXT_LIMIT: usize = 50;
+
+/// One module of a list of the plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The module name, with escapes, as Lake writes it in its output.
+    pub module: Name,
+    /// The package of the module, if exactly one package has it.
+    pub package: Option<Name>,
+    /// Why the module is in the list.
+    pub reason: String,
+    /// For an unknown module: the kind of the reason, such as `import`.
+    pub kind: Option<&'static str>,
+    /// For a restored module: the verb of the job line that Lake prints
+    /// (`Replayed`, `Reused` or `Unpacked`), from the rules of
+    /// [`zan_trace::Shown`].
+    pub job: Option<&'static str>,
+}
+
+/// What `lake build` does with the modules of its targets and of their
+/// imports. The lists are never mixed: each module is in exactly one.
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    /// The tag of the toolchain.
+    pub tag: String,
+    /// The commit in the traces.
+    pub githash: String,
+    /// Lake builds these modules.
+    pub builds: Vec<Entry>,
+    /// Lake restores these modules from an `.ltar` archive or from its
+    /// artifact cache, and does not build them.
+    pub restores: Vec<Entry>,
+    /// Lake builds these modules only if an import gets other artifacts.
+    pub may_build: Vec<Entry>,
+    /// zan does not know what Lake does with these modules.
+    pub unknown: Vec<Entry>,
+    /// These modules are up to date.
+    pub up_to_date: Vec<Name>,
+    /// The parts of the targets that zan does not plan, such as the link
+    /// of an executable.
+    pub not_planned: Vec<String>,
+}
+
+impl Plan {
+    /// Whether the plan says what Lake does with each module of the
+    /// targets: no module is unknown, and zan plans each target.
+    pub fn is_exact(&self) -> bool {
+        self.unknown.is_empty() && self.not_planned.is_empty()
+    }
+
+    /// The number of modules in the plan.
+    pub fn len(&self) -> usize {
+        self.builds.len()
+            + self.restores.len()
+            + self.may_build.len()
+            + self.unknown.len()
+            + self.up_to_date.len()
+    }
+
+    /// Whether the plan has no modules.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Why the plan is not exact, or `None` if it is.
+    pub fn why_not_exact(&self) -> Option<String> {
+        let mut why = Vec::new();
+        if !self.unknown.is_empty() {
+            // The kinds of the reasons. A module of kind `import` is
+            // unknown only because an import is.
+            let mut kinds = std::collections::BTreeMap::new();
+            for e in &self.unknown {
+                *kinds.entry(e.kind.unwrap_or("other")).or_insert(0usize) += 1;
+            }
+            let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} {k}")).collect();
+            why.push(format!(
+                "{} modules are unknown ({})",
+                self.unknown.len(),
+                kinds.join(", ")
+            ));
+        }
+        if !self.not_planned.is_empty() {
+            why.push(format!(
+                "zan does not plan {} parts of the targets",
+                self.not_planned.len()
+            ));
+        }
+        (!why.is_empty()).then(|| why.join(" and "))
+    }
+
+    /// The plan as text, for a terminal.
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "toolchain {} ({}), {} modules",
+            self.tag,
+            self.githash,
+            self.len()
+        );
+        for (n, what) in [
+            (self.builds.len(), "build"),
+            (self.restores.len(), "restore"),
+            (self.may_build.len(), "may build"),
+            (self.unknown.len(), "unknown"),
+            (self.up_to_date.len(), "up to date"),
+        ] {
+            let _ = writeln!(s, "{n:>8}  {what}");
+        }
+        match self.why_not_exact() {
+            None => s.push_str("The plan is exact.\n"),
+            Some(why) => {
+                let _ = writeln!(s, "The plan is not exact: {why}. Lake decides for these.");
+            }
+        }
+        for (what, list) in [
+            ("build", &self.builds),
+            ("restore", &self.restores),
+            ("may build", &self.may_build),
+            ("unknown", &self.unknown),
+        ] {
+            // The modules that are unknown for their own reason come first:
+            // they are the causes.
+            let mut list: Vec<&Entry> = list.iter().collect();
+            list.sort_by_key(|e| e.kind == Some("import"));
+            for e in list.iter().take(TEXT_LIMIT) {
+                let _ = writeln!(s, "{what}: {}: {}", e.module, e.reason);
+            }
+            if list.len() > TEXT_LIMIT {
+                let _ = writeln!(
+                    s,
+                    "{what}: and {} more (see --json)",
+                    list.len() - TEXT_LIMIT
+                );
+            }
+        }
+        for what in &self.not_planned {
+            let _ = writeln!(s, "not planned: {what}");
+        }
+        s
+    }
+
+    /// The plan as one JSON object.
+    pub fn to_json(&self) -> Value {
+        let list = |l: &[Entry]| -> Vec<Value> {
+            l.iter()
+                .map(|e| {
+                    let mut v = json!({
+                        "module": e.module.to_string(),
+                        "package": e.package.as_ref().map(ToString::to_string),
+                        "reason": e.reason,
+                    });
+                    if let Some(map) = v.as_object_mut() {
+                        if let Some(kind) = e.kind {
+                            map.insert("kind".to_owned(), kind.into());
+                        }
+                        if let Some(job) = e.job {
+                            map.insert("job".to_owned(), job.into());
+                        }
+                    }
+                    v
+                })
+                .collect()
+        };
+        json!({
+            "tag": self.tag,
+            "githash": self.githash,
+            "exact": self.is_exact(),
+            "why_not_exact": self.why_not_exact(),
+            "counts": {
+                "builds": self.builds.len(),
+                "restores": self.restores.len(),
+                "may_build": self.may_build.len(),
+                "unknown": self.unknown.len(),
+                "up_to_date": self.up_to_date.len(),
+            },
+            "builds": list(&self.builds),
+            "restores": list(&self.restores),
+            "may_build": list(&self.may_build),
+            "unknown": list(&self.unknown),
+            "up_to_date": self.up_to_date.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "not_planned": self.not_planned,
+        })
+    }
+}
+
+/// The plan of `lake build SPECS` in the loaded workspace. With no specs,
+/// Lake builds the default targets of the root package.
+///
+/// # Errors
+///
+/// A spec that names no target, as Lake fails for it.
+pub fn plan(loaded: &mut Loaded, specs: &[String]) -> Result<Plan, Error> {
+    let mut not_planned = Vec::new();
+    let targets = select(loaded, specs, &mut not_planned)?;
+    loaded.workspace.targets = Some(targets);
+    let reports = trace_workspace(&loaded.workspace);
+    let mut plan = sort(loaded, &reports);
+    plan.not_planned = not_planned;
+    Ok(plan)
+}
+
+/// Put each module in its list.
+fn sort(loaded: &Loaded, reports: &[Report]) -> Plan {
+    let ws = &loaded.workspace;
+    let index: HashMap<&Name, usize> = ws
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (&p.name, i))
+        .collect();
+    let mut plan = Plan {
+        tag: ws.tag.clone(),
+        githash: ws.toolchain.githash.clone(),
+        ..Plan::default()
+    };
+    for r in reports {
+        let entry = |reason: String, kind: Option<&'static str>| Entry {
+            module: r.module.clone(),
+            package: r.package.clone(),
+            reason,
+            kind,
+            job: None,
+        };
+        let download = r
+            .package
+            .as_ref()
+            .and_then(|p| index.get(p))
+            .and_then(|&p| loaded.targets[p].download.as_deref());
+        match (&r.action, download) {
+            (Action::UpToDate, _) => plan.up_to_date.push(r.module.clone()),
+            (_, Some(why)) => plan.unknown.push(entry(why.to_owned(), Some("download"))),
+            (Action::Builds(why), None) => plan.builds.push(entry(why.clone(), None)),
+            (Action::Restores(restore), None) => {
+                let reason = match restore {
+                    Restore::Archive(p, _) => format!("Lake unpacks {}", p.display()),
+                    Restore::Cache(p, _) => {
+                        format!("Lake restores it from its artifact cache ({})", p.display())
+                    }
+                };
+                plan.restores.push(Entry {
+                    job: Some(restore.shown().as_str()),
+                    ..entry(reason, None)
+                });
+            }
+            (Action::MayBuild(names), None) => {
+                let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+                let why = format!("if an import gets other artifacts: {}", names.join(", "));
+                plan.may_build.push(entry(why, None));
+            }
+            (Action::Unknown(why), None) => plan.unknown.push(unknown(r, why)),
+        }
+    }
+    plan
+}
+
+fn unknown(r: &Report, why: &Unknown) -> Entry {
+    Entry {
+        module: r.module.clone(),
+        package: r.package.clone(),
+        reason: why.to_string(),
+        kind: Some(why.kind()),
+        job: None,
+    }
+}
+
+/// The targets of `lake build SPECS`, as `parseTargetSpecs` in
+/// `src/lake/Lake/CLI/Build.lean` resolves them.
+fn select(
+    loaded: &Loaded,
+    specs: &[String],
+    not_planned: &mut Vec<String>,
+) -> Result<Vec<Target>, Error> {
+    let mut targets = Vec::new();
+    let mut add = |found: Vec<Target>| {
+        for t in found {
+            if !targets.contains(&t) {
+                targets.push(t);
+            }
+        }
+    };
+    for spec in specs {
+        add(resolve(loaded, spec, not_planned)?);
+    }
+    if specs.is_empty() {
+        add(package_defaults(loaded, 0, not_planned)?);
+    }
+    Ok(targets)
+}
+
+/// One spec: `[@]TARGET[:FACET]`, `[@]PKG/TARGET`, `+MODULE` or
+/// `PKG/+MODULE`.
+fn resolve(
+    loaded: &Loaded,
+    spec: &str,
+    not_planned: &mut Vec<String>,
+) -> Result<Vec<Target>, Error> {
+    let (base, facet) = match spec.split(':').collect::<Vec<_>>().as_slice() {
+        [base] => (*base, None),
+        [base, facet] => (*base, Some(*facet)),
+        _ => {
+            return Err(Error::new(format!(
+                "the target `{spec}` has more than one `:`"
+            )));
+        }
+    };
+    if let Some(facet) = facet.filter(|f| !f.is_empty()) {
+        not_planned.push(format!("the facet `{facet}` of `{spec}`"));
+        return Ok(Vec::new());
+    }
+    if Path::new(base).extension().is_some_and(|ext| ext == "lean") {
+        not_planned.push(format!("the file target `{spec}`"));
+        return Ok(Vec::new());
+    }
+    let (explicit, base) = match base.strip_prefix('@') {
+        Some(rest) => (true, rest),
+        None => (false, base),
+    };
+    if let Some(module) = base.strip_prefix('+').filter(|_| !explicit) {
+        return module_target(loaded, None, module);
+    }
+    match base.split('/').collect::<Vec<_>>().as_slice() {
+        [""] => package_defaults(loaded, 0, not_planned),
+        [one] if explicit => package_defaults(loaded, package(loaded, one)?, not_planned),
+        [one] => in_workspace(loaded, &spec_name(one), not_planned),
+        [pkg, ""] => package_defaults(loaded, package(loaded, pkg)?, not_planned),
+        [pkg, target] => {
+            let p = package(loaded, pkg)?;
+            match target.strip_prefix('+') {
+                Some(module) => module_target(loaded, Some(p), module),
+                None => in_package(loaded, p, &spec_name(target), not_planned),
+            }
+        }
+        _ => Err(Error::new(format!(
+            "the target `{spec}` has more than one `/`"
+        ))),
+    }
+}
+
+/// The package named `text`; empty is the root.
+fn package(loaded: &Loaded, text: &str) -> Result<usize, Error> {
+    if text.is_empty() {
+        return Ok(0);
+    }
+    let name = spec_name(text);
+    loaded
+        .workspace
+        .packages
+        .iter()
+        .position(|p| p.name == name)
+        .ok_or_else(|| Error::new(format!("unknown package `{text}`")))
+}
+
+/// `+MODULE`: a module of the package, or of any package.
+fn module_target(loaded: &Loaded, pkg: Option<usize>, text: &str) -> Result<Vec<Target>, Error> {
+    let name = Name::parse(text);
+    if has_module(loaded, pkg, &name) {
+        Ok(vec![Target::Module(name)])
+    } else {
+        Err(Error::new(format!("unknown module `{text}`")))
+    }
+}
+
+fn has_module(loaded: &Loaded, pkg: Option<usize>, name: &Name) -> bool {
+    let packages = &loaded.workspace.packages;
+    let mut libs = packages
+        .iter()
+        .enumerate()
+        .filter(|(p, _)| pkg.is_none_or(|only| only == *p))
+        .flat_map(|(_, p)| &p.libs);
+    libs.any(|l| l.is_buildable(name))
+}
+
+/// `resolveDefaultPackageTarget`.
+fn package_defaults(
+    loaded: &Loaded,
+    p: usize,
+    not_planned: &mut Vec<String>,
+) -> Result<Vec<Target>, Error> {
+    let mut out = Vec::new();
+    for name in &loaded.targets[p].defaults {
+        out.extend(in_package(loaded, p, name, not_planned)?);
+    }
+    Ok(out)
+}
+
+/// `resolveTargetInPackage`: a target of the package, else a module of it.
+fn in_package(
+    loaded: &Loaded,
+    p: usize,
+    name: &Name,
+    not_planned: &mut Vec<String>,
+) -> Result<Vec<Target>, Error> {
+    if let Some(found) = decl(loaded, p, name, not_planned) {
+        return Ok(found);
+    }
+    if has_module(loaded, Some(p), name) {
+        return Ok(vec![Target::Module(name.clone())]);
+    }
+    let pkg = &loaded.workspace.packages[p].name;
+    Err(Error::new(format!(
+        "the package {pkg} has no target `{name}`"
+    )))
+}
+
+/// `resolveTargetInWorkspace`: a target of a package, else a package,
+/// else a module.
+fn in_workspace(
+    loaded: &Loaded,
+    name: &Name,
+    not_planned: &mut Vec<String>,
+) -> Result<Vec<Target>, Error> {
+    for p in 0..loaded.workspace.packages.len() {
+        if let Some(found) = decl(loaded, p, name, not_planned) {
+            return Ok(found);
+        }
+    }
+    if let Some(p) = loaded
+        .workspace
+        .packages
+        .iter()
+        .position(|p| &p.name == name)
+    {
+        return package_defaults(loaded, p, not_planned);
+    }
+    if has_module(loaded, None, name) {
+        return Ok(vec![Target::Module(name.clone())]);
+    }
+    Err(Error::new(format!("unknown target `{name}`")))
+}
+
+/// The target declaration `name` of the package `p`, if there is one.
+fn decl(
+    loaded: &Loaded,
+    p: usize,
+    name: &Name,
+    not_planned: &mut Vec<String>,
+) -> Option<Vec<Target>> {
+    let pkg = &loaded.workspace.packages[p];
+    if let Some(l) = pkg.libs.iter().position(|l| &l.name == name) {
+        return Some(vec![Target::Library(p, l)]);
+    }
+    let targets = &loaded.targets[p];
+    if let Some((_, root)) = targets.exes.iter().find(|(exe, _)| exe == name) {
+        not_planned.push(format!(
+            "the link of the executable {name}; zan plans only its modules"
+        ));
+        // Lake builds the root with the settings of the executable
+        // (`LeanExe.root` and `LeanExeConfig.toLeanLibConfig` in
+        // `Config/LeanExe.lean`). zan knows the settings of libraries
+        // only.
+        if !has_module(loaded, None, root) {
+            not_planned.push(format!(
+                "the root module {root} of the executable {name}: zan does not plan \
+                 the root of an executable that is in no library yet"
+            ));
+            return Some(Vec::new());
+        }
+        return Some(vec![Target::Module(root.clone())]);
+    }
+    let (_, kind) = targets.others.iter().find(|(other, _)| other == name)?;
+    not_planned.push(format!("the {kind} target {name} of {}", pkg.name));
+    Some(Vec::new())
+}

@@ -352,10 +352,7 @@ fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prep
     }
     match program {
         "lake" => {
-            // An empty `LAKE_CACHE_DIR` turns the cache off, so zan keeps it.
-            if std::env::var_os("LAKE_CACHE_DIR").is_none() {
-                command.env("LAKE_CACHE_DIR", cx.dirs.cache.join(zan_store::LAKE));
-            }
+            command.env("LAKE_CACHE_DIR", lake_cache_dir(&cx.dirs.cache));
             // `lake exe cache` and `zan cache get` share the Mathlib cache.
             if crate::cache_get::user_cache_dir().is_none() {
                 command.env(
@@ -463,6 +460,14 @@ fn offline_note(found: &Found) {
         "{note}: {}",
         active::offline_note(&found.name)
     );
+}
+
+/// The `LAKE_CACHE_DIR` of the `lake` that zan starts: the value of the
+/// environment if it is set, else the Lake directory in the cache of zan
+/// (`cache`). An empty value turns the system cache off, so zan keeps it.
+/// `zan plan` uses the same value.
+pub(crate) fn lake_cache_dir(cache: &Path) -> OsString {
+    std::env::var_os("LAKE_CACHE_DIR").unwrap_or_else(|| cache.join(zan_store::LAKE).into())
 }
 
 /// The directory of the toolchain `found`. zan installs it if it is

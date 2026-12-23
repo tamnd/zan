@@ -1896,6 +1896,7 @@ dependencies = [
  "zan-lakefile",
  "zan-manifest",
  "zan-output",
+ "zan-plan",
  "zan-probe",
  "zan-reservoir",
  "zan-resolver",
@@ -1972,6 +1973,7 @@ dependencies = [
  "zan-imports",
  "zan-lakefile",
  "zan-manifest",
+ "zan-plan",
  "zan-probe",
  "zan-store",
  "zan-toolchain",
@@ -2076,6 +2078,18 @@ version = "0.0.9"
 dependencies = [
  "serde_json",
  "zan-errors",
+]
+
+[[package]]
+name = "zan-plan"
+version = "0.0.9"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zan-imports",
+ "zan-probe",
+ "zan-trace",
+ "zan-workspace",
 ]
 
 [[package]]

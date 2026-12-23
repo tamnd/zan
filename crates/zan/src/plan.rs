@@ -1,0 +1,95 @@
+//! `zan plan`: what `lake build` would do, and Lake does not run.
+//!
+//! The command reads the lakefiles with the probe and the Lake of the
+//! active toolchain, computes the trace of each module of the targets and
+//! of their imports, and shows what Lake does with each module (see the
+//! `zan-plan` crate). It uses no network, installs no toolchain and writes
+//! nothing in the build directories. The probe keeps its outputs in
+//! `.lake/zan/probe`, as for `zan lock`.
+//!
+//! The plan uses the environment of the `lake` that zan starts: zan sets
+//! `LAKE_CACHE_DIR` and `ELAN_TOOLCHAIN` for it (see the `proxy` module).
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+use zan_cli::args::{GlobalArgs, TargetsArgs};
+use zan_errors::{Code, Diagnostic, Exit};
+use zan_output::{Event, Mode};
+
+use crate::Output;
+use crate::toolchain::Context;
+use crate::update::Prober;
+
+/// `zan plan TARGETS`.
+pub(crate) fn run(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
+    out.finish(plan(args, global, out))
+}
+
+fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
+        .map_err(|e| e.to_diagnostic())?;
+    let settings = zan_toolchain::Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
+    let active = crate::active::find(&cx, global.toolchain.as_deref(), &settings)?;
+    let local = matches!(active.name, zan_version::ToolchainName::Local(_));
+    if active.location.is_none() && !local {
+        return Err(Diagnostic::new(
+            Code::LakefileEval,
+            format!(
+                "zan needs the toolchain {} to read the lakefiles, and it is not installed",
+                active.name
+            ),
+        )
+        .hint("Run `zan toolchain install`, then run the plan again"));
+    }
+    let store = zan_store::Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
+    // The toolchain is there, so this finds its directory and installs
+    // nothing.
+    let mut prober = Prober::new(&store, &found.dir, || {
+        crate::proxy::toolchain_dir(&cx, global, &active)
+    });
+    let (probe, lean) = prober
+        .project()
+        .map_err(|e| Diagnostic::new(e.code, e.message.clone()))?;
+    let mut reader = zan_plan::Reader::new(probe, lean);
+    let ws = zan_workspace::Workspace::load(&found, &mut reader).map_err(|e| e.to_diagnostic())?;
+    let name = active.name.to_string();
+    let cache_dir = crate::proxy::lake_cache_dir(&cx.dirs.cache);
+    let env = zan_plan::LakeEnv::new(
+        |key| match key {
+            "LAKE_CACHE_DIR" => Some(cache_dir.clone()),
+            "ELAN_TOOLCHAIN" => Some(name.clone().into()),
+            _ => std::env::var_os(key),
+        },
+        cx.cwd.clone(),
+    )
+    .ok_or_else(|| Diagnostic::new(Code::Internal, "zan did not set LAKE_CACHE_DIR"))?;
+    let githash = match std::env::var("LEAN_GITHASH") {
+        Ok(v) if !v.is_empty() => v,
+        _ => lean.githash().to_owned(),
+    };
+    let setup = zan_plan::Setup {
+        tag: lean
+            .release()
+            .map_or_else(|| name.clone(), ToString::to_string),
+        githash,
+        platform: None,
+        env,
+    };
+    let mut loaded = zan_plan::load(&ws, reader.outputs(), &setup)
+        .map_err(|e| Diagnostic::new(Code::LakefileEval, e.to_string()).hint("Run `zan sync`"))?;
+    let plan = zan_plan::plan(&mut loaded, &args.targets)
+        .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?;
+    if out.mode() == Mode::Json {
+        let event = Event::new("result", out.elapsed_ms())
+            .field("ok", true)
+            .field("exit_code", Exit::Success.code())
+            .field("elapsed_ms", out.elapsed_ms())
+            .field("data", plan.to_json());
+        out.event(&event);
+    } else {
+        let _ = io::stdout().lock().write_all(plan.to_text().as_bytes());
+    }
+    Ok(())
+}

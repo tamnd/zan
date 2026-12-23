@@ -1,0 +1,566 @@
+//! The workspace of `zan-trace`, from the lakefiles that the probe of
+//! `zan-probe` read.
+//!
+//! The probe loads each lakefile with the Lake of the toolchain, a
+//! `lakefile.toml` too, and writes the fields with Lake's TOML names. A
+//! field with its default value is not there.
+
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+use zan_imports::Name;
+use zan_probe::{Probe, ProbeOutput, Request};
+use zan_trace::{Glob, LeanOptions, Library, OptionValue, Package, Toolchain, Workspace};
+use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadError};
+
+use crate::Error;
+use crate::env::LakeEnv;
+
+/// The `buildDir` of a package that does not set it.
+const BUILD_DIR: &str = ".lake/build";
+
+/// The `leanLibDir` of a package that does not set it.
+const LEAN_LIB_DIR: &str = "lib/lean";
+
+/// The `irDir` of a package that does not set it.
+const IR_DIR: &str = "ir";
+
+/// A reader of the lakefiles of a workspace with the probe. It keeps the
+/// output of the probe for each package.
+#[derive(Debug)]
+pub struct Reader<'a> {
+    probe: &'a Probe,
+    toolchain: &'a zan_probe::Toolchain,
+    outputs: HashMap<String, ProbeOutput>,
+}
+
+impl<'a> Reader<'a> {
+    /// A reader that runs `probe` with the Lake of `toolchain`.
+    pub fn new(probe: &'a Probe, toolchain: &'a zan_probe::Toolchain) -> Self {
+        Reader {
+            probe,
+            toolchain,
+            outputs: HashMap::new(),
+        }
+    }
+
+    /// The output of the probe for each package, by the directory of the
+    /// package relative to the root (`.` for the root).
+    pub fn outputs(&self) -> &HashMap<String, ProbeOutput> {
+        &self.outputs
+    }
+}
+
+impl ConfigReader for Reader<'_> {
+    fn read(&mut self, at: &ConfigAt<'_>) -> Result<PackageConfig, ReadError> {
+        let mut request = Request::new(at.ws_dir, at.file);
+        request.rel_dir = PathBuf::from(at.rel_dir);
+        request.idx = at.idx;
+        request.name = at.name.map_or_else(String::new, Name::to_string);
+        let loaded = self
+            .probe
+            .load(self.toolchain, &request)
+            .map_err(ReadError::Probe)?;
+        let config = zan_workspace::config_of(&loaded.output)?;
+        self.outputs.insert(at.rel_dir.to_owned(), loaded.output);
+        Ok(config)
+    }
+}
+
+/// What the plan needs besides the lakefiles.
+#[derive(Debug, Clone)]
+pub struct Setup {
+    /// The tag of the toolchain, such as `v4.36.0`.
+    pub tag: String,
+    /// The commit that Lake writes in the traces: `LEAN_GITHASH` if it is
+    /// set and not empty, else the commit of the toolchain.
+    pub githash: String,
+    /// `System.Platform.target`, if the caller knows it better than the
+    /// probe.
+    pub platform: Option<String>,
+    /// The environment of the `lake` that runs the build.
+    pub env: LakeEnv,
+}
+
+/// A workspace that is ready for a plan.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    /// The workspace of `zan-trace`.
+    pub workspace: Workspace,
+    /// The targets of each package, in the order of
+    /// [`Workspace::packages`].
+    pub(crate) targets: Vec<Targets>,
+}
+
+/// The targets of a package that `lake build` can name.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Targets {
+    /// `defaultTargets`.
+    pub(crate) defaults: Vec<Name>,
+    /// Each `lean_exe`, with its root module.
+    pub(crate) exes: Vec<(Name, Name)>,
+    /// The other targets with a name, and their kind: input files and
+    /// directories, custom targets and `extern_lib` targets.
+    pub(crate) others: Vec<(Name, String)>,
+    /// Why Lake may download a build of the package before it builds.
+    pub(crate) download: Option<String>,
+}
+
+/// The workspace of `zan-trace` for the workspace that `ws` loaded, with
+/// the root first, then the packages of the manifest, as Lake orders them
+/// from v4.36.0. `outputs` are the outputs of the probe ([`Reader`]).
+///
+/// # Errors
+///
+/// A package that is not there or that the probe did not read.
+pub fn load<S: BuildHasher>(
+    ws: &zan_workspace::Workspace,
+    outputs: &HashMap<String, ProbeOutput, S>,
+    setup: &Setup,
+) -> Result<Loaded, Error> {
+    let root = outputs
+        .get(".")
+        .ok_or_else(|| Error::new("the probe did not read the root"))?;
+    let ws_cache = setup
+        .env
+        .artifact_cache
+        .or_else(|| option_flag(root.package(), "enableArtifactCache"));
+    let mut packages = vec![package(&ws.dir, &ws.config.name, root, ws_cache)?];
+    let mut targets = vec![targets_of(root, None)];
+    for pkg in &ws.packages {
+        let name = &pkg.entry.name;
+        if !matches!(pkg.state, PackageState::Read { .. }) {
+            return Err(Error::new(format!(
+                "the package {name} is not there or zan cannot read it"
+            )));
+        }
+        let output = outputs
+            .get(&pkg.rel_dir)
+            .ok_or_else(|| Error::new(format!("the probe did not read the package {name}")))?;
+        let dir = ws.dir.join(&pkg.rel_dir);
+        let built = dir.join(text(output.package(), "buildDir").unwrap_or(BUILD_DIR));
+        let download = download(&setup.env, output.package(), &pkg.entry.scope, &built);
+        packages.push(package(&dir, name, output, ws_cache)?);
+        targets.push(targets_of(output, download));
+    }
+    let platform_target = setup.platform.clone().or_else(|| {
+        root.json()
+            .get("probe")
+            .and_then(|p| p.get("platform"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let version_core = setup
+        .tag
+        .trim_start_matches('v')
+        .split('-')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let workspace = Workspace {
+        packages,
+        tag: setup.tag.clone(),
+        toolchain: Toolchain {
+            version_core,
+            githash: setup.githash.clone(),
+        },
+        platform_target,
+        lake_cache: setup.env.lake_cache(&ws.dir),
+        targets: None,
+    };
+    Ok(Loaded { workspace, targets })
+}
+
+/// `Package.maybeFetchBuildCache` in `src/lake/Lake/Build/Package.lean`:
+/// before Lake builds a dependency, it downloads a build of it if
+/// `LAKE_NO_CACHE` is not set, the build directory is not there, and the
+/// package sets `preferReleaseBuild` (a GitHub release) or its scope is
+/// `leanprover` or `leanprover-community` and `ELAN_TOOLCHAIN` is set
+/// (Reservoir). zan sets `ELAN_TOOLCHAIN` for each `lake`.
+fn download(
+    env: &LakeEnv,
+    config: &Map<String, Value>,
+    scope: &str,
+    built: &Path,
+) -> Option<String> {
+    if env.no_cache || built.exists() {
+        return None;
+    }
+    if flag(config, "preferReleaseBuild") {
+        return Some("Lake downloads a GitHub release of the package first".to_owned());
+    }
+    let reservoir = matches!(scope, "leanprover" | "leanprover-community");
+    (reservoir && env.elan_toolchain)
+        .then(|| "Lake downloads a Reservoir build of the package first".to_owned())
+}
+
+/// The targets of a package from the output of the probe.
+fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
+    let defaults = output
+        .default_targets()
+        .iter()
+        .map(|t| spec_name(t))
+        .collect();
+    let exes = output
+        .lean_exes()
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|exe| {
+            let name = text(exe, "name").map(Name::parse)?;
+            let root = text(exe, "root").map_or_else(|| name.clone(), Name::parse);
+            Some((name, root))
+        })
+        .collect();
+    let mut others = Vec::new();
+    for (key, kind) in [("input_files", "input_file"), ("input_dirs", "input_dir")] {
+        for t in output
+            .json()
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(name) = t.get("name").and_then(Value::as_str) {
+                others.push((Name::parse(name), kind.to_owned()));
+            }
+        }
+    }
+    let custom = output
+        .json()
+        .get("custom_targets")
+        .and_then(Value::as_array);
+    for t in custom.into_iter().flatten() {
+        if let (Some(name), Some(kind)) = (
+            t.get("name").and_then(Value::as_str),
+            t.get("kind").and_then(Value::as_str),
+        ) {
+            others.push((Name::parse(name), kind.to_owned()));
+        }
+    }
+    Targets {
+        defaults,
+        exes,
+        others,
+        download,
+    }
+}
+
+/// Lake's `stringToLegalOrSimpleName`: a name with dots if the text is
+/// one, else one part with all the text.
+pub(crate) fn spec_name(text: &str) -> Name {
+    let name = Name::parse(text);
+    if name.is_anonymous() && !text.is_empty() {
+        Name::from_strs([text])
+    } else {
+        name
+    }
+}
+
+/// A package from the output of the probe. `base` is the name that the
+/// workspace gives the package (`Package.baseName`). `ws_cache` is
+/// `Workspace.enableArtifactCache?`.
+fn package(
+    dir: &Path,
+    base: &Name,
+    output: &ProbeOutput,
+    ws_cache: Option<bool>,
+) -> Result<Package, Error> {
+    let config = output.package();
+    let orig = config
+        .get("name")
+        .and_then(Value::as_str)
+        .map(Name::parse)
+        .ok_or_else(|| Error::new("the probe output has no package name"))?;
+    let id = (!flag(config, "bootstrap")).then(|| orig.to_string_unescaped());
+    let build_dir = join(dir, text(config, "buildDir").unwrap_or(BUILD_DIR));
+    let lib_dir = join(
+        &build_dir,
+        text(config, "leanLibDir").unwrap_or(LEAN_LIB_DIR),
+    );
+    let ir_dir = join(&build_dir, text(config, "irDir").unwrap_or(IR_DIR));
+    let src_dir = join(dir, text(config, "srcDir").unwrap_or("."));
+    let custom = output
+        .json()
+        .get("custom_targets")
+        .and_then(Value::as_array);
+    let extern_libs = custom.is_some_and(|targets| {
+        targets
+            .iter()
+            .any(|t| t.get("kind").and_then(Value::as_str) == Some("extern_lib"))
+    });
+    let partial = output.is_partial() || custom.is_none();
+    let libs = output
+        .lean_libs()
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|lib| library(config, lib, &src_dir, partial))
+        .collect::<Result<Vec<_>, Error>>()?;
+    // `Package.isArtifactCacheReadable` and `isArtifactCacheWritable` in
+    // `src/lake/Lake/Config/Monad.lean`.
+    let cache = option_flag(config, "enableArtifactCache").or(ws_cache);
+    Ok(Package {
+        name: base.clone(),
+        id,
+        lib_dir,
+        ir_dir,
+        cache_read: cache.unwrap_or(true),
+        cache_write: cache.unwrap_or(false),
+        libs,
+        extern_libs,
+    })
+}
+
+/// A library from the output of the probe, with the settings that it
+/// takes from the package.
+fn library(
+    pkg: &Map<String, Value>,
+    lib: &Map<String, Value>,
+    pkg_src: &Path,
+    partial: bool,
+) -> Result<Library, Error> {
+    let name = lib
+        .get("name")
+        .and_then(Value::as_str)
+        .map(Name::parse)
+        .ok_or_else(|| Error::new("a library in the probe output has no name"))?;
+    let mut unknown = Vec::new();
+    if partial {
+        unknown.push("the targets of a partial probe output".to_owned());
+    }
+    for config in [pkg, lib] {
+        if let Some(t) = text(config, "buildType").filter(|t| *t != "release") {
+            unknown.push(format!("buildType {t}"));
+        }
+    }
+    let roots = if lib.contains_key("roots") {
+        names(&list(lib, "roots"), &mut unknown)
+    } else {
+        vec![name.clone()]
+    };
+    let globs = if lib.contains_key("globs") {
+        list(lib, "globs").iter().map(|g| glob(g)).collect()
+    } else {
+        roots.iter().cloned().map(Glob::One).collect()
+    };
+    let options = lean_options(pkg, &mut unknown).append(&lean_options(lib, &mut unknown));
+    let lean_args = [pkg, lib]
+        .iter()
+        .flat_map(|c| list(c, "moreLeanArgs"))
+        .collect();
+    let modules = flag(pkg, "precompileModules") || flag(lib, "precompileModules");
+    let native: Vec<String> = [
+        (pkg, "dynlibs"),
+        (pkg, "plugins"),
+        (lib, "dynlibs"),
+        (lib, "plugins"),
+    ]
+    .iter()
+    .flat_map(|(c, k)| list(c, k))
+    .collect();
+    let custom: Vec<String> = [
+        (pkg, "extraDepTargets"),
+        (lib, "extraDepTargets"),
+        (lib, "needs"),
+    ]
+    .iter()
+    .flat_map(|(c, k)| list(c, k))
+    .collect();
+    Ok(Library {
+        src_dir: join(pkg_src, text(lib, "srcDir").unwrap_or(".")),
+        roots,
+        globs,
+        options,
+        lean_args,
+        platform_independent: option_flag(lib, "platformIndependent")
+            .or_else(|| option_flag(pkg, "platformIndependent")),
+        precompile_imports: modules
+            || flag(pkg, "precompileImports")
+            || flag(lib, "precompileImports"),
+        should_precompile: modules || flag(lib, "precompileLibrary"),
+        native_libs: (!native.is_empty())
+            .then(|| format!("the dynlibs and plugins {}", native.join(", "))),
+        custom_deps: (!custom.is_empty()).then(|| custom.join(", ")),
+        unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
+        name,
+    })
+}
+
+/// `dir / part`, with no `.` part.
+fn join(dir: &Path, part: &str) -> PathBuf {
+    if part.is_empty() || part == "." {
+        dir.to_path_buf()
+    } else {
+        dir.join(part)
+    }
+}
+
+fn text<'a>(config: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    config.get(key).and_then(Value::as_str)
+}
+
+fn flag(config: &Map<String, Value>, key: &str) -> bool {
+    option_flag(config, key).unwrap_or(false)
+}
+
+fn option_flag(config: &Map<String, Value>, key: &str) -> Option<bool> {
+    config.get(key).and_then(Value::as_bool)
+}
+
+/// The strings of an array.
+fn list(config: &Map<String, Value>, key: &str) -> Vec<String> {
+    config
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The names of an array, as Lake writes them, with escapes.
+fn names(list: &[String], unknown: &mut Vec<String>) -> Vec<Name> {
+    list.iter()
+        .filter_map(|s| {
+            let name = Name::from_json_str(s);
+            if name.is_none() {
+                unknown.push(format!("the name `{s}`"));
+            }
+            name
+        })
+        .collect()
+}
+
+/// A glob as `Glob.toString` writes it: `A.B`, `A.B.+` or `A.B.*`.
+fn glob(text: &str) -> Glob {
+    if let Some(n) = text.strip_suffix(".+") {
+        Glob::Submodules(Name::parse(n))
+    } else if let Some(n) = text.strip_suffix(".*") {
+        Glob::AndSubmodules(Name::parse(n))
+    } else {
+        Glob::One(Name::parse(text))
+    }
+}
+
+/// The `leanOptions` of a configuration. The probe writes each option name
+/// with no escapes, as `Name.toString (escape := false)` does.
+fn lean_options(config: &Map<String, Value>, unknown: &mut Vec<String>) -> LeanOptions {
+    let mut options = LeanOptions::new();
+    let Some(map) = config.get("leanOptions").and_then(Value::as_object) else {
+        return options;
+    };
+    for (key, value) in map {
+        let value = match value {
+            Value::Bool(b) => OptionValue::Bool(*b),
+            Value::String(s) => OptionValue::Str(s.clone()),
+            Value::Number(n) if n.as_u64().is_some() => {
+                OptionValue::Nat(n.as_u64().unwrap_or_default().into())
+            }
+            other => {
+                unknown.push(format!("the option {key} = {other}"));
+                continue;
+            }
+        };
+        options.insert(Name::from_strs(key.split('.')), value);
+    }
+    options
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::*;
+
+    fn object(text: &str) -> Map<String, Value> {
+        match serde_json::from_str(text) {
+            Ok(Value::Object(map)) => map,
+            other => panic!("not an object: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_library_takes_the_settings_of_its_package() {
+        let pkg = object(
+            r#"{"name": "demo", "srcDir": "src", "moreLeanArgs": ["-DmaxHeartbeats=1"],
+                "leanOptions": {"pp.unicode.fun": true, "maxRecDepth": 700},
+                "platformIndependent": true, "precompileModules": false}"#,
+        );
+        let lib = object(
+            r#"{"name": "«my-lib»", "srcDir": "lib", "globs": ["A", "B.+", "C.*"],
+                "moreLeanArgs": ["-Dx=1"], "leanOptions": {"maxRecDepth": 800},
+                "precompileLibrary": true}"#,
+        );
+        let l = library(&pkg, &lib, Path::new("/w/src"), false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(l.name.to_string(), "«my-lib»");
+        assert_eq!(l.src_dir, Path::new("/w/src/lib"));
+        assert_eq!(l.roots, vec![Name::parse("«my-lib»")]);
+        assert_eq!(
+            l.globs,
+            vec![
+                Glob::One(Name::parse("A")),
+                Glob::Submodules(Name::parse("B")),
+                Glob::AndSubmodules(Name::parse("C")),
+            ]
+        );
+        assert_eq!(l.lean_args, ["-DmaxHeartbeats=1", "-Dx=1"]);
+        assert_eq!(
+            l.options.get(&Name::parse("maxRecDepth")),
+            Some(&OptionValue::Nat(800))
+        );
+        assert_eq!(
+            l.options.get(&Name::parse("pp.unicode.fun")),
+            Some(&OptionValue::Bool(true))
+        );
+        assert_eq!(l.platform_independent, Some(true));
+        assert!(!l.precompile_imports);
+        assert!(l.should_precompile);
+        assert_eq!(l.native_libs, None);
+        assert_eq!(l.custom_deps, None);
+        assert_eq!(l.unknown, None);
+    }
+
+    #[test]
+    fn what_zan_does_not_compute_is_unknown() {
+        let pkg = object(r#"{"name": "demo", "buildType": "debug", "extraDepTargets": ["t"]}"#);
+        let lib = object(
+            r#"{"name": "L", "needs": ["+L.X"], "plugins": ["p"], "leanOptions": {"x": 1.5}}"#,
+        );
+        let l = library(&pkg, &lib, Path::new("/w"), true).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(l.globs, vec![Glob::One(Name::parse("L"))]);
+        assert_eq!(l.custom_deps.as_deref(), Some("t, +L.X"));
+        assert_eq!(l.native_libs.as_deref(), Some("the dynlibs and plugins p"));
+        assert_eq!(
+            l.unknown.as_deref(),
+            Some("the targets of a partial probe output; buildType debug; the option x = 1.5")
+        );
+    }
+
+    #[test]
+    fn a_spec_name_is_legal_or_simple() {
+        assert_eq!(spec_name("Mathlib.Order"), Name::parse("Mathlib.Order"));
+        assert_eq!(spec_name("doc-gen4"), Name::from_strs(["doc-gen4"]));
+    }
+
+    #[test]
+    fn a_dependency_may_download_a_build() {
+        let env = |no_cache: bool, elan: bool| LakeEnv {
+            cache_dir: OsString::new(),
+            artifact_cache: None,
+            no_cache,
+            elan_toolchain: elan,
+            cwd: PathBuf::from("/"),
+        };
+        let missing = Path::new("/no/such/dir/.lake/build");
+        let plain = object(r#"{"name": "dep"}"#);
+        let release = object(r#"{"name": "dep", "preferReleaseBuild": true}"#);
+        assert!(download(&env(false, true), &plain, "leanprover-community", missing).is_some());
+        assert!(download(&env(false, false), &plain, "leanprover-community", missing).is_none());
+        assert!(download(&env(false, true), &plain, "someone", missing).is_none());
+        assert!(download(&env(false, false), &release, "someone", missing).is_some());
+        assert!(download(&env(true, true), &release, "leanprover", missing).is_none());
+        assert!(download(&env(false, true), &release, "leanprover", Path::new("/")).is_none());
+    }
+}

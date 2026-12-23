@@ -646,6 +646,7 @@ const CASES: &[Case] = &[
         Missing(&["mathlib: ", "no saved refs", "https://127.0.0.1"]),
     ),
     case("tree", "mathlib", &["tree"], Works),
+    case("plan", "missing", &["plan"], Fails("is not installed")),
     case("why", "mathlib", &["why", "mathlib"], Works),
     case(
         "self update",

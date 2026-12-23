@@ -56,13 +56,20 @@
 //!
 //! # Workspace traces
 //!
-//! [`trace_workspace`] computes the trace of each module of the libraries
-//! of a workspace and of their imports, and compares it with the `.trace`
-//! file on the disk. A module is known only if each of its imports is the
-//! same as its trace on the disk.
+//! [`trace_workspace`] computes the trace of each module of the targets
+//! of a workspace ([`Target`]) and of their imports, and compares it with
+//! the `.trace` file on the disk. A module is known only if Lake gives each
+//! of its imports artifacts that are known before Lake runs.
+//!
+//! It also follows what `lake build` does with each module ([`Action`]):
+//! up to date, restored from an archive or from Lake's artifact cache,
+//! built, or built only if an import changes. The importers get the hashes
+//! that Lake gives them: from the `.hash` files, from the bytes of the
+//! artifacts, or from the cache. The rules are in the `fetch` module.
 
 mod epoch;
 mod error;
+mod fetch;
 mod file;
 mod format;
 mod import;
@@ -76,6 +83,7 @@ mod workspace;
 
 pub use epoch::Epoch;
 pub use error::Error;
+pub use fetch::{Action, Restore, Shown};
 pub use file::{
     Artifact, Form, Input, InputValue, SCHEMA_VERSION, TraceFile, output_artifacts, parse_hash,
     read_hash_file, write_hash_file,
@@ -89,5 +97,5 @@ pub use name::{name_hash, quick_cmp};
 pub use options::{LeanOptions, OptionValue};
 pub use tree::BuildTrace;
 pub use workspace::{
-    Class, Difference, Glob, Library, Package, Report, Workspace, trace_workspace,
+    Class, Difference, Glob, Library, Package, Report, Target, Workspace, trace_workspace,
 };

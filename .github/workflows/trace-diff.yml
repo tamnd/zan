@@ -1,13 +1,23 @@
 name: trace_diff
 
-# Compare the module traces of zan-trace with the traces of a real
-# `lake build`. The job builds Mathlib.Order.Basic and
+# Compare zan-trace and zan-plan with a real `lake build`. Never build all
+# of Mathlib here.
+#
+# The `mathlib` job builds Mathlib.Order.Basic and
 # Mathlib.Algebra.Group.Defs with the Lake of the Mathlib toolchain:
 # about 200 modules of Mathlib, Batteries, Qq and ImportGraph. Then
-# `zan-dev trace-diff` computes the trace of each module of the
-# workspace and compares it with the `.trace` file. The job fails if a
-# trace differs, or if one of the two modules is not the same as its
-# trace. Never build all of Mathlib here.
+# `zan-dev trace-diff` computes the trace of each module of the workspace
+# and compares it with the `.trace` file. The job fails if a trace
+# differs, or if one of the two modules is not the same as its trace.
+# Then the job changes the workspace in a number of ways. After each
+# change, `zan-dev plan` writes the plan of `lake build`, Lake builds, and
+# `zan-dev plan-check` compares the plan with the job lines of Lake.
+#
+# The `cache` job makes a project that imports Mathlib.Order.Basic, gets
+# the build files with `zan cache get --needed`, and then with
+# `zan cache get`. Nothing is built from Mathlib. After each, it counts
+# the `.hash` files, compares the traces, and checks the plan of
+# `zan plan` against `lake build`.
 on:
   pull_request:
     paths:
@@ -15,7 +25,10 @@ on:
       - crates/zan-imports/**
       - crates/zan-hash/**
       - crates/zan-probe/**
+      - crates/zan-plan/**
       - crates/zan-dev/src/trace_diff.rs
+      - crates/zan-dev/src/plan_check.rs
+      - crates/zan/src/plan.rs
       - .github/workflows/trace-diff.yml
   workflow_dispatch:
 
@@ -60,7 +73,11 @@ jobs:
             "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/$d.tar.zst"
           echo "$LEAN_SHA256  $d.tar.zst" | sha256sum -c -
           tar --zstd -xf "$d.tar.zst" && rm "$d.tar.zst"
-          echo "TOOLCHAIN=$RUNNER_TEMP/tc/$d" >> "$GITHUB_ENV"
+          {
+            echo "TOOLCHAIN=$RUNNER_TEMP/tc/$d"
+            # Lake's artifact cache. zan-dev reads it from the same place.
+            echo "LAKE_CACHE_DIR=$RUNNER_TEMP/lake-cache"
+          } >> "$GITHUB_ENV"
           "$d/bin/lean" --version
       - name: Fetch Mathlib
         run: |
@@ -94,6 +111,116 @@ jobs:
             fi
           done
           exit "$status"
+      - name: Check the plan against Lake
+        working-directory: ${{ runner.temp }}/mathlib
+        env:
+          ZAN_DEV: ${{ github.workspace }}/target/debug/zan-dev
+        run: |
+          out="$RUNNER_TEMP/plan"
+          mkdir -p "$out"
+          lake="$TOOLCHAIN/bin/lake"
+          lib=.lake/build/lib/lean
+          ir=.lake/build/ir
+          status=0
+          fail() { echo "::error::$1"; status=1; }
+          # check CASE [LIST MODULE]: the plan of `lake build $TARGETS`,
+          # the build, and the check of the plan against the build. The
+          # plan must be exact, and MODULE must be in its list LIST.
+          check() {
+            local case=$1
+            echo "::group::$case"
+            # shellcheck disable=SC2086
+            "$ZAN_DEV" plan . --toolchain "$TOOLCHAIN" --tools "$RUNNER_TEMP/probe-tools" \
+              --json $TARGETS > "$out/$case.json" || fail "$case: zan-dev plan failed"
+            jq -c '.counts' "$out/$case.json"
+            jq -e .exact "$out/$case.json" > /dev/null \
+              || fail "$case: the plan is not exact: $(jq -r .why_not_exact "$out/$case.json")"
+            if [ $# -eq 3 ] && ! jq -e --arg l "$2" --arg m "$3" \
+              '.[$l] | map(.module? // .) | index($m)' "$out/$case.json" > /dev/null; then
+              fail "$case: $3 is not in the list $2 of the plan"
+            fi
+            # shellcheck disable=SC2086
+            if ! "$lake" build -v $TARGETS > "$out/$case.log" 2>&1; then
+              tail -40 "$out/$case.log"
+              fail "$case: lake build failed"
+            fi
+            "$ZAN_DEV" plan-check "$out/$case.json" "$out/$case.log" \
+              || fail "$case: the plan does not match the build"
+            echo "::endgroup::"
+          }
+
+          check unchanged
+
+          # A new time, the same text.
+          touch Mathlib/Order/Defs/PartialOrder.lean
+          check touch up_to_date Mathlib.Order.Defs.PartialOrder
+
+          # A new public theorem. The importers get a new .olean file.
+          printf '\ntheorem zan_plan_body : True := trivial\n' >> Mathlib/Order/Defs/PartialOrder.lean
+          check body builds Mathlib.Order.Defs.PartialOrder
+
+          # One more import, of a module that is in the build already.
+          sed -i 's/^public import Mathlib.Tactic.Spread$/&\npublic import Mathlib.Tactic.SplitIfs/' \
+            Mathlib/Order/Basic.lean
+          grep -q '^public import Mathlib.Tactic.SplitIfs$' Mathlib/Order/Basic.lean \
+            || fail "imports: the edit did not change Mathlib/Order/Basic.lean"
+          check imports builds Mathlib.Order.Basic
+
+          # One more option in the leanOptions of the Mathlib libraries.
+          # The first module of Mathlib builds. The others may build: zan
+          # cannot compute their traces before their imports are built.
+          # shellcheck disable=SC2016
+          sed -i 's/^\( *\)⟨`autoImplicit, false⟩,$/&\n\1⟨`pp.proofs.withType, false⟩,/' lakefile.lean
+          grep -q 'pp.proofs.withType' lakefile.lean || fail "options: the edit did not change lakefile.lean"
+          check options may_build Mathlib.Order.Defs.Prop
+
+          # A valid .hash file that is not the hash of the file. Lake
+          # exports it, so the importers build.
+          printf %s 0123456789abcdef > "$lib/Mathlib/Order/Defs/LinearOrder.olean.hash"
+          check hash-changed builds Mathlib.Order.Basic
+
+          # No .hash files: Lake hashes the files. The importers of
+          # LinearOrder now get the true hash again, so they build.
+          rm -f "$lib"/Mathlib/Order/Defs/LinearOrder.*.hash "$lib"/Mathlib/Order/Defs/Prop.*.hash \
+            "$ir"/Mathlib/Order/Defs/LinearOrder.*.hash "$ir"/Mathlib/Order/Defs/Prop.*.hash
+          check hash-missing up_to_date Mathlib.Order.Defs.Prop
+          jq -e '.builds | map(.module) | index("Mathlib.Order.Basic")' "$out/hash-missing.json" > /dev/null \
+            || fail "hash-missing: Mathlib.Order.Basic is not in the list builds of the plan"
+
+          # A deleted .olean file, and no .ltar archive.
+          rm "$lib/Mathlib/Order/Notation.olean"
+          check olean-deleted builds Mathlib.Order.Notation
+
+          # A deleted .olean file, and an .ltar archive: Lake unpacks it.
+          # Lake prints "Replayed" for it, as for a module that is up to
+          # date, so the check also looks for the .olean file.
+          "$lake" build Mathlib.Order.Notation:ltar > "$out/ltar.log" 2>&1 || { cat "$out/ltar.log"; fail "ltar: lake build failed"; }
+          test -f "$ir/Mathlib/Order/Notation.ltar" || fail "ltar: Lake did not write $ir/Mathlib/Order/Notation.ltar"
+          rm "$lib/Mathlib/Order/Notation.olean"
+          check olean-deleted-ltar restores Mathlib.Order.Notation
+          test -f "$lib/Mathlib/Order/Notation.olean" || fail "olean-deleted-ltar: Lake did not unpack the archive"
+
+          # A build that writes to Lake's artifact cache.
+          z=Mathlib/Algebra/Group/Defs
+          rm "$lib/$z.trace"
+          export LAKE_ARTIFACT_CACHE=true
+          check cache-write builds Mathlib.Algebra.Group.Defs
+          unset LAKE_ARTIFACT_CACHE
+          find "$LAKE_CACHE_DIR" -type f | wc -l
+
+          # The module is only in Lake's cache.
+          rm -f "$lib/$z".* "$ir/$z".*
+          check cache-only restores Mathlib.Algebra.Group.Defs
+
+          # The module is only in Lake's cache, and the cache lost its
+          # .olean file.
+          olean=$(jq -r '[.outputs | .. | strings | select(endswith(".olean"))][0]' "$lib/$z.trace")
+          echo "the .olean file of $z in the cache: $olean"
+          rm "$LAKE_CACHE_DIR/artifacts/$olean" || fail "cache-lost: $olean is not in the cache"
+          rm -f "$lib/$z".* "$ir/$z".*
+          check cache-lost builds Mathlib.Algebra.Group.Defs
+
+          exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -101,5 +228,139 @@ jobs:
           path: |
             ${{ runner.temp }}/trace-diff.txt
             ${{ runner.temp }}/trace-diff.json
+            ${{ runner.temp }}/plan
+          if-no-files-found: warn
+          retention-days: 14
+
+  cache:
+    name: Mathlib v4.36.0 from the cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Build zan and zan-dev
+        run: |
+          # A release build, so that the times of `zan plan` mean something.
+          cargo build --release --locked -p zan -p zan-dev
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cp target/release/zan target/release/zan-dev "$bin/"
+          for proxy in lean lake; do ln -s zan "$bin/$proxy"; done
+          rm -rf target
+          {
+            echo "LAKE_CACHE_DIR=$RUNNER_TEMP/lake-cache"
+            echo "PROJECT=$RUNNER_TEMP/planproj"
+          } >> "$GITHUB_ENV"
+          echo "$bin" >> "$GITHUB_PATH"
+          "$bin/zan" --version
+      - name: Make a project that imports Mathlib.Order.Basic
+        run: |
+          cd "$RUNNER_TEMP"
+          zan new planproj --mathlib="$MATHLIB_TAG" --no-artifacts
+          printf 'import Mathlib.Order.Basic\n\ndef hello := "world"\n' > "$PROJECT/Planproj/Basic.lean"
+          cd "$PROJECT"
+          cat lean-toolchain lakefile.toml
+          root=$(zan toolchain which lean)
+          echo "TOOLCHAIN=${root%/bin/lean}" >> "$GITHUB_ENV"
+      - name: Check after zan cache get --needed, then after zan cache get
+        working-directory: ${{ runner.temp }}/planproj
+        run: |
+          out="$RUNNER_TEMP/plan-cache"
+          mkdir -p "$out"
+          status=0
+          fail() { echo "::error::$1"; status=1; }
+          ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+          # stage NAME MODULE TARGET...: count the .hash files, compare
+          # the traces, check that MODULE is the same tree as its trace,
+          # and check the plan of `lake build TARGET...` against the build.
+          stage() {
+            local name=$1 module=$2
+            shift 2
+            echo "::group::$name"
+            {
+              echo "### $name"
+              echo
+              echo "| package | .olean | .olean.hash | .ilean.hash |"
+              echo "| --- | --- | --- | --- |"
+              for d in .lake/packages/*/; do
+                count() { find "$d.lake/build" -name "$1" 2>/dev/null | wc -l; }
+                echo "| $(basename "$d") | $(count '*.olean') | $(count '*.olean.hash') | $(count '*.ilean.hash') |"
+              done
+              echo
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            # The traces, before Lake runs and writes any .hash file.
+            zan-dev trace-diff . --toolchain "$TOOLCHAIN" --tools "$RUNNER_TEMP/probe-tools" \
+              --json > "$out/$name-trace-diff.json" || true
+            jq -c '.counts' "$out/$name-trace-diff.json"
+            class=$(jq -r --arg m "$module" '.modules[] | select(.module == $m) | .class' "$out/$name-trace-diff.json")
+            echo "$module: $class"
+            # The traces in the Mathlib cache have the depHash and no tree.
+            case $class in
+              same_tree | same_dep_hash) ;;
+              *) fail "$name: $module is ${class:-missing}, not the same as its trace" ;;
+            esac
+            [ "$(jq '.counts.differs' "$out/$name-trace-diff.json")" = 0 ] || fail "$name: some traces differ"
+            # The plan, two times: the second run finds the files in the
+            # page cache.
+            for run in 1 2; do
+              start=$(date +%s%N)
+              zan --json plan "$@" | jq -c 'select(.type == "result") | .data' > "$out/$name.json" \
+                || fail "$name: zan plan failed"
+              echo "zan plan, run $run: $(ms "$start") ms" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
+            jq -c '.counts' "$out/$name.json"
+            jq -r '"exact: \(.exact) \(.why_not_exact // "")"' "$out/$name.json"
+            start=$(date +%s%N)
+            if ! lake build -v "$@" > "$out/$name.log" 2>&1; then
+              tail -40 "$out/$name.log"
+              fail "$name: lake build failed"
+            fi
+            echo "lake build: $(ms "$start") ms" | tee -a "$GITHUB_STEP_SUMMARY"
+            zan-dev plan-check "$out/$name.json" "$out/$name.log" \
+              || fail "$name: the plan does not match the build"
+            echo "::endgroup::"
+          }
+
+          zan cache get --needed
+          # The default target: Mathlib is up to date, the project builds.
+          stage needed Mathlib.Order.Basic
+          jq -e .exact "$out/needed.json" > /dev/null || fail "needed: the plan is not exact"
+          jq -e '.builds | map(.module) | index("Planproj.Basic")' "$out/needed.json" > /dev/null \
+            || fail "needed: Planproj.Basic is not in the list builds of the plan"
+
+          zan cache get
+          stage all Mathlib.Order.Basic Mathlib
+          [ "$(jq '.counts.builds + .counts.restores + .counts.may_build' "$out/all.json")" = 0 ] \
+            || fail "all: the plan of Mathlib builds or restores modules"
+          # Two modules of ProofWidgets need the custom target widgetJsAll.
+          # zan takes its hash from the tree of the trace, and the traces of
+          # the cache have only the depHash (an .ltar file keeps only the
+          # hash). So these two modules and all their importers are unknown,
+          # and the plan of all of Mathlib is not exact. Check that this is
+          # the only cause.
+          [ "$(jq -c '[.unknown[] | select(.kind != "import") | .module]' "$out/all.json")" \
+            = '["ProofWidgets.Compat","ProofWidgets.Util"]' ] \
+            || fail "all: other modules are unknown for their own reason"
+          jq -e '[.unknown[] | select(.kind == "custom-target")
+                  | .reason | test("widgetJsAll.*only the depHash")] | all' "$out/all.json" > /dev/null \
+            || fail "all: the reason of the two unknown modules is not the custom target"
+          jq -e '.counts.up_to_date + .counts.unknown == 9117' "$out/all.json" > /dev/null \
+            || fail "all: the plan does not have the 9117 modules"
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trace-diff-cache-${{ env.MATHLIB_TAG }}
+          path: ${{ runner.temp }}/plan-cache
           if-no-files-found: warn
           retention-days: 14
