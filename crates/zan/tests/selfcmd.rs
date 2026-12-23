@@ -407,7 +407,8 @@ fn install_makes_no_elan_next_to_an_elan() {
             assert!(out.status.success(), "{err}");
             assert!(err.starts_with(start), "{err}");
             let line = format!(
-                "elan is installed in {name}. zan does not change it, and VS Code keeps using elan"
+                "elan is installed in {name}, and VS Code keeps using elan. \
+                 To use zan in VS Code, run `zan self install --as-elan`"
             );
             assert_eq!(err.lines().last(), Some(line.as_str()), "{err}");
         }
@@ -495,20 +496,405 @@ fn a_proxy_of_the_receipt_is_the_installed_zan() {
     assert_eq!(plan.binary, zan);
 }
 
+/// The files below `dir` with their bytes and times.
+fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else {
+                let data = fs::read(entry.path()).unwrap();
+                found.push((entry.path(), data, meta.modified().unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Wait until `dir` has the files `want`. On Windows `cmd` deletes a name
+/// of the running zan a moment after zan exits.
+fn wait_for_files(dir: &Path, want: &[(PathBuf, Vec<u8>, std::time::SystemTime)]) {
+    for _ in 0..40 {
+        if files(dir) == want {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let names = |list: &[(PathBuf, Vec<u8>, std::time::SystemTime)]| {
+        list.iter()
+            .map(|(path, data, time)| format!("{} {} {time:?}", path.display(), data.len()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&files(dir)), names(want));
+    panic!("the bytes differ");
+}
+
+/// An elan with three programs and its settings.
+fn fake_elan(root: &Path) -> PathBuf {
+    let elan = root.join(".elan");
+    let bin = elan.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(proxy(&bin, "elan"), "the elan program").unwrap();
+    for name in ["lean", "lake"] {
+        fs::hard_link(proxy(&bin, "elan"), proxy(&bin, name)).unwrap();
+    }
+    fs::write(elan.join("settings.toml"), "version = \"12\"\n").unwrap();
+    fs::write(elan.join("env"), "export PATH\n").unwrap();
+    elan
+}
+
+/// `zan self install --as-elan` puts zan at the names of elan, a second run
+/// changes nothing, and `zan elan restore` gives back each file.
 #[test]
-fn install_as_elan_is_not_available() {
+fn install_as_elan_and_restore() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let bin = root.join("bin");
+    let zan = copy_zan(&bin);
+    let elan = fake_elan(root);
+    let elan_bin = elan.join("bin");
+    let before = files(&elan);
+
+    let install = ["self", "install", "--as-elan"];
+    let out = run_on_path(&zan, root, &install, &[&elan_bin, &bin]);
+    let err = tidy(root, &text(&out.stderr));
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(
+            "Put zan at 8 names in ~/.elan/bin, so VS Code uses zan. \
+             To undo it, run `zan elan restore`"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("keeps using elan"), "{err}");
+    assert!(!err.contains("warning"), "{err}");
+    assert!(!proxy(&bin, "elan").exists());
+    for name in ["elan", "lean", "lake"] {
+        assert!(fs::read(proxy(&elan_bin, name)).unwrap() == fs::read(BIN).unwrap());
+    }
+
+    // The path that vscode-lean4 always uses now runs zan as elan.
+    let out = run_on_path(
+        &proxy(&elan_bin, "elan"),
+        root,
+        &["--version"],
+        &[&elan_bin],
+    );
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.starts_with("elan 4.") && stdout.contains("(zan "),
+        "{stdout}"
+    );
+
+    let out = run_on_path(&zan, root, &install, &[&elan_bin, &bin]);
+    let err = tidy(root, &text(&out.stderr));
+    assert!(
+        err.contains("The programs in ~/.elan/bin are this zan"),
+        "{err}"
+    );
+    let out = run_on_path(&zan, root, &["doctor"], &[&elan_bin, &bin]);
+    let doctor = text(&out.stdout) + &text(&out.stderr);
+    assert!(
+        tidy(root, &doctor).contains(
+            "the programs in ~/.elan/bin are zan, so VS Code uses zan. \
+             `zan elan restore` undoes it"
+        ),
+        "{doctor}"
+    );
+
+    // An installer of elan writes its file again. zan tells how to take it.
+    fs::remove_file(proxy(&elan_bin, "lake")).unwrap();
+    fs::write(proxy(&elan_bin, "lake"), "a new elan").unwrap();
+    let out = run_on_path(&zan, root, &["doctor"], &[&elan_bin, &bin]);
+    let doctor = text(&out.stdout) + &text(&out.stderr);
+    assert!(doctor.contains("but lake is not zan now"), "{doctor}");
+    assert!(
+        doctor.contains("`zan self install --as-elan`, or `zan elan restore`"),
+        "{doctor}"
+    );
+    let out = run_on_path(&zan, root, &install, &[&elan_bin, &bin]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    let out = run_on_path(&zan, root, &["elan", "restore"], &[&elan_bin, &bin]);
+    let err = tidy(root, &text(&out.stderr));
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err, "Gave 3 names in ~/.elan/bin back to elan\n");
+    let mut want = before;
+    for file in &mut want {
+        if file.0 == proxy(&elan_bin, "lake") {
+            file.1 = b"a new elan".to_vec();
+            file.2 = fs::metadata(&file.0).unwrap().modified().unwrap();
+        }
+    }
+    wait_for_files(&elan, &want);
+
+    let out = run(&zan, root, &["elan", "restore"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(err, "zan has no name of elan. zan changed nothing\n");
+}
+
+/// `brew upgrade` puts a new zan in a new directory and removes the old one.
+/// It does not know the names in `~/.elan/bin`, which are still the old zan.
+#[test]
+fn doctor_finds_an_old_zan_at_the_names_of_elan() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let elan = fake_elan(root);
+    let elan_bin = elan.join("bin");
+    let before = files(&elan);
+    let old = root.join("Cellar/zan/0.0.1/bin");
+    let new = root.join("Cellar/zan/0.0.2/bin");
+    let install = ["self", "install", "--as-elan"];
+    let zan = copy_zan(&old);
+    let out = run_on_path(&zan, root, &install, &[&elan_bin, &old]);
+    let err = tidy(root, &text(&out.stderr));
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(
+            "Homebrew does not know the names of elan. After it updates zan, \
+             run `zan self install --as-elan`. Before it removes zan, run `zan elan restore`"
+        ),
+        "{err}"
+    );
+    let readme = fs::read_to_string(elan.join("zan-takeover/README.txt")).unwrap();
+    assert!(readme.contains("do it by hand"), "{readme}");
+
+    let zan = copy_zan(&new);
+    fs::remove_dir_all(root.join("Cellar/zan/0.0.1")).unwrap();
+    // The test has one zan, so the list and one name get the old one.
+    let list = elan.join("zan-takeover.json");
+    let current = format!("\"version\": \"{}\"", env!("CARGO_PKG_VERSION"));
+    let json = fs::read_to_string(&list).unwrap();
+    assert!(json.contains(&current), "{json}");
+    fs::write(&list, json.replace(&current, "\"version\": \"0.0.1\"")).unwrap();
+    fs::remove_file(proxy(&elan_bin, "lake")).unwrap();
+    let marker = "zan-proxy-marker 5c1e: zan self install.";
+    fs::write(proxy(&elan_bin, "lake"), marker).unwrap();
+
+    let doctor = || {
+        let out = run_on_path(&zan, root, &["doctor"], &[&elan_bin, &new]);
+        tidy(root, &(text(&out.stdout) + &text(&out.stderr)))
+    };
+    let shown = doctor();
+    let want = format!(
+        "the programs in ~/.elan/bin are zan 0.0.1, but this zan is {}, \
+         so VS Code uses another version",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(shown.contains(&want), "{shown}");
+    assert!(shown.contains("`zan self install --as-elan`"), "{shown}");
+
+    let out = run_on_path(&zan, root, &install, &[&elan_bin, &new]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let shown = doctor();
+    assert!(
+        shown.contains("the programs in ~/.elan/bin are zan, so VS Code uses zan"),
+        "{shown}"
+    );
+    let out = run_on_path(&zan, root, &["elan", "restore"], &[&elan_bin, &new]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    wait_for_files(&elan, &before);
+}
+
+/// The programs of the elan that [`working_elan`] makes, in the order in
+/// which zan changes them.
+const ELAN_NAMES: [&str; 7] = [
+    "lean",
+    "lake",
+    "leanc",
+    "leanmake",
+    "leanchecker",
+    "lean-beam",
+    "elan",
+];
+
+/// Make a program that runs with no arguments and prints one line.
+fn small_program(path: &Path, name: &str) {
+    #[cfg(unix)]
+    common::write_program(path, &format!("#!/bin/sh\necho the {name} program\n"));
+    #[cfg(windows)]
+    {
+        let _ = name;
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        fs::copy(system.join("System32").join("hostname.exe"), path).unwrap();
+    }
+}
+
+/// An elan with programs that run, and one toolchain.
+fn working_elan(root: &Path) -> PathBuf {
+    let elan = root.join(".elan");
+    let bin = elan.join("bin");
+    let toolchain = elan.join("toolchains/leanprover--lean4---v4.37.1/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&toolchain).unwrap();
+    small_program(&proxy(&toolchain, "lean"), "lean");
+    small_program(&proxy(&bin, "elan"), "elan");
+    for name in &ELAN_NAMES[..6] {
+        fs::hard_link(proxy(&bin, "elan"), proxy(&bin, name)).unwrap();
+    }
+    fs::write(elan.join("settings.toml"), "version = \"12\"\n").unwrap();
+    elan
+}
+
+/// Check that each name in `bin` is a full elan or a full zan, and that
+/// `elan` and `lean` run. Gives the number of names that are zan.
+fn programs_work(root: &Path, bin: &Path) -> usize {
+    let size = |path: &Path| fs::metadata(path).unwrap().len();
+    let is_zan = |name: &str| size(&proxy(bin, name)) == size(Path::new(BIN));
+    let mut count = 0;
+    for name in ELAN_NAMES {
+        let file = proxy(bin, name);
+        if is_zan(name) {
+            count += 1;
+            assert!(fs::read(&file).unwrap() == fs::read(BIN).unwrap(), "{name}");
+        }
+    }
+    let run = |name: &str, args: &[&str]| {
+        let out = command(&proxy(bin, name), root, args)
+            .current_dir(root)
+            .env("PATH", bin)
+            .env_remove("LEAN_RECURSION_COUNT")
+            .env("ELAN_TOOLCHAIN", "leanprover/lean4:v4.37.1")
+            .output()
+            .unwrap();
+        let shown = text(&out.stdout);
+        assert!(out.status.success(), "{name}: {}", text(&out.stderr));
+        assert!(!shown.is_empty(), "{name}");
+        shown
+    };
+    if is_zan("elan") {
+        let shown = run("elan", &["--version"]);
+        assert!(shown.contains("(zan "), "{shown}");
+    } else {
+        run("elan", &[]);
+    }
+    let shown = run("lean", &[]);
+    if cfg!(unix) {
+        let want = if is_zan("lean") { "lean" } else { "elan" };
+        assert_eq!(shown, format!("the {want} program\n"));
+    }
+    count
+}
+
+/// Start zan with `args`, and kill it when `now` is true. Tells if zan was
+/// still running.
+fn kill_when(zan: &Path, root: &Path, args: &[&str], now: impl Fn() -> bool) -> bool {
+    let mut child = command(zan, root, args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    while !now() {
+        if child.try_wait().unwrap().is_some() {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    let _ = child.kill();
+    !child.wait().unwrap().success()
+}
+
+/// A kill of the real zan while it takes the names of elan, or gives them
+/// back, leaves an `elan` and a `lean` that run. `zan elan restore` then
+/// gives back each file, with the same bytes and the same time.
+///
+/// The test kills zan when the kept file of one name appears, or goes away.
+/// The kill then comes between two names, or a moment later.
+#[test]
+fn a_killed_takeover_leaves_programs_that_work() {
+    // On Windows zan makes copies, so fewer names keep the test short.
+    let step = if cfg!(windows) { 3 } else { 1 };
+    for restore in [false, true] {
+        let mut between = 0;
+        for round in 0..10 {
+            for name in ELAN_NAMES.iter().step_by(step) {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path();
+                let zan = copy_zan(&root.join("bin"));
+                let elan = working_elan(root);
+                let bin = elan.join("bin");
+                let before = files(&elan);
+                let kept = proxy(&elan.join("zan-takeover"), name);
+                let take = ["self", "install", "--as-elan"];
+                let give = ["elan", "restore"];
+                let killed = if restore {
+                    let out = run(&zan, root, &take);
+                    assert!(out.status.success(), "{}", text(&out.stderr));
+                    assert_eq!(programs_work(root, &bin), ELAN_NAMES.len());
+                    kill_when(&zan, root, &give, || !kept.exists())
+                } else {
+                    kill_when(&zan, root, &take, || kept.exists())
+                };
+                let count = programs_work(root, &bin);
+                if killed && count > 0 && count < ELAN_NAMES.len() {
+                    between += 1;
+                }
+                let out = run(&zan, root, &give);
+                assert!(out.status.success(), "{}", text(&out.stderr));
+                wait_for_files(&elan, &before);
+                assert_eq!(programs_work(root, &bin), 0);
+            }
+            if between > 0 {
+                break;
+            }
+            assert!(round < 9, "no kill came between two names");
+        }
+    }
+}
+
+/// `zan self uninstall` gives the names back to elan.
+#[test]
+fn uninstall_restores_elan() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let zan = install(root);
+    let bin = root.join("bin");
+    let elan = fake_elan(root);
+    let elan_bin = elan.join("bin");
+    let before = files(&elan);
+    let path: [&Path; 2] = [&elan_bin, &bin];
+    let out = run_on_path(&zan, root, &["self", "install", "--as-elan"], &path);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_ne!(files(&elan), before);
+
+    let out = run_on_path(&zan, root, &["self", "uninstall"], &path);
+    let err = tidy(root, &text(&out.stderr));
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("Gave 3 names in ~/.elan/bin back to elan"),
+        "{err}"
+    );
+    wait_for_files(&elan, &before);
+    if cfg!(unix) {
+        assert!(!bin.exists());
+        assert!(!root.join("zan-home").exists());
+    }
+}
+
+/// With no elan, `--as-elan` needs no takeover: the `elan` next to zan is
+/// enough, and zan makes no home of elan.
+#[test]
+fn install_as_elan_with_no_elan() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let bin = root.join("bin");
     let zan = copy_zan(&bin);
     let out = run_on_path(&zan, root, &["self", "install", "--as-elan"], &[&bin]);
     let err = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("Made 9 proxies in "), "{err}");
     assert!(
-        err.starts_with("error: `zan self install --as-elan` is not available in zan "),
+        err.contains("elan is not installed, so the `elan` next to zan is enough"),
         "{err}"
     );
-    assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+    assert!(!root.join(".elan").exists());
 }
 
 #[test]

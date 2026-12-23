@@ -6,7 +6,8 @@
 //! SHA-256 against the checksum file of the release and then replaces the
 //! binary and the proxies. [`uninstall`] removes what the installer added.
 //!
-//! zan never changes the files of elan. A zan that a package manager
+//! zan does not change the programs of elan, except when the user asks for
+//! [`take_over`]. [`restore`] gives each file back. A zan that a package manager
 //! installed has no receipt. `zan self update` then tells the user to use
 //! the package manager, and [`uninstall`] keeps the binary. `cargo install`
 //! gives only the binary, so [`link_proxies`] makes the proxies next to it.
@@ -19,6 +20,7 @@ mod proxies;
 mod receipt;
 mod release;
 mod replace;
+mod takeover;
 mod uninstall;
 mod update;
 mod version;
@@ -36,6 +38,10 @@ pub use release::{
     parse_releases,
 };
 pub use replace::{Replaced, cleanup_old, same_file};
+pub use takeover::{
+    Restored, Status, TAKEOVER, TakenOver, original_elan, own_takeovers, restore, take_over,
+    takeover_status, takeovers,
+};
 pub use uninstall::{Plan, Removed, plan_uninstall, uninstall};
 pub use update::{Update, UpdateOptions, update};
 pub use version::Version;

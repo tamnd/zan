@@ -329,6 +329,9 @@ pub enum Command {
     /// Update, install or remove zan.
     #[command(subcommand, name = "self")]
     Zan(SelfCommand),
+    /// Give the names that `zan self install --as-elan` took back to elan.
+    #[command(subcommand)]
+    Elan(ElanCommand),
     /// Find problems in the environment and show how to fix them.
     Doctor(DoctorArgs),
     /// Write a shell completion script to stdout.
@@ -831,9 +834,10 @@ pub enum SelfCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Install the proxies, or take over the `elan` name.
+    /// Make the proxies next to zan, or take over the names of elan.
     Install {
-        /// Take over the `elan` name after zan moves the state of elan.
+        /// Also put zan at the names in the `bin` directory of elan, so
+        /// that VS Code runs zan. `zan elan restore` undoes it.
         #[arg(long)]
         as_elan: bool,
     },
@@ -848,6 +852,13 @@ pub enum SelfCommand {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+}
+
+/// Subcommands of `zan elan`.
+#[derive(Debug, Subcommand)]
+pub enum ElanCommand {
+    /// Undo `zan self install --as-elan`: put each file of elan back.
+    Restore,
 }
 
 /// Arguments of `zan doctor`.
@@ -935,6 +946,7 @@ impl Command {
             Self::Pool(_) => ("pool", None),
             Self::Serve(_) => ("serve", None),
             Self::Zan(sub) => ("self", Some(sub.name())),
+            Self::Elan(sub) => ("elan", Some(sub.name())),
             Self::Doctor(_) => ("doctor", None),
             Self::GenerateShellCompletion(_) => ("generate-shell-completion", None),
             Self::Help(_) => ("help", None),
@@ -986,6 +998,14 @@ impl ToolCommand {
             Self::Run { .. } => "run",
             Self::Install { .. } => "install",
             Self::List => "list",
+        }
+    }
+}
+
+impl ElanCommand {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Restore => "restore",
         }
     }
 }

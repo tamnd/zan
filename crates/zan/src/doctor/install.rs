@@ -296,8 +296,12 @@ pub(super) fn elan(d: &mut Doctor<'_>) {
     let elan = home
         .join("bin")
         .join(format!("elan{}", std::env::consts::EXE_SUFFIX));
-    if elan.is_file() && !zan_self::is_zan_binary(&elan) {
-        detail.push_str("; VS Code uses elan, not zan");
+    let taken = match &d.exe {
+        Some(exe) => zan_self::takeover_status(&home, exe, &Version::current()),
+        None => Ok(None),
+    };
+    if matches!(taken, Ok(None)) && elan.is_file() && !zan_self::is_zan_binary(&elan) {
+        detail.push_str("; VS Code uses elan, not zan. `zan self install --as-elan` changes it");
     }
     let elan_bin = home.join("bin");
     let active = d
@@ -308,6 +312,69 @@ pub(super) fn elan(d: &mut Doctor<'_>) {
         let _ = write!(detail, "; {} comes first on PATH", d.show(&elan_bin));
     }
     d.push(Check::ok("elan", "home", detail));
+    if let Some(check) = takeover(d, &elan_bin, taken) {
+        d.push(check);
+    }
+}
+
+/// The names of elan that `zan self install --as-elan` took. An installer of
+/// elan can write its files again, and a package manager can update zan
+/// but not these names.
+fn takeover(
+    d: &Doctor<'_>,
+    bin: &Path,
+    status: Result<Option<zan_self::Status>, zan_self::Error>,
+) -> Option<Check> {
+    const AGAIN: &str = "`zan self install --as-elan`, or `zan elan restore` to give them to elan";
+    let status = match status {
+        Ok(status) => status?,
+        Err(e) => {
+            let e = e.to_diagnostic();
+            let mut check = Check::warn("elan", "names", e.message().to_owned()).code(e.code());
+            if let Some(hint) = e.hints().first() {
+                check = check.fix(hint.clone());
+            }
+            return Some(check);
+        }
+    };
+    if status.changed.is_empty() && !status.outdated.is_empty() {
+        let current = Version::current().to_string();
+        let detail = if status.version == current {
+            format!(
+                "the programs in {} are another build of zan {current} than this zan, and VS Code uses them",
+                d.show(bin)
+            )
+        } else {
+            format!(
+                "the programs in {} are zan {}, but this zan is {current}, so VS Code uses another version",
+                d.show(bin),
+                status.version
+            )
+        };
+        return Some(Check::warn("elan", "names", detail).fix(AGAIN));
+    }
+    if status.changed.is_empty() {
+        return Some(Check::ok(
+            "elan",
+            "names",
+            format!(
+                "the programs in {} are zan, so VS Code uses zan. `zan elan restore` undoes it",
+                d.show(bin)
+            ),
+        ));
+    }
+    let names: Vec<_> = status
+        .changed
+        .iter()
+        .filter_map(|p| p.file_stem())
+        .map(|n| n.to_string_lossy())
+        .collect();
+    let detail = format!(
+        "zan took over the names in {}, but {} not zan now",
+        d.show(bin),
+        list_is(&names.iter().map(AsRef::as_ref).collect::<Vec<_>>())
+    );
+    Some(Check::warn("elan", "names", detail).fix(AGAIN))
 }
 
 /// A shell and the files where its completions for zan can be.

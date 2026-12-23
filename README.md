@@ -59,7 +59,7 @@ zan new --mathlib my-project
 
 - Your projects stay ordinary Lean projects. Someone without zan can open and build them.
 - `lean`, `lake` and VS Code work as before.
-- You can keep elan. zan finds the versions that elan installed and never deletes them.
+- You can keep elan. zan finds the versions that elan installed and never deletes them. VS Code then keeps using elan. To use zan there, run `zan self install --as-elan`, and `zan elan restore` undoes it.
 - When something is wrong, `zan doctor` tells you what to fix.
 
 Read the [documentation](https://zan.tamnd.com/docs/) for the rest, and the [roadmap](https://zan.tamnd.com/roadmap) for what comes next.

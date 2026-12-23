@@ -243,15 +243,17 @@ fn uninstall(names: &[&str], cx: &Context, _: &GlobalArgs, out: &Output) -> Exit
 /// must not say to run `elan`: it names elan by its path, or the directory
 /// of the toolchain if elan is not there.
 fn owned_by_elan(cx: &Context, name: &str, dir: &Path) -> Diagnostic {
-    let elan = cx.dirs.elan_home.as_ref().map(|home| {
-        home.join("bin")
-            .join(format!("elan{}", std::env::consts::EXE_SUFFIX))
+    let elan = cx.dirs.elan_home.as_ref().and_then(|home| {
+        let elan = home
+            .join("bin")
+            .join(format!("elan{}", std::env::consts::EXE_SUFFIX));
+        (elan.is_file() && !zan_self::is_zan_binary(&elan))
+            .then_some(elan)
+            .or_else(|| zan_self::original_elan(home))
     });
     let hint = match elan {
-        Some(elan) if elan.is_file() && !zan_self::is_zan_binary(&elan) => {
-            format!("Run `{} toolchain uninstall {name}`", elan.display())
-        }
-        _ => format!("Remove the directory `{}`", dir.display()),
+        Some(elan) => format!("Run `{} toolchain uninstall {name}`", elan.display()),
+        None => format!("Remove the directory `{}`", dir.display()),
     };
     Diagnostic::new(
         Code::UnknownToolchain,

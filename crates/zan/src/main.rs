@@ -44,7 +44,9 @@ mod toolchain;
 mod update;
 mod why_rebuild;
 
-use zan_cli::args::{CacheCommand, Command, GlobalArgs, SelfCommand, ToolchainCommand};
+use zan_cli::args::{
+    CacheCommand, Command, ElanCommand, GlobalArgs, SelfCommand, ToolchainCommand,
+};
 use zan_cli::{OverrideError, Personality};
 use zan_errors::{Diagnostic, Exit};
 use zan_output::{Environment, Event, Mode, Painter, Printer, Style};
@@ -87,6 +89,7 @@ const AVAILABLE: &[&str] = &[
     "self update",
     "self install",
     "self uninstall",
+    "elan restore",
     "doctor",
     "generate-shell-completion",
     "help",
@@ -188,7 +191,10 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             &cli.global,
             &out,
         )),
-        Command::Zan(SelfCommand::Install { as_elan }) => selfcmd::install(as_elan, &out),
+        Command::Zan(SelfCommand::Install { as_elan }) => {
+            out.finish(selfcmd::install(as_elan, &out))
+        }
+        Command::Elan(ElanCommand::Restore) => out.finish(selfcmd::restore_elan(&out)),
         Command::Zan(SelfCommand::Uninstall { purge, yes }) => {
             selfcmd::uninstall(purge, yes, &cli.global, &out)
         }

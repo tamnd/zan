@@ -172,16 +172,22 @@ fn check_version(path: &Path, version: &Version) -> Result<(), Error> {
 
 /// Move `from` to `to`. If `to` exists, it is replaced.
 ///
-/// On Windows zan first renames `to` to `<to>.old-<pid>`, because Windows
-/// does not let a program replace a running executable. If the second rename
-/// fails, zan moves the old file back.
+/// One rename does this, so `to` exists at all times. Windows does not let a
+/// program replace a running executable. If the rename fails there, zan first
+/// renames `to` to `<to>.old-<pid>`. If the second rename then fails, zan
+/// moves the old file back.
 ///
 /// Another process can hold a file open for a short time without
 /// `FILE_SHARE_DELETE`, for example a virus scanner. Then a rename fails, so
 /// zan tries each rename again for a short time (see
 /// [`zan_fs::rename`]).
-fn put(from: &Path, to: &Path) -> Result<(), Error> {
+pub(crate) fn put(from: &Path, to: &Path) -> Result<(), Error> {
     if cfg!(windows) && to.exists() {
+        #[allow(clippy::disallowed_methods, reason = "a failure has its own way below")]
+        let replaced = fs::rename(from, to).is_ok();
+        if replaced {
+            return Ok(());
+        }
         let mut aside = to.as_os_str().to_owned();
         aside.push(format!(".old-{}", std::process::id()));
         let aside = PathBuf::from(aside);
@@ -204,9 +210,9 @@ pub(crate) fn relink(binary: &Path, link: &Path, temp: &Path) -> Result<(), Erro
     if fs::hard_link(binary, temp).is_err() {
         fs::copy(binary, temp).map_err(Error::io("copy", binary))?;
     }
-    put(guard.path(), link)?;
-    guard.take();
-    Ok(())
+    // A rename does nothing if both names are the same file. The guard then
+    // removes the temporary name.
+    put(guard.path(), link)
 }
 
 /// Replace the binary of `receipt` with `data`, which is zan `version`.
