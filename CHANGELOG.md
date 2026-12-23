@@ -13,7 +13,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### For zan developers
 
 - The plan of an executable now has its root module and the imports of the root, with the settings of the executable, as Lake builds them. If a library also has the root, zan plans it only if that library is in the same package and builds it the same. The link of the executable is still not planned.
-- CI on Windows tests block cloning on a Dev Drive (ReFS). No command of zan uses clones on Windows yet, and `zan doctor` now says so in place of "clone works".
+- CI on Windows tests block cloning on a Dev Drive (ReFS). No command of zan uses clones on Windows, and `zan doctor` now says so in place of "clone works".
+
+### Changed
+
+- On Windows, `zan doctor` now says what an administrator gives up with a Defender exclusion for the store, and that the `.lake` directory of a project is not in the store. If the real-time protection of Defender is off, it says so in place of the command. The command is now also correct for a path that contains a quote. zan only shows the command, and never runs it or changes a Defender setting.
 
 ## 0.0.10 - 2026-12-23
 
