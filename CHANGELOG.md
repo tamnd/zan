@@ -31,6 +31,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Fixed
 
+- After the first `zan cache get` or `zan sync` in new clones, the next run uses the record of the Mathlib cache again. Before, `leantar` made the `.lake` directory of each new package after zan took the stamp of the package, so the next run read all files again. For Mathlib on a busy host, that took 1m47s instead of 0.2s.
+- The note of `zan sync --check` about the build of one package now says "a cloud release of it", not "of one of them".
 - An empty `MATHLIB_CACHE_DIR` is the same as no `MATHLIB_CACHE_DIR` for `lake exe cache` too. Before, Lake got the empty value, but `zan cache get` used the directory in the store.
 - zan repairs a damaged repository in its Git store. Before, a repository with no `config` file stopped each command that needed the package, with an internal error, until you removed the directory. This could happen when zan was killed and `zan cache clean` ran while its `git` was still at work.
 - The hint of Z0404 no longer names the setting `toolchain-match`, which does not exist. The hints of Z0404 and Z0406 now give a command that works, for example `zan toolchain pin v4.37.0`.
