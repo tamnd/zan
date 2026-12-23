@@ -13,6 +13,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - A new crate, `zan-plan`, makes the plan of `lake build TARGETS` with the rules of the Lake source. `zan-dev plan` prints a plan, and `zan-dev plan-check` compares it with the log of the `lake build -v` that ran after it. `zan-dev trace-diff` now needs `LAKE_CACHE_DIR`. The `trace_diff` workflow checks the plan against the real Lake in 13 cases and after `zan cache get`.
 - zan computes the job of `widgetJsAll`, the custom target of the ProofWidgets libraries, for the two ProofWidgets lakefiles that it knows (by SHA-256) and Lake v4.36.0 to v4.38.0-rc2. A new plan list, "mismatch", has the modules whose saved trace does not match this job; `zan-dev plan-check` and `trace-diff` fail for it unless `--expect-mismatch MODULE` names the module. The plan of all of Mathlib after `zan cache get` is now exact. A weekly job plans the newest Mathlib tag and fails for a lakefile that zan does not know.
 - `zan_trace::ImportInfo` adds each import to its traces in place, with the same result as Lake. So `zan plan` no longer slows down with a root module that imports very many modules, such as `Mathlib`.
+- A new weekly workflow, `long-paths.yml`, runs the real `lean`, `lake`, clang and git on Windows with paths over 260 characters. It fails if a result is not the one that the README and `zan doctor` give.
 
 ### Added
 
@@ -39,6 +40,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - A download no longer fails with HTTP 416 when the connection breaks after the last byte, as `zan new --mathlib` did once with Z0102. zan now treats a body as complete when it has all the bytes, or when the server answers the request for the rest with a 416 for the same size. Any other 416 to that request makes zan download the file again from the first byte, once.
 - On Windows, zan tries again when a virus scanner, an editor or a running build has a file open that zan must rename or remove. It waits up to 5 seconds for one file. When many files stay in use, it stops the waits after 10 seconds in all. If the file is still in use, the error is Z0508 and names the file.
 - After a kill of zan, its git can run on for a moment. The next `zan update`, `zan upgrade` or `zan sync` now waits until that git ends, and no longer stops with "Directory not empty" (Z0901). If zan cannot remove an old temporary copy of a package, it gives a warning (Z0513) and goes on.
+- On Windows, zan checks out a package that has files with a path over 260 characters. Before, git stopped with "Filename too long". Lean and Lake still fail on such a path, so keep your projects in a short directory.
+- On Windows, `zan doctor` no longer tells you to turn on `LongPathsEnabled`, because the setting does not help Lean or Lake. It now gives a warning if the build files of your project can have paths over 260 characters. The hint gives the longest project path that works.
 
 ## 0.0.9 - 2026-12-23
 

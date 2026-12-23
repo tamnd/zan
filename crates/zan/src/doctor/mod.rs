@@ -27,6 +27,7 @@ use crate::toolchain::Context;
 
 mod hosts;
 mod install;
+mod paths;
 mod report;
 mod store;
 mod system;
@@ -80,6 +81,8 @@ struct Check {
     fix: Option<String>,
     /// The error code of the problem, if it has one.
     code: Option<Code>,
+    /// A field that is only in the JSON.
+    extra: Option<(&'static str, Value)>,
 }
 
 impl Check {
@@ -91,6 +94,7 @@ impl Check {
             detail,
             fix: None,
             code: None,
+            extra: None,
         }
     }
 
@@ -116,15 +120,24 @@ impl Check {
         self
     }
 
+    fn extra(mut self, name: &'static str, value: Value) -> Self {
+        self.extra = Some((name, value));
+        self
+    }
+
     fn to_json(&self) -> Value {
-        json!({
+        let mut data = json!({
             "area": self.area,
             "check": self.name,
             "status": self.status.as_str(),
             "detail": self.detail,
             "fix": self.fix,
             "code": self.code.map(Code::as_str),
-        })
+        });
+        if let Some((name, value)) = &self.extra {
+            data[*name] = value.clone();
+        }
+        data
     }
 }
 

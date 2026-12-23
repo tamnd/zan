@@ -86,7 +86,9 @@ const CLEARED_VARS: [&str; 11] = [
 /// - the allowed protocols, for each command, also for the fetches that git
 ///   starts by itself;
 /// - no terminal prompt (`GIT_TERMINAL_PROMPT=0`);
-/// - no automatic `gc` and maintenance in the store.
+/// - no automatic `gc` and maintenance in the store;
+/// - on Windows, paths over 260 characters (`core.longpaths`). zan gives it
+///   on the command line of each git command, and writes it in no config.
 #[derive(Debug, Clone)]
 pub struct Git {
     program: PathBuf,
@@ -266,6 +268,11 @@ impl Git {
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         cmd.envs(self.env.iter().map(|(k, v)| (k, v)));
         cmd.env("LC_ALL", "C").env_remove("LANGUAGE");
+        if cfg!(windows) {
+            // Without it, git for Windows cannot write or read a file with
+            // a path over 260 characters, also when Windows allows it.
+            cmd.args(["-c", "core.longpaths=true"]);
+        }
         if self.stop.is_some() {
             // git skips an empty `askpass` program. The Git Credential
             // Manager reads `GCM_INTERACTIVE`.

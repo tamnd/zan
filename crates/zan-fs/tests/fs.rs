@@ -399,3 +399,35 @@ fn sync_filesystem_runs_on_linux_only() {
         assert!(zan_fs::sync_filesystem(&dir.path().join("missing")).is_err());
     }
 }
+
+/// Windows programs that use the old limit stop at 260 characters.
+#[test]
+fn paths_over_260_characters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let part = "d".repeat(90);
+    let top = tmp.path().join(&part);
+    let dir = top.join(&part).join(&part);
+    fs::create_dir_all(&dir).unwrap();
+    assert!(dir.as_os_str().len() > 260);
+
+    let src = dir.join("src");
+    write_atomic(&src, b"one").unwrap();
+    write_atomic(&src, b"two").unwrap();
+    for mode in [LinkMode::Hardlink, LinkMode::Copy] {
+        let dst = dir.join(mode.as_str());
+        mode.link(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"two");
+    }
+    link_or_copy(LinkMode::Clone, &src, &dir.join("first")).unwrap();
+    zan_fs::rename(dir.join("first"), dir.join("second")).unwrap();
+    zan_fs::remove_file(dir.join("second")).unwrap();
+    assert_eq!(names(&dir), ["copy", "hardlink", "src"]);
+
+    let lock = dir.join("a.lock");
+    let held = LockOptions::exclusive().try_lock(&lock).unwrap();
+    assert!(LockOptions::exclusive().try_lock(&lock).is_err());
+    drop(held);
+    zan_fs::rename(&top, tmp.path().join("moved")).unwrap();
+    zan_fs::remove_dir_all(tmp.path().join("moved")).unwrap();
+    assert_eq!(names(tmp.path()), [""; 0]);
+}

@@ -1,0 +1,55 @@
+name: Long paths
+
+# Run the real lean, lake, clang and git on Windows with paths over 260
+# characters, with the Windows setting LongPathsEnabled on and off
+# (installer/long-paths.ps1). `zan doctor` and the README say which of them
+# work. If a new Lean or a new git for Windows gives another result, the job
+# fails: then change the table in the script, `zan doctor` and the README.
+#
+# It also measures the time of `zan doctor` in a project with the source files
+# of Mathlib, and fails if they add more than 1 second.
+#
+# It downloads a Lean toolchain of 688 MB, so it runs only for the pull
+# requests that change these files. The tests of zan with long paths run in the
+# CI workflow.
+
+on:
+  schedule:
+    - cron: "11 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/long-paths.yml
+      - installer/long-paths.ps1
+      - crates/zan/src/doctor/paths.rs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: long-paths-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  windows:
+    name: Lean, Lake and git (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build -p zan --locked
+      - name: Test long paths
+        shell: pwsh
+        env:
+          ZAN_GITHUB_TOKEN: ${{ github.token }}
+        run: ./installer/long-paths.ps1 -Zan target/debug/zan.exe

@@ -236,6 +236,23 @@ fn pax_path_wins_over_gnu_name() {
     assert!(dest.join("pax").is_file());
 }
 
+/// Windows programs that use the old limit stop at 260 characters.
+#[test]
+fn a_path_over_260_characters() {
+    let name = format!("{0}/{0}/{0}/deep.olean", "n".repeat(90));
+    let tar = Tar::new()
+        .gnu_long(b'L', format!("t/{name}").as_bytes())
+        .file("t/ustar", b"deep")
+        .finish();
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    zan_fetch::extract(&tar[..], &dest, &options()).unwrap();
+    let file = dest.join(name);
+    assert!(file.as_os_str().len() > 260);
+    assert_eq!(fs::read(&file).unwrap(), b"deep");
+    assert!(fs::metadata(&file).unwrap().permissions().readonly());
+}
+
 #[test]
 fn global_pax_header_is_ignored() {
     let tar = Tar::new()

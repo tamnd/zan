@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use zan_output::format;
 
-use super::{Check, Doctor, env};
+use super::{Check, Doctor, env, paths};
 
 /// Mathlib maps about 56,000 memory areas when it loads (B §15).
 const MATHLIB_MAPS: u64 = 56_000;
@@ -230,7 +230,7 @@ pub(super) fn network(d: &mut Doctor<'_>) {
     d.push(Check::ok("network", "settings", parts.join(", ")));
 }
 
-/// Long paths and Developer Mode.
+/// The path length, Developer Mode and Defender. zan only reads the settings.
 pub(super) fn windows(d: &mut Doctor<'_>) {
     if !cfg!(windows) {
         return;
@@ -239,16 +239,10 @@ pub(super) fn windows(d: &mut Doctor<'_>) {
         r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem",
         "LongPathsEnabled",
     );
-    d.push(if long == Some(1) {
-        Check::ok("Windows", "long paths", "long paths are on")
-    } else {
-        Check::warn(
-            "Windows",
-            "long paths",
-            "long paths are off, so Lean can fail on deep .lake paths",
-        )
-        .fix(r"in PowerShell as admin: `New-ItemProperty -Path HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force`")
-    });
+    if let Some(cx) = &d.cx {
+        let check = path_length(&cx.cwd, long);
+        d.push(check);
+    }
     let developer = reg_dword(
         r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
         "AllowDevelopmentWithoutDevLicense",
@@ -274,6 +268,33 @@ pub(super) fn windows(d: &mut Doctor<'_>) {
         );
         d.push(Check::ok("Windows", "defender", detail));
     }
+}
+
+/// The check of the path length for the project at the current directory.
+fn path_length(cwd: &Path, setting: Option<u32>) -> Check {
+    let Ok(root) = zan_toolchain::project_root(cwd) else {
+        return paths::check(cwd, None, setting);
+    };
+    // `store::project` reports a manifest that zan cannot read.
+    let manifest = fs::read(root.join(zan_manifest::DEFAULT_MANIFEST_FILE))
+        .ok()
+        .and_then(|bytes| zan_manifest::parse(&bytes).ok());
+    let packages = root.join(
+        manifest
+            .as_ref()
+            .and_then(|m| m.packages_dir.clone())
+            .unwrap_or_else(|| format!("{}/packages", zan_manifest::DEFAULT_LAKE_DIR)),
+    );
+    let project = paths::Project {
+        root: &root,
+        packages: &packages,
+        mathlib: manifest.is_none_or(|m| {
+            m.packages
+                .iter()
+                .any(|p| p.name.to_string_unescaped() == "mathlib")
+        }),
+    };
+    paths::check(cwd, Some(&project), setting)
 }
 
 /// A `REG_DWORD` value from `reg query`.
