@@ -2185,6 +2185,7 @@ name = "zan-trace"
 version = "0.0.9"
 dependencies = [
  "serde_json",
+ "sha2",
  "tempfile",
  "zan-errors",
  "zan-hash",

@@ -150,6 +150,9 @@ pub enum ExtraDep {
     /// The subtree from the trace on the disk, for a module whose library
     /// or package depends on a custom target. See [`recorded_extra_dep`].
     Recorded(BuildTrace),
+    /// The library needs one custom target whose job zan computes (see
+    /// [`crate::KnownDep`]). The value is the trace of the job.
+    Computed(BuildTrace),
 }
 
 /// The inputs of a module trace that come from the workspace.
@@ -301,17 +304,21 @@ fn libs() -> BuildTrace {
     .fold(BuildTrace::nil("libs"), |t, c| t.mix(BuildTrace::nil(c)))
 }
 
-/// `LeanLib.recBuildExtraDepTargets` with no targets and no `needs`.
+/// `LeanLib.recBuildExtraDepTargets` with no targets and no `needs`, or
+/// with one target whose job zan computes.
 ///
 /// Lake registers the job of the package, so its trace is a leaf. From
 /// v4.37, Lake registers the job of the library too.
 fn extra_dep(epoch: Epoch, input: &ModuleInput<'_>) -> BuildTrace {
     match &input.extra_dep {
         ExtraDep::Recorded(t) => t.clone(),
-        ExtraDep::Plain => {
+        ExtraDep::Plain | ExtraDep::Computed(_) => {
             let package = BuildTrace::nil(format!("@{}:extraDep", input.package));
-            let lib = BuildTrace::nil(format!("{}/{}:extraDep", input.package, input.library))
+            let mut lib = BuildTrace::nil(format!("{}/{}:extraDep", input.package, input.library))
                 .mix(package);
+            if let ExtraDep::Computed(job) = &input.extra_dep {
+                lib = lib.mix(job.clone());
+            }
             if epoch.lib_extra_dep_is_leaf() {
                 lib.without_inputs()
             } else {

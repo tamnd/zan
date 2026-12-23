@@ -87,6 +87,13 @@ pub enum Action {
     /// artifacts, or if another input of the module changed, such as its
     /// options. Each import builds, unpacks an archive, or may build.
     MayBuild(Vec<Name>),
+    /// The input hash that zan computes does not give the saved
+    /// `depHash`, and only the job of a custom target that zan computes
+    /// can explain it (see [`crate::KnownDep`]): a file of the target
+    /// changed, and Lake builds the module, or zan computes the job
+    /// wrongly. The value says why. This is an error of zan until a test
+    /// expects it.
+    Mismatch(String),
     /// zan does not know what Lake does. Ask Lake.
     Unknown(Unknown),
 }

@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use zan_imports::Name;
 use zan_probe::{Probe, ProbeOutput, Request};
-use zan_trace::{Glob, LeanOptions, Library, OptionValue, Package, Toolchain, Workspace};
+use zan_trace::{
+    Glob, KnownDep, LeanOptions, Library, OptionValue, Package, Toolchain, UNKNOWN_WIDGET_LAKEFILE,
+    WIDGET_TARGET, Workspace, is_known_widget_lakefile, lakefile_digest,
+};
 use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadError};
 
 use crate::Error;
@@ -106,6 +109,9 @@ pub(crate) struct Targets {
     pub(crate) others: Vec<(Name, String)>,
     /// Why Lake may download a build of the package before it builds.
     pub(crate) download: Option<String>,
+    /// What the plan says it does not plan when a module of the package
+    /// is in the plan.
+    pub(crate) not_planned: Vec<String>,
 }
 
 /// The workspace of `zan-trace` for the workspace that `ws` loaded, with
@@ -127,8 +133,12 @@ pub fn load<S: BuildHasher>(
         .env
         .artifact_cache
         .or_else(|| option_flag(root.package(), "enableArtifactCache"));
-    let mut packages = vec![package(&ws.dir, &ws.config.name, root, ws_cache)?];
-    let mut targets = vec![targets_of(root, None)];
+    let (first, not_planned) = package(&ws.dir, &ws.config.name, root, ws_cache)?;
+    let mut packages = vec![first];
+    let mut targets = vec![Targets {
+        not_planned,
+        ..targets_of(root, None)
+    }];
     for pkg in &ws.packages {
         let name = &pkg.entry.name;
         if !matches!(pkg.state, PackageState::Read { .. }) {
@@ -142,8 +152,12 @@ pub fn load<S: BuildHasher>(
         let dir = ws.dir.join(&pkg.rel_dir);
         let built = dir.join(text(output.package(), "buildDir").unwrap_or(BUILD_DIR));
         let download = download(&setup.env, output.package(), &pkg.entry.scope, &built);
-        packages.push(package(&dir, name, output, ws_cache)?);
-        targets.push(targets_of(output, download));
+        let (next, not_planned) = package(&dir, name, output, ws_cache)?;
+        packages.push(next);
+        targets.push(Targets {
+            not_planned,
+            ..targets_of(output, download)
+        });
     }
     let platform_target = setup.platform.clone().or_else(|| {
         root.json()
@@ -244,6 +258,7 @@ fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
         exes,
         others,
         download,
+        not_planned: Vec::new(),
     }
 }
 
@@ -258,15 +273,15 @@ pub(crate) fn spec_name(text: &str) -> Name {
     }
 }
 
-/// A package from the output of the probe. `base` is the name that the
-/// workspace gives the package (`Package.baseName`). `ws_cache` is
-/// `Workspace.enableArtifactCache?`.
+/// A package from the output of the probe, and what the plan does not
+/// plan for it. `base` is the name that the workspace gives the package
+/// (`Package.baseName`). `ws_cache` is `Workspace.enableArtifactCache?`.
 fn package(
     dir: &Path,
     base: &Name,
     output: &ProbeOutput,
     ws_cache: Option<bool>,
-) -> Result<Package, Error> {
+) -> Result<(Package, Vec<String>), Error> {
     let config = output.package();
     let orig = config
         .get("name")
@@ -291,16 +306,38 @@ fn package(
             .any(|t| t.get("kind").and_then(Value::as_str) == Some("extern_lib"))
     });
     let partial = output.is_partial() || custom.is_none();
-    let libs = output
+    let digest = lakefile(dir, output).map(|bytes| lakefile_digest(&bytes));
+    let widget = digest
+        .as_deref()
+        .is_some_and(is_known_widget_lakefile)
+        .then_some(dir);
+    let mut libs = output
         .lean_libs()
         .iter()
         .filter_map(Value::as_object)
-        .map(|lib| library(config, lib, &src_dir, partial))
+        .map(|lib| library(config, lib, &src_dir, partial, widget))
         .collect::<Result<Vec<_>, Error>>()?;
+    // A ProofWidgets lakefile that zan does not know: its modules stay
+    // unknown, and the plan says why in one line.
+    let mut not_planned = Vec::new();
+    if widget.is_none() && orig.to_string_unescaped() == "proofwidgets" {
+        for l in &mut libs {
+            if let Some(deps) = l.custom_deps.as_mut().filter(|d| needs_widget(d)) {
+                deps.push_str("; ");
+                deps.push_str(UNKNOWN_WIDGET_LAKEFILE);
+                if not_planned.is_empty() {
+                    not_planned.push(format!(
+                        "the package {base}: {UNKNOWN_WIDGET_LAKEFILE} (sha256 {})",
+                        digest.as_deref().unwrap_or("of no lakefile")
+                    ));
+                }
+            }
+        }
+    }
     // `Package.isArtifactCacheReadable` and `isArtifactCacheWritable` in
     // `src/lake/Lake/Config/Monad.lean`.
     let cache = option_flag(config, "enableArtifactCache").or(ws_cache);
-    Ok(Package {
+    let package = Package {
         name: base.clone(),
         id,
         lib_dir,
@@ -309,16 +346,35 @@ fn package(
         cache_write: cache.unwrap_or(false),
         libs,
         extern_libs,
-    })
+    };
+    Ok((package, not_planned))
+}
+
+/// The bytes of the lakefile that the probe read, as Lake would load it
+/// now, or `None` if zan cannot read it.
+fn lakefile(dir: &Path, output: &ProbeOutput) -> Option<Vec<u8>> {
+    let file = output
+        .json()
+        .get("inputs")
+        .and_then(|i| i.get("lakefile"))
+        .and_then(Value::as_str)?;
+    std::fs::read(dir.join(file)).ok()
+}
+
+/// Whether a list of custom targets names `widgetJsAll`.
+fn needs_widget(deps: &str) -> bool {
+    deps.split(", ").any(|d| d == WIDGET_TARGET)
 }
 
 /// A library from the output of the probe, with the settings that it
-/// takes from the package.
+/// takes from the package. `widget` is the package directory if the
+/// lakefile is a ProofWidgets lakefile that zan knows.
 fn library(
     pkg: &Map<String, Value>,
     lib: &Map<String, Value>,
     pkg_src: &Path,
     partial: bool,
+    widget: Option<&Path>,
 ) -> Result<Library, Error> {
     let name = lib
         .get("name")
@@ -367,6 +423,12 @@ fn library(
     .iter()
     .flat_map(|(c, k)| list(c, k))
     .collect();
+    // zan computes the job only if the library needs `widgetJsAll` and
+    // nothing else: the job is then the one leaf of the extra input.
+    let known_dep = widget
+        .filter(|_| custom == [WIDGET_TARGET] && list(lib, "needs") == [WIDGET_TARGET])
+        .map(|dir| KnownDep::WidgetJsAll(dir.to_path_buf()));
+    let custom_deps = (known_dep.is_none() && !custom.is_empty()).then(|| custom.join(", "));
     Ok(Library {
         src_dir: join(pkg_src, text(lib, "srcDir").unwrap_or(".")),
         roots,
@@ -381,7 +443,8 @@ fn library(
         should_precompile: modules || flag(lib, "precompileLibrary"),
         native_libs: (!native.is_empty())
             .then(|| format!("the dynlibs and plugins {}", native.join(", "))),
-        custom_deps: (!custom.is_empty()).then(|| custom.join(", ")),
+        custom_deps,
+        known_dep,
         unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
         name,
     })
@@ -493,7 +556,8 @@ mod tests {
                 "moreLeanArgs": ["-Dx=1"], "leanOptions": {"maxRecDepth": 800},
                 "precompileLibrary": true}"#,
         );
-        let l = library(&pkg, &lib, Path::new("/w/src"), false).unwrap_or_else(|e| panic!("{e}"));
+        let l =
+            library(&pkg, &lib, Path::new("/w/src"), false, None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l.name.to_string(), "«my-lib»");
         assert_eq!(l.src_dir, Path::new("/w/src/lib"));
         assert_eq!(l.roots, vec![Name::parse("«my-lib»")]);
@@ -528,7 +592,7 @@ mod tests {
         let lib = object(
             r#"{"name": "L", "needs": ["+L.X"], "plugins": ["p"], "leanOptions": {"x": 1.5}}"#,
         );
-        let l = library(&pkg, &lib, Path::new("/w"), true).unwrap_or_else(|e| panic!("{e}"));
+        let l = library(&pkg, &lib, Path::new("/w"), true, None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l.globs, vec![Glob::One(Name::parse("L"))]);
         assert_eq!(l.custom_deps.as_deref(), Some("t, +L.X"));
         assert_eq!(l.native_libs.as_deref(), Some("the dynlibs and plugins p"));
@@ -536,6 +600,35 @@ mod tests {
             l.unknown.as_deref(),
             Some("the targets of a partial probe output; buildType debug; the option x = 1.5")
         );
+    }
+
+    #[test]
+    fn a_known_lakefile_gives_the_job_of_widget_js_all() {
+        let pkg = object(r#"{"name": "proofwidgets"}"#);
+        let dir = Path::new("/w/pw");
+        let needs = object(r#"{"name": "ProofWidgets", "needs": ["widgetJsAll"]}"#);
+        let l = library(&pkg, &needs, dir, false, Some(dir)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(l.known_dep, Some(KnownDep::WidgetJsAll(dir.to_path_buf())));
+        assert_eq!(l.custom_deps, None);
+        let l = library(&pkg, &needs, dir, false, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(l.known_dep, None);
+        assert_eq!(l.custom_deps.as_deref(), Some("widgetJsAll"));
+        // Another target, or the target in another place, stays recorded.
+        for text in [
+            r#"{"name": "test", "needs": ["ProofWidgets.Demos"]}"#,
+            r#"{"name": "L", "needs": ["widgetJsAll", "t"]}"#,
+            r#"{"name": "L", "extraDepTargets": ["widgetJsAll"]}"#,
+        ] {
+            let l = library(&pkg, &object(text), dir, false, Some(dir))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(l.known_dep, None, "{text}");
+            assert!(l.custom_deps.is_some(), "{text}");
+        }
+        let extra = object(r#"{"name": "proofwidgets", "extraDepTargets": ["widgetJsAll"]}"#);
+        let l = library(&extra, &needs, dir, false, Some(dir)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(l.known_dep, None);
+        assert!(needs_widget("t, widgetJsAll"));
+        assert!(!needs_widget("widgetJsAllX"));
     }
 
     #[test]

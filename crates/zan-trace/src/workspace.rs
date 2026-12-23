@@ -28,6 +28,7 @@ use crate::epoch::Epoch;
 use crate::fetch::{self, Action, Fetched, Restore, Saved};
 use crate::file::{Input, InputValue, TraceFile};
 use crate::import::{ExportInfo, ImportInfo, ResolvedImport};
+use crate::known::{KnownDep, KnownJob};
 use crate::module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
     recorded_extra_dep,
@@ -103,6 +104,9 @@ pub struct Library {
     /// of the library, if there are any. The trace then takes the
     /// `extraDep` subtree from the trace on the disk.
     pub custom_deps: Option<String>,
+    /// The one custom target that the library needs, if zan computes its
+    /// job. It comes before [`Library::custom_deps`].
+    pub known_dep: Option<KnownDep>,
     /// A value of the configuration that zan does not compute.
     pub unknown: Option<String>,
 }
@@ -246,6 +250,7 @@ pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
         epoch: Epoch::for_tag(&ws.tag),
         nodes: &nodes,
         restorable: vec![OnceCell::new(); ws.packages.len()],
+        jobs: vec![OnceCell::new(); ws.packages.len()],
     };
     let mut done: Vec<Option<Done>> = vec![None; nodes.len()];
     for id in order(&nodes) {
@@ -290,9 +295,16 @@ struct Context<'a> {
     nodes: &'a [Node],
     /// For each package, whether Lake's artifact cache has outputs of it.
     restorable: Vec<OnceCell<bool>>,
+    /// For each package, the job of its known custom target.
+    jobs: Vec<OnceCell<Result<KnownJob, String>>>,
 }
 
 impl Context<'_> {
+    /// The job of the known custom target of a library of the package.
+    fn job(&self, p: usize, dep: &KnownDep) -> &Result<KnownJob, String> {
+        self.jobs[p].get_or_init(|| dep.job(self.epoch, self.ws.packages[p].cache_write))
+    }
+
     /// Whether Lake can find the outputs of a module of the package in
     /// its artifact cache: the package reads the cache, and the cache has
     /// outputs for the package or the trace names outputs.
@@ -566,7 +578,7 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
             Err(e) => Saved::Invalid(e.to_string()),
         },
     };
-    let computed = compute(cx, id, (pkg, lib), saved.file(), done);
+    let computed = compute(cx, id, (pi, lib), saved.file(), done);
     let class = class_of(&saved, &computed, &path, &node.source_path);
     let notes: Vec<&str> = imports().filter_map(|d| d.note.as_deref()).collect();
     let item = fetch::Item {
@@ -643,19 +655,36 @@ fn act(
     let cache = &cx.ws.lake_cache;
     match computed {
         Ok((Outcome::Known(t), info)) => {
+            let job = lib
+                .known_dep
+                .as_ref()
+                .and_then(|dep| Some((dep, *cx.job(pi, dep).as_ref().ok()?)));
             let differs = || {
                 let mut why = match class {
                     Class::Differs(d) => format!("its trace differs: {d}"),
                     _ => "its depHash differs".to_owned(),
                 };
+                if let Some((dep, _)) = job.filter(|(_, j)| !j.up_to_date) {
+                    why.push_str("; ");
+                    why.push_str(&dep.runs_note());
+                }
                 for note in notes {
                     why.push_str("; ");
                     why.push_str(note);
                 }
                 why
             };
-            let fetched = fetch::fetch(item, cache, t.hash, saved, differs)
+            let mut fetched = fetch::fetch(item, cache, t.hash, saved, differs)
                 .unwrap_or_else(|why| Fetched::of(Action::Unknown(why)));
+            // A restore from the cache confirms the hash. Only a build can
+            // hide an error of zan.
+            if let (Some((dep, j)), Action::Builds(_)) = (job, &fetched.action)
+                && j.up_to_date
+                && notes.is_empty()
+                && let Some(why) = mismatch(dep, class, saved)
+            {
+                fetched.action = Action::Mismatch(why);
+            }
             (fetched, Some(info))
         }
         Ok((Outcome::Recorded(t), info)) => {
@@ -685,10 +714,32 @@ fn act(
     }
 }
 
+/// Why a module that builds has a [`Action::Mismatch`], if it has one: Lake
+/// replays the job of the known target, and the saved trace has only the
+/// `depHash`, or its first difference is in the `extraDep` input.
+fn mismatch(dep: &KnownDep, class: &Class, saved: &Saved) -> Option<String> {
+    let Class::Differs(d) = class else {
+        return None;
+    };
+    let target = dep.target();
+    if saved.file().is_some_and(|f| f.inputs.is_empty()) {
+        return Some(format!(
+            "the saved trace has only a hash, and zan computes another one. A file of \
+             ProofWidgets changed, or zan computes the hash of {target} wrongly. If a file \
+             changed, Lake builds the module"
+        ));
+    }
+    let in_extra_dep = d.path.first().is_some_and(|c| c == "deps")
+        && d.path.get(1).is_some_and(|c| c.ends_with(":extraDep"));
+    in_extra_dep
+        .then(|| format!("the computed hash of {target} does not give the saved depHash: {d}"))
+}
+
 impl Export {
     /// The export information of a module with no known artifacts.
     fn of(action: &Action) -> Export {
         match action {
+            Action::Mismatch(_) => Export::Unknown("has a mismatch".to_owned()),
             Action::Builds(_) => Export::Pending("builds"),
             Action::MayBuild(_) => Export::Pending("may build"),
             Action::Restores(Restore::Archive(..)) => Export::Pending("unpacks an archive"),
@@ -755,12 +806,13 @@ impl Done {
 fn compute(
     cx: &Context<'_>,
     id: usize,
-    (pkg, lib): (&Package, &Library),
+    (pi, lib): (usize, &Library),
     file: Option<&TraceFile>,
     done: &[Option<Done>],
 ) -> Result<(Outcome, ImportInfo), Blocked> {
     let nodes = cx.nodes;
     let node = &nodes[id];
+    let pkg = &cx.ws.packages[pi];
     if let Some(why) = &node.problem {
         return Err(Blocked::Unknown(why.clone()));
     }
@@ -806,9 +858,19 @@ fn compute(
         return Err(Blocked::Pending(pending, first_how));
     }
     let native = native_libs(nodes, id, pkg, lib, done);
-    let extra_dep = match &lib.custom_deps {
-        None => ExtraDep::Plain,
-        Some(what) => ExtraDep::Recorded(
+    let extra_dep = match (&lib.known_dep, &lib.custom_deps) {
+        (Some(dep), _) => match cx.job(pi, dep) {
+            // Lake registers the target, so its job is one leaf.
+            Ok(job) => ExtraDep::Computed(BuildTrace::of_hash(job.hash, "<nil>")),
+            Err(why) => {
+                return Err(Blocked::Unknown(Unknown::CustomTarget(format!(
+                    "{}, and zan does not know its job: {why}",
+                    dep.target()
+                ))));
+            }
+        },
+        (None, None) => ExtraDep::Plain,
+        (None, Some(what)) => ExtraDep::Recorded(
             file.and_then(|f| recorded_extra_dep(epoch, f))
                 .ok_or_else(|| {
                     // The `.ltar` files of a cache keep only the hash of the

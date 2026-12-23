@@ -1,1 +1,1 @@
-doc-valid-idents = ["MurmurHash64A", "BLAKE3", "SHA-256", "GitHub", "macOS", ".."]
+doc-valid-idents = ["MurmurHash64A", "BLAKE3", "SHA-256", "GitHub", "macOS", "ProofWidgets", "ProofWidgets4", ".."]
