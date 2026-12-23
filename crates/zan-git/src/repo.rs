@@ -57,7 +57,7 @@ const MISSING_ROUNDS: usize = 4;
 /// repository. A fetch that a crash stopped leaves lock files and
 /// temporary packs of git. The next process that takes the lock removes
 /// them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GitStore {
     git: Git,
     dir: PathBuf,

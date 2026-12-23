@@ -101,8 +101,8 @@ use zan_imports::Name;
 use zan_output::Event as OutEvent;
 use zan_reservoir::Reservoir;
 use zan_resolver::{
-    ConfigLang, ExistingClone, Input, Level, Outcome, Ref, Refs, Require, RequireSource, Root,
-    Step, UpdateEpoch,
+    ConfigLang, ExistingClone, Input, InputVer, Level, Outcome, Ref, Refs, Require, RequireSource,
+    Root, Step, UpdateEpoch,
 };
 use zan_store::Store;
 use zan_toolchain::Settings;
@@ -122,7 +122,7 @@ pub(crate) use plain::{
     Change, cache_note, changes, check_names, mathlib_clone_pins, not_the_pin_of_mathlib,
     show_changes,
 };
-use source::RealSource;
+use source::{EarlyRefs, RealSource};
 pub(crate) use source::{LazyGit, Prober, git_error, remote, reservoir_error, source_diagnostic};
 pub(crate) use steps::{Keep, Removal, Runner, tidy};
 
@@ -1025,6 +1025,26 @@ impl<'a> Session<'a> {
         Some(commit)
     }
 
+    /// The refs that zan asks the remotes for while the resolver runs:
+    /// those of [`refs_wanted`] and of [`reservoir_refs_wanted`] that
+    /// zan does not know yet.
+    fn early_refs(
+        &self,
+        input: &Input,
+        start: Option<&Start>,
+        epoch: UpdateEpoch,
+        user_urls: &BTreeSet<String>,
+    ) -> EarlyRefs {
+        let old = start
+            .and_then(|start| start.manifest.bytes.as_deref())
+            .and_then(|bytes| zan_manifest::parse(bytes).ok());
+        let mut urls = refs_wanted(input);
+        urls.extend(reservoir_refs_wanted(input, old.as_ref()));
+        let known = epoch.fetches_revisions();
+        urls.retain(|url| !(known && self.known_refs.contains_key(url)));
+        EarlyRefs::new(&self.found.dir, user_urls, &urls, &self.git)
+    }
+
     /// A source for the toolchain `active`, for `f`.
     pub(crate) fn with_source<T>(
         &mut self,
@@ -1248,6 +1268,7 @@ impl<'a> Session<'a> {
             &mut self.git,
         )?;
         let mut events = Vec::new();
+        let early = self.early_refs(&input, start.as_ref(), wanted.epoch, &user_urls);
         let mut source = RealSource::new(
             &ws,
             self.store,
@@ -1258,18 +1279,12 @@ impl<'a> Session<'a> {
             user_urls.clone(),
             wanted.toolchain_file.map(str::to_owned),
         );
-        // Lake before v4.35 lists all refs of a clone, so the refs of one
-        // tag are not enough there.
-        if wanted.epoch.fetches_revisions() {
-            for (url, refs) in &self.known_refs {
-                source.know_refs(url, refs.clone());
-            }
-        }
+        give_known_refs(&mut source, &self.known_refs, wanted.epoch);
         if let Some(prefetch) = self.prefetch {
             source.prefetch_packages(prefetch);
         }
-        source.prefetch_refs(&refs_wanted(&input));
-        let result = choose(wanted, &input, &mut source, &mut events, out);
+        source.early_refs(&early);
+        let result = early.during(|| choose(wanted, &input, &mut source, &mut events, out));
         // zan shows the conflicts of pins of the last round only: each
         // round can meet them again.
         let (mut conflicts, events) = Conflicts::split(events);
@@ -1676,6 +1691,61 @@ fn refs_wanted(input: &Input) -> Vec<String> {
         .collect()
 }
 
+/// Give `source` the refs `known` that zan knows from the store.
+fn give_known_refs(
+    source: &mut RealSource<'_, '_, '_>,
+    known: &BTreeMap<String, Refs>,
+    epoch: UpdateEpoch,
+) {
+    // Lake before v4.35 lists all refs of a clone, so the refs of one tag
+    // are not enough there.
+    if epoch.fetches_revisions() {
+        for (url, refs) in known {
+            source.know_refs(url, refs.clone());
+        }
+    }
+}
+
+/// The Git URLs of the `require`s of the root with no source whose refs
+/// the resolver asks for, as [`refs_wanted`] gives them. Reservoir gives
+/// the URL of such a package, so zan takes the URL that the manifest
+/// `old` has for it. The resolver asks Reservoir and the remote one after
+/// the other, and with this guess zan asks the remote while the resolver
+/// waits for Reservoir. A guess that is wrong costs one question.
+fn reservoir_refs_wanted(input: &Input, old: Option<&zan_manifest::Manifest>) -> Vec<String> {
+    let Some(old) = old else {
+        return Vec::new();
+    };
+    input
+        .root
+        .requires
+        .iter()
+        .filter(|r| r.source.is_none() && !r.scope.is_empty())
+        .filter(|r| input.to_update.is_empty() || input.to_update.contains(&r.name))
+        .filter_map(|r| {
+            // A version range gives a commit, and the resolver asks for
+            // no refs then.
+            let rev = match &r.version {
+                InputVer::Git(rev) => Some(rev.as_str()),
+                InputVer::None => None,
+                InputVer::Ver(_) | InputVer::Unsupported(_) => return None,
+            };
+            if rev.is_some_and(|rev| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return None;
+            }
+            let entry = old
+                .packages
+                .iter()
+                .find(|e| e.name == r.name && e.scope == r.scope)?;
+            let zan_manifest::Source::Git { url, .. } = &entry.source else {
+                return None;
+            };
+            Some(input.url_map.get(&r.name).unwrap_or(url).clone())
+        })
+        .collect()
+}
+
 /// Where the lakefile of the root is.
 fn root_at<'w>(ws: &'w Path, found: &'w zan_workspace::Found) -> ConfigAt<'w> {
     ConfigAt {
@@ -2016,5 +2086,54 @@ mod tests {
         }
         let none = zan_resolver::Event::ToolchainNoInfo;
         assert!(shows(&none, Style::Edit, false));
+    }
+
+    #[test]
+    fn the_url_of_a_reservoir_package_comes_from_the_old_manifest() {
+        let url = "https://github.com/leanprover-community/mathlib4";
+        let text = format!(
+            r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "name": "app", "lakeDir": ".lake",
+                "packages": [
+                  {{"type": "git", "url": "{url}", "rev": "0123456789abcdef0123456789abcdef01234567",
+                    "name": "mathlib", "manifestFile": "lake-manifest.json", "inputRev": "v4.37.0",
+                    "inherited": false, "configFile": "lakefile.lean", "scope": "leanprover-community"}}]}}"#
+        );
+        let old = zan_manifest::parse(text.as_bytes()).unwrap();
+        let require = |scope: &str, version| Require {
+            name: Name::parse("mathlib"),
+            scope: scope.to_owned(),
+            version,
+            source: None,
+        };
+        let mut input = Input {
+            root: Root::new(Name::parse("app")),
+            to_update: Vec::new(),
+            keep_pins: false,
+            update_toolchain: true,
+            url_map: BTreeMap::new(),
+            clones: BTreeMap::new(),
+        };
+        let none: Vec<String> = Vec::new();
+        let tag = || InputVer::Git("v4.37.0".to_owned());
+        let wanted = |input: &Input| reservoir_refs_wanted(input, Some(&old));
+        input.root.requires = vec![require("leanprover-community", tag())];
+        assert_eq!(wanted(&input), [url]);
+        assert_eq!(reservoir_refs_wanted(&input, None), none);
+        input.root.requires = vec![require("leanprover-community", InputVer::None)];
+        assert_eq!(wanted(&input), [url]);
+        // Another scope is another package.
+        input.root.requires = vec![require("other", tag())];
+        assert_eq!(wanted(&input), none);
+        let commit = InputVer::Git("0123456789abcdef0123456789abcdef01234567".to_owned());
+        input.root.requires = vec![require("leanprover-community", commit)];
+        assert_eq!(wanted(&input), none);
+        input.root.requires = vec![require("leanprover-community", tag())];
+        let mapped = "https://example.invalid/mathlib4";
+        input
+            .url_map
+            .insert(Name::parse("mathlib"), mapped.to_owned());
+        assert_eq!(wanted(&input), [mapped]);
+        input.to_update = vec![Name::parse("batteries")];
+        assert_eq!(wanted(&input), none);
     }
 }

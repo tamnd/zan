@@ -6,6 +6,8 @@ use std::error::Error as _;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::Scope;
 use std::time::SystemTime;
 use std::{fs, io};
 
@@ -22,7 +24,7 @@ use zan_resolver::{ConfigLang, Location, Ref, Refs, Require, Source, SourceError
 use zan_store::Store;
 use zan_workspace::{ReadError, config_of, config_of_toml};
 
-/// How many remotes [`RealSource::prefetch_refs`] asks at the same time.
+/// How many remotes [`EarlyRefs`] asks at the same time.
 const PARALLEL_REFS: usize = 8;
 
 /// The probe and the toolchain that reads `lakefile.lean`. zan opens
@@ -225,6 +227,8 @@ pub(crate) struct RealSource<'s, 'a, 'p> {
     refs: HashMap<String, Refs>,
     /// The URLs whose answer in `refs` has all refs of the remote.
     all_refs: BTreeSet<String>,
+    /// The refs that zan asks for while the resolver runs.
+    early: Option<&'s EarlyRefs>,
     /// The files that zan read from commits, by URL, commit and path. A
     /// commit does not change, and the resolver reads some files twice.
     files: HashMap<(String, String, String), Option<Vec<u8>>>,
@@ -266,6 +270,7 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             user_urls,
             refs: HashMap::new(),
             all_refs: BTreeSet::new(),
+            early: None,
             files: HashMap::new(),
             toolchain_file,
             scratch: store.tmp().join("zan-update-lakefiles"),
@@ -283,48 +288,9 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
         self.prefetch = Some(start);
     }
 
-    /// Ask the remotes `urls` for their refs in parallel, and keep the
-    /// answers for [`Source::refs`]. A failure is not kept: the resolver
-    /// asks again and gives the error. So the result of the resolver is
-    /// the same with or without this call, only faster.
-    pub(crate) fn prefetch_refs(&mut self, urls: &[String]) {
-        let mut todo: Vec<(String, RemoteUrl)> = Vec::new();
-        for url in urls {
-            if self.refs.contains_key(url) || todo.iter().any(|(u, _)| u == url) {
-                continue;
-            }
-            if let Ok(remote) = remote_url(self.ws, url, &self.user_urls) {
-                todo.push((url.clone(), remote));
-            }
-        }
-        if todo.len() < 2 {
-            return;
-        }
-        let Ok(repos) = self.git.repos() else {
-            return;
-        };
-        let mut found = Vec::new();
-        for chunk in todo.chunks(PARALLEL_REFS) {
-            std::thread::scope(|scope| {
-                let asks: Vec<_> = chunk
-                    .iter()
-                    .map(|(url, remote)| {
-                        scope.spawn(move || {
-                            let refs = repos.open(remote).and_then(|repo| list_refs(&repo, remote));
-                            (url, refs)
-                        })
-                    })
-                    .collect();
-                for ask in asks {
-                    if let Ok((url, Ok((listed, all)))) = ask.join() {
-                        found.push((url.clone(), listed, all));
-                    }
-                }
-            });
-        }
-        for (url, listed, all) in found {
-            self.keep_refs(&url, listed, all);
-        }
+    /// Use the answers of `early` for [`Source::refs`].
+    pub(crate) fn early_refs(&mut self, early: &'s EarlyRefs) {
+        self.early = Some(early);
     }
 
     /// Keep the answer of the remote `url`. `all` tells if it has all refs
@@ -410,6 +376,9 @@ impl Source for RealSource<'_, '_, '_> {
     fn refs(&mut self, url: &str) -> Result<Refs, SourceError> {
         if let Some(refs) = self.refs.get(url) {
             return Ok(refs.clone());
+        }
+        if let Some((listed, all)) = self.early.and_then(|early| early.answer(url)) {
+            return Ok(self.keep_refs(url, listed, all));
         }
         let (repo, remote) = self.repo(url)?;
         let (listed, all) = list_refs(&repo, &remote).map_err(|e| git_error(&e))?;
@@ -675,6 +644,122 @@ fn list_refs(
         Ok((repo.ls_remote_all(remote)?, true))
     } else {
         Ok((repo.ls_remote(remote)?, false))
+    }
+}
+
+/// The refs that zan asks the remotes for while the resolver runs, for
+/// example while the resolver asks Reservoir for the URL of a package.
+/// A failure is not kept: the resolver asks again and gives the error.
+/// So the result of the resolver is the same with or without these
+/// answers, only faster.
+pub(crate) struct EarlyRefs {
+    /// The Git store for the questions. `None` if zan asks nothing.
+    repos: Option<GitStore>,
+    asks: Vec<EarlyAsk>,
+    /// The index of the next ask that a thread takes.
+    next: AtomicUsize,
+    /// Whether the threads run. No answer comes before they run.
+    started: AtomicBool,
+}
+
+/// One remote to ask.
+struct EarlyAsk {
+    url: String,
+    remote: RemoteUrl,
+    /// The answer of `list_refs`. `None` if the question failed.
+    answer: OnceLock<Option<(zan_git::RemoteRefs, bool)>>,
+}
+
+/// Gives [`EarlyAsk`] no answer when the thread ends without one, so that
+/// no question waits for ever.
+struct NoAnswer<'e>(&'e EarlyAsk);
+
+impl Drop for NoAnswer<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.answer.set(None);
+    }
+}
+
+impl EarlyRefs {
+    /// The questions for the remotes `urls` of the workspace `ws`, with
+    /// the Git store of `git`. A URL that is not valid gets no question.
+    pub(crate) fn new(
+        ws: &Path,
+        user_urls: &BTreeSet<String>,
+        urls: &[String],
+        git: &LazyGit<'_>,
+    ) -> Self {
+        let mut asks: Vec<EarlyAsk> = Vec::new();
+        for url in urls {
+            if asks.iter().any(|ask| &ask.url == url) {
+                continue;
+            }
+            if let Ok(remote) = remote_url(ws, url, user_urls) {
+                asks.push(EarlyAsk {
+                    url: url.clone(),
+                    remote,
+                    answer: OnceLock::new(),
+                });
+            }
+        }
+        // A workspace with no Git remote to ask does not need git.
+        let repos = if asks.is_empty() {
+            None
+        } else {
+            git.repos().ok().cloned()
+        };
+        if repos.is_none() {
+            asks.clear();
+        }
+        EarlyRefs {
+            repos,
+            asks,
+            next: AtomicUsize::new(0),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    /// Run `f` while zan asks the remotes on other threads. The answers
+    /// can come after `f` ends, and this waits for them.
+    pub(crate) fn during<T>(&self, f: impl FnOnce() -> T) -> T {
+        std::thread::scope(|scope| {
+            self.start(scope);
+            f()
+        })
+    }
+
+    /// Ask the remotes on at most [`PARALLEL_REFS`] threads of `scope`.
+    /// This does not wait.
+    fn start<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
+        let Some(repos) = &self.repos else {
+            return;
+        };
+        for _ in 0..self.asks.len().min(PARALLEL_REFS) {
+            scope.spawn(move || self.work(repos));
+        }
+        self.started.store(true, Ordering::Release);
+    }
+
+    /// Take the next ask until none is left.
+    fn work(&self, repos: &GitStore) {
+        while let Some(ask) = self.asks.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+            let no_answer = NoAnswer(ask);
+            let listed = repos
+                .open(&ask.remote)
+                .and_then(|repo| list_refs(&repo, &ask.remote));
+            let _ = ask.answer.set(listed.ok());
+            drop(no_answer);
+        }
+    }
+
+    /// The answer for `url`, as `list_refs` gives it. This waits for
+    /// the answer. `None` if zan did not ask, or if the question failed.
+    fn answer(&self, url: &str) -> Option<(zan_git::RemoteRefs, bool)> {
+        if !self.started.load(Ordering::Acquire) {
+            return None;
+        }
+        let ask = self.asks.iter().find(|ask| ask.url == url)?;
+        ask.answer.wait().clone()
     }
 }
 
