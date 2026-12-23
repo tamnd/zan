@@ -55,6 +55,17 @@ pub enum LinkModeArg {
     Symlink,
 }
 
+/// The value of `--resolver`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ResolverArg {
+    /// Take the revisions that `lake update` takes.
+    #[default]
+    Lake,
+    /// Search for revisions that fit all the direct dependencies, and
+    /// explain a conflict. This is a preview and can change.
+    Pubgrub,
+}
+
 /// The options for all commands. Each option also has an environment variable.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default, Args)]
@@ -400,6 +411,9 @@ pub struct UpdateArgs {
     /// Then update the package to the newest commit of that revision.
     #[arg(long, requires = "packages", conflicts_with_all = ["lake_compat", "dry_run"])]
     pub promote: bool,
+    /// How zan chooses the revisions.
+    #[arg(long, value_enum, value_name = "NAME", default_value_t, conflicts_with_all = ["lake_compat", "promote"])]
+    pub resolver: ResolverArg,
 }
 
 /// Arguments of `zan upgrade`.

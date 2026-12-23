@@ -5,13 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 
+use zan_errors::Diagnostic;
 use zan_imports::Name;
 use zan_manifest::{Format, Manifest, PackageEntry};
 use zan_reservoir::{GitSource, Package, Version};
-use zan_resolver::solve::{Fix, Options, Origin, Solution, SolveError, solve};
+use zan_resolver::solve::{Completed, Fix, Options, Origin, Solution, SolveError, complete, solve};
 use zan_resolver::{
     ConfigLang, Input, InputVer, Location, Ref, Refs, Require, RequireSource, Root, Source,
-    SourceError, UpdateEpoch,
+    SourceError, Step, UpdateEpoch, origin,
 };
 use zan_version::lake::ToolchainVer;
 
@@ -141,14 +142,23 @@ impl World {
         self.solve_with(input, Options::default())
     }
 
-    fn solve_with(&self, input: &Input, options: Options) -> Result<Solution, SolveError> {
+    fn epoch(&self) -> UpdateEpoch {
         let lake = if self.clones {
             "v4.32.0"
         } else {
             "v4.38.0-rc2"
         };
-        let epoch = UpdateEpoch::of_toolchain(&ToolchainVer::parse(lake)).unwrap();
-        solve(input, epoch, options, &mut self.clone())
+        UpdateEpoch::of_toolchain(&ToolchainVer::parse(lake)).unwrap()
+    }
+
+    fn solve_with(&self, input: &Input, options: Options) -> Result<Solution, SolveError> {
+        solve(input, self.epoch(), options, &mut self.clone())
+    }
+
+    /// The steps for a solution, with the lakefiles of the packages.
+    fn complete(&self, input: &Input, solution: &Solution) -> Completed {
+        let (epoch, mut events) = (self.epoch(), Vec::new());
+        complete(input, epoch, solution, &mut self.clone(), &mut events).unwrap()
     }
 
     /// The error as a person sees it.
@@ -158,9 +168,12 @@ impl World {
 }
 
 fn text(e: &SolveError) -> String {
+    diagnostic(&e.to_diagnostic())
+}
+
+fn diagnostic(d: &Diagnostic) -> String {
     use std::fmt::Write as _;
-    let d = e.to_diagnostic();
-    let mut out = format!("error[{}]: {}\n", d.code(), d.message());
+    let mut out = format!("{}[{}]: {}\n", d.code().level(), d.code(), d.message());
     for line in d.details() {
         let _ = writeln!(out, "  {line}");
     }
@@ -619,6 +632,59 @@ fn a_missing_commit_and_unknown_requirements() {
     let solution = w.solve(&input).unwrap();
     assert_eq!(solution.notices, []);
     assert_eq!(commits(&solution)[1].1, "0000012");
+}
+
+#[test]
+fn the_solution_gets_steps_and_the_packages_that_no_manifest_has() {
+    let mut w = two_tags();
+    let input = input(vec![git("mathlib", "v4.37.0")]);
+    let solution = w.solve(&input).unwrap();
+    let done = w.complete(&input, &solution);
+    assert_eq!(done.resolution.text, solution.text);
+    assert_eq!(done.unchecked(), None);
+    let checkout = |repo: &str, commit| Step::Checkout {
+        dir: format!(".lake/packages/{repo}"),
+        url: url(repo),
+        commit: sha(commit),
+    };
+    let steps = [checkout("mathlib", 0x21), checkout("batteries", 0x12)];
+    assert_eq!(done.resolution.steps, steps);
+    let from = &done.resolution.origins[&name("batteries")];
+    assert_eq!(*from, origin::Origin::Manifest(name("mathlib")));
+
+    // The lakefile of `batteries` has a `require` that no manifest has.
+    let lakefile = format!("{}lakefile.lean", at("batteries", 0x12));
+    let requires = vec![git("aesop", "master")];
+    w.lakefiles.insert(lakefile, requires);
+    let done = w.complete(&input, &solution);
+    assert_eq!(done.added, ["aesop"]);
+    assert_eq!(done.resolution.steps[2], checkout("aesop", 0x31));
+    let entries = &done.resolution.manifest.packages;
+    assert!(entries[2].name == name("aesop") && entries[2].inherited);
+    assert_eq!(
+        diagnostic(&done.unchecked().unwrap()),
+        "warning[Z0411]: zan did not check all the requirements of the dependencies
+  zan chose `aesop` as `lake update` does, because the solver did not find it in the manifests
+hint: Run `lake build` to see if the packages compile together
+"
+    );
+
+    // `mathlib` has no manifest, and only Lean can read its lakefile.
+    let dir = at("mathlib", 0x21);
+    w.files.remove(&format!("{dir}lake-manifest.json"));
+    let solution = w.solve(&input).unwrap();
+    assert_eq!(w.complete(&input, &solution).unchecked(), None);
+    let requires = vec![git("aesop", "master"), git("batteries", "v4.37.0")];
+    w.lakefiles.insert(format!("{dir}lakefile.lean"), requires);
+    let done = w.complete(&input, &solution);
+    assert_eq!(
+        diagnostic(&done.unchecked().unwrap()),
+        "warning[Z0411]: zan did not check all the requirements of the dependencies
+  zan did not check what `mathlib` needs: it has no lake-manifest.json, and only Lean can read a lakefile.lean
+  zan chose `batteries`, `aesop` as `lake update` does, because the solver did not find them in the manifests
+hint: Run `lake build` to see if the packages compile together
+"
+    );
 }
 
 /// A generator of numbers with a seed (`splitmix64`).
@@ -1080,6 +1146,8 @@ fn the_solver_agrees_with_brute_force() {
         match p.world.solve(&p.input) {
             Ok(solution) => {
                 assert!(exists, "seed {seed}: brute force has no solution");
+                let done = p.world.complete(&p.input, &solution);
+                assert_eq!(done.resolution.text, solution.text, "seed {seed}");
                 third += u32::from(p.check(&solution, &known));
                 solved += 1;
             }

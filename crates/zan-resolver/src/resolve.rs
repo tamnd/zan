@@ -10,7 +10,7 @@
 //! Microsoft Corporation, 2022 Mac Malone, Apache-2.0). The comments name
 //! the places where the Lake versions differ.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zan_imports::Name;
 use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
@@ -180,40 +180,35 @@ pub fn resolve(
     source: &mut dyn Source,
     events: &mut Vec<Event>,
 ) -> Result<Outcome, Error> {
-    let root = Package {
-        name: input.root.name.clone(),
-        rel_dir: ".".to_owned(),
-        config_file: input.root.config_file.clone(),
-        manifest_file: input.root.manifest_file.clone(),
-        requires: input.root.requires.clone(),
-    };
-    let mut resolver = Resolver {
-        input,
-        epoch,
-        source,
-        events,
-        pkgs_dir: input.root.packages_dir.clone(),
-        locked: BTreeMap::new(),
-        origins: BTreeMap::new(),
-        pinned_by: BTreeMap::new(),
-        packages: vec![root],
-        mounts: Vec::new(),
-        clones: input.clones.clone(),
-        steps: Vec::new(),
-    };
-    for (dir, clone) in &input.clones {
-        if let Some(commit) = &clone.commit {
-            resolver.mount(
-                dir,
-                Location::Git {
-                    url: clone.url.clone(),
-                    commit: commit.clone(),
-                    path: ".".to_owned(),
-                },
-            );
-        }
+    Resolver::new(input, epoch, source, events).run()
+}
+
+/// Make the changes to the disk for entries that zan chose before, in the
+/// order of the manifest. Lake's rules choose a package that a `require`
+/// needs and that has no entry. Also gives the packages with a `require`.
+pub(crate) fn complete(
+    input: &Input,
+    epoch: UpdateEpoch,
+    chosen: &[(PackageEntry, Option<Origin>)],
+    source: &mut dyn Source,
+    events: &mut Vec<Event>,
+) -> Result<(Resolution, BTreeSet<Name>), Error> {
+    let mut resolver = Resolver::new(input, epoch, source, events);
+    resolver.reuse_manifest()?;
+    // Lock all the entries first: a manifest must not replace one.
+    for (entry, origin) in chosen {
+        resolver.locked.insert(entry.name.clone(), entry.clone());
+        let origin = origin.clone().map(|o| (entry.name.clone(), o));
+        resolver.origins.extend(origin);
     }
-    resolver.run()
+    let mut deps = Vec::with_capacity(chosen.len());
+    for (entry, _) in chosen {
+        deps.push(resolver.materialize_chosen(entry)?);
+    }
+    resolver.add_all(deps)?;
+    let needy = resolver.packages.iter().filter(|p| !p.requires.is_empty());
+    let needy = needy.map(|p| p.name.clone()).collect();
+    Ok((resolver.write_manifest(), needy))
 }
 
 /// A package of the workspace.
@@ -295,7 +290,49 @@ struct Resolver<'a> {
     steps: Vec<Step>,
 }
 
-impl Resolver<'_> {
+impl<'a> Resolver<'a> {
+    fn new(
+        input: &'a Input,
+        epoch: UpdateEpoch,
+        source: &'a mut dyn Source,
+        events: &'a mut Vec<Event>,
+    ) -> Self {
+        let root = Package {
+            name: input.root.name.clone(),
+            rel_dir: ".".to_owned(),
+            config_file: input.root.config_file.clone(),
+            manifest_file: input.root.manifest_file.clone(),
+            requires: input.root.requires.clone(),
+        };
+        let mut resolver = Resolver {
+            input,
+            epoch,
+            source,
+            events,
+            pkgs_dir: input.root.packages_dir.clone(),
+            locked: BTreeMap::new(),
+            origins: BTreeMap::new(),
+            pinned_by: BTreeMap::new(),
+            packages: vec![root],
+            mounts: Vec::new(),
+            clones: input.clones.clone(),
+            steps: Vec::new(),
+        };
+        for (dir, clone) in &input.clones {
+            if let Some(commit) = &clone.commit {
+                resolver.mount(
+                    dir,
+                    Location::Git {
+                        url: clone.url.clone(),
+                        commit: commit.clone(),
+                        path: ".".to_owned(),
+                    },
+                );
+            }
+        }
+        resolver
+    }
+
     fn run(&mut self) -> Result<Outcome, Error> {
         self.reuse_manifest()?;
         if self.epoch.root_first() || self.input.update_toolchain {
@@ -314,14 +351,7 @@ impl Resolver<'_> {
                     steps: std::mem::take(&mut self.steps),
                 });
             }
-            let start = self.packages.len();
-            for dep in deps {
-                self.add_dependency_entries(&dep);
-                self.add_package(&dep)?;
-            }
-            if start != self.packages.len() {
-                self.resolve_deps(start)?;
-            }
+            self.add_all(deps)?;
         } else {
             // Lake before Lean v4.37 with `--keep-toolchain`: the root is
             // one more package, so its `require`s do not beat the entries
@@ -329,6 +359,19 @@ impl Resolver<'_> {
             self.resolve_deps(0)?;
         }
         Ok(Outcome::Done(self.write_manifest()))
+    }
+
+    /// Add the packages of the root, then all that they need.
+    fn add_all(&mut self, deps: Vec<Materialized>) -> Result<(), Error> {
+        let start = self.packages.len();
+        for dep in deps {
+            self.add_dependency_entries(&dep);
+            self.add_package(&dep)?;
+        }
+        if start != self.packages.len() {
+            self.resolve_deps(start)?;
+        }
+        Ok(())
     }
 
     /// `Workspace.resolveDepsCore`: for each package from `start` on, the
@@ -576,6 +619,20 @@ impl Resolver<'_> {
             entry,
             fixed_toolchain,
         })
+    }
+
+    /// Materialize an entry that zan chose. As for a `require`, a copy
+    /// replaces the old one, but only for a dependency of the root.
+    fn materialize_chosen(&mut self, entry: &PackageEntry) -> Result<Materialized, Error> {
+        if let zan_manifest::Source::Path { dir, copy: true } = &entry.source
+            && !entry.inherited
+            && self.epoch.copies_paths()
+        {
+            let pretty = entry.name.to_string_unescaped();
+            let to = join(&self.pkgs_dir, &pretty);
+            self.copy(&pretty, dir, &to)?;
+        }
+        self.materialize_entry(entry.clone())
     }
 
     /// `PackageEntry.materialize`. The entry does not change. The URL of

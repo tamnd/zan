@@ -6,7 +6,8 @@
 //! the requirements, with the `PubGrub` algorithm. When there are none, the
 //! error names the requirements that do not agree and the `require` that
 //! ends the conflict. It writes the same `lake-manifest.json`, so
-//! `lake build` uses the result as it is.
+//! `lake build` uses the result as it is. [`complete`] gives the changes to
+//! the disk for a solution.
 //!
 //! # Rules
 //!
@@ -65,6 +66,7 @@
 //! A solution only says that the requirements agree. It does not say that
 //! the packages compile together.
 
+mod complete;
 mod conflict;
 mod graph;
 
@@ -88,6 +90,7 @@ use crate::source::Source;
 use crate::{Input, UpdateEpoch};
 use graph::{Gather, Graph, index, short_commit};
 
+pub use complete::{Completed, complete};
 pub use conflict::{Conflict, Fix};
 
 /// How the solver differs from its default rules.
