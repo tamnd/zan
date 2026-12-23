@@ -11,6 +11,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Added
 
 - `--mirror` and `ZAN_MIRROR` make zan ask a mirror in place of an upstream server, for example `toolchains=https://mirror.example/lean`. The name is `toolchains`, `reservoir`, `mathlib-cache` or the start of an upstream URL such as `https://github.com` or `ssh://github.com`, also for Git remotes, and `;` separates two mirrors. zan never falls back to the upstream server, sends no upstream credentials to a mirror, and checks each SHA-256 as before. Lake does not know the mirrors, so a `lake` that you run still asks the upstream servers.
+- `zan outdated` works with `--offline`. It uses the saved branches and tags, says how old they are, and reads the commits that are in the store. A `?` marks what zan does not know, and a warning (Z0101) names the packages.
 
 ## 0.0.9 - 2026-12-23
 

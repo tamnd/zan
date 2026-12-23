@@ -643,7 +643,7 @@ const CASES: &[Case] = &[
         "outdated",
         "mathlib",
         &["outdated"],
-        Fails("offline mode is on"),
+        Missing(&["mathlib: ", "no saved refs", "https://127.0.0.1"]),
     ),
     case("tree", "mathlib", &["tree"], Works),
     case("why", "mathlib", &["why", "mathlib"], Works),
@@ -768,9 +768,7 @@ fn the_same_commands_connect_with_no_offline() {
         return;
     }
     let needs_network = |case: &&Case| {
-        let shown = matches!(case.want, Missing(_))
-            || case.args.contains(&"--network")
-            || case.command == "outdated";
+        let shown = matches!(case.want, Missing(_)) || case.args.contains(&"--network");
         // These two start the real Lake, which is a shell script here.
         let lake = matches!(case.dir, "old" | "unknown");
         // This URL is not on the listener.
@@ -837,6 +835,39 @@ fn update_names_a_commit_that_is_missing() {
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     assert_eq!(world.network(), Vec::<String>::new());
+}
+
+/// `zan outdated` uses the saved refs and the commits of the store, and
+/// says what it does not know.
+#[test]
+fn outdated_works_with_saved_refs() {
+    let world = World::new();
+    let url = world.url("https", "dep");
+    let rev = world.save_refs(&url);
+    let manifest = manifest(&[("dep", &url)])
+        .replace("\"scope\": \"someone\"", "\"scope\": \"\"")
+        .replace(&"1".repeat(40), rev.as_str());
+    world.file("https/lake-manifest.json", &manifest);
+    let row = |cells: &str| {
+        let out = world.zan("https", &["--offline", "outdated"]);
+        let (stdout, err) = (text(&out.stdout), text(&out.stderr));
+        assert!(out.status.success(), "{err}");
+        let line = stdout.lines().nth(1).unwrap_or_default();
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        let short = &rev.as_str()[..7];
+        assert_eq!(line, format!("dep {short} {cells}"), "{stdout}\n{err}");
+        assert_eq!(world.network(), Vec::<String>::new());
+        let age = "refs for 1 repository are ";
+        assert_eq!(err.matches(age).count(), 1, "{err}");
+        err
+    };
+    let err = row(&format!("? v1 ({}) ?", &rev.as_str()[..7]));
+    let warning = "the store does not have all data of dep";
+    assert_eq!(err.matches(warning).count(), 1, "{err}");
+
+    world.save_all(&url);
+    let err = row(&format!("v1 v1 ({}) {INSTALLED}", &rev.as_str()[..7]));
+    assert!(!err.contains("Z0101"), "{err}");
 }
 
 /// The saved refs can be old, so zan does not say that a tag is not there.

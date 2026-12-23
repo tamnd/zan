@@ -27,6 +27,8 @@ pub(super) struct PeekSource<'p, 'r> {
     have: &'r ToolchainVer,
     /// The refs of the remote, after the first question.
     refs: Option<Result<Refs, SourceError>>,
+    /// The time of the refs, if they are saved refs.
+    saved: Option<u64>,
     /// The commits to fetch with the next read of a commit that zan does
     /// not have yet, first batch first.
     batches: Vec<Vec<Rev>>,
@@ -44,6 +46,7 @@ impl<'p, 'r> PeekSource<'p, 'r> {
             reservoir,
             have,
             refs: None,
+            saved: None,
             batches: Vec::new(),
         }
     }
@@ -51,6 +54,12 @@ impl<'p, 'r> PeekSource<'p, 'r> {
     /// The size of the packs that the fetches got, in bytes.
     pub(super) fn pack_bytes(&self) -> u64 {
         self.peek.pack_bytes()
+    }
+
+    /// The time of the saved refs that zan used offline, in seconds since
+    /// the Unix epoch.
+    pub(super) fn saved(&self) -> Option<u64> {
+        self.saved
     }
 
     /// The commits that `select` and `newest` read, in the order of the
@@ -109,22 +118,20 @@ impl Source for PeekSource<'_, '_> {
         if let Some(refs) = &self.refs {
             return refs.clone();
         }
-        let refs = self
-            .peek
-            .ls_remote()
-            .map_err(|e| git_error(&e))
-            .map(|listed| Refs {
-                head: listed.head,
-                refs: listed
-                    .refs
-                    .into_iter()
-                    .map(|r| Ref {
-                        name: r.name,
-                        oid: r.oid,
-                        peeled: r.peeled,
-                    })
-                    .collect(),
-            });
+        let listed = self.peek.ls_remote().map_err(|e| git_error(&e));
+        self.saved = listed.as_ref().ok().and_then(|l| l.saved);
+        let refs = listed.map(|listed| Refs {
+            head: listed.head,
+            refs: listed
+                .refs
+                .into_iter()
+                .map(|r| Ref {
+                    name: r.name,
+                    oid: r.oid,
+                    peeled: r.peeled,
+                })
+                .collect(),
+        });
         if let Ok(refs) = &refs {
             self.batches = self.plan(refs);
         }
