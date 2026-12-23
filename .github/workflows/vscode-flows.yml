@@ -1,0 +1,147 @@
+name: VS Code flows
+
+# Run the setup flows of vscode-lean4 in the real VS Code, with the zan of
+# this tree as elan. Start it by hand. The script presses the keys and the
+# buttons in the window, so it does not replace the check by a person.
+
+on:
+  workflow_dispatch:
+    inputs:
+      setups:
+        description: The setups to run, as a JSON list
+        default: '["real-elan", "clean", "takeover", "coexist", "desktop"]'
+      systems:
+        description: The systems to run them on, as a JSON list
+        default: '["ubuntu-latest", "macos-latest", "windows-latest"]'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vscode-flows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.systems) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build --release -p zan --locked
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zan-${{ matrix.os }}
+          path: |
+            installer
+            target/release/zan
+            target/release/zan.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  flows:
+    name: ${{ matrix.setup }} (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.systems) }}
+        # In real-elan there is no zan. It is the reference: a step counts
+        # against zan only when it passes there.
+        setup: ${{ fromJSON(inputs.setups) }}
+        # The start from the desktop is there for macOS and Windows only.
+        exclude:
+          - os: ubuntu-latest
+            setup: desktop
+    defaults:
+      run:
+        shell: bash
+    env:
+      SETUP: ${{ matrix.setup }}
+      # The profile files of a user of macOS are the ones of zsh.
+      SHELL: ${{ matrix.os == 'macos-latest' && '/bin/zsh' || '/bin/bash' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts
+        working-directory: .github/vscode-flows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zan-${{ matrix.os }}
+          path: ${{ runner.temp }}/zan
+      # The desktop has the PATH of the time before zan.
+      - name: Install VS Code
+        if: matrix.setup == 'desktop'
+        run: node .github/vscode-flows/desktop.mjs install
+      - name: Install elan
+        if: matrix.setup != 'clean' && matrix.setup != 'desktop' && runner.os != 'Windows'
+        run: |
+          curl -sSfL --retry 5 https://elan.lean-lang.org/elan-init.sh -o "${RUNNER_TEMP}/elan-init.sh"
+          sh "${RUNNER_TEMP}/elan-init.sh" -y --default-toolchain leanprover/lean4:stable
+      - name: Install elan
+        if: matrix.setup != 'clean' && matrix.setup != 'desktop' && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Invoke-WebRequest -UseBasicParsing https://elan.lean-lang.org/elan-init.ps1 -OutFile "$env:RUNNER_TEMP\elan-init.ps1"
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          & "$env:RUNNER_TEMP\elan-init.ps1" -NoPrompt 1 -DefaultToolchain leanprover/lean4:stable
+      - name: Write the hashes of the files of elan
+        if: matrix.setup != 'clean' && matrix.setup != 'desktop'
+        run: |
+          cd ~/.elan/bin
+          ls -l
+          hash=(sha256sum)
+          command -v sha256sum || hash=(shasum -a 256)
+          "${hash[@]}" -- * | tee "${RUNNER_TEMP}/elan.sha256"
+      - name: Install zan
+        if: matrix.setup != 'real-elan'
+        run: |
+          args=()
+          if [ "${SETUP}" = takeover ]; then
+            args=(--as-elan)
+            [ "${RUNNER_OS}" != Windows ] || args=(-AsElan)
+          fi
+          node .github/vscode-flows/install.mjs "${RUNNER_TEMP}/zan" ${args[@]+"${args[@]}"}
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet /usr/share/swift
+      - name: Run the flows
+        run: |
+          run=(node .github/vscode-flows/flows.mjs "${SETUP}" "${RUNNER_TEMP}/out")
+          if [ "${RUNNER_OS}" = Linux ]; then
+            sudo apt-get install -y -q xvfb >/dev/null
+            run=(xvfb-run -a -s "-screen 0 1600x1000x24" "${run[@]}")
+          fi
+          "${run[@]}"
+      # In coexist, zan did not change the files of elan. In takeover, zan
+      # gives them back.
+      - name: Compare the files of elan
+        if: always() && (matrix.setup == 'takeover' || matrix.setup == 'coexist')
+        run: |
+          if [ "${SETUP}" = takeover ]; then
+            ~/.local/bin/zan elan restore
+          fi
+          cd ~/.elan/bin
+          ls -l
+          hash=(sha256sum)
+          command -v sha256sum || hash=(shasum -a 256)
+          "${hash[@]}" -c "${RUNNER_TEMP}/elan.sha256"
+          ./elan --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.setup }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30

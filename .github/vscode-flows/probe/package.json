@@ -1,0 +1,9 @@
+{
+  "name": "flow-probe",
+  "publisher": "zan",
+  "version": "0.0.1",
+  "engines": { "vscode": "^1.75.0" },
+  "main": "./extension.cjs",
+  "activationEvents": ["*"],
+  "capabilities": { "untrustedWorkspaces": { "supported": true } }
+}
