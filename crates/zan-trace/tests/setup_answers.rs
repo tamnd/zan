@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use zan_imports::Part;
+use zan_trace::Epoch;
 use zan_trace::setup::{
     self, Decline, Found, Header, Import, Level, ModuleOutputs, ModuleSetup, Name, OptionValue,
     Outputs,
@@ -95,7 +96,11 @@ fn options() -> BTreeMap<String, OptionValue> {
     ])
 }
 
-fn answer(modules: &HashMap<Name, Found>, header: &Header) -> Result<String, Decline> {
+fn answer(
+    modules: &HashMap<Name, Found>,
+    header: &Header,
+    epoch: Epoch,
+) -> Result<String, Decline> {
     // The library `Fix` claims `Fix` and each name under it.
     let no_source = Found::NoSource;
     let find = |name: &Name| {
@@ -103,8 +108,8 @@ fn answer(modules: &HashMap<Name, Found>, header: &Header) -> Result<String, Dec
         modules.get(name).or_else(|| in_fix.then_some(&no_source))
     };
     let edited = Name::from_strs(["Fix", "Edit"]);
-    let import_arts =
-        setup::trans_import_arts(&edited, header, Level::of_server(header.is_module), find)?;
+    let level = Level::of_setup(header.is_module, epoch);
+    let import_arts = setup::trans_import_arts(&edited, header, level, find)?;
     ModuleSetup {
         name: "Fix.Edit".to_owned(),
         package: Some("fixture".to_owned()),
@@ -134,6 +139,7 @@ fn the_answers_of_lake() {
     let cyc = Name::from_strs(["Fix", "Cyc"]);
     for tag in setup::CHECKED_TAGS {
         let dir = fixtures().join(tag);
+        let epoch = Epoch::for_tag(tag).unwrap();
         let mut count = 0;
         for n in 1.. {
             let header = dir.join(format!("{n}.header"));
@@ -143,7 +149,7 @@ fn the_answers_of_lake() {
             let header = request(&header);
             let code = fs::read_to_string(dir.join(format!("{n}.code"))).unwrap();
             let out = fs::read_to_string(dir.join(format!("{n}.out"))).unwrap();
-            let ours = answer(&modules, &header);
+            let ours = answer(&modules, &header, epoch);
             if code.trim() != "0" {
                 // Lake finds `Fix.Nope` in the library, and then fails to
                 // build it because it has no source.

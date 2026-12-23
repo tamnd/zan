@@ -381,7 +381,9 @@ fn finish(
             None => None,
         }
     };
-    let level = Level::of_server(header.is_module);
+    let epoch = Epoch::for_tag(&w.tag)
+        .ok_or_else(|| decline("toolchain", format!("{} has no epoch", w.tag)))?;
+    let level = Level::of_setup(header.is_module, epoch);
     let import_arts = setup::trans_import_arts(&edited.module, header, level, find)
         .map_err(|d| decline("imports", format!("{d:?}")))?;
     let answer = ModuleSetup {

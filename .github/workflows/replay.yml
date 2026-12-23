@@ -15,7 +15,8 @@ name: Replay
 # a wait of 2.1 s before about one request in 2. Mathlib and the multi
 # project use v4.37.1, the toolchain of a new project, Batteries v4.37.0,
 # and the second toolchain of multi is v4.38.0-rc2, so that each tag of
-# `zan_trace::setup::CHECKED_TAGS` is compared with Lake.
+# `zan_trace::setup::CHECKED_TAGS` from v4.37.0 is compared with Lake. For
+# v4.35.0 and v4.36.0, start a run with the `lean` and `batteries` inputs.
 
 on:
   schedule:

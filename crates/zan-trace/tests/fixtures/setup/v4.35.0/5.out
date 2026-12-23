@@ -1,0 +1,1 @@
+{"dynlibs":[],"importArts":{"Fix.Old1":[["@ROOT@/.lake/build/lib/lean/Fix/Old1.olean"]],"Fix.Old2":[["@ROOT@/.lake/build/lib/lean/Fix/Old2.olean"]]},"isModule":false,"name":"Fix.Edit","options":{"maxSynthPendingDepth":3,"pp.unicode.fun":true,"weak.fixture.text":"a \"quoted\" value"},"package":"fixture","plugins":[]}

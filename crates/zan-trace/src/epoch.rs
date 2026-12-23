@@ -83,6 +83,13 @@ impl Epoch {
     pub(crate) const fn has_ir_sig_imports(self) -> bool {
         matches!(self, Epoch::V4_38)
     }
+
+    /// Whether `lake setup-file` loads the imports of a module file at
+    /// `.server` (`importLevel isModule (inServer := true)`). Before
+    /// v4.37.0, Lake loads them at `.exported`.
+    pub(crate) const fn setup_is_in_server(self) -> bool {
+        matches!(self, Epoch::V4_37 | Epoch::V4_38)
+    }
 }
 
 #[cfg(test)]

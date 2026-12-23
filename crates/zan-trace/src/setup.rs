@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// the same as in the module traces.
 pub use zan_imports::{Header, Import, Name};
 
+use crate::Epoch;
 use crate::json::{CompactObject, push_string};
 
 /// The toolchain tags whose answers these rules give, each compared with
@@ -36,9 +37,14 @@ use crate::json::{CompactObject, push_string};
 ///   changes in v4.38.0-rc2 (`elabOnly`, the `.ir.sig` export info) are
 ///   only for builds, and the test of a module-system entry (`.olean.server`
 ///   in v4.37.0, `isModule` in v4.38.0-rc2) gives the same result.
+/// - v4.35.0 and v4.36.0 have the same rules as v4.37.0, but for a module
+///   file Lake loads the imports at `.exported` and not at `.server`
+///   ([`Level::of_setup`]). The answer then has no artifacts for the
+///   modules that only a private import reaches. Of the 23 requests, only
+///   the answers to 10, 14, 15 and 16 differ from those of v4.37.0.
 /// - v4.32.0 and older write `ImportArtifacts` as one flat array. The tags
-///   from v4.33.0 to v4.36.x were not compared.
-pub const CHECKED_TAGS: &[&str] = &["v4.37.0", "v4.37.1", "v4.38.0-rc2"];
+///   from v4.33.0 to v4.34.x were not compared.
+pub const CHECKED_TAGS: &[&str] = &["v4.35.0", "v4.36.0", "v4.37.0", "v4.37.1", "v4.38.0-rc2"];
 
 /// Whether the rules of this module give the answer of the toolchain
 /// `tag`, such as `v4.37.0`.
@@ -167,12 +173,24 @@ pub enum Level {
 
 impl Level {
     /// `importLevel isModule (inServer := true)`, the level of
-    /// `setupEditedModule`.
+    /// `setupEditedModule` from Lake v4.37.0.
     pub fn of_server(is_module: bool) -> Self {
         if is_module {
             Level::Server
         } else {
             Level::Private
+        }
+    }
+
+    /// The level of `lake setup-file` in the Lake of `epoch`. From v4.37.0
+    /// it is [`Level::of_server`]. Before, Lake calls `fetchTransImportArts`
+    /// with `nonModule := !isModule`, which is `.exported` for a module file
+    /// and `.private` for a file outside the module system.
+    pub fn of_setup(is_module: bool, epoch: Epoch) -> Self {
+        if is_module && !epoch.setup_is_in_server() {
+            Level::Exported
+        } else {
+            Level::of_server(is_module)
         }
     }
 }
