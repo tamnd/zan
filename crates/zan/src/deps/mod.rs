@@ -391,7 +391,7 @@ fn add(args: &AddArgs, global: &GlobalArgs, out: &Output) -> Result<Ended, Diagn
             update_toolchain: true,
             dry_run: false,
             hooks: HookMode::Run,
-            style: Style::Lake,
+            style: Style::Edit,
             resolver: ResolverArg::Lake,
         };
         resolve_and_write(session, &job, &plan, opened.start, None, global, out)
@@ -457,7 +457,7 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             update_toolchain: false,
             dry_run: false,
             hooks: HookMode::Run,
-            style: Style::Lake,
+            style: Style::Edit,
             resolver: ResolverArg::Lake,
         };
         let removing = old.as_ref().map(|old| Removing {

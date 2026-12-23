@@ -548,7 +548,7 @@ pub(crate) fn new_project(
         update_toolchain,
         dry_run: false,
         hooks: HookMode::CacheNext,
-        style: Style::Lake,
+        style: Style::Edit,
         resolver: ResolverArg::Lake,
     };
     let mut cx = Context::new(global)?;
@@ -809,9 +809,12 @@ pub(crate) enum Style {
     /// changes, and keep the newline of `lean-toolchain`. Lake does none
     /// of this.
     Plain,
-    /// `--lake-compat`, `zan add` and `zan remove`: the messages of Lake
-    /// only, and `lean-toolchain` as Lake writes it.
+    /// `--lake-compat`: the messages of Lake only, and `lean-toolchain`
+    /// as Lake writes it.
     Lake,
+    /// `zan add`, `zan remove` and `zan new --mathlib`: as `Lake`, with no
+    /// message about a toolchain that stays the same.
+    Edit,
     /// `zan lock`: keep each pin that is not in `to_update`, and write
     /// the manifest only. A new toolchain is an error, because `zan lock`
     /// does not run the steps or change `lean-toolchain`.
@@ -1268,7 +1271,7 @@ impl<'a> Session<'a> {
             _ => true,
         };
         for event in &events {
-            show_event(event, wanted.job.plain(), out);
+            show_event(event, wanted.job.style, out);
         }
         Ok(Round {
             outcome: result?,
@@ -1877,14 +1880,22 @@ fn delegate(
     Ok(Ended::Lake(status))
 }
 
-/// Show a message of the resolver as Lake prints it. With `--lake-compat`,
-/// zan shows only the messages that Lake prints too. Plain `zan update`
-/// also shows the notes of zan.
-fn show_event(event: &zan_resolver::Event, plain: bool, out: &Output) {
-    if !event.from_lake() && !plain {
-        return;
+/// Show a message of the resolver as Lake prints it, if [`shows`] says so.
+fn show_event(event: &zan_resolver::Event, style: Style, out: &Output) {
+    if shows(event, style, out.mode() == zan_output::Mode::Json) {
+        show_message(event.level(), &event.to_string(), out);
     }
-    show_message(event.level(), &event.to_string(), out);
+}
+
+/// Whether zan shows `event`. Only plain `zan update` shows the notes of
+/// zan. Only `--lake-compat` and the JSON output say that the toolchain
+/// stays the same: `zan upgrade` runs the resolver after it chose the new
+/// toolchain, and there "toolchain not updated" is wrong.
+fn shows(event: &zan_resolver::Event, style: Style, json: bool) -> bool {
+    if matches!(event, zan_resolver::Event::ToolchainUpToDate) {
+        return json || style == Style::Lake;
+    }
+    event.from_lake() || style == Style::Plain
 }
 
 /// Show a message about the choices of the resolver.
@@ -1964,5 +1975,17 @@ mod tests {
         assert_eq!(known[".lake/packages/a.b"].as_str(), rev);
         assert!(known_revs(Some(b"not json"), ".lake/packages").is_empty());
         assert!(known_revs(None, ".lake/packages").is_empty());
+    }
+
+    #[test]
+    fn only_lake_compat_and_json_say_that_the_toolchain_stays() {
+        let same = zan_resolver::Event::ToolchainUpToDate;
+        assert!(shows(&same, Style::Lake, false));
+        for style in [Style::Plain, Style::Edit, Style::Lock] {
+            assert!(!shows(&same, style, false), "{style:?}");
+            assert!(shows(&same, style, true), "{style:?}");
+        }
+        let none = zan_resolver::Event::ToolchainNoInfo;
+        assert!(shows(&none, Style::Edit, false));
     }
 }
