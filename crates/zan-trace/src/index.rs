@@ -195,6 +195,7 @@ fn library_key(k: &mut Key, lib: &Library) {
         native_libs,
         custom_deps,
         known_dep,
+        needs,
         unknown,
         checkout,
     } = lib;
@@ -209,6 +210,7 @@ fn library_key(k: &mut Key, lib: &Library) {
     k.put("native_libs", native_libs);
     k.put("custom_deps", custom_deps);
     k.put("known_dep", known_dep);
+    k.put("needs", needs);
     k.put("unknown", unknown);
     k.put("checkout", checkout);
 }
@@ -715,6 +717,7 @@ mod tests {
             native_libs: None,
             custom_deps: None,
             known_dep: None,
+            needs: Vec::new(),
             unknown: None,
             checkout: None,
         };
@@ -816,6 +819,9 @@ mod tests {
             ("known_dep", |ws| {
                 let dep = crate::KnownDep::WidgetJsAll(PathBuf::from("/w"));
                 ws.packages[0].libs[0].known_dep = Some(dep);
+            }),
+            ("needs", |ws| {
+                ws.packages[0].libs[0].needs = vec![Target::Library(0, 0)];
             }),
             ("unknown", |ws| {
                 ws.packages[0].libs[0].unknown = Some("u".to_owned());

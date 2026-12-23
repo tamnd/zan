@@ -14,6 +14,7 @@ use zan_trace::{
 
 use crate::Error;
 use crate::config::{Loaded, spec_name};
+use crate::needs::{default_links, default_target};
 
 /// The number of modules of a list that the text shows.
 const TEXT_LIMIT: usize = 50;
@@ -278,8 +279,8 @@ fn plan_by(
 }
 
 /// The lines that the packages of the reports add to `not_planned`: a
-/// ProofWidgets lakefile that zan does not know, and a known custom
-/// target whose job Lake runs (npm).
+/// ProofWidgets lakefile that zan does not know, what a library needs and
+/// zan does not plan, and a known custom target whose job Lake runs (npm).
 fn package_lines(loaded: &Loaded, reports: &[Report]) -> Vec<String> {
     let ws = &loaded.workspace;
     let epoch = Epoch::for_tag(&ws.tag);
@@ -293,6 +294,11 @@ fn package_lines(loaded: &Loaded, reports: &[Report]) -> Vec<String> {
             continue;
         }
         lines.extend(loaded.targets[p].not_planned.iter().cloned());
+        for (name, needs) in &loaded.targets[p].needs {
+            if mine.iter().any(|r| r.library.as_ref() == Some(name)) {
+                lines.extend(needs.iter().cloned());
+            }
+        }
         let mut deps = Vec::new();
         for lib in &pkg.libs {
             if let Some(dep) = &lib.known_dep
@@ -473,7 +479,7 @@ fn module_target(loaded: &Loaded, pkg: Option<usize>, text: &str) -> Result<Vec<
     }
 }
 
-fn has_module(loaded: &Loaded, pkg: Option<usize>, name: &Name) -> bool {
+pub(crate) fn has_module(loaded: &Loaded, pkg: Option<usize>, name: &Name) -> bool {
     let packages = &loaded.workspace.packages;
     let mut libs = packages
         .iter()
@@ -547,7 +553,12 @@ fn in_workspace(
 /// has it too, an import finds that library, and Lake builds the module
 /// once: zan plans it only if the library is in the same package and
 /// builds it the same.
-fn exe_root(loaded: &Loaded, p: usize, e: usize, not_planned: &mut Vec<String>) -> Vec<Target> {
+pub(crate) fn exe_root(
+    loaded: &Loaded,
+    p: usize,
+    e: usize,
+    not_planned: &mut Vec<String>,
+) -> Vec<Target> {
     let packages = &loaded.workspace.packages;
     let exe = &packages[p].exes[e];
     let owners: Vec<(usize, &Library)> = packages
@@ -583,7 +594,13 @@ fn decl(
 ) -> Option<Vec<Target>> {
     let pkg = &loaded.workspace.packages[p];
     if let Some(l) = pkg.libs.iter().position(|l| &l.name == name) {
-        return Some(vec![Target::Library(p, l)]);
+        let raw = &loaded.targets[p].libs[l];
+        if let Some(facets) = default_links(raw) {
+            not_planned.push(format!(
+                "the default facet {facets} of the library {name}; zan plans only the modules"
+            ));
+        }
+        return Some(vec![default_target(raw, (p, l))]);
     }
     if let Some(e) = pkg.exes.iter().position(|exe| &exe.lib.name == name) {
         not_planned.push(format!(

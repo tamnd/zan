@@ -117,6 +117,7 @@
 
 mod config;
 pub mod env;
+mod needs;
 mod plan;
 
 use std::fmt;

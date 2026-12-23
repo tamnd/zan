@@ -1239,6 +1239,7 @@ mod tests {
             native_libs: None,
             custom_deps: None,
             known_dep: None,
+            needs: Vec::new(),
             unknown: None,
             checkout: None,
         }
