@@ -650,6 +650,12 @@ const CASES: &[Case] = &[
     ),
     case("tree", "mathlib", &["tree"], Works),
     case("plan", "missing", &["plan"], Fails("is not installed")),
+    case(
+        "why-rebuild",
+        "missing",
+        &["why-rebuild", "Main"],
+        Fails("is not installed"),
+    ),
     case("why", "mathlib", &["why", "mathlib"], Works),
     case(
         "self update",

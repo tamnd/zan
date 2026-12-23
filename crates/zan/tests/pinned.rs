@@ -35,6 +35,7 @@ const KEEPS: &[&str] = &[
     "gc",
     "tree",
     "why",
+    "why-rebuild",
     "outdated",
     "plan",
     "self update",

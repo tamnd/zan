@@ -1903,6 +1903,7 @@ dependencies = [
  "zan-self",
  "zan-store",
  "zan-toolchain",
+ "zan-trace",
  "zan-version",
  "zan-workspace",
 ]

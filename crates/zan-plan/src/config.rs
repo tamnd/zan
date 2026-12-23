@@ -97,6 +97,19 @@ pub struct Loaded {
     pub(crate) targets: Vec<Targets>,
 }
 
+impl Loaded {
+    /// Why Lake may download a build of the package before it builds, if
+    /// it may.
+    pub fn download(&self, package: &Name) -> Option<&str> {
+        let p = self
+            .workspace
+            .packages
+            .iter()
+            .position(|pkg| &pkg.name == package)?;
+        self.targets[p].download.as_deref()
+    }
+}
+
 /// The targets of a package that `lake build` can name.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Targets {

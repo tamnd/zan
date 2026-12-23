@@ -42,6 +42,7 @@ zan-resolver.workspace = true
 zan-self.workspace = true
 zan-store.workspace = true
 zan-toolchain.workspace = true
+zan-trace.workspace = true
 zan-version.workspace = true
 zan-workspace.workspace = true
 

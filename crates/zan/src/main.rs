@@ -37,6 +37,7 @@ mod setup;
 mod sync;
 mod toolchain;
 mod update;
+mod why_rebuild;
 
 use zan_cli::args::{CacheCommand, Command, GlobalArgs, SelfCommand, ToolchainCommand};
 use zan_cli::{OverrideError, Personality};
@@ -74,6 +75,7 @@ const AVAILABLE: &[&str] = &[
     "why",
     "outdated",
     "plan",
+    "why-rebuild",
     "lock",
     "sync",
     "self update",
@@ -197,6 +199,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Lock(args) => lock::run(&args, &cli.global, &out),
         Command::Sync(args) => sync::run(&args, &cli.global, &out),
         Command::Plan(args) => plan::run(&args, &cli.global, &out),
+        Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }
