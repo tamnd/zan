@@ -78,7 +78,11 @@ fn replace(path: &Path, text: &str) {
 /// A project that requires Mathlib. Mathlib has `Mathlib.lean` and
 /// `Mathlib/A.lean`. `Mathlib.A` imports `Batteries.B`.
 struct Fixture {
-    tmp: tempfile::TempDir,
+    /// The temporary directory, which goes away with the fixture. `None`
+    /// in a child process, which uses the directory of its parent.
+    _tmp: Option<tempfile::TempDir>,
+    /// The directory of the fixture.
+    dir: PathBuf,
     root: PathBuf,
     cache: PathBuf,
     leantar: PathBuf,
@@ -126,13 +130,23 @@ impl Fixture {
                 log = log.display()
             ),
         );
-        let cache = dir.path().join("cache");
+        let paths = Self::open(dir.path());
         Fixture {
-            root,
-            cache,
-            leantar,
-            log,
-            tmp: dir,
+            _tmp: Some(dir),
+            ..paths
+        }
+    }
+
+    /// The fixture that [`Fixture::new`] made in `dir`, for a child
+    /// process. It writes no file.
+    fn open(dir: &Path) -> Self {
+        Fixture {
+            _tmp: None,
+            dir: dir.to_path_buf(),
+            root: dir.join("proj"),
+            cache: dir.join("cache"),
+            leantar: dir.join("leantar"),
+            log: dir.join("leantar.log"),
         }
     }
 
@@ -142,7 +156,7 @@ impl Fixture {
 
     /// The directory of the saved module hashes.
     fn hash_dir(&self) -> PathBuf {
-        self.tmp.path().join("hashes")
+        self.dir.join("hashes")
     }
 
     /// The hashes that `lake exe cache` gives, from the formula.
@@ -1474,6 +1488,81 @@ fn a_killed_get_is_finished_by_the_next_one() {
     assert!(trace_path(&fx, "Batteries.B").is_file());
 }
 
+/// The directory of the fixture of [`link_and_unshare_at_the_same_time`],
+/// for its child.
+const RACE_DIR: &str = "ZAN_TEST_RACE_DIR";
+/// The store of the same test.
+const RACE_STORE: &str = "ZAN_TEST_RACE_STORE";
+
+// One process links the tree into a project again and again, while this
+// process replaces the links by copies. Each time that this process holds
+// the lock of the project, no linked file is there without the record.
+#[test]
+fn link_and_unshare_at_the_same_time() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let server = module_server(&fx.hashes(), 0);
+    let leantar = unpacking_leantar(&fx);
+    fx.run_shared(&server, &store, &leantar).0.unwrap();
+
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["race_child", "--exact", "--ignored", "--test-threads=1"])
+        .env(RACE_DIR, &fx.dir)
+        .env(RACE_STORE, store.root())
+        .spawn()
+        .unwrap();
+    let mut copied = 0;
+    let mut rounds = 0;
+    loop {
+        let done = child.try_wait().unwrap().is_some();
+        copied += tree::unshare(&fx.root, |_| {}).unwrap().unwrap_or(0);
+        links_have_a_record(&fx);
+        rounds += 1;
+        if done {
+            break;
+        }
+    }
+    assert!(child.wait().unwrap().success());
+    assert!(copied >= 3, "{copied} files in {rounds} rounds");
+    assert!(fx.root.join(tree::LOCK).is_file());
+}
+
+/// With the lock of the project: a build file with a second name, which
+/// is in the tree, comes with the record.
+fn links_have_a_record(fx: &Fixture) {
+    use std::os::unix::fs::MetadataExt;
+    let _lock = zan_fs::LockOptions::exclusive()
+        .lock(&fx.root.join(tree::LOCK), |_| {})
+        .unwrap();
+    let linked: Vec<_> = MODULES
+        .iter()
+        .map(|(module, _, _)| olean_path(fx, module))
+        .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.nlink() > 1))
+        .collect();
+    assert!(
+        linked.is_empty() || tree::record(&fx.root).is_some(),
+        "linked with no record: {linked:?}"
+    );
+}
+
+// The child of `link_and_unshare_at_the_same_time`: it links the tree
+// into the project of its parent again and again.
+#[test]
+#[ignore = "a child process of link_and_unshare_at_the_same_time"]
+fn race_child() {
+    let (Some(dir), Some(store)) = (std::env::var_os(RACE_DIR), std::env::var_os(RACE_STORE))
+    else {
+        return;
+    };
+    let fx = Fixture::open(Path::new(&dir));
+    let store = Store::open(PathBuf::from(store)).unwrap().sync(false);
+    let server = module_server(&fx.hashes(), 0);
+    let leantar = fx.log.with_file_name("unpacking-leantar");
+    for _ in 0..30 {
+        fx.run_shared(&server, &store, &leantar).0.unwrap();
+    }
+}
+
 #[test]
 fn a_missing_file_unpacks_into_the_project() {
     let (_store_dir, store) = tree_store();
@@ -1627,7 +1716,7 @@ fn unshare_copies_each_linked_file() {
     let before = state(&in_tree);
     assert_eq!(before.2, 2);
 
-    assert_eq!(tree::unshare(&fx.root).unwrap(), 3);
+    assert_eq!(tree::unshare(&fx.root, |_| {}).unwrap(), Some(3));
     assert_eq!(tree::record(&fx.root), None);
     let file = olean_path(&fx, "Mathlib.A");
     assert_eq!((links(&file), mode(&file)), (1, 0o644));
@@ -1637,11 +1726,115 @@ fn unshare_copies_each_linked_file() {
         fs::metadata(&in_tree).unwrap().modified().unwrap()
     );
     assert_eq!(state(&in_tree), (before.0, 0o444, 1));
-    assert_eq!(tree::unshare(&fx.root).unwrap(), 0);
+    assert_eq!(tree::unshare(&fx.root, |_| {}).unwrap(), None);
 
     let (result, _) = fx.run_shared(&server, &store, &leantar);
     let summary = result.unwrap();
     assert_eq!((summary.linked, summary.up_to_date), (0, 3), "{summary:?}");
+}
+
+/// Check that each file of the tree has one name, mode 0444 and the bytes
+/// that it had, and that the check of the tree finds nothing wrong.
+fn assert_tree_unchanged(store: &Store) {
+    let (tree_dir, marker) = the_tree(store);
+    assert!(marker.is_file());
+    for (module, package, path) in MODULES {
+        let in_tree = tree_dir
+            .join(package)
+            .join(".lake/build/lib/lean")
+            .join(format!("{path}.olean"));
+        assert_eq!(state(&in_tree), (olean(module), 0o444, 1), "{module}");
+    }
+    let reports = tree::verify_tree(&tree_dir, &fs::read(marker).unwrap(), 2).unwrap();
+    assert!(
+        reports.iter().all(|r| r.report.bad.is_empty()),
+        "{reports:?}"
+    );
+}
+
+// `--link-mode copy` copies the links of a project before the get. The
+// get with no tree then finds each module in place. It downloads nothing
+// and runs no `leantar`, and the get after it finds the record.
+#[test]
+fn a_get_after_the_copy_finds_the_modules_in_place() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    fx.run_shared(&server, &store, &leantar).0.unwrap();
+    // The record of a get holds the path of its `leantar`.
+    let fresh_now = || {
+        let project = Project::open(&fx.root).unwrap();
+        fresh(&project, &options(), &fx.cache, &leantar)
+    };
+    assert!(fresh_now().is_some());
+
+    assert_eq!(tree::unshare(&fx.root, |_| {}).unwrap(), Some(3));
+    assert_eq!(tree::record(&fx.root), None);
+    for (module, _, _) in MODULES {
+        let file = olean_path(&fx, module);
+        assert_eq!(state(&file), (olean(module), 0o644, 1), "{module}");
+    }
+    assert_tree_unchanged(&store);
+
+    let requests = server.requests().len();
+    let log = fx.log();
+    let (result, _) = fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    let summary = result.unwrap();
+    assert_eq!(
+        (summary.unpacked, summary.up_to_date),
+        (0, 3),
+        "{summary:?}"
+    );
+    assert_eq!(server.requests().len(), requests);
+    assert_eq!(fx.log(), log);
+    let fresh = fresh_now().unwrap();
+    assert_eq!(fresh.up_to_date, 3, "{fresh:?}");
+    assert_eq!(tree::record(&fx.root), None);
+}
+
+// After an update to another Mathlib, the project still links the old
+// tree. The copy takes the old files, and the get replaces the modules
+// that changed. The old tree stays as it was.
+#[test]
+fn a_copy_after_an_update_leaves_the_old_tree_alone() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let old = fx.hashes();
+    let server = module_server(&old, 0);
+    let leantar = unpacking_leantar(&fx);
+    fx.run_shared(&server, &store, &leantar).0.unwrap();
+
+    write(
+        &fx.mathlib().join("Mathlib/A.lean"),
+        "module\n\npublic import Batteries.B\nimport Lean.Elab\n\ndef a := 3\n",
+    );
+    let new = fx.hashes();
+    assert_ne!(new["Mathlib.A"], old["Mathlib.A"]);
+    assert_eq!(new["Batteries.B"], old["Batteries.B"]);
+    let server = module_server(&new, 0);
+
+    assert_eq!(tree::unshare(&fx.root, |_| {}).unwrap(), Some(3));
+    assert_eq!(tree::record(&fx.root), None);
+    assert_tree_unchanged(&store);
+
+    let (result, _) = fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    let summary = result.unwrap();
+    assert_eq!(
+        (summary.unpacked, summary.up_to_date),
+        (2, 1),
+        "{summary:?}"
+    );
+    for (module, _, _) in MODULES {
+        assert_eq!(links(&olean_path(&fx, module)), 1, "{module}");
+    }
+    let trace = fs::read_to_string(trace_path(&fx, "Mathlib.A")).unwrap();
+    assert!(
+        trace.contains(&format!("{:016x}", new["Mathlib.A"] & 0xff)),
+        "{trace}"
+    );
+    assert_tree_unchanged(&store);
 }
 
 // A tool that writes into a file of the project as root writes into the

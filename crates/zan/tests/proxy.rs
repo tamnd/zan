@@ -2283,6 +2283,69 @@ fn offline_cache_get_without_the_toolchain_gives_one_error() {
     );
 }
 
+// `--link-mode copy` gives the project its own copy of each file that a
+// Mathlib build tree linked. This needs no network, so it works offline.
+// With no link mode, zan keeps the links.
+#[test]
+fn cache_get_with_link_mode_copy_copies_the_linked_files_offline() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    mathlib_on_disk(&home, "v4.37.1");
+    home.program("v4.37.1", "leantar", "cat > /dev/null\n");
+    let record = home.file(
+        "p/.lake/zan/mathlib-tree-v1",
+        &format!("{}\n", "a".repeat(64)),
+    );
+    let tree = [
+        home.file("tree/A.ilean", "ilean"),
+        home.file("tree/A.olean", "olean"),
+    ];
+    let lib = project.join(MATHLIB_LIB);
+    fs::create_dir_all(&lib).unwrap();
+    for file in &tree {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::hard_link(file, lib.join(file.file_name().unwrap())).unwrap();
+    }
+    let get = |args: &[&str]| {
+        let out = output_within(
+            home.command(Path::new(BIN), &project, &[])
+                .args(args)
+                .args(["cache", "get"])
+                .env("ZAN_OFFLINE", "1")
+                .env_remove("ZAN_LINK_MODE"),
+        );
+        text(&out.stderr)
+    };
+
+    let stderr = get(&[]);
+    assert!(!stderr.contains("Copied"), "{stderr}");
+    assert!(record.is_file(), "{stderr}");
+    assert_eq!(fs::metadata(lib.join("A.olean")).unwrap().nlink(), 2);
+
+    let stderr = get(&["--link-mode", "copy"]);
+    assert!(
+        stderr.contains("Copied 2 build files that a Mathlib build tree linked into the project"),
+        "{stderr}"
+    );
+    assert!(!record.exists(), "{stderr}");
+    for file in &tree {
+        let meta = fs::metadata(file).unwrap();
+        assert_eq!((meta.mode() & 0o777, meta.nlink()), (0o444, 1));
+        let name = file.file_name().unwrap();
+        let mine = fs::metadata(lib.join(name)).unwrap();
+        assert_eq!((mine.mode() & 0o777, mine.nlink()), (0o644, 1));
+        assert_eq!(fs::read(lib.join(name)).unwrap(), fs::read(file).unwrap());
+    }
+
+    // With no record, the next get copies nothing.
+    let stderr = get(&["--link-mode", "copy"]);
+    assert!(!stderr.contains("Copied"), "{stderr}");
+}
+
 /// A command for `zan cache get` in `p` that gets the files from `server`.
 /// Every request to another computer goes to `proxy`, so no test reaches
 /// the network.

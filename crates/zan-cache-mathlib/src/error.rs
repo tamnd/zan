@@ -129,6 +129,9 @@ pub enum Error {
     },
     /// The store failed, for example while it built or locked a tree.
     Store(zan_store::Error),
+    /// zan could not take the lock of the links of the project (see
+    /// [`crate::tree::LOCK`]).
+    ProjectLock(zan_fs::LockError),
     /// A file system operation failed.
     Io {
         /// The operation, for example `read`.
@@ -172,6 +175,8 @@ impl Error {
             Error::Download { first, .. } => first.code(),
             Error::Http(e) => e.code(),
             Error::Store(e) => e.code(),
+            Error::ProjectLock(zan_fs::LockError::Io(e)) => Code::of_io(e.io()),
+            Error::ProjectLock(_) => Code::LockTimeout,
             Error::NotLtar { .. } | Error::Damaged { .. } => Code::VerifyFailed,
             Error::NoLeantar(_) | Error::NoToolchain => Code::ArtifactMissing,
             Error::Leantar { .. } => Code::ToolOutput,
@@ -245,6 +250,10 @@ impl Error {
             ),
             Error::NoLeantar(_) => diagnostic
                 .hint("Use a Lean toolchain from March 2026 or later, which has `leantar`"),
+            Error::ProjectLock(
+                zan_fs::LockError::Timeout { .. } | zan_fs::LockError::WouldBlock { .. },
+            ) => diagnostic
+                .hint("Wait for the other zan process to finish, then run the command again"),
             Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,
         }
@@ -330,6 +339,7 @@ impl fmt::Display for Error {
                 )
             }
             Error::Store(e) => e.fmt(f),
+            Error::ProjectLock(_) => f.write_str("failed to lock the build files of the project"),
             Error::Io { op, path, .. } => write!(f, "failed to {op} `{}`", path.display()),
         }
     }
@@ -342,6 +352,7 @@ impl std::error::Error for Error {
             Error::Header { source, .. } => Some(source),
             Error::Http(e) => e.source(),
             Error::Store(e) => e.source(),
+            Error::ProjectLock(e) => Some(e),
             Error::Io { source, .. } => Some(source),
             _ => None,
         }

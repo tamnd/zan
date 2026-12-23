@@ -186,7 +186,17 @@ fn keep_tree(name: &str, root: &Path) -> Result<(), Diagnostic> {
         "{note}: the Lake of {name} writes some build files in place, so zan copies the files that {} links from a Mathlib build tree",
         root.display()
     );
-    match tree::unshare(root) {
+    let wait = |pid| {
+        let _ = writeln!(
+            io::stderr(),
+            "Waiting for {} to finish with the build files of {}",
+            crate::cache_get::who(pid),
+            root.display()
+        );
+    };
+    // unshare frees the lock of the project before it returns, so Lake
+    // runs with no lock of zan.
+    match tree::unshare(root, wait) {
         Ok(_) => Ok(()),
         Err(e) if crate::cache_get::is_root() => Err(e.to_diagnostic().hint(
             "zan did not run Lake, because as root it could change the files of other projects",

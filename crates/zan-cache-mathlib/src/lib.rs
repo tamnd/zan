@@ -254,6 +254,12 @@ pub enum Event {
         /// The process that holds the lock, if zan knows it.
         pid: Option<u32>,
     },
+    /// Another process links or copies the build files of this project,
+    /// and zan waits for it.
+    WaitingForProject {
+        /// The process that holds the lock, if zan knows it.
+        pid: Option<u32>,
+    },
 }
 
 /// What `get` did.
@@ -448,7 +454,7 @@ pub fn get(
         // The files that zan unpacked replace the links, so the project no
         // longer uses the tree, and gc can remove it.
         if summary.unpacked > 0 {
-            tree::forget(project.root())?;
+            tree::forget(project.root(), report)?;
         }
     }
     let names = hashes.modules.iter().map(|module| ltar_name(module.hash));
@@ -899,6 +905,10 @@ impl Work<'_> {
         modules: (&[&Module], &[&Module]),
         summary: &mut Summary,
     ) -> Result<bool, Error> {
+        // The lock order: the project first, then the tree.
+        let project_lock = tree::ProjectLock::take(self.project.root(), |pid| {
+            (self.report)(Event::WaitingForProject { pid });
+        })?;
         let mut lock = tree::lock(plan, false, self.report)?;
         if !plan.complete() {
             drop(lock);
@@ -907,8 +917,9 @@ impl Work<'_> {
                 return Ok(false);
             }
         }
-        let linked = tree::link(self.project, plan, self.threads)?;
+        let linked = tree::link(self.project, plan, self.threads, &project_lock)?;
         drop(lock);
+        drop(project_lock);
         summary.linked = linked.linked;
         summary.up_to_date = linked.up_to_date;
         Ok(true)

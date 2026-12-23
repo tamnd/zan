@@ -32,6 +32,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - zan saves each `lean-toolchain` that it reads at a commit of a remote, in `index-v1/lean-toolchain` of the store. A second `zan outdated` with no new commits then only asks each remote for its refs, and Reservoir at the same time. `zan add`, `zan update` and `zan upgrade` also read the saved files, and `zan gc` removes old ones. The JSON event of `zan gc` has the new fields `toolchain_files` and `toolchain_file_bytes`.
 - `--locked` and `--frozen`, and `ZAN_LOCKED` and `ZAN_FROZEN`, now hold `lake-manifest.json` and `lean-toolchain` in each zan command. With one of them, `zan add`, `remove`, `update`, `upgrade` and `lock` stop with Z0308 before they use the network, and `zan toolchain pin`, `zan lock --normalize`, `zan new` and `zan init` stop only if they would change one of the two files. Before, `add`, `remove`, `toolchain pin` and `lock --normalize` ignored `--locked`, and only `zan sync` used `--frozen`. The `lean` and `lake` proxies do not read the variables, as before.
 - The help of `--jobs` and `--link-mode` says what they do in this version: `--jobs` is for `zan cache verify`, and `--link-mode hardlink` is for the Mathlib build files on Linux.
+- With `--link-mode copy` or `ZAN_LINK_MODE=copy`, `zan cache get` first copies each build file that a Mathlib build tree linked into the project, also offline. With no link mode, zan keeps the links.
 
 ### Fixed
 
@@ -43,6 +44,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - On Windows, zan checks out a package that has files with a path over 260 characters. Before, git stopped with "Filename too long". Lean and Lake still fail on such a path, so keep your projects in a short directory.
 - On Windows, `zan doctor` no longer tells you to turn on `LongPathsEnabled`, because the setting does not help Lean or Lake. It now gives a warning if the build files of your project can have paths over 260 characters. The hint gives the longest project path that works.
 - `zan doctor --network` now checks the hosts that the other commands ask with the same `--mirror`, `ZAN_MIRROR` and `--offline` settings, and each line names the mirror. It does not check an ssh or a file mirror, and says "not checked". With a mirror of github.com, the release check gives a note in place of a problem, because `zan self update` cannot use that mirror (Z0309). Doctor no longer asks `release.lean-lang.org`, because no command of zan asks it.
+- `zan cache get` with a Mathlib build tree and the `lake` proxy now lock the build files of the project in `.lake/zan/tree.lock`. Before, a get and a copy of the links at the same time could leave links with no record of the tree.
 
 ## 0.0.9 - 2026-12-23
 
