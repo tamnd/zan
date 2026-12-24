@@ -63,6 +63,8 @@ pub(super) struct Session<'c> {
     /// entries for the new index.
     evaluate: Duration,
     keep: Duration,
+    prof: [Duration; 6],
+    n_facts: usize,
 }
 
 impl<'c> Session<'c> {
@@ -123,6 +125,8 @@ impl<'c> Session<'c> {
             _run: Run::start(),
             evaluate: Duration::ZERO,
             keep: Duration::ZERO,
+            prof: [Duration::ZERO; 6],
+            n_facts: 0,
         })
     }
 
@@ -233,9 +237,14 @@ impl<'c> Session<'c> {
         self.evaluate += evaluated.duration_since(begin);
         let (facts, spoiled) = rec.take();
         drop(rec);
+        self.n_facts += facts.len();
+        let t1 = Instant::now();
+        self.prof[0] += t1.duration_since(evaluated);
         let encoded = encode_done(&node.name, &result);
         let public = encoded.as_ref().map(|(b, n)| codec::digest(&b[..*n]));
         self.public[id] = public;
+        let t2 = Instant::now();
+        self.prof[1] += t2.duration_since(t1);
         let had = self
             .old
             .as_ref()
@@ -244,23 +253,30 @@ impl<'c> Session<'c> {
             .source_fact
             .as_ref()
             .is_none_or(|f| self.racy.keeps(&f.seen));
+        let ok = !spoiled && source_kept && self.keeps(&facts);
+        let t3 = Instant::now();
+        self.prof[2] += t3.duration_since(t2);
         let stored = match (&encoded, imports, public) {
-            (Some((bytes, _)), Some(imports), Some(public))
-                if !spoiled && source_kept && self.keeps(&facts) =>
-            {
-                self.new.entry(&NewEntry {
+            (Some((bytes, _)), Some(imports), Some(public)) if ok => {
+                let header = header_bytes(node);
+                let t4 = Instant::now();
+                self.prof[3] += t4.duration_since(t3);
+                let r = self.new.entry(&NewEntry {
                     name: &self.names[id],
                     source: node.source_fact.as_ref(),
-                    header: &header_bytes(node),
+                    header: &header,
                     ident: &self.idents[id],
                     imports,
                     public,
                     facts: &facts,
                     done: bytes,
-                })
+                });
+                self.prof[4] += t4.elapsed();
+                r
             }
             _ => false,
         };
+        let t5 = Instant::now();
         self.stored += usize::from(stored);
         self.changed |= stored || had;
         if stored {
@@ -268,6 +284,7 @@ impl<'c> Session<'c> {
         } else {
             self.complete = false;
         }
+        self.prof[5] += t5.elapsed();
         self.keep += evaluated.elapsed();
         result
     }
@@ -304,6 +321,13 @@ impl<'c> Session<'c> {
         stats.notes.push(format!(
             "computed modules: evaluate {:.1?}, entries {:.1?}",
             self.evaluate, self.keep
+        ));
+        let [take, encode, keeps, header, entry, extend] = self.prof;
+        let [path_ok, ids, append] = self.new.prof;
+        stats.notes.push(format!(
+            "profile: take {take:.1?}, encode {encode:.1?}, keeps {keeps:.1?}, header {header:.1?}, entry {entry:.1?} (paths {path_ok:.1?}, ids {ids:.1?}, append {append:.1?}), extend {extend:.1?}; facts {}, distinct {}",
+            self.n_facts,
+            self.new.distinct()
         ));
         if !self.config.write {
             if self.changed {

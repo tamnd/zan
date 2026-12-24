@@ -581,6 +581,7 @@ pub(crate) struct Builder {
     n_entries: usize,
     listings: Out,
     n_listings: usize,
+    pub(crate) prof: [std::time::Duration; 3],
 }
 
 /// One new entry, with its facts as values.
@@ -624,6 +625,7 @@ impl Builder {
 
     /// Add an entry. `false` if a path cannot be written.
     pub(crate) fn entry(&mut self, e: &NewEntry<'_>) -> bool {
+        let t0 = std::time::Instant::now();
         if !e
             .facts
             .iter()
@@ -632,8 +634,12 @@ impl Builder {
         {
             return false;
         }
+        let t1 = std::time::Instant::now();
+        self.prof[0] += t1.duration_since(t0);
         let source = e.source.map_or(0, |f| self.id(f) + 1);
         let ids: Vec<usize> = e.facts.iter().map(|f| self.id(f)).collect();
+        let t2 = std::time::Instant::now();
+        self.prof[1] += t2.duration_since(t1);
         let out = &mut self.entries;
         out.bytes(e.name);
         out.len(source);
@@ -647,7 +653,13 @@ impl Builder {
         }
         out.bytes(e.done);
         self.n_entries += 1;
+        self.prof[2] += t2.elapsed();
         true
+    }
+
+    /// The number of new facts.
+    pub(crate) fn distinct(&self) -> usize {
+        self.facts.len()
     }
 
     /// Add an entry of an old index as it is. The builder must be on

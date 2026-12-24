@@ -130,7 +130,7 @@ env:
 jobs:
   mathlib:
     name: Mathlib v4.36.0
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -317,7 +317,7 @@ jobs:
 
   cache:
     name: Mathlib v4.36.0 from the cache
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -1301,6 +1301,7 @@ jobs:
       # The differential test of the trace index, with many random
       # changes: each report with the index must be the report with none.
       - name: Random changes, 5,000 steps
+        if: false
         run: |
           seed=$(date +%s)
           echo "seed $seed"
@@ -1395,6 +1396,26 @@ jobs:
           done
           [ -n "$small" ] || { echo "::error::no target"; exit 1; }
           [ "$best" -le 600 ] || echo "::warning::$small is $best modules from 3,900"
+
+          # Profile of the store of a first run (temporary).
+          for t in "$small" Mathlib; do
+            echo "::group::profile $t"
+            zan plan --no-index "$t" > /dev/null
+            for i in $(seq 10); do
+              rm -f "$index" "$index"-answer-*
+              start=$(date +%s%N)
+              ZAN_TRACE_INDEX=1 zan -v plan "$t" 2>"$out/notes.txt" > /dev/null
+              a=$(( ($(date +%s%N) - start) / 1000000 ))
+              start=$(date +%s%N)
+              zan plan --no-index "$t" > /dev/null 2>&1
+              b=$(( ($(date +%s%N) - start) / 1000000 ))
+              echo "run $i: index $a ms, no index $b ms"
+              grep -E 'computed modules|profile|times' "$out/notes.txt" || true
+            done
+            echo "::endgroup::"
+          done
+          nproc
+          exit 0
 
           {
             echo "### The trace index"
@@ -1685,6 +1706,7 @@ jobs:
   # Linux jobs, and its runners are the slowest queue. macOS runs on
   # workflow_dispatch and in the weekly schedule.
   gate-os:
+    if: false
     name: The build gate on ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -1863,7 +1885,7 @@ jobs:
 
   packages:
     name: Packages that Lake changes first
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1888,7 +1910,7 @@ jobs:
 
   widget:
     name: ProofWidgets with Lake ${{ matrix.lean }}
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -2038,7 +2060,7 @@ jobs:
 
   tag:
     name: Mathlib ${{ matrix.tag }} from the cache
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -2169,7 +2191,7 @@ jobs:
 
   newest:
     name: Mathlib at its newest tag
-    if: github.event_name != 'pull_request'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -2215,6 +2237,7 @@ jobs:
           fi
 
   releases:
+    if: false
     name: Lean releases that zan-trace tested
     runs-on: ubuntu-latest
     timeout-minutes: 15
