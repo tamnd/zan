@@ -134,6 +134,11 @@ const ROWS: &[Row] = &[
         changes: false,
         ..row("build", &["build"], Start::NoManifest)
     },
+    // `zan watch` runs Lake as `zan build` does.
+    Row {
+        changes: false,
+        ..row("watch", &["watch"], Start::NoManifest)
+    },
     // The toolchain stays, and Mathlib gives a new manifest.
     Row {
         changes: false,

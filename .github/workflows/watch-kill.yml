@@ -1,0 +1,61 @@
+name: watch_kill
+
+# `zan watch` stops Lake when a file changes. A stopped Lake must leave
+# nothing that the next `lake build` takes as good. The job stops a real
+# build of Lean v4.37.1 at many points: with SIGKILL to the process group of
+# Lake, with a change while `zan watch` runs, and with Ctrl-C to `zan watch`.
+# Then the files of the build must be the same as after a clean build. See
+# .github/watch-kill/run.py.
+on:
+  pull_request:
+    paths:
+      - crates/zan/src/watch/**
+      - .github/watch-kill/**
+      - .github/workflows/watch-kill.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  kill:
+    name: Stop Lake (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build --release --locked -p zan
+      - name: Stop the builds
+        run: python -I .github/watch-kill/run.py "target/release/zan${{ runner.os == 'Windows' && '.exe' || '' }}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
+      - name: Show the table
+        if: always()
+        run: cat "$RUNNER_TEMP/results/table.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.os }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+

@@ -50,7 +50,7 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
     // loads and plans all again with the new toolchain and manifest, and
     // checks that plan before the second run.
     let mut again = || match &allow {
-        Some(allow) => check(args, global, out, allow).map(|_| ()),
+        Some(allow) => check(&args.targets, global, out, allow).map(|_| ()),
         None => Ok(()),
     };
     match crate::proxy::lake_checked_in(&root, toolchain, &words, vars, global, &mut again) {
@@ -68,18 +68,38 @@ fn gated(
     out: &Output,
 ) -> Result<(PathBuf, Option<Allow>), Diagnostic> {
     let root = root(global)?;
-    hold(&root, global)?;
+    hold(&root, global, "`zan build`")?;
+    checked(
+        &root,
+        &args.targets,
+        args.allow_build.as_deref(),
+        global,
+        out,
+    )
+}
+
+/// Load what may build and check the build of `targets` in the workspace
+/// at `root`. Give the directory where Lake runs, and the packages that
+/// Lake can compile. With `ZAN_BUILD_GATE=0`, zan does not check the
+/// plan, and there are no packages.
+pub(crate) fn checked(
+    root: &Path,
+    targets: &[String],
+    allow_build: Option<&[String]>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(PathBuf, Option<Allow>), Diagnostic> {
     if crate::gate::is_off() {
-        return Ok((root, None));
+        return Ok((root.to_path_buf(), None));
     }
-    let allow = Allow::load(args.allow_build.as_deref(), &root)?;
-    let root = check(args, global, out, &allow)?;
+    let allow = Allow::load(allow_build, root)?;
+    let root = check(targets, global, out, &allow)?;
     Ok((root, Some(allow)))
 }
 
 /// The environment of Lake: `--frozen` uses the packages as they are, so
 /// Lake must not clone one.
-fn frozen_vars(global: &GlobalArgs) -> &'static [(&'static str, &'static str)] {
+pub(crate) fn frozen_vars(global: &GlobalArgs) -> &'static [(&'static str, &'static str)] {
     if global.frozen && !global.offline {
         &[("GIT_ALLOW_PROTOCOL", "file")]
     } else {
@@ -88,8 +108,9 @@ fn frozen_vars(global: &GlobalArgs) -> &'static [(&'static str, &'static str)] {
 }
 
 /// With `--locked` or `--frozen`, the error if `root` has no
-/// `lake-manifest.json`: Lake would write one.
-fn hold(root: &Path, global: &GlobalArgs) -> Result<(), Diagnostic> {
+/// `lake-manifest.json`: Lake would write one. `command` is the command
+/// of zan for the hint, for example "`zan build`".
+pub(crate) fn hold(root: &Path, global: &GlobalArgs, command: &str) -> Result<(), Diagnostic> {
     let Some(hold) = Hold::of(global) else {
         return Ok(());
     };
@@ -99,13 +120,13 @@ fn hold(root: &Path, global: &GlobalArgs) -> Result<(), Diagnostic> {
     Err(hold
         .diagnostic("`lake build` writes lake-manifest.json when there is none")
         .hint("Run `zan lock` to write lake-manifest.json")
-        .hint(hold.run_without("`zan build`")))
+        .hint(hold.run_without(command)))
 }
 
-/// Plan the build and check it. Give the directory where Lake runs, or
-/// the error of the gate.
+/// Plan the build of `targets` and check it. Give the directory where
+/// Lake runs, or the error of the gate.
 fn check(
-    args: &BuildArgs,
+    targets: &[String],
     global: &GlobalArgs,
     out: &Output,
     allow: &Allow,
@@ -126,15 +147,14 @@ fn check(
         }
         _ => Vec::new(),
     };
-    let (mut plan, mut reports) =
-        match zan_plan::plan_with_reports(&mut project.loaded, &args.targets) {
-            Ok(planned) => planned,
-            Err(e) => {
-                cannot_plan(out, &e.to_string());
-                return Ok(project.root);
-            }
-        };
-    let command = Command::Zan(&args.targets);
+    let (mut plan, mut reports) = match zan_plan::plan_with_reports(&mut project.loaded, targets) {
+        Ok(planned) => planned,
+        Err(e) => {
+            cannot_plan(out, &e.to_string());
+            return Ok(project.root);
+        }
+    };
+    let command = Command::Zan(targets);
     if !movers.is_empty() {
         match crate::gate::moved((&project, &reports), &movers, allow, &command, global, out) {
             Moved::Stop(diagnostic) => return Err(diagnostic),
@@ -146,7 +166,7 @@ fn check(
                 let root = project.root.clone();
                 match crate::gate::again(
                     (&root, &movers),
-                    &args.targets,
+                    targets,
                     frozen_vars(global),
                     global,
                     (why, global.quiet == 0),
@@ -205,7 +225,7 @@ fn check(
 
 /// The root of the workspace, found with no lakefile read. If zan cannot
 /// find it, Lake runs in the current directory and gives its own error.
-fn root(global: &GlobalArgs) -> Result<PathBuf, Diagnostic> {
+pub(crate) fn root(global: &GlobalArgs) -> Result<PathBuf, Diagnostic> {
     let cx = crate::toolchain::Context::new(global)?;
     let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref());
     Ok(found.map_or(cx.cwd, |found| found.dir))

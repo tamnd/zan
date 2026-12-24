@@ -44,6 +44,7 @@ mod setup;
 mod sync;
 mod toolchain;
 mod update;
+mod watch;
 mod why_rebuild;
 
 use zan_cli::args::{
@@ -86,6 +87,7 @@ const AVAILABLE: &[&str] = &[
     "plan",
     "build",
     "why-rebuild",
+    "watch",
     "lock",
     "sync",
     "self update",
@@ -215,6 +217,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Plan(args) => plan::run(&args, &cli.global, &out),
         Command::Build(args) => build::run(&args, &cli.global, &out),
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
+        Command::Watch(args) => watch::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }
