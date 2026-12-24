@@ -313,14 +313,52 @@ impl<'c> Session<'c> {
             }
             return;
         }
-        if self.changed {
-            self.write_index(stats);
+        let new = self.changed.then(|| self.new_index());
+        self.kept_old.sort_unstable();
+        self.kept_old.dedup();
+        let facts = self.answer_facts(stats);
+        let (path, key, start) = (&self.config.path, &self.key, self.start);
+        let answer = |place: &Place, facts: &[&Fact]| {
+            let begin = Instant::now();
+            answer::write(place, start, facts.iter().copied(), reports)
+                .map(|size| (size, begin.elapsed()))
+        };
+        // The two files are written at the same time: the answer on a
+        // new thread, the index on this one.
+        let (wrote, kept) = std::thread::scope(|scope| {
+            let job = facts.as_ref().map(|(place, f)| {
+                let thread =
+                    std::thread::Builder::new().spawn_scoped(scope, move || answer(place, f));
+                (place, f, thread)
+            });
+            let wrote = new.map(|new| new.write(path, key, start));
+            let kept = job.map(|(place, f, thread)| match thread {
+                Ok(t) => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                Err(_) => answer(place, f),
+            });
+            (wrote, kept)
+        });
+        match wrote {
+            Some(Ok(size)) => {
+                stats.written = true;
+                stats.notes.push(format!("wrote {size} bytes"));
+            }
+            Some(Err(why)) => stats
+                .notes
+                .push(format!("the trace index is not written: {why}")),
+            None => {}
         }
-        self.keep_answer(stats, reports);
+        match kept {
+            Some(Ok((size, took))) => stats
+                .notes
+                .push(format!("kept the answer: {size} bytes, in {took:.1?}")),
+            Some(Err(why)) => stats.notes.push(format!("no answer is kept: {why}")),
+            None => {}
+        }
     }
 
-    /// Write the new index, with the entries of the old one that stay.
-    fn write_index(&mut self, stats: &mut IndexStats) {
+    /// The new index, with the entries of the old one that stay.
+    fn new_index(&mut self) -> Builder {
         if let Some(old) = self.old.as_mut() {
             // The entries that this run did not replace stay: those of
             // the modules that came from the index, and of the modules
@@ -361,33 +399,20 @@ impl<'c> Session<'c> {
                 }
             }
         }
-        let new = std::mem::take(&mut self.new);
-        match new.write(&self.config.path, &self.key, self.start) {
-            Ok(size) => {
-                stats.written = true;
-                stats.notes.push(format!("wrote {size} bytes"));
-            }
-            Err(why) => stats
-                .notes
-                .push(format!("the trace index is not written: {why}")),
-        }
+        std::mem::take(&mut self.new)
     }
 
-    /// Keep the answer of the run, if each module and each module list
-    /// came from the old index or went to the new one.
-    fn keep_answer(&mut self, stats: &mut IndexStats, reports: &[Report]) {
-        let Some(place) = &self.answer else {
-            return;
-        };
+    /// The facts of the answer of the run, if zan may keep one: each
+    /// module and each module list came from the old index or went to the
+    /// new one.
+    fn answer_facts(&self, stats: &mut IndexStats) -> Option<(&Place, Vec<&Fact>)> {
+        let place = self.answer.as_ref()?;
         if !self.complete {
             stats
                 .notes
                 .push("no answer is kept: a fact is too new or cannot be kept".to_owned());
-            return;
+            return None;
         }
-        let begin = Instant::now();
-        self.kept_old.sort_unstable();
-        self.kept_old.dedup();
         let old = self.old.as_ref();
         let facts: Vec<&Fact> = self
             .kept_old
@@ -401,15 +426,9 @@ impl<'c> Session<'c> {
             stats
                 .notes
                 .push("no answer is kept: a fact cannot be kept".to_owned());
-            return;
+            return None;
         }
-        match answer::write(place, self.start, facts.iter().copied(), reports) {
-            Ok(size) => stats.notes.push(format!(
-                "kept the answer: {size} bytes, in {:.1?}",
-                begin.elapsed()
-            )),
-            Err(why) => stats.notes.push(format!("no answer is kept: {why}")),
-        }
+        Some((place, facts))
     }
 }
 
