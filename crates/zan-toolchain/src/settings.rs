@@ -222,16 +222,48 @@ pub fn string_array(path: &Path, key: &str) -> Result<Option<Vec<String>>, Error
     let Some(doc) = read(path)? else {
         return Ok(None);
     };
-    let Some(item) = doc.get(key) else {
+    doc.get(key)
+        .map(|item| strings_of(path, key, item))
+        .transpose()
+}
+
+/// The strings of the array `key` in the table `[table]` of the TOML file
+/// `path`, such as `drivers` in `[test]` of a `zan.toml`. A missing file,
+/// table or key gives `None`. A value that is not an array of strings is
+/// an error, and so is another key in the table: a typo must not look as
+/// if it works.
+pub fn table_array(path: &Path, table: &str, key: &str) -> Result<Option<Vec<String>>, Error> {
+    let Some(doc) = read(path)? else {
         return Ok(None);
     };
+    let Some(item) = doc.get(table) else {
+        return Ok(None);
+    };
+    let Some(entries) = item.as_table_like() else {
+        return Err(invalid(path, format!("`{table}` is not a table")));
+    };
+    if let Some((other, _)) = entries.iter().find(|(k, _)| *k != key) {
+        return Err(invalid(
+            path,
+            format!(
+                "`[{table}]` has the key `{other}`, but it can have only `{key}`. A key for the whole file must be before the first table"
+            ),
+        ));
+    }
+    entries
+        .get(key)
+        .map(|item| strings_of(path, &format!("{table}.{key}"), item))
+        .transpose()
+}
+
+/// The strings of the array `item`, which is the value of `key`.
+fn strings_of(path: &Path, key: &str, item: &Item) -> Result<Vec<String>, Error> {
     let wrong = || invalid(path, format!("`{key}` is not an array of strings"));
     let array = item.as_array().ok_or_else(wrong)?;
     array
         .iter()
         .map(|v| v.as_str().map(str::to_owned).ok_or_else(wrong))
-        .collect::<Result<Vec<String>, Error>>()
-        .map(Some)
+        .collect()
 }
 
 pub(crate) fn invalid(path: &Path, message: impl Into<String>) -> Error {
@@ -273,6 +305,56 @@ mod tests {
             fs::write(&path, bad).unwrap();
             let e = string_array(&path, "allow-build").unwrap_err();
             assert!(matches!(e, Error::Setting { .. }), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_array_of_strings_in_a_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("zan.toml");
+        let get = || table_array(&path, "test", "drivers");
+        assert_eq!(get().unwrap(), None);
+        for none in [
+            "allow-build = []\n",
+            "[test]\n",
+            "[toolchain]\ndefault = \"x\"\n",
+        ] {
+            fs::write(&path, none).unwrap();
+            assert_eq!(get().unwrap(), None, "{none}");
+        }
+        let two = Some(vec!["Tests".to_owned(), "dep/smoke".to_owned()]);
+        for good in [
+            "allow-build = []\n\n[test]\ndrivers = [\"Tests\", \"dep/smoke\"]\n",
+            "test.drivers = [\"Tests\", \"dep/smoke\"]\n",
+        ] {
+            fs::write(&path, good).unwrap();
+            assert_eq!(get().unwrap(), two, "{good}");
+        }
+        for (bad, message) in [
+            ("test = 1\n", "`test` is not a table"),
+            (
+                "[test]\ndrivers = \"Tests\"\n",
+                "`test.drivers` is not an array of strings",
+            ),
+            (
+                "[test]\ndrivers = [1]\n",
+                "`test.drivers` is not an array of strings",
+            ),
+            (
+                "[test]\ndriver = [\"Tests\"]\n",
+                "`[test]` has the key `driver`, but it can have only `drivers`",
+            ),
+            (
+                "[test]\ndrivers = []\nallow-build = [\"mathlib\"]\n",
+                "`[test]` has the key `allow-build`",
+            ),
+        ] {
+            fs::write(&path, bad).unwrap();
+            let e = get().unwrap_err();
+            assert!(
+                matches!(&e, Error::Setting { message: m, .. } if m.starts_with(message)),
+                "{bad}: {e}"
+            );
         }
     }
 

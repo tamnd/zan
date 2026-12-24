@@ -26,6 +26,7 @@ use zan_errors::{Diagnostic, Exit};
 use crate::Output;
 use crate::gate::{Again, Allow, Command, Moved, Verdict};
 use crate::pinned::Hold;
+use crate::plan::Project;
 
 /// `zan build TARGETS`.
 pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
@@ -118,7 +119,7 @@ pub(crate) fn hold(root: &Path, global: &GlobalArgs, command: &str) -> Result<()
         return Ok(());
     }
     Err(hold
-        .diagnostic("`lake build` writes lake-manifest.json when there is none")
+        .diagnostic("Lake writes lake-manifest.json when there is none")
         .hint("Run `zan lock` to write lake-manifest.json")
         .hint(hold.run_without(command)))
 }
@@ -131,13 +132,32 @@ fn check(
     out: &Output,
     allow: &Allow,
 ) -> Result<PathBuf, Diagnostic> {
-    let mut project = match crate::plan::load(global, "the build") {
-        Ok(project) => project,
+    match crate::plan::load(global, "the build") {
+        Ok(project) => check_project(
+            project,
+            targets,
+            &Command::Zan(targets),
+            (global, out),
+            allow,
+        ),
         Err(d) => {
             cannot_plan(out, d.message());
-            return root(global);
+            root(global)
         }
-    };
+    }
+}
+
+/// Plan the build of `targets` in `project` and check it. With no
+/// targets, this is the build of the default targets. `command` is the
+/// command of zan for the hints. Give the directory where Lake runs, or
+/// the error of the gate.
+pub(crate) fn check_project(
+    mut project: Project,
+    targets: &[String],
+    command: &Command,
+    (global, out): (&GlobalArgs, &Output),
+    allow: &Allow,
+) -> Result<PathBuf, Diagnostic> {
     for warning in allow.unknown(&project.ws, &project.root) {
         out.warn(&warning);
     }
@@ -154,9 +174,8 @@ fn check(
             return Ok(project.root);
         }
     };
-    let command = Command::Zan(targets);
     if !movers.is_empty() {
-        match crate::gate::moved((&project, &reports), &movers, allow, &command, global, out) {
+        match crate::gate::moved((&project, &reports), &movers, allow, command, global, out) {
             Moved::Stop(diagnostic) => return Err(diagnostic),
             Moved::Skip(why) => {
                 cannot_plan(out, &why);
@@ -202,7 +221,7 @@ fn check(
         &project,
         (&plan, &reports),
         allow,
-        &command,
+        command,
         (&movers, global),
     ) {
         Verdict::Stop(diagnostic) => Err(diagnostic),
@@ -232,7 +251,7 @@ pub(crate) fn root(global: &GlobalArgs) -> Result<PathBuf, Diagnostic> {
 }
 
 /// The warning when zan cannot plan the build.
-fn cannot_plan(out: &Output, why: &str) {
+pub(crate) fn cannot_plan(out: &Output, why: &str) {
     out.warn(&format!(
         "zan cannot plan the build, so it does not check it: {why}"
     ));

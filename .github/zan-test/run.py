@@ -1,0 +1,309 @@
+"""Check that `zan test` is `lake test`, and that several drivers work.
+
+Usage: python -I run.py ZAN WORK OUT
+
+ZAN is a zan binary. zan does not install a release before v4.20.0, so elan
+must have installed v4.8.0 and v4.9.0. zan uses the toolchains of elan. WORK is an empty directory for the projects, and OUT gets
+the table of the results.
+
+Part 1 has no `zan.toml`. For each toolchain and each kind of driver, the
+script makes a new project and runs `lake test` two times, with the `lake` of
+the toolchain. Then it makes the same project at the same path and runs
+`zan test` two times. The first run builds, and the second one finds the build.
+The exit code, stdout and stderr must be the same. Only the build times are
+left out, such as `(1.2s)`. A driver that must run must also show it, so two
+runs that fail in the same way do not pass.
+
+Part 2 has drivers in `zan.toml`. All must run in order, each one time, and
+the exit code must be that of the first one that failed. A name that is not a
+driver must stop the command before a driver runs.
+
+The exit status is 0 only if all is right.
+"""
+
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+OLD = "v4.8.0"
+OF_ELAN = [OLD, "v4.9.0"]
+TOOLCHAINS = [*OF_ELAN, "v4.31.0", "v4.36.0", "v4.38.0-rc2"]
+TIME = re.compile(rb" \(\d+(\.\d+)?(ms|s|m|h)\)")
+
+DEP = {
+    "dep/lakefile.lean": """import Lake
+open Lake DSL
+
+package dep
+
+lean_exe probe where
+  root := `Probe
+
+script «dep-script» (args) do
+  IO.println s!"ran dep-script {args}"
+  return 0
+""",
+    "dep/Probe.lean": 'def main (args : List String) : IO UInt32 := do\n'
+    '  IO.println s!"ran probe {args}"\n  return 0\n',
+}
+
+HEAD = "import Lake\nopen Lake DSL\n\n"
+SMOKE = """def main (args : List String) : IO UInt32 := do
+  IO.println s!"ran smoke {args}"
+  IO.eprintln "smoke wrote to stderr"
+  return if args.contains "fail" then 7 else 0
+"""
+LIB = '[[lean_lib]]\nname = "Tests"\n'
+EXE = '[[lean_exe]]\nname = "smoke-two"\nroot = "Smoke"\n'
+REQUIRE = '\n[[require]]\nname = "dep"\npath = "dep"\n'
+GOOD = {"Tests.lean": '#eval IO.println "ran Tests"\n'}
+BAD = {"Tests.lean": "example : 1 = 2 := rfl\n"}
+
+
+def toml(driver, rest):
+    line = f'testDriver = "{driver}"\n' if driver else ""
+    return {"lakefile.toml": f'name = "demo"\n{line}\n{rest}'}
+
+
+def script(attribute):
+    return {
+        "lakefile.lean": f"""{HEAD}package demo
+
+@[{attribute}]
+script «run-all» (args) do
+  IO.println s!"ran run-all {{args}}"
+  IO.eprintln "run-all wrote to stderr"
+  return if args.contains "fail" then 4 else 0
+"""
+    }
+
+
+def lean_exe(attribute):
+    return {
+        "lakefile.lean": f"{HEAD}package demo\n\n@[{attribute}]\n"
+        "lean_exe «smoke-two» where\n  root := `Smoke\n",
+        "Smoke.lean": SMOKE,
+    }
+
+
+# The name, the files, the arguments, the exit code of `lake test`, and a text
+# of stdout if the driver must run.
+CASES = [
+    ("script", script("test_driver"), ["a", "b c"], 0, "ran run-all [a, b c]"),
+    ("script that fails", script("test_driver"), ["fail"], 4, "ran run-all [fail]"),
+    ("exe", lean_exe("test_driver"), ["a", "--", "-v"], 0, "ran smoke [a, --, -v]"),
+    ("exe in TOML", toml("«smoke-two»", EXE) | {"Smoke.lean": SMOKE}, [], 0, "ran smoke []"),
+    ("exe that fails", toml("«smoke-two»", EXE) | {"Smoke.lean": SMOKE}, ["fail"], 7, "ran smoke"),
+    # Lake finds this driver only with the escapes.
+    ("exe with no escapes", toml("smoke-two", EXE) | {"Smoke.lean": SMOKE}, [], 1, None),
+    ("library", toml("Tests", LIB) | GOOD, [], 0, None),
+    ("library that fails", toml("Tests", LIB) | BAD, [], 1, None),
+    ("library with arguments", toml("Tests", LIB) | GOOD, ["a"], 1, None),
+    ("exe of a dependency", toml("dep/probe", REQUIRE) | DEP, ["a"], 0, "ran probe [a]"),
+    ("script of a dependency", toml("dep/«dep-script»", REQUIRE) | DEP, [], 0, "ran dep-script []"),
+    ("no driver", toml("", LIB) | GOOD, [], 1, None),
+    ("unknown driver", toml("Typo", LIB) | GOOD, [], 1, None),
+]
+OLD_CASES = [
+    ("script", script("test_runner"), ["a", "b c"], 0, "ran run-all [a, b c]"),
+    ("exe", lean_exe("test_runner"), ["a"], 0, "ran smoke [a]"),
+    ("exe that fails", lean_exe("test_runner"), ["fail"], 7, "ran smoke [fail]"),
+    ("no driver", toml("", LIB) | GOOD, [], 1, None),
+]
+
+SEVERAL = {
+    "lakefile.lean": f"""{HEAD}package demo
+
+require dep from "dep"
+
+lean_lib Tests
+
+lean_exe «smoke-two» where
+  root := `Smoke
+
+@[test_driver]
+script «run-all» (args) do
+  IO.println s!"ran run-all {{args}}"
+  return if args.contains "fail" then 4 else 0
+
+script other (args) do
+  IO.println s!"ran other {{args}}"
+  return 0
+""",
+    "Smoke.lean": SMOKE,
+    "zan.toml": '[test]\ndrivers = ["smoke-two", "demo/run-all", "Tests", "other", '
+    '"dep/probe", "demo/smoke-two", "dep/dep-script"]\n',
+} | GOOD | DEP
+
+
+def main():
+    zan, work, out = (pathlib.Path(arg).resolve() for arg in sys.argv[1:4])
+    out.mkdir(parents=True, exist_ok=True)
+    rows = []
+    try:
+        for version in TOOLCHAINS:
+            toolchain = f"leanprover/lean4:{version}"
+            if version not in OF_ELAN:
+                done = run([zan, "toolchain", "install", toolchain], work.parent)
+                if done.returncode != 0:
+                    sys.exit(f"cannot install {toolchain}:\n{text(done.stderr)}")
+            for case in OLD_CASES if version == OLD else CASES:
+                rows.append((version, case[0], same_as_lake(zan, work, version, case)))
+                show(rows[-1])
+            checks = [hidden_driver] if version == OLD else [several, wrong_name]
+            for function in checks:
+                name = function.__doc__
+                rows.append((version, name, function(zan, work, version)))
+                show(rows[-1])
+    finally:
+        write_table(out / "table.md", rows)
+    if any(faults for _, _, faults in rows):
+        sys.exit("zan test is not right, see above")
+
+
+def show(row):
+    version, name, faults = row
+    print(f"{version} {name}: {'ok' if not faults else 'FAULT'}", flush=True)
+    for fault in faults:
+        print("  " + fault.replace("\n", "\n  "), flush=True)
+
+
+def same_as_lake(zan, work, version, case):
+    """Give the faults of one case of part 1."""
+    _, files, args, code, shows = case
+    words = ["test", *(["--", *args] if args else [])]
+    project = fresh(work, version, files)
+    lake = run([zan, "toolchain", "which", "lake"], project)
+    lake = pathlib.Path(text(lake.stdout).strip())
+    if not lake.is_file():
+        sys.exit(f"no lake for {version}: {lake}")
+    first = [run([lake, *words], project) for _ in range(2)]
+    project = fresh(work, version, files)
+    second = [run([zan, *words], project) for _ in range(2)]
+    faults = []
+    if "smoke-two" in "".join(files.values()):
+        # Lake writes the name with escapes, and zan must find it. On Windows,
+        # Lean cannot read a `«` in an argument.
+        for name in ("smoke-two",) if os.name == "nt" else ("smoke-two", "«smoke-two»"):
+            build = run([zan, "build", name], project)
+            if build.returncode != 0 or b"cannot plan" in build.stderr:
+                faults.append(f"zan build {name}:\n{text(build.stderr)}")
+    for number, (a, b) in enumerate(zip(first, second), 1):
+        if a.returncode != code:
+            faults.append(f"run {number}: lake test exited with {a.returncode}, not {code}")
+        if shows and shows not in text(a.stdout):
+            faults.append(f"run {number}: the driver of lake test did not run")
+        if a.returncode != b.returncode:
+            faults.append(f"run {number}: exit code {a.returncode} of Lake, {b.returncode} of zan")
+        for name in ("stdout", "stderr"):
+            of_lake, of_zan = (TIME.sub(b"", getattr(done, name)) for done in (a, b))
+            if of_lake != of_zan:
+                faults.append(
+                    f"run {number}: other {name}\n--- lake\n{text(of_lake)}\n--- zan\n{text(of_zan)}"
+                )
+        if faults and number == 1:
+            faults.append(f"stderr of lake test:\n{text(a.stderr)}")
+    return faults
+
+
+def several(zan, work, version):
+    """several drivers"""
+    script = "dep-script"
+    if os.name == "nt" and version in OF_ELAN:
+        # This `lake script run` finds the name only with escapes, and on
+        # Windows, Lean cannot read a `«` in an argument.
+        script = "depScript"
+    files = {name: content.replace("dep-script", script) for name, content in SEVERAL.items()}
+    project = fresh(work, version, files)
+    faults = []
+    # `Tests` is a library: its text is in the build log, on stderr or stdout.
+    every = ["run-all []", "smoke []", "other []", "probe []", f"{script} []"]
+    expect(faults, run([zan, "test"], project), 0, every)
+    names = ["other", "smoke-two", "run-all", "dep/probe", "demo/other"]
+    done = run([zan, "test", *names, "--", "fail"], project)
+    expect(faults, done, 7, ["other [fail]", "smoke [fail]", "run-all [fail]", "probe [fail]"])
+    expect(faults, run([zan, "test", "Tests"], project), 0, [])
+    expect(faults, run([zan, "test", "Tests", "other", "--", "a"], project), 2, [])
+    # Lake and other tools do not see the settings of zan.
+    lake = pathlib.Path(text(run([zan, "toolchain", "which", "lake"], project).stdout).strip())
+    expect(faults, run([lake, "test"], project), 0, ["run-all []"])
+    return faults
+
+
+def wrong_name(zan, work, version):
+    """a name that is not a driver"""
+    faults = []
+    for name in ("othre", "dep/Smoke", "nothing/probe", "Demo"):
+        files = SEVERAL | {"zan.toml": f'[test]\ndrivers = ["smoke-two", "{name}"]\n'}
+        done = run([zan, "test"], fresh(work, version, files))
+        expect(faults, done, 1, [])
+        if f"names the test driver `{name}`, but" not in text(done.stderr):
+            faults.append(f"no message for `{name}`:\n{text(done.stderr)}")
+    return faults
+
+
+def hidden_driver(zan, work, version):
+    """a driver that zan does not see"""
+    files = script("test_runner")
+    lakefile = files["lakefile.lean"] + "\nscript other do\n  IO.println \"ran other\"\n  return 0\n"
+    files = {"lakefile.lean": lakefile, "zan.toml": '[test]\ndrivers = ["other"]\n'}
+    done = run([zan, "test"], fresh(work, version, files))
+    faults = []
+    expect(faults, done, 1, [])
+    if "zan cannot tell its name" not in text(done.stderr):
+        faults.append(f"no message:\n{text(done.stderr)}")
+    return faults
+
+
+def expect(faults, done, code, ran):
+    """Check the exit code, and the drivers that ran, in order."""
+    if b"cannot plan" in done.stderr:
+        faults.append(f"{done.args[1:]}: zan has no plan\n{text(done.stderr)}")
+    lines = [line.strip() for line in text(done.stdout).splitlines()]
+    found = [line[4:] for line in lines if line.startswith("ran ") and line != "ran Tests"]
+    if done.returncode != code or found != ran:
+        faults.append(
+            f"{done.args[1:]}: exit code {done.returncode}, not {code}, ran {found}, not {ran}\n"
+            f"{text(done.stdout)}\n{text(done.stderr)}"
+        )
+
+
+def run(args, cwd):
+    return subprocess.run([str(arg) for arg in args], cwd=cwd, capture_output=True)
+
+
+def text(data):
+    return data.decode("utf-8", "replace")
+
+
+def fresh(work, version, files):
+    """Make the project new, always at the same path."""
+    project = work / "demo"
+    if project.exists():
+        shutil.rmtree(project, onerror=writable)
+    for name, content in files.items():
+        path = project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.encode())
+    (project / "lean-toolchain").write_bytes(f"leanprover/lean4:{version}\n".encode())
+    return project
+
+
+def writable(function, path, _):
+    """Windows does not delete a file that is read-only."""
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
+def write_table(path, rows):
+    lines = ["| Lean | Case | Result |", "| --- | --- | --- |"]
+    lines += [f"| {v} | {name} | {'ok' if not f else 'FAULT'} |" for v, name, f in rows]
+    path.write_text("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()

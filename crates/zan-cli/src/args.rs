@@ -297,8 +297,20 @@ pub enum Command {
     /// Build and run an executable.
     #[command(visible_alias = "exe")]
     Run(RunArgs),
-    /// Run the test drivers of the project.
-    Test(PassArgs),
+    /// Check the build of the test driver, then run `lake test`.
+    ///
+    /// The exit code is the one of Lake. If the driver is an executable or
+    /// a library, zan plans its build and checks it as `zan build` does.
+    /// zan does not know what a script driver builds, so it does not check
+    /// that.
+    ///
+    /// Lake has one test driver. To add more, put `drivers = ["NAME",
+    /// "PKG/NAME"]` in the table `[test]` of the zan.toml next to the
+    /// lakefile. Each one is a script, an executable or a library. zan
+    /// runs the driver of Lake first, then these. If one fails, the others
+    /// still run, and the exit code is that of the first one that failed.
+    /// `lake test` does not read this setting.
+    Test(TestArgs),
     /// Run the checkers of the toolchain.
     Check,
     /// Run `lake lint` and the configured linters.
@@ -610,6 +622,21 @@ pub struct BuildArgs {
     /// Write a report of the time that each module took.
     #[arg(long)]
     pub timings: bool,
+}
+
+/// Arguments of `zan test`.
+#[derive(Debug, Args)]
+pub struct TestArgs {
+    /// Run only these test drivers of the project. The default is all.
+    #[arg(value_name = "DRIVER")]
+    pub drivers: Vec<String>,
+    /// Let Lake compile these dependencies that should come from the cache.
+    /// With no value, all of them. This is the same as for `zan build`.
+    #[arg(long, value_name = "PKG", num_args = 0.., value_delimiter = ',', require_equals = true)]
+    pub allow_build: Option<Vec<String>>,
+    /// The arguments for each driver. A library takes none.
+    #[arg(last = true)]
+    pub args: Vec<String>,
 }
 
 /// A list of targets.

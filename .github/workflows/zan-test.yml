@@ -1,0 +1,86 @@
+name: zan_test
+
+# With no `drivers` in `zan.toml`, `zan test` must be `lake test`: the same exit
+# code, stdout and stderr. The job runs both with real toolchains, from Lean
+# v4.8.0 to the newest release candidate, for each kind of test driver. It also
+# runs several drivers from `zan.toml`. See .github/zan-test/run.py.
+on:
+  pull_request:
+    paths:
+      - crates/zan/src/drivers.rs
+      - .github/zan-test/**
+      - .github/workflows/zan-test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  test:
+    name: zan test and lake test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            elan: elan-x86_64-unknown-linux-gnu.tar.gz
+            sha256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+          - os: macos-latest
+            elan: elan-aarch64-apple-darwin.tar.gz
+            sha256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
+          - os: windows-latest
+            elan: elan-x86_64-pc-windows-msvc.zip
+            sha256: 299606d5465efeb44be5601366c4867e668ca0bad96cf3d4e25654f8e271853c
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build --release --locked -p zan
+      # zan has no SHA-256 for these two releases, so it does not install them.
+      - name: Install Lean v4.8.0 and v4.9.0 with elan
+        env:
+          ELAN: ${{ matrix.elan }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          mkdir "$RUNNER_TEMP/elan" && cd "$RUNNER_TEMP/elan"
+          curl -fsSL --retry 5 -O "https://github.com/leanprover/elan/releases/download/v4.5.0/$ELAN"
+          sum=$(python -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$ELAN")
+          [ "$sum" = "$SHA256" ]
+          case "$ELAN" in
+            *.zip) unzip -q "$ELAN" ;;
+            *) tar -xzf "$ELAN" ;;
+          esac
+          ./elan-init -y --no-modify-path --default-toolchain none
+          for version in v4.8.0 v4.9.0; do
+            "$HOME/.elan/bin/elan" toolchain install "leanprover/lean4:$version"
+          done
+      - name: Compare zan test with lake test
+        run: python -I .github/zan-test/run.py "target/release/zan${{ runner.os == 'Windows' && '.exe' || '' }}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
+      - name: Show the table
+        if: always()
+        run: cat "$RUNNER_TEMP/results/table.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.os }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+

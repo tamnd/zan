@@ -107,8 +107,8 @@ fn index_notes(stats: &zan_plan::IndexStats, out: &Output) {
     }
 }
 
-/// The workspace of the project, ready for a plan. `zan why-rebuild` and
-/// `zan build` use it too.
+/// The workspace of the project, ready for a plan. `zan why-rebuild`,
+/// `zan build` and `zan test` use it too.
 pub(crate) struct Project {
     pub(crate) loaded: zan_plan::Loaded,
     /// The root directory of the workspace.
@@ -120,6 +120,8 @@ pub(crate) struct Project {
     /// All that the plan reads outside the workspace: the tag, the githash
     /// and the environment of Lake. The trace index keys on it.
     pub(crate) salt: String,
+    /// What can be a test driver in each package. The root is the first.
+    pub(crate) drivers: Vec<crate::drivers::Package>,
 }
 
 /// How [`load_with`] reads a `lakefile.lean`.
@@ -222,8 +224,10 @@ pub(crate) fn load_with(
     };
     let loaded = zan_plan::load(&ws, outputs, &setup)
         .map_err(|e| Diagnostic::new(Code::LakefileEval, e.to_string()).hint("Run `zan sync`"))?;
+    let drivers = crate::drivers::packages(&ws, outputs);
     Ok(Project {
         loaded,
+        drivers,
         root: found.dir.clone(),
         ws,
         toolchain: name,

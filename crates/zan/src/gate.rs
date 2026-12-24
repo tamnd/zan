@@ -324,6 +324,8 @@ fn lasting_hint_in(diagnostic: Diagnostic, files: &[PathBuf], packages: &[String
 pub(crate) enum Command<'a> {
     /// `zan build` with these targets.
     Zan(&'a [String]),
+    /// `zan test` with these words after its options.
+    Test(&'a [String]),
     /// `lake` with these arguments.
     Lake(&'a [String]),
 }
@@ -333,6 +335,7 @@ impl Command<'_> {
     fn allowed(&self, packages: &str) -> String {
         let (mut line, words) = match self {
             Command::Zan(targets) => (format!("zan build --allow-build={packages}"), *targets),
+            Command::Test(words) => (format!("zan test --allow-build={packages}"), *words),
             Command::Lake(args) => (format!("{ALLOW_VAR}={packages} lake"), *args),
         };
         for word in words {
@@ -1733,6 +1736,11 @@ mod tests {
         assert_eq!(
             Command::Zan(&targets).allowed("mathlib"),
             "zan build --allow-build=mathlib Demo Mathlib.Order.Basic"
+        );
+        let test = words("smoke -- --fast");
+        assert_eq!(
+            Command::Test(&test).allowed("mathlib"),
+            "zan test --allow-build=mathlib smoke -- --fast"
         );
         let args = vec!["build".to_owned(), "a b".to_owned(), "it's".to_owned()];
         assert_eq!(

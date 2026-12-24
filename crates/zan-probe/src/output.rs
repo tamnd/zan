@@ -193,6 +193,13 @@ impl ProbeOutput {
         self.array("lean_exes")
     }
 
+    /// The scripts, each with a `name` with escapes and a `doc`. A
+    /// [partial](Self::is_partial) output has none, also if the package
+    /// has scripts.
+    pub fn scripts(&self) -> &[Value] {
+        self.array("scripts")
+    }
+
     /// The default targets, with escapes.
     pub fn default_targets(&self) -> Vec<&str> {
         self.array("default_targets")
