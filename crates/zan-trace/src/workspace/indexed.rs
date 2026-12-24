@@ -99,13 +99,14 @@ impl<'c> Session<'c> {
                 None
             }
         };
+        let new = old.as_ref().map_or_else(Builder::default, Builder::on);
         Some(Session {
             config,
             key,
             start,
             racy,
             old,
-            new: Builder::default(),
+            new,
             names: Vec::new(),
             idents: Vec::new(),
             public: Vec::new(),
@@ -356,8 +357,7 @@ impl<'c> Session<'c> {
             }
             for (id, l) in old.listings() {
                 if !self.listed.contains(&id) {
-                    let facts: Vec<Fact> = l.facts.iter().map(|&i| old.fact(i).clone()).collect();
-                    self.new.listing(id, old.at(&l.names), &facts);
+                    self.new.copy_listing(old, id, l);
                 }
             }
         }

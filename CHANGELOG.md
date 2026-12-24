@@ -18,6 +18,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - On Linux, `zan cache get` for Mathlib now uses `leantar` v0.1.21-zan.3 of tamnd/leantar. If you stop a `get` during the unpack, it is now less likely to leave a half-written module that the next `get` has to repair.
 - With `ZAN_TRACE_INDEX=1`, `zan plan` on a project where nothing changed is much faster: 57 ms in place of 1,015 ms for all of Mathlib, on a GitHub runner. The first run is still about 40% slower than without the index.
 - On Windows, `zan doctor` now also names a Dev Drive in its Defender line. If the store and the project are both on a trusted Dev Drive and Defender is in performance mode, Defender scans each file after zan writes it, not during the write.
+- With `ZAN_TRACE_INDEX=1`, zan now writes the trace index after one edit in all of Mathlib in 40 ms in place of 117 ms (GitHub runner). It copies the parts of the old index that did not change.
 
 ### Fixed
 
