@@ -14,7 +14,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use crate::replace::{has_bytes, relink, same_file, temp_path};
@@ -27,24 +27,50 @@ use crate::{ELAN_PROXY, Error};
 /// proxies of older versions.
 static MARKER: [u8; 40] = *b"zan-proxy-marker 5c1e: zan self install.";
 
+/// The largest file that [`is_zan_binary`] reads. A release binary has
+/// much less than [`crate::MAX_BINARY`], but a debug build of zan with its
+/// debug information on Linux is near it or larger: 251 MiB on a runner
+/// of CI, 264 MiB with incremental builds. A larger file is not zan, and
+/// zan does not spend the time to read it.
+const MAX_SCAN: u64 = 2 << 30;
+
+/// The size of each part of the file that [`is_zan_binary`] reads.
+const PART: usize = 1 << 20;
+
 /// Tell if the file at `path` is a zan binary of any version that has
-/// `zan self install`.
+/// `zan self install`. zan reads the file in parts, so the memory that it
+/// uses does not grow with the file.
 pub fn is_zan_binary(path: &Path) -> bool {
     let marker = std::hint::black_box(&MARKER);
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() > crate::MAX_BINARY {
+    if !meta.is_file() || meta.len() > MAX_SCAN {
         return false;
     }
-    let mut data = Vec::new();
-    if File::open(path)
-        .and_then(|mut f| f.read_to_end(&mut data))
-        .is_err()
-    {
-        return false;
+    File::open(path).is_ok_and(|file| has_marker(file, marker))
+}
+
+/// Tell if `reader` has the bytes of `marker`, also when they start in
+/// one part and end in the next one. A read error is a "no".
+fn has_marker(mut reader: impl Read, marker: &[u8]) -> bool {
+    let mut buf = vec![0u8; PART + marker.len()];
+    // The last bytes of the part before, at the start of `buf`.
+    let mut kept = 0;
+    loop {
+        let read = match reader.read(&mut buf[kept..]) {
+            Ok(0) => return false,
+            Ok(read) => read,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        let end = kept + read;
+        if buf[..end].windows(marker.len()).any(|w| w == marker) {
+            return true;
+        }
+        kept = end.min(marker.len() - 1);
+        buf.copy_within(end - kept..end, 0);
     }
-    data.windows(marker.len()).any(|w| w == marker)
 }
 
 /// The path of the proxy `name` next to the binary `exe`. On Windows the
@@ -254,6 +280,75 @@ mod tests {
         assert!(!is_zan_binary(&other));
         assert!(!is_zan_binary(&tmp.path().join("missing")));
         assert!(!is_zan_binary(tmp.path()));
+    }
+
+    /// A reader that gives at most `step` bytes for each read.
+    struct Slow<'a> {
+        data: &'a [u8],
+        step: usize,
+    }
+
+    impl Read for Slow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.step.min(buf.len()).min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    /// The marker is found where it starts in one part and ends in the
+    /// next one, and in no part when it is not all there.
+    #[test]
+    fn the_marker_is_found_across_two_parts() {
+        for at in [0, 1, PART - 20, PART - 1, PART, PART + 7, 3 * PART - 39] {
+            let mut data = vec![b'x'; 3 * PART + 1];
+            data[at..at + MARKER.len()].copy_from_slice(&MARKER);
+            assert!(has_marker(&data[..], &MARKER), "{at}");
+            assert!(
+                has_marker(
+                    Slow {
+                        data: &data,
+                        step: 7
+                    },
+                    &MARKER
+                ),
+                "{at}"
+            );
+            data[at + MARKER.len() - 1] = b'x';
+            assert!(!has_marker(&data[..], &MARKER), "{at}");
+            assert!(
+                !has_marker(
+                    Slow {
+                        data: &data,
+                        step: 7
+                    },
+                    &MARKER
+                ),
+                "{at}"
+            );
+        }
+    }
+
+    /// A debug build of zan has more than `MAX_BINARY` bytes, and it is
+    /// still zan. A file with more than `MAX_SCAN` bytes is not.
+    #[test]
+    fn a_zan_binary_can_be_larger_than_a_release_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let big = tmp.path().join("big");
+        let file = File::create(&big).unwrap();
+        // The file has no data blocks up to here on most file systems.
+        file.set_len(crate::MAX_BINARY).unwrap();
+        drop(file);
+        let mut file = fs::OpenOptions::new().append(true).open(&big).unwrap();
+        std::io::Write::write_all(&mut file, &MARKER).unwrap();
+        drop(file);
+        assert!(fs::metadata(&big).unwrap().len() > crate::MAX_BINARY);
+        assert!(is_zan_binary(&big));
+        let file = fs::OpenOptions::new().write(true).open(&big).unwrap();
+        file.set_len(MAX_SCAN + 1).unwrap();
+        drop(file);
+        assert!(!is_zan_binary(&big));
     }
 
     #[test]
