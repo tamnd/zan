@@ -26,7 +26,7 @@ use zan_errors::{Diagnostic, Exit};
 use crate::Output;
 use crate::gate::{Again, Allow, Command, Moved, Verdict};
 use crate::pinned::Hold;
-use crate::plan::Project;
+use crate::plan::{Lakefiles, Project};
 
 /// `zan build TARGETS`.
 pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
@@ -195,7 +195,7 @@ pub(crate) fn check_project(
                     (&root, &movers),
                     targets,
                     frozen_vars(global),
-                    global,
+                    (global, Lakefiles::Probe),
                     (why, global.quiet == 0),
                 ) {
                     Again::Plan(again) => {
