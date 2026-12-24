@@ -12,10 +12,10 @@
 //! nothing.
 
 use zan_imports::Name;
-use zan_trace::{StaticLib, Target, WIDGET_TARGET};
+use zan_trace::{Link, StaticLib, Target, WIDGET_TARGET};
 
 use crate::config::{Loaded, spec_name};
-use crate::plan::{exe_root, has_module};
+use crate::plan::{exe_target, has_module};
 
 /// The raw settings of a library or of an executable, as the lakefile has
 /// them.
@@ -73,14 +73,14 @@ pub(crate) struct Needs {
 /// What targets give besides modules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Rest {
-    /// The static libraries.
-    pub(crate) links: Vec<StaticLib>,
+    /// The static libraries and the executables.
+    pub(crate) links: Vec<Link>,
     /// What zan does not plan, one line for each.
     pub(crate) not_planned: Vec<String>,
 }
 
 impl Rest {
-    pub(crate) fn link(&mut self, link: StaticLib) {
+    pub(crate) fn link(&mut self, link: Link) {
         if !self.links.contains(&link) {
             self.links.push(link);
         }
@@ -198,12 +198,9 @@ fn need(loaded: &Loaded, p: usize, key: &str, owner: &str, out: &mut Needs) {
     }
     if let Some(e) = pkg.exes.iter().position(|e| e.lib.name == name) {
         if facet.is_none_or(|f| f == "default" || f == "exe") {
-            let mut rest = Rest::default();
-            for t in exe_root(loaded, q, e, &mut rest) {
+            for t in exe_target(loaded, (q, e), &mut out.rest) {
                 out.target(t);
             }
-            out.other(key, owner, "an executable; zan plans only its modules");
-            out.rest.add(&rest);
         } else {
             out.other(key, owner, "a facet of an executable");
         }
@@ -214,7 +211,7 @@ fn need(loaded: &Loaded, p: usize, key: &str, owner: &str, out: &mut Needs) {
 
 /// What a facet of a library builds: its modules, its static libraries, and
 /// the facets that zan does not plan.
-type Built = (Option<Target>, Vec<StaticLib>, Option<String>);
+type Built = (Option<Target>, Vec<Link>, Option<String>);
 
 /// What the library `l` of the package `p` builds with a facet, or `None`
 /// for a facet that zan does not know.
@@ -238,17 +235,17 @@ fn library(loaded: &Loaded, at: (usize, usize), facet: Option<&str>) -> Option<B
 }
 
 /// The static library of a facet, if the facet is one.
-pub(crate) fn static_lib(facet: &str, (package, library): (usize, usize)) -> Option<StaticLib> {
+pub(crate) fn static_lib(facet: &str, (package, library): (usize, usize)) -> Option<Link> {
     let export = match facet {
         "static" => false,
         "static.export" => true,
         _ => return None,
     };
-    Some(StaticLib {
+    Some(Link::Static(StaticLib {
         package,
         library,
         export,
-    })
+    }))
 }
 
 /// The target of `lake build LIB` for a library.
@@ -261,7 +258,7 @@ pub(crate) fn default_target(raw: &Raw, (p, l): (usize, usize)) -> Target {
 }
 
 /// The static libraries in the default facets of a library.
-pub(crate) fn default_statics(raw: &Raw, at: (usize, usize)) -> Vec<StaticLib> {
+pub(crate) fn default_statics(raw: &Raw, at: (usize, usize)) -> Vec<Link> {
     let facets = raw.facets.iter().flatten();
     facets.filter_map(|f| static_lib(f, at)).collect()
 }
@@ -409,11 +406,11 @@ mod tests {
             };
             let out = needs(&sample(), 0, &Name::parse("A"), &raw);
             assert_eq!(out.targets, [Target::Library(package, library)], "{key}");
-            let link = StaticLib {
+            let link = Link::Static(StaticLib {
                 package,
                 library,
                 export,
-            };
+            });
             assert_eq!(out.rest.links, [link], "{key}");
             assert_eq!(out.rest.not_planned, Vec::<String>::new(), "{key}");
         }
@@ -444,15 +441,21 @@ mod tests {
 
     #[test]
     fn a_need_names_an_executable_or_another_target() {
-        let what = "an executable; zan plans only its modules";
-        for (key, target) in [
-            ("tool", Target::Executable(0, 0)),
-            ("tool:exe", Target::Executable(0, 0)),
-            ("dep-a/far", Target::Module(Name::parse("D.Main"))),
+        for (key, target, link) in [
+            ("tool", Target::Executable(0, 0), (0, 0)),
+            ("tool:exe", Target::Executable(0, 0), (0, 0)),
+            ("dep-a/far", Target::Module(Name::parse("D.Main")), (1, 0)),
             // The root is a module of the library `B` too.
-            ("again", Target::Module(Name::parse("B"))),
+            ("again", Target::Module(Name::parse("B")), (0, 1)),
         ] {
-            assert_eq!(one(key), (vec![target], line(key, what)), "{key}");
+            let raw = Raw {
+                needs: vec![key.to_owned()],
+                ..Raw::default()
+            };
+            let out = needs(&sample(), 0, &Name::parse("A"), &raw);
+            assert_eq!(out.targets, [target], "{key}");
+            assert_eq!(out.rest.links, [Link::Exe(link.0, link.1)], "{key}");
+            assert_eq!(out.rest.not_planned, Vec::<String>::new(), "{key}");
         }
         for (key, what) in [
             ("gen", "a target of the kind custom"),

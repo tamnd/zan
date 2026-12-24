@@ -324,17 +324,25 @@ unsafe def run (args : Args) : IO UInt32 := do
       some <| Json.mkObj [("name", nameStr decl.name), ("kind", kind)]
   let facets := fileCfg.facetDecls.map fun decl =>
     Json.mkObj [("name", nameStr decl.name), ("on", nameStr decl.config.kind)]
-  let natives := pkg.leanLibs.map fun lib =>
+  let native (lib : LeanLib) (linkObjs linkLibs : Nat) (more : List (String × Json)) : Json :=
     let names (shouldExport : Bool) :=
       toJson <| (lib.nativeFacets shouldExport).map (nameStr ·.name)
-    Json.mkObj [
+    let fields : List (String × Json) := [
       ("name", nameStr lib.name),
-      ("lib_name", lib.libName),
       ("backend", lib.backend.toString),
       ("leanc_args", toJson lib.leancArgs),
-      ("link_objs", lib.moreLinkObjs.size),
+      ("link_objs", linkObjs),
+      ("link_libs", linkLibs),
       ("facets", names false),
       ("facets_export", names true)]
+    Json.mkObj (fields ++ more)
+  let libNatives := pkg.leanLibs.map fun lib =>
+    native lib lib.moreLinkObjs.size lib.moreLinkLibs.size [("lib_name", lib.libName)]
+  let exeNatives := pkg.leanExes.map fun exe =>
+    native exe.toLeanLib exe.moreLinkObjs.size exe.moreLinkLibs.size [
+      ("file_name", exe.fileName.toString),
+      ("interpreter", exe.supportInterpreter),
+      ("link_args", toJson (pkg.moreLinkArgs ++ exe.config.moreLinkArgs))]
   let scripts := pkg.scripts.toList.toArray.map fun (n, script) =>
     Json.mkObj [("name", nameStr n), ("doc", toJson script.doc?)]
 
@@ -347,10 +355,11 @@ unsafe def run (args : Args) : IO UInt32 := do
     ("package", package),
     ("requires", Json.arr requires),
     ("lean_libs", Json.arr (tableArray table LeanLib.keyword)),
-    -- What Lake computes for the object files. `nativeFacets` is a
-    -- function, so the TOML encoder leaves it out.
-    ("lib_natives", Json.arr natives),
+    -- What Lake computes for the object files and the links. `nativeFacets`
+    -- is a function, so the TOML encoder leaves it out.
+    ("lib_natives", Json.arr libNatives),
     ("lean_exes", Json.arr (tableArray table LeanExe.keyword)),
+    ("exe_natives", Json.arr exeNatives),
     ("input_files", Json.arr (tableArray table InputFile.keyword)),
     ("input_dirs", Json.arr (tableArray table InputDir.keyword)),
     ("custom_targets", Json.arr customTargets),

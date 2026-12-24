@@ -1,0 +1,21 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "deec368bf41ca94e",
+ "log":
+ [{"message":
+   ".> /home/runner/work/zan/tf/tc/lean-4.37.0-linux/bin/clang -o /home/runner/work/zan/tf/src/v4.37.0/exe/.lake/build/bin/my-tool @/home/runner/work/zan/tf/src/v4.37.0/exe/.lake/build/bin/my-tool.rsp",
+   "level": "trace"}],
+ "inputs":
+ [["Tool:linkInfo",
+   [["Module.moreLinkObjs",
+     [["/home/runner/work/zan/tf/src/v4.37.0/exe/.lake/build/ir/Tool.c.o.export",
+       "a6d643172b115bc2"],
+      ["/home/runner/work/zan/tf/src/v4.37.0/exe/.lake/build/ir/Util/Z.c.o.export",
+       "75fc18debf4f1d9c"]]],
+    ["Module.moreLinkLibs", "00000000000006bb"],
+    ["Module.moreLinkArgs: #[-L., -L./more]", "0a316eb7aa6e6a3b"]]],
+  ["LeanExe.exeOnlyLinkArgs: #[]", "00000000000006bb"],
+  ["Lean 4.37.0, commit 8ace68f13a4e75a6379035dc8cb6366221ca8c1d",
+   "a46cd4c8c0283f67"],
+  ["x86_64-unknown-linux-gnu", "53a0e8937c307c28"]],
+ "depHash": "946129a71987d2ec"}

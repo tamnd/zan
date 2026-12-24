@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use zan_imports::Name;
 use zan_trace::{
-    Action, Class, Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue, Package,
-    Report, Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
+    Action, Class, ExeLink, Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue,
+    Package, Report, Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace,
+    trace_workspace,
 };
 
 const TAGS: [&str; 12] = [
@@ -70,6 +71,7 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
         lib_dir: dir.to_path_buf(),
         ir_dir: dir.to_path_buf(),
         native_dir: dir.to_path_buf(),
+        bin_dir: dir.to_path_buf(),
         cache_read: false,
         cache_write: false,
         libs,
@@ -153,6 +155,7 @@ fn workspace(root: &Path, tag: &str) -> Workspace {
                 .to_owned(),
         },
         platform_target: Some("x86_64-unknown-linux-gnu".to_owned()),
+        deployment_target: None,
         lake_cache: root.join(".lake").join("cache"),
         targets: None,
     }
@@ -235,6 +238,7 @@ fn the_root_of_an_executable_has_the_library_of_the_executable() {
         Executable {
             root: Name::parse("App"),
             lib: l,
+            link: ExeLink::of_file("app"),
         }
     };
     ws.packages[0].exes = vec![exe("app"), exe("app2")];
@@ -370,6 +374,7 @@ fn the_modules_of_the_needs_come_in() {
     ws.packages[0].exes = vec![Executable {
         root: Name::parse("Main"),
         lib: main,
+        link: ExeLink::of_file("tool"),
     }];
     let modules = |ws: &Workspace, target: Target| -> Vec<String> {
         let mut ws = ws.clone();

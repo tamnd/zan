@@ -17,6 +17,11 @@ each module and compares it with the `.trace` file next to the source.
   and `.hash` files of its `.lake/build` after `lake build Link Exp Dbg`.
   Lake made the object files and the static libraries of all three.
   `tests/native_traces.rs` computes their traces.
+- `exe`: a project with four executables and a package `dep`, and in
+  `exe/build` and `exe/dep/build` the same files of both `.lake/build`
+  after `lake build`. `exe-darwin` and `exe-windows` have only the traces
+  of the executables on macOS and on Windows. `tests/native_traces.rs`
+  computes their traces.
 
 Do not change these files by hand. The `.gitattributes` file keeps the
 bytes, also the CRLF line ends of `pmod/Crlf.lean`.
@@ -54,6 +59,14 @@ The `link` folders of all tags come from run 51445886376, with the script
 lakefile of a `link` folder here in `.tracefix/projects/link`. The folder
 `build` here is `.lake/build` of the artifact. That run built each project
 two times, and the second build made nothing.
+
+The `exe` folders of all tags come from run 51467793834, with the script
+`exe.sh` (below) in place of `run.sh`, on `ubuntu-latest` with the first
+argument `linux` after the work folder. The same run made `exe-darwin` for
+v4.32.2, v4.33.1, v4.34.0 and v4.37.1 on `macos-latest`
+(`darwin_aarch64`), and `exe-windows` for v4.32.2, v4.34.0 and v4.37.1 on
+`windows-latest` (`windows`), from the `.lake/build/bin` of the artifact.
+Here too, the second build made nothing.
 
 ### `.github/workflows/tracefix.yml`
 
@@ -205,6 +218,46 @@ for v in "$@"; do
     -o -name '*.hash' -o -name 'lake-manifest.json' \) -print | tar -cf - -T -) | tar -xf - -C "$out"
   (cd "$src" && find .lake/build -type f | LC_ALL=C sort) > "$out/files.txt"
   echo "v$v: $(find "$out" -name '*.o*.trace' | wc -l) object traces, $(find "$out" -name '*.a*.trace' | wc -l) library traces, $(grep -c failed "$out/build.log" || true) failed"
+  rm -rf "$tc"
+done
+```
+
+### `.tracefix/exe.sh`
+
+```sh
+#!/bin/sh
+# exe.sh WORK OS VERSION...: build the executables of the project `exe` with
+# Lake VERSION for OS (linux, darwin_aarch64, windows) and put the traces, the
+# hashes and the logs in WORK/out/vVERSION/exe.
+set -eu
+work=$1 os=$2
+shift 2
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$work/out" "$work/tc"
+for v in "$@"; do
+  d="lean-$v-$os"
+  tc="$work/tc/$d"
+  curl -fsSL --retry 5 -o "$work/tc/$d.tar.zst" \
+    "https://github.com/leanprover/lean4/releases/download/v$v/$d.tar.zst"
+  (cd "$work/tc" && zstd -dc "$d.tar.zst" | tar -xf -)
+  rm "$work/tc/$d.tar.zst"
+  out="$work/out/v$v/exe"
+  src="$work/src/v$v/exe"
+  mkdir -p "$out" "$work/src/v$v"
+  cp -R "$here/projects/exe" "$src"
+  build() {
+    (cd "$src" && PATH="$tc/bin:$PATH" lake build -v)
+  }
+  build > "$out/build.log" 2>&1 || echo "build failed: $?" >> "$out/build.log"
+  # Build again: each object file and each executable must be up to date.
+  build > "$out/rebuild.log" 2>&1 || echo "build failed: $?" >> "$out/rebuild.log"
+  (cd "$src" && find . -type f \( -name '*.lean' -o -name 'lakefile.*' -o -name '*.trace' \
+    -o -name '*.hash' -o -name 'lake-manifest.json' \) -print > "$work/list" \
+    && tar -cf - -T "$work/list") | tar -xf - -C "$out"
+  (cd "$src" && find .lake/build dep/.lake/build -type f | LC_ALL=C sort) > "$out/files.txt"
+  echo "v$v: $(find "$out" -path '*/bin/*.trace' | wc -l) executables, $(grep -c failed "$out/build.log" || true) failed"
+  for f in "$out"/.lake/build/bin/*.trace; do echo "== $f"; cat "$f"; echo; done
+  tail -5 "$out/rebuild.log"
   rm -rf "$tc"
 done
 ```

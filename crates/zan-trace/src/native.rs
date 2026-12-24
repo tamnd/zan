@@ -1,13 +1,14 @@
-//! What `lake build` does with the object files and the static library of
-//! a library.
+//! What `lake build` does with the object files, the static library of a
+//! library and the file of an executable.
 //!
 //! The sources are `LeanLib.recCollectLocalModules` and
 //! `LeanLib.recBuildStatic` in `src/lake/Lake/Build/Library.lean`,
 //! `Module.cFacetConfig`, `Module.recBuildLeanCToOExport` and
-//! `Module.recBuildLeanCToONoExport` in `Build/Module.lean`, and
-//! `buildLeanO` and `buildArtifactUnlessUpToDate` in `Build/Common.lean`,
-//! of each tag in [`Epoch::tested_tags`]. The rules are the same in each
-//! tag, except where this text says so.
+//! `Module.recBuildLeanCToONoExport` in `Build/Module.lean`,
+//! `LeanExe.recBuildExe` in `Build/Executable.lean`, and `buildLeanO`,
+//! `buildLeanExe` and `buildArtifactUnlessUpToDate` in
+//! `Build/Common.lean`, of each tag in [`Epoch::tested_tags`]. The rules
+//! are the same in each tag, except where this text says so.
 //!
 //! # The rules
 //!
@@ -31,7 +32,39 @@
 //! builds, or may build, its `.c` file can change or not, and the object
 //! file only may compile. It surely compiles if it is not there, has no
 //! trace, or has another input that changed. The same holds for the static
-//! library and its object files.
+//! library or the executable and its object files.
+//!
+//! zan knows no file of a library that is [`hidden`](crate::Library::hidden),
+//! also if the file is not there: a facet that zan does not see can replace
+//! the one that makes the file.
+//!
+//! # Executables
+//!
+//! 1. An executable has the object files of its root module, then those of
+//!    all modules that the root imports, an import before its importer.
+//!    These are the modules of all packages, and each one has the settings
+//!    of its own library. The root has the settings of the executable
+//!    (`LeanExeConfig.toLeanLibConfig`). The object files export the Lean
+//!    symbols if the executable has `supportInterpreter`.
+//! 2. `moreLinkObjs` and `moreLinkLibs` of the executable and of each
+//!    library of the imports come in too, and the `extern_lib` targets of
+//!    the package and of all its dependencies. zan does not compute them,
+//!    so with one of them the link is unknown.
+//! 3. The trace also has `moreLinkArgs` of the package and of the
+//!    executable, the arguments that only an executable has, the toolchain
+//!    and the platform. The arguments that only an executable has
+//!    (`LeanExe.exeOnlyLinkArgs`) are `-rdynamic` for `supportInterpreter`,
+//!    and on Windows the three arguments that link the manifest. Up to
+//!    v4.32, Lake has all arguments in one input (`LeanExe.linkArgs`).
+//!    From v4.33, the object files and `moreLinkArgs` are the link
+//!    information of the root (`Module.recComputeModuleLinkInfo` in
+//!    `Build/Module.lean`).
+//! 4. `weakLinkArgs` do not enter the trace. A shared library of Lean, which
+//!    Windows links for `supportInterpreter` (`LeanExe.sharedLean`), does
+//!    not enter it either.
+//! 5. From v4.34.0, `MACOSX_DEPLOYMENT_TARGET` enters the trace on macOS
+//!    (`buildLeanExeSync`), also if it is not set: Lake then takes `99.0`
+//!    (`mkBuildContext` in `Build/Run.lean`).
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
@@ -47,11 +80,13 @@ use crate::file::parse_hash;
 use crate::module::{Toolchain, Unknown};
 use crate::probe;
 use crate::tree::BuildTrace;
-use crate::workspace::{Report, Workspace, cache_may_have_outputs, find, module_path, read_source};
+use crate::workspace::{
+    LibId, Report, Workspace, cache_may_have_outputs, find, module_path, read_source,
+};
 
-/// The settings of a library that enter its object files and its static
-/// library. A setting that zan does not compute is an error with the
-/// reason.
+/// The settings of a library that enter its object files, its static
+/// library and the executables that use it. A setting that zan does not
+/// compute is an error with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Native {
     /// `LeanLib.libName`.
@@ -67,6 +102,37 @@ pub struct Native {
     /// Why zan does not know what else is in the static library, such as
     /// `moreLinkObjs`.
     pub other_objects: Option<String>,
+    /// Why zan does not know the libraries that an executable takes from
+    /// this library, such as `moreLinkLibs`.
+    pub other_libs: Option<String>,
+}
+
+/// The settings of an executable that enter its link, besides those in the
+/// [`Native`] of its library. A setting that zan does not compute is an
+/// error with the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExeLink {
+    /// `LeanExe.fileName`.
+    pub file_name: String,
+    /// `LeanExe.supportInterpreter`.
+    pub interpreter: bool,
+    /// `moreLinkArgs` of the package, then those of the executable.
+    pub args: Result<Vec<String>, String>,
+    /// Why zan does not know what else Lake links, such as an `extern_lib`
+    /// target.
+    pub other: Option<String>,
+}
+
+impl ExeLink {
+    /// The settings of an executable that sets none, with this file name.
+    pub fn of_file(file_name: impl Into<String>) -> ExeLink {
+        ExeLink {
+            file_name: file_name.into(),
+            interpreter: false,
+            args: Ok(Vec::new()),
+            other: None,
+        }
+    }
 }
 
 impl Native {
@@ -78,6 +144,7 @@ impl Native {
             objects: Ok(vec![!cfg!(windows)]),
             objects_export: Ok(vec![true]),
             other_objects: None,
+            other_libs: None,
         }
     }
 
@@ -99,6 +166,24 @@ pub struct StaticLib {
     pub library: usize,
     /// The `static.export` facet, and not the `static` facet.
     pub export: bool,
+}
+
+/// A file that `lake build` links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Link {
+    /// A static library.
+    Static(StaticLib),
+    /// An executable, as (package, executable) indices.
+    Exe(usize, usize),
+}
+
+impl Link {
+    fn package(self) -> usize {
+        match self {
+            Link::Static(lib) => lib.package,
+            Link::Exe(package, _) => package,
+        }
+    }
 }
 
 /// What Lake does with a file that it compiles or links.
@@ -144,24 +229,25 @@ pub struct ObjectReport {
     pub make: Make,
 }
 
-/// A static library.
+/// A static library or an executable.
 #[derive(Debug, Clone)]
-pub struct StaticReport {
-    /// The library.
-    pub wanted: StaticLib,
+pub struct LinkReport {
+    /// The library or the executable.
+    pub wanted: Link,
     /// The file.
     pub file: PathBuf,
     /// What Lake does.
     pub make: Make,
 }
 
-/// The object files and the static libraries.
+/// The object files, the static libraries and the executables.
 #[derive(Debug, Clone, Default)]
 pub struct NativeReports {
     /// Each object file one time, in the order in which Lake asks for them.
     pub objects: Vec<ObjectReport>,
-    /// The static libraries, in the order of the request.
-    pub libs: Vec<StaticReport>,
+    /// The static libraries and the executables, in the order of the
+    /// request.
+    pub links: Vec<LinkReport>,
 }
 
 /// The caption of a trace with no name in Lake. No trace file has it.
@@ -176,16 +262,7 @@ pub fn object_trace(
     args: &[String],
     platform: &str,
 ) -> BuildTrace {
-    let lean = BuildTrace::of_hash(
-        Hash::of_str(&toolchain.githash),
-        format!(
-            "Lean {}, commit {}",
-            toolchain.version_core, toolchain.githash
-        ),
-    );
-    let hash = args
-        .iter()
-        .fold(Hash::NIL, |h, a| h.mix(Hash::of_hashable(str_hash(a))));
+    let lean = lean_trace(toolchain);
     let c = BuildTrace::nil(format!("{module}:c"))
         .mix(BuildTrace::of_hash(c.0, c.1))
         .mix(lean.clone());
@@ -193,27 +270,116 @@ pub fn object_trace(
     BuildTrace::nil(NEW)
         .mix(c)
         .mix(lean)
-        .mix(BuildTrace::of_hash(
-            hash,
-            format!("traceArgs: #[{}]", args.join(", ")),
-        ))
+        .mix(args_trace("traceArgs", args))
         .mix(BuildTrace::of_hash(Hash::of_str(platform), platform))
+}
+
+/// `addLeanTrace`.
+fn lean_trace(toolchain: &Toolchain) -> BuildTrace {
+    let Toolchain {
+        version_core,
+        githash,
+    } = toolchain;
+    let caption = format!("Lean {version_core}, commit {githash}");
+    BuildTrace::of_hash(Hash::of_str(githash), caption)
+}
+
+/// `addPureTrace` for a list of arguments.
+fn args_trace(name: &str, args: &[String]) -> BuildTrace {
+    let mix = |hash: Hash, arg: &String| hash.mix(Hash::of_hashable(str_hash(arg)));
+    let caption = format!("{name}: #[{}]", args.join(", "));
+    BuildTrace::of_hash(args.iter().fold(Hash::NIL, mix), caption)
+}
+
+/// The trace of a list of files (`Job.collectArray`).
+fn files_trace(name: &str, files: impl IntoIterator<Item = (Hash, String)>) -> BuildTrace {
+    let mix = |t: BuildTrace, (hash, path)| t.mix(BuildTrace::of_hash(hash, path));
+    files.into_iter().fold(BuildTrace::nil(name), mix)
 }
 
 /// The trace of a static library with these object files.
 pub fn static_trace(objects: impl IntoIterator<Item = (Hash, String)>) -> BuildTrace {
-    let objects = objects
-        .into_iter()
-        .fold(BuildTrace::nil("objs"), |t, (hash, path)| {
-            t.mix(BuildTrace::of_hash(hash, path))
-        });
-    BuildTrace::nil(NEW).mix(objects)
+    BuildTrace::nil(NEW).mix(files_trace("objs", objects))
 }
 
-/// What Lake does with the static libraries `wanted` and their object
-/// files. `reports` are the reports of [`crate::trace_workspace`] for
-/// targets with these libraries.
-pub fn trace_native(ws: &Workspace, reports: &[Report], wanted: &[StaticLib]) -> NativeReports {
+/// What enters the trace of an executable besides its object files.
+#[derive(Debug, Clone)]
+pub struct ExeInputs<'a> {
+    /// The tag of the toolchain, such as `v4.37.0`.
+    pub tag: &'a str,
+    /// The toolchain part of the traces.
+    pub toolchain: &'a Toolchain,
+    /// `System.Platform.target` of the toolchain.
+    pub platform: &'a str,
+    /// The root module.
+    pub root: &'a Name,
+    /// `LeanExe.supportInterpreter`.
+    pub interpreter: bool,
+    /// `moreLinkArgs` of the package, then those of the executable.
+    pub args: &'a [String],
+    /// `MACOSX_DEPLOYMENT_TARGET`, if it is set.
+    pub deployment_target: Option<&'a str>,
+}
+
+/// The trace of an executable with these object files, or `None` for a tag
+/// that zan did not compare with real traces.
+pub fn exe_trace(
+    inputs: &ExeInputs<'_>,
+    objects: impl IntoIterator<Item = (Hash, String)>,
+) -> Option<BuildTrace> {
+    let windows = inputs.platform.contains("windows");
+    // `LeanExe.exeOnlyLinkArgs`.
+    let only: &[&str] = if windows {
+        &[
+            "-Wl,--whole-archive",
+            "-lleanmanifest",
+            "-Wl,--no-whole-archive",
+        ]
+    } else if inputs.interpreter {
+        &["-rdynamic"]
+    } else {
+        &[]
+    };
+    let only: Vec<String> = only.iter().map(|a| (*a).to_owned()).collect();
+    let lean = lean_trace(inputs.toolchain);
+    let platform = BuildTrace::of_hash(Hash::of_str(inputs.platform), inputs.platform);
+    if Epoch::for_tag(inputs.tag)? == Epoch::V4_32 {
+        // `LeanExe.linkArgs`.
+        let (first, last) = if windows {
+            (inputs.args, only.as_slice())
+        } else {
+            (only.as_slice(), inputs.args)
+        };
+        let trace = BuildTrace::nil(NEW)
+            .mix(files_trace("linkObjs", objects))
+            .mix(BuildTrace::nil("linkLibs"))
+            .mix(lean)
+            .mix(args_trace("traceArgs", &[first, last].concat()))
+            .mix(platform);
+        return Some(trace);
+    }
+    let info = BuildTrace::nil(format!("{}:linkInfo", inputs.root))
+        .mix(files_trace("Module.moreLinkObjs", objects))
+        .mix(BuildTrace::nil("Module.moreLinkLibs"))
+        .mix(args_trace("Module.moreLinkArgs", inputs.args));
+    let trace = BuildTrace::nil(NEW)
+        .mix(info)
+        .mix(args_trace("LeanExe.exeOnlyLinkArgs", &only))
+        .mix(lean)
+        .mix(platform);
+    if !(inputs.platform.contains("darwin") && Epoch::links_have_deployment_target(inputs.tag)) {
+        return Some(trace);
+    }
+    let version = inputs.deployment_target.unwrap_or("99.0");
+    let caption = format!("MACOSX_DEPLOYMENT_TARGET: {version}");
+    Some(trace.mix(BuildTrace::of_hash(Hash::of_str(version), caption)))
+}
+
+/// What Lake does with the static libraries and the executables `wanted`
+/// and their object files. `reports` are the reports of
+/// [`crate::trace_workspace`] for targets with these libraries and
+/// executables.
+pub fn trace_native(ws: &Workspace, reports: &[Report], wanted: &[Link]) -> NativeReports {
     let mut cx = Context {
         ws,
         epoch: Epoch::for_tag(&ws.tag),
@@ -226,23 +392,33 @@ pub fn trace_native(ws: &Workspace, reports: &[Report], wanted: &[StaticLib]) ->
     if !wanted.is_empty() {
         cx.reports = reports.iter().map(|r| (&r.module, r)).collect();
     }
-    let parts: Vec<_> = wanted.iter().map(|&lib| cx.parts(lib)).collect();
+    let parts: Vec<_> = wanted.iter().map(|&link| cx.parts(link)).collect();
     cx.same_objects();
-    let mut libs: Vec<StaticReport> = wanted
+    let mut links: Vec<LinkReport> = wanted
         .iter()
         .zip(&parts)
-        .map(|(&lib, parts)| cx.static_lib(lib, parts.as_deref()))
+        .map(|(&link, parts)| cx.link(link, parts.as_ref()))
         .collect();
-    cx.same_libs(&mut libs, &parts);
+    cx.same_links(&mut links, &parts);
     NativeReports {
         objects: cx.objects.into_iter().map(|o| o.report).collect(),
-        libs,
+        links,
     }
+}
+
+/// What Lake links into a file.
+struct Parts {
+    /// The object files, as indices in [`Context::objects`].
+    objects: Vec<usize>,
+    /// The library of each module.
+    libs: Vec<Owner>,
 }
 
 /// An object file.
 struct Object {
     report: ObjectReport,
+    /// The library of the module.
+    owner: Owner,
     /// The hash of the file, if zan knows it.
     hash: Option<Hash>,
     /// The hash of its inputs. If zan does not know the `.c` file, this is
@@ -301,49 +477,60 @@ impl Context<'_> {
         }
     }
 
-    /// [`Context::same_objects`] for static libraries, such as the `static`
-    /// and the `static.export` facet of a library with the same object
-    /// files in both.
-    fn same_libs(&self, libs: &mut [StaticReport], parts: &[Result<Vec<usize>, String>]) {
-        let same = |a: &[usize], b: &[usize]| {
+    /// [`Context::same_objects`] for the files that Lake links, such as the
+    /// `static` and the `static.export` facet of a library with the same
+    /// object files in both, or two executables with the same root.
+    fn same_links(&self, links: &mut [LinkReport], parts: &[Result<Parts, String>]) {
+        let same = |a: &Parts, b: &Parts| {
             let hash = |id: usize| self.objects[id].hash;
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b)
+            a.objects.len() == b.objects.len()
+                && a.objects
+                    .iter()
+                    .zip(&b.objects)
                     .all(|(&a, &b)| a == b || (hash(a).is_some() && hash(a) == hash(b)))
         };
-        let packages: Vec<usize> = libs.iter().map(|l| l.wanted.package).collect();
-        for (i, lib) in libs.iter_mut().enumerate() {
+        let settings = |link: Link| match link {
+            Link::Static(_) => None,
+            Link::Exe(p, e) => {
+                let link = &self.ws.packages[p].exes[e].link;
+                Some((link.interpreter, &link.args))
+            }
+        };
+        let wanted: Vec<Link> = links.iter().map(|l| l.wanted).collect();
+        for (i, link) in links.iter_mut().enumerate() {
             let Ok(mine) = &parts[i] else { continue };
+            let package = wanted[i].package();
             let other = parts.iter().enumerate().any(|(j, other)| {
                 i != j
-                    && packages[i] == packages[j]
+                    && package == wanted[j].package()
+                    && settings(wanted[i]) == settings(wanted[j])
                     && other.as_ref().is_ok_and(|other| same(mine, other))
             });
-            if other && self.ws.packages[packages[i]].cache_write {
-                lib.make.may_come_from_cache();
+            if other && self.ws.packages[package].cache_write {
+                link.make.may_come_from_cache();
             }
         }
     }
 
-    fn static_lib(&self, wanted: StaticLib, parts: Result<&[usize], &String>) -> StaticReport {
-        let ws = self.ws;
-        let pkg = &ws.packages[wanted.package];
-        let lib = &pkg.libs[wanted.library];
-        let mut name = if self.windows() {
-            format!("{}.a", lib.native.lib_name)
-        } else {
-            format!("lib{}.a", lib.native.lib_name)
+    fn link(&self, wanted: Link, parts: Result<&Parts, &String>) -> LinkReport {
+        let pkg = &self.ws.packages[wanted.package()];
+        let file = match wanted {
+            Link::Static(lib) => {
+                let name = &pkg.libs[lib.library].native.lib_name;
+                let prefix = if self.windows() { "" } else { "lib" };
+                let export = if lib.export { ".export" } else { "" };
+                pkg.native_dir.join(format!("{prefix}{name}.a{export}"))
+            }
+            Link::Exe(_, e) => pkg.bin_dir.join(&pkg.exes[e].link.file_name),
         };
-        if wanted.export {
-            name.push_str(".export");
-        }
-        let file = pkg.native_dir.join(name);
         let make = parts
             .map_err(Clone::clone)
-            .and_then(|parts| self.static_make(wanted, parts, &file))
+            .and_then(|parts| match wanted {
+                Link::Static(lib) => self.static_make(lib, parts, &file),
+                Link::Exe(p, e) => self.exe_make((p, e), parts, &file),
+            })
             .unwrap_or_else(Make::Unknown);
-        StaticReport { wanted, file, make }
+        LinkReport { wanted, file, make }
     }
 
     fn windows(&self) -> bool {
@@ -353,55 +540,139 @@ impl Context<'_> {
             .map_or(cfg!(windows), |t| t.contains("windows"))
     }
 
-    /// The object files of a static library, as indices in
-    /// [`Context::objects`].
-    fn parts(&mut self, wanted: StaticLib) -> Result<Vec<usize>, String> {
+    /// The object files of a static library or of an executable.
+    fn parts(&mut self, wanted: Link) -> Result<Parts, String> {
         let ws = self.ws;
-        let mut ids = Vec::new();
-        for (module, (p, l)) in self.local_modules((wanted.package, wanted.library))? {
-            let native = &ws.packages[p].libs[l].native;
-            for &export in native
-                .facets(wanted.export)
-                .as_ref()
-                .map_err(Clone::clone)?
-            {
-                ids.push(self.object(&module, (p, l), export));
+        let (modules, export) = match wanted {
+            Link::Static(lib) => {
+                let modules = self.local_modules((lib.package, lib.library))?;
+                (modules, lib.export)
+            }
+            Link::Exe(p, e) => (
+                self.exe_modules((p, e))?,
+                ws.packages[p].exes[e].link.interpreter,
+            ),
+        };
+        let mut out = Parts {
+            objects: Vec::new(),
+            libs: Vec::new(),
+        };
+        for (module, owner) in modules {
+            let lib = ws.packages[owner.0].library(owner.1);
+            if let Some(why) = &lib.hidden {
+                return Err(format!("{}: {why}", lib.name));
+            }
+            let native = &lib.native;
+            for &export in native.facets(export).as_ref().map_err(Clone::clone)? {
+                out.objects.push(self.object(&module, owner, export));
+            }
+            if !out.libs.contains(&owner) {
+                out.libs.push(owner);
             }
         }
-        Ok(ids)
+        Ok(out)
     }
 
-    fn static_make(&self, wanted: StaticLib, parts: &[usize], file: &Path) -> Result<Make, String> {
-        let ws = self.ws;
-        let lib = &ws.packages[wanted.package].libs[wanted.library];
-        if let Some(why) = &lib.native.other_objects {
-            return Err(why.clone());
-        }
-        if let Some(why) = &lib.checkout {
+    fn static_make(&self, wanted: StaticLib, parts: &Parts, file: &Path) -> Result<Make, String> {
+        let lib = &self.ws.packages[wanted.package].libs[wanted.library];
+        let native = &lib.native;
+        let mut unknown = [&lib.hidden, &native.other_objects, &lib.checkout].into_iter();
+        if let Some(why) = unknown.find_map(Option::as_ref) {
             return Err(why.clone());
         }
         let out = Output::read(wanted.package, file, true)?;
-        let objects: Vec<&Object> = parts.iter().map(|&id| &self.objects[id]).collect();
-        let known: Option<Vec<(Hash, String)>> = objects
-            .iter()
-            .map(|o| Some((o.hash?, o.report.file.display().to_string())))
-            .collect();
-        if let Some(known) = known {
-            let trace = static_trace(known);
-            return Ok(self.decide(&out, &trace)?.0);
+        let files = |old: &BuildTrace| old.inputs.first().cloned();
+        self.link_make(&out, &parts.objects, files, |objects| {
+            Some(static_trace(objects))
+        })
+    }
+
+    fn exe_make(&self, (p, e): (usize, usize), parts: &Parts, file: &Path) -> Result<Make, String> {
+        let ws = self.ws;
+        let exe = &ws.packages[p].exes[e];
+        for &(q, id) in &parts.libs {
+            let lib = ws.packages[q].library(id);
+            let native = &lib.native;
+            let other = native.other_objects.as_ref().or(native.other_libs.as_ref());
+            if let Some(why) = other {
+                return Err(format!("{}: {why}", lib.name));
+            }
+            if let Some(why) = &lib.checkout {
+                return Err(why.clone());
+            }
         }
-        // Not all hashes are known. The library is surely out of date if a
-        // hash that is known is not the one of the trace.
-        let old = out.inputs();
-        let old = old.as_ref().and_then(|old| old.inputs.first());
-        let other = old.is_some_and(|old| {
-            old.inputs.len() != objects.len()
-                || objects
-                    .iter()
-                    .zip(&old.inputs)
-                    .any(|(o, old)| o.hash.is_some_and(|h| h != old.hash))
-        });
-        if let Some(why) = self.surely(&out, || other.then(|| "its object files differ".into())) {
+        if let Some(why) = &exe.link.other {
+            return Err(why.clone());
+        }
+        let untested = || Unknown::UntestedLake(ws.tag.clone()).to_string();
+        let epoch = self.epoch.ok_or_else(untested)?;
+        let platform = ws.platform_target.as_deref();
+        let inputs = ExeInputs {
+            tag: &ws.tag,
+            toolchain: &ws.toolchain,
+            platform: platform.ok_or_else(|| Unknown::PlatformTarget.to_string())?,
+            root: &exe.root,
+            interpreter: exe.link.interpreter,
+            args: exe.link.args.as_ref().map_err(Clone::clone)?,
+            deployment_target: ws.deployment_target.as_deref(),
+        };
+        let out = Output::read(p, file, true)?;
+        let files = |old: &BuildTrace| {
+            let first = old.inputs.first()?;
+            if epoch == Epoch::V4_32 {
+                Some(first.clone())
+            } else {
+                first.inputs.first().cloned()
+            }
+        };
+        self.link_make(&out, &parts.objects, files, |objects| {
+            exe_trace(&inputs, objects)
+        })
+    }
+
+    /// What Lake does with a file that it links from the object files
+    /// `parts`. `trace` gives the trace of the file, and `files` the part of
+    /// it that has the object files.
+    fn link_make(
+        &self,
+        out: &Output<'_>,
+        parts: &[usize],
+        files: impl Fn(&BuildTrace) -> Option<BuildTrace>,
+        trace: impl Fn(Vec<(Hash, String)>) -> Option<BuildTrace>,
+    ) -> Result<Make, String> {
+        let objects: Vec<&Object> = parts.iter().map(|&id| &self.objects[id]).collect();
+        // The trace, with the hash that `other` gives for each object file
+        // whose hash zan does not know.
+        let trace = |other: &dyn Fn(usize) -> Option<Hash>| {
+            let object = |(i, o): (usize, &&Object)| {
+                let hash = o.hash.or_else(|| other(i))?;
+                Some((hash, o.report.file.display().to_string()))
+            };
+            let objects: Option<Vec<_>> = objects.iter().enumerate().map(object).collect();
+            trace(objects?)
+        };
+        if let Some(trace) = trace(&|_| None) {
+            return Ok(self.decide(out, &trace)?.0);
+        }
+        // Not all hashes are known. The file is surely out of date if its
+        // trace differs too when each unknown object file is as in the last
+        // link.
+        let changed = || {
+            let old = out.inputs()?;
+            if out.saved.file().is_none_or(|f| f.dep_hash != old.hash) {
+                return None;
+            }
+            let files = files(&old).map_or(Vec::new(), |t| t.inputs);
+            if files.len() != objects.len() {
+                return Some("it has other object files".to_owned());
+            }
+            let ours = trace(&|i| Some(files[i].hash))?;
+            if ours.hash == old.hash {
+                return None;
+            }
+            difference(&ours, &old).or_else(|| Some("its trace differs".to_owned()))
+        };
+        if let Some(why) = self.surely(out, changed) {
             return Ok(Make::Makes(why));
         }
         let what = |o: &&Object, does: &str, why: &str| {
@@ -423,14 +694,16 @@ impl Context<'_> {
     }
 
     /// The object file of a module, as its index in [`Context::objects`].
-    fn object(&mut self, module: &Name, (p, l): (usize, usize), export: bool) -> usize {
+    fn object(&mut self, module: &Name, owner: Owner, export: bool) -> usize {
         if let Some(&id) = self.ids.get(&(module.clone(), export)) {
+            self.same_owner(id, owner);
             return id;
         }
+        let p = owner.0;
         let ext = if export { "c.o.export" } else { "c.o.noexport" };
         let file = module_path(&self.ws.packages[p].ir_dir, module, Some(ext));
         let (make, hash, input) = self
-            .object_make(module, (p, l), export, &file)
+            .object_make(module, owner, export, &file)
             .unwrap_or_else(|why| (Make::Unknown(why), None, None));
         let id = self.objects.len();
         self.objects.push(Object {
@@ -441,6 +714,7 @@ impl Context<'_> {
                 file,
                 make,
             },
+            owner,
             hash,
             input,
         });
@@ -448,18 +722,39 @@ impl Context<'_> {
         id
     }
 
+    /// The object file `id` comes in again, for a module of the library
+    /// `owner`. The root of an executable has the library of the executable,
+    /// also if another library or another executable has the module. Lake
+    /// makes one file, with the settings that it takes first, so zan does
+    /// not know the file if they are not the same.
+    fn same_owner(&mut self, id: usize, owner: Owner) {
+        let ws = self.ws;
+        let library = |(p, id): Owner| ws.packages[p].library(id);
+        let object = &mut self.objects[id];
+        let (a, b) = (library(object.owner), library(owner));
+        if object.owner.0 == owner.0
+            && a.src_dir == b.src_dir
+            && a.native.leanc_args == b.native.leanc_args
+        {
+            return;
+        }
+        let why = format!("{} and {} have it with other settings", a.name, b.name);
+        object.report.make = Make::Unknown(why);
+        (object.hash, object.input) = (None, None);
+    }
+
     /// What Lake does with an object file, its hash and the hash of its
     /// inputs, as in [`Object`].
     fn object_make(
         &self,
         module: &Name,
-        (p, l): (usize, usize),
+        (p, id): Owner,
         export: bool,
         file: &Path,
     ) -> Result<(Make, Option<Hash>, Option<Hash>), String> {
         let ws = self.ws;
-        let lib = &ws.packages[p].libs[l];
-        if let Some(why) = &lib.checkout {
+        let lib = ws.packages[p].library(id);
+        if let Some(why) = lib.hidden.as_ref().or(lib.checkout.as_ref()) {
             return Err(why.clone());
         }
         let mut args = lib.native.leanc_args.clone()?;
@@ -632,8 +927,31 @@ impl Context<'_> {
                 return Err(format!("another library has the module {root} too"));
             }
         }
+        let placed = roots.into_iter().map(|r| (r, (p, LibId::Lib(l))));
+        self.imports_first(&placed.collect::<Vec<_>>(), |at| {
+            ws.packages[at.0].libs[at.1].name == lib.name
+        })
+    }
+
+    /// The modules of an executable in the order of `LeanExe.recBuildExe`:
+    /// the root, then the modules that it imports.
+    fn exe_modules(&mut self, (p, e): (usize, usize)) -> Result<Vec<Placed>, String> {
+        let root = self.ws.packages[p].exes[e].root.clone();
+        let mut modules = self.imports_first(&[(root, (p, LibId::Exe(e)))], |_| true)?;
+        modules.rotate_right(1);
+        Ok(modules)
+    }
+
+    /// The modules `roots` and the modules that they import from the
+    /// libraries that `follow` takes, an import before its importer.
+    fn imports_first(
+        &mut self,
+        roots: &[Placed],
+        follow: impl Fn((usize, usize)) -> bool,
+    ) -> Result<Vec<Placed>, String> {
+        let ws = self.ws;
         // All headers first, one level of the imports at a time.
-        let mut level: Vec<Placed> = roots.iter().map(|r| (r.clone(), (p, l))).collect();
+        let mut level = roots.to_vec();
         let mut locals: HashMap<Name, Vec<Placed>> = HashMap::new();
         while !level.is_empty() {
             self.load_headers(&level);
@@ -658,8 +976,8 @@ impl Context<'_> {
                     if import.module == module {
                         return Err(Unknown::ImportsItself(module.to_string()).to_string());
                     }
-                    if ws.packages[at.0].libs[at.1].name == lib.name {
-                        mine.push((import.module.clone(), at));
+                    if follow(at) {
+                        mine.push((import.module.clone(), (at.0, LibId::Lib(at.1))));
                     }
                 }
                 next.extend(mine.iter().cloned());
@@ -670,10 +988,10 @@ impl Context<'_> {
         // Depth first, without recursion: a chain of imports can be long.
         let mut out = Vec::with_capacity(locals.len());
         let mut seen = HashSet::new();
-        for root in &roots {
+        for (root, owner) in roots {
             let mut stack = Vec::new();
             if seen.insert(root) {
-                stack.push((root, (p, l), 0));
+                stack.push((root, *owner, 0));
             }
             while let Some((module, at, i)) = stack.pop() {
                 if let Some((next, next_at)) = locals[module].get(i) {
@@ -694,8 +1012,8 @@ impl Context<'_> {
         let new: Vec<(Name, PathBuf)> = modules
             .iter()
             .filter(|(m, _)| !self.headers.contains_key(m))
-            .map(|(m, (p, l))| {
-                let src_dir = &self.ws.packages[*p].libs[*l].src_dir;
+            .map(|(m, (p, id))| {
+                let src_dir = &self.ws.packages[*p].library(*id).src_dir;
                 (m.clone(), module_path(src_dir, m, Some("lean")))
             })
             .collect();
@@ -736,8 +1054,11 @@ impl Output<'_> {
     }
 }
 
+/// A package and a library of it.
+type Owner = (usize, LibId);
+
 /// A module with its package and its library.
-type Placed = (Name, (usize, usize));
+type Placed = (Name, Owner);
 
 /// The first input that differs from the one on the disk.
 fn difference(ours: &BuildTrace, old: &BuildTrace) -> Option<String> {

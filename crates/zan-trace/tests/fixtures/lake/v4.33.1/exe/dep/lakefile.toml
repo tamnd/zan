@@ -1,0 +1,6 @@
+name = "dep"
+moreLinkArgs = ["-L./of_the_dependency"]
+moreLeancArgs = ["-DDEP_ARG"]
+
+[[lean_lib]]
+name = "Dep"

@@ -292,6 +292,56 @@ fn the_plan_of_a_static_library_has_its_object_files() {
     same_build_dir(&ws);
 }
 
+/// An executable with a module of a library: `lake build tool`, and
+/// `tool:exe`, link it from two object files.
+#[test]
+fn the_plan_of_an_executable_has_its_link() {
+    let ws = Ws::new();
+    let run = |spec: &str| {
+        let out = ws.zan(&["plan", spec]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        stdout
+    };
+    run("Demo");
+    ws.complete_probe_outputs();
+    let main = "import Demo\n\ndef main : IO Unit := pure ()\n";
+    fs::write(ws.project().join("Main.lean"), main).unwrap();
+    let set = |link_libs: u8| {
+        ws.edit_outputs(1, |map| {
+            let native = |name: &str, more: &str| -> Value {
+                let text = format!(
+                    r#"[{{"name": "{name}", "backend": "default", "leanc_args": ["-O3"],
+                    "link_objs": 0, "link_libs": {link_libs}, "facets": ["module.o"],
+                    "facets_export": ["module.o.export"], {more}}}]"#
+                );
+                serde_json::from_str(&text).unwrap()
+            };
+            let exes = serde_json::json!([{"name": "tool", "root": "Main"}]);
+            map.insert("lean_exes".to_owned(), exes);
+            let lib = native("Demo", r#""lib_name": "demo_Demo""#);
+            map.insert("lib_natives".to_owned(), lib);
+            let exe = r#""file_name": "tool", "interpreter": false, "link_args": []"#;
+            map.insert("exe_natives".to_owned(), native("tool", exe));
+            map["probe"]["platform"] = "x86_64-unknown-linux-gnu".into();
+        });
+    };
+    set(0);
+    for spec in ["tool", "tool:exe"] {
+        let text = run(spec);
+        assert!(text.contains("The plan is exact.\n"), "{text}");
+        assert!(text.contains("objects: 2 (2 compile)\n"), "{text}");
+        assert!(text.contains("links: 1 (1 link)\n"), "{text}");
+        assert!(text.contains("link: tool:exe: "), "{text}");
+    }
+    set(1);
+    let text = run("tool");
+    let line = "not planned: the executable tool:exe of demo: tool: it has `moreLinkLibs`\n";
+    assert!(text.contains(line), "{text}");
+    same_build_dir(&ws);
+}
+
 impl Ws {
     /// Put the facet declarations `facets` in each output in the cache of
     /// the probe, as the probe writes them.

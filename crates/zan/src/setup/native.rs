@@ -1280,6 +1280,7 @@ mod tests {
             lib_dir: PathBuf::from(format!("/w/{name}/.lake/build/lib/lean")),
             ir_dir: PathBuf::from(format!("/w/{name}/.lake/build/ir")),
             native_dir: PathBuf::from(format!("/w/{name}/.lake/build/lib")),
+            bin_dir: PathBuf::from(format!("/w/{name}/.lake/build/bin")),
             cache_read: true,
             cache_write: false,
             libs,

@@ -1,0 +1,33 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["ca876407e48facf2.olean"],
+  "m": false,
+  "i": "eb2a85aeafaefd0a.ilean",
+  "c": "e7d0632d48a17f7e.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/zan/tf/src/v4.33.1/exe/dep/.lake/build/lib/lean:/home/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/lib/lean /home/runner/work/zan/tf/tc/lean-4.33.1-linux/bin/lean /home/runner/work/zan/tf/src/v4.33.1/exe/Main.lean -o /home/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/lib/lean/Main.olean -i /home/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/lib/lean/Main.ilean -c /home/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/ir/Main.c --setup /home/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/ir/Main.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["exe/plain:extraDep", [["@exe:extraDep", "00000000000006bb"]]],
+    ["imports",
+     [["Util transitive imports (legacy)", "0e9029174dc95611"],
+      ["Util:importAllArts", "80129c561ca39f88"],
+      ["Core.Base transitive imports (legacy)", "00000000000006bb"],
+      ["Core.Base:importAllArts", "fa6c12efe2973193"]]]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.33.1, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6",
+   "0051240b7c23c453"],
+  ["/home/runner/work/zan/tf/src/v4.33.1/exe/Main.lean", "03f8867a52fc2ec9"],
+  ["options", "00000000000006bb"],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: Main", "f2a1fd945cf30c62"],
+  ["Package.id?: (some exe)", "05cce672a9a26337"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "b4fc1338d5199a28"}

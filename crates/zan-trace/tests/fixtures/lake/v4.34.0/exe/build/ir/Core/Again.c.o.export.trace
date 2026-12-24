@@ -1,0 +1,19 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "36d0269a36baaa85.o",
+ "log":
+ [{"message":
+   ".> /home/runner/work/zan/tf/tc/lean-4.34.0-linux/bin/clang -c -o /home/runner/work/zan/tf/src/v4.34.0/exe/.lake/build/ir/Core/Again.c.o.export /home/runner/work/zan/tf/src/v4.34.0/exe/.lake/build/ir/Core/Again.c -I /home/runner/work/zan/tf/tc/lean-4.34.0-linux/include -fstack-clash-protection -ffp-contract=off -fdata-sections -ffunction-sections -fPIC -fvisibility=hidden -Wno-unused-command-line-argument --sysroot /home/runner/work/zan/tf/tc/lean-4.34.0-linux -nostdinc -isystem /home/runner/work/zan/tf/tc/lean-4.34.0-linux/include/clang -O3 -DNDEBUG -DPKG_ARG=1 -DLEAN_EXPORTING",
+   "level": "trace"}],
+ "inputs":
+ [["Core.Again:c",
+   [["/home/runner/work/zan/tf/src/v4.34.0/exe/.lake/build/ir/Core/Again.c",
+     "230d0e6d09c4b5b1"],
+    ["Lean 4.34.0, commit 293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+     "a1c6c7aa3e9abfe7"]]],
+  ["Lean 4.34.0, commit 293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+   "a1c6c7aa3e9abfe7"],
+  ["traceArgs: #[-O3, -DNDEBUG, -DPKG_ARG=1, -DLEAN_EXPORTING]",
+   "cf7bb2b5540f02ae"],
+  ["x86_64-unknown-linux-gnu", "53a0e8937c307c28"]],
+ "depHash": "2869c3d26585ffb7"}

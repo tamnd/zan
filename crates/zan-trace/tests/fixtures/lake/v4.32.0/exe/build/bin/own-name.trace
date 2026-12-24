@@ -1,0 +1,28 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "6ca29d2d0db17411",
+ "log":
+ [{"message":
+   ".> /home/runner/work/zan/tf/tc/lean-4.32.0-linux/bin/clang -o /home/runner/work/zan/tf/src/v4.32.0/exe/.lake/build/bin/own-name @/home/runner/work/zan/tf/src/v4.32.0/exe/.lake/build/bin/own-name.rsp",
+   "level": "trace"}],
+ "inputs":
+ [["linkObjs",
+   [["/home/runner/work/zan/tf/src/v4.32.0/exe/.lake/build/ir/Interp.c.o.export",
+     "192ee7a4cc145d7d"],
+    ["/home/runner/work/zan/tf/src/v4.32.0/exe/.lake/build/ir/Core/Base.c.o.export",
+     "d2376a513139bdad"],
+    ["/home/runner/work/zan/tf/src/v4.32.0/exe/.lake/build/ir/Util/A.c.o.export",
+     "ee2e10acbeb88c3d"],
+    ["/home/runner/work/zan/tf/src/v4.32.0/exe/dep/.lake/build/ir/Dep/B.c.o.export",
+     "cf809a23555e4fa2"],
+    ["/home/runner/work/zan/tf/src/v4.32.0/exe/dep/.lake/build/ir/Dep/A.c.o.export",
+     "e207d209ab7d60f2"],
+    ["/home/runner/work/zan/tf/src/v4.32.0/exe/dep/.lake/build/ir/Dep.c.o.export",
+     "967f47c716a717b6"]]],
+  ["linkLibs", "00000000000006bb"],
+  ["Lean 4.32.0, commit 8c9756b28d64dab099da31a4c09229a9e6a2ef35",
+   "5d4a267a1ba5cafb"],
+  ["traceArgs: #[-rdynamic, -L., -L./more, -L./of_the_exe]",
+   "eb3c143384754f0f"],
+  ["x86_64-unknown-linux-gnu", "53a0e8937c307c28"]],
+ "depHash": "37410e25e1f42f91"}

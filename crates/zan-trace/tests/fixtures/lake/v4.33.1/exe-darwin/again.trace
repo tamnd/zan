@@ -1,0 +1,26 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "d8139f67a1f803d6",
+ "log":
+ [{"message":
+   ".> MACOSX_DEPLOYMENT_TARGET=99.0 /Users/runner/work/zan/tf/tc/lean-4.33.1-darwin_aarch64/bin/clang -o /Users/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/bin/again @/Users/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/bin/again.rsp",
+   "level": "trace"},
+  {"message":
+   "stderr:\nld64.lld: warning: directory not found for option -L./more",
+   "level": "info"}],
+ "inputs":
+ [["Core.Again:linkInfo",
+   [["Module.moreLinkObjs",
+     [["/Users/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/ir/Core/Again.c.o.export",
+       "4d0a372c5f388d45"],
+      ["/Users/runner/work/zan/tf/src/v4.33.1/exe/.lake/build/ir/Core/Base.c.o.export",
+       "58a6f02b18f79337"],
+      ["/Users/runner/work/zan/tf/src/v4.33.1/exe/dep/.lake/build/ir/Dep/B.c.o.export",
+       "ad45a5a0a6576f57"]]],
+    ["Module.moreLinkLibs", "00000000000006bb"],
+    ["Module.moreLinkArgs: #[-L., -L./more]", "0a316eb7aa6e6a3b"]]],
+  ["LeanExe.exeOnlyLinkArgs: #[]", "00000000000006bb"],
+  ["Lean 4.33.1, commit 819816b2e0a3bf405af45ae5c7af2491d8f5bee6",
+   "0051240b7c23c453"],
+  ["arm64-apple-darwin24.6.0", "77c16133d139df5a"]],
+ "depHash": "5ec5b4bd96ec8bc5"}

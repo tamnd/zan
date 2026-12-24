@@ -1,17 +1,22 @@
-//! Compute the traces of the object files and the static libraries of a
-//! real build and compare them with the traces that Lake wrote.
+//! Compute the traces of the object files, the static libraries and the
+//! executables of a real build and compare them with the traces that Lake
+//! wrote.
 //!
-//! The project is `tests/fixtures/lake/<tag>/link`, and its folder `build`
-//! is the `.lake/build` of a Linux runner after `lake build Link Exp Dbg`.
-//! It has the `.trace` and the `.hash` files, and each test writes a file
-//! for each `.hash` file.
+//! The projects are `tests/fixtures/lake/<tag>/link` and `<tag>/exe`, and
+//! their folders `build` are the `.lake/build` of a Linux runner after
+//! `lake build Link Exp Dbg` and `lake build`. They have the `.trace` and
+//! the `.hash` files, and each test writes a file for each `.hash` file.
+//! `<tag>/exe-darwin` and `<tag>/exe-windows` have only the traces of the
+//! executables of the same project on the other systems.
 
 use std::path::{Path, PathBuf};
 
+use zan_hash::Hash;
 use zan_imports::Name;
 use zan_trace::{
-    Action, Epoch, Glob, LeanOptions, Library, Make, Native, NativeReports, OptionValue, Package,
-    Report, StaticLib, Toolchain, Workspace, trace_native, trace_workspace,
+    Action, Epoch, ExeInputs, ExeLink, Executable, Glob, Input, InputValue, LeanOptions, Library,
+    Link, Make, Native, NativeReports, OptionValue, Package, Report, StaticLib, Target, Toolchain,
+    TraceFile, Workspace, exe_trace, trace_native, trace_workspace,
 };
 
 const TAG: &str = "v4.36.0";
@@ -22,8 +27,13 @@ fn fixture(tag: &str) -> PathBuf {
         .join(tag)
 }
 
-/// A copy of the project of a tag, with a file for each `.hash` file.
+/// A copy of the project `link` of a tag, with a file for each `.hash`
+/// file.
 fn copy(tag: &str) -> tempfile::TempDir {
+    copy_of(tag, "link")
+}
+
+fn copy_of(tag: &str, project: &str) -> tempfile::TempDir {
     fn walk(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {
@@ -40,7 +50,7 @@ fn copy(tag: &str) -> tempfile::TempDir {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    walk(&fixture(tag).join("link"), dir.path());
+    walk(&fixture(tag).join(project), dir.path());
     dir
 }
 
@@ -84,52 +94,69 @@ fn workspace(root: &Path, tag: &str) -> Workspace {
     let link = ["-O3", "-DNDEBUG", PKG[0], PKG[1], "-DLIB_ARG"];
     let debug = ["-O0", "-g", PKG[0], PKG[1]];
     let globs = ["Exp.Z", "Exp", "Exp.B9"];
-    let build = root.join("build");
-    let githash = std::fs::read_to_string(fixture(tag).join("lean-githash.txt")).unwrap();
-    let version = tag.strip_prefix('v').unwrap();
     // `buildType = "debug"` sets an option of Lean too.
     let mut dbg = lib(root, "Dbg", "link_Dbg", &["Dbg"], &debug);
     dbg.options
         .insert(Name::parse("debugAssertions"), OptionValue::Bool(true));
+    let libs = vec![
+        lib(root, "Link", "link_Link", &["Link"], &link),
+        lib(root, "Exp", "own_name", &globs, &release),
+        dbg,
+    ];
+    workspace_of(root, tag, vec![package(root, "link", libs)])
+}
+
+fn package(root: &Path, name: &str, libs: Vec<Library>) -> Package {
+    let build = root.join("build");
+    Package {
+        name: Name::parse(name),
+        id: Some(name.to_owned()),
+        lib_dir: build.join("lib/lean"),
+        ir_dir: build.join("ir"),
+        native_dir: build.join("lib"),
+        bin_dir: build.join("bin"),
+        cache_read: false,
+        cache_write: false,
+        libs,
+        exes: Vec::new(),
+        extern_libs: false,
+    }
+}
+
+fn toolchain(tag: &str) -> Toolchain {
+    let githash = std::fs::read_to_string(fixture(tag).join("lean-githash.txt")).unwrap();
+    let version = tag.strip_prefix('v').unwrap();
+    Toolchain {
+        version_core: version.split('-').next().unwrap().to_owned(),
+        githash: githash.trim().to_owned(),
+    }
+}
+
+fn workspace_of(root: &Path, tag: &str, packages: Vec<Package>) -> Workspace {
     Workspace {
-        packages: vec![Package {
-            name: Name::parse("link"),
-            id: Some("link".to_owned()),
-            lib_dir: build.join("lib/lean"),
-            ir_dir: build.join("ir"),
-            native_dir: build.join("lib"),
-            cache_read: false,
-            cache_write: false,
-            libs: vec![
-                lib(root, "Link", "link_Link", &["Link"], &link),
-                lib(root, "Exp", "own_name", &globs, &release),
-                dbg,
-            ],
-            exes: Vec::new(),
-            extern_libs: false,
-        }],
+        packages,
         tag: tag.to_owned(),
-        toolchain: Toolchain {
-            version_core: version.split('-').next().unwrap().to_owned(),
-            githash: githash.trim().to_owned(),
-        },
-        platform_target: Some("x86_64-unknown-linux-gnu".to_owned()),
+        toolchain: toolchain(tag),
+        platform_target: Some(LINUX.to_owned()),
+        deployment_target: None,
         lake_cache: root.join("cache"),
         targets: None,
     }
 }
 
-const fn wanted(library: usize, export: bool) -> StaticLib {
-    StaticLib {
+const LINUX: &str = "x86_64-unknown-linux-gnu";
+
+const fn wanted(library: usize, export: bool) -> Link {
+    Link::Static(StaticLib {
         package: 0,
         library,
         export,
-    }
+    })
 }
 
 /// The four libraries of the build: `Link:static`, `Exp:static.export`,
 /// `Dbg:static` and `Dbg:static.export`.
-const WANTED: [StaticLib; 4] = [
+const WANTED: [Link; 4] = [
     wanted(0, false),
     wanted(1, true),
     wanted(2, false),
@@ -152,21 +179,21 @@ fn object<'a>(native: &'a NativeReports, module: &str) -> &'a Make {
     &first.make
 }
 
-/// The name of an object file or a library, and a check of its answer.
+/// The name of an object file or a linked file, and a check of its answer.
 type Expect = (&'static str, fn(&Make) -> bool);
 
-/// Each object file and each library is up to date, but for these.
+/// Each object file and each linked file is up to date, but for these.
 fn check(native: &NativeReports, others: &[Expect]) {
     let objects = native
         .objects
         .iter()
         .map(|o| (o.module.to_string(), &o.make));
-    let libs = native.libs.iter().map(|l| {
+    let links = native.links.iter().map(|l| {
         let name = l.file.file_name().unwrap().to_str().unwrap();
         (name.to_owned(), &l.make)
     });
     let mut left = others.len();
-    for (name, make) in objects.chain(libs) {
+    for (name, make) in objects.chain(links) {
         if let Some((_, is)) = others.iter().find(|(n, _)| *n == name) {
             left -= 1;
             assert!(is(make), "{name}: {make:?}");
@@ -206,12 +233,12 @@ fn a_built_project_is_up_to_date_in_each_tag() {
             assert_eq!(m.action, Action::UpToDate, "{tag} {}", m.module);
         }
         assert_eq!(native.objects.len(), 10, "{tag}: {native:#?}");
-        assert_eq!(native.libs.len(), 4, "{tag}");
+        assert_eq!(native.links.len(), 4, "{tag}");
         for o in &native.objects {
             assert!(o.export, "{tag} {}", o.module);
             assert_eq!(o.make, Make::UpToDate, "{tag} {}", o.module);
         }
-        for l in &native.libs {
+        for l in &native.links {
             assert!(l.file.is_file(), "{tag} {}", l.file.display());
             assert_eq!(l.make, Make::UpToDate, "{tag} {}", l.file.display());
         }
@@ -359,8 +386,8 @@ fn a_file_with_the_inputs_of_another_file_may_come_from_the_cache() {
         assert!(if same { may_make } else { makes }(&o.make), "{o:?}");
     }
     // `Dbg:static` and `Dbg:static.export` have the same object files.
-    let libs: Vec<bool> = native.libs.iter().map(|l| makes(&l.make)).collect();
-    assert_eq!(libs, [true, false, false, false], "{:?}", native.libs);
+    let libs: Vec<bool> = native.links.iter().map(|l| makes(&l.make)).collect();
+    assert_eq!(libs, [true, false, false, false], "{:?}", native.links);
 }
 
 #[test]
@@ -383,5 +410,352 @@ fn no_library_gives_no_object_file() {
     let dir = copy(TAG);
     let ws = workspace(dir.path(), TAG);
     let native = trace_native(&ws, &trace_workspace(&ws), &[]);
-    assert!(native.objects.is_empty() && native.libs.is_empty());
+    assert!(native.objects.is_empty() && native.links.is_empty());
+}
+
+/// The file names of the executables of the project `exe`: `plain`,
+/// `interp`, `my.tool` and `again`.
+const EXES: [&str; 4] = ["plain", "own-name", "my-tool", "again"];
+
+/// The workspace of the project `exe`, as the lakefiles describe it.
+fn exe_workspace(root: &Path, tag: &str) -> Workspace {
+    let release = ["-O3", "-DNDEBUG", "-DPKG_ARG=1"];
+    let util = [release[0], release[1], release[2], "-DLIB_ARG"];
+    let interp = [release[0], release[1], release[2], "-DEXE_ARG"];
+    let exe = |dir: &str, name: &str, exe_root: &str, file: &str, leanc_args: &[&str]| {
+        let link = ExeLink {
+            args: Ok(args(&["-L.", "-L./more"])),
+            ..ExeLink::of_file(file)
+        };
+        Executable {
+            root: Name::parse(exe_root),
+            lib: lib(&root.join(dir), name, name, &[exe_root], leanc_args),
+            link,
+        }
+    };
+    let mut exes = vec![
+        exe("", "plain", "Main", EXES[0], &release),
+        exe("apps", "interp", "Interp", EXES[1], &interp),
+        exe("apps", "my.tool", "Tool", EXES[2], &release),
+        exe("", "again", "Core.Again", EXES[3], &release),
+    ];
+    exes[1].link.interpreter = true;
+    exes[1].link.args = Ok(args(&["-L.", "-L./more", "-L./of_the_exe"]));
+    let libs = vec![
+        lib(root, "Util", "exe_Util", &["Util"], &util),
+        lib(root, "Core", "exe_Core", &["Core"], &release),
+    ];
+    let dep = root.join("dep");
+    let args = ["-O3", "-DNDEBUG", "-DDEP_ARG"];
+    let dep_libs = vec![lib(&dep, "Dep", "dep_Dep", &["Dep"], &args)];
+    let packages = vec![
+        Package {
+            exes,
+            ..package(root, "exe", libs)
+        },
+        package(&dep, "dep", dep_libs),
+    ];
+    Workspace {
+        targets: Some((0..EXES.len()).map(|e| Target::Executable(0, e)).collect()),
+        ..workspace_of(root, tag, packages)
+    }
+}
+
+fn run_exes(ws: &Workspace) -> NativeReports {
+    let wanted: Vec<Link> = (0..EXES.len()).map(|e| Link::Exe(0, e)).collect();
+    trace_native(ws, &trace_workspace(ws), &wanted)
+}
+
+fn why<'a>(native: &'a NativeReports, file: &str) -> &'a str {
+    let link = native.links.iter().find(|l| l.file.ends_with(file));
+    match &link.unwrap().make {
+        Make::Makes(why) | Make::MayMake(why) | Make::Unknown(why) => why,
+        make => panic!("{file}: {make:?}"),
+    }
+}
+
+#[test]
+fn a_built_executable_is_up_to_date_in_each_tag() {
+    for tag in Epoch::tested_tags() {
+        let dir = copy_of(tag, "exe");
+        let ws = exe_workspace(dir.path(), tag);
+        for m in trace_workspace(&ws) {
+            assert_eq!(m.action, Action::UpToDate, "{tag} {}", m.module);
+        }
+        let native = run_exes(&ws);
+        assert_eq!(native.objects.len(), 11, "{tag}: {native:#?}");
+        for (link, name) in native.links.iter().zip(EXES) {
+            assert_eq!(link.file, build(&dir, "bin").join(name), "{tag}");
+        }
+        check(&native, &[]);
+    }
+}
+
+/// The trace of an executable from the object files in it, for each trace
+/// of each system that the fixtures have.
+#[test]
+fn the_trace_of_an_executable_is_as_lake_writes_it_on_each_system() {
+    let mut count = 0;
+    for tag in Epoch::tested_tags() {
+        for (folder, platform) in [
+            ("exe/build/bin", LINUX),
+            ("exe-darwin", "arm64-apple-darwin24.6.0"),
+            ("exe-windows", "x86_64-w64-windows-gnu"),
+        ] {
+            let Ok(files) = std::fs::read_dir(fixture(tag).join(folder)) else {
+                continue;
+            };
+            let toolchain = toolchain(tag);
+            for file in files.map(|f| f.unwrap().path()) {
+                let name = file.file_name().unwrap().to_str().unwrap();
+                let Some(name) = name.strip_suffix(".trace") else {
+                    continue;
+                };
+                let (root, interpreter, last) = match name.trim_end_matches(".exe") {
+                    "plain" => ("Main", false, None),
+                    "own-name" => ("Interp", true, Some("-L./of_the_exe")),
+                    "my-tool" => ("Tool", false, None),
+                    _ => ("Core.Again", false, None),
+                };
+                let mut args = args(&["-L.", "-L./more"]);
+                args.extend(last.map(str::to_owned));
+                let old = TraceFile::parse(&std::fs::read(&file).unwrap()).unwrap();
+                let inputs = ExeInputs {
+                    tag,
+                    toolchain: &toolchain,
+                    platform: old_platform(&old, platform),
+                    root: &Name::parse(root),
+                    interpreter,
+                    args: &args,
+                    deployment_target: None,
+                };
+                let ours = exe_trace(&inputs, objects_of(&old)).unwrap();
+                assert_eq!(ours.to_inputs(), old.inputs, "{tag} {folder} {name}");
+                assert_eq!(ours.hash, old.dep_hash, "{tag} {folder} {name}");
+                count += 1;
+            }
+        }
+    }
+    assert_eq!(count, 4 * (12 + 4 + 3));
+}
+
+/// The platform in the trace, which has `darwin` or `windows` as `platform`
+/// has.
+fn old_platform<'a>(old: &'a TraceFile, platform: &str) -> &'a str {
+    let word = ["linux", "darwin", "windows"]
+        .into_iter()
+        .find(|w| platform.contains(w))
+        .unwrap();
+    let mut captions = old.inputs.iter().map(|i| i.caption.as_str());
+    captions
+        .find(|c| c.contains(word) && !c.contains(' '))
+        .unwrap()
+}
+
+/// The object files in the trace of an executable.
+fn objects_of(old: &TraceFile) -> Vec<(Hash, String)> {
+    let mut at = &old.inputs[0];
+    while let InputValue::Inputs(inputs) = &at.value {
+        if !matches!(inputs[0].value, InputValue::Inputs(_)) {
+            let hash = |i: &Input| match i.value {
+                InputValue::Hash(hash) => (hash, i.caption.clone()),
+                _ => panic!("{i:?}"),
+            };
+            return inputs.iter().map(hash).collect();
+        }
+        at = &inputs[0];
+    }
+    panic!("no object files: {old:?}")
+}
+
+#[test]
+fn only_macos_from_v4_34_has_a_deployment_target() {
+    let trace = |tag: &str, platform: &str, deployment_target| {
+        let inputs = ExeInputs {
+            tag,
+            toolchain: &toolchain("v4.34.0"),
+            platform,
+            root: &Name::parse("Main"),
+            interpreter: false,
+            args: &[],
+            deployment_target,
+        };
+        exe_trace(&inputs, []).map(|t| t.inputs.last().unwrap().caption.clone())
+    };
+    let mac = "arm64-apple-darwin24.6.0";
+    let last = |tag, platform, set| trace(tag, platform, set).unwrap();
+    let set = "MACOSX_DEPLOYMENT_TARGET: 13.0";
+    assert_eq!(last("v4.34.0", mac, Some("13.0")), set);
+    assert_eq!(last("v4.37.1", mac, None), "MACOSX_DEPLOYMENT_TARGET: 99.0");
+    assert_eq!(last("v4.33.1", mac, Some("13.0")), mac);
+    assert_eq!(last("v4.32.2", mac, Some("13.0")), mac);
+    assert_eq!(last("v4.37.1", LINUX, Some("13.0")), LINUX);
+    assert_eq!(trace("v4.31.0", mac, None), None);
+}
+
+#[test]
+fn a_missing_executable_links_and_its_object_files_stay() {
+    let dir = copy_of(TAG, "exe");
+    std::fs::remove_file(build(&dir, "bin/plain")).unwrap();
+    std::fs::remove_file(build(&dir, "bin/again.trace")).unwrap();
+    let native = run_exes(&exe_workspace(dir.path(), TAG));
+    check(&native, &[("plain", makes), ("again", makes)]);
+}
+
+#[test]
+fn a_change_of_an_import_may_link_each_executable_that_uses_it() {
+    let dir = copy_of(TAG, "exe");
+    std::fs::write(dir.path().join("dep/Dep/A.lean"), "def depA := 7\n").unwrap();
+    let native = run_exes(&exe_workspace(dir.path(), TAG));
+    // `my-tool` has no module of `dep`, and `again` has only `Dep.B`.
+    let (yes, no) = (native.links.iter()).partition::<Vec<_>, _>(|l| may_make(&l.make));
+    let names = |links: &[&zan_trace::LinkReport]| -> Vec<String> {
+        let name =
+            |l: &&zan_trace::LinkReport| l.file.file_name().unwrap().to_str().unwrap().into();
+        links.iter().map(name).collect()
+    };
+    assert_eq!(names(&yes), ["plain", "own-name"]);
+    assert_eq!(names(&no), ["my-tool", "again"]);
+    assert!(no.iter().all(|l| l.make == Make::UpToDate), "{no:?}");
+    let text = "the object file of Main may compile: ";
+    assert!(why(&native, "plain").starts_with(text), "{native:?}");
+}
+
+#[test]
+fn a_new_import_surely_links_the_executable() {
+    let dir = copy_of(TAG, "exe");
+    let text = "import Util.Z\nimport Core.Base\ndef main : IO Unit := pure ()\n";
+    std::fs::write(dir.path().join("apps/Tool.lean"), text).unwrap();
+    let native = run_exes(&exe_workspace(dir.path(), TAG));
+    check(&native, &[("Tool", may_make), ("my-tool", makes)]);
+    assert_eq!(why(&native, "my-tool"), "it has other object files");
+}
+
+#[test]
+fn other_settings_of_the_link_link_only_the_executable() {
+    for tag in ["v4.32.2", TAG] {
+        let dir = copy_of(tag, "exe");
+        let mut ws = exe_workspace(dir.path(), tag);
+        ws.packages[0].exes[0].link.args = Ok(args(&["-L."]));
+        ws.packages[0].exes[2].link.interpreter = true;
+        let others: [Expect; 2] = [("plain", makes), ("my-tool", makes)];
+        let native = run_exes(&ws);
+        check(&native, &others);
+        let text = why(&native, "plain");
+        assert!(text.contains("-L./more"), "{text}");
+        let text = why(&native, "my-tool");
+        assert!(text.contains("-rdynamic"), "{text}");
+        // The executable surely links, also if an object file is not known.
+        std::fs::remove_file(build(&dir, "ir/Util/Z.c.o.export")).unwrap();
+        let native = run_exes(&ws);
+        let other: [Expect; 2] = [("Util.Z", makes), ("my-tool", makes)];
+        check(&native, &[others[0], other[0], other[1]]);
+        assert_eq!(why(&native, "my-tool"), text);
+    }
+}
+
+#[test]
+fn a_setting_of_the_link_that_zan_does_not_compute_is_unknown() {
+    let run = |change: &dyn Fn(&mut Workspace)| {
+        let dir = copy_of(TAG, "exe");
+        let mut ws = exe_workspace(dir.path(), TAG);
+        change(&mut ws);
+        run_exes(&ws)
+    };
+    let own = ("own-name", unknown as fn(&Make) -> bool);
+    // The executable, and the executables with a module of the library.
+    let native = run(&|ws| ws.packages[0].exes[1].link.other = Some("an extern_lib".into()));
+    check(&native, &[own]);
+    let native = run(&|ws| ws.packages[0].exes[1].link.args = Err("no settings".into()));
+    check(&native, &[own]);
+    let native = run(&|ws| ws.packages[0].exes[1].lib.native.other_libs = Some("libs".into()));
+    check(&native, &[own]);
+    assert_eq!(why(&native, "own-name"), "interp: libs");
+    let native = run(&|ws| {
+        ws.packages[1].libs[0].native.other_libs = Some("it has `moreLinkLibs`".into());
+    });
+    check(&native, &[own, ("plain", unknown), ("again", unknown)]);
+    assert_eq!(why(&native, "plain"), "Dep: it has `moreLinkLibs`");
+    let native = run(&|ws| ws.packages[0].libs[0].native.other_objects = Some("objects".into()));
+    check(&native, &[own, ("plain", unknown), ("my-tool", unknown)]);
+    // A tag that zan does not know, and no platform.
+    let native = run(&|ws| ws.tag = "v4.99.0".to_owned());
+    assert!(native.links.iter().all(|l| unknown(&l.make)), "{native:?}");
+    let native = run(&|ws| ws.platform_target = None);
+    assert!(native.links.iter().all(|l| unknown(&l.make)), "{native:?}");
+}
+
+/// A facet that zan does not see can replace the one that links. So a file
+/// with a module of a hidden library is unknown, if it is there or not.
+#[test]
+fn a_file_with_a_module_of_a_hidden_library_is_unknown() {
+    for missing in [false, true] {
+        let dir = copy_of(TAG, "exe");
+        if missing {
+            std::fs::remove_file(build(&dir, "bin/plain")).unwrap();
+        }
+        let mut ws = exe_workspace(dir.path(), TAG);
+        let dep = StaticLib {
+            package: 1,
+            library: 0,
+            export: false,
+        };
+        let wanted = [Link::Exe(0, 0), Link::Exe(0, 2), Link::Static(dep)];
+        let makes_of = |ws: &Workspace| {
+            let native = trace_native(ws, &trace_workspace(ws), &wanted);
+            native.links.into_iter().map(|l| l.make).collect::<Vec<_>>()
+        };
+        assert_eq!(makes(&makes_of(&ws)[0]), missing);
+        // The settings of the library are known, so only `hidden` decides.
+        ws.packages[1].libs[0].hidden = Some("a facet".to_owned());
+        assert_eq!(
+            makes_of(&ws),
+            [
+                Make::Unknown("Dep: a facet".to_owned()),
+                Make::UpToDate,
+                Make::Unknown("Dep: a facet".to_owned()),
+            ],
+            "missing: {missing}"
+        );
+    }
+}
+
+/// Lake makes one object file for the module `Core.Again`, with the
+/// settings of the executable or of the library.
+#[test]
+fn a_module_with_two_settings_is_unknown() {
+    let dir = copy_of(TAG, "exe");
+    let mut ws = exe_workspace(dir.path(), TAG);
+    let text = "import Util.Z\nimport Core.Again\ndef x : Nat := 1\n";
+    std::fs::write(dir.path().join("apps/Tool.lean"), text).unwrap();
+    ws.packages[0].libs[1].native.leanc_args = Ok(args(&["-O1"]));
+    let native = run_exes(&ws);
+    assert!(unknown(object(&native, "Core.Again")), "{native:#?}");
+    let again = native.links.iter().find(|l| l.file.ends_with("again"));
+    assert!(unknown(&again.unwrap().make), "{again:?}");
+}
+
+/// Two executables with the same root and the same settings have the same
+/// inputs, so one can come from the cache of the other.
+#[test]
+fn an_executable_with_the_inputs_of_another_may_come_from_the_cache() {
+    let dir = copy_of(TAG, "exe");
+    let mut ws = exe_workspace(dir.path(), TAG);
+    let exes = &mut ws.packages[0].exes;
+    exes[2] = exes[0].clone();
+    exes[2].link.file_name = "again-plain".to_owned();
+    std::fs::remove_file(build(&dir, "bin/plain")).unwrap();
+    let links = |ws: &Workspace| -> Vec<Make> {
+        let native = run_exes(ws);
+        [0, 2].map(|i: usize| native.links[i].make.clone()).to_vec()
+    };
+    assert!(links(&ws).iter().all(makes));
+    let package = &mut ws.packages[0];
+    (package.cache_read, package.cache_write) = (true, true);
+    // The module `Main` is the root of two executables, so zan does not know
+    // the trace of `plain`.
+    let now = links(&ws);
+    assert!(unknown(&now[0]) && may_make(&now[1]), "{now:?}");
+    ws.packages[0].exes[2].link.args = Ok(Vec::new());
+    assert!(!may_make(&links(&ws)[1]), "{:?}", links(&ws));
 }
