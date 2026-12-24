@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -174,7 +175,27 @@ impl Installer {
         name: &str,
         out: &Output,
     ) -> Result<PathBuf, Diagnostic> {
-        install_one(&self.store, &self.client, cx, self.platform, name, out)
+        self.install_until(cx, name, &AtomicBool::new(false), out)
+    }
+
+    /// Install a toolchain as [`install`](Self::install) does, but stop
+    /// when `stop` becomes true (see [`zan_toolchain::install_until`]).
+    pub(crate) fn install_until(
+        &self,
+        cx: &Context,
+        name: &str,
+        stop: &AtomicBool,
+        out: &Output,
+    ) -> Result<PathBuf, Diagnostic> {
+        install_one(
+            &self.store,
+            &self.client,
+            cx,
+            self.platform,
+            name,
+            stop,
+            out,
+        )
     }
 }
 
@@ -302,6 +323,7 @@ fn install_one(
     cx: &Context,
     platform: Platform,
     name: &str,
+    stop: &AtomicBool,
     out: &Output,
 ) -> Result<PathBuf, Diagnostic> {
     if cx.offline {
@@ -314,7 +336,9 @@ fn install_one(
         .map_err(|e| e.to_diagnostic())?;
     let canonical = target.name.to_string();
     let mut bar = Bar::new(out, &canonical, target.asset.size);
-    let outcome = zan_toolchain::install(store, client, &target, &mut |event| bar.event(event));
+    let outcome = zan_toolchain::install_until(store, client, &target, stop, &mut |event| {
+        bar.event(event);
+    });
     bar.clear();
     match outcome.map_err(|e| e.to_diagnostic())? {
         Outcome::Present(path) => {

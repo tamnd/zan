@@ -287,22 +287,12 @@ fn install_while<T>(
     }
     let quiet = &quiet;
     thread::scope(|scope| {
-        let install = Install::spawn(scope, move || {
+        let install = Install::spawn(scope, move |stop| {
             let out = Output::new(quiet);
-            Installer::new(cx, quiet)?.install(cx, remote, &out)
+            Installer::new(cx, quiet)?.install_until(cx, remote, stop, &out)
         });
         let result = f(&install);
-        // zan cannot stop the install in the middle, so it says why it
-        // does not exit yet.
-        if install.poll().is_none() {
-            out.note(&format!("waiting for the install of {remote} to finish"));
-        }
-        if result.is_ok()
-            && let Err(e) = install.wait()
-        {
-            out.warn_diagnostic(e);
-        }
-        result
+        install.end(remote, result, out)
     })
 }
 
@@ -329,7 +319,12 @@ fn get_mathlib(
 ) -> Result<Got, Diagnostic> {
     match mathlib.install {
         Some(remote) => install_while(cx, remote, global, out, |install| {
-            mathlib_steps(mathlib, Some(install), global, out)
+            let got = mathlib_steps(mathlib, Some(install), global, out);
+            // A failed step ends `zan new`, so the install stops too.
+            if matches!(got, Ok(Got::Stop(_))) {
+                install.stop();
+            }
+            got
         }),
         None => mathlib_steps(mathlib, None, global, out),
     }

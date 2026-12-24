@@ -28,6 +28,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
+use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
@@ -718,7 +719,7 @@ pub(crate) fn toolchain_dir(
             // program in `~/.elan/toolchains/<name>/bin`, which can be a
             // broken link.
             (None, ToolchainName::Local(local), Some(toolchains)) => toolchains.join(local),
-            (None, _, _) => install(cx, global, found)?,
+            (None, _, _) => install(cx, global, found, &AtomicBool::new(false))?,
         },
     )
 }
@@ -726,11 +727,13 @@ pub(crate) fn toolchain_dir(
 /// Install the active toolchain. Only a release can be installed. An
 /// offline zan gives Z0101 before it says that it installs something, and
 /// before it looks in the catalogue. So a release that the catalogue does
-/// not know gives the same error.
+/// not know gives the same error. The install stops when `stop` becomes
+/// true.
 pub(crate) fn install(
     cx: &Context,
     global: &GlobalArgs,
     found: &Found,
+    stop: &AtomicBool,
 ) -> Result<PathBuf, Diagnostic> {
     let ToolchainName::Remote(remote) = &found.name else {
         return Err(zan_toolchain::not_found(&cx.dirs, &found.name).to_diagnostic());
@@ -746,7 +749,7 @@ pub(crate) fn install(
     );
     let installer = Installer::new(cx, global)?;
     let out = Output::new(global);
-    installer.install(cx, &remote.to_string(), &out)
+    installer.install_until(cx, &remote.to_string(), stop, &out)
 }
 
 fn painter() -> Painter {

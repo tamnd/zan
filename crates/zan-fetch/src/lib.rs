@@ -31,6 +31,7 @@ pub use verify::{
 
 use std::io::{self, BufReader, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The values that a download must match.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -81,6 +82,30 @@ pub fn download_with_progress(
     options: &ExtractOptions,
     progress: &mut dyn FnMut(zan_http::Progress),
 ) -> Result<Unpacked, Error> {
+    download_until(
+        client,
+        url,
+        dest,
+        expected,
+        options,
+        &AtomicBool::new(false),
+        progress,
+    )
+}
+
+/// The same as [`download_with_progress`], but the download stops when
+/// `stop` becomes true. Then the result is an error, and `dest` is
+/// deleted. zan looks at `stop` before each read of the body, so a read
+/// that already waits for the server ends first.
+pub fn download_until(
+    client: &zan_http::Client,
+    url: &str,
+    dest: &Path,
+    expected: &Expected,
+    options: &ExtractOptions,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(zan_http::Progress),
+) -> Result<Unpacked, Error> {
     let mut once = || {
         let body = client
             .get(url)
@@ -88,11 +113,27 @@ pub fn download_with_progress(
             .send()
             .map_err(Error::Http)?
             .on_progress(&mut *progress);
+        let body = Until { input: body, stop };
         unpack(body, dest, expected, options).map_err(Error::lift)
     };
     match once() {
-        Err(e) if e.download_again_helps() => once(),
+        Err(e) if e.download_again_helps() && !stop.load(Ordering::Acquire) => once(),
         result => result,
+    }
+}
+
+/// A reader that fails when `stop` is true.
+struct Until<'s, R> {
+    input: R,
+    stop: &'s AtomicBool,
+}
+
+impl<R: Read> Read for Until<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(io::Error::other("the download was stopped"));
+        }
+        self.input.read(buf)
     }
 }
 

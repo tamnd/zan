@@ -13,6 +13,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::error::{Context, Error};
@@ -166,12 +167,24 @@ impl LockOptions {
         path: &Path,
         on_wait: impl FnOnce(Option<u32>),
     ) -> Result<LockFile, LockError> {
-        LockFile::acquire(path, self, on_wait)
+        LockFile::acquire(path, self, None, on_wait)
+    }
+
+    /// Takes the lock as [`lock`](Self::lock) does, but the wait ends when
+    /// `stop` becomes true. Then the result is [`LockError::WouldBlock`],
+    /// because the caller does not want to wait any more.
+    pub fn lock_until(
+        self,
+        path: &Path,
+        stop: &AtomicBool,
+        on_wait: impl FnOnce(Option<u32>),
+    ) -> Result<LockFile, LockError> {
+        LockFile::acquire(path, self, Some(stop), on_wait)
     }
 
     /// Takes the lock if it is free now. It does not wait.
     pub fn try_lock(self, path: &Path) -> Result<LockFile, LockError> {
-        LockFile::acquire(path, self.timeout(Some(Duration::ZERO)), |_| {})
+        LockFile::acquire(path, self.timeout(Some(Duration::ZERO)), None, |_| {})
     }
 }
 
@@ -187,6 +200,7 @@ impl LockFile {
     fn acquire(
         path: &Path,
         options: LockOptions,
+        stop: Option<&AtomicBool>,
         on_wait: impl FnOnce(Option<u32>),
     ) -> Result<Self, LockError> {
         let file = OpenOptions::new()
@@ -211,21 +225,23 @@ impl LockFile {
                 Err(TryLockError::WouldBlock) => {}
             }
             let waited = start.elapsed();
-            match options.timeout {
-                Some(limit) if limit.is_zero() => {
-                    return Err(LockError::WouldBlock {
-                        path: path.to_path_buf(),
-                        holder: read_holder(&file),
-                    });
-                }
-                Some(limit) if waited >= limit => {
-                    return Err(LockError::Timeout {
-                        path: path.to_path_buf(),
-                        holder: read_holder(&file),
-                        waited,
-                    });
-                }
-                _ => {}
+            // A caller that does not wait, or does not want to wait any
+            // more, gets the error at once.
+            let stopped = stop.is_some_and(|stop| stop.load(Ordering::Acquire));
+            if stopped || options.timeout.is_some_and(|limit| limit.is_zero()) {
+                return Err(LockError::WouldBlock {
+                    path: path.to_path_buf(),
+                    holder: read_holder(&file),
+                });
+            }
+            if let Some(limit) = options.timeout
+                && waited >= limit
+            {
+                return Err(LockError::Timeout {
+                    path: path.to_path_buf(),
+                    holder: read_holder(&file),
+                    waited,
+                });
             }
             if let Some(f) = on_wait.take() {
                 f(read_holder(&file));

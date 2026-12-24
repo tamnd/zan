@@ -7,6 +7,9 @@ mod server;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use common::{Tar, zstd};
@@ -483,4 +486,131 @@ fn an_install_puts_a_changed_source_file_back() {
     permissions.set_readonly(true);
     fs::set_permissions(&sources[1], permissions).unwrap();
     assert_eq!(changed(&paths[1]), std::slice::from_ref(&sources[1]));
+}
+
+/// An archive of v4.0.0 that the client reads in more than one part.
+fn large_archive() -> Vec<u8> {
+    let top = "lean-4.0.0-linux";
+    let tar = Tar::new()
+        .dir(&format!("{top}/"))
+        .dir(&format!("{top}/bin/"))
+        .exe(&format!("{top}/bin/lean"), b"#!/bin/sh\necho lean\n")
+        .file(&format!("{top}/lib.bin"), &server::noise(256 * 1024, 7))
+        .finish();
+    zstd(&tar)
+}
+
+/// The target v4.0.0 of a catalogue at `server`, which serves `archive`.
+fn large_target(archive: &[u8]) -> (Server, Catalogue) {
+    let server = serve(vec![(
+        "/v4.0.0/lean-4.0.0-linux.tar.zst".into(),
+        archive.to_vec(),
+    )]);
+    let catalogue = catalogue(&server, &[("4.0.0", archive)], None);
+    (server, catalogue)
+}
+
+/// Whether a process can take the lock of the toolchain now.
+fn lock_is_free(s: &Setup, dir: &str) -> bool {
+    let path = s.dirs.toolchains().join(format!("{dir}.lock"));
+    zan_fs::LockOptions::exclusive().try_lock(&path).is_ok()
+}
+
+// A stop in the middle of the download installs nothing, deletes the
+// staging directory and frees the lock.
+#[test]
+fn a_stop_in_the_download_installs_nothing() {
+    let archive = large_archive();
+    let (server, catalogue) = large_target(&archive);
+    let s = setup();
+    let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let stop = AtomicBool::new(false);
+    let err = zan_toolchain::install_until(&s.store, &client(), &target, &stop, &mut |event| {
+        if matches!(event, Event::Progress(_)) {
+            stop.store(true, Ordering::Release);
+        }
+    })
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::Stopped(name) if name == "leanprover/lean4:v4.0.0"),
+        "{err:?}"
+    );
+    // A stop is not a damaged download, so zan does not download again.
+    assert_eq!(server.requests().len(), 1);
+    assert_nothing_installed(&s);
+    assert!(lock_is_free(&s, &target.dir_name()));
+}
+
+// When another process installs the toolchain, a stop ends the wait for
+// its lock. The other process keeps the lock.
+#[test]
+fn a_stop_ends_the_wait_for_another_install() {
+    let archive = large_archive();
+    let (server, catalogue) = large_target(&archive);
+    let s = setup();
+    let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    fs::create_dir_all(s.dirs.toolchains()).unwrap();
+    let path = s
+        .dirs
+        .toolchains()
+        .join(format!("{}.lock", target.dir_name()));
+    let _other = zan_fs::LockOptions::exclusive().try_lock(&path).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut waited = false;
+    let err = zan_toolchain::install_until(&s.store, &client(), &target, &stop, &mut |event| {
+        if matches!(event, Event::Waiting { .. }) {
+            waited = true;
+            stop.store(true, Ordering::Release);
+        }
+    })
+    .unwrap_err();
+    assert!(waited);
+    assert!(matches!(err, Error::Stopped(_)), "{err:?}");
+    assert_eq!(server.requests().len(), 0);
+    assert!(!lock_is_free(&s, &target.dir_name()));
+    assert!(!s.dirs.toolchains().join(target.dir_name()).exists());
+}
+
+// A process that waits for the lock is not broken by a stop of the
+// install that holds the lock: it gets the lock and installs the
+// toolchain itself.
+#[test]
+fn after_a_stop_the_waiting_install_installs() {
+    let archive = large_archive();
+    let (server, catalogue) = large_target(&archive);
+    let s = setup();
+    let client = client();
+    let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let (downloads, downloading) = mpsc::channel::<()>();
+    let (waits, waiting) = mpsc::channel::<()>();
+    let stop = AtomicBool::new(false);
+    let (store, client, target, stop) = (&s.store, &client, &target, &stop);
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            zan_toolchain::install_until(store, client, target, stop, &mut |event| {
+                if matches!(event, Event::Progress(_)) && !stop.load(Ordering::Acquire) {
+                    downloads.send(()).unwrap();
+                    waiting.recv().unwrap();
+                    stop.store(true, Ordering::Release);
+                }
+            })
+        });
+        downloading.recv().unwrap();
+        let second = scope.spawn(move || {
+            zan_toolchain::install(store, client, target, &mut |event| {
+                if matches!(event, Event::Waiting { .. }) {
+                    waits.send(()).unwrap();
+                }
+            })
+        });
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert!(matches!(first, Err(Error::Stopped(_))), "{first:?}");
+    let Ok(Outcome::Installed(done)) = second else {
+        panic!("{second:?}");
+    };
+    assert!(done.path.join("bin/lean").is_file());
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(entries(s.store.tmp()), Vec::<String>::new());
+    assert!(lock_is_free(&s, &target.dir_name()));
 }

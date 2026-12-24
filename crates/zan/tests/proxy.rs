@@ -2127,6 +2127,10 @@ enum Answer {
     /// Send the body for the first `n` requests, and `404 Not Found` for
     /// the rest.
     First(usize),
+    /// Send `403 Forbidden` after 1 second.
+    Forbidden,
+    /// Send the headers, then one byte each 50 ms for 2 minutes.
+    Trickle,
 }
 
 /// A small HTTP server on this computer.
@@ -2187,6 +2191,23 @@ impl Server {
                             let _ = stream.write_all(
                                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                             );
+                        }
+                        Answer::Forbidden => {
+                            std::thread::sleep(Duration::from_secs(1));
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                        Answer::Trickle => {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2400\r\nConnection: close\r\n\r\n",
+                            );
+                            for _ in 0..2400 {
+                                if stream.write_all(b"\0").is_err() {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
                         }
                     }
                 });
@@ -2520,6 +2541,83 @@ fn a_get_of_no_file_is_an_error() {
     );
     assert!(!stderr.contains("Got the Mathlib cache"), "{stderr}");
     assert_eq!(server.requests(), 1, "{stderr}");
+}
+
+/// The directory of v4.36.0 in the store of `home`, and its lock file.
+fn v4_36_dirs(home: &Home) -> (PathBuf, PathBuf) {
+    let toolchains = home.root.join("cache/toolchains-v1");
+    let name = "leanprover--lean4---v4.36.0";
+    (
+        toolchains.join(name),
+        toolchains.join(format!("{name}.lock")),
+    )
+}
+
+/// Run `zan cache get` in a Mathlib project with v4.36.0, which is not
+/// installed. Each cache file gives `403 Forbidden` after 1 second, and
+/// the archive of the toolchain comes from `toolchains`. The get must
+/// fail at once, with its own error, and not wait for the install.
+fn a_failed_get(home: &Home, toolchains: &Server) -> String {
+    home.file("p/lean-toolchain", "v4.36.0\n");
+    home.file("p/lakefile.lean", "-- p\n");
+    home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    mathlib_on_disk(home, "v4.36.0");
+    let cache = Server::start(&ltar_body(), Answer::Forbidden);
+    let start = std::time::Instant::now();
+    let out = output_within(
+        get_from(home, &cache, "http://127.0.0.1:9")
+            .env("ZAN_MIRROR", format!("toolchains={}", toolchains.url())),
+    );
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(cache.requests() > 0, "{stderr}");
+    assert!(stderr.contains("403"), "{stderr}");
+    assert!(!stderr.contains("waiting for the install"), "{stderr}");
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}: {stderr}",
+        start.elapsed()
+    );
+    let (dir, _) = v4_36_dirs(home);
+    assert!(!dir.exists(), "{stderr}");
+    stderr
+}
+
+// zan installs the toolchain in the same process. A failed get stops the
+// download: no toolchain and no staging directory stay, and the lock is
+// free. The slow download alone would take 2 minutes.
+#[test]
+fn a_failed_get_stops_the_install_of_the_toolchain() {
+    let home = Home::new();
+    let toolchains = Server::start(b"", Answer::Trickle);
+    let stderr = a_failed_get(&home, &toolchains);
+    assert_eq!(toolchains.requests(), 1, "{stderr}");
+    let (_, lock) = v4_36_dirs(&home);
+    let lock = fs::File::open(lock).unwrap();
+    assert!(lock.try_lock().is_ok(), "{stderr}");
+    let tmp = home.root.join("cache/tmp");
+    let left: Vec<_> = fs::read_dir(&tmp).map_or_else(
+        |_| Vec::new(),
+        |entries| entries.map(|e| e.unwrap().file_name()).collect(),
+    );
+    assert!(left.is_empty(), "{left:?}: {stderr}");
+}
+
+// Another process installs the toolchain and holds its lock. A failed get
+// stops its wait for the lock, and the other process keeps it.
+#[test]
+fn a_failed_get_stops_its_wait_for_another_install() {
+    let home = Home::new();
+    let toolchains = Server::start(b"", Answer::Trickle);
+    let (_, lock) = v4_36_dirs(&home);
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let other = fs::File::create(&lock).unwrap();
+    other.lock().unwrap();
+    let stderr = a_failed_get(&home, &toolchains);
+    assert_eq!(toolchains.requests(), 0, "{stderr}");
+    let again = fs::File::open(&lock).unwrap();
+    assert!(again.try_lock().is_err(), "{stderr}");
+    drop(other);
 }
 
 // The server has 1 of the 3 files. The summary gives the true numbers.
