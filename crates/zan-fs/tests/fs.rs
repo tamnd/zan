@@ -2,7 +2,8 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use zan_fs::{
     AtomicFile, AtomicOptions, LinkMode, Linker, LockError, LockKind, LockOptions,
@@ -219,6 +220,37 @@ fn lock_waits_for_the_holder() {
     drop(lock);
 }
 
+// The wait ends soon after the flag is set, with no timeout, and the
+// holder keeps its lock.
+#[test]
+fn lock_until_stops_the_wait_when_the_flag_is_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("u.lock");
+    let held = LockOptions::exclusive().try_lock(&path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        flag.store(true, Ordering::Release);
+    });
+    let start = Instant::now();
+    let mut calls = 0;
+    let err = LockOptions::exclusive()
+        .timeout(None)
+        .lock_until(&path, &stop, |_| calls += 1)
+        .unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(calls, 1);
+    assert!(matches!(err, LockError::WouldBlock { .. }), "{err:?}");
+    t.join().unwrap();
+    assert!(LockOptions::exclusive().try_lock(&path).is_err());
+    drop(held);
+    // A free lock does not look at the flag.
+    LockOptions::exclusive()
+        .lock_until(&path, &stop, |_| panic!("the lock is free"))
+        .unwrap();
+}
+
 #[test]
 fn link_mode_names() {
     for mode in LinkMode::ALL {
@@ -295,8 +327,6 @@ fn hardlink_shares_the_inode_and_copy_does_not() {
 #[cfg(unix)]
 #[test]
 fn hard_link_works_while_the_source_is_replaced() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("object");
     fs::write(&src, "x").unwrap();

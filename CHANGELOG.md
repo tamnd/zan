@@ -27,6 +27,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - A `lakefile.lean` can replace one of the facets of Lake, for example `module.olean`, for all packages of a project. zan did not see this, and could say that a module was up to date when Lake would build it. Now the plan says "unknown" and names the package and the facet.
 - zan now reads the Lean commit of toolchains before v4.14.0-rc1, whose `.olean` files have an older header. Before, `zan plan` and other commands that read the lakefile stopped with Z0901 "has no Lean commit in its header", and `zan build` did not check the build.
 - On Windows, and when zan cannot run the probe, the build gate can now check the modules of Mathlib and of most other packages. Before, each library was "unknown" when Lake's `translate-config` read its lakefile. Now a library is "unknown" only if its `lakefile.lean` can declare facets that zan cannot see, or it needs a target that the output of Lake does not show.
+- When `zan cache get` for Mathlib failed, zan waited for the install of the toolchain before it exited. Now it stops the install and exits at once with its error. `zan new` does the same when a step fails.
 
 ## 0.0.11 - 2026-12-24
 

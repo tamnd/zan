@@ -65,7 +65,7 @@ pub use gc::{
     Candidate, Decision, GcRequest, KEEP_DAYS, KnownProject, Plan, Root, RootKind, USED,
     known_projects, last_used, mark_used, plan, project_users, remove, remove_stale_stamps, roots,
 };
-pub use install::{Event, Installed, Outcome, install};
+pub use install::{Event, Installed, Outcome, install, install_until};
 pub use link::{ElanLink, elan_links, links_to, not_found};
 pub use list::{InstalledToolchain, Source, installed};
 pub use pin::{Pinned, check_pin, pin, project_root};

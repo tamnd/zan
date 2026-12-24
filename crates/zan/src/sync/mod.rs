@@ -34,6 +34,7 @@ mod hashes;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use zan_cli::args::{CacheGetArgs, GlobalArgs, SyncArgs};
 use zan_errors::{Code, Diagnostic};
@@ -183,7 +184,7 @@ fn toolchain(
     if args.no_toolchain {
         return Ok(None);
     }
-    crate::proxy::install(cx, global, &found).map(Some)
+    crate::proxy::install(cx, global, &found, &AtomicBool::new(false)).map(Some)
 }
 
 /// The packages directory of a manifest, normalized.

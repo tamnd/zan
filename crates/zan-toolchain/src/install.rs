@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zan_fetch::{Expected, ExtractOptions, Limits, Sha256};
@@ -87,19 +88,48 @@ pub fn install(
     target: &Target<'_>,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Outcome, Error> {
+    install_until(store, client, target, &AtomicBool::new(false), on_event)
+}
+
+/// The same as [`install`], but the install stops when `stop` becomes
+/// true. Then the result is [`Error::Stopped`].
+///
+/// zan looks at `stop` while it waits for the lock, before each read of
+/// the download, before it adds the files to the store, and before the
+/// rename. The staging directory is deleted, and the lock is free when
+/// this returns, so a process that waits for the lock installs the
+/// toolchain itself.
+pub fn install_until(
+    store: &Store,
+    client: &zan_http::Client,
+    target: &Target<'_>,
+    stop: &AtomicBool,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Outcome, Error> {
+    let stopped = |e: Error| {
+        if stop.load(Ordering::Acquire) {
+            Error::Stopped(target.name.to_string())
+        } else {
+            e
+        }
+    };
     let toolchains = store.root().join(TOOLCHAINS);
     fs::create_dir_all(&toolchains).map_err(Error::io("create directory", &toolchains))?;
     let dir = target.dir_name();
     let dest = toolchains.join(&dir);
-    let _lock = LockOptions::exclusive().lock(&toolchains.join(format!("{dir}.lock")), |pid| {
-        on_event(Event::Waiting { pid });
-    })?;
+    let lock = toolchains.join(format!("{dir}.lock"));
+    let _lock = LockOptions::exclusive()
+        .lock_until(&lock, stop, |pid| on_event(Event::Waiting { pid }))
+        .map_err(|e| stopped(e.into()))?;
     if fs::symlink_metadata(&dest).is_ok() {
-        return repair(store, client, target, dest, on_event);
+        return repair(store, client, target, dest, stop, on_event).map_err(stopped);
     }
 
     let start = Instant::now();
-    let (staging, adopted) = fetch(store, client, target, on_event)?;
+    let (staging, adopted) = fetch(store, client, target, stop, on_event).map_err(stopped)?;
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Stopped(target.name.to_string()));
+    }
     let receipt = Receipt {
         name: target.name.to_string(),
         tree: adopted.tree.id(),
@@ -130,6 +160,7 @@ fn repair(
     client: &zan_http::Client,
     target: &Target<'_>,
     dest: PathBuf,
+    stop: &AtomicBool,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Outcome, Error> {
     let (tree, changed) = changed_in(store, &dest);
@@ -140,7 +171,7 @@ fn repair(
     let left = restore(store, changed)?;
     if !left.is_empty() {
         // The download replaces the damaged objects.
-        let (_staging, adopted) = fetch(store, client, target, on_event)?;
+        let (_staging, adopted) = fetch(store, client, target, stop, on_event)?;
         if store.syncs() {
             store.flush()?;
         }
@@ -168,11 +199,12 @@ fn changed_in(store: &Store, dir: &Path) -> (String, Vec<ChangedSource>) {
 }
 
 /// Download the archive into a staging directory, and make its files store
-/// objects.
+/// objects. When `stop` becomes true, the result is an error.
 fn fetch(
     store: &Store,
     client: &zan_http::Client,
     target: &Target<'_>,
+    stop: &AtomicBool,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<(Staging, Adopted), Error> {
     let staging = store.staging(&format!("install-{}", target.dir_name()))?;
@@ -193,14 +225,18 @@ fn fetch(
         options.limits = Limits::for_archive(target.asset.size);
     }
     on_event(Event::Downloading);
-    let unpacked = zan_fetch::download_with_progress(
+    let unpacked = zan_fetch::download_until(
         client,
         &target.url,
         staging.path(),
         &expected,
         &options,
+        stop,
         &mut |progress| on_event(Event::Progress(progress)),
     )?;
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Stopped(target.name.to_string()));
+    }
 
     on_event(Event::Storing);
     let known: HashMap<String, ObjectId> = unpacked

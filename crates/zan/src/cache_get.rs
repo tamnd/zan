@@ -217,18 +217,7 @@ fn get_with(
                     global,
                     out,
                 );
-                // The install goes on after an early error, or when nothing
-                // was to unpack. zan cannot stop it in the middle, so it
-                // says why it does not exit yet.
-                if install.poll().is_none() {
-                    out.note(&format!("waiting for the install of {name} to finish"));
-                }
-                if result.is_ok()
-                    && let Err(e) = install.wait()
-                {
-                    out.warn_diagnostic(e);
-                }
-                result
+                install.end(&name, result, out)
             })
         }
         Backend::Lake => crate::cache::get(args, global, out).map(|()| Got::Done),
@@ -323,6 +312,8 @@ pub(crate) struct Install<'s> {
     result: OnceLock<Result<PathBuf, Diagnostic>>,
     /// The thread of the install has ended, so a join does not wait.
     finished: Arc<AtomicBool>,
+    /// The install stops when this becomes true.
+    stop: Arc<AtomicBool>,
 }
 
 /// Sets the flag when it drops, also when the install panics.
@@ -349,25 +340,64 @@ impl<'s> Install<'s> {
         if !quiet.json {
             quiet.quiet = quiet.quiet.max(1);
         }
-        Install::spawn(scope, move || crate::proxy::install(cx, &quiet, found))
+        Install::spawn(scope, move |stop| {
+            crate::proxy::install(cx, &quiet, found, stop)
+        })
     }
 
-    /// Run `install` on another thread.
+    /// Run `install` on another thread. The install must stop soon when
+    /// its flag becomes true.
     pub(crate) fn spawn<'e>(
         scope: &'s thread::Scope<'s, 'e>,
-        install: impl FnOnce() -> Result<PathBuf, Diagnostic> + Send + 's,
+        install: impl FnOnce(&AtomicBool) -> Result<PathBuf, Diagnostic> + Send + 's,
     ) -> Self {
         let finished = Arc::new(AtomicBool::new(false));
         let flag = SetOnDrop(Arc::clone(&finished));
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&stop);
         let handle = scope.spawn(move || {
             let _flag = flag;
-            install()
+            install(&asked)
         });
         Install {
             handle: Mutex::new(Some(handle)),
             result: OnceLock::new(),
             finished,
+            stop,
         }
+    }
+
+    /// Ask the install to stop. It deletes its files and frees its lock,
+    /// or it stops its wait for the lock of another process.
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    /// Finish the work that ran next to the install of `name`, with its
+    /// `result`. After a failure, zan stops the install, so that it exits
+    /// at once with the error. Else zan waits for the install, and says
+    /// why it does not exit yet. A failed install is a warning then.
+    pub(crate) fn end<T>(
+        &self,
+        name: &str,
+        result: Result<T, Diagnostic>,
+        out: &Output,
+    ) -> Result<T, Diagnostic> {
+        if result.is_err() {
+            self.stop();
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return result;
+        }
+        if self.poll().is_none() {
+            out.note(&format!("waiting for the install of {name} to finish"));
+        }
+        if result.is_ok()
+            && let Err(e) = self.wait()
+        {
+            out.warn_diagnostic(e);
+        }
+        result
     }
 
     /// The result, if the install is over. This does not wait.
@@ -1603,7 +1633,7 @@ mod tests {
     #[test]
     fn a_failed_install_gives_its_error_and_no_leantar() {
         thread::scope(|scope| {
-            let install = Install::spawn(scope, || {
+            let install = Install::spawn(scope, |_| {
                 Err(Diagnostic::new(Code::RequestFailed, "the download failed"))
             });
             let toolchain = Toolchain::Installing(&install);
@@ -1624,13 +1654,34 @@ mod tests {
         });
     }
 
+    // A failed get does not wait for the end of the install. It asks the
+    // install to stop, and gives its own error.
+    #[test]
+    fn a_failed_get_stops_the_install() {
+        let out = Output::new(&GlobalArgs::default());
+        let start = Instant::now();
+        thread::scope(|scope| {
+            let install = Install::spawn(scope, |stop| {
+                while !stop.load(Ordering::Acquire) {
+                    assert!(start.elapsed() < Duration::from_secs(60), "no stop");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(Diagnostic::new(Code::Internal, "the install stopped"))
+            });
+            let failed = Err::<(), _>(Diagnostic::new(Code::AuthRequired, "403 Forbidden"));
+            let error = install.end("v4.37.1", failed, &out).unwrap_err();
+            assert_eq!(error.code(), Code::AuthRequired);
+        });
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
     #[test]
     fn the_unpack_waits_for_the_install_once() {
         let runs = AtomicUsize::new(0);
         let counter = &runs;
         let (go, wait) = mpsc::channel::<()>();
         thread::scope(|scope| {
-            let install = Install::spawn(scope, move || {
+            let install = Install::spawn(scope, move |_| {
                 counter.fetch_add(1, Ordering::SeqCst);
                 wait.recv().unwrap();
                 Ok(PathBuf::from("/tc"))

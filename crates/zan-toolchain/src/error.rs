@@ -141,6 +141,10 @@ pub enum Error {
     },
     /// `<origin>:lean-toolchain` names no toolchain.
     ChannelFile(ChannelFileError),
+    /// The caller asked [`install_until`](crate::install_until) to stop,
+    /// and the install stopped before the end. Nothing new is in the
+    /// store. The caller asked for it, so it does not show this error.
+    Stopped(String),
     /// A lock was not free.
     Lock(zan_fs::LockError),
     /// The download or the extraction failed.
@@ -167,7 +171,7 @@ impl Error {
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self {
-            Error::NoHome(_) => Code::Internal,
+            Error::NoHome(_) | Error::Stopped(_) => Code::Internal,
             Error::Io { source, .. } => Code::of_io(source),
             Error::Name(_)
             | Error::NotRelease(_)
@@ -385,6 +389,7 @@ impl fmt::Display for Error {
             Error::NoProgram { name, program, .. } => {
                 write!(f, "`{name}` has no program `{program}`")
             }
+            Error::Stopped(name) => write!(f, "zan stopped the install of `{name}`"),
             Error::Lock(e) => e.fmt(f),
             Error::ChannelFile(e) => e.fmt(f),
             Error::Fetch(e) => e.fmt(f),
