@@ -4,6 +4,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.11 - 2026-12-24
+
 ### Added
 
 - `zan build [TARGET]...` plans the build, checks it, then runs `lake build` and exits with the exit code of Lake. If the plan says that Lake compiles a module of a dependency that should come from the Mathlib cache, zan stops with Z0201 before Lake starts. The error names the first input that differs, and the root cause last: the toolchain, build files that `zan cache get` did not get, or files that the cache server does not have. A module that only may build, that zan does not know, or a plan that zan cannot make gives a warning, and Lake runs. `--keep-going`, `--fail-fast` and `--timings` are not available yet.
