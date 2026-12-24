@@ -17,6 +17,13 @@ name: Replay
 # and the second toolchain of multi is v4.38.0-rc2, so that each tag of
 # `zan_trace::setup::CHECKED_TAGS` from v4.37.0 is compared with Lake. For
 # v4.35.0 and v4.36.0, start a run with the `lean` and `batteries` inputs.
+#
+# A sweep corpus, such as sweep-mathlib, is a project at a fixed commit for
+# each Lean release (see .github/scripts/replay-project.sh), and its shards
+# run `zan-dev replay-setup-file --sweep`: rounds of few requests over many
+# files, with bounded edits followed by builds and unbounded edits followed
+# by `--no-build` requests. For these shards REQUESTS is the number of
+# rounds, and edit-every and EDIT_DURING do not apply.
 
 on:
   schedule:
@@ -32,7 +39,7 @@ on:
         required: false
         default: ""
       shards:
-        description: "The shards, separated by spaces: CORPUS:SEED:REQUESTS or CORPUS:SEED:REQUESTS:EDIT_DURING. CORPUS is mathlib, batteries or multi. EDIT_DURING N edits a source while the proxy runs Lake, in about one request of N."
+        description: "The shards, separated by spaces: CORPUS:SEED:REQUESTS or CORPUS:SEED:REQUESTS:EDIT_DURING. CORPUS is mathlib, batteries, multi or sweep-NAME, where NAME is mathlib, batteries, aesop, proofwidgets, auto, physlib, noperthedron, docgen or analysis; for a sweep corpus REQUESTS is the number of rounds. EDIT_DURING N edits a source while the proxy runs Lake, in about one request of N."
         required: true
         default: "multi:1:300"
       edit-every:
@@ -59,6 +66,10 @@ on:
         description: "About one request in this many waits until 2.1 s have passed since the last write to the project, so that the native path can compare its answer. 0 for none."
         required: false
         default: "0"
+      bound:
+        description: "For a sweep corpus: at most this many modules import the module of a bounded edit."
+        required: false
+        default: "50"
 
 permissions:
   contents: read
@@ -81,6 +92,7 @@ env:
   SECOND: ${{ github.event_name == 'schedule' && 'v4.38.0-rc2' || inputs.second }}
   NATIVE: ${{ github.event_name == 'schedule' && 'check' || inputs.native }}
   SETTLE: ${{ github.event_name == 'schedule' && '2' || inputs.settle }}
+  BOUND: ${{ github.event_name == 'schedule' && '50' || inputs.bound }}
 
 jobs:
   plan:
@@ -94,6 +106,7 @@ jobs:
         run: |
           [[ "$NATIVE" =~ ^(|off|check|on)$ ]] || { echo "bad native"; exit 1; }
           [[ "$SETTLE" =~ ^[0-9]{1,3}$ ]] || { echo "bad settle"; exit 1; }
+          [[ "$BOUND" =~ ^[0-9]{1,5}$ ]] || { echo "bad bound"; exit 1; }
           if [ -n "$ZAN_REF" ]; then
             [ -z "$ZAN_VERSION" ] || { echo "give zan-version or zan-ref, not both"; exit 1; }
             [[ "$ZAN_REF" =~ ^[0-9A-Za-z._/-]{1,100}$ ]] || { echo "bad zan-ref"; exit 1; }
@@ -109,7 +122,7 @@ jobs:
           shards = []
           seen = set()
           for text in os.environ["SHARDS"].split():
-              m = re.fullmatch(r"(mathlib|batteries|multi):([0-9]{1,19}):([1-9][0-9]{0,5})(?::([0-9]{1,4}))?", text)
+              m = re.fullmatch(r"(mathlib|batteries|multi|sweep-(?:mathlib|batteries|aesop|proofwidgets|auto|physlib|noperthedron|docgen|analysis)):([0-9]{1,19}):([1-9][0-9]{0,5})(?::([0-9]{1,4}))?", text)
               if not m:
                   sys.exit(f"bad shard {text}")
               corpus, seed, requests, during = m.groups()
@@ -220,13 +233,17 @@ jobs:
           mapfile -t options < "$RUNNER_TEMP/bench.options"
           if [ -n "$NATIVE" ]; then options+=(--native "$NATIVE"); fi
           if [ "$SETTLE" != 0 ]; then options+=(--settle "$SETTLE"); fi
+          if [[ "$CORPUS" == sweep-* ]]; then
+            options+=(--sweep "$REQUESTS" --bound "$BOUND")
+          else
+            options+=(--requests "$REQUESTS" --edit-every "$EDIT_EVERY" --edit-during "$DURING" --check-changes)
+          fi
           name="$CORPUS-$SEED-during$DURING"
           echo "NAME=$name" >> "$GITHUB_ENV"
           # Lake reads LEAN as the path of `lean`, so the tag in it must not
           # reach Lake.
           env -u LEAN "$RUNNER_TEMP/zan-dev-bin/zan-dev" replay-setup-file --project "$RUNNER_TEMP/bench" \
-            --lake "$RUNNER_TEMP/zan-bin/lake" --requests "$REQUESTS" --seed "$SEED" \
-            --edit-every "$EDIT_EVERY" --edit-during "$DURING" --check-changes "${options[@]}" \
+            --lake "$RUNNER_TEMP/zan-bin/lake" --seed "$SEED" "${options[@]}" \
             --out "$RUNNER_TEMP/replay-$name.json" 2>&1 | tee "$RUNNER_TEMP/replay-$name.log"
 
       - name: Write the job summary
@@ -242,7 +259,10 @@ jobs:
           print(f"## {d['project']}, seed {d['seed']}")
           print()
           print(f"- zan: {d['zan']}")
-          print(f"- requests: {d['requests']}, a change every {d['edit_every']} on average, edits during the run: {len(d.get('edits_during_run', []))} of {d.get('during_tries', 0)} tries")
+          if d.get("sweep"):
+              print(f"- sweep: {d['sweep']} rounds, at most {d['bound']} modules that import the module of a bounded edit")
+          else:
+              print(f"- requests: {d['requests']}, a change every {d['edit_every']} on average, edits during the run: {len(d.get('edits_during_run', []))} of {d.get('during_tries', 0)} tries")
           print(f"- from the record: {hits}; the proxy ran Lake: {misses}; Lake for the reference answers: {lake}")
           print(f"- the proxy says: {d.get('outcomes', {})}")
           if d.get("native"):
@@ -286,18 +306,27 @@ jobs:
           # the shards of a corpus can be put together. The state also
           # counts touches and rebuilds, the content does not: an edited
           # pair has a content other than the start content, and counts one
-          # time for each content.
+          # time for each content. A sweep corpus has a second table, by
+          # kind of edit: clean, bounded or unbounded.
           import collections, glob, json, os, sys
           rows = collections.defaultdict(collections.Counter)
           files = collections.defaultdict(set)
           pairs = collections.defaultdict(set)
           contents = collections.defaultdict(set)
           edited = collections.defaultdict(set)
+          kinds = collections.defaultdict(collections.Counter)
+          kind_files = collections.defaultdict(set)
+          kind_edited = collections.defaultdict(set)
           differences = 0
+          # The project of a corpus, where two corpora are one project. The
+          # mathlib corpus is a project that requires Mathlib, and
+          # sweep-mathlib is Mathlib itself.
+          project_of = {"sweep-batteries": "batteries"}
           shards = sorted(glob.glob(os.path.join(sys.argv[1], "*", "replay-*.json")))
           for path in shards:
               d = json.load(open(path))
-              corpus = os.path.basename(path).split("-")[1]
+              # replay-CORPUS-SEED-duringN.json, and CORPUS can have a "-".
+              corpus = "-".join(os.path.basename(path).split("-")[1:-2])
               differences += len(d["differences"])
               rec = d.get("records")
               if not rec:
@@ -306,10 +335,17 @@ jobs:
                   r = dict(zip(rec["columns"], row))
                   file, tag = rec["files"][r["file"]], rec["tags"][r["tag"]].split(":")[-1]
                   outcome = r["outcome"]
+                  if corpus.startswith("sweep-"):
+                      key = (corpus, tag, r["edit"])
+                      kinds[key][outcome] += 1
+                      if outcome == "same":
+                          kind_files[key].add(file)
+                          if r["content"] != rec["start_content"]:
+                              kind_edited[key].add((r["content"], file))
                   for key in [(corpus, tag), ("all", tag)]:
                       rows[key][outcome] += 1
                       if outcome == "same":
-                          files[key].add((corpus, file))
+                          files[key].add((project_of.get(corpus, corpus), file))
                           pairs[key].add((corpus, r["state"], file))
                           contents[key].add((corpus, r["content"], file))
                           if r["content"] != rec["start_content"]:
@@ -325,4 +361,15 @@ jobs:
               declined = sum(n for k, n in c.items() if k.startswith("declined"))
               total = sum(c.values())
               print(f"| {key[0]} | {key[1]} | {total} | {c['same']} | {declined} ({100 * declined / max(total, 1):.0f}%) | {c['differs']} | {len({p for p, _ in files[key]})} | {len(files[key])} | {len(pairs[key])} | {len(edited[key])} | {len(pairs[key]) - len(contents[key])} |")
+          if kinds:
+              print()
+              print("### Sweep corpora by kind of edit")
+              print()
+              print("| corpus | tag | edit | requests | same | declined | differs | files | edited pairs |")
+              print("|---|---|---|---|---|---|---|---|---|")
+              for key in sorted(kinds):
+                  c = kinds[key]
+                  declined = sum(n for k, n in c.items() if k.startswith("declined"))
+                  total = sum(c.values())
+                  print(f"| {key[0]} | {key[1]} | {key[2]} | {total} | {c['same']} | {declined} ({100 * declined / max(total, 1):.0f}%) | {c['differs']} | {len(kind_files[key])} | {len(kind_edited[key])} |")
           EOF

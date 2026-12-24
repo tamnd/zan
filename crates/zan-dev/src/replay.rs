@@ -60,6 +60,9 @@
 //! An edited pair is a distinct (content, file) pair with a content other
 //! than the first one, so a touch or a rebuild does not make one.
 //!
+//! With `--sweep ROUNDS`, the command does not make random changes, but
+//! rounds of few requests over many files (see [`sweep`]).
+//!
 //! The command writes to the files of the project and puts them back at the
 //! end. Run it on a copy of the project.
 
@@ -75,6 +78,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::measure::{self, Run, Samples};
+
+mod sweep;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -139,7 +144,7 @@ const LEAN_OPTIONS: [&str; 3] = [
     "synthInstance.maxHeartbeats = 40000",
 ];
 
-const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--check-changes] [--toolchain NAME] [--native off|check|on] [--settle N] [--file FILE]... [--out FILE]";
+const USAGE: &str = "usage: zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--check-changes] [--toolchain NAME] [--native off|check|on] [--settle N] [--sweep ROUNDS] [--bound N] [--file FILE]... [--out FILE]";
 
 /// The comment that a lakefile edit with no change of the options adds.
 const LAKEFILE_COMMENT_TOML: &str = "\n# zan-dev replay-setup-file: lakefile edit\n";
@@ -155,6 +160,9 @@ const SETTLE: Duration = Duration::from_millis(2100);
 /// The line of [`DEBUG`] in `check` mode when the native answer is the
 /// answer of Lake, after [`NATIVE_LINE`].
 const NATIVE_SAME: &str = "same";
+
+/// The kind of edit in a record of the random changes.
+const REPLAY: &str = "replay";
 
 #[derive(Debug)]
 struct Options {
@@ -174,6 +182,11 @@ struct Options {
     /// About one request in this many waits until [`SETTLE`] has passed
     /// since the last write to the project. 0 for none.
     settle: usize,
+    /// The rounds of [`sweep`], or 0 for the random changes.
+    sweep: usize,
+    /// The most modules that may import the file of an edit that is
+    /// followed by requests that build.
+    bound: usize,
     files: Vec<PathBuf>,
     out: Option<PathBuf>,
 }
@@ -194,6 +207,8 @@ fn parse_options(args: &[String]) -> Result<Options> {
         toolchain: None,
         native: None,
         settle: 0,
+        sweep: 0,
+        bound: sweep::BOUND,
         files: Vec::new(),
         out: None,
     };
@@ -209,6 +224,8 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--edit-during" => options.edit_during = value()?.parse()?,
             "--check-changes" => options.check_changes = true,
             "--settle" => options.settle = value()?.parse()?,
+            "--sweep" => options.sweep = value()?.parse()?,
+            "--bound" => options.bound = value()?.parse()?,
             "--toolchain" => options.toolchain = Some(value()?.clone()),
             "--native" => {
                 let mode = value()?;
@@ -1200,6 +1217,9 @@ struct Record {
     state: u64,
     /// [`Project::content`] before the request.
     content: u64,
+    /// [`REPLAY`] for the random changes, or the kind of the edit of the
+    /// round of [`sweep`].
+    edit: &'static str,
     /// The native result ([`native_lines`]), `-` with none, or `during` for
     /// a request with an edit while the proxy ran.
     outcome: String,
@@ -1355,6 +1375,7 @@ impl Tally {
             change: at.change,
             state: at.state,
             content: at.content,
+            edit: at.edit,
             outcome,
         });
     }
@@ -1440,12 +1461,13 @@ impl Tally {
                 format!("{:016x}", r.content),
                 r.outcome,
                 u8::from(r.request.no_build),
+                r.edit,
             ]));
         }
         json!({
             "start": format!("{:016x}", self.start),
             "start_content": format!("{:016x}", self.start_content),
-            "columns": ["step", "file", "tag", "change", "state", "content", "outcome", "no_build"],
+            "columns": ["step", "file", "tag", "change", "state", "content", "outcome", "no_build", "edit"],
             "files": files,
             "tags": tags,
             "rows": rows,
@@ -1501,13 +1523,15 @@ impl Tally {
 }
 
 /// Where the project is at a request: its Lean tag, the count of changes
-/// before it, its state and its content.
+/// before it, its state and its content, and the kind of the edit before
+/// it.
 #[derive(Debug, Clone, Copy)]
 struct At<'a> {
     tag: &'a str,
     change: usize,
     state: u64,
     content: u64,
+    edit: &'static str,
 }
 
 /// The index of a request in `requests`, at random. With the other
@@ -1606,16 +1630,28 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         "seed {} (run again with --seed {})",
         options.seed, options.seed
     );
-    println!(
-        "{}: {} files, {} requests, a change every {} requests on average, load {}",
-        options.project.display(),
-        project.sources.len(),
-        options.requests,
-        options.edit_every,
-        measure::load_text(load_before),
-    );
+    if options.sweep == 0 {
+        println!(
+            "{}: {} files, {} requests, a change every {} requests on average, load {}",
+            options.project.display(),
+            project.sources.len(),
+            options.requests,
+            options.edit_every,
+            measure::load_text(load_before),
+        );
+    } else {
+        println!(
+            "{}: load {}",
+            options.project.display(),
+            measure::load_text(load_before),
+        );
+    }
     let mut rng = Rng(options.seed);
-    let tally = replay(&options, &mut project, &requests, &mut runner, &mut rng)?;
+    let tally = if options.sweep > 0 {
+        sweep::sweep(&options, &mut project, &mut runner, &mut rng)?
+    } else {
+        replay(&options, &mut project, &requests, &mut runner, &mut rng)?
+    };
     drop(project);
     let load_after = measure::load();
     let report = report(&options, &tally, &runner, load_before, load_after);
@@ -1638,7 +1674,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         )
         .into());
     }
-    if options.check_changes {
+    if options.check_changes && options.sweep == 0 {
         check_changes(&tally.events, options.requests)?;
     }
     Ok(())
@@ -1713,6 +1749,7 @@ fn replay(
             change: epoch,
             state: key.2,
             content: project.content(),
+            edit: REPLAY,
         };
         if let Entry::Vacant(entry) = answers.entry(key) {
             let (answer, run) = runner.lake(request, &header)?;
@@ -1949,6 +1986,8 @@ fn report(
         "native_declines": tally.declines,
         "native_split_ms": tally.split.to_json(),
         "settle": options.settle,
+        "sweep": options.sweep,
+        "bound": options.bound,
         "native_settled": tally.settled,
         "native_unsettled": tally.unsettled,
         "native_same_by_tag": tally.same_by_tag,
@@ -2207,6 +2246,7 @@ mod tests {
             change,
             state,
             content,
+            edit: REPLAY,
         };
         // A.lean in the first state two times, after a touch, after an
         // edit, and after the edit and a touch.
@@ -2246,7 +2286,8 @@ mod tests {
                 "0000000000000003",
                 "0000000000000014",
                 "same",
-                0
+                0,
+                "replay"
             ])
         );
         assert_eq!(json["rows"][5][6], "declined: trace");
@@ -2304,7 +2345,7 @@ mod tests {
 
     /// A project with `lakefile.toml` and the sources `A` and `B`, which
     /// imports `A`.
-    fn small_project() -> (tempfile::TempDir, PathBuf) {
+    pub(super) fn small_project() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         fs::write(root.join("lakefile.toml"), "name = \"p\"\n").unwrap();
