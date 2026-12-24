@@ -2848,6 +2848,64 @@ fi
 printf '{"schema":"zan-probe/1","probe":{"epoch":EPOCH,"lean_githash":"GITHASH","platform":"test"},"package":{"name":"p"},"requires":[],"lean_libs":[],"lean_exes":[],"input_files":[],"input_dirs":[],"custom_targets":[],"facets":[],"scripts":[],"cache_services":[],"post_update_hooks":0,"default_targets":[],"inputs":{"lakefile":"%s","imports":[],"options":{}},"lake_constants":{}}\n' "$file" > "$out"
 "#;
 
+/// The files of `lib/lean` in the toolchain `v4.38.0-rc2` that zan reads
+/// for the probe: an `Init.olean` with `githash`, and empty libraries.
+/// Gives the directory of the toolchain.
+fn libs_of_rc2(home: &Home, githash: &str) -> PathBuf {
+    let toolchain = home
+        .root
+        .join("cache/toolchains-v1/leanprover--lean4---v4.38.0-rc2");
+    let lib = toolchain.join("lib/lean");
+    fs::create_dir_all(&lib).unwrap();
+    let mut header = [0u8; 88];
+    header[..5].copy_from_slice(b"olean");
+    header[5] = 2;
+    header[7..17].copy_from_slice(b"4.38.0-rc2");
+    header[40..80].copy_from_slice(githash.as_bytes());
+    fs::write(lib.join("Init.olean"), header).unwrap();
+    fs::write(lib.join("Lake.olean"), b"").unwrap();
+    for name in ["Lake_shared", "Init_shared", "leanshared"] {
+        fs::write(lib.join(format!("lib{name}.so")), b"").unwrap();
+    }
+    toolchain
+}
+
+/// A built probe for `githash` that names the package as `--name` says.
+/// Gives the directory of all probes and the directory of this probe.
+fn named_probe(home: &Home, githash: &str) -> (PathBuf, PathBuf) {
+    let epoch = zan_probe::for_githash(githash).unwrap();
+    let probes = home.root.join("cache/tools-v1/probe");
+    let dir = probes.join(epoch.number.to_string()).join(githash);
+    let text_of_probe = FAKE_PROBE
+        .replace("GITHASH", githash)
+        .replace("EPOCH", &epoch.number.to_string())
+        .replace(
+            "    --file) file=$2 ;;\n",
+            "    --file) file=$2 ;;\n    --name) name=$2 ;;\n",
+        )
+        .replace("out=\"\" ws=.", "name=p out=\"\" ws=.")
+        .replace(
+            r#""package":{"name":"p"}"#,
+            r#""package":{"name":"'"$name"'"}"#,
+        );
+    assert!(text_of_probe.contains("--name) name=$2"), "{text_of_probe}");
+    assert!(text_of_probe.contains("\"$name\""), "{text_of_probe}");
+    home.program_file(
+        dir.join("zan-probe")
+            .strip_prefix(&home.root)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        &text_of_probe,
+    );
+    fs::write(
+        dir.join("source.b3"),
+        epoch.source_hash().to_hex().as_bytes(),
+    )
+    .unwrap();
+    (probes, dir)
+}
+
 // The gate of the proxy reads a `lakefile.lean` with no saved output with
 // the probe, but only if the probe is built: it does not compile it before
 // Lake. The probe saves its output, so the next `lake build` does not run
@@ -2868,21 +2926,7 @@ fn the_build_gate_runs_the_probe_only_when_it_is_built() {
         "lean",
         "echo run >> \"$(dirname \"$0\")/../lean-runs\"; exit 1\n",
     );
-    let toolchain = home
-        .root
-        .join("cache/toolchains-v1/leanprover--lean4---v4.38.0-rc2");
-    let lib = toolchain.join("lib/lean");
-    fs::create_dir_all(&lib).unwrap();
-    let mut header = [0u8; 88];
-    header[..5].copy_from_slice(b"olean");
-    header[5] = 2;
-    header[7..17].copy_from_slice(b"4.38.0-rc2");
-    header[40..80].copy_from_slice(GITHASH.as_bytes());
-    fs::write(lib.join("Init.olean"), header).unwrap();
-    fs::write(lib.join("Lake.olean"), b"").unwrap();
-    for name in ["Lake_shared", "Init_shared", "leanshared"] {
-        fs::write(lib.join(format!("lib{name}.so")), b"").unwrap();
-    }
+    let toolchain = libs_of_rc2(&home, GITHASH);
     let lake = home.proxy("bin", "lake");
     let bin = lake.parent().unwrap();
     let run = |verbose: bool| {
@@ -2956,6 +3000,103 @@ fn the_build_gate_runs_the_probe_only_when_it_is_built() {
     let stderr = run(true);
     assert!(stderr.starts_with(note), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+// The load of the gate after `lake build --no-build` does not compile the
+// probe either. A first build with a built probe saves the probe outputs
+// of the two `lakefile.toml`. Then the probe is not built, the clone of
+// mathlib is not at the commit of the manifest, and the record of `zan
+// cache get` makes the moved check unsure, so the gate lets Lake check out
+// the commit. That commit has a `lakefile.lean` with no saved output, so
+// zan cannot plan, and Lake runs the build with the warning.
+#[test]
+fn the_build_gate_does_not_compile_the_probe_after_lake_checks_out() {
+    const GITHASH: &str = "f0762daa887268d43a6198ba4c4eed7f8e3ad59b";
+    const REV: &str = "1111111111111111111111111111111111111111";
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lean-toolchain", "v4.38.0-rc2\n");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    // With no extension, Lake takes `lakefile.lean`, else `lakefile.toml`.
+    home.file(
+        "p/lake-manifest.json",
+        &MATHLIB_MANIFEST.replace("\"lakefile.lean\"", "\"lakefile\""),
+    );
+    let clone = project.join(".lake/packages/mathlib");
+    home.file(
+        "p/.lake/packages/mathlib/lakefile.toml",
+        "name = \"mathlib\"\n",
+    );
+    home.file("p/.lake/packages/mathlib/.git/HEAD", &format!("{REV}\n"));
+    // `lake build --no-build` checks out the commit of the manifest, which
+    // has a `lakefile.lean`.
+    home.program(
+        "v4.38.0-rc2",
+        "lake",
+        &format!(
+            r#"echo "$*" >> "$LAKE_LOG"
+if [ "$2" = --no-build ]; then
+  printf '%s\n' {REV} > .lake/packages/mathlib/.git/HEAD
+  printf 'import Lake\nopen Lake DSL\npackage mathlib\n' > .lake/packages/mathlib/lakefile.lean
+fi
+"#
+        ),
+    );
+    // A `lean` that counts its runs: a compile of the probe would run it.
+    home.program(
+        "v4.38.0-rc2",
+        "lean",
+        "echo run >> \"$(dirname \"$0\")/../lean-runs\"; exit 1\n",
+    );
+    let toolchain = libs_of_rc2(&home, GITHASH);
+    // A built probe that names the package as `--name` says.
+    let (probes, dir) = named_probe(&home, GITHASH);
+    let log = home.root.join("lake.log");
+    let lake = home.proxy("bin", "lake");
+    let bin = lake.parent().unwrap();
+    let build = || {
+        let out = home
+            .command(&lake, &project, &[bin])
+            .arg("build")
+            .env("ZAN_BUILD_GATE", "1")
+            .env("LAKE_LOG", &log)
+            .output()
+            .unwrap();
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let lake = fs::read_to_string(&log).unwrap();
+        fs::remove_file(&log).unwrap();
+        (lake, stderr)
+    };
+    let runs = || fs::read_to_string(dir.join("runs")).map_or(0, |s| s.lines().count());
+
+    // The first build saves the outputs of the two lakefiles.
+    assert_eq!(build().0, "build\n");
+    assert_eq!(runs(), 2);
+
+    fs::remove_dir_all(&probes).unwrap();
+    home.file(
+        "p/.lake/packages/mathlib/.git/HEAD",
+        "2222222222222222222222222222222222222222\n",
+    );
+    home.file(
+        "p/.lake/zan/cache-get-v2.json",
+        &format!(
+            r#"{{"rev":"{REV}","toolchain":"leanprover/lean4:v4.38.0-rc2","missing":0,"needed":false}}"#
+        ),
+    );
+    let (lake, stderr) = build();
+    assert_eq!(lake, "build --no-build\nbuild\n", "{stderr}");
+    assert!(clone.join("lakefile.lean").exists());
+    assert!(
+        stderr.contains("zan cannot tell if Lake compiles modules of `mathlib`"),
+        "{stderr}"
+    );
+    assert!(
+        !toolchain.join("lean-runs").exists(),
+        "zan compiled the probe: {stderr}"
+    );
+    assert!(!probes.exists(), "{stderr}");
 }
 
 /// A Lake that writes its arguments and its environment, with no

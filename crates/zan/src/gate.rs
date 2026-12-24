@@ -1084,8 +1084,11 @@ const NO_BUILD_CODE: i32 = 3;
 /// After the moved check gave `why` and could not tell, let the real Lake
 /// make the state exact: `lake build --no-build TARGETS` loads the project
 /// and checks out the commits of `moving`, as `lake build` does first, and
-/// compiles nothing. Then zan loads the project again, with the probe for
-/// a changed lakefile, and plans `targets`.
+/// compiles nothing. Then zan loads the project again, reads the
+/// lakefiles as `lakefiles` says, and plans `targets`. The proxy
+/// gives [`Lakefiles::Built`], so it does not compile the probe here
+/// either: with no built probe and no saved output, zan cannot plan, and
+/// Lake runs with the warning `why`.
 ///
 /// The output of Lake stays hidden. zan decides from the state after
 /// Lake, not from its exit code: Lake also ends with 1 when it loaded the
@@ -1103,7 +1106,7 @@ pub(crate) fn again(
     (root, moving): (&Path, &[Mover]),
     targets: &[String],
     vars: &[(&str, &str)],
-    global: &GlobalArgs,
+    (global, lakefiles): (&GlobalArgs, Lakefiles),
     (why, show): (String, bool),
 ) -> Again {
     let mut args = vec!["build", "--no-build"];
@@ -1126,7 +1129,7 @@ pub(crate) fn again(
         After::Restart => return Again::Run(Some(why)),
         After::Loaded | After::Failed => {}
     }
-    let planned = plan_again(root, targets, global);
+    let planned = plan_again(root, targets, global, lakefiles);
     match (next(&end, planned.is_some()), planned) {
         (Next::Plan, Some(planned)) => Again::Plan(Box::new(planned)),
         (Next::Show, _) => {
@@ -1139,16 +1142,21 @@ pub(crate) fn again(
     }
 }
 
-/// Load the project in `root` again, with the probe for a changed
-/// lakefile, and plan `targets`, if the clones are at the commits of the
-/// manifest.
-fn plan_again(root: &Path, targets: &[String], global: &GlobalArgs) -> Option<Planned> {
+/// Load the project in `root` again, with the lakefiles read as
+/// `lakefiles` says, and plan `targets`, if the clones are at the commits
+/// of the manifest.
+fn plan_again(
+    root: &Path,
+    targets: &[String],
+    global: &GlobalArgs,
+    lakefiles: Lakefiles,
+) -> Option<Planned> {
     let global = GlobalArgs {
         directory: Some(root.to_path_buf()),
         project: None,
         ..global.clone()
     };
-    let mut project = crate::plan::load_with(&global, "the build", Lakefiles::Probe).ok()?;
+    let mut project = crate::plan::load_with(&global, "the build", lakefiles).ok()?;
     let moved = project
         .ws
         .manifest
@@ -1244,7 +1252,14 @@ fn planned(
     global: &GlobalArgs,
     (why, show): (String, bool),
 ) -> Result<Box<Planned>, Box<Proxy>> {
-    match again(moving, targets, &[], global, (why, show)) {
+    // As for the first load, the proxy does not compile the probe.
+    match again(
+        moving,
+        targets,
+        &[],
+        (global, Lakefiles::Built),
+        (why, show),
+    ) {
         Again::Plan(again) => Ok(again),
         Again::Run(warning) => Err(Box::new(Proxy::Checked {
             verdict: Verdict::Go {
@@ -1307,7 +1322,9 @@ fn lake_build(
     // The probe reads a lakefile with no saved output, as for `zan build`,
     // and saves the output for the next run. It runs only if it is built:
     // its compile takes seconds (3.5 s for a new toolchain on a GitHub
-    // runner). If the probe fails, Lake runs and gives its own error.
+    // runner). This holds for each load of the gate, also the one after
+    // `lake build --no-build` in [`planned`]. If the probe fails, Lake runs
+    // and gives its own error.
     let mut project = match crate::plan::load_with(&global, "the build", Lakefiles::Built) {
         Ok(project) => project,
         Err(d) => return Proxy::Skip(d.message().to_owned()),

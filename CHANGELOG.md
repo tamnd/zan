@@ -8,6 +8,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - With `ZAN_NO_SYNC=1`, as setup-zan sets it on GitHub runners, `zan toolchain install` is faster: 7.2 s in place of 10.5 s on `ubuntu-latest`. zan now downloads, unpacks and writes the files at the same time. A normal install, which makes sure that each file is on the disk, takes about as long as before.
 
+### Fixed
+
+- With `ZAN_BUILD_GATE=1`, the check before `lake build` never builds the helper program of zan. Before, this could add a few seconds after Lake updated a dependency. Now zan prints a warning and lets Lake run.
+
 ## 0.0.12 - 2026-12-24
 
 ### Added
