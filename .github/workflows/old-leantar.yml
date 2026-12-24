@@ -1,0 +1,109 @@
+name: old_leantar
+
+# The toolchains of Lean v4.25.0-rc2 to v4.29.x have no `leantar`. For
+# them, `zan cache get` unpacks the Mathlib cache with the fork of
+# tamnd/leantar that zan pins, and Mathlib's own `lake exe cache get`
+# unpacks it with the leantar 0.1.16-pre4, 0.1.16 or 0.1.17 that it
+# downloads. For one Mathlib release of each Lean version, on Linux, macOS
+# and Windows, the job checks that:
+#
+# - both give the same build files with the same bytes
+#   (.github/old-leantar/tree.py, which shows the modes that differ);
+# - Lake finds the build files of zan up to date (`lake build --no-build`),
+#   and its `get` after zan changes no byte;
+# - a `zan cache get` after Lake unpacks nothing
+#   (.github/old-leantar/check.py).
+#
+# Mathlib's own `get` runs with the real Lake of the toolchain, as the
+# `lake` proxy of zan would run `zan cache get` in its place. It reads the
+# `.ltar` files from the store of zan, as with the proxy.
+on:
+  pull_request:
+    paths:
+      - crates/zan/src/leantar.rs
+      - crates/zan/src/cache_get.rs
+      - crates/zan-cache-mathlib/src/lib.rs
+      - crates/zan-cache-mathlib/src/unpack.rs
+      - .github/old-leantar/**
+      - .github/workflows/old-leantar.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: old-leantar-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  compare:
+    name: ${{ matrix.os }}, Mathlib ${{ matrix.mathlib }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # The oldest release that zan supports, then one of each Lean
+        # version: leantar 0.1.16-pre4, 0.1.16, 0.1.16 and 0.1.17.
+        mathlib: [v4.25.0-rc2, v4.27.0, v4.28.0, v4.29.1]
+    defaults:
+      run:
+        shell: bash
+    env:
+      MATHLIB: ${{ matrix.mathlib }}
+      ZAN_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build zan
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p zan
+          exe=; [ "$RUNNER_OS" != Windows ] || exe=.exe
+          bin=$RUNNER_TEMP/bin
+          mkdir -p "$bin"
+          for name in zan lake lean; do cp "target/release/zan$exe" "$bin/$name$exe"; done
+          rm -rf target
+          store=$RUNNER_TEMP/zc
+          if [ "$RUNNER_OS" = Windows ]; then bin=$(cygpath -w "$bin"); store=$(cygpath -w "$store"); fi
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "ZAN_CACHE_DIR=$store" >> "$GITHUB_ENV"
+      - name: Build the cache program of Mathlib with Lake
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "$MATHLIB" https://github.com/leanprover-community/mathlib4 "$RUNNER_TEMP/m"
+          cd "$RUNNER_TEMP/m"
+          zan toolchain install "$(cat lean-toolchain)"
+          echo "LAKE=$(zan which lake)" >> "$GITHUB_ENV"
+          "$(zan which lake)" build cache
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" snap . "$RUNNER_TEMP/s0.txt"
+      - name: zan cache get, then Lake
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/m"
+          zan --json cache get > "$RUNNER_TEMP/zan.json"
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/check.py" unpack "$RUNNER_TEMP/zan.json"
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/zan.txt"
+          "$LAKE" build --no-build Mathlib
+          MATHLIB_CACHE_DIR="$ZAN_CACHE_DIR/mathlib-v1" "$LAKE" exe cache get
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/zan-lake.txt"
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" cmp "$RUNNER_TEMP/zan.txt" "$RUNNER_TEMP/zan-lake.txt"
+      - name: Lake, then zan cache get
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/m"
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" drop . "$RUNNER_TEMP/s0.txt"
+          MATHLIB_CACHE_DIR="$ZAN_CACHE_DIR/mathlib-v1" "$LAKE" exe cache get
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/lake.txt"
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" cmp "$RUNNER_TEMP/lake.txt" "$RUNNER_TEMP/zan.txt"
+          zan --json cache get > "$RUNNER_TEMP/zan-again.json"
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/check.py" fresh "$RUNNER_TEMP/zan-again.json"
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/lake-zan.txt"
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" cmp "$RUNNER_TEMP/lake.txt" "$RUNNER_TEMP/lake-zan.txt"
