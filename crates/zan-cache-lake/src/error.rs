@@ -8,6 +8,7 @@ use zan_errors::{Code, Diagnostic};
 use zan_hash::Hash;
 
 use crate::descr::ArtifactDescr;
+use crate::stage::Problem;
 
 /// An error from the Lake cache client.
 #[derive(Debug)]
@@ -78,6 +79,22 @@ pub enum Error {
         /// Each artifact that failed, with its error.
         failed: Vec<(ArtifactDescr, Error)>,
     },
+    /// A file of a staging directory cannot be used.
+    BadFile {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        problem: Problem,
+    },
+    /// Some artifacts were not copied to or from a staging directory.
+    Staging {
+        /// `true` for `stage`, `false` for `unstage`.
+        to_staging: bool,
+        /// The number of artifacts that zan tried to copy.
+        total: usize,
+        /// Each file that failed, with the reason.
+        failed: Vec<(PathBuf, Problem)>,
+    },
 }
 
 impl Error {
@@ -108,6 +125,16 @@ impl Error {
             Error::Downloads { failed, .. } => failed
                 .first()
                 .map_or(Code::RequestFailed, |(_, e)| e.code()),
+            Error::BadFile { problem, .. } => problem.code(),
+            Error::Staging { failed, .. } => failed
+                .iter()
+                .map(|(_, problem)| problem.code())
+                .min_by_key(|code| match code {
+                    Code::VerifyFailed => 0,
+                    Code::UnsafeArchive => 1,
+                    _ => 2,
+                })
+                .unwrap_or(Code::ArtifactMissing),
         }
     }
 
@@ -148,6 +175,24 @@ impl Error {
                     diagnostic = diagnostic.cause(format!("and {} more", failed.len() - 10));
                 }
                 diagnostic.hint("Run the command again to download the missing artifacts")
+            }
+            Error::Staging {
+                to_staging, failed, ..
+            } => {
+                for (path, problem) in failed.iter().take(10) {
+                    diagnostic = diagnostic.cause(format!("`{}`: {problem}", path.display()));
+                }
+                if failed.len() > 10 {
+                    diagnostic = diagnostic.cause(format!("and {} more", failed.len() - 10));
+                }
+                if *to_staging {
+                    diagnostic
+                        .hint("Build the project again, so that the Lake cache has each artifact")
+                } else {
+                    diagnostic
+                        .detail("zan wrote no outputs files, so Lake does not use these artifacts")
+                        .hint("Stage the artifacts again in the job that built them")
+                }
             }
             Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
             Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
@@ -192,6 +237,17 @@ impl fmt::Display for Error {
                 "failed to download {} of {total} artifacts",
                 failed.len()
             ),
+            Error::BadFile { path, problem } => write!(f, "`{}`: {problem}", path.display()),
+            Error::Staging {
+                to_staging,
+                total,
+                failed,
+            } => write!(
+                f,
+                "failed to copy {} of {total} artifacts {} the staging directory",
+                failed.len(),
+                if *to_staging { "to" } else { "from" }
+            ),
         }
     }
 }
@@ -202,7 +258,11 @@ impl std::error::Error for Error {
             Error::Http(e) => e.source(),
             Error::Store(e) => e.source(),
             Error::Fs(e) => e.source(),
-            Error::Io { source, .. } => Some(source),
+            Error::Io { source, .. }
+            | Error::BadFile {
+                problem: Problem::Io { source, .. },
+                ..
+            } => Some(source),
             _ => None,
         }
     }

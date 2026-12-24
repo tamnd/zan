@@ -23,9 +23,9 @@ use crate::profile::LakeCacheProfile;
 use crate::service::{Scope, Service};
 
 /// The largest mappings file that zan reads. Mathlib's file is about 400 KB.
-const REVISION_LIMIT: u64 = 256 << 20;
+pub(crate) const REVISION_LIMIT: u64 = 256 << 20;
 /// The largest artifact that zan downloads.
-const ARTIFACT_LIMIT: u64 = 2 << 30;
+pub(crate) const ARTIFACT_LIMIT: u64 = 2 << 30;
 /// The largest answer to a Reservoir URL request.
 const URLS_LIMIT: u64 = 64 << 20;
 /// The most hashes in one Reservoir URL request. zan sends fewer if the
@@ -449,33 +449,8 @@ impl<'a> Getter<'a> {
     }
 
     /// Put a store object at its name in the Lake cache.
-    ///
-    /// On macOS a program or a library that dyld loads is a clone or a
-    /// copy, never a hard link, as in a toolchain (see
-    /// [`zan_store::Store::adopt`]).
     fn place(&self, descr: &ArtifactDescr, id: &ObjectId) -> Result<(), Error> {
-        let src = self.store.object_path(id, descr.is_exec());
-        let dst = self.cache.artifact_path(descr);
-        let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let placed = if cfg!(target_os = "macos") && zan_fs::loaded_by_dyld(name, descr.is_exec()) {
-            zan_fs::clone_or_copy(&src, &dst)
-        } else {
-            self.linker.link(&src, &dst)
-        };
-        match placed {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                // Another process put the file there first.
-                let theirs = fs::read(&dst).map_err(Error::io("read", &dst))?;
-                let ours = fs::read(&src).map_err(Error::io("read", &src))?;
-                if theirs == ours {
-                    Ok(())
-                } else {
-                    Err(Error::Collision { path: dst })
-                }
-            }
-            Err(e) => Err(e.into()),
-        }
+        place(self.store, &self.linker, &self.cache, descr, id)
     }
 
     /// Ask a Reservoir service for the download URLs of `hashes`. zan
@@ -531,6 +506,41 @@ impl<'a> Getter<'a> {
                 _ => Err(Error::bad_data(endpoint, "expected a JSON array of URLs")),
             })
             .collect()
+    }
+}
+
+/// Put a store object at its name in the Lake cache.
+///
+/// On macOS a program or a library that dyld loads is a clone or a copy,
+/// never a hard link, as in a toolchain (see [`zan_store::Store::adopt`]).
+pub(crate) fn place(
+    store: &Store,
+    linker: &Linker,
+    cache: &LakeCache,
+    descr: &ArtifactDescr,
+    id: &ObjectId,
+) -> Result<(), Error> {
+    let src = store.object_path(id, descr.is_exec());
+    let dst = cache.artifact_path(descr);
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let placed = if cfg!(target_os = "macos") && zan_fs::loaded_by_dyld(name, descr.is_exec()) {
+        zan_fs::clone_or_copy(&src, &dst)
+    } else {
+        linker.link(&src, &dst)
+    };
+    match placed {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // Another process put the file there first.
+            let theirs = fs::read(&dst).map_err(Error::io("read", &dst))?;
+            let ours = fs::read(&src).map_err(Error::io("read", &src))?;
+            if theirs == ours {
+                Ok(())
+            } else {
+                Err(Error::Collision { path: dst })
+            }
+        }
+        Err(e) => Err(e.into()),
     }
 }
 

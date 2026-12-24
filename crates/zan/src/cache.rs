@@ -21,11 +21,11 @@ use crate::active;
 use crate::toolchain::Context;
 
 /// One dependency to get.
-struct Package {
+pub(crate) struct Package {
     name: String,
     scope: String,
     rev: String,
-    cache: PackageCache,
+    pub(crate) cache: PackageCache,
 }
 
 /// `zan cache get --lake`.
@@ -176,7 +176,7 @@ fn choose_service(
 }
 
 /// The Lake cache directory. The `lake` proxy gives Lake the same one.
-fn lake_cache_dir(cx: &Context) -> Result<PathBuf, Diagnostic> {
+pub(crate) fn lake_cache_dir(cx: &Context) -> Result<PathBuf, Diagnostic> {
     match std::env::var_os("LAKE_CACHE_DIR") {
         Some(dir) if dir.is_empty() => Err(Diagnostic::new(
             Code::SettingInvalid,
@@ -276,7 +276,7 @@ fn get_one(
 
 /// The Git dependencies in `lake-manifest.json`, with the cache settings
 /// of their `lakefile.toml`. `items` selects packages by name.
-fn read_packages(root: &Path, items: &[String]) -> Result<Vec<Package>, Diagnostic> {
+pub(crate) fn read_packages(root: &Path, items: &[String]) -> Result<Vec<Package>, Diagnostic> {
     let manifest_path = root.join("lake-manifest.json");
     let bytes = std::fs::read(&manifest_path).map_err(|e| {
         Diagnostic::new(

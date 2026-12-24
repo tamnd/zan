@@ -825,10 +825,12 @@ pub enum CacheCommand {
     Get(CacheGetArgs),
     /// Upload artifacts to a configured Lake cache service.
     Put,
-    /// Put artifacts in the staging directory for a later upload.
-    Stage,
-    /// Remove the staging directory.
-    Unstage,
+    /// Copy the artifacts of a mappings file to a staging directory, as
+    /// `lake cache stage` does.
+    Stage(CacheStageArgs),
+    /// Copy the artifacts of a staging directory into the Lake cache and
+    /// write their outputs files, as `lake cache unstage` does.
+    Unstage(CacheUnstageArgs),
     /// Upload the staged artifacts.
     PutStaged,
     /// Remove all cached data from the store.
@@ -857,6 +859,41 @@ pub enum CacheCommand {
     /// Hash the Mathlib build trees in the store again, and mark a damaged
     /// tree to build again.
     Verify,
+}
+
+/// Arguments of `zan cache stage`.
+#[derive(Debug, Clone, Args)]
+pub struct CacheStageArgs {
+    /// The mappings file, for example from `lake build -o`.
+    pub mappings: PathBuf,
+    /// The staging directory. zan makes it if it does not exist.
+    pub dir: PathBuf,
+    /// Copy each artifact again, also if it is in the staging directory.
+    #[arg(long)]
+    pub force_overwrite: bool,
+}
+
+/// Arguments of `zan cache unstage`.
+#[derive(Debug, Clone, Args)]
+pub struct CacheUnstageArgs {
+    /// The staging directory.
+    pub dir: PathBuf,
+    /// The package of the outputs. The default is the root package.
+    pub package: Option<String>,
+    /// The cache service that the outputs come from.
+    #[arg(long, value_name = "NAME")]
+    pub service: Option<String>,
+    /// The scope of the outputs on the service. It needs `--service`.
+    #[arg(long, value_name = "SCOPE", conflicts_with = "repo")]
+    pub scope: Option<String>,
+    /// The GitHub repository of the outputs on the service, as
+    /// `owner/name`. It needs `--service`.
+    #[arg(long, value_name = "REPO")]
+    pub repo: Option<String>,
+    /// Replace the artifacts and the outputs files that are in the Lake
+    /// cache.
+    #[arg(long)]
+    pub force_overwrite: bool,
 }
 
 /// Arguments of `zan cache get`.
@@ -1078,8 +1115,8 @@ impl CacheCommand {
         match self {
             Self::Get(_) => "get",
             Self::Put => "put",
-            Self::Stage => "stage",
-            Self::Unstage => "unstage",
+            Self::Stage(_) => "stage",
+            Self::Unstage(_) => "unstage",
             Self::PutStaged => "put-staged",
             Self::Clean { .. } => "clean",
             Self::Prune { .. } => "prune",

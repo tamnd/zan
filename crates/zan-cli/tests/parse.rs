@@ -89,6 +89,41 @@ fn new_with_mathlib() {
 }
 
 #[test]
+fn cache_stage_and_unstage() {
+    let Command::Cache(CacheCommand::Stage(stage)) =
+        parse(&["cache", "stage", "m.jsonl", "dir", "--force-overwrite"]).command
+    else {
+        panic!("not `cache stage`");
+    };
+    assert_eq!(stage.mappings, std::path::Path::new("m.jsonl"));
+    assert_eq!(stage.dir, std::path::Path::new("dir"));
+    assert!(stage.force_overwrite);
+
+    let Command::Cache(CacheCommand::Unstage(unstage)) = parse(&[
+        "cache",
+        "unstage",
+        "dir",
+        "pkg",
+        "--service",
+        "s",
+        "--scope",
+        "x",
+    ])
+    .command
+    else {
+        panic!("not `cache unstage`");
+    };
+    assert_eq!(unstage.package.as_deref(), Some("pkg"));
+    assert_eq!(unstage.service.as_deref(), Some("s"));
+    assert_eq!(unstage.scope.as_deref(), Some("x"));
+    assert!(unstage.repo.is_none() && !unstage.force_overwrite);
+    assert_eq!(
+        parse(&["cache", "unstage", "dir"]).command.path(),
+        "cache unstage"
+    );
+}
+
+#[test]
 fn command_paths() {
     assert_eq!(
         parse(&["cache", "get", "--mathlib"]).command.path(),
