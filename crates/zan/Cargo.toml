@@ -55,6 +55,7 @@ rustix.workspace = true
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Time"] }
 
 [dev-dependencies]
+flate2.workspace = true
 tempfile.workspace = true
 
 # `cargo binstall zan` downloads the release archive and builds nothing.

@@ -271,10 +271,13 @@ codes! {
     /// The language server did not start.
     ServerStart = ("0603", Error, "The language server did not start"),
     /// A pool worker used too much memory or crashed, and zan replaced it.
+    /// Reserved for the worker pool; zan does not give it yet.
     WorkerReplaced = ("0604", Warning, "A pool worker was replaced"),
-    /// The pool cannot start the workers within `--mem`.
-    PoolMemory = ("0605", Error, "The pool cannot start the workers within the memory limit"),
+    /// The worker pool cannot start its workers within the memory limit.
+    /// Reserved for the worker pool; zan does not give it yet.
+    PoolMemory = ("0605", Error, "The worker pool cannot start its workers within the memory limit"),
     /// The editor extension expects a `dump-state` schema that zan does not know.
+    /// Reserved; zan does not give it yet.
     DumpStateSchema = ("0606", Warning, "The editor expects a dump-state schema that zan does not know"),
 
     /// An internal error. This is a bug in zan.

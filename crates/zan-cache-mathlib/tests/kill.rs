@@ -24,7 +24,7 @@ use zan_cache_mathlib::hash::{
     content_hash, file_hash, ltar_name, module_path, path_hash, root_hash,
 };
 use zan_cache_mathlib::location::{CANONICAL_REPO, Settings};
-use zan_cache_mathlib::{Context, Leantar, Options, Project, Shared, get};
+use zan_cache_mathlib::{Context, Event, Leantar, Options, Project, Shared, get};
 use zan_hash::Hash;
 use zan_http::{Client, Config};
 use zan_imports::Name;
@@ -40,6 +40,10 @@ const CHILD_DIR: &str = "ZAN_TEST_KILL_DIR";
 const CHILD_URL: &str = "ZAN_TEST_KILL_URL";
 /// Set when the child links the files from a tree in the store.
 const CHILD_SHARED: &str = "ZAN_TEST_KILL_SHARED";
+/// The program that the child runs in front of `leantar`, as zan runs the
+/// `leantar` of tamnd/leantar. The child then writes its warnings and
+/// details to the file `events` of its directory.
+const CHILD_FORK: &str = "ZAN_TEST_KILL_FORK";
 
 const TOOLCHAIN: &str = "leanprover/lean4:v4.36.0\n";
 const MANIFEST: &str = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"url": "https://github.com/x/mathlib", "type": "git", "subDir": null, "scope": "x", "rev": "1111111111111111111111111111111111111111", "name": "mathlib", "manifestFile": "lake-manifest.json", "inputRev": "main", "inherited": false, "configFile": "lakefile.lean"}], "name": "proj", "lakeDir": ".lake"}"#;
@@ -305,6 +309,12 @@ fn differences(want: &Listing, got: &Listing, max: usize) -> Vec<String> {
 
 /// Start a child process that runs one `get`, in its own process group.
 fn start_child(paths: &Paths, url: &str, shared: bool) -> Child {
+    start_child_with(paths, url, shared, None)
+}
+
+/// Start a child as [`start_child`] does, with `fork` in front of
+/// `leantar` if it is given.
+fn start_child_with(paths: &Paths, url: &str, shared: bool, fork: Option<&Path>) -> Child {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["kill_child", "--exact", "--ignored", "--test-threads=1"])
@@ -318,6 +328,10 @@ fn start_child(paths: &Paths, url: &str, shared: bool) -> Child {
     } else {
         command.env_remove(CHILD_SHARED);
     }
+    match fork {
+        Some(fork) => command.env(CHILD_FORK, fork),
+        None => command.env_remove(CHILD_FORK),
+    };
     command.spawn().unwrap()
 }
 
@@ -648,9 +662,15 @@ fn fill_cache(paths: &Paths) {
 
 /// Run one `get` in a child process to the end, and give true if it
 /// worked.
-#[allow(clippy::print_stdout, reason = "the output of a get that failed")]
 fn get_works(paths: &Paths, url: &str) -> bool {
-    let child = start_child(paths, url, false);
+    get_works_with(paths, url, None)
+}
+
+/// Run one `get` as [`get_works`] does, with `fork` in front of `leantar`
+/// if it is given.
+#[allow(clippy::print_stdout, reason = "the output of a get that failed")]
+fn get_works_with(paths: &Paths, url: &str, fork: Option<&Path>) -> bool {
+    let child = start_child_with(paths, url, false, fork);
     let output = child.wait_with_output().unwrap();
     if !output.status.success() {
         println!(
@@ -759,6 +779,76 @@ fn a_single_ltar_file_with_damaged_data_is_downloaded_again() {
     );
 }
 
+// The same damaged file, with a fork in front of the real `leantar`, as zan
+// runs the `leantar` of tamnd/leantar. The fork fails on the batch, and the
+// real `leantar` fails on it again with `-f`. zan must then find the bad
+// file with the real `leantar` only, so the fork fails one time. The
+// warning must name the `.ltar` file and not the fork.
+#[test]
+fn a_damaged_ltar_file_makes_the_fork_fail_one_time() {
+    let Some(leantar) = std::env::var_os(LEANTAR) else {
+        return;
+    };
+    let (_tmp, _server, bench) = setup(Path::new(&leantar), 60);
+    let (paths, url) = (&bench.paths, bench.url.as_str());
+    clean(paths);
+    paths.set_version(&bench.modules, 0);
+    run_child(paths, url, false);
+    let want = listing(&paths.build());
+
+    let (hashes, _) = paths.hashes(&bench.modules, 0);
+    let mut names: Vec<String> = hashes.iter().map(|&hash| ltar_name(hash)).collect();
+    names.sort();
+    let name = &names[names.len() / 2];
+    let good = fs::read(paths.ltars().join(name)).unwrap();
+    clean(paths);
+    fill_cache(paths);
+    fs::write(
+        paths.cache().join(name),
+        [b"XXXX".as_slice(), &good[4..]].concat(),
+    )
+    .unwrap();
+
+    // The fork writes the exit code of each run to `runs`.
+    let runs = paths.dir.join("runs");
+    let fork = paths.dir.join("tamnd-leantar");
+    let script = format!(
+        "#!/bin/sh\n'{}' \"$@\"\ncode=$?\necho $code >> '{}'\nexit $code\n",
+        Path::new(&leantar).display(),
+        runs.display()
+    );
+    write(&fork, script.as_bytes());
+    fs::set_permissions(&fork, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let works = get_works_with(paths, url, Some(&fork));
+    let runs = fs::read_to_string(&runs).unwrap();
+    let failed = runs.lines().filter(|code| *code != "0").count();
+    let events = fs::read_to_string(paths.dir.join("events")).unwrap();
+    assert_eq!(failed, 1, "the runs of the fork: {runs}");
+    let warnings: Vec<&str> = events
+        .lines()
+        .filter(|line| line.starts_with("warning"))
+        .collect();
+    assert!(
+        warnings.iter().any(|line| line.contains(name.as_str())),
+        "{events}"
+    );
+    assert!(
+        !warnings.iter().any(|line| line.contains("tamnd-leantar")),
+        "{events}"
+    );
+    if !works {
+        assert!(get_works(paths, url), "the second get failed");
+    }
+    let diff = differences(&want, &listing(&paths.build()), 10);
+    assert!(diff.is_empty(), "{diff:#?}");
+    assert_eq!(
+        fs::read(paths.cache().join(name)).unwrap(),
+        good,
+        "the cache does not have the file again"
+    );
+}
+
 // The child of `a_killed_unpack_ends_with_the_files_of_a_plain_unpack`:
 // one `get` in the project of its parent.
 #[test]
@@ -787,11 +877,16 @@ fn kill_child() {
         store: &store,
         toolchain: TOOLCHAIN.trim().to_owned(),
     });
+    let fork = std::env::var_os(CHILD_FORK);
+    let leantar = match &fork {
+        Some(fork) => Leantar::at(PathBuf::from(fork)).or_else(Leantar::at(PathBuf::from(leantar))),
+        None => Leantar::at(PathBuf::from(leantar)),
+    };
     let cx = Context {
         client: &client,
         cache_dir: paths.cache(),
         staging: None,
-        leantar: Leantar::at(PathBuf::from(leantar)),
+        leantar,
         settings,
         hash_dir: None,
         shared,
@@ -802,6 +897,19 @@ fn kill_child() {
         ..Options::default()
     };
     let project = Project::open(&paths.root()).unwrap();
-    let summary = get(&project, &options, &cx, &|_| {}).unwrap();
+    let events = std::sync::Mutex::new(String::new());
+    let report = |event: Event| {
+        let line = match event {
+            Event::Warning(text) => format!("warning: {text}\n"),
+            Event::Detail(text) => format!("detail: {text}\n"),
+            _ => return,
+        };
+        events.lock().unwrap().push_str(&line);
+    };
+    let result = get(&project, &options, &cx, &report);
+    if fork.is_some() {
+        write(&paths.dir.join("events"), events.lock().unwrap().as_bytes());
+    }
+    let summary = result.unwrap();
     assert_eq!(summary.missing, 0, "{summary:?}");
 }

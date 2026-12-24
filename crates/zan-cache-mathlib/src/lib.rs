@@ -134,6 +134,17 @@ pub struct Leantar<'a> {
     path: OnceLock<Option<PathBuf>>,
     wait: Option<Box<dyn Fn() -> Option<PathBuf> + Send + Sync + 'a>>,
     failed: Option<Box<dyn Fn() -> bool + Send + Sync + 'a>>,
+    /// The `leantar` of the toolchain, when this program can be another
+    /// one (see [`Leantar::or_else`]).
+    fallback: Option<Box<Leantar<'a>>>,
+    /// The program failed on a batch, so the rest of the `get` uses
+    /// `fallback`.
+    broken: AtomicBool,
+    /// The times that this program failed, so that `fallback` took its
+    /// place.
+    failures: AtomicUsize,
+    /// zan could not start this program.
+    not_started: AtomicBool,
 }
 
 impl<'a> Leantar<'a> {
@@ -143,7 +154,79 @@ impl<'a> Leantar<'a> {
             path: OnceLock::from(Some(path)),
             wait: None,
             failed: None,
+            fallback: None,
+            broken: AtomicBool::new(false),
+            failures: AtomicUsize::new(0),
+            not_started: AtomicBool::new(false),
         }
+    }
+
+    /// This program, and `fallback` for a batch on which it fails. Then
+    /// [`get`] unpacks that batch again with `fallback` and `-f`, so that
+    /// no file of the failed run stays, and uses `fallback` for the rest
+    /// of the `get`. The user sees an error only when `fallback` fails
+    /// too. zan uses this for the `leantar` of tamnd/leantar, with the
+    /// `leantar` of the toolchain as `fallback`.
+    #[must_use]
+    pub fn or_else(mut self, fallback: Leantar<'a>) -> Self {
+        self.fallback = Some(Box::new(fallback));
+        self
+    }
+
+    /// The times that this program failed and the fallback took its
+    /// place: it was not there, or it failed on a batch.
+    pub fn failures(&self) -> usize {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    /// The program for the next batch, and the fallback for it if that
+    /// program fails. After a failure the fallback is the program. When
+    /// `wait` gives no program, the fallback is the program too; this is
+    /// no failure, because the program did not run.
+    fn current(&self, report: &(dyn Fn(Event) + Sync)) -> (Option<&Path>, Option<&Leantar<'a>>) {
+        let Some(fallback) = self.fallback.as_deref() else {
+            return (self.reported(report), None);
+        };
+        if !self.broken.load(Ordering::Relaxed) {
+            if let Some(path) = self.reported(report) {
+                return (Some(path), Some(fallback));
+            }
+            self.broken.store(true, Ordering::Relaxed);
+        }
+        (fallback.reported(report), None)
+    }
+
+    /// zan could not start the program, and the fallback took its place.
+    /// The file of the program is bad then, for example empty after a
+    /// power loss, and the caller can remove it.
+    pub fn not_started(&self) -> bool {
+        self.not_started.load(Ordering::Relaxed)
+    }
+
+    /// The program failed: use the fallback from now on.
+    fn fall_back(&self) {
+        self.broken.store(true, Ordering::Relaxed);
+        self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The program for the first batch. A program that is not there is a
+    /// failure when a fallback can take its place, and gives
+    /// [`Error::NoLeantar`] when none can.
+    fn start(&self, report: &(dyn Fn(Event) + Sync)) -> Result<(), Error> {
+        let (program, fallback) = self.current(report);
+        let program = program.ok_or(Error::NoToolchain)?;
+        if program.is_file() {
+            return Ok(());
+        }
+        let Some(fallback) = fallback else {
+            return Err(Error::NoLeantar(program.to_owned()));
+        };
+        self.fall_back();
+        report(Event::Detail(format!(
+            "`{}` is not there. zan unpacks with the `leantar` of the toolchain.",
+            program.display()
+        )));
+        fallback.start(report)
     }
 
     /// The program that `wait` gives. zan calls `wait` the first time it
@@ -161,15 +244,25 @@ impl<'a> Leantar<'a> {
             path: OnceLock::new(),
             wait: Some(Box::new(wait)),
             failed: Some(Box::new(failed)),
+            fallback: None,
+            broken: AtomicBool::new(false),
+            failures: AtomicUsize::new(0),
+            not_started: AtomicBool::new(false),
         }
     }
 
     /// There is no program, or there will be none. This does not wait.
+    /// With a fallback, both must fail.
     pub fn failed(&self) -> bool {
-        match self.path.get() {
+        let failed = match self.path.get() {
             Some(path) => path.is_none(),
             None => self.failed.as_ref().is_some_and(|failed| failed()),
-        }
+        };
+        failed
+            && self
+                .fallback
+                .as_ref()
+                .is_none_or(|fallback| fallback.failed())
     }
 
     /// The path, if it is known without a wait.
@@ -293,6 +386,9 @@ pub struct Summary {
     pub closure: Option<u64>,
     /// The modules that zan linked from a build tree.
     pub linked: usize,
+    /// The times that the `leantar` of [`Leantar::or_else`] failed, so
+    /// that its fallback took its place.
+    pub leantar_failures: usize,
 }
 
 /// The FNV-1a hash of the sorted `hashes`, as little-endian bytes. The same
@@ -466,6 +562,7 @@ pub fn get(
         to_download: to_download.len(),
     });
     if options.unpack
+        && cx.leantar.fallback.is_none()
         && let Some(leantar) = cx.leantar.known()
         && !leantar.is_file()
     {
@@ -519,10 +616,12 @@ pub fn get(
     );
     let complete =
         summary.missing == 0 && hashes.missing_sources.is_empty() && hashes.uncovered.is_empty();
-    // The key has the path of `leantar`. Without a toolchain, nothing was
-    // to unpack, and zan keeps no record, so the next `get` looks again.
+    summary.leantar_failures = cx.leantar.failures();
+    // The key has the path of the `leantar` that unpacks now. Without a
+    // toolchain, nothing was to unpack, and zan keeps no record, so the
+    // next `get` looks again.
     let leantar = if complete && keeps_record(options) {
-        cx.leantar.reported(report)
+        cx.leantar.current(report).0
     } else {
         None
     };
@@ -1184,16 +1283,8 @@ impl<'a> Job<'a> {
                     let Ok(first) = receiver.recv() else {
                         return Ok(());
                     };
-                    let program = self
-                        .cx
-                        .leantar
-                        .reported(self.report)
-                        .ok_or(Error::NoToolchain)?;
-                    if !program.is_file() {
-                        return Err(Error::NoLeantar(program.to_owned()));
-                    }
+                    self.cx.leantar.start(self.report)?;
                     let unpacker = Unpacker {
-                        leantar: program.to_owned(),
                         root: self.root.to_path_buf(),
                         mathlib_dir: self.project.mathlib_dir().to_path_buf(),
                         force: self.options.force_unpack,
@@ -1336,7 +1427,7 @@ impl<'a> Job<'a> {
             .cloned()
             .collect();
         unchecked::discard(self.root, &incomplete)?;
-        let bad = match unpacker.run(batch) {
+        let bad = match self.unpack_batch(unpacker, batch) {
             Ok(()) => Vec::new(),
             Err(e) => self.find_bad(unpacker, batch, e, list, second)?,
         };
@@ -1481,7 +1572,7 @@ impl<'a> Job<'a> {
         };
         split.runs = runs;
         let part = &batch[range.clone()];
-        if unpacker.run(part).is_ok() {
+        if self.unpack_batch(unpacker, part).is_ok() {
             split.worked = true;
             return Ok(true);
         }
@@ -1493,6 +1584,36 @@ impl<'a> Job<'a> {
         let mid = range.start + part.len() / 2;
         Ok(self.split(unpacker, batch, range.start..mid, split)?
             && self.split(unpacker, batch, mid..range.end, split)?)
+    }
+
+    /// Run `leantar` on `batch`. When the program has a fallback and fails,
+    /// the fallback unpacks the whole batch again with `-f`, because the
+    /// program can have renamed some of the files into place, and it
+    /// unpacks the rest of the `get`.
+    fn unpack_batch(&self, unpacker: &Unpacker, batch: &[Item]) -> Result<(), Error> {
+        let leantar = &self.cx.leantar;
+        let (program, fallback) = leantar.current(self.report);
+        let program = program.ok_or(Error::NoToolchain)?;
+        let ran = unpacker.run(program, false, batch);
+        let (Err(e), Some(fallback)) = (&ran, fallback) else {
+            return ran;
+        };
+        leantar.fall_back();
+        // `Unpacker::run` gives this error only when the process does not
+        // start.
+        if matches!(e, Error::Io { op: "run", .. }) {
+            leantar.not_started.store(true, Ordering::Relaxed);
+        }
+        let other = fallback.reported(self.report).ok_or(Error::NoToolchain)?;
+        if !other.is_file() {
+            return Err(Error::NoLeantar(other.to_owned()));
+        }
+        (self.report)(Event::Detail(format!(
+            "`{}` failed on a batch of {} files: {e}. zan unpacks the batch again with the `leantar` of the toolchain, and uses it for the rest of the run.",
+            program.display(),
+            batch.len()
+        )));
+        unpacker.run(other, true, batch)
     }
 
     /// Download the files of the modules that failed the check again, and
@@ -1650,5 +1771,52 @@ mod tests {
         assert_eq!(leantar_processes(1, None), 1);
         assert_eq!(leantar_processes(16, Some(LEANTAR_MEMORY * 3)), 3);
         assert_eq!(leantar_processes(16, Some(0)), 1);
+    }
+
+    #[test]
+    fn after_a_failure_the_fallback_unpacks_the_rest() {
+        let quiet = |_: Event| {};
+        let fork = PathBuf::from("/fork");
+        let toolchain = PathBuf::from("/toolchain");
+        let leantar = Leantar::at(fork.clone()).or_else(Leantar::at(toolchain.clone()));
+        let (program, fallback) = leantar.current(&quiet);
+        assert_eq!(program, Some(fork.as_path()));
+        assert_eq!(fallback.and_then(Leantar::known), Some(toolchain.as_path()));
+        leantar.fall_back();
+        // The fork does not run again, and no other program is left.
+        for _ in 0..2 {
+            let (program, fallback) = leantar.current(&quiet);
+            assert_eq!(program, Some(toolchain.as_path()));
+            assert!(fallback.is_none());
+        }
+        assert_eq!(leantar.failures(), 1);
+    }
+
+    #[test]
+    fn a_fork_that_zan_did_not_get_is_no_failure() {
+        let quiet = |_: Event| {};
+        let toolchain = PathBuf::from("/toolchain");
+        let leantar = Leantar::later(|| None, || true).or_else(Leantar::at(toolchain.clone()));
+        assert!(!leantar.failed());
+        let (program, fallback) = leantar.current(&quiet);
+        assert_eq!(program, Some(toolchain.as_path()));
+        assert!(fallback.is_none());
+        assert_eq!(leantar.failures(), 0);
+    }
+
+    #[test]
+    fn a_fork_that_is_not_there_gives_the_place_to_the_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolchain = dir.path().join("leantar");
+        std::fs::write(&toolchain, "").unwrap();
+        let details = Mutex::new(Vec::new());
+        let report = |event: Event| details.lock().unwrap().push(event);
+        let leantar = Leantar::at(dir.path().join("fork")).or_else(Leantar::at(toolchain.clone()));
+        leantar.start(&report).unwrap();
+        assert_eq!(leantar.current(&report).0, Some(toolchain.as_path()));
+        assert_eq!(leantar.failures(), 1);
+        assert!(matches!(&details.lock().unwrap()[..], [Event::Detail(_)]));
+        let alone = Leantar::at(dir.path().join("fork"));
+        assert!(matches!(alone.start(&report), Err(Error::NoLeantar(_))));
     }
 }

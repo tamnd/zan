@@ -18,7 +18,7 @@ use zan_http::Mirrors;
 
 /// Each known name, the upstream prefixes that it covers, and the path on
 /// the mirror for each prefix. A toolchain is at `/<origin>/<tag>/<asset>`.
-const KNOWN: [(&str, &[(&str, &str)]); 3] = [
+const KNOWN: [(&str, &[(&str, &str)]); 4] = [
     (
         "toolchains",
         &[
@@ -38,6 +38,8 @@ const KNOWN: [(&str, &[(&str, &str)]); 3] = [
         "mathlib-cache",
         &[(zan_cache_mathlib::location::DEFAULT_BASE_URL, "")],
     ),
+    // The `leantar` of tamnd/leantar is at `/<tag>/<asset>`.
+    ("leantar", &[(crate::leantar::BASE_URL, "")]),
 ];
 
 /// The mirrors of the global options.
@@ -95,6 +97,7 @@ mod tests {
         let mirrors = of(&[
             "toolchains=https://m.example/lean/",
             "reservoir=https://m.example/r;mathlib-cache=https://m.example/c",
+            "leantar=https://m.example/t",
         ])
         .unwrap();
         let asset = |template: &str| {
@@ -118,6 +121,10 @@ mod tests {
             (
                 format!("{}/f/a.ltar", zan_cache_mathlib::location::DEFAULT_BASE_URL),
                 "https://m.example/c/f/a.ltar",
+            ),
+            (
+                format!("{}/T/a.tar.gz", crate::leantar::BASE_URL),
+                "https://m.example/t/T/a.tar.gz",
             ),
         ] {
             assert_eq!(mirrors.find(&url).unwrap().url, mirror);

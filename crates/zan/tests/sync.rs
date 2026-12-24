@@ -133,6 +133,7 @@ impl Repos {
             .env_remove("no_proxy")
             .env("NO_COLOR", "1")
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
+            .env("ZAN_LEANTAR", "toolchain")
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ZAN_HOME", self.root.join("zan-home"))
             .env("ELAN_HOME", self.root.join("elan"))
@@ -786,6 +787,252 @@ fn sync_gets_the_mathlib_cache_and_then_does_nothing() {
         ),
         "{text}"
     );
+}
+
+/// The variables of a `get` that downloads from `server` only, and asks
+/// for the `leantar` of tamnd/leantar there too.
+#[cfg(target_os = "linux")]
+fn fork_vars(server: &common::CacheServer, leantar: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("MATHLIB_CACHE_GET_URL", server.url.clone()),
+        ("ZAN_LEANTAR", leantar.to_owned()),
+        ("ZAN_LEANTAR_URL", server.url.clone()),
+        ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("HTTP_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ALL_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ZAN_HTTP_TIMEOUT", "5".to_owned()),
+    ]
+}
+
+// zan uses the fork only on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_leantar_archive_with_another_hash_leaves_the_toolchain_leantar() {
+    if !git_works() {
+        return;
+    }
+    let mut r = Repos::new();
+    let url = r.mathlib();
+    let ws = r.workspace("mathlib", &url);
+    fs::write(ws.join("lean-toolchain"), format!("{V36}\n")).unwrap();
+    r.ok(&ws, &["sync", "--no-artifacts"]);
+    // The server sends its `.ltar` file for each request, also for the
+    // archive of tamnd/leantar, so that archive has the wrong SHA-256.
+    let server = common::CacheServer::start();
+    r.vars = fork_vars(&server, "");
+    let out = r.zan(&ws, &["--json", "cache", "get"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{json}");
+    assert_eq!(server.requests(), 2, "{text}{json}");
+    assert_eq!(r.unpacks(), 1, "{text}{json}");
+    assert!(json.contains("has the SHA-256"), "{json}");
+    assert!(json.contains(r#""leantar":"toolchain""#), "{json}");
+    let tools = r.root.join("cache/tools-v1/leantar");
+    let kept: Vec<_> = walk(&tools);
+    assert!(kept.iter().all(|p| p.is_dir()), "{kept:?}");
+
+    let bad = vec![("ZAN_LEANTAR", "fork".to_owned())];
+    r.vars = bad;
+    let out = r.zan(&ws, &["cache", "get"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("ZAN_LEANTAR must be `toolchain` or empty, not `fork`"),
+        "{text}"
+    );
+}
+
+/// The Linux targets of tamnd/leantar.
+#[cfg(target_os = "linux")]
+const FORK_TARGETS: [&str; 4] = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+];
+
+/// A Mathlib project whose store has `script`, with the file mode `mode`,
+/// as the `leantar` of tamnd/leantar. The `get` needs no download of it.
+#[cfg(target_os = "linux")]
+fn with_fork(script: &str, mode: u32) -> (Repos, PathBuf, common::CacheServer) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut r = Repos::new();
+    let url = r.mathlib();
+    let ws = r.workspace("mathlib", &url);
+    fs::write(ws.join("lean-toolchain"), format!("{V36}\n")).unwrap();
+    r.ok(&ws, &["sync", "--no-artifacts"]);
+    for target in FORK_TARGETS {
+        let dir = r
+            .root
+            .join("cache/tools-v1/leantar/v0.1.21-zan.2")
+            .join(target);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("leantar");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let server = common::CacheServer::start();
+    r.vars = fork_vars(&server, "");
+    (r, ws, server)
+}
+
+/// A `get` with a fork that fails on its batch. The `leantar` of the
+/// toolchain unpacks the batch again with `-f`, and the `get` succeeds.
+/// zan says it, and counts it in JSON, so that CI with real files can
+/// fail on it.
+///
+/// `kept` tells if the program of the fork stays in the store. zan removes
+/// it only when it did not start.
+#[cfg(target_os = "linux")]
+fn the_toolchain_leantar_unpacks_again(script: &str, mode: u32, kept: bool) {
+    if !git_works() {
+        return;
+    }
+    let (r, ws, server) = with_fork(script, mode);
+    let out = r.zan(&ws, &["--json", "cache", "get"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{json}");
+    assert_eq!(server.requests(), 1, "{text}{json}");
+    let log = fs::read_to_string(r.root.join("leantar.log")).unwrap();
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        ["-f -x --delete-corrupted -j -"],
+        "{text}{json}"
+    );
+    assert!(
+        json.contains("zan unpacks the batch again with the `leantar` of the toolchain"),
+        "{json}"
+    );
+    assert!(json.contains(r#""leantar":"fork""#), "{json}");
+    assert!(json.contains(r#""leantar_failures":1"#), "{json}");
+    // The store has one program for each target, and the `get` used one.
+    let left = FORK_TARGETS
+        .iter()
+        .filter(|target| {
+            r.root
+                .join("cache/tools-v1/leantar/v0.1.21-zan.2")
+                .join(target)
+                .join("leantar")
+                .is_file()
+        })
+        .count();
+    assert_eq!(left, if kept { 4 } else { 3 }, "{text}{json}");
+    assert_eq!(
+        json.contains("because it did not start, so the next `get` downloads it again"),
+        !kept,
+        "{json}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_that_cannot_run_leaves_the_batch_to_the_toolchain_leantar() {
+    the_toolchain_leantar_unpacks_again("#!/bin/sh\nexit 0\n", 0o644, false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_that_fails_after_half_of_the_files_leaves_the_batch_to_the_toolchain_leantar() {
+    // The fork puts the trace in place, as leantar 0.1.21 renames it
+    // first, and stops before the other files.
+    let lib = ".lake/packages/mathlib/.lake/build/lib/lean";
+    the_toolchain_leantar_unpacks_again(
+        &format!(
+            "#!/bin/sh\ncat > /dev/null\nmkdir -p {lib}\necho '{{\"depHash\": \"0000000000000007\"}}' > {lib}/Mathlib.trace\nexit 1\n"
+        ),
+        0o755,
+        true,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_that_a_signal_kills_leaves_the_batch_to_the_toolchain_leantar() {
+    the_toolchain_leantar_unpacks_again("#!/bin/sh\ncat > /dev/null\nkill -9 $$\n", 0o755, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_fork_unpacks_with_nothing_of_the_toolchain() {
+    if !git_works() {
+        return;
+    }
+    let script = "#!/bin/sh\ncat > /dev/null\necho \"$*\" >> \"$(dirname \"$0\")/fork.log\"\n";
+    let (r, ws, server) = with_fork(script, 0o755);
+    // The toolchain is gone, and its install cannot reach a server. The
+    // `get` unpacks all the same, and only warns about the install.
+    fs::remove_dir_all(
+        r.root
+            .join("cache/toolchains-v1/leanprover--lean4---v4.36.0"),
+    )
+    .unwrap();
+    let out = r.zan(&ws, &["--json", "cache", "get"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}{json}");
+    assert_eq!(server.requests(), 1, "{text}{json}");
+    assert_eq!(r.unpacks(), 0, "{text}{json}");
+    let runs: Vec<String> = FORK_TARGETS
+        .iter()
+        .filter_map(|target| {
+            fs::read_to_string(
+                r.root
+                    .join("cache/tools-v1/leantar/v0.1.21-zan.2")
+                    .join(target)
+                    .join("fork.log"),
+            )
+            .ok()
+        })
+        .collect();
+    assert_eq!(runs, ["-x --delete-corrupted -j -\n"], "{text}{json}");
+    assert!(json.contains(r#""leantar":"fork""#), "{json}");
+    assert!(json.contains(r#""leantar_failures":0"#), "{json}");
+    assert!(json.contains(r#""unpacked":1"#), "{json}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn when_both_leantars_fail_the_error_is_the_one_without_the_fork() {
+    if !git_works() {
+        return;
+    }
+    let (mut r, ws, _server) = with_fork("#!/bin/sh\ncat > /dev/null\nexit 1\n", 0o755);
+    common::write_program(
+        &r.root
+            .join("cache/toolchains-v1/leanprover--lean4---v4.36.0/bin/leantar"),
+        "#!/bin/sh\ncat > /dev/null\nexit 1\n",
+    );
+    let with = r.zan(&ws, &["cache", "get"]);
+    let fork = String::from_utf8_lossy(&with.stderr).into_owned();
+    assert_eq!(with.status.code(), Some(1), "{fork}");
+    assert!(
+        fork.contains("leantar failed with exit status: 1 on a batch of 1 files"),
+        "{fork}"
+    );
+    r.vars.push(("ZAN_LEANTAR", "toolchain".to_owned()));
+    let without = r.zan(&ws, &["cache", "get"]);
+    let toolchain = String::from_utf8_lossy(&without.stderr);
+    assert_eq!(without.status.code(), Some(1), "{toolchain}");
+    assert_eq!(fork, toolchain);
+}
+
+/// The files and directories under `dir`.
+#[cfg(target_os = "linux")]
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(walk(&path));
+        }
+        found.push(path);
+    }
+    found
 }
 
 #[cfg(unix)]
