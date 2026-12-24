@@ -98,10 +98,9 @@ pub(crate) fn get(
     let cx = Context::new(global)?;
     let started = Instant::now();
     let got = get_with(&cx, args, None, &[], global, out)?;
-    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "false");
     // Mathlib's own `lake exe cache get` has no `--needed`.
     if cfg!(windows)
-        && !ci
+        && !in_ci()
         && matches!(got, Got::Done)
         && !cx.cwd.join("Mathlib.lean").is_file()
         && slow_full_get(args, started.elapsed())
@@ -109,6 +108,11 @@ pub(crate) fn get(
         out.note(NEEDED_HINT);
     }
     Ok(())
+}
+
+/// Whether zan runs in CI: `CI` is set, and not to `false`.
+pub(crate) fn in_ci() -> bool {
+    std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "false")
 }
 
 /// A `zan cache get` for all of Mathlib that takes this time or longer is
@@ -597,6 +601,7 @@ fn mathlib(
             used,
         );
         save_record(&project, name, &summary, options);
+        build_probe(&project, toolchain, name, store_root, out);
         return Ok(Got::Done);
     }
     let fork = start_fork(plan, global, toolchain, &display);
@@ -645,7 +650,35 @@ fn mathlib(
         fork.used(),
     );
     save_record(&project, name, &summary, options);
+    build_probe(&project, toolchain, name, store_root, out);
     Ok(Got::Done)
+}
+
+/// After the summary of a get, build the probe that `lake setup-file`
+/// needs for the answer of zan (see `setup::native::build_probe`). This
+/// waits for the toolchain install of `name`, as [`Install::end`] does
+/// after the get. If the install failed, zan builds nothing, and
+/// [`Install::end`] gives the warning.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn build_probe(
+    project: &Project,
+    toolchain: &Toolchain<'_, '_>,
+    name: &str,
+    store_root: &Path,
+    out: &Output,
+) {
+    #[cfg(unix)]
+    {
+        if !crate::setup::native::may_build_probe(out) {
+            return;
+        }
+        if toolchain.known().is_none() {
+            out.note(&format!("waiting for the install of {name} to finish"));
+        }
+        if let Ok(dir) = toolchain.dir() {
+            crate::setup::native::build_probe(project.root(), dir, store_root, out);
+        }
+    }
 }
 
 /// The shared lock on the Mathlib archives of the store, which the get

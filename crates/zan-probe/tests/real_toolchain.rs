@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zan_probe::{Error, Limit, Limits, Probe, Request, Toolchain};
 
@@ -99,6 +99,28 @@ fn a_second_copy_of_the_toolchain_uses_the_same_probe() {
     assert_eq!(loaded.output.name(), Some("hello"));
     assert_eq!(steps.len(), 1);
     assert!(steps[0].starts_with("Read"));
+}
+
+/// Five builds of the probe, each in a new tool directory, and their
+/// median: the time that a `zan cache get` adds once for each toolchain.
+#[test]
+#[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
+#[allow(clippy::print_stderr)]
+fn the_time_of_a_probe_build() {
+    let Some(tc) = toolchain_dir() else { return };
+    let toolchain = Toolchain::open(&tc).unwrap();
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = Probe::new(tmp.path().join("tools"), tmp.path().join("cache"));
+        let start = Instant::now();
+        probe.program(&toolchain).unwrap();
+        times.push(start.elapsed().as_secs_f64());
+    }
+    let text: Vec<String> = times.iter().map(|t| format!("{t:.2}")).collect();
+    eprintln!("probe builds in seconds: {}", text.join(" "));
+    times.sort_by(f64::total_cmp);
+    eprintln!("median of 5 probe builds: {:.2} s", times[2]);
 }
 
 /// Compile one module of `ws` with the toolchain's `lean`.
