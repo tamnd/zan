@@ -17,6 +17,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Fixed
 
 - If you save a source file of Lean with "Overwrite" in VS Code, the file changes in each toolchain that has the same file. `zan doctor` now finds such a file and gives the command that puts the right content back: `zan toolchain install` with the names of these toolchains. Before, that command said "already installed", and a new toolchain also got the changed file.
+- `zan plan` said "The plan is exact" when Lake's `translate-config` read a lakefile in place of the probe, as for each package on Windows, and a module of that package had no trace or a changed source. zan cannot see the facets and custom targets of such a package, so such a module is now "unknown". For a module of a dependency that should come from the cache, the build gate now warns in place of a Z0201 stop, and the warning names `zan cache get` when the build files are not on the disk.
 
 ## 0.0.11 - 2026-12-24
 

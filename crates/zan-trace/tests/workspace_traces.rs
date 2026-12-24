@@ -58,6 +58,7 @@ fn lib(dir: &Path, name: &str) -> Library {
         needs: Vec::new(),
         unknown: None,
         checkout: None,
+        hidden: None,
         native: Native::of_name(name),
     }
 }
@@ -802,6 +803,43 @@ fn a_package_that_lake_checks_out_is_unknown() {
             "{change}"
         );
         assert_eq!(checkout("Pre"), change == "a new import", "{change}");
+    }
+}
+
+/// A library that Lake may build in a way that zan does not see is unknown,
+/// also for a module with no trace or with a changed source. A setting that
+/// zan does not know only hides the hash: Lake builds such a module.
+#[test]
+fn a_hidden_library_is_unknown_also_where_a_setting_builds() {
+    let tag = "v4.37.0";
+    let dir = copy(tag);
+    append(&dir.path().join("pmod").join("Pmod").join("A.lean"));
+    std::fs::remove_file(dir.path().join("pmod/Plain.trace")).unwrap();
+    for hidden in [false, true] {
+        let mut ws = workspace(dir.path(), tag);
+        for lib in &mut ws.packages[1].libs {
+            if hidden {
+                lib.hidden = Some("a facet".to_owned());
+            } else {
+                lib.unknown = Some("`buildType`".to_owned());
+            }
+        }
+        let reports = trace_workspace(&ws);
+        for module in ["Pmod.A", "Plain", "Pre"] {
+            let action = action_of(&reports, module);
+            if hidden {
+                assert!(
+                    matches!(action, Action::Unknown(why @ Unknown::Hidden(_)) if why.kind() == "hidden"),
+                    "{module}: {action:?}"
+                );
+            } else if module != "Pre" {
+                assert!(matches!(action, Action::Builds(_)), "{module}: {action:?}");
+            }
+        }
+        assert_eq!(class_of(&reports, "Plain"), &Class::NoTrace);
+        // `Dep` is in another package.
+        assert_eq!(class_of(&reports, "Dep"), &Class::SameTree);
+        assert_eq!(action_of(&reports, "Dep"), &Action::UpToDate);
     }
 }
 
