@@ -478,3 +478,84 @@ fn checkout_with_a_missing_object_leaves_nothing() {
     );
     assert_eq!(names(dir.path()), ["cache"]);
 }
+
+/// Change a file as VS Code does with "Overwrite": make it writable, then
+/// write into it. The object behind a hard link changes too.
+fn overwrite(path: &Path, bytes: &[u8]) {
+    make_writable(path);
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn adopt_replaces_a_damaged_object() {
+    let (_dir, store) = store();
+    let first = store.staging("install").unwrap();
+    sample(first.path());
+    let one = store.adopt(first.path()).unwrap();
+    let id = ObjectId::of(b"license");
+    let object = store.object_path(&id, false);
+    let changed = first.path().join("LICENSE");
+    overwrite(&changed, b"LICENSE");
+    assert_eq!(fs::read(&object).unwrap(), b"LICENSE");
+
+    let second = store.staging("install").unwrap();
+    sample(second.path());
+    let two = store.adopt(second.path()).unwrap();
+    assert_eq!(one.tree.id(), two.tree.id());
+    assert_eq!((two.new_objects, two.shared), (1, 3));
+    store.verify_object(&id, false).unwrap();
+    assert!(is_read_only(&object));
+    let good = second.path().join("LICENSE");
+    assert_eq!(fs::read(&good).unwrap(), b"license");
+    assert!(is_read_only(&good));
+    // The first directory has the old object until zan restores the file.
+    assert_eq!(fs::read(&changed).unwrap(), b"LICENSE");
+    assert!(store.restore_file(&changed, &id, false).unwrap());
+    assert_eq!(fs::read(&changed).unwrap(), b"license");
+    assert!(is_read_only(&changed));
+    #[cfg(unix)]
+    assert_eq!(inode(&changed), inode(&object));
+    drop((first, second));
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
+}
+
+#[test]
+fn put_replaces_a_damaged_object() {
+    let (_dir, store) = store();
+    let object = store.put_bytes(b"data", false).unwrap();
+    let path = store.object_path(&object.id, false);
+    overwrite(&path, b"DATA");
+    let file = store.root().join("file");
+    fs::write(&file, b"DATA").unwrap();
+    assert!(!store.restore_file(&file, &object.id, false).unwrap());
+    assert_eq!(fs::read(&file).unwrap(), b"DATA");
+
+    assert!(store.put_bytes(b"data", false).unwrap().added);
+    store.verify_object(&object.id, false).unwrap();
+    assert!(is_read_only(&path));
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
+}
+
+#[test]
+fn a_read_only_object_with_a_wrong_size_is_replaced() {
+    let (_dir, store) = store();
+    let object = store.put_bytes(b"data", false).unwrap();
+    let path = store.object_path(&object.id, false);
+    overwrite(&path, b"");
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    assert!(store.put_bytes(b"data", false).unwrap().added);
+    store.verify_object(&object.id, false).unwrap();
+    assert!(is_read_only(&path));
+}
+
+#[test]
+fn a_writable_object_with_the_right_content_stays() {
+    let (_dir, store) = store();
+    let object = store.put_bytes(b"data", false).unwrap();
+    let path = store.object_path(&object.id, false);
+    make_writable(&path);
+    assert!(!store.put_bytes(b"data", false).unwrap().added);
+    assert!(is_read_only(&path));
+}

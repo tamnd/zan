@@ -29,6 +29,9 @@ fn client() -> Client {
     .unwrap()
 }
 
+/// The source file of Lean in each release.
+const SOURCE: &[u8] = b"prelude";
+
 fn archive(version: &str) -> Vec<u8> {
     let top = format!("lean-{version}-linux");
     let tar = Tar::new()
@@ -41,6 +44,8 @@ fn archive(version: &str) -> Vec<u8> {
             &format!("{top}/lib/libshared.a"),
             b"the same in each release",
         )
+        .dir(&format!("{top}/src/"))
+        .file(&format!("{top}/src/Init.lean"), SOURCE)
         .finish();
     zstd(&tar)
 }
@@ -123,7 +128,12 @@ fn entries(dir: &Path) -> Vec<String> {
 /// Each file of an installed toolchain is read-only, so that an editor does
 /// not change the source of Lean.
 fn assert_read_only(toolchain: &Path) {
-    for file in ["bin/lean", "lib/Init.olean", "lib/libshared.a"] {
+    for file in [
+        "bin/lean",
+        "lib/Init.olean",
+        "lib/libshared.a",
+        "src/Init.lean",
+    ] {
         let path = toolchain.join(file);
         assert!(
             fs::metadata(&path).unwrap().permissions().readonly(),
@@ -157,7 +167,7 @@ fn install_list_uninstall() {
         s.dirs.toolchains().join("leanprover--lean4---v4.0.0")
     );
     assert_eq!(first.receipt.name, "leanprover/lean4:v4.0.0");
-    assert_eq!(first.receipt.files, 3);
+    assert_eq!(first.receipt.files, 4);
     assert_eq!(first.shared_bytes, 0);
     assert_eq!(first.download_size, a.len() as u64);
     assert_eq!(events.first(), Some(&Event::Downloading));
@@ -188,7 +198,7 @@ fn install_list_uninstall() {
     assert_eq!(again, Outcome::Present(first.path.clone()));
     assert_eq!(server.requests().len(), 1);
 
-    // The second release shares bin/lean and lib/libshared.a with the first.
+    // The second release shares all files but lib/Init.olean with the first.
     let target = zan_toolchain::resolve(
         "leanprover/lean4:v4.1.0",
         cwd(),
@@ -203,7 +213,7 @@ fn install_list_uninstall() {
     };
     assert_eq!(
         second.shared_bytes,
-        (b"#!/bin/sh\necho lean\n".len() + b"the same in each release".len()) as u64
+        (b"#!/bin/sh\necho lean\n".len() + b"the same in each release".len() + SOURCE.len()) as u64
     );
 
     // A file that is a link to an object of the first release is read-only too.
@@ -314,8 +324,8 @@ fn wrong_tree_installs_nothing() {
     let a = archive("4.0.0");
     let server = serve(vec![("/v4.0.0/lean-4.0.0-linux.tar.zst".into(), a.clone())]);
     let unpacked = Unpacked {
-        size: 5 + 24 + 20,
-        entries: 5,
+        size: 5 + 24 + 20 + 7,
+        entries: 7,
         tree: [9; 32],
     };
     let catalogue = catalogue(&server, &[("4.0.0", &a)], Some(unpacked));
@@ -391,4 +401,86 @@ fn a_mirror_serves_the_archive_and_the_catalogue_checks_it() {
         "{text}"
     );
     assert!(e.hints().iter().any(|h| h.contains("mirror")), "{text}");
+}
+
+/// VS Code changes a read-only file when the user selects "Overwrite": it
+/// makes the file writable and writes into it. The file is a hard link, so
+/// each toolchain with the same file changes.
+#[expect(
+    clippy::permissions_set_readonly_false,
+    reason = "the test changes the file as VS Code does"
+)]
+fn overwrite(path: &Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions).unwrap();
+    fs::write(path, b"changed").unwrap();
+}
+
+#[test]
+fn an_install_puts_a_changed_source_file_back() {
+    let (a, b) = (archive("4.0.0"), archive("4.1.0"));
+    let server = serve(vec![
+        ("/v4.0.0/lean-4.0.0-linux.tar.zst".into(), a.clone()),
+        ("/v4.1.0/lean-4.1.0-linux.tar.zst".into(), b.clone()),
+    ]);
+    let catalogue = catalogue(&server, &[("4.0.0", &a), ("4.1.0", &b)], None);
+    let s = setup();
+    let client = client();
+    let install = |version: &str| {
+        let target = zan_toolchain::resolve(version, cwd(), &catalogue, Platform::Linux).unwrap();
+        zan_toolchain::install(&s.store, &client, &target, &mut |_| {}).unwrap()
+    };
+    let changed = |toolchain: &Path| -> Vec<PathBuf> {
+        let receipt = zan_toolchain::Receipt::read(toolchain).unwrap().unwrap();
+        let tree = s.store.tree(&receipt.tree).unwrap();
+        zan_toolchain::changed_sources(toolchain, &tree)
+            .into_iter()
+            .map(|file| file.path)
+            .collect()
+    };
+    let paths = ["4.0.0", "4.1.0"].map(|version| match install(version) {
+        Outcome::Installed(done) => done.path,
+        other => panic!("not installed: {other:?}"),
+    });
+    let sources = paths.clone().map(|path| path.join("src/Init.lean"));
+    assert_eq!(changed(&paths[0]), Vec::<PathBuf>::new());
+
+    overwrite(&sources[0]);
+    for (path, source) in paths.iter().zip(&sources) {
+        // First the check: a read updates the directory entry on NTFS.
+        assert_eq!(changed(path), std::slice::from_ref(source));
+        assert_eq!(fs::read(source).unwrap(), b"changed");
+    }
+
+    // The object is damaged, so the first repair downloads the archive.
+    assert_eq!(
+        install("4.0.0"),
+        Outcome::Repaired {
+            path: paths[0].clone(),
+            files: vec![sources[0].clone()],
+        }
+    );
+    assert_eq!(server.requests().len(), 3);
+    assert_eq!(fs::read(&sources[0]).unwrap(), SOURCE);
+    assert_eq!(changed(&paths[0]), Vec::<PathBuf>::new());
+    assert_eq!(changed(&paths[1]), std::slice::from_ref(&sources[1]));
+
+    // The second repair takes the file from the store.
+    assert!(matches!(install("4.1.0"), Outcome::Repaired { .. }));
+    assert_eq!(server.requests().len(), 3);
+    for (path, source) in paths.iter().zip(&sources) {
+        assert_eq!(fs::read(source).unwrap(), SOURCE);
+        assert_eq!(changed(path), Vec::<PathBuf>::new());
+        assert_read_only(path);
+    }
+    assert_eq!(entries(s.store.tmp()), Vec::<String>::new());
+    assert_eq!(install("4.0.0"), Outcome::Present(paths[0].clone()));
+
+    // An editor that puts the mode back is found by the time of the file.
+    overwrite(&sources[1]);
+    let mut permissions = fs::metadata(&sources[1]).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&sources[1], permissions).unwrap();
+    assert_eq!(changed(&paths[1]), std::slice::from_ref(&sources[1]));
 }

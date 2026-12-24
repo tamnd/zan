@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zan_fs::{AtomicOptions, LockError, LockFile, LockOptions};
 
+use crate::adopt::set_read_only_path;
 use crate::error::Error;
 use crate::id::{ObjectId, TreeId};
 use crate::tree::{Node, Tree};
@@ -139,7 +140,7 @@ impl Store {
     /// Add the bytes as an object.
     pub fn put_bytes(&self, bytes: &[u8], exec: bool) -> Result<Object, Error> {
         let id = ObjectId::of(bytes);
-        if self.reuse_object(&id, exec)? {
+        if self.reuse_object(&id, exec, bytes.len() as u64)? {
             return Ok(Object {
                 id,
                 exec,
@@ -196,7 +197,7 @@ impl Store {
                 actual: id,
             });
         }
-        if self.reuse_object(&id, exec)? {
+        if self.reuse_object(&id, exec, size)? {
             drop(file);
             return Ok(Object {
                 id,
@@ -210,7 +211,7 @@ impl Store {
             .map_err(Error::io("set the time of", &part))?;
         set_read_only(&file, exec).map_err(Error::io("set the permissions of", &part))?;
         drop(file);
-        let added = self.commit_object(&part, &id, exec)?;
+        let added = self.commit_object(&part, &id, exec, size)?;
         guard.0 = None;
         Ok(Object {
             id,
@@ -225,9 +226,10 @@ impl Store {
     /// grace period, so the object stays while the caller links it into a
     /// new tree. The check and the refresh hold the prune lock shared, so a
     /// prune cannot delete the object between them. A new object needs no
-    /// lock.
-    fn reuse_object(&self, id: &ObjectId, exec: bool) -> Result<bool, Error> {
-        if !self.has_object(id, exec) {
+    /// lock. The result is also `false` for a damaged object (see
+    /// [`Store::object_state`]), and the caller then replaces it.
+    fn reuse_object(&self, id: &ObjectId, exec: bool, size: u64) -> Result<bool, Error> {
+        if self.object_state(id, exec, size)? != State::Good {
             return Ok(false);
         }
         let _lock = self.keep_lock()?;
@@ -238,6 +240,55 @@ impl Store {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Whether the store has the object, and whether another program changed
+    /// it. `size` is the size of the content of `id`.
+    ///
+    /// Each object is read-only. An editor that saves a file of a toolchain
+    /// makes it writable first, and the file is a hard link to the object. So
+    /// zan reads an object again only if it is writable or has another size.
+    /// If the content is right, zan makes the object read-only again.
+    pub(crate) fn object_state(
+        &self,
+        id: &ObjectId,
+        exec: bool,
+        size: u64,
+    ) -> Result<State, Error> {
+        let path = self.object_path(id, exec);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => meta,
+            _ => return Ok(State::Missing),
+        };
+        let mut permissions = meta.permissions();
+        if permissions.readonly() && meta.len() == size {
+            return Ok(State::Good);
+        }
+        match self.verify_object(id, exec) {
+            Ok(()) => {
+                // An object of another user stays writable, and the next
+                // install reads it again.
+                let _ = set_read_only_path(&path, exec);
+                Ok(State::Good)
+            }
+            Err(Error::Corrupt { .. }) => {
+                // Windows does not replace a read-only file.
+                if cfg!(windows) && permissions.readonly() {
+                    #[expect(
+                        clippy::permissions_set_readonly_false,
+                        reason = "the object is about to be replaced"
+                    )]
+                    permissions.set_readonly(false);
+                    fs::set_permissions(&path, permissions)
+                        .map_err(Error::io("set the permissions of", &path))?;
+                }
+                Ok(State::Damaged)
+            }
+            Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(State::Missing)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// [`Store::reuse_object`] for a tree at `path`.
@@ -292,8 +343,14 @@ impl Store {
     /// Move a finished file to its object path. The file must have the
     /// content of `id` and must be read-only. Returns `false` if the object
     /// was in the store before, and then the file is deleted. In both cases
-    /// the object is young when this returns.
-    fn commit_object(&self, file: &Path, id: &ObjectId, exec: bool) -> Result<bool, Error> {
+    /// the object is young when this returns. A damaged object is replaced.
+    fn commit_object(
+        &self,
+        file: &Path,
+        id: &ObjectId,
+        exec: bool,
+        size: u64,
+    ) -> Result<bool, Error> {
         let target = self.object_path(id, exec);
         let shard = self.shard(&target)?;
         let mut waits = zan_fs::BusyWait::new();
@@ -321,7 +378,7 @@ impl Store {
             };
             // On Windows a rename onto a read-only file fails. The object is
             // there, and its content is the same.
-            if self.reuse_object(id, exec)? {
+            if self.reuse_object(id, exec, size)? {
                 remove_file(file)?;
                 return Ok(false);
             }
@@ -749,6 +806,17 @@ pub(crate) fn hash_reader<R: Read>(mut reader: R) -> io::Result<(ObjectId, u64)>
         }
     }
     Ok((ObjectId::from(hasher.finalize()), size))
+}
+
+/// The result of [`Store::object_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    /// The store does not have the object.
+    Missing,
+    /// The object is there.
+    Good,
+    /// The file is there with another content.
+    Damaged,
 }
 
 #[cfg(unix)]

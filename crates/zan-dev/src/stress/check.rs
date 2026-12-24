@@ -277,7 +277,7 @@ fn reinstall(root: &Path, store: &Store, port: u16, problems: &mut Vec<String>) 
         let tree = |store: &Store| -> Result<(TreeId, std::path::PathBuf)> {
             let path = match zan_toolchain::install(store, &client, &target, &mut |_| {})? {
                 Outcome::Installed(installed) => installed.path,
-                Outcome::Present(path) => path,
+                Outcome::Present(path) | Outcome::Repaired { path, .. } => path,
             };
             let receipt = Receipt::read(&path)?.ok_or("the toolchain has no receipt")?;
             Ok((receipt.tree, path))

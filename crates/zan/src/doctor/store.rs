@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use zan_errors::Code;
 use zan_fs::LinkMode;
 use zan_output::format;
-use zan_store::{ObjectId, TMP, TMP_AGE};
-use zan_toolchain::{GcRequest, KEEP_DAYS, Source, projects};
+use zan_store::{ObjectId, TMP, TMP_AGE, Tree};
+use zan_toolchain::{GcRequest, InstalledToolchain, KEEP_DAYS, Source, projects};
 use zan_version::ToolchainName;
 
 use super::{Check, Doctor};
@@ -25,10 +25,11 @@ const SAMPLE: usize = 1000;
 const LOW_DISK: u64 = 5 << 30;
 
 /// The trees of the installed toolchains, the active one and the unused
-/// ones.
-pub(super) fn toolchains(d: &mut Doctor<'_>) {
+/// ones. The result has the changed source files of Lean, for [`store`].
+pub(super) fn toolchains(d: &mut Doctor<'_>) -> Changed {
+    let mut changed = Changed::default();
     let Some(cx) = &d.cx else {
-        return;
+        return changed;
     };
     let list = match zan_toolchain::installed(&cx.dirs) {
         Ok(list) => list,
@@ -38,7 +39,7 @@ pub(super) fn toolchains(d: &mut Doctor<'_>) {
                 "list",
                 e.to_diagnostic().message(),
             ));
-            return;
+            return changed;
         }
     };
     let mut checks = Vec::new();
@@ -51,10 +52,13 @@ pub(super) fn toolchains(d: &mut Doctor<'_>) {
             (Some(_), None) => Some("the store does not exist".to_owned()),
             (Some(receipt), Some(store)) => {
                 bytes += receipt.bytes;
-                store
-                    .tree(&receipt.tree)
-                    .err()
-                    .map(|e| e.to_diagnostic().message().to_owned())
+                match store.tree(&receipt.tree) {
+                    Ok(tree) => {
+                        changed.add(toolchain, &tree);
+                        None
+                    }
+                    Err(e) => Some(e.to_diagnostic().message().to_owned()),
+                }
             }
         };
         if cfg!(target_os = "macos") {
@@ -69,6 +73,7 @@ pub(super) fn toolchains(d: &mut Doctor<'_>) {
             );
         }
     }
+    checks.extend(changed.check(d));
     let elan = list.iter().filter(|t| t.source == Source::Elan).count();
     let mut detail = if count == 0 {
         "no toolchains of zan".to_owned()
@@ -78,7 +83,10 @@ pub(super) fn toolchains(d: &mut Doctor<'_>) {
             format::bytes(bytes)
         )
     } else {
-        format!("{count} installed, {} with problems", checks.len())
+        format!(
+            "{count} installed, {}",
+            format::count(checks.len() as u64, "problem", "problems")
+        )
     };
     if elan > 0 {
         let _ = write!(detail, ", {elan} of elan");
@@ -87,6 +95,52 @@ pub(super) fn toolchains(d: &mut Doctor<'_>) {
     d.checks.extend(checks);
     active_toolchain(d);
     unused(d);
+    changed
+}
+
+/// The toolchains in which an editor changed source files of Lean.
+#[derive(Default)]
+pub(super) struct Changed {
+    names: Vec<String>,
+    files: Vec<PathBuf>,
+    objects: HashSet<ObjectId>,
+}
+
+impl Changed {
+    fn add(&mut self, toolchain: &InstalledToolchain, tree: &Tree) {
+        let found = zan_toolchain::changed_sources(&toolchain.path, tree);
+        if found.is_empty() {
+            return;
+        }
+        self.names.push(toolchain.name.clone());
+        for file in found {
+            self.files.push(file.path);
+            self.objects.insert(file.object);
+        }
+    }
+
+    /// The command that puts the right files back. A change in one toolchain
+    /// is also in each other toolchain with the same file, so the command
+    /// names all of them.
+    fn fix(&self) -> String {
+        format!("`zan toolchain install {}`", self.names.join(" "))
+    }
+
+    fn check(&self, d: &Doctor<'_>) -> Option<Check> {
+        let first = self.files.first()?;
+        let what = match self.files.len() {
+            1 => format!("a source file of Lean changed: {}", d.show(first)),
+            count => format!(
+                "{count} source files of Lean changed, for example {}",
+                d.show(first)
+            ),
+        };
+        let names = self.names.join(", ");
+        Some(
+            Check::warn("toolchains", "sources", format!("{names}: {what}"))
+                .fix(format!("{} puts the right content back", self.fix())),
+        )
+    }
 }
 
 /// A warning for a toolchain whose programs or libraries are hard links
@@ -240,7 +294,7 @@ fn unused(d: &mut Doctor<'_>) {
 }
 
 /// The layout of the store, `tmp/`, a sample of objects and the free disk.
-pub(super) fn store(d: &mut Doctor<'_>) {
+pub(super) fn store(d: &mut Doctor<'_>, changed: &Changed) {
     let Some(cx) = &d.cx else {
         return;
     };
@@ -293,23 +347,7 @@ pub(super) fn store(d: &mut Doctor<'_>) {
             format::count(checked, "object", "objects")
         );
     } else {
-        let names: BTreeSet<&str> = corrupt.iter().map(|(_, name)| name.as_str()).collect();
-        let names: Vec<&str> = names.into_iter().collect();
-        checks.push(
-            Check::fail(
-                "store",
-                "objects",
-                format!(
-                    "{} of {checked} re-hashed objects are corrupt, for example {}",
-                    corrupt.len(),
-                    d.show(&corrupt[0].0)
-                ),
-            )
-            .fix(format!(
-                "delete the corrupt objects, then run `zan toolchain uninstall` and `zan toolchain install` for {}",
-                names.join(", ")
-            )),
-        );
+        checks.push(corrupt_objects(d, checked, &corrupt, changed));
     }
     #[cfg(unix)]
     if d.args.deep {
@@ -337,6 +375,30 @@ pub(super) fn store(d: &mut Doctor<'_>) {
     }
     d.push(Check::ok("store", "root", detail));
     d.checks.extend(checks);
+}
+
+/// The check for the `corrupt` objects of `checked` re-hashed ones.
+fn corrupt_objects(d: &Doctor<'_>, checked: u64, corrupt: &[Corrupt], changed: &Changed) -> Check {
+    let fix = if corrupt.iter().all(|c| changed.objects.contains(&c.object)) {
+        changed.fix()
+    } else {
+        let names: BTreeSet<&str> = corrupt.iter().map(|c| c.toolchain.as_str()).collect();
+        let names: Vec<&str> = names.into_iter().collect();
+        format!(
+            "delete the corrupt objects, then run `zan toolchain uninstall` and `zan toolchain install` for {}",
+            names.join(", ")
+        )
+    };
+    Check::fail(
+        "store",
+        "objects",
+        format!(
+            "{} of {checked} re-hashed objects are corrupt, for example {}",
+            corrupt.len(),
+            d.show(&corrupt[0].path)
+        ),
+    )
+    .fix(fix)
 }
 
 /// Hashes each file of the package trees in the store (`--deep` only).
@@ -612,14 +674,21 @@ fn toolchain_objects(d: &Doctor<'_>, store: &zan_store::Store) -> Vec<(ObjectId,
     objects
 }
 
+/// An object with a wrong content.
+struct Corrupt {
+    object: ObjectId,
+    path: PathBuf,
+    /// The name of a toolchain that uses the object.
+    toolchain: String,
+}
+
 /// Re-hash a sample of `objects`, or all of them with `deep`. Gives the
-/// number of objects that zan read and the paths of the corrupt ones with
-/// the name of a toolchain that uses them.
+/// number of objects that zan read and the corrupt ones.
 fn rehash(
     store: &zan_store::Store,
     objects: &[(ObjectId, bool, String)],
     deep: bool,
-) -> (u64, Vec<(PathBuf, String)>) {
+) -> (u64, Vec<Corrupt>) {
     let step = if deep {
         1
     } else {
@@ -630,7 +699,11 @@ fn rehash(
     for (id, exec, name) in objects.iter().step_by(step) {
         checked += 1;
         if store.verify_object(id, *exec).is_err() {
-            corrupt.push((store.object_path(id, *exec), name.clone()));
+            corrupt.push(Corrupt {
+                object: *id,
+                path: store.object_path(id, *exec),
+                toolchain: name.clone(),
+            });
         }
     }
     (checked, corrupt)

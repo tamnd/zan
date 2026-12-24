@@ -326,8 +326,8 @@ pub(crate) fn run(args: &DoctorArgs, global: &GlobalArgs, out: &Output) -> ExitC
     install::install(&mut doctor);
     install::path(&mut doctor);
     install::elan(&mut doctor);
-    store::toolchains(&mut doctor);
-    store::store(&mut doctor);
+    let changed = store::toolchains(&mut doctor);
+    store::store(&mut doctor, &changed);
     store::link_mode(&mut doctor);
     store::project(&mut doctor);
     build_gate(&mut doctor);

@@ -321,6 +321,23 @@ fn install_one(
             show_present(&canonical, &path, out);
             Ok(path)
         }
+        Outcome::Repaired { path, files } => {
+            out.event(
+                &Event::new("toolchain.repaired", out.elapsed_ms())
+                    .field("name", canonical.as_str())
+                    .field("path", path.display().to_string())
+                    .field("files", files.len() as u64),
+            );
+            out.summary(&format!(
+                "Put back {} of {canonical}",
+                format::count(
+                    files.len() as u64,
+                    "changed source file",
+                    "changed source files"
+                )
+            ));
+            Ok(path)
+        }
         Outcome::Installed(done) => {
             out.event(
                 &Event::new("toolchain.installed", out.elapsed_ms())

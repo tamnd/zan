@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zan_fetch::{Expected, ExtractOptions, Limits, Sha256};
 use zan_fs::LockOptions;
-use zan_store::{ObjectId, Store, TreeId};
+use zan_store::{Adopted, ObjectId, Staging, Store, TreeId};
 
+use crate::changed::{ChangedSource, changed_sources, restore};
 use crate::{Error, RECEIPT, Receipt, TOOLCHAINS, Target};
 
 /// Something that happens during an install, for progress output.
@@ -55,6 +56,14 @@ pub enum Outcome {
     Installed(Installed),
     /// The toolchain was installed before. The value is its directory.
     Present(PathBuf),
+    /// The toolchain was installed before, and an editor had changed source
+    /// files of Lean in it. They have the right content again.
+    Repaired {
+        /// The directory of the toolchain.
+        path: PathBuf,
+        /// The files that zan replaced.
+        files: Vec<PathBuf>,
+    },
 }
 
 /// Install a toolchain into the store.
@@ -66,7 +75,12 @@ pub enum Outcome {
 /// moves to `toolchains-v1/<dir>` with one rename. If the catalogue has the
 /// tree of the release, the extracted files must have the same tree.
 ///
-/// On an error nothing is left in `toolchains-v1`.
+/// If the toolchain is there, zan looks for changed source files (see
+/// [`changed_sources`]) and puts the right content back. The content comes
+/// from the store. If the object of a file is damaged too, zan downloads the
+/// archive again, and each other file of the toolchain stays as it is.
+///
+/// On an error nothing new is in `toolchains-v1`.
 pub fn install(
     store: &Store,
     client: &zan_http::Client,
@@ -81,11 +95,87 @@ pub fn install(
         on_event(Event::Waiting { pid });
     })?;
     if fs::symlink_metadata(&dest).is_ok() {
-        return Ok(Outcome::Present(dest));
+        return repair(store, client, target, dest, on_event);
     }
 
     let start = Instant::now();
-    let staging = store.staging(&format!("install-{dir}"))?;
+    let (staging, adopted) = fetch(store, client, target, on_event)?;
+    let receipt = Receipt {
+        name: target.name.to_string(),
+        tree: adopted.tree.id(),
+        files: adopted.files,
+        bytes: adopted.bytes,
+    };
+    let path = staging.path().join(RECEIPT);
+    fs::write(&path, receipt.encode()).map_err(Error::io("write", &path))?;
+    store.publish_tree(staging, &dest, &adopted.tree)?;
+    crate::gc::mark_used_in(&toolchains, &dir);
+
+    Ok(Outcome::Installed(Installed {
+        path: dest,
+        receipt,
+        sha256: target.sha256,
+        download_size: target.asset.size,
+        shared_bytes: adopted.shared_bytes,
+        new_bytes: adopted.new_bytes,
+        copies: adopted.copies,
+        elapsed: start.elapsed(),
+    }))
+}
+
+/// Put the right content back at the changed source files of the toolchain
+/// in `dest`. The caller holds the lock of the toolchain.
+fn repair(
+    store: &Store,
+    client: &zan_http::Client,
+    target: &Target<'_>,
+    dest: PathBuf,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Outcome, Error> {
+    let (tree, changed) = changed_in(store, &dest);
+    if changed.is_empty() {
+        return Ok(Outcome::Present(dest));
+    }
+    let files = changed.iter().map(|file| file.path.clone()).collect();
+    let left = restore(store, changed)?;
+    if !left.is_empty() {
+        // The download replaces the damaged objects.
+        let (_staging, adopted) = fetch(store, client, target, on_event)?;
+        if store.syncs() {
+            store.flush()?;
+        }
+        if !restore(store, left)?.is_empty() {
+            return Err(Error::TreeMismatch {
+                name: target.name.to_string(),
+                expected: tree,
+                actual: adopted.tree.id().to_hex(),
+            });
+        }
+    }
+    Ok(Outcome::Repaired { path: dest, files })
+}
+
+/// The tree in the receipt of the toolchain in `dir`, and its changed
+/// source files. A toolchain with no receipt or no tree has none.
+fn changed_in(store: &Store, dir: &Path) -> (String, Vec<ChangedSource>) {
+    let Ok(Some(receipt)) = Receipt::read(dir) else {
+        return Default::default();
+    };
+    let changed = store
+        .tree(&receipt.tree)
+        .map_or_else(|_| Vec::new(), |tree| changed_sources(dir, &tree));
+    (receipt.tree.to_hex(), changed)
+}
+
+/// Download the archive into a staging directory, and make its files store
+/// objects.
+fn fetch(
+    store: &Store,
+    client: &zan_http::Client,
+    target: &Target<'_>,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<(Staging, Adopted), Error> {
+    let staging = store.staging(&format!("install-{}", target.dir_name()))?;
     let expected = Expected {
         sha256: Some(Sha256(target.sha256)),
         size: Some(target.asset.size),
@@ -130,25 +220,5 @@ pub fn install(
             actual: tree.to_hex(),
         });
     }
-    let receipt = Receipt {
-        name: target.name.to_string(),
-        tree,
-        files: adopted.files,
-        bytes: adopted.bytes,
-    };
-    let path = staging.path().join(RECEIPT);
-    fs::write(&path, receipt.encode()).map_err(Error::io("write", &path))?;
-    store.publish_tree(staging, &dest, &adopted.tree)?;
-    crate::gc::mark_used_in(&toolchains, &dir);
-
-    Ok(Outcome::Installed(Installed {
-        path: dest,
-        receipt,
-        sha256: target.sha256,
-        download_size: target.asset.size,
-        shared_bytes: adopted.shared_bytes,
-        new_bytes: adopted.new_bytes,
-        copies: adopted.copies,
-        elapsed: start.elapsed(),
-    }))
+    Ok((staging, adopted))
 }
