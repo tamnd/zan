@@ -20,6 +20,7 @@ use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadErr
 
 use crate::Error;
 use crate::env::LakeEnv;
+use crate::facets;
 use crate::needs::{Raw, Rest, needs};
 
 /// Why zan does not see how Lake builds the modules of a package with a
@@ -192,6 +193,7 @@ pub fn load<S: BuildHasher>(
         Ok::<_, Error>((pkg, not_planned))
     };
     let (first, not_planned) = read(&ws.dir, &ws.config.name, root)?;
+    let mut replaced = facets::replaced(&ws.config.name, root, &setup.tag);
     let mut packages = vec![first];
     let mut targets = vec![Targets {
         not_planned,
@@ -211,11 +213,15 @@ pub fn load<S: BuildHasher>(
         let built = dir.join(text(output.package(), "buildDir").unwrap_or(BUILD_DIR));
         let download = download(&setup.env, output.package(), &pkg.entry.scope, &built);
         let (next, not_planned) = read(&dir, name, output)?;
+        replaced = replaced.or_else(|| facets::replaced(name, output, &setup.tag));
         packages.push(next);
         targets.push(Targets {
             not_planned,
             ..targets_of(output, download)
         });
+    }
+    if let Some(why) = &replaced {
+        hide_all(&mut packages, why);
     }
     let version_core = setup
         .tag
@@ -238,6 +244,33 @@ pub fn load<S: BuildHasher>(
     let mut loaded = Loaded { workspace, targets };
     resolve_needs(&mut loaded);
     Ok(loaded)
+}
+
+/// Make each library and each executable of `packages` unknown for the
+/// reason `why`: Lake may build them in a way that zan does not see, so a
+/// module with no trace or with a changed source is unknown too.
+fn hide_all(packages: &mut [Package], why: &str) {
+    let with_old = |old: Option<String>| match old {
+        Some(old) => format!("{why}; {old}"),
+        None => why.to_owned(),
+    };
+    for pkg in packages {
+        let every = pkg
+            .libs
+            .iter_mut()
+            .chain(pkg.exes.iter_mut().map(|e| &mut e.lib));
+        for lib in every {
+            lib.hidden = Some(with_old(lib.hidden.take()));
+            // The facet can also be one that makes the object files or the
+            // static library, such as `module.c.o` or `lean_lib.static`,
+            // also for a library with no modules.
+            let native = &mut lib.native;
+            native.leanc_args = Err(why.to_owned());
+            native.objects = Err(why.to_owned());
+            native.objects_export = Err(why.to_owned());
+            native.other_objects = Some(with_old(native.other_objects.take()));
+        }
+    }
 }
 
 /// Find the targets that each library and each executable needs, now that
@@ -768,6 +801,7 @@ fn lean_options(config: &Map<String, Value>, unknown: &mut Vec<String>) -> LeanO
 pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
     let mut all = Vec::new();
     let mut targets = Vec::new();
+    let mut replaced = None;
     for (name, fields) in packages {
         let mut json = serde_json::json!({
             "schema": "zan-probe/1",
@@ -785,11 +819,16 @@ pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
         let output = ProbeOutput::parse(json.to_string().as_bytes(), 1, "0")
             .unwrap_or_else(|e| panic!("{e}"));
         let dir = Path::new("/w").join(name);
-        let (mut package, _) = package(&dir, &Name::from_strs([*name]), &output, None)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let base = Name::from_strs([*name]);
+        let (mut package, _) =
+            package(&dir, &base, &output, None).unwrap_or_else(|e| panic!("{e}"));
         natives(&mut package, &output, false);
+        replaced = replaced.or_else(|| facets::replaced(&base, &output, "v4.37.1"));
         all.push(package);
         targets.push(targets_of(&output, None));
+    }
+    if let Some(why) = &replaced {
+        hide_all(&mut all, why);
     }
     let mut loaded = Loaded {
         workspace: Workspace {
@@ -914,6 +953,55 @@ mod tests {
         let l = library(&pkg, &lib, Path::new("/w"), false, None).unwrap_or_else(|e| panic!("{e}"));
         debug.insert(Name::parse("debugAssertions"), OptionValue::Bool(false));
         assert_eq!(l.options, debug);
+    }
+
+    #[test]
+    fn a_facet_with_the_name_of_a_facet_of_lake_makes_the_workspace_unknown() {
+        let hidden = |loaded: &Loaded| -> Vec<Option<String>> {
+            loaded
+                .workspace
+                .packages
+                .iter()
+                .flat_map(|p| p.libs.iter().chain(p.exes.iter().map(|e| &e.lib)))
+                .map(|l| l.hidden.clone())
+                .collect()
+        };
+        // A facet of its own changes nothing that zan computes.
+        let own = loaded(&[
+            (
+                "app",
+                r#""lean_libs": [{"name": "App"}], "lean_exes": [{"name": "app"}]"#,
+            ),
+            (
+                "dep",
+                r#""lean_libs": [{"name": "Dep"}],
+                   "facets": [{"name": "module.mine", "on": "module"}]"#,
+            ),
+        ]);
+        assert_eq!(hidden(&own), [None, None, None]);
+        // The handwritten declaration that replaces `module.olean` in the
+        // lakefile of `dep` changes the modules of `app` too.
+        let replaced = loaded(&[
+            (
+                "app",
+                r#""lean_libs": [{"name": "App"}], "lean_exes": [{"name": "app"}]"#,
+            ),
+            (
+                "dep",
+                r#""lean_libs": [{"name": "Dep"}],
+                   "facets": [{"name": "module.mine", "on": "module"},
+                              {"name": "module.olean", "on": "module"}]"#,
+            ),
+        ]);
+        let why = "the lakefile of `dep` declares the facet `module.olean`, which replaces the facet of Lake with this name in all packages";
+        assert_eq!(
+            hidden(&replaced),
+            [
+                Some(why.to_owned()),
+                Some(why.to_owned()),
+                Some(why.to_owned())
+            ]
+        );
     }
 
     #[test]

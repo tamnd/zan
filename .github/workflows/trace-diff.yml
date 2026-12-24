@@ -42,7 +42,8 @@ name: trace_diff
 #
 # The `widget` job builds ProofWidgets on its own with each Lake version,
 # with no npm, and checks that Lake replays the job of widgetJsAll and that
-# zan computes the same traces.
+# zan computes the same traces. It also checks that a facet of a lakefile
+# with the name of a facet of Lake makes the plan unknown.
 #
 # The `tag` job checks one tested tag of zan-trace for each group of tags
 # with the same Lake source, other than v4.36.0 of the `cache` job: after
@@ -1928,6 +1929,47 @@ jobs:
           done
           [ "$(jq '.counts.differs + .counts.mismatch + .counts.recorded_differs' "$out")" = 0 ] \
             || { echo "::error::some traces differ or have a mismatch"; status=1; }
+          exit "$status"
+
+      - name: Check a facet that replaces a facet of Lake
+        env:
+          LEAN: ${{ matrix.lean }}
+        run: |
+          p="$RUNNER_TEMP/facetproj"
+          mkdir -p "$p"
+          cd "$p"
+          echo "leanprover/lean4:$LEAN" > lean-toolchain
+          echo 'def hello := 1' > Demo.lean
+          # The `module_facet` command cannot take the name of a facet of
+          # Lake, but this declaration can.
+          cat > lakefile.lean <<'EOF'
+          import Lake
+          open Lake DSL
+
+          package demo
+
+          lean_lib Demo
+
+          @[«module_facet»]
+          def oleanAgain : ModuleFacetDecl where
+            name := `module.olean
+            config := mkFacetJobConfig fun mod => do
+              logInfo s!"zan: the facet of the lakefile gives the olean of {mod.name}"
+              return Job.pure mod.oleanFile
+          EOF
+          status=0
+          # Lake runs the facet of the lakefile, and builds no .olean file.
+          lake build +Demo:olean > build.log 2>&1 \
+            || { cat build.log; echo "::error::lake build +Demo:olean failed"; exit 1; }
+          grep -qF "zan: the facet of the lakefile gives the olean of Demo" build.log \
+            || { cat build.log; echo "::error::Lake did not run the facet of the lakefile"; status=1; }
+          [ ! -e .lake/build/lib/lean/Demo.olean ] || { echo "::error::Lake built Demo.olean"; status=1; }
+          # The probe sees the facet, so the plan does not know Demo.
+          zan plan Demo > plan.txt 2>&1 || { cat plan.txt; echo "::error::zan plan failed"; exit 1; }
+          cat plan.txt
+          grep -qF "unknown: Demo: " plan.txt || { echo "::error::Demo is not unknown"; status=1; }
+          grep -qF "declares the facet \`module.olean\`, which replaces the facet of Lake" plan.txt \
+            || { echo "::error::the plan does not name the facet"; status=1; }
           exit "$status"
 
   tag:

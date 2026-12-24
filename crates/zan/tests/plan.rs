@@ -293,6 +293,58 @@ fn the_plan_of_a_static_library_has_its_object_files() {
 }
 
 impl Ws {
+    /// Put the facet declarations `facets` in each output in the cache of
+    /// the probe, as the probe writes them.
+    fn set_facets(&self, facets: &Value) {
+        let dir = self.project().join(".lake/zan/probe");
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let mut output: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            output["facets"] = facets.clone();
+            fs::write(&path, serde_json::to_vec(&output).unwrap()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_facet_that_replaces_a_facet_of_lake_makes_the_plan_unknown() {
+    let ws = Ws::new();
+    ws.plan(false);
+    ws.complete_probe_outputs();
+    // A facet of its own: zan knows what Lake builds.
+    ws.set_facets(&serde_json::json!([{"name": "module.mine", "on": "module"}]));
+    let text = ws.plan(false);
+    assert!(text.contains("The plan is exact.\n"), "{text}");
+    // Lake declares `package.artifactCache` from v4.37.0 on. The project
+    // uses v4.36.0, so this facet replaces nothing.
+    ws.set_facets(&serde_json::json!([
+        {"name": "module.mine", "on": "module"},
+        {"name": "package.artifactCache", "on": "package"}
+    ]));
+    let text = ws.plan(false);
+    assert!(text.contains("The plan is exact.\n"), "{text}");
+    // A handwritten declaration of the facet `module.olean` replaces the
+    // facet of Lake for each module (see facets.rs of zan-plan).
+    ws.set_facets(&serde_json::json!([
+        {"name": "module.mine", "on": "module"},
+        {"name": "module.olean", "on": "module"}
+    ]));
+    let text = ws.plan(false);
+    assert!(text.contains("The plan is not exact: "), "{text}");
+    assert!(text.contains("unknown: Demo: "), "{text}");
+    assert!(
+        text.contains(
+            "the lakefile of `demo` declares the facet `module.olean`, which replaces the facet of Lake with this name in all packages"
+        ),
+        "{text}"
+    );
+    same_build_dir(&ws);
+}
+
+impl Ws {
     /// Run `zan --json why-rebuild MODULE`: it must exit with 0. The result
     /// is the data of the `result` event.
     fn why_rebuild(&self, module: &str) -> Value {

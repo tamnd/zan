@@ -133,6 +133,7 @@
 
 mod config;
 pub mod env;
+mod facets;
 mod needs;
 mod plan;
 
