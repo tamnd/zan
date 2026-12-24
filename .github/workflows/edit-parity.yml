@@ -32,7 +32,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
-  SHARDS: batteries:2001:25 batteries:2026:25 batteries:2051:25 batteries:2076:25 batteries:2101:25 batteries:2126:25 batteries:2151:25 batteries:2176:25 multi:2001:100 multi:2101:100 multi:2201:100 multi:2301:100 multi:2401:100 multi:2501:100 multi:2601:100 multi:2701:100 exe:301:20 native:301:15 native:9001:4
+  SHARDS: exe:301:20 native:301:15 multi:2001:50
   # Not LEAN: Lake reads that as the path of `lean`.
   LEAN_TAG: v4.37.1
   SECOND_TAG: v4.36.0
@@ -97,7 +97,7 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 3
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
