@@ -1,0 +1,96 @@
+name: Measure image
+
+on:
+  push:
+    branches: [measure-image]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: measure-image
+  cancel-in-progress: true
+
+env:
+  ZAN: 0.0.11
+  LEAN: v4.37.1
+
+jobs:
+  sizes:
+    name: Sizes (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get install -y -q pigz zstd > /dev/null
+          df -h / /mnt; nproc
+          docker pull -q "ghcr.io/tamnd/zan:$ZAN"
+          docker history --format '{{.Size}} {{.CreatedBy}}' "ghcr.io/tamnd/zan:$ZAN"
+          docker image inspect "ghcr.io/tamnd/zan:$ZAN" --format 'RESULT base image bytes {{.Size}}'
+          id="$(docker create "ghcr.io/tamnd/zan:$ZAN")"; mkdir ~/z; docker cp "$id:/usr/local/bin/zan" ~/z/zan; docker rm "$id"
+      - name: Get Lean and Mathlib
+        run: |
+          export ZAN_CACHE_DIR="$HOME/store"
+          time ~/z/zan toolchain install "$LEAN"
+          du -sm ~/store/* | sort -rn
+          time ~/z/zan new ~/demo --mathlib="$LEAN"
+          du -sm ~/store/* | sort -rn
+          cd ~/demo; ls -la . .lake .lake/packages; du -sm .lake/* .lake/packages/* | sort -rn
+          echo "T=$(dirname "$(dirname "$(~/z/zan toolchain which lean)")")" >> "$GITHUB_ENV"
+          df -h /
+      - name: Sizes of the toolchain
+        run: |
+          du -sm "$T" "$T"/* "$T"/lib/* "$T"/share/* | sort -rn | head -40
+          ls -laS "$T/bin" "$T/lib" "$T/lib/lean" | head -80; ls "$T"/LICENSE* "$T"/share/doc 2>/dev/null
+          python3 -I .github/measure-image/sizes.py toolchain "$T"
+      - name: Sizes of the packages
+        run: python3 -I .github/measure-image/sizes.py packages ~/demo/.lake/packages
+      - name: Licences
+        run: |
+          cd ~/demo/.lake/packages; for d in *; do echo "$d: $(ls "$d" | grep -i -E 'licen|notice|copying' | tr '\n' ' ')"; done
+      - name: Which files are needed
+        run: bash .github/measure-image/need.sh ~/demo "$T"
+
+  image:
+    name: Trial image
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+          cd .github/measure-image
+          docker build --progress=plain --target lean --build-arg LEAN="$LEAN" -t trial-lean .
+          time docker build --progress=plain --build-arg LEAN="$LEAN" --build-arg MODE=copy -t trial-copy .
+          time docker build --progress=plain --build-arg LEAN="$LEAN" --build-arg MODE=hardlink -t trial-hardlink .
+          df -h /
+      - name: Try
+        run: bash .github/measure-image/try.sh "$LEAN"
+
+  drift:
+    name: Another commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          id="$(docker create "ghcr.io/tamnd/zan:$ZAN")"; docker cp "$id:/usr/local/bin/zan" ~/zan; docker rm "$id"
+          bash .github/measure-image/drift.sh ~/zan v4.37.0 \
+            8010bf86a5c5 e802adfc3406 d1c498f425a8 6766d27c5740 v4.37.1
