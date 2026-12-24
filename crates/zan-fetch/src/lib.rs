@@ -7,6 +7,10 @@
 //! directory. At the end it compares the size and the SHA-256 with the
 //! expected values. On any error the directory is deleted.
 //!
+//! The stages run at the same time: one thread reads and hashes the raw
+//! bytes, one decodes them and reads the tar entries, and a few write the
+//! files. The buffers between them have a fixed limit.
+//!
 //! The archive is never stored on disk as a whole. Nothing is written
 //! outside the destination directory.
 //!
@@ -16,11 +20,13 @@
 
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
+mod ahead;
 mod error;
 mod extract;
 pub mod rules;
 pub mod tar;
 mod verify;
+mod write;
 
 pub use error::{Error, LimitKind};
 pub use extract::{ExtractOptions, Limits, MIN_MTIME, Summary, extract};
@@ -199,12 +205,16 @@ fn decode<R: Read>(
     dest: &Path,
     options: &ExtractOptions,
 ) -> Result<Summary, Error> {
-    let input = io::Cursor::new(prefix).chain(raw);
-    let mut decoder = zstd::stream::read::Decoder::new(input).map_err(Error::Read)?;
-    decoder
-        .window_log_max(WINDOW_LOG_MAX)
-        .map_err(Error::Read)?;
-    extract::extract_into(BufReader::with_capacity(256 * 1024, decoder), dest, options)
+    ahead::read_ahead(raw, |ahead| {
+        let input = io::Cursor::new(prefix).chain(ahead);
+        let mut decoder = zstd::stream::read::Decoder::new(input).map_err(Error::Read)?;
+        decoder
+            .window_log_max(WINDOW_LOG_MAX)
+            .map_err(Error::Read)?;
+        // A read of a whole buffer of a file goes past this one.
+        let input = BufReader::with_capacity(64 * 1024, decoder);
+        extract::extract_into(input, dest, options)
+    })
 }
 
 fn remove(dest: &Path) {

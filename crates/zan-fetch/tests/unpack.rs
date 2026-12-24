@@ -310,6 +310,59 @@ fn large_file_and_multiple_frames() {
     assert_eq!(fs::read(dest.join("big")).unwrap(), big);
 }
 
+/// More files than the buffers that zan has, with sizes on both sides of
+/// the size of a buffer.
+#[test]
+fn many_files_on_many_threads() {
+    let data = |i: usize| {
+        let len = [0, 1, 700, 262_143, 262_144, 262_145, 700_000][i % 7];
+        vec![u8::try_from(i % 251).unwrap(); len]
+    };
+    let mut tar = Tar::new();
+    for i in 0..400 {
+        tar = tar.file(&format!("top/d{}/f{i}", i % 9), &data(i));
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    let archive = zstd(&tar.finish());
+    let done = zan_fetch::unpack(&archive[..], &dest, &Expected::default(), &options()).unwrap();
+    assert_eq!(done.summary.files, 400);
+    assert_eq!(done.summary.blake3.len(), 400);
+    for (i, (path, digest)) in done.summary.blake3.iter().enumerate() {
+        assert_eq!(*path, format!("d{}/f{i}", i % 9));
+        assert_eq!(*digest, *blake3::hash(&data(i)).as_bytes(), "{path}");
+        assert!(fs::read(dest.join(path)).unwrap() == data(i), "{path}");
+    }
+}
+
+/// zan cannot make the file `bad`. The archive is also damaged after it,
+/// and the error is still the one of the file, which comes first.
+#[test]
+fn a_file_that_zan_cannot_write_stops_the_unpack() {
+    let bad = "n".repeat(300);
+    let mut tar = Tar::new()
+        .file("top/good", b"good")
+        .pax(&[("path", format!("top/{bad}").as_bytes())])
+        .file("top/short", &vec![1; 600_000]);
+    for i in 0..300 {
+        tar = tar.file(&format!("top/f{i}"), &vec![2; 300_000]);
+    }
+    let mut tar = tar.finish();
+    tar.truncate(tar.len() - 100_000);
+    let root = tempfile::tempdir().unwrap();
+    let dest = root.path().join("dest");
+    let error =
+        zan_fetch::unpack(&zstd(&tar)[..], &dest, &Expected::default(), &options()).unwrap_err();
+    match error {
+        Error::Io { op, path, .. } => {
+            assert_eq!(op, "create file");
+            assert_eq!(path, dest.join(bad));
+        }
+        e => panic!("{e:?}"),
+    }
+    assert!(!dest.exists());
+}
+
 #[test]
 fn reads_in_small_pieces() {
     struct Trickle<'a>(&'a [u8]);

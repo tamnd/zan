@@ -614,3 +614,97 @@ fn after_a_stop_the_waiting_install_installs() {
     assert_eq!(entries(s.store.tmp()), Vec::<String>::new());
     assert!(lock_is_free(&s, &target.dir_name()));
 }
+
+/// An archive of v4.0.0 with about 40 MB in 300 files, so that all threads
+/// of an install have work at the same time.
+fn busy_archive() -> Vec<u8> {
+    let top = "lean-4.0.0-linux";
+    let mut tar = Tar::new().dir(&format!("{top}/"));
+    for i in 0..300 {
+        let data = server::noise([0, 5_000, 400_000][i % 3], i as u64);
+        tar = tar.file(&format!("{top}/lib/f{i}"), &data);
+    }
+    zstd(&tar.finish())
+}
+
+/// Run `test` on another thread, and fail if it does not end.
+fn in_time(test: impl FnOnce() + Send + 'static) {
+    let (ends, end) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        test();
+        let _ = ends.send(());
+    });
+    let result = end.recv_timeout(Duration::from_secs(120));
+    assert_ne!(
+        result,
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the install hangs"
+    );
+    thread.join().unwrap();
+}
+
+/// Install v4.0.0 from a server that sends `archive`. The catalogue has the
+/// size and the SHA-256 of `listed`. Nothing may be left of the install.
+fn refused(archive: &[u8], listed: &[u8]) -> Error {
+    let (server, _) = large_target(archive);
+    let catalogue = catalogue(&server, &[("4.0.0", listed)], None);
+    let s = setup();
+    let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let err = zan_toolchain::install(&s.store, &client(), &target, &mut |_| {}).unwrap_err();
+    assert_nothing_installed(&s);
+    assert!(lock_is_free(&s, &target.dir_name()));
+    err
+}
+
+// All files are on the disk when zan sees that the hash is wrong. The
+// change is in a frame that a decoder skips, so only the hash shows it.
+#[test]
+fn a_wrong_hash_at_the_end_installs_nothing() {
+    in_time(|| {
+        let mut listed = busy_archive();
+        listed.extend([0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 7]);
+        let mut sent = listed.clone();
+        *sent.last_mut().unwrap() = 8;
+        let err = refused(&sent, &listed);
+        assert_eq!(err.code(), Code::ChecksumMismatch, "{err:?}");
+    });
+}
+
+// The decoder fails in the middle, while the download and the writers run.
+#[test]
+fn a_broken_archive_installs_nothing() {
+    in_time(|| {
+        let listed = busy_archive();
+        let mut sent = listed.clone();
+        let middle = sent.len() / 2;
+        sent[middle..middle + 200_000].fill(0xff);
+        let err = refused(&sent, &listed);
+        assert_eq!(err.code(), Code::VerifyFailed, "{err:?}");
+    });
+}
+
+// A stop while the threads download, decode and write ends all of them.
+#[test]
+fn a_stop_while_all_threads_work_installs_nothing() {
+    in_time(|| {
+        let archive = busy_archive();
+        let (server, catalogue) = large_target(&archive);
+        let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+        for part in 1..10 {
+            let s = setup();
+            let stop = AtomicBool::new(false);
+            let at = archive.len() as u64 * part / 10;
+            let err =
+                zan_toolchain::install_until(&s.store, &client(), &target, &stop, &mut |event| {
+                    if matches!(event, Event::Progress(p) if p.received >= at) {
+                        stop.store(true, Ordering::Release);
+                    }
+                })
+                .unwrap_err();
+            assert!(matches!(err, Error::Stopped(_)), "{err:?}");
+            assert_nothing_installed(&s);
+            assert!(lock_is_free(&s, &target.dir_name()));
+        }
+        assert_eq!(server.requests().len(), 9);
+    });
+}

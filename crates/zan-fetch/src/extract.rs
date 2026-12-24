@@ -1,14 +1,16 @@
 //! Write the entries of a tar stream into a new directory.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, LimitKind};
 use crate::rules::Checker;
 use crate::tar::{Kind, Reader, TarError, TarErrorKind};
+use crate::write::{Mode, Task, Writers};
 
 /// 1980-01-01T00:00:00Z, the earliest time that zan sets on a file.
 pub const MIN_MTIME: u64 = 315_532_800;
@@ -119,6 +121,9 @@ pub struct Summary {
 /// rules in [`crate::rules`] before zan writes it. Symlinks are made after
 /// all files, so that no file is ever written through a symlink.
 ///
+/// This thread reads the stream, and a few other threads hash and write the
+/// files, so that a file on a slow disk does not hold back the stream.
+///
 /// On an error, `dest` can contain a part of the archive. The caller must
 /// delete it. [`crate::unpack`] does this.
 pub fn extract<R: Read>(input: R, dest: &Path, options: &ExtractOptions) -> Result<Summary, Error> {
@@ -147,13 +152,52 @@ pub(crate) fn extract_into<R: Read>(
     dest: &Path,
     options: &ExtractOptions,
 ) -> Result<Summary, Error> {
+    let mut checker = Checker::new(options.case_insensitive);
+    let mut dirs_made: HashSet<String> = HashSet::new();
+    let mut summary = thread::scope(|scope| {
+        let mut writers = Writers::start(scope, options.start_write);
+        let read = read_entries(
+            input,
+            dest,
+            options,
+            &mut checker,
+            &mut dirs_made,
+            &mut writers,
+        );
+        // All files are complete after this. An error of a writer is about
+        // an earlier entry than an error of the reader.
+        let digests = writers.finish()?;
+        let (mut summary, names) = read?;
+        summary.blake3 = names.into_iter().zip(digests).collect();
+        Ok::<_, Error>(summary)
+    })?;
+
+    checker.finish()?;
+    for (rel, target) in checker.symlinks() {
+        make_parent(dest, rel, &mut dirs_made)?;
+        let path = join(dest, rel);
+        symlink(target, &path).map_err(io_error("create symlink", &path))?;
+    }
+    summary.top = checker.top().map(str::to_owned);
+    Ok(summary)
+}
+
+/// Read the entries, make the directories, and give the files to
+/// `writers`. The result has the paths of the files in the order of the
+/// archive. It is not complete if a writer failed.
+fn read_entries<R: Read>(
+    input: R,
+    dest: &Path,
+    options: &ExtractOptions,
+    checker: &mut Checker,
+    dirs_made: &mut HashSet<String>,
+    writers: &mut Writers<'_>,
+) -> Result<(Summary, Vec<String>), Error> {
     let limits = options.limits;
     let (min_time, max_time) = time_bounds(options.now);
     let mut reader = Reader::new(input);
-    let mut checker = Checker::new(options.case_insensitive);
     let mut summary = Summary::default();
-    let mut dirs_made: HashSet<String> = HashSet::new();
-    let mut buf = vec![0u8; 128 * 1024];
+    let mut names = Vec::new();
 
     while let Some(header) = reader.next_entry()? {
         summary.entries += 1;
@@ -189,109 +233,36 @@ pub(crate) fn extract_into<R: Read>(
                 summary.dirs += 1;
             }
             Kind::File => {
-                make_parent(dest, &rel, &mut dirs_made)?;
-                let mtime = clamp_time(header.mtime, min_time, max_time);
-                let mode = Mode {
-                    exec: header.is_executable(),
-                    read_only: options.read_only,
+                make_parent(dest, &rel, dirs_made)?;
+                let task = Task {
+                    path,
+                    mtime: clamp_time(header.mtime, min_time, max_time),
+                    mode: Mode {
+                        exec: header.is_executable(),
+                        read_only: options.read_only,
+                    },
                 };
                 let offset = reader.offset();
-                let digest = write_file(
-                    &mut reader,
-                    header.size,
-                    &path,
-                    &mut buf,
-                    mtime,
-                    mode,
-                    offset,
-                )?;
-                // `write_file` closed its writable descriptor, so the file
-                // can run at once (see `zan_fs::start_write`).
-                if options.start_write {
-                    zan_fs::start_write(&path);
+                let mut data = reader.data();
+                let go_on = writers.write(task, header.size, &mut |buf| {
+                    data.read_exact(buf).map_err(|e| match e.kind() {
+                        io::ErrorKind::UnexpectedEof => {
+                            Error::Tar(TarError::new(offset, TarErrorKind::Truncated))
+                        }
+                        _ => Error::Read(e),
+                    })
+                })?;
+                if !go_on {
+                    break;
                 }
-                summary.blake3.push((rel, digest));
+                names.push(rel);
                 summary.files += 1;
                 summary.unpacked_size += header.size;
             }
             Kind::Symlink => summary.symlinks += 1,
         }
     }
-
-    checker.finish()?;
-    for (rel, target) in checker.symlinks() {
-        make_parent(dest, rel, &mut dirs_made)?;
-        let path = join(dest, rel);
-        symlink(target, &path).map_err(io_error("create symlink", &path))?;
-    }
-    summary.top = checker.top().map(str::to_owned);
-    Ok(summary)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Mode {
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "Windows has no execute bit in the file mode")
-    )]
-    exec: bool,
-    read_only: bool,
-}
-
-fn write_file<R: Read>(
-    reader: &mut Reader<R>,
-    size: u64,
-    path: &Path,
-    buf: &mut [u8],
-    mtime: SystemTime,
-    mode: Mode,
-    offset: u64,
-) -> Result<[u8; 32], Error> {
-    let mut hasher = blake3::Hasher::new();
-    let mut file = File::options()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(io_error("create file", path))?;
-    let mut data = reader.data();
-    let mut left = size;
-    while left > 0 {
-        let want = usize::try_from(left).map_or(buf.len(), |n| n.min(buf.len()));
-        let n = match data.read(&mut buf[..want]) {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(Error::Tar(TarError::new(offset, TarErrorKind::Truncated)));
-            }
-            Err(e) => return Err(Error::Read(e)),
-        };
-        hasher.update(&buf[..n]);
-        file.write_all(&buf[..n]).map_err(io_error("write", path))?;
-        left -= n as u64;
-    }
-    file.set_modified(mtime)
-        .map_err(io_error("set the time of", path))?;
-    set_mode(&file, mode).map_err(io_error("set the permissions of", path))?;
-    Ok(*hasher.finalize().as_bytes())
-}
-
-#[cfg(unix)]
-fn set_mode(file: &File, mode: Mode) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let bits = match (mode.exec, mode.read_only) {
-        (true, true) => 0o555,
-        (false, true) => 0o444,
-        (true, false) => 0o755,
-        (false, false) => 0o644,
-    };
-    file.set_permissions(fs::Permissions::from_mode(bits))
-}
-
-#[cfg(not(unix))]
-fn set_mode(file: &File, mode: Mode) -> io::Result<()> {
-    let mut permissions = file.metadata()?.permissions();
-    permissions.set_readonly(mode.read_only);
-    file.set_permissions(permissions)
+    Ok((summary, names))
 }
 
 #[cfg(unix)]
@@ -342,7 +313,7 @@ fn clamp_time(mtime: i64, min: SystemTime, max: SystemTime) -> SystemTime {
     time.clamp(min, max)
 }
 
-fn io_error(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
+pub(crate) fn io_error(op: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
     let path = path.to_path_buf();
     move |source| Error::Io { op, path, source }
 }
