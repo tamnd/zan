@@ -6,7 +6,8 @@ Usage: python3 -I run.py CORPUS --first N --count N --zan ZAN --work DIR
 CORPUS is `multi` (a project with five packages: the root, two Git
 dependencies, one of them with a lakefile.lean, and a path dependency),
 `native` (the same project, with static libraries as targets and more edits
-of what Lake compiles from C) or `batteries` (the repository of Batteries).
+of what Lake compiles from C), `exe` (as `native`, with two executables as
+targets and more edits of them) or `batteries` (the repository of Batteries).
 
 The script makes the project in DIR and builds it with the real Lake of the
 toolchain, not with the proxy of zan. Then it runs COUNT edit scripts. Script
@@ -37,8 +38,8 @@ The script compares the plan with each run of Lake, module by module:
   difference: zan says that it cannot tell. The script counts them by reason.
 - "May build" is right only if an import of the module is not up to date. If
   Lake built no import of it, that is a difference (OTHER).
-- The object files and the static libraries of the plan have the same checks.
-  A job of Lake for such a file that is not in the plan is MISSED too.
+- The object files, the static libraries and the executables of the plan have
+  the same checks. A job of Lake for such a file that is not in the plan is MISSED too.
 - The project as a whole has one more decision: does zan say "nothing to
   build" exactly when `lake build --no-build` finds nothing to build?
 - When a build fails, Lake can stop before it asks for a module that zan
@@ -211,6 +212,21 @@ meta def Multi.Mod.e : Nat := Multi.Mod.a
     "depc/DepC/X.lean": "def DepC.x : Nat := 5\n",
 }
 
+# The second executable of the corpus `exe`. Its root has a module of its own,
+# and it links modules of all packages.
+EXE = {
+    "App.lean": "import App.Own\nimport Multi.List\nimport DepA.Tool\n"
+                "def main : IO Unit := IO.println s!\"{App.own + DepA.tool}\"\n",
+    "App/Own.lean": "import Extra.One\ndef App.own : Nat := Extra.one\n",
+}
+EXE_TOML = """
+[[lean_exe]]
+name = "app"
+root = "App"
+supportInterpreter = true
+moreLinkArgs = ["-lm"]
+"""
+
 
 class World:
     """The directories, the toolchains and the commands."""
@@ -286,6 +302,8 @@ class World:
             targets = ["Multi", "Extra", "Loose", "tool"]
             if self.args.corpus == "native":
                 targets += ["Multi:static", "Extra:static", "depa/DepA:static"]
+            elif self.args.corpus == "exe":
+                targets += ["app"]
         else:
             run(["git", "clone", "-q", "--depth", "1", "--branch", self.args.batteries,
                  "https://github.com/leanprover-community/batteries", self.project], self.top)
@@ -341,6 +359,11 @@ class World:
             self.revs[name] = commits
         for file, text in MULTI.items():
             put(self.project / file, text.replace("@REMOTES@", f"file://{self.remotes}"))
+        if self.args.corpus == "exe":
+            for file, text in EXE.items():
+                put(self.project / file, text)
+            path = self.project / "lakefile.toml"
+            put(path, ensure_newline(read(path)) + EXE_TOML)
         put(self.project / "lean-toolchain", f"leanprover/lean4:{self.args.lean}\n")
         code, out = self.lake(None, "update")
         if code != 0:
@@ -368,6 +391,8 @@ KINDS = {
 # The corpus `native` has more edits of build files and options.
 NATIVE_KINDS = KINDS | {"option": 18, "artifact": 16, "trace": 10, "hash": 8, "import_add": 6, "module_rename": 2,
                         "toolchain": 5, "manifest": 3, "checkout": 3}
+# The corpus `exe` also has edits of the settings of an executable.
+EXE_KINDS = NATIVE_KINDS | {"option": 6, "exe_option": 18}
 
 # Scripts with fixed edits: a library that needs a static library, whose
 # trace is part of the trace of each module of the library. After a build,
@@ -387,7 +412,8 @@ class Editor:
     def __init__(self, world, targets, cache):
         self.w, self.p, self.targets, self.cache = world, world.project, targets, cache
         self.multi = world.args.corpus != "batteries"
-        self.native = world.args.corpus == "native"
+        self.exe = world.args.corpus == "exe"
+        self.native = world.args.corpus in ("native", "exe")
         self.history = [self.sources()]
         self.builds = []
 
@@ -408,7 +434,7 @@ class Editor:
         roots = [self.p, self.p / "depc"] if self.multi else [self.p]
         if self.multi and package == "all":
             roots += [self.p / ".lake/packages/depa", self.p / ".lake/packages/depb"]
-        tops = ("Multi", "Extra", "Loose", "Main", "DepA", "DepB", "DepC", "Batteries", "BatteriesTest")
+        tops = ("Multi", "Extra", "Loose", "Main", "DepA", "DepB", "DepC", "Batteries", "BatteriesTest", "App")
         for root in roots:
             for top in tops:
                 paths = [root / f"{top}.lean", *sorted((root / top).rglob("*.lean"))]
@@ -634,6 +660,28 @@ class Editor:
         put(path, set_in(text, lib, key, value))
         return f"{key} = {value} in the library {lib}{what}"
 
+    def exe_option(self, r):
+        """A setting of an executable."""
+        path = self.p / "lakefile.toml"
+        if not path.is_file():
+            raise Skip
+        text = read(path)
+        exe = r.choice(["tool", "app"])
+        key, value = r.choice([
+            ("supportInterpreter", r.choice(["true", "false"])),
+            ("moreLinkArgs", r.choice(['["-lm"]', '["-L."]', "[]"])),
+            ("weakLinkArgs", '["-L./weak"]'),
+            ("moreLeancArgs", r.choice(['["-O1"]', '["-DZAN=1"]', "[]"])),
+            ("buildType", r.choice(['"debug"', '"minSizeRel"', '"release"'])),
+            ("exeName", f'"{exe}-{r.randrange(3)}"'),
+            ("root", r.choice(['"Main"', '"App"', '"Loose"', '"Main"'])),
+            ("needs", '["Loose:static"]'),
+            ("extraDepTargets", '["Loose"]'),
+            ("moreLeanArgs", '["-DmaxRecDepth=700"]'),
+        ])
+        put(path, set_in(text, exe, key, value, "lean_exe"))
+        return f"{key} = {value} in the executable {exe}"
+
     def lean_config(self, r):
         path = self.p / ".lake/packages/depb/lakefile.lean"
         if not self.multi or not path.is_file():
@@ -721,7 +769,10 @@ class Editor:
         ext = r.choice(["olean", "olean", "olean", "ilean", r"olean\.server", r"olean\.private", "c", "ir", "setup.json"])
         if self.native and r.random() < 0.7:
             ext = r.choice(["c", r"c\.o\.export", r"c\.o\.export", "a"])
-        path = r.choice(self.build_files(rf"\.{ext}$"))
+        ext = rf"\.{ext}$"
+        if self.exe and r.random() < 0.5:
+            ext = r"^(tool|app)(-\d)?$"
+        path = r.choice(self.build_files(ext))
         kind = r.randrange(5)
         data = path.read_bytes()
         if kind <= 1:
@@ -729,7 +780,7 @@ class Editor:
         elif kind == 2:
             change(path, data[: len(data) // 2])
         elif kind == 3:
-            change(path, r.choice(self.build_files(rf"\.{ext}$")).read_bytes())
+            change(path, r.choice(self.build_files(ext)).read_bytes())
         else:
             change(path, data)
         what = ["deleted", "deleted", "truncated", "replaced by another", "written again"][kind]
@@ -869,7 +920,7 @@ class Editor:
         """One edit. If it does not fit, another kind takes its place."""
         r = random.Random(seed)
         for _ in range(20):
-            kinds = NATIVE_KINDS if self.native else KINDS
+            kinds = EXE_KINDS if self.exe else NATIVE_KINDS if self.native else KINDS
             kind = r.choices(list(kinds), list(kinds.values()))[0]
             try:
                 said = getattr(self, kind)(r)
@@ -930,9 +981,9 @@ def set_top(text, key, value):
     return line + text
 
 
-def set_in(text, lib, key, value):
-    """A key of the library: after its name."""
-    head = f'[[lean_lib]]\nname = "{lib}"\n'
+def set_in(text, lib, key, value, table="lean_lib"):
+    """A key of the library or of the executable: after its name."""
+    head = f'[[{table}]]\nname = "{lib}"\n'
     at = text.index(head) + len(head)
     end = text.find("\n[", at)
     end = len(text) if end < 0 else end
@@ -957,7 +1008,7 @@ def jobs(log):
 
 def others(log):
     """The jobs that built or restored a file that is not of a module job,
-    such as `tool:exe`, a shared library or an object file."""
+    such as a shared library or an object file."""
     return sorted(
         f"{found[1]} {found[2]}{re.sub(r' [(][0-9.]+m?s[)]', '', found[3])}".rstrip()
         for found in map(JOB.match, log.splitlines())
@@ -966,7 +1017,7 @@ def others(log):
 
 
 def file_jobs(log, idle=()):
-    """What Lake did with each object file and each static library: the
+    """What Lake did with each object file, static library and executable: the
     target as `zan plan` names it, and the verb of the job line. A file in
     `idle` that Lake "reused" is a file that it did not change."""
     out = {}
@@ -975,13 +1026,19 @@ def file_jobs(log, idle=()):
         if found and (name := re.fullmatch(r"(\S+:(?:c\.o|static)) [(](with|without) exports[)].*", found[2] + found[3])):
             facet = {"c.o": ("c.o.export", "c.o.noexport"), "static": ("static.export", "static")}[name[1].rsplit(":", 1)[1]]
             target = f"{name[1].rsplit(':', 1)[0]}:{facet[name[2] == 'without']}"
-            out[target] = "Replayed" if found[1] == "Reused" and target in idle else found[1]
+            out[target] = found[1]
+        elif found and re.fullmatch(r"[^:]+:exe", found[2]):
+            target = found[2]
+            out[target] = found[1]
+        else:
+            continue
+        if found[1] == "Reused" and target in idle:
+            out[target] = "Replayed"
     return out
 
 
 def idle(before, after):
-    """The object files and the static libraries that did not change between
-    the two results of `stamps`. Lake prints "Reused" each time for a file
+    """The files that did not change between the two results of `stamps`. Lake prints "Reused" each time for a file
     that it once took from the cache, also when it changes nothing: the trace
     that it writes then has no log to replay
     (`SavedTrace.replayCachedIfUpToDate`)."""
@@ -989,7 +1046,7 @@ def idle(before, after):
 
 
 def stamps(plan, cache):
-    """The content of each object file and each static library of the plan:
+    """The content of each object file, static library and executable of the plan:
     the hash of the file, the hash of the file in Lake's artifact cache that
     its trace names, and the time and the hash of the trace. Lake removes an
     object file that it takes from the cache and does not put it back, so
@@ -1013,7 +1070,7 @@ def stamps(plan, cache):
 
 
 def files(plan):
-    """Each object file and each static library of the plan."""
+    """Each object file, static library and executable of the plan."""
     return {f["target"]: (f["action"], f.get("reason") or "") for f in plan["objects"] + plan["links"]}
 
 
@@ -1109,7 +1166,7 @@ def compare(plan, code, log, graph, no_build):
 
 
 def compare_files(plan, code, log, still):
-    """As `compare`, for the object files and the static libraries.
+    """As `compare`, for the object files, static libraries and executables.
 
     A build that fails can stop before a file that zan says Lake makes."""
     says, did = files(plan), file_jobs(log, still)
@@ -1120,11 +1177,10 @@ def compare_files(plan, code, log, still):
         if lake not in ("builds", "restores"):
             lake = "does not build"
         if name == "no list":
-            # The files of an executable and of a shared library are not in
-            # the plan. Then a line of `not_planned` says so.
+            # The files of a shared library are not in the plan. Then a line of `not_planned` says so.
             if plan["not_planned"] or plan["unknown"] or lake == "does not build":
                 continue
-        kind = "static library" if ":static" in t else "object file"
+        kind = "executable" if t.endswith(":exe") else "static library" if ":static" in t else "object file"
         pairs[f"{kind}: {name} / {lake}"] += 1
         fault = None
         if name in ("up_to_date", "restores", "no list") and lake == "builds":
@@ -1159,7 +1215,7 @@ def project(plan, code, log, still):
     zan: "work" if a file surely builds or comes back from a cache,
     "nothing" if everything is up to date, or else why zan cannot tell.
     Lake, from `lake build --no-build`: "nothing", "work", "other work" if
-    only another target is out of date, such as an executable, or "fails"."""
+    only another target is out of date, such as a shared library, or "fails"."""
     verbs = {ran(v) for v in [*jobs(log).values(), *file_jobs(log, still).values()]}
     if code == 0:
         lake = "work" if "restores" in verbs else "nothing"
@@ -1178,10 +1234,9 @@ def project(plan, code, log, still):
     if plan["may_build"] or "may_build" in made:
         return "cannot tell: only may build", lake
     if "unknown" in made:
-        return "cannot tell: an object file or a static library", lake
+        return "cannot tell: a file that Lake compiles or links", lake
     if plan["not_planned"]:
-        what = sorted({re.sub(r"^.*(the link of the executable) .*$", r"\1", p) for p in plan["not_planned"]})
-        return f"cannot tell: every module is up to date, but zan does not plan {', '.join(what)}", lake
+        return f"cannot tell: every module is up to date, but zan does not plan {', '.join(plan['not_planned'])}", lake
     return "nothing", lake
 
 
@@ -1211,7 +1266,7 @@ def cannot(plan, log):
         out["mismatch"] += len(plan["mismatch"])
     for target, (action, why) in files(plan).items():
         if action == "may_build":
-            out["may build: an object file or a static library"] += 1
+            out["may build: a file that Lake compiles or links"] += 1
         elif action == "unknown":
             out[f"unknown file: {re.sub(r'[Tt]he module .*|[Tt]he object file of .*', 'its input', why)[:80]}"] += 1
     for part in plan["not_planned"]:
@@ -1242,6 +1297,9 @@ def script(world, seed, only=None, logs=None):
         choices = [some] * 5 + [["Multi:static"]] * 3 + [
             [*some, "Loose:static", "tool"], ["depa/DepA:static", "Multi"], ["Multi:static.export", "Multi:static"],
             ["Loose:static"], ["depa/DepA:static", "depb/DepB:static", "Extra:static"], []]
+    elif world.args.corpus == "exe":
+        choices = [["tool", "app"]] * 5 + [["app"]] * 3 + [
+            ["tool"], ["tool:exe", "app:exe"], ["Multi", "Extra", "app"], ["app", "Extra:static", "Multi:static"], []]
     elif world.args.corpus == "multi":
         every = ["Multi", "Extra", "Loose", "tool"]
         choices = [every] * 8 + [[], [], ["Multi.Top"], ["Extra", "tool"], ["Extra.Two"], ["Multi", "depa/DepA"]]
@@ -1386,7 +1444,7 @@ def show(result):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("corpus", choices=("multi", "native", "batteries"))
+    parser.add_argument("corpus", choices=("multi", "native", "exe", "batteries"))
     parser.add_argument("--first", type=int, required=True)
     parser.add_argument("--count", type=int, required=True)
     for name in ("--zan", "--work", "--out", "--lean", "--second"):

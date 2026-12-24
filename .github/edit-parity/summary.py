@@ -76,8 +76,8 @@ def packages_first(result):
 
 
 def native_files(results):
-    """The answers for the object files and the static libraries."""
-    print("\n### C. The object files and the static libraries\n")
+    """The answers for the object files, static libraries and executables."""
+    print("\n### C. The object files, static libraries and executables\n")
     print("| Run of Lake | File: zan / Lake | Files |\n| --- | --- | --- |")
     for run, text in RUNS.items():
         count = collections.Counter()
