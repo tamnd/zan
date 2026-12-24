@@ -50,7 +50,7 @@ jobs:
       - name: Sizes of the toolchain
         run: |
           du -sm "$T" "$T"/* "$T"/lib/* "$T"/share/* | sort -rn | head -40
-          ls -laS "$T/bin" "$T/lib" "$T/lib/lean" | head -80; ls "$T"/LICENSE* "$T"/share/doc 2>/dev/null
+          ls -laS "$T/bin" "$T/lib" "$T/lib/lean" | head -80; ls "$T"/LICENSE* || true
           python3 -I .github/measure-image/sizes.py toolchain "$T"
       - name: Sizes of the packages
         run: python3 -I .github/measure-image/sizes.py packages ~/demo/.lake/packages
@@ -93,4 +93,4 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           id="$(docker create "ghcr.io/tamnd/zan:$ZAN")"; docker cp "$id:/usr/local/bin/zan" ~/zan; docker rm "$id"
           bash .github/measure-image/drift.sh ~/zan v4.37.0 \
-            8010bf86a5c5 e802adfc3406 d1c498f425a8 6766d27c5740 v4.37.1
+            8010bf86a5c5489e410b831cf633406c17f4c20c e802adfc3406c13b0c44850fe9a68fe081f381f5 d1c498f425a8c846ec17cad75e5c72d0392c96ac 6766d27c57404d1449a7a0d5e1da2e2ed0dace05 v4.37.1
