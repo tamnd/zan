@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use zan_hash::Hash;
 use zan_imports::{Header, Name, Part};
@@ -370,7 +371,7 @@ pub struct Report {
 /// [`Class::SameTree`] alone does not mean "up to date": the artifacts must
 /// be there too. [`Report::action`] checks them, as Lake does.
 pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
-    run(ws, None)
+    run(ws, None).0
 }
 
 /// [`trace_workspace`] with the trace index of `config`: a module whose
@@ -380,19 +381,36 @@ pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
 /// The index is used only on Unix for now. On other systems this is
 /// [`trace_workspace`], and the stats say why.
 pub fn trace_workspace_with(ws: &Workspace, config: &IndexConfig) -> (Vec<Report>, IndexStats) {
-    let mut stats = IndexStats::default();
+    let (reports, write) = trace_workspace_later(ws, config);
+    let stats = write.finish(&reports);
+    (reports, stats)
+}
+
+/// [`trace_workspace_with`], with the writes of the index left to
+/// [`IndexWrite::finish`]: a caller can show the reports before zan
+/// writes the new index and keeps the answer.
+pub fn trace_workspace_later<'c>(
+    ws: &Workspace,
+    config: &'c IndexConfig,
+) -> (Vec<Report>, IndexWrite<'c>) {
+    let mut write = IndexWrite {
+        session: None,
+        stats: IndexStats::default(),
+        times: None,
+    };
+    let stats = &mut write.stats;
     if !cfg!(unix) {
         stats
             .notes
             .push("the trace index is only on Unix for now".to_owned());
-        return (run(ws, None), stats);
+        return (run(ws, None).0, write);
     }
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     if let Some(kind) = config.path.parent().and_then(probe::remote) {
         stats.notes.push(format!(
             "the trace index is not used: it is on a network file system or in user space ({kind})"
         ));
-        return (run(ws, None), stats);
+        return (run(ws, None).0, write);
     }
     let key = index::key(ws, &config.salt);
     let place = if answer::checks_out(ws) {
@@ -413,30 +431,68 @@ pub fn trace_workspace_with(ws: &Workspace, config: &IndexConfig) -> (Vec<Report
                     "nothing changed: {facts} facts are the same, in {:.1?}",
                     start.elapsed()
                 ));
-                return (reports, stats);
+                return (reports, write);
             }
             Err(why) => stats
                 .notes
                 .push(format!("the kept answer is not used: {why}")),
         }
     }
-    let mut session = Session::open(config, key, place, &mut stats);
+    let mut session = Session::open(config, key, place, stats);
     let opened = start.elapsed();
-    let reports = run(ws, session.as_mut());
-    let ran = start.elapsed();
-    if let Some(session) = session {
-        session.finish(&mut stats, &reports);
-    }
-    stats.notes.push(format!(
-        "times: open {opened:.1?}, run {:.1?}, finish {:.1?}",
-        ran.saturating_sub(opened),
-        start.elapsed().saturating_sub(ran)
-    ));
-    (reports, stats)
+    let reports = run(ws, session.as_mut()).0;
+    write.session = session;
+    write.times = Some((opened, start.elapsed()));
+    (reports, write)
 }
 
-/// [`trace_workspace`], with an index if there is a session.
-fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Report> {
+/// What [`trace_workspace_later`] leaves to do: write the new index and
+/// keep the answer of the run.
+#[derive(Debug)]
+pub struct IndexWrite<'c> {
+    session: Option<Session<'c>>,
+    stats: IndexStats,
+    /// The time to open the index, and the time from the start to the end
+    /// of the run.
+    times: Option<(Duration, Duration)>,
+}
+
+impl IndexWrite<'_> {
+    /// Write the new index and keep the answer, if zan may, and give what
+    /// the index did. `reports` must be the reports of the run. If zan
+    /// cannot write, the stats say why, and nothing else changes.
+    #[must_use]
+    pub fn finish(self, reports: &[Report]) -> IndexStats {
+        let IndexWrite {
+            session,
+            mut stats,
+            times,
+        } = self;
+        let begin = Instant::now();
+        if let Some(session) = session {
+            session.finish(&mut stats, reports);
+        }
+        if let Some((opened, ran)) = times {
+            stats.notes.push(format!(
+                "times: open {opened:.1?}, run {:.1?}, finish {:.1?}",
+                ran.saturating_sub(opened),
+                begin.elapsed()
+            ));
+        }
+        stats
+    }
+}
+
+/// [`trace_workspace`], and the time that zan took to compute the modules,
+/// with no trace index: the time of the same work as the `evaluate` of
+/// the notes of the index, with no facts recorded.
+pub fn trace_workspace_timed(ws: &Workspace) -> (Vec<Report>, Duration) {
+    run(ws, None)
+}
+
+/// [`trace_workspace`], with an index if there is a session. The time is
+/// that of `evaluate` with no session.
+fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> (Vec<Report>, Duration) {
     let (nodes, before) = graph(ws, session.as_deref_mut());
     let skip = session
         .as_deref_mut()
@@ -460,17 +516,22 @@ fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> Vec<Report> {
         }
     };
     let mut done: Vec<Option<Done>> = vec![None; nodes.len()];
+    let mut plain = Duration::ZERO;
     ahead::ahead(order.len(), job, |progress| {
         for (i, &id) in order.iter().enumerate() {
             progress.start(i);
-            let d = match session.as_deref_mut() {
-                Some(s) => s.step(&cx, id, &done),
-                None => evaluate(&cx, id, &done),
+            let d = if let Some(s) = session.as_deref_mut() {
+                s.step(&cx, id, &done)
+            } else {
+                let begin = Instant::now();
+                let d = evaluate(&cx, id, &done);
+                plain += begin.elapsed();
+                d
             };
             done[id] = Some(d);
         }
     });
-    reports(ws, &nodes, done)
+    (reports(ws, &nodes, done), plain)
 }
 
 /// The reports of the modules, in the order of the packages, then of the

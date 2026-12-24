@@ -48,17 +48,24 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
         config.write = !global.frozen;
         config
     });
-    let plan = match &config {
+    let unknown = |e: zan_plan::Error| Diagnostic::new(Code::UnknownTarget, e.to_string());
+    let (plan, later) = match &config {
         Some(config) => {
-            let (plan, stats) = zan_plan::plan_with(&mut loaded, &args.targets, config)
-                .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?;
-            if global.verbose > 0 {
-                index_notes(&stats, out);
-            }
-            plan
+            let (plan, later) =
+                zan_plan::plan_later(&mut loaded, &args.targets, config).map_err(unknown)?;
+            (plan, Some(later))
         }
-        None => zan_plan::plan(&mut loaded, &args.targets)
-            .map_err(|e| Diagnostic::new(Code::UnknownTarget, e.to_string()))?,
+        None if global.verbose > 0 => {
+            let (plan, took) = zan_plan::plan_timed(&mut loaded, &args.targets).map_err(unknown)?;
+            out.note(&format!(
+                "trace: computed modules: evaluate {took:.1?}, with no trace index"
+            ));
+            (plan, None)
+        }
+        None => (
+            zan_plan::plan(&mut loaded, &args.targets).map_err(unknown)?,
+            None,
+        ),
     };
     // The plan is not the answer if Lake changes the files of a package
     // first, so the exit code is not the one of a plan.
@@ -80,7 +87,18 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
             .field("data", plan.to_json());
         out.event(&event);
     } else {
-        let _ = io::stdout().lock().write_all(plan.to_text().as_bytes());
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(plan.to_text().as_bytes());
+        let _ = stdout.flush();
+    }
+    // The plan is out first; then zan writes the index and keeps the
+    // answer. A failed write is only a note: it changes neither the plan
+    // nor the exit code.
+    if let Some(later) = later {
+        let stats = later.finish();
+        if global.verbose > 0 {
+            index_notes(&stats, out);
+        }
     }
     error.map_or(Ok(()), Err)
 }
