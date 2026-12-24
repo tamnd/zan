@@ -142,6 +142,7 @@
 mod config;
 pub mod env;
 mod facets;
+mod hidden;
 mod needs;
 mod plan;
 
