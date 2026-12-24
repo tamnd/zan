@@ -876,6 +876,7 @@ fn kill_child() {
     let shared = std::env::var_os(CHILD_SHARED).map(|_| Shared {
         store: &store,
         toolchain: TOOLCHAIN.trim().to_owned(),
+        clone: false,
     });
     let fork = std::env::var_os(CHILD_FORK);
     let leantar = match &fork {

@@ -51,7 +51,7 @@ pub enum ColorArg {
 /// The value of `--link-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LinkModeArg {
-    /// No effect in this version: zan unpacks the files into the project.
+    /// Copy-on-write clones of a tree in the store, for the build files of Mathlib on Linux and macOS.
     Clone,
     /// Hard links to one copy in the store, for the build files of Mathlib on Linux.
     Hardlink,

@@ -578,7 +578,9 @@ fn mathlib(
     let plan = Plan::new(name, store_root, global)?;
     // A project that links a build tree for the first time needs the full
     // `get`.
-    let linked = shared.is_none() || tree::record(project.root()).is_some();
+    // A project with clones needs no record: its files are its own.
+    let linked =
+        shared.as_ref().is_none_or(|shared| shared.clone) || tree::record(project.root()).is_some();
     if let Some(summary) = linked
         .then(|| fresh(&project, toolchain, &plan, options, &cache_dir))
         .flatten()
@@ -855,6 +857,19 @@ fn shared<'s>(
         display.say("zan does not link the Mathlib build files on Windows, so it unpacks them");
         return None;
     }
+    if mode == LinkModeArg::Clone {
+        let Some(store) = store else {
+            display.note("MATHLIB_CACHE_DIR is set, so the cache is not in the store and zan unpacks into the project");
+            return None;
+        };
+        // A clone is a file of its own, so Lake can write it in place, and
+        // each toolchain can clone.
+        return Some(Shared {
+            store,
+            toolchain: toolchain.to_owned(),
+            clone: true,
+        });
+    }
     if mode != LinkModeArg::Hardlink {
         return None;
     }
@@ -875,6 +890,7 @@ fn shared<'s>(
     Some(Shared {
         store,
         toolchain: toolchain.to_owned(),
+        clone: false,
     })
 }
 

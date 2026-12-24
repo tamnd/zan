@@ -31,10 +31,11 @@ use crate::{Output, gc_data};
 
 /// The buckets that `zan cache prune --ci` clears, because zan can download
 /// or make their data again.
-const CI_BUCKETS: [&str; 5] = [
+const CI_BUCKETS: [&str; 6] = [
     "git-v1",
     zan_store::LAKE_PROXY,
     zan_store::MATHLIB,
+    zan_store::MATHLIB_CLONE_TREES,
     zan_store::MATHLIB_TREES,
     "sources-v1",
 ];
@@ -282,6 +283,7 @@ fn bucket_label(name: &str, files: u64, dirs: u64) -> String {
         "trees-v1" => format!("trees ({})", format::thousands(files)),
         "mathlib-v1" => files_label("mathlib archives"),
         "mathlib-trees-v1" => files_label("mathlib build trees"),
+        "mathlib-clone-trees-v1" => files_label("mathlib clone trees"),
         "lake-v1" => files_label("lake cache"),
         "lake-proxy-v1" => files_label("lake proxy answers"),
         "sources-v1" => files_label("sources"),

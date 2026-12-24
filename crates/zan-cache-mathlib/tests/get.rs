@@ -249,6 +249,7 @@ impl Fixture {
         let shared = Shared {
             store,
             toolchain: TOOLCHAIN.trim().to_owned(),
+            clone: false,
         };
         let leantar = Leantar::at(leantar.to_path_buf());
         self.run_cx(server, &options(), config(), leantar, Some(shared))
@@ -2390,6 +2391,7 @@ fn modules_on_the_command_line_do_not_use_a_tree() {
     let shared = Shared {
         store: &store,
         toolchain: TOOLCHAIN.trim().to_owned(),
+        clone: false,
     };
     let only_a = Options {
         items: vec!["Mathlib.A".to_owned()],
@@ -2783,6 +2785,7 @@ fn a_forced_get_leaves_the_tree_alone() {
     let shared = Shared {
         store: &store,
         toolchain: TOOLCHAIN.trim().to_owned(),
+        clone: false,
     };
     let forced = Options {
         force_unpack: true,

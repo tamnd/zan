@@ -43,20 +43,21 @@ use crate::share::{DataKey, Groups, Sharing, sharing};
 use crate::store::Store;
 use crate::tree::Node;
 use crate::{
-    INDEX, LAKE, LAKE_PROXY, MATHLIB, MATHLIB_TREES, OBJECTS, PRUNE_LOCK, SHARED_MARKER_EXT, TMP,
-    TOOLCHAINS, TREES,
+    INDEX, LAKE, LAKE_PROXY, MATHLIB, MATHLIB_CLONE_TREES, MATHLIB_TREES, OBJECTS, PRUNE_LOCK,
+    SHARED_MARKER_EXT, TMP, TOOLCHAINS, TREES,
 };
 
 /// The buckets of the current layout: each directory that zan can make at
 /// the top level of the store. Each name ends with the version of the
 /// format of the bucket. `zan doctor` reports other names as unknown.
-pub const BUCKETS: [&str; 14] = [
+pub const BUCKETS: [&str; 15] = [
     "builds-v1",
     "catalogue-v1",
     "git-v1",
     INDEX,
     LAKE_PROXY,
     LAKE,
+    MATHLIB_CLONE_TREES,
     MATHLIB_TREES,
     MATHLIB,
     OBJECTS,
