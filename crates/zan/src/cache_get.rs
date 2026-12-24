@@ -600,6 +600,8 @@ fn mathlib(
         return Ok(Got::Done);
     }
     let fork = start_fork(plan, global, toolchain, &display);
+    let leantar = unpacker(toolchain, &fork, name, options, global.offline)
+        .inspect_err(|_| display.clear())?;
 
     let own_server = own_server(&settings, mirrored, global.offline);
     let client = crate::net::client(global)?;
@@ -607,7 +609,7 @@ fn mathlib(
         client: &client,
         cache_dir,
         staging,
-        leantar: toolchain.leantar_with(&fork),
+        leantar,
         settings,
         hash_dir: Some(
             store_root
@@ -720,6 +722,25 @@ fn checked(
         .hint("Check MATHLIB_CACHE_GET_URL, MATHLIB_CACHE_BASE_URL, MATHLIB_CACHE_FROM and the mirrors, or unset them to use the cache server of Mathlib"));
     }
     Ok(Ok(summary))
+}
+
+/// The `leantar` for the unpack. A toolchain of [`leantar::needs_fork`]
+/// has none, so the fork is the only program there, and the `get` fails
+/// without it.
+fn unpacker<'f>(
+    toolchain: &'f Toolchain<'_, '_>,
+    fork: &'f Fork,
+    name: &str,
+    options: &Options,
+    offline: bool,
+) -> Result<Leantar<'f>, Diagnostic> {
+    if !(options.unpack && leantar::needs_fork(name)) {
+        return Ok(toolchain.leantar_with(fork));
+    }
+    let path = fork
+        .wait()
+        .ok_or_else(|| leantar::not_got(name, fork.failure(), offline))?;
+    Ok(Leantar::at(path.to_path_buf()))
 }
 
 /// Start to get the fork with `plan`. When zan knows the toolchain, the
