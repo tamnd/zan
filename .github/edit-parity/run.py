@@ -212,14 +212,18 @@ meta def Multi.Mod.e : Nat := Multi.Mod.a
     "depc/DepC/X.lean": "def DepC.x : Nat := 5\n",
 }
 
-# The second executable of the corpus `exe`. Its root has a module of its own,
-# and it links modules of all packages.
+# The second executable of the corpus `exe`. It links modules of all packages,
+# and one of a library that no other module uses.
 EXE = {
     "App.lean": "import App.Own\nimport Multi.List\nimport DepA.Tool\n"
                 "def main : IO Unit := IO.println s!\"{App.own + DepA.tool}\"\n",
     "App/Own.lean": "import Extra.One\ndef App.own : Nat := Extra.one\n",
 }
 EXE_TOML = """
+[[lean_lib]]
+name = "Own"
+roots = ["App.Own"]
+
 [[lean_exe]]
 name = "app"
 root = "App"
