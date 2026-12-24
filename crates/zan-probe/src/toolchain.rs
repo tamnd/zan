@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use zan_version::{LeanRelease, Pre};
 
@@ -11,7 +12,8 @@ use crate::error::Error;
 /// The first bytes of each `.olean` file.
 const OLEAN_MAGIC: &[u8; 5] = b"olean";
 
-/// The length of the fixed `.olean` header.
+/// The bytes of an `.olean` file that zan reads: the longest header that it
+/// knows.
 const OLEAN_HEADER: usize = 88;
 
 /// A toolchain directory, with the Git commit of its Lean.
@@ -27,7 +29,9 @@ impl Toolchain {
     ///
     /// zan reads the Git commit and the Lean version from the header of
     /// `lib/lean/Init.olean`. This does not start `lean`, so it is fast
-    /// enough for each cache lookup.
+    /// enough for each cache lookup. From v4.4.0 to v4.13.0, the header has
+    /// no Lean version. For another header, such as the one before v4.4.0,
+    /// zan asks `lean --githash`.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, Error> {
         let dir = dir.into();
         let path = dir.join("lib").join("lean").join("Init.olean");
@@ -35,11 +39,16 @@ impl Toolchain {
         File::open(&path)
             .and_then(|mut f| f.read_exact(&mut header))
             .map_err(Error::io("read", &path))?;
-        let githash = githash_of(&header).ok_or_else(|| Error::Toolchain {
+        let (githash, release) = match Header::of(&header) {
+            Some(Header::V1) => (commit(&header[6..48]), None),
+            Some(Header::V2) => (commit(&header[40..80]), release_of(&header)),
+            Some(Header::Unknown) => (ask_lean(&dir), None),
+            None => (None, None),
+        };
+        let githash = githash.ok_or_else(|| Error::Toolchain {
             dir: dir.clone(),
             message: format!("{} has no Lean commit in its header", path.display()),
         })?;
-        let release = release_of(&header);
         Ok(Self {
             dir,
             githash,
@@ -107,18 +116,51 @@ impl Toolchain {
     }
 }
 
-/// The Git commit in an `.olean` header: 40 hex digits at bytes 40 to 80.
-fn githash_of(header: &[u8; OLEAN_HEADER]) -> Option<String> {
-    if &header[..5] != OLEAN_MAGIC {
-        return None;
+/// The form of an `.olean` header. Byte 5 is its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Header {
+    /// From v4.4.0 to v4.13.0: the commit at bytes 6 to 48.
+    V1,
+    /// From v4.14.0-rc1: the Lean version at bytes 7 to 40, then the commit
+    /// to byte 80.
+    V2,
+    /// A form that this zan does not know, or the one before v4.4.0, which
+    /// has no commit.
+    Unknown,
+}
+
+impl Header {
+    /// The form of `header`, or `None` if it is not one of an `.olean`.
+    fn of(header: &[u8; OLEAN_HEADER]) -> Option<Self> {
+        (&header[..5] == OLEAN_MAGIC).then_some(match header[5] {
+            1 => Self::V1,
+            2 => Self::V2,
+            _ => Self::Unknown,
+        })
     }
-    let text = &header[40..80];
+}
+
+/// The Git commit in `text`: 40 hex digits, then only NUL bytes.
+fn commit(text: &[u8]) -> Option<String> {
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
     let text = std::str::from_utf8(&text[..end]).ok()?;
     (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())).then(|| text.to_owned())
 }
 
-/// The Lean version in an `.olean` header: text at bytes 7 to 40, for
+/// The Git commit that the `lean` of the toolchain in `dir` prints.
+fn ask_lean(dir: &Path) -> Option<String> {
+    let lean = dir
+        .join("bin")
+        .join(format!("lean{}", std::env::consts::EXE_SUFFIX));
+    let output = Command::new(lean)
+        .arg("--githash")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    commit(output.stdout.trim_ascii())
+}
+
+/// The Lean version in a [`Header::V2`]: text at bytes 7 to 40, for
 /// example `4.38.0-rc2`.
 fn release_of(header: &[u8; OLEAN_HEADER]) -> Option<LeanRelease> {
     let text = &header[7..40];
@@ -172,22 +214,67 @@ mod tests {
         h
     }
 
-    #[test]
-    fn reads_the_commit_from_the_header() {
-        let h = header("f0762daa887268d43a6198ba4c4eed7f8e3ad59b");
-        assert_eq!(
-            githash_of(&h).as_deref(),
-            Some("f0762daa887268d43a6198ba4c4eed7f8e3ad59b")
-        );
+    /// The start of an `Init.olean` of v4.4.0 to v4.13.0: the magic, the
+    /// number 1, the commit in 42 bytes, the base address, then data.
+    fn old_header(githash: &str) -> [u8; OLEAN_HEADER] {
+        let mut h = [0xa5; OLEAN_HEADER];
+        h[..5].copy_from_slice(OLEAN_MAGIC);
+        h[5] = 1;
+        h[6..48].fill(0);
+        h[6..6 + githash.len()].copy_from_slice(githash.as_bytes());
+        h
+    }
+
+    /// A toolchain directory whose `Init.olean` starts with `header`.
+    fn toolchain(header: &[u8]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib").join("lean");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("Init.olean"), header).unwrap();
+        dir
     }
 
     #[test]
     fn a_bad_header_has_no_commit() {
         let mut h = header("f0762daa887268d43a6198ba4c4eed7f8e3ad59b");
         h[0] = b'x';
-        assert_eq!(githash_of(&h), None);
-        assert_eq!(githash_of(&header("abc")), None);
-        assert_eq!(githash_of(&header(&"g".repeat(40))), None);
+        for h in [h, header("abc"), header(&"g".repeat(40)), old_header("abc")] {
+            let dir = toolchain(&h);
+            let error = Toolchain::open(dir.path()).unwrap_err().to_string();
+            assert!(error.contains("no Lean commit in its header"), "{error}");
+        }
+    }
+
+    #[test]
+    fn opens_a_toolchain_with_the_old_header() {
+        let v4_9_0 = "8f9843a4a5fe1b0c2f24c74097f296e2818771ee";
+        let dir = toolchain(&old_header(v4_9_0));
+        let t = Toolchain::open(dir.path()).unwrap();
+        assert_eq!(t.githash(), v4_9_0);
+        assert_eq!(t.release(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn asks_lean_for_the_commit_if_the_header_is_new() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut h = [0; OLEAN_HEADER];
+        h[..5].copy_from_slice(OLEAN_MAGIC);
+        h[5] = 3;
+        let dir = toolchain(&h);
+        assert!(Toolchain::open(dir.path()).is_err());
+
+        let githash = "a".repeat(40);
+        let bin = dir.path().join("bin");
+        let lean = bin.join("lean");
+        std::fs::create_dir(&bin).unwrap();
+        let script = format!("#!/bin/sh\n[ \"$*\" = --githash ] && echo {githash}\n");
+        std::fs::write(&lean, script).unwrap();
+        std::fs::set_permissions(&lean, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = Toolchain::open(dir.path()).unwrap();
+        assert_eq!(t.githash(), githash);
+        assert_eq!(t.release(), None);
     }
 
     #[test]
@@ -208,14 +295,7 @@ mod tests {
 
     #[test]
     fn opens_a_toolchain_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("lib").join("lean");
-        std::fs::create_dir_all(&lib).unwrap();
-        std::fs::write(
-            lib.join("Init.olean"),
-            header("f0762daa887268d43a6198ba4c4eed7f8e3ad59b"),
-        )
-        .unwrap();
+        let dir = toolchain(&header("f0762daa887268d43a6198ba4c4eed7f8e3ad59b"));
         let t = Toolchain::open(dir.path()).unwrap();
         assert_eq!(t.githash(), "f0762daa887268d43a6198ba4c4eed7f8e3ad59b");
         assert_eq!(t.release(), Some(&LeanRelease::parse("v4.38.0-rc2")));
