@@ -8,6 +8,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - `zan watch [TARGET]...` is a preview. It builds the targets as `zan build` does, and builds them again when a `.lean` file, a lakefile, the manifest, `lean-toolchain` or `zan.toml` changes. A change while Lake runs stops Lake and its `lean` processes. The new dependency `notify` is public domain (CC0-1.0).
 - `zan test` checks the build of the test driver as `zan build` does, then runs `lake test` and exits with its exit code. To run more test drivers, list them as `drivers` in the table `[test]` of `zan.toml`. zan does not know what a script driver builds, so it does not check that.
+- `zan lint` and `zan check` check the build as `zan build` does, then run `lake lint` and `lake check` with the same arguments and exit with the exit code of Lake. `zan check` never runs a lakefile outside the sandbox of Lake, so it checks the build only if zan read the project before.
 
 ### Changed
 

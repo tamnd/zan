@@ -139,6 +139,14 @@ const ROWS: &[Row] = &[
         changes: false,
         ..row("test", &["test"], Start::NoManifest)
     },
+    Row {
+        changes: false,
+        ..row("lint", &["lint"], Start::NoManifest)
+    },
+    Row {
+        changes: false,
+        ..row("check", &["check"], Start::NoManifest)
+    },
     // `zan watch` runs Lake as `zan build` does.
     Row {
         changes: false,

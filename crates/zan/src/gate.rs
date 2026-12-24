@@ -83,7 +83,7 @@ const RECORD: &str = ".lake/zan/cache-get-v2.json";
 const PACKAGES_DIR: &str = ".lake/packages";
 
 /// The flags of `lake build` with no value that the gate knows.
-const KNOWN_FLAGS: &[&str] = &[
+pub(crate) const KNOWN_FLAGS: &[&str] = &[
     "-q",
     "--quiet",
     "-v",
@@ -107,7 +107,7 @@ const KNOWN_FLAGS: &[&str] = &[
 /// `src/lake/Lake/Build/Common.lean`), so the level can fail that job, but
 /// Lake does not build it again. Each tag of the epoch table, v4.32.0 to
 /// v4.38.0-rc2, has these lines.
-const KNOWN_WITH_VALUE: &[&str] = &["--log-level", "--fail-level"];
+pub(crate) const KNOWN_WITH_VALUE: &[&str] = &["--log-level", "--fail-level"];
 
 /// The flags of Lake with a value that the gate does not check, such as
 /// `-K` and `-f`.
@@ -326,6 +326,10 @@ pub(crate) enum Command<'a> {
     Zan(&'a [String]),
     /// `zan test` with these words after its options.
     Test(&'a [String]),
+    /// `zan lint` with these arguments for Lake.
+    Lint(&'a [String]),
+    /// `zan check` with these arguments for Lake.
+    Check(&'a [String]),
     /// `lake` with these arguments.
     Lake(&'a [String]),
 }
@@ -336,6 +340,8 @@ impl Command<'_> {
         let (mut line, words) = match self {
             Command::Zan(targets) => (format!("zan build --allow-build={packages}"), *targets),
             Command::Test(words) => (format!("zan test --allow-build={packages}"), *words),
+            Command::Lint(words) => (format!("zan lint --allow-build={packages}"), *words),
+            Command::Check(words) => (format!("zan check --allow-build={packages}"), *words),
             Command::Lake(args) => (format!("{ALLOW_VAR}={packages} lake"), *args),
         };
         for word in words {
@@ -1761,6 +1767,15 @@ mod tests {
         assert_eq!(
             Command::Test(&test).allowed("mathlib"),
             "zan test --allow-build=mathlib smoke -- --fast"
+        );
+        let lint = words("-- --fast");
+        assert_eq!(
+            Command::Lint(&lint).allowed("mathlib"),
+            "zan lint --allow-build=mathlib -- --fast"
+        );
+        assert_eq!(
+            Command::Check(&words("--paranoid")).allowed("mathlib"),
+            "zan check --allow-build=mathlib --paranoid"
         );
         let args = vec!["build".to_owned(), "a b".to_owned(), "it's".to_owned()];
         assert_eq!(

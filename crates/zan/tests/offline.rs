@@ -652,6 +652,8 @@ const CASES: &[Case] = &[
     case("plan", "missing", &["plan"], Fails("is not installed")),
     case("build", "missing", &["build", "Main"], NOT_INSTALLED),
     case("test", "missing", &["test"], NOT_INSTALLED),
+    case("lint", "missing", &["lint"], NOT_INSTALLED),
+    case("check", "missing", &["check"], NOT_INSTALLED),
     case("watch", "missing", &["watch", "Main"], NOT_INSTALLED),
     case(
         "why-rebuild",

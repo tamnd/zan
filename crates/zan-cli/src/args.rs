@@ -311,10 +311,31 @@ pub enum Command {
     /// still run, and the exit code is that of the first one that failed.
     /// `lake test` does not read this setting.
     Test(TestArgs),
-    /// Run the checkers of the toolchain.
-    Check,
-    /// Run `lake lint` and the configured linters.
-    Lint,
+    /// Check the build of the default targets, then run `lake check`.
+    ///
+    /// `lake check` builds the project in a sandbox and checks its proofs
+    /// with the checkers of the toolchain. The exit code is the one of
+    /// Lake. A Lean with no `lake check` gives an error.
+    ///
+    /// Options of zan come first. zan gives all from the first other
+    /// argument on to Lake, for example `--paranoid`. `lake check --help`
+    /// shows the options of Lake. With `--json`, stdout has only the report
+    /// of Lake.
+    ///
+    /// zan does not run a lakefile here, because only the sandbox of Lake
+    /// can do that safely. It uses what an earlier command, such as `zan
+    /// build`, saved. With nothing saved, it does not check the build.
+    Check(LakeArgs),
+    /// Check the build of the linters, then run `lake lint`.
+    ///
+    /// The exit code is the one of Lake. zan checks the build of the lint
+    /// driver, and that of the modules for the linters of Lake. zan does
+    /// not know what a script driver builds, so it does not check that.
+    ///
+    /// Options of zan come first. zan gives all from the first other
+    /// argument on to Lake, for example `--builtin-lint` or `-- ARGS`.
+    /// `lake lint --help` shows the options of Lake.
+    Lint(LakeArgs),
     /// Format the sources with the formatter for the toolchain.
     Fmt,
     /// Write the Lean environment of the project, or run a command in it.
@@ -637,6 +658,29 @@ pub struct TestArgs {
     /// The arguments for each driver. A library takes none.
     #[arg(last = true)]
     pub args: Vec<String>,
+}
+
+/// Arguments of `zan lint` and `zan check`.
+#[derive(Debug, Args)]
+pub struct LakeArgs {
+    /// Let Lake compile these dependencies that should come from the cache.
+    /// With no value, all of them. This is the same as for `zan build`.
+    #[arg(long, value_name = "PKG", num_args = 0.., value_delimiter = ',', require_equals = true)]
+    pub allow_build: Option<Vec<String>>,
+    /// The arguments for Lake.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
+}
+
+impl LakeArgs {
+    /// Put back a `--` that is the first argument for Lake: clap takes it
+    /// away. `line` is the command line, which ends with the arguments.
+    pub(crate) fn keep_escape(&mut self, line: &[std::ffi::OsString]) {
+        let before = line.len().checked_sub(self.args.len() + 1);
+        if before.is_some_and(|at| line[at] == "--") {
+            self.args.insert(0, "--".to_owned());
+        }
+    }
 }
 
 /// A list of targets.
@@ -986,8 +1030,8 @@ impl Command {
             Self::Watch(_) => ("watch", None),
             Self::Run(_) => ("run", None),
             Self::Test(_) => ("test", None),
-            Self::Check => ("check", None),
-            Self::Lint => ("lint", None),
+            Self::Check(_) => ("check", None),
+            Self::Lint(_) => ("lint", None),
             Self::Fmt => ("fmt", None),
             Self::Env(_) => ("env", None),
             Self::Clean(_) => ("clean", None),

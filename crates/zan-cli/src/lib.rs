@@ -51,8 +51,12 @@ where
     let cmd = Cli::command();
     let variables = unavailable::variables(&cmd);
     let mut cmd = unavailable::hide(cmd);
-    let matches = cmd.try_get_matches_from_mut(args)?;
+    let line: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let matches = cmd.try_get_matches_from_mut(&line)?;
     let mut cli = Cli::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
+    if let Command::Lint(args) | Command::Check(args) = &mut cli.command {
+        args.keep_escape(&line);
+    }
     cli.unavailable = Unavailable {
         option: unavailable::option(&cmd, &matches),
         variables,
