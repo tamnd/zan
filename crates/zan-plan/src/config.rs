@@ -155,6 +155,15 @@ impl Loaded {
             .position(|pkg| &pkg.name == package)?;
         self.targets[p].hidden.as_deref()
     }
+
+    /// `LeanLib.weakLeanArgs` of a library: the `weakLeanArgs` of the
+    /// package, then those of the library. `package` and `library` are
+    /// indices into [`Workspace::packages`] and [`Package::libs`]. `None`
+    /// for an index that is out of range.
+    pub fn weak_lean_args(&self, package: usize, library: usize) -> Option<&[String]> {
+        let raw = self.targets.get(package)?.libs.get(library)?;
+        Some(&raw.weak_lean_args)
+    }
 }
 
 /// The targets of a package that `lake build` can name.
@@ -478,6 +487,10 @@ fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
             .flat_map(|c| list(c, "extraDepTargets"))
             .collect(),
         needs: list(target, "needs"),
+        weak_lean_args: [output.package(), target]
+            .iter()
+            .flat_map(|c| list(c, "weakLeanArgs"))
+            .collect(),
         facets: target.contains_key("defaultFacets").then(|| {
             list(target, "defaultFacets")
                 .iter()
@@ -1327,6 +1340,20 @@ mod tests {
         let loaded = loaded_in(Path::new("/nowhere"), &packages);
         let why = "zan cannot read the lakefile of `dep`, so it may declare facets that Lake's `translate-config` does not show";
         assert_eq!(hidden_of(&loaded), [Some(why), Some(why)]);
+    }
+
+    #[test]
+    fn weak_lean_args_come_from_the_package_then_the_library() {
+        let fields = r#""package": {"name": "app", "weakLeanArgs": ["-Dp=1"]},
+            "lean_libs": [{"name": "A"}, {"name": "B", "weakLeanArgs": ["-Db=1"]}]"#;
+        let loaded = loaded(&[("app", fields)]);
+        assert_eq!(loaded.weak_lean_args(0, 0), Some(&["-Dp=1".to_owned()][..]));
+        assert_eq!(
+            loaded.weak_lean_args(0, 1),
+            Some(&["-Dp=1".to_owned(), "-Db=1".to_owned()][..])
+        );
+        assert_eq!(loaded.weak_lean_args(0, 2), None);
+        assert_eq!(loaded.weak_lean_args(1, 0), None);
     }
 
     #[test]

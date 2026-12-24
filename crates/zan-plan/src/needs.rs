@@ -27,6 +27,9 @@ pub(crate) struct Raw {
     pub(crate) needs: Vec<String>,
     /// `defaultFacets` without the kind, or `None` for the default.
     pub(crate) facets: Option<Vec<String>>,
+    /// `weakLeanArgs` of the package, then of the library
+    /// (`LeanLib.weakLeanArgs`).
+    pub(crate) weak_lean_args: Vec<String>,
 }
 
 /// The facets of a library, a module or a package that build nothing.

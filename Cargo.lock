@@ -2034,6 +2034,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zan-build"
+version = "0.0.11"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "zan-errors",
+ "zan-fs",
+ "zan-hash",
+ "zan-imports",
+ "zan-trace",
+]
+
+[[package]]
 name = "zan-cache-lake"
 version = "0.0.12"
 dependencies = [

@@ -1,0 +1,42 @@
+//! A build engine that runs `lean` on the modules of a Lake workspace and
+//! writes the same files as `lake build`.
+//!
+//! The `zan` binary does not use the engine yet. When the engine meets a
+//! case that it does not model, it stops and the caller must give the
+//! build to Lake ([`Outcome::Fallback`]).
+//!
+//! The engine builds only the modules of `lean_lib` targets, for the Lake
+//! tags of [`Profile::tags`]. For each module it writes the files that
+//! `Module.buildLean` writes: the `.olean` and the other artifacts (from
+//! `lean`), the setup file, the `.hash` files and the `.trace` file. A Lake
+//! that runs after the engine finds these modules up to date.
+//!
+//! ```no_run
+//! # fn config() -> zan_build::Config { unimplemented!() }
+//! let config = config();
+//! match zan_build::build(&config, &|event| eprintln!("{}: {:?}", event.module, event.kind)) {
+//!     zan_build::Outcome::Done(summary) => assert!(summary.is_success()),
+//!     zan_build::Outcome::Fallback(reason) => eprintln!("Lake builds: {reason}"),
+//! }
+//! ```
+//!
+//! This crate does not print, does not read environment variables and does
+//! not exit. The caller takes the build lock ([`lock`]) and gives the
+//! environment of Lake in [`Config::env`].
+
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
+mod config;
+mod engine;
+mod error;
+pub mod lean;
+pub mod lock;
+mod outputs;
+mod profile;
+mod setup;
+
+pub use config::{Config, Library, Package, Target};
+pub use engine::{Event, Kind, Outcome, Summary, build};
+pub use error::Error;
+pub use lean::{Level, LogEntry};
+pub use profile::Profile;
