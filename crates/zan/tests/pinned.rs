@@ -134,6 +134,11 @@ const ROWS: &[Row] = &[
         changes: false,
         ..row("build", &["build"], Start::NoManifest)
     },
+    // `zan test` holds the manifest as `zan build` does.
+    Row {
+        changes: false,
+        ..row("test", &["test"], Start::NoManifest)
+    },
     // `zan watch` runs Lake as `zan build` does.
     Row {
         changes: false,

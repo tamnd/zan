@@ -294,6 +294,26 @@ pub(crate) fn lake_checked_in(
     )
 }
 
+/// [`lake_checked_in`], but Lake and the programs that it runs write to
+/// the stdout of zan.
+pub(crate) fn lake_through_in(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    vars: &[(&str, &str)],
+    global: &GlobalArgs,
+    check: &mut dyn FnMut() -> Result<(), Diagnostic>,
+) -> Result<ExitStatus, Diagnostic> {
+    run_lake(
+        dir,
+        toolchain,
+        args,
+        (vars, global),
+        std::process::Stdio::inherit,
+        check,
+    )
+}
+
 /// Run `lake` with `args` in `dir` as [`lake_in`] does, but drop what
 /// Lake writes to stdout. Its messages on stderr stay.
 pub(crate) fn lake_quiet_in(

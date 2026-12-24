@@ -651,6 +651,7 @@ const CASES: &[Case] = &[
     case("tree", "mathlib", &["tree"], Works),
     case("plan", "missing", &["plan"], Fails("is not installed")),
     case("build", "missing", &["build", "Main"], NOT_INSTALLED),
+    case("test", "missing", &["test"], NOT_INSTALLED),
     case("watch", "missing", &["watch", "Main"], NOT_INSTALLED),
     case(
         "why-rebuild",
@@ -964,6 +965,22 @@ fn place(world: &World, name: &str) -> PathBuf {
         common::place_copy(Path::new(BIN), &path);
     }
     path
+}
+
+/// With `drivers` in `zan.toml`, `zan test` reads the lakefile before it
+/// starts Lake. The error is the same as with no `drivers`.
+#[test]
+fn the_test_drivers_need_the_toolchain() {
+    let world = World::new();
+    world.file("missing/zan.toml", "[test]\ndrivers = [\"smoke\"]\n");
+    let Missing(parts) = NOT_INSTALLED else {
+        unreachable!()
+    };
+    for args in [&["--offline", "test"][..], &["--offline", "test", "smoke"]] {
+        let wrong = check_missing("test", &world.zan("missing", args), parts);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+    assert_eq!(world.network(), Vec::<String>::new());
 }
 
 /// The proxies read `ZAN_OFFLINE`.

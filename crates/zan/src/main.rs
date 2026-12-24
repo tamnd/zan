@@ -18,6 +18,7 @@ mod checkout;
 mod clock;
 mod deps;
 mod doctor;
+mod drivers;
 mod elan;
 mod explain;
 mod gate;
@@ -86,6 +87,7 @@ const AVAILABLE: &[&str] = &[
     "outdated",
     "plan",
     "build",
+    "test",
     "why-rebuild",
     "watch",
     "lock",
@@ -216,6 +218,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Sync(args) => sync::run(&args, &cli.global, &out),
         Command::Plan(args) => plan::run(&args, &cli.global, &out),
         Command::Build(args) => build::run(&args, &cli.global, &out),
+        Command::Test(args) => drivers::run_test(&args, &cli.global, &out),
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         Command::Watch(args) => watch::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
