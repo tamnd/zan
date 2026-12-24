@@ -122,6 +122,7 @@ pub use native::{
 pub use options::{LeanOptions, OptionValue};
 pub use tree::BuildTrace;
 pub use workspace::{
-    Class, Difference, Executable, Glob, Library, Package, Report, Target, Workspace,
-    cache_may_have_outputs, trace_workspace, trace_workspace_with,
+    Class, Difference, Executable, Glob, IndexWrite, Library, Package, Report, Target, Workspace,
+    cache_may_have_outputs, trace_workspace, trace_workspace_later, trace_workspace_timed,
+    trace_workspace_with,
 };

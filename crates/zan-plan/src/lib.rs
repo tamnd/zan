@@ -150,7 +150,9 @@ use std::fmt;
 
 pub use config::{Loaded, Reader, Setup, load};
 pub use env::LakeEnv;
-pub use plan::{Entry, File, Plan, plan, plan_with, plan_with_reports};
+pub use plan::{
+    Entry, File, IndexLater, Plan, plan, plan_later, plan_timed, plan_with, plan_with_reports,
+};
 pub use zan_trace::{IndexConfig, IndexStats, Make};
 
 /// An error of the plan, with a message for the user.

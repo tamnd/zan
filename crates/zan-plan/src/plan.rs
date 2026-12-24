@@ -4,12 +4,14 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use zan_imports::Name;
 use zan_trace::{
-    Action, Epoch, IndexConfig, IndexStats, Library, Link, Make, Report, Restore, StaticLib,
-    Target, Unknown, trace_native, trace_workspace, trace_workspace_with,
+    Action, Epoch, IndexConfig, IndexStats, IndexWrite, Library, Link, Make, Report, Restore,
+    StaticLib, Target, Unknown, trace_native, trace_workspace, trace_workspace_later,
+    trace_workspace_timed,
 };
 
 use crate::Error;
@@ -350,13 +352,64 @@ pub fn plan_with(
     specs: &[String],
     config: &IndexConfig,
 ) -> Result<(Plan, IndexStats), Error> {
-    let mut stats = IndexStats::default();
-    let (plan, _) = plan_by(loaded, specs, |ws| {
-        let (reports, s) = trace_workspace_with(ws, config);
-        stats = s;
+    let (plan, later) = plan_later(loaded, specs, config)?;
+    Ok((plan, later.finish()))
+}
+
+/// [`plan_with`], with the writes of the index left to
+/// [`IndexLater::finish`]: a caller can show the plan first.
+///
+/// # Errors
+///
+/// A spec that names no target, as for [`plan`].
+pub fn plan_later<'c>(
+    loaded: &mut Loaded,
+    specs: &[String],
+    config: &'c IndexConfig,
+) -> Result<(Plan, IndexLater<'c>), Error> {
+    let mut write = None;
+    let (plan, reports) = plan_by(loaded, specs, |ws| {
+        let (reports, w) = trace_workspace_later(ws, config);
+        write = Some(w);
         reports
     })?;
-    Ok((plan, stats))
+    Ok((plan, IndexLater { write, reports }))
+}
+
+/// What [`plan_later`] leaves to do: write the trace index and keep the
+/// answer of the run.
+#[derive(Debug)]
+pub struct IndexLater<'c> {
+    write: Option<IndexWrite<'c>>,
+    reports: Vec<Report>,
+}
+
+impl IndexLater<'_> {
+    /// Write the new index and keep the answer, if zan may, and give what
+    /// the index did. If zan cannot write, the stats say why, and nothing
+    /// else changes.
+    #[must_use]
+    pub fn finish(self) -> IndexStats {
+        self.write
+            .map(|w| w.finish(&self.reports))
+            .unwrap_or_default()
+    }
+}
+
+/// [`plan`], and the time that zan took to compute the modules (see
+/// [`zan_trace::trace_workspace_timed`]).
+///
+/// # Errors
+///
+/// A spec that names no target, as for [`plan`].
+pub fn plan_timed(loaded: &mut Loaded, specs: &[String]) -> Result<(Plan, Duration), Error> {
+    let mut took = Duration::ZERO;
+    let (plan, _) = plan_by(loaded, specs, |ws| {
+        let (reports, t) = trace_workspace_timed(ws);
+        took = t;
+        reports
+    })?;
+    Ok((plan, took))
 }
 
 fn plan_by(
