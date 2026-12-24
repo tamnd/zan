@@ -295,6 +295,8 @@ pub(crate) struct Entry {
     pub(crate) facts: Vec<usize>,
     /// The bytes of the result.
     pub(crate) done: Range<usize>,
+    /// All bytes of the entry, for a copy as it is.
+    pub(crate) raw: Range<usize>,
 }
 
 /// The module list of one glob, as (package, library, glob) indices.
@@ -304,6 +306,8 @@ pub(crate) struct Listing {
     pub(crate) names: Range<usize>,
     /// The facts of the directories.
     pub(crate) facts: Vec<usize>,
+    /// All bytes of the module list, for a copy as it is.
+    pub(crate) raw: Range<usize>,
 }
 
 /// An index that zan read.
@@ -311,6 +315,10 @@ pub(crate) struct Listing {
 pub(crate) struct Index {
     bytes: Vec<u8>,
     facts: Vec<Fact>,
+    /// The bytes of the facts, after their number.
+    fact_bytes: Range<usize>,
+    /// The facts that no entry and no module list has.
+    unused: usize,
     /// The entries, by the bytes of the module name.
     entries: HashMap<Vec<u8>, Entry>,
     listings: HashMap<(usize, usize, usize), Listing>,
@@ -441,6 +449,7 @@ fn parse(bytes: Vec<u8>, body: Range<usize>) -> Option<Index> {
     let mut r = In::new(&bytes[body]);
     let n = r.len()?;
     let mut facts = Vec::with_capacity(n);
+    let facts_start = base + r.at();
     for _ in 0..n {
         let path = r.path()?;
         facts.push(Fact {
@@ -448,6 +457,8 @@ fn parse(bytes: Vec<u8>, body: Range<usize>) -> Option<Index> {
             seen: seen_of(&mut r)?,
         });
     }
+    let fact_bytes = facts_start..base + r.at();
+    let mut used = vec![false; n];
     // A number that is a place, not a count: `In::len` would hold it
     // to the bytes that are left.
     let place = |r: &mut In<'_>| r.num().and_then(|i| usize::try_from(i).ok());
@@ -460,6 +471,7 @@ fn parse(bytes: Vec<u8>, body: Range<usize>) -> Option<Index> {
     };
     let mut entries = HashMap::new();
     for _ in 0..r.len()? {
+        let begin = base + r.at();
         let name = r.bytes()?.to_vec();
         let source = match r.num()? {
             0 => None,
@@ -469,8 +481,11 @@ fn parse(bytes: Vec<u8>, body: Range<usize>) -> Option<Index> {
         let ident = range(&mut r)?;
         let imports = r.u128()?;
         let public = r.u128()?;
-        let ids = (0..r.len()?).map(|_| fact(&mut r)).collect::<Option<_>>()?;
+        let ids: Vec<usize> = (0..r.len()?).map(|_| fact(&mut r)).collect::<Option<_>>()?;
         let done = range(&mut r)?;
+        for &i in ids.iter().chain(&source) {
+            used[i] = true;
+        }
         let entry = Entry {
             source,
             header,
@@ -479,20 +494,32 @@ fn parse(bytes: Vec<u8>, body: Range<usize>) -> Option<Index> {
             public,
             facts: ids,
             done,
+            raw: begin..base + r.at(),
         };
         entries.insert(name, entry);
     }
     let mut listings = HashMap::new();
     for _ in 0..r.len()? {
+        let begin = base + r.at();
         let id = (place(&mut r)?, place(&mut r)?, place(&mut r)?);
         let names = range(&mut r)?;
-        let ids = (0..r.len()?).map(|_| fact(&mut r)).collect::<Option<_>>()?;
-        listings.insert(id, Listing { names, facts: ids });
+        let ids: Vec<usize> = (0..r.len()?).map(|_| fact(&mut r)).collect::<Option<_>>()?;
+        for &i in &ids {
+            used[i] = true;
+        }
+        let listing = Listing {
+            names,
+            facts: ids,
+            raw: begin..base + r.at(),
+        };
+        listings.insert(id, listing);
     }
     r.is_done().then(|| Index {
         bytes,
         same: vec![None; facts.len()],
         facts,
+        fact_bytes,
+        unused: used.iter().filter(|&&u| !u).count(),
         entries,
         listings,
     })
@@ -536,8 +563,18 @@ pub(crate) fn seen_of(r: &mut In<'_>) -> Option<Seen> {
 }
 
 /// A new index.
+///
+/// A builder on an old index starts with the facts of the old index as
+/// they are, so that an old entry or module list goes to the new index
+/// as its bytes: its fact numbers stay right. The facts that no entry has
+/// any more stay too, until there are too many of them.
 #[derive(Debug, Default)]
 pub(crate) struct Builder {
+    /// The number of the old facts that come first, and their bytes.
+    base: usize,
+    base_bytes: Vec<u8>,
+    /// Whether the old entries go as their bytes.
+    raw: bool,
     facts: Vec<Fact>,
     ids: HashMap<Fact, usize>,
     entries: Out,
@@ -560,11 +597,26 @@ pub(crate) struct NewEntry<'a> {
 }
 
 impl Builder {
+    /// A builder that keeps the facts of `old` first, if at most a
+    /// quarter of them are not used. Else it starts empty, and the new
+    /// index has only the facts that it uses.
+    pub(crate) fn on(old: &Index) -> Builder {
+        if old.unused * 4 > old.facts.len() {
+            return Builder::default();
+        }
+        Builder {
+            base: old.facts.len(),
+            base_bytes: old.at(&old.fact_bytes).to_vec(),
+            raw: true,
+            ..Builder::default()
+        }
+    }
+
     fn id(&mut self, fact: &Fact) -> usize {
         if let Some(&id) = self.ids.get(fact) {
             return id;
         }
-        let id = self.facts.len();
+        let id = self.base + self.facts.len();
         self.facts.push(fact.clone());
         self.ids.insert(fact.clone(), id);
         id
@@ -598,8 +650,14 @@ impl Builder {
         true
     }
 
-    /// Add an entry of an old index as it is.
+    /// Add an entry of an old index as it is. The builder must be on
+    /// this index, or empty.
     pub(crate) fn copy(&mut self, old: &Index, name: &[u8], e: &Entry) -> bool {
+        if self.raw {
+            self.entries.0.extend_from_slice(old.at(&e.raw));
+            self.n_entries += 1;
+            return true;
+        }
         let facts: Vec<Fact> = e.facts.iter().map(|&i| old.fact(i).clone()).collect();
         self.entry(&NewEntry {
             name,
@@ -611,6 +669,18 @@ impl Builder {
             facts: &facts,
             done: old.at(&e.done),
         })
+    }
+
+    /// Add a module list of an old index as it is. The builder must be on
+    /// this index, or empty.
+    pub(crate) fn copy_listing(&mut self, old: &Index, id: (usize, usize, usize), l: &Listing) {
+        if self.raw {
+            self.listings.0.extend_from_slice(old.at(&l.raw));
+            self.n_listings += 1;
+            return;
+        }
+        let facts: Vec<Fact> = l.facts.iter().map(|&i| old.fact(i).clone()).collect();
+        self.listing(id, old.at(&l.names), &facts);
     }
 
     /// Add the module list of a glob, with the bytes of the names.
@@ -640,7 +710,8 @@ impl Builder {
         start: SystemTime,
     ) -> Result<usize, String> {
         let mut body = Out::default();
-        body.len(self.facts.len());
+        body.len(self.base + self.facts.len());
+        body.0.extend_from_slice(&self.base_bytes);
         for fact in &self.facts {
             body.path(&fact.path);
             put_seen(&mut body, &fact.seen);
@@ -926,6 +997,86 @@ mod tests {
             .listing((0, 1, 2))
             .unwrap_or_else(|| panic!("no listing"));
         assert_eq!(index.at(&l.names), b"names");
+    }
+
+    /// The entries and module lists of an index, with their facts as
+    /// values.
+    fn values(index: &Index) -> Vec<String> {
+        let facts =
+            |ids: &[usize]| -> Vec<Fact> { ids.iter().map(|&i| index.fact(i).clone()).collect() };
+        let mut all = Vec::new();
+        for (name, e) in index.entries() {
+            let source = e.source.map(|i| index.fact(i).clone());
+            let parts = [&e.header, &e.ident, &e.done].map(|r| index.at(r));
+            let digests = (e.imports, e.public);
+            let ids = facts(&e.facts);
+            all.push(format!("{name:?} {source:?} {parts:?} {digests:?} {ids:?}"));
+        }
+        for (id, l) in index.listings() {
+            let ids = facts(&l.facts);
+            all.push(format!("{id:?} {:?} {ids:?}", index.at(&l.names)));
+        }
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn an_old_entry_goes_to_the_new_index_as_its_bytes() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = write_one(dir.path(), &[7; 32]);
+        let old = Index::load(&path, &[7; 32], SystemTime::now()).unwrap_or_else(|e| panic!("{e}"));
+        let new = [fact("/b", Seen::Error(13)), fact("/c", Seen::Absent)];
+        let e = NewEntry {
+            name: b"B",
+            source: None,
+            header: b"h2",
+            ident: b"i2",
+            imports: 3,
+            public: 4,
+            facts: &new,
+            done: b"d2",
+        };
+        let mut both = Vec::new();
+        for mut b in [Builder::on(&old), Builder::default()] {
+            assert!(b.entry(&e));
+            let a = old.entry(b"A").unwrap_or_else(|| panic!("no entry"));
+            assert!(b.copy(&old, b"A", a));
+            let l = old
+                .listing((0, 1, 2))
+                .unwrap_or_else(|| panic!("no listing"));
+            b.copy_listing(&old, (0, 1, 2), l);
+            b.write(&path, &[7; 32], SystemTime::now())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let index =
+                Index::load(&path, &[7; 32], SystemTime::now()).unwrap_or_else(|e| panic!("{e}"));
+            both.push((values(&index), index.facts.len(), index.unused));
+        }
+        assert_eq!(both[0].0, both[1].0);
+        assert_eq!(both[0].0.len(), 3);
+        // The old facts stay first; `/b` is there two times on the old
+        // index.
+        assert_eq!((both[0].1, both[0].2), (old.facts.len() + 2, 0));
+        assert_eq!((both[1].1, both[1].2), (4, 0));
+    }
+
+    #[test]
+    fn an_index_with_many_unused_facts_is_written_again() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = write_one(dir.path(), &[7; 32]);
+        let old = Index::load(&path, &[7; 32], SystemTime::now()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(old.unused, 0);
+        // Only the listing stays: the source and `/b` are not used.
+        let mut b = Builder::on(&old);
+        let l = old
+            .listing((0, 1, 2))
+            .unwrap_or_else(|| panic!("no listing"));
+        b.copy_listing(&old, (0, 1, 2), l);
+        b.write(&path, &[7; 32], SystemTime::now())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let index =
+            Index::load(&path, &[7; 32], SystemTime::now()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((index.facts.len(), index.unused), (3, 2));
+        assert!(!Builder::on(&index).raw);
     }
 
     #[test]
