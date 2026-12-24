@@ -946,4 +946,57 @@ mod tests {
         assert_eq!(partial.not_planned.len(), 7, "{:?}", partial.not_planned);
         assert!(!partial.is_exact());
     }
+
+    /// A lakefile can replace a facet of Lake that makes object files or
+    /// static libraries, such as `lean_lib.static` or `module.c.o` (see
+    /// facets.rs). Then zan has no answer for these files, also when the
+    /// static library is not there, and also for the library `C`, which
+    /// has no modules.
+    #[test]
+    fn a_replaced_facet_of_lake_leaves_no_answer_for_native_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("B.lean"), "").unwrap();
+        let plan = |facet: &str| {
+            let native = |name: &str| {
+                format!(
+                    r#"{{"name": "{name}", "lib_name": "{name}", "backend": "default",
+                    "leanc_args": [], "facets": ["module.o"], "facets_export": ["module.o"],
+                    "link_objs": 0}}"#
+                )
+            };
+            let app = format!(
+                r#""facets": [{{"name": "{facet}", "on": "lean_lib"}}],
+                "lean_libs": [{{"name": "B"}}, {{"name": "C", "roots": []}}],
+                "lib_natives": [{}, {}]"#,
+                native("B"),
+                native("C")
+            );
+            let mut loaded = crate::config::loaded(&[("app", &app)]);
+            let ws = &mut loaded.workspace;
+            ws.platform_target = Some("x86_64-unknown-linux-gnu".to_owned());
+            for lib in &mut ws.packages[0].libs {
+                lib.src_dir = dir.path().to_owned();
+            }
+            let specs = vec!["B:static".to_owned(), "C:static".to_owned()];
+            let trace = |_: &zan_trace::Workspace| vec![builds("B", "app", "B")];
+            plan_by(&mut loaded, &specs, trace).unwrap().0
+        };
+        // A facet of its own: no static library is there, so Lake makes
+        // both.
+        let own = plan("lean_lib.mine");
+        assert_eq!(own.links.len(), 2);
+        assert!(
+            own.links.iter().all(|l| matches!(l.make, Make::Makes(_))),
+            "{:?}",
+            own.links
+        );
+        for facet in ["lean_lib.static", "module.c.o"] {
+            let replaced = plan(facet);
+            assert_eq!(replaced.links.len(), 2, "{facet}");
+            for file in replaced.links.iter().chain(&replaced.objects) {
+                assert!(matches!(file.make, Make::Unknown(_)), "{facet}: {file:?}");
+            }
+            assert!(!replaced.is_exact(), "{facet}");
+        }
+    }
 }
