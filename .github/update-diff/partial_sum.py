@@ -4,7 +4,10 @@ Usage: python3 -I partial_sum.py RESULTS PROJECT...
 
 It prints one Markdown table with a row for each project. It exits with 1
 if a module of a project has another answer when Lake's `translate-config`
-reads the lakefiles, or if a project has no result.
+reads the lakefiles, or if a project has no result. A project where the
+real Lake cannot get the packages (the step `packages`) has no comparison
+and is no evidence, but it does not fail: zan cannot be compared with a
+Lake that cannot load the workspace.
 """
 
 import json
@@ -25,7 +28,11 @@ def row(name, path):
     notes = [f"{k} exit {v['exit']}" for k, v in steps.items() if v["exit"] != 0]
     if d is None:
         last = " ".join(r.get("log", [])[-3:]).replace("|", "\\|")[:300]
-        return f"| {name} | no comparison: {last} | | | | | | | | {'; '.join(notes)} |", True
+        lake_failed = steps.get("packages", {}).get("exit", 0) != 0
+        if lake_failed:
+            notes.insert(0, "Lake cannot get the packages, so this is no evidence")
+        return (f"| {name} | no comparison: {last} | | | | | | | | {'; '.join(notes)} |",
+                not lake_failed)
     by_scan = sum(n for why, n in d["cannot_tell_by_reason"].items() if SCAN in why)
     others = {why: n for why, n in d["cannot_tell_by_reason"].items() if SCAN not in why}
     notes += [f"{n} cannot tell: {why}" for why, n in sorted(others.items())]
