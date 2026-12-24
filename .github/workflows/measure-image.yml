@@ -99,3 +99,15 @@ jobs:
           id="$(docker create "ghcr.io/tamnd/zan:$ZAN")"; docker cp "$id:/usr/local/bin/zan" ~/zan; docker rm "$id"
           bash .github/measure-image/drift.sh ~/zan v4.37.0 \
             8010bf86a5c5489e410b831cf633406c17f4c20c e802adfc3406c13b0c44850fe9a68fe081f381f5 d1c498f425a8c846ec17cad75e5c72d0392c96ac 6766d27c57404d1449a7a0d5e1da2e2ed0dace05 v4.37.1
+
+  odd:
+    if: contains(github.event.head_commit.message, '[odd]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          id="$(docker create "ghcr.io/tamnd/zan:$ZAN")"; docker cp "$id:/usr/local/bin/zan" ~/zan
+          bash .github/measure-image/odd.sh ~/zan "$LEAN"
