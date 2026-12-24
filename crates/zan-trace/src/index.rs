@@ -21,6 +21,12 @@
 //! - A damaged file, a file of another format or a file from the future
 //!   is ignored. A write that fails is silent: [`IndexStats::notes`] says
 //!   why.
+//! - An index on a network file system or in user space (FUSE) is not
+//!   used: the time of a directory there can stay when an entry changes.
+//!
+//! A run in which each module came from the index or went to it also
+//! keeps its answer: when no fact changed, the next run with the same
+//! targets takes the reports as they are (see `answer`).
 //!
 //! # The file
 //!
@@ -43,7 +49,7 @@ use crate::codec::{In, Out};
 use crate::probe::{self, Fact, Fp, Seen};
 use crate::workspace::{Executable, Library, Package, Workspace};
 
-const MAGIC: &[u8; 8] = b"ZANTIDX\0";
+const MAGIC: [u8; 8] = *b"ZANTIDX\0";
 
 /// The version of the format. A change of the bytes or of the meaning of
 /// an entry must change it. Format 2 adds the tag 18 of
@@ -95,6 +101,9 @@ impl IndexConfig {
 pub struct IndexStats {
     /// Whether zan read an index with the same key.
     pub loaded: bool,
+    /// Whether the reports are the kept answer of the last run, because
+    /// each fact that they depend on is the same.
+    pub answered: bool,
     /// The modules whose result came from the index.
     pub reused: usize,
     /// The modules that zan computed.
@@ -313,14 +322,8 @@ impl Index {
     /// Read the index at `path` with this key. The error says why it is
     /// not used.
     pub(crate) fn load(path: &Path, key: &[u8; 32], now: SystemTime) -> Result<Index, String> {
-        let mut file = std::fs::File::open(path).map_err(|e| format!("no index: {e}"))?;
-        let size = file.metadata().map_err(|e| e.to_string())?.len();
-        if size > MAX_SIZE {
-            return Err(format!("the index has {size} bytes"));
-        }
-        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        let body = check(&bytes, key, now)?;
+        let bytes = read_file(path)?;
+        let body = check(&bytes, MAGIC, key, now)?;
         parse(bytes, body).ok_or_else(|| "the index is damaged".to_owned())
     }
 
@@ -379,10 +382,28 @@ impl Index {
     }
 }
 
-/// Check the frame of an index, and give the range of the body.
-fn check(bytes: &[u8], key: &[u8; 32], now: SystemTime) -> Result<Range<usize>, String> {
-    let head = MAGIC.len() + 4 + 32 + 16 + 8;
-    if bytes.len() < head + 8 || !bytes.starts_with(MAGIC) {
+/// Read a file of the index, at most [`MAX_SIZE`] bytes.
+pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("no file: {e}"))?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if size > MAX_SIZE {
+        return Err(format!("the file has {size} bytes"));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Check the frame of a file that starts with `magic`, and give the range
+/// of the body.
+pub(crate) fn check(
+    bytes: &[u8],
+    magic: [u8; 8],
+    key: &[u8; 32],
+    now: SystemTime,
+) -> Result<Range<usize>, String> {
+    let head = magic.len() + 4 + 32 + 16 + 8;
+    if bytes.len() < head + 8 || !bytes.starts_with(&magic) {
         return Err("not an index".to_owned());
     }
     let (data, sum) = bytes.split_at(bytes.len() - 8);
@@ -390,7 +411,7 @@ fn check(bytes: &[u8], key: &[u8; 32], now: SystemTime) -> Result<Range<usize>, 
     if zan_hash::murmur64a(data, CHECKSUM_SEED) != sum {
         return Err("the checksum of the index differs".to_owned());
     }
-    let mut r = In::new(&data[MAGIC.len()..]);
+    let mut r = In::new(&data[magic.len()..]);
     let format = r
         .take(4)
         .and_then(|b| b.try_into().ok())
@@ -407,7 +428,7 @@ fn check(bytes: &[u8], key: &[u8; 32], now: SystemTime) -> Result<Range<usize>, 
         return Err("the index is from the future: the clock changed".to_owned());
     }
     let len = r.u64().and_then(|n| usize::try_from(n).ok());
-    let begin = MAGIC.len() + r.at();
+    let begin = magic.len() + r.at();
     match len {
         Some(n) if begin.checked_add(n) == Some(data.len()) => Ok(begin..data.len()),
         _ => Err("the index is damaged".to_owned()),
@@ -477,7 +498,7 @@ fn parse(bytes: Vec<u8>, body: Range<usize>) -> Option<Index> {
     })
 }
 
-fn put_seen(out: &mut Out, seen: &Seen) {
+pub(crate) fn put_seen(out: &mut Out, seen: &Seen) {
     match seen {
         Seen::Absent => out.u8(0),
         Seen::Here(fp) => {
@@ -498,7 +519,7 @@ fn put_seen(out: &mut Out, seen: &Seen) {
     }
 }
 
-fn seen_of(r: &mut In<'_>) -> Option<Seen> {
+pub(crate) fn seen_of(r: &mut In<'_>) -> Option<Seen> {
     Some(match r.u8()? {
         0 => Seen::Absent,
         1 => Seen::Here(Fp {
@@ -628,44 +649,57 @@ impl Builder {
         body.0.extend_from_slice(&self.entries.0);
         body.len(self.n_listings);
         body.0.extend_from_slice(&self.listings.0);
-        let mut out = Out(MAGIC.to_vec());
-        out.0.extend_from_slice(&FORMAT.to_le_bytes());
-        out.0.extend_from_slice(key);
-        out.u128(
-            nanos(start)
-                .ok_or("the clock is before 1970")?
-                .cast_unsigned(),
-        );
-        out.u64(body.0.len() as u64);
-        out.0.extend_from_slice(&body.0);
-        let sum = zan_hash::murmur64a(&out.0, CHECKSUM_SEED);
-        out.u64(sum);
-        let mut file = zan_fs::AtomicOptions::new()
-            .sync(false)
-            .sync_dir(false)
-            .create(path)
-            .map_err(|e| e.to_string())?;
-        // The clock of the file system must be the clock of zan, or the
-        // rule of the settle time means nothing.
-        let made = file
-            .file()
-            .metadata()
-            .and_then(|m| m.modified())
-            .map_err(|e| e.to_string())?;
-        let now = SystemTime::now();
-        let apart = made
-            .duration_since(now)
-            .or_else(|_| now.duration_since(made))
-            .unwrap_or(Duration::MAX);
-        if apart > SKEW {
-            return Err(format!(
-                "the clock of the file system is {apart:?} from the clock of zan"
-            ));
-        }
-        file.write_all(&out.0).map_err(|e| e.to_string())?;
-        file.commit().map_err(|e| e.to_string())?;
-        Ok(out.0.len())
+        write_file(path, MAGIC, key, start, &body.0)
     }
+}
+
+/// Write a file of the index: `magic`, the format, the key, the start of
+/// the run, the body and the checksum. The value is its size; the error
+/// says why it was not written.
+pub(crate) fn write_file(
+    path: &Path,
+    magic: [u8; 8],
+    key: &[u8; 32],
+    start: SystemTime,
+    body: &[u8],
+) -> Result<usize, String> {
+    let mut out = Out(magic.to_vec());
+    out.0.extend_from_slice(&FORMAT.to_le_bytes());
+    out.0.extend_from_slice(key);
+    out.u128(
+        nanos(start)
+            .ok_or("the clock is before 1970")?
+            .cast_unsigned(),
+    );
+    out.u64(body.len() as u64);
+    out.0.extend_from_slice(body);
+    let sum = zan_hash::murmur64a(&out.0, CHECKSUM_SEED);
+    out.u64(sum);
+    let mut file = zan_fs::AtomicOptions::new()
+        .sync(false)
+        .sync_dir(false)
+        .create(path)
+        .map_err(|e| e.to_string())?;
+    // The clock of the file system must be the clock of zan, or the
+    // rule of the settle time means nothing.
+    let made = file
+        .file()
+        .metadata()
+        .and_then(|m| m.modified())
+        .map_err(|e| e.to_string())?;
+    let now = SystemTime::now();
+    let apart = made
+        .duration_since(now)
+        .or_else(|_| now.duration_since(made))
+        .unwrap_or(Duration::MAX);
+    if apart > SKEW {
+        return Err(format!(
+            "the clock of the file system is {apart:?} from the clock of zan"
+        ));
+    }
+    file.write_all(&out.0).map_err(|e| e.to_string())?;
+    file.commit().map_err(|e| e.to_string())?;
+    Ok(out.0.len())
 }
 
 fn codec_path_ok(path: &Path) -> bool {

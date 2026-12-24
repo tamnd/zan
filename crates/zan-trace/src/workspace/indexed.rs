@@ -16,9 +16,10 @@ use std::time::{Duration, Instant, SystemTime};
 use zan_hash::Hash;
 use zan_imports::Name;
 
-use super::{Context, Done, Export, Glob, LibId, Node, Workspace, evaluate};
+use super::{Context, Done, Export, Glob, LibId, Node, Report, evaluate};
+use crate::answer::{self, Place};
 use crate::codec::{self, In, Out};
-use crate::index::{self, Builder, Index, IndexConfig, IndexStats, NewEntry, Racy};
+use crate::index::{Builder, Index, IndexConfig, IndexStats, NewEntry, Racy};
 use crate::probe::{Fact, Recording, Run, Seen};
 
 /// The texts of [`Export::Pending`].
@@ -48,6 +49,14 @@ pub(super) struct Session<'c> {
     changed: bool,
     computed: usize,
     stored: usize,
+    /// Where the answer of this run goes, if zan may keep one.
+    answer: Option<Place>,
+    /// Whether each module and each module list came from the old index
+    /// or went to the new one: then zan may keep the answer.
+    complete: bool,
+    /// The facts of the answer: in the old index, and new ones.
+    kept_old: Vec<usize>,
+    kept_new: Vec<Fact>,
     /// The facts of the parent directories are taken once per run.
     _run: Run,
     /// The time of the evaluation of the computed modules, and of their
@@ -57,11 +66,13 @@ pub(super) struct Session<'c> {
 }
 
 impl<'c> Session<'c> {
-    /// Start a run with the index of `config`. `None` if the directory of
-    /// the index is not there.
+    /// Start a run with the index of `config` and its key. The answer of
+    /// the run goes to `answer`. `None` if the directory of the index is
+    /// not there.
     pub(super) fn open(
-        ws: &Workspace,
         config: &'c IndexConfig,
+        key: [u8; 32],
+        answer: Option<Place>,
         stats: &mut IndexStats,
     ) -> Option<Session<'c>> {
         let start = SystemTime::now();
@@ -75,7 +86,6 @@ impl<'c> Session<'c> {
                 .push("the directory of the trace index is not there".to_owned());
             return None;
         };
-        let key = index::key(ws, &config.salt);
         let old = match Index::load(&config.path, &key, start) {
             Ok(index) => {
                 stats.loaded = true;
@@ -105,6 +115,10 @@ impl<'c> Session<'c> {
             changed: false,
             computed: 0,
             stored: 0,
+            answer,
+            complete: true,
+            kept_old: Vec::new(),
+            kept_new: Vec::new(),
             _run: Run::start(),
             evaluate: Duration::ZERO,
             keep: Duration::ZERO,
@@ -134,6 +148,7 @@ impl<'c> Session<'c> {
                 && let Some(names) = read_names(old.at(&l.names))
             {
                 out.extend(names);
+                self.kept_old.extend(facts);
                 return;
             }
         }
@@ -151,6 +166,9 @@ impl<'c> Session<'c> {
                 bytes.name(name);
             }
             self.new.listing(id, &bytes.0, &facts);
+            self.kept_new.extend(facts);
+        } else {
+            self.complete = false;
         }
         out.extend(names);
     }
@@ -165,6 +183,14 @@ impl<'c> Session<'c> {
         self.public = vec![None; nodes.len()];
         self.decided = vec![false; nodes.len()];
         self.reused = vec![false; nodes.len()];
+        if self.answer.is_some() {
+            // The sources decide the graph, so they are facts of the
+            // answer, even those of modules that are not computed.
+            for f in nodes.iter().filter_map(|n| n.source_fact.as_ref()) {
+                self.complete &= self.racy.keeps(&f.seen);
+                self.kept_new.push(f.clone());
+            }
+        }
         let mut likely = vec![false; nodes.len()];
         let Some(old) = self.old.as_mut() else {
             return likely;
@@ -236,6 +262,11 @@ impl<'c> Session<'c> {
         };
         self.stored += usize::from(stored);
         self.changed |= stored || had;
+        if stored {
+            self.kept_new.extend(facts);
+        } else {
+            self.complete = false;
+        }
         self.keep += evaluated.elapsed();
         result
     }
@@ -254,6 +285,7 @@ impl<'c> Session<'c> {
         let done = decode_done(old.at(&e.done))?;
         self.public[id] = Some(e.public);
         self.reused[id] = true;
+        self.kept_old.extend_from_slice(&e.facts);
         Some(done)
     }
 
@@ -262,8 +294,9 @@ impl<'c> Session<'c> {
         facts.iter().all(|f| self.racy.keeps(&f.seen))
     }
 
-    /// End the run: write the new index if it changed and zan may write.
-    pub(super) fn finish(mut self, stats: &mut IndexStats) {
+    /// End the run: write the new index if it changed, and keep the
+    /// answer of the run (`reports`), if zan may write.
+    pub(super) fn finish(mut self, stats: &mut IndexStats, reports: &[Report]) {
         stats.reused = self.reused.iter().filter(|&&r| r).count();
         stats.computed = self.computed;
         stats.stored = self.stored;
@@ -271,15 +304,22 @@ impl<'c> Session<'c> {
             "computed modules: evaluate {:.1?}, entries {:.1?}",
             self.evaluate, self.keep
         ));
-        if !self.changed {
-            return;
-        }
         if !self.config.write {
-            stats
-                .notes
-                .push("the trace index is not written (frozen)".to_owned());
+            if self.changed {
+                stats
+                    .notes
+                    .push("the trace index is not written (frozen)".to_owned());
+            }
             return;
         }
+        if self.changed {
+            self.write_index(stats);
+        }
+        self.keep_answer(stats, reports);
+    }
+
+    /// Write the new index, with the entries of the old one that stay.
+    fn write_index(&mut self, stats: &mut IndexStats) {
         if let Some(old) = self.old.as_mut() {
             // The entries that this run did not replace stay: those of
             // the modules that came from the index, and of the modules
@@ -321,7 +361,8 @@ impl<'c> Session<'c> {
                 }
             }
         }
-        match self.new.write(&self.config.path, &self.key, self.start) {
+        let new = std::mem::take(&mut self.new);
+        match new.write(&self.config.path, &self.key, self.start) {
             Ok(size) => {
                 stats.written = true;
                 stats.notes.push(format!("wrote {size} bytes"));
@@ -329,6 +370,45 @@ impl<'c> Session<'c> {
             Err(why) => stats
                 .notes
                 .push(format!("the trace index is not written: {why}")),
+        }
+    }
+
+    /// Keep the answer of the run, if each module and each module list
+    /// came from the old index or went to the new one.
+    fn keep_answer(&mut self, stats: &mut IndexStats, reports: &[Report]) {
+        let Some(place) = &self.answer else {
+            return;
+        };
+        if !self.complete {
+            stats
+                .notes
+                .push("no answer is kept: a fact is too new or cannot be kept".to_owned());
+            return;
+        }
+        let begin = Instant::now();
+        self.kept_old.sort_unstable();
+        self.kept_old.dedup();
+        let old = self.old.as_ref();
+        let facts: Vec<&Fact> = self
+            .kept_old
+            .iter()
+            .filter_map(|&i| old.map(|o| o.fact(i)))
+            .chain(&self.kept_new)
+            .collect();
+        // The old facts are the same now, and the new ones went to the
+        // index; the rule holds for each of them all the same.
+        if !facts.iter().all(|f| self.racy.keeps(&f.seen)) {
+            stats
+                .notes
+                .push("no answer is kept: a fact cannot be kept".to_owned());
+            return;
+        }
+        match answer::write(place, self.start, facts.iter().copied(), reports) {
+            Ok(size) => stats.notes.push(format!(
+                "kept the answer: {size} bytes, in {:.1?}",
+                begin.elapsed()
+            )),
+            Err(why) => stats.notes.push(format!("no answer is kept: {why}")),
         }
     }
 }

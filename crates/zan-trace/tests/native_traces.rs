@@ -10,13 +10,15 @@
 //! executables of the same project on the other systems.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use zan_hash::Hash;
 use zan_imports::Name;
 use zan_trace::{
-    Action, Epoch, ExeInputs, ExeLink, Executable, Glob, Input, InputValue, LeanOptions, Library,
-    Link, Make, Native, NativeReports, OptionValue, Package, Report, StaticLib, Target, Toolchain,
-    TraceFile, Workspace, exe_trace, trace_native, trace_workspace,
+    Action, Epoch, ExeInputs, ExeLink, Executable, Glob, IndexConfig, Input, InputValue,
+    LeanOptions, Library, Link, Make, Native, NativeReports, OptionValue, Package, Report,
+    StaticLib, Target, Toolchain, TraceFile, Workspace, exe_trace, trace_native, trace_workspace,
+    trace_workspace_with,
 };
 
 const TAG: &str = "v4.36.0";
@@ -257,6 +259,54 @@ fn a_missing_object_file_compiles_and_the_library_may_change() {
         unreachable!()
     };
     assert!(why.ends_with("A.c.o.export is missing"), "{why}");
+}
+
+const SETTLE: Duration = Duration::from_millis(80);
+
+/// The reports of the modules from a run with the index; they must be the
+/// reports of a run with no index. The value says if they are the kept
+/// answer.
+fn indexed(ws: &Workspace, config: &IndexConfig) -> (Vec<Report>, bool) {
+    let (modules, stats) = trace_workspace_with(ws, config);
+    let without = trace_workspace(ws);
+    assert_eq!(format!("{modules:?}"), format!("{without:?}"), "{stats:?}");
+    (modules, stats.answered)
+}
+
+/// The kept answer of the modules: after the settle time, a run keeps
+/// the answer if there is no answer yet, and the next run takes it. On
+/// other systems than Unix, the reports of a run with no index.
+fn answer(ws: &Workspace, config: &IndexConfig) -> Vec<Report> {
+    std::thread::sleep(SETTLE + Duration::from_millis(30));
+    indexed(ws, config);
+    let (modules, answered) = indexed(ws, config);
+    // The index is only on Unix; elsewhere each run computes all, and the
+    // object files and libraries must come out the same.
+    assert_eq!(answered, cfg!(unix), "the answer is not taken");
+    modules
+}
+
+#[test]
+fn a_missing_native_file_is_seen_when_the_module_answer_is_kept() {
+    let dir = copy(TAG);
+    let ws = workspace(dir.path(), TAG);
+    let index = tempfile::tempdir().unwrap();
+    let mut config = IndexConfig::new(index.path().join("zan-trace-index"), "salt".to_owned());
+    config.settle = SETTLE;
+    check(&trace_native(&ws, &answer(&ws, &config), &WANTED), &[]);
+    // The object files and the libraries are not facts of the answer, so
+    // they are traced again after the answer of the modules, both in the
+    // run just after the change and when the answer is taken again.
+    let object: [Expect; 2] = [("Link.A", makes), ("liblink_Link.a", may_make)];
+    std::fs::remove_file(build(&dir, "ir/Link/A.c.o.export")).unwrap();
+    let (modules, _) = indexed(&ws, &config);
+    check(&trace_native(&ws, &modules, &WANTED), &object);
+    check(&trace_native(&ws, &answer(&ws, &config), &WANTED), &object);
+    let both: [Expect; 3] = [object[0], object[1], ("liblink_Dbg.a", makes)];
+    std::fs::remove_file(build(&dir, "lib/liblink_Dbg.a")).unwrap();
+    let (modules, _) = indexed(&ws, &config);
+    check(&trace_native(&ws, &modules, &WANTED), &both);
+    check(&trace_native(&ws, &answer(&ws, &config), &WANTED), &both);
 }
 
 #[test]
