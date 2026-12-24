@@ -40,6 +40,7 @@ $drive = "$($volume.DriveLetter):\"
 function Get-Protection {
     try { (Get-MpComputerStatus).RealTimeProtectionEnabled } catch { $false }
 }
+"Real-time protection at the start: $(Get-Protection)." | Out-Host
 foreach ($try in 1..60) {
     if (Get-Protection) { break }
     Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue

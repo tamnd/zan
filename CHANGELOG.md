@@ -17,6 +17,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - On Windows with Defender on, the first `zan cache get --needed` after a checkout of Mathlib is faster. zan now reads only the sources of the modules that the project needs, and not all 9,211. For a project that needs 641 modules, it took 39 to 43 s in place of 85 to 86 s on a GitHub runner with Windows Server 2025. The summary line and the `cache.got` event no longer have the number of all modules.
 - On Linux, `zan cache get` for Mathlib now uses `leantar` v0.1.21-zan.3 of tamnd/leantar. If you stop a `get` during the unpack, it is now less likely to leave a half-written module that the next `get` has to repair.
 - With `ZAN_TRACE_INDEX=1`, `zan plan` on a project where nothing changed is much faster: 57 ms in place of 1,015 ms for all of Mathlib, on a GitHub runner. The first run is still about 40% slower than without the index.
+- On Windows, `zan doctor` now also names a Dev Drive in its Defender line. If the store and the project are both on a trusted Dev Drive and Defender is in performance mode, Defender scans each file after zan writes it, not during the write.
 
 ### Fixed
 
