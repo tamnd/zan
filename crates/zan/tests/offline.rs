@@ -242,6 +242,10 @@ impl World {
             "inherited/lake-manifest.json",
             &text.replacen(own, "\"inherited\": true", 1),
         );
+        project("staged", INSTALLED, "");
+        self.file("staged/lake-manifest.json", &manifest(&[]));
+        self.file("staged/mappings.jsonl", "\"2026-03-17\"\n");
+        self.file("staged/staging/outputs.jsonl", "\"2026-03-17\"\n");
         project("pinned", INSTALLED, &two);
         let (dep, other) = (self.url("https", "dep"), self.url("https", "other"));
         self.file(
@@ -547,6 +551,18 @@ const CASES: &[Case] = &[
     case("cache size", "empty", &["cache", "size"], Works),
     case("cache prune", "empty", &["cache", "prune"], Works),
     case("cache verify", "empty", &["cache", "verify"], Works),
+    case(
+        "cache stage",
+        "staged",
+        &["cache", "stage", "mappings.jsonl", "out"],
+        Works,
+    ),
+    case(
+        "cache unstage",
+        "staged",
+        &["cache", "unstage", "staging"],
+        Works,
+    ),
     case("update", "empty", &["update"], Works),
     case("update", "empty", &["update", LAKE], Works),
     case("update", "https", &["update"], NO_REFS),

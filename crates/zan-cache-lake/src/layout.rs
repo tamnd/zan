@@ -83,23 +83,47 @@ impl LakeCache {
         scope: &Scope,
         schema: &str,
     ) -> Result<usize, Error> {
-        let mut count = 0;
+        self.write_outputs_with(package, map, service, Some(scope), schema, true)
+            .map(|(written, _)| written)
+    }
+
+    /// [`LakeCache::write_outputs`] with the options of `lake cache
+    /// unstage`. With no `scope`, the file has no `scope` key, as Lake
+    /// before v4.37 writes it. Without `overwrite`, an existing file stays
+    /// as it is. Returns the number of files that zan wrote and the number
+    /// that it kept.
+    pub fn write_outputs_with(
+        &self,
+        package: &str,
+        map: &CacheMap,
+        service: Option<&str>,
+        scope: Option<&Scope>,
+        schema: &str,
+        overwrite: bool,
+    ) -> Result<(usize, usize), Error> {
+        let (mut written, mut kept) = (0, 0);
         // These files are easy to make again, so zan does not sync each one.
         let options = AtomicOptions::new().sync(false).sync_dir(false);
         for (input, data) in map.iter() {
             let path = self.outputs_path(package, input)?;
-            if count == 0 {
+            if written + kept == 0 {
                 let parent = path.parent().unwrap_or(&self.dir);
                 fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
+            }
+            // Lake opens the file with `writeNew`. A process that writes the
+            // same file at the same time writes the same text.
+            if !overwrite && zan_fs::symlink_metadata(&path).is_ok() {
+                kept += 1;
+                continue;
             }
             let text = outputs_json(data, service, scope, schema);
             let mut file = options.create(&path)?;
             file.write_all(text.as_bytes())
                 .map_err(Error::io("write", &path))?;
             file.commit()?;
-            count += 1;
+            written += 1;
         }
-        Ok(count)
+        Ok((written, kept))
     }
 }
 
@@ -122,23 +146,30 @@ impl LakeCache {
         scope: &Scope,
         schema: &str,
     ) -> String {
-        outputs_json(data, service, scope, schema)
+        outputs_json(data, service, Some(scope), schema)
     }
 }
 
-fn outputs_json(data: &Value, service: Option<&str>, scope: &Scope, schema: &str) -> String {
+fn outputs_json(
+    data: &Value,
+    service: Option<&str>,
+    scope: Option<&Scope>,
+    schema: &str,
+) -> String {
     let mut object = BTreeMap::new();
     object.insert("schemaVersion".to_owned(), Value::String(schema.to_owned()));
     object.insert(
         "service".to_owned(),
         service.map_or(Value::Null, |s| Value::String(s.to_owned())),
     );
-    let key = if matches!(scope, Scope::Repo(_)) {
-        "repo"
-    } else {
-        "scope"
-    };
-    object.insert(key.to_owned(), scope.to_json());
+    if let Some(scope) = scope {
+        let key = if matches!(scope, Scope::Repo(_)) {
+            "repo"
+        } else {
+            "scope"
+        };
+        object.insert(key.to_owned(), scope.to_json());
+    }
     object.insert("data".to_owned(), data.clone());
     Value::Object(object).pretty(80)
 }
@@ -171,7 +202,7 @@ mod tests {
         let text = outputs_json(
             &data,
             Some("reservoir"),
-            &Scope::Repo("o/r".into()),
+            Some(&Scope::Repo("o/r".into())),
             "2026-02-25",
         );
         assert_eq!(
@@ -190,10 +221,50 @@ mod tests {
   "i": "5aee8a6f7ee06170.ilean",
   "c": "a89cfe1390aaae25.c"}}"#
         );
-        let none = outputs_json(&Value::Null, None, &Scope::None, "2026-02-25");
+        let none = outputs_json(&Value::Null, None, Some(&Scope::None), "2026-02-25");
         assert_eq!(
             none,
             r#"{"service": null, "scope": false, "schemaVersion": "2026-02-25", "data": null}"#
+        );
+    }
+
+    /// `lake cache unstage` with no `--scope`: Lake v4.36 omits the key,
+    /// and Lake v4.37 and later write `"scope": false`.
+    #[test]
+    fn unstage_scope_key_for_each_lake() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LakeCache::new(dir.path());
+        let mut map = CacheMap::default();
+        map.insert(Hash(1), Value::Null);
+        let path = cache.outputs_path("p", Hash(1)).unwrap();
+
+        let v4_36 = cache
+            .write_outputs_with("p", &map, Some("s"), None, "2026-02-25", true)
+            .unwrap();
+        assert_eq!(v4_36, (1, 0));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"service": "s", "schemaVersion": "2026-02-25", "data": null}"#
+        );
+
+        let v4_37 = cache
+            .write_outputs_with("p", &map, None, Some(&Scope::None), "2026-02-25", true)
+            .unwrap();
+        assert_eq!(v4_37, (1, 0));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            r#"{"service": null, "scope": false, "schemaVersion": "2026-02-25", "data": null}"#
+        );
+
+        // Without overwrite, the file stays.
+        let kept = cache
+            .write_outputs_with("p", &map, Some("t"), None, "2026-02-25", false)
+            .unwrap();
+        assert_eq!(kept, (0, 1));
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"scope\": false")
         );
     }
 

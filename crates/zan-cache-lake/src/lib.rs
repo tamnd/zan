@@ -18,6 +18,9 @@
 //! The files go where Lake looks for them (see [`LakeCache`]), so a later
 //! `lake build` restores the outputs from the cache and compiles nothing.
 //!
+//! [`stage`] and [`Unstager`] move build outputs between the Lake cache and
+//! a staging directory, as `lake cache stage` and `lake cache unstage` do.
+//!
 //! [`config`] finds the services as Lake finds them: from the Lake system
 //! configuration, from the packages, and from the old environment
 //! variables.
@@ -36,6 +39,7 @@ mod layout;
 mod map;
 mod profile;
 mod service;
+mod stage;
 
 pub use descr::ArtifactDescr;
 pub use error::Error;
@@ -44,6 +48,10 @@ pub use layout::LakeCache;
 pub use map::{CacheMap, Loaded};
 pub use profile::{ContentHash, LakeCacheProfile};
 pub use service::{Endpoints, Scope, Service, host_platform, toolchain_dir};
+pub use stage::{
+    OutputsOrigin, Problem, STAGING_OUTPUTS_FILE, Staged, StagingDir, Unstaged, Unstager,
+    read_mappings, stage, staged_artifacts,
+};
 pub use zan_reservoir::{
     DEFAULT_API as DEFAULT_RESERVOIR_API, HEADERS as RESERVOIR_HEADERS, uri_encode,
 };

@@ -14,6 +14,7 @@ mod active;
 mod build;
 mod cache;
 mod cache_get;
+mod cache_stage;
 mod checkout;
 mod clock;
 mod deps;
@@ -78,6 +79,8 @@ const AVAILABLE: &[&str] = &[
     "cache verify",
     "cache dir",
     "cache size",
+    "cache stage",
+    "cache unstage",
     "gc",
     "update",
     "upgrade",
@@ -181,18 +184,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             Err(err) => out.error(&err.to_string(), Exit::Usage),
         },
         Command::Toolchain(command) => toolchain_command(command, &cli.global, &out),
-        Command::Cache(CacheCommand::Get(args)) => {
-            out.finish(cache_get::get(&args, &cli.global, &out))
-        }
-        Command::Cache(CacheCommand::Dir) => out.finish(maintain::dir(&cli.global, &out)),
-        Command::Cache(CacheCommand::Size) => out.finish(maintain::size(&cli.global, &out)),
-        Command::Cache(CacheCommand::Clean { packages }) => {
-            out.finish(maintain::clean(&packages, &cli.global, &out))
-        }
-        Command::Cache(CacheCommand::Prune { ci, dry_run }) => {
-            out.finish(maintain::prune(ci, dry_run, &cli.global, &out))
-        }
-        Command::Cache(CacheCommand::Verify) => out.finish(maintain::verify(&cli.global, &out)),
+        Command::Cache(command) => cache_command(command, &cli.global, &out),
         Command::Gc(args) => out.finish(maintain::gc(&args, &cli.global, &out)),
         Command::Zan(SelfCommand::Update { version, dry_run }) => out.finish(selfcmd::update(
             version.as_deref(),
@@ -227,6 +219,23 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         Command::Watch(args) => watch::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
+    }
+}
+
+/// Run a `zan cache` command.
+fn cache_command(command: CacheCommand, global: &GlobalArgs, out: &Output) -> ExitCode {
+    match command {
+        CacheCommand::Get(args) => out.finish(cache_get::get(&args, global, out)),
+        CacheCommand::Dir => out.finish(maintain::dir(global, out)),
+        CacheCommand::Size => out.finish(maintain::size(global, out)),
+        CacheCommand::Clean { packages } => out.finish(maintain::clean(&packages, global, out)),
+        CacheCommand::Prune { ci, dry_run } => {
+            out.finish(maintain::prune(ci, dry_run, global, out))
+        }
+        CacheCommand::Verify => out.finish(maintain::verify(global, out)),
+        CacheCommand::Stage(args) => out.finish(cache_stage::stage(&args, global, out)),
+        CacheCommand::Unstage(args) => out.finish(cache_stage::unstage(&args, global, out)),
+        command => not_available(&Command::Cache(command).path(), out),
     }
 }
 

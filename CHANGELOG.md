@@ -12,6 +12,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - With `ZAN_BUILD_GATE=1`, the check before `lake build` never builds the helper program of zan. Before, this could add a few seconds after Lake updated a dependency. Now zan prints a warning and lets Lake run.
 
+### Added
+
+- New commands `zan cache stage` and `zan cache unstage`: copy build outputs from the Lake cache to a folder, and back. You can build in one CI job and upload in another. `unstage` checks the hash of each file, and stops if a file is damaged.
+
 ## 0.0.12 - 2026-12-24
 
 ### Added

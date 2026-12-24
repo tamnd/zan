@@ -64,6 +64,31 @@ impl ArtifactDescr {
         }
     }
 
+    /// Whether the extension is plain: empty, or ASCII letters, digits and
+    /// the characters `.`, `_`, `-` and `+`, with no `..` and no `.` at the
+    /// start or the end. Each extension that Lake makes is plain.
+    ///
+    /// A staging directory can come from another job, so zan copies only
+    /// artifacts with a plain extension to and from it. Lake accepts more.
+    ///
+    /// ```
+    /// use zan_cache_lake::ArtifactDescr;
+    ///
+    /// assert!(ArtifactDescr::parse("f1f716bdaba9f17a.olean.server").unwrap().is_plain());
+    /// assert!(ArtifactDescr::parse("f1f716bdaba9f17a").unwrap().is_plain());
+    /// assert!(!ArtifactDescr::parse("f1f716bdaba9f17a..olean").unwrap().is_plain());
+    /// ```
+    pub fn is_plain(&self) -> bool {
+        let ext = self.ext.as_str();
+        ext.is_empty()
+            || (ext
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+                && !ext.contains("..")
+                && !ext.starts_with('.')
+                && !ext.ends_with('.'))
+    }
+
     /// Whether Lake makes the file executable when it restores it. Lake
     /// does that for executables, and their extension is the extension of
     /// executables on the host: empty on Unix and `exe` on Windows.
@@ -111,6 +136,41 @@ mod tests {
             "267c41449060bef5.e\0",
         ] {
             assert!(ArtifactDescr::parse(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn plain_extensions() {
+        for ext in [
+            "",
+            "olean",
+            "ilean",
+            "c",
+            "o",
+            "ir",
+            "art",
+            "ltar",
+            "dylib",
+            "so",
+            "a",
+            "exe",
+            "olean.server",
+            "olean.private",
+            "ir.sig",
+            "x_y-z+1",
+        ] {
+            let name = if ext.is_empty() {
+                "267c41449060bef5".to_owned()
+            } else {
+                format!("267c41449060bef5.{ext}")
+            };
+            assert!(ArtifactDescr::parse(&name).unwrap().is_plain(), "{name}");
+        }
+        for ext in [
+            ".", "..", ".olean", "olean.", "a..b", "a b", "a*b", "é", "a\nb", "a%2f",
+        ] {
+            let name = format!("267c41449060bef5.{ext}");
+            assert!(!ArtifactDescr::parse(&name).unwrap().is_plain(), "{name:?}");
         }
     }
 }

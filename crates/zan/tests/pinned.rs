@@ -32,6 +32,8 @@ const KEEPS: &[&str] = &[
     "cache verify",
     "cache dir",
     "cache size",
+    "cache stage",
+    "cache unstage",
     "gc",
     "tree",
     "why",

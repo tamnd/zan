@@ -1,0 +1,93 @@
+name: stage_parity
+
+# Compare `zan cache stage` and `zan cache unstage` with `lake cache stage`
+# and `lake cache unstage`. The script .github/stage-parity/check.sh builds
+# a small project with the Lake artifact cache on, runs each command with
+# Lake and with zan, and compares the exit codes, the staging directories
+# and the Lake caches by file names and bytes. There must be 0
+# differences. The script also checks that zan refuses a damaged artifact
+# and a link out of the staging directory.
+#
+# Lake v4.36 writes no `scope` key in an outputs file when `unstage` has no
+# `--scope`, and Lake v4.37 and later write `"scope": false`. So the job
+# runs the Lake of v4.36.0, v4.37.1 and v4.38.0-rc2.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/zan-cache-lake/src/**
+      - crates/zan/src/cache_stage.rs
+      - .github/stage-parity/**
+      - .github/workflows/stage-parity.yml
+  pull_request:
+    paths:
+      - crates/zan-cache-lake/src/**
+      - crates/zan/src/cache_stage.rs
+      - .github/stage-parity/**
+      - .github/workflows/stage-parity.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  build:
+    name: Build zan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build
+        run: |
+          cargo build --locked -p zan
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/debug/zan "$RUNNER_TEMP/bin/zan"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zan-stage-parity
+          path: ${{ runner.temp }}/bin
+          retention-days: 3
+
+  lake:
+    name: Lake ${{ matrix.lean }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ["4.36.0", "4.37.1", "4.38.0-rc2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zan-stage-parity
+          path: ${{ runner.temp }}/bin
+      - name: Install Lean
+        env:
+          LEAN: ${{ matrix.lean }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/download" "$RUNNER_TEMP/toolchain"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/download/lean.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v$LEAN/lean-$LEAN-linux.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/download/lean.tar.zst" -C "$RUNNER_TEMP/toolchain"
+      - name: Compare
+        env:
+          LEAN: ${{ matrix.lean }}
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/zan"
+          bin="$RUNNER_TEMP/toolchain/lean-$LEAN-linux/bin"
+          PATH="$bin:$PATH" bash .github/stage-parity/check.sh \
+            "$bin/lake" "$RUNNER_TEMP/bin/zan" "$RUNNER_TEMP/work" "$LEAN"
