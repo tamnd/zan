@@ -7,6 +7,7 @@ name: zan_test
 on:
   pull_request:
     paths:
+      - crates/zan-probe/src/toolchain.rs
       - crates/zan/src/drivers.rs
       - .github/zan-test/**
       - .github/workflows/zan-test.yml
@@ -65,7 +66,8 @@ jobs:
           sum=$(python -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$ELAN")
           [ "$sum" = "$SHA256" ]
           case "$ELAN" in
-            *.zip) unzip -q "$ELAN" ;;
+            # The bash of a Windows runner has no `unzip`.
+            *.zip) python -I -m zipfile -e "$ELAN" . ;;
             *) tar -xzf "$ELAN" ;;
           esac
           ./elan-init -y --no-modify-path --default-toolchain none
