@@ -1954,6 +1954,20 @@ jobs:
             || { echo "::error::Lake did not replay widgetJsAll"; exit 1; }
           sha256sum -c "$RUNNER_TEMP/lake-trace.sum" \
             || { echo "::error::Lake wrote widget/js/lake.trace"; exit 1; }
+      - name: Read the release from Init.olean with no lean
+        env:
+          LEAN: ${{ matrix.lean }}
+        run: |
+          # The directory has no bin/lean, so zan reads the commit and the
+          # release from the header of Init.olean, or fails.
+          t="$RUNNER_TEMP/header-only"
+          mkdir -p "$t/lib/lean"
+          cp "$TOOLCHAIN/lib/lean/Init.olean" "$t/lib/lean/"
+          head -c 6 "$t/lib/lean/Init.olean" | od -An -tu1
+          want="$("$TOOLCHAIN/bin/lean" --githash) $LEAN"
+          got=$(zan-dev toolchain "$t")
+          echo "$got"
+          [ "$got" = "$want" ] || { echo "::error::zan read '$got' from Init.olean, not '$want'"; exit 1; }
       - name: Compare the traces
         run: |
           out="$RUNNER_TEMP/trace-diff.json"

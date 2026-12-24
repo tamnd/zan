@@ -11,6 +11,7 @@
 //! zan-dev partial-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]
 //! zan-dev plan WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json] [TARGET]...
 //! zan-dev plan-check PLAN.json LAKE.log
+//! zan-dev toolchain DIR
 //! zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N]
 //!                [--no-faults] [--dir DIR] [--keep]
 //! ```
@@ -43,6 +44,10 @@
 //! `plan` prints the plan of `zan-plan` for a workspace, and `plan-check`
 //! compares a plan with the output of the `lake build -v` that ran after
 //! it. See the `plan_check` module.
+//! `toolchain` prints the Lean commit and the release that zan reads from
+//! the toolchain in `DIR`, with a space between them, or `none` for no
+//! release. CI gives it a directory with only `lib/lean/Init.olean`, so zan
+//! must read both from the header and cannot ask `lean`.
 //! `stress` runs many processes on one store, kills some of them, and
 //! checks the store at the end. See the `stress` module.
 
@@ -74,8 +79,9 @@ fn main() -> ExitCode {
         Some("partial-diff") => partial_diff::run(&args[1..]),
         Some("plan") => plan_check::plan(&args[1..]),
         Some("plan-check") => plan_check::check(&args[1..]),
+        Some("toolchain") => toolchain(&args[1..]),
         _ => Err(
-            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev partial-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev plan WORKSPACE --toolchain DIR [...] [TARGET]...\n       zan-dev plan-check PLAN.json LAKE.log\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
+            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev partial-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev plan WORKSPACE --toolchain DIR [...] [TARGET]...\n       zan-dev plan-check PLAN.json LAKE.log\n       zan-dev toolchain DIR\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
                 .into(),
         ),
     };
@@ -86,4 +92,17 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `zan-dev toolchain DIR`: the commit and the release of the toolchain.
+fn toolchain(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [dir] = args else {
+        return Err("usage: zan-dev toolchain DIR".into());
+    };
+    let toolchain = zan_probe::Toolchain::open(dir)?;
+    let release = toolchain
+        .release()
+        .map_or_else(|| "none".to_owned(), ToString::to_string);
+    println!("{} {release}", toolchain.githash());
+    Ok(())
 }
