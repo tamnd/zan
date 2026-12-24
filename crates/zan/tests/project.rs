@@ -726,9 +726,288 @@ fn a_failed_get_keeps_the_project() {
         let package = dir.join(".lake").join("packages").join(name);
         assert_eq!(home.git(&package, &["status", "--porcelain"]), "", "{name}");
     }
+    assert!(!stderr.contains("Ready"), "{stderr}");
     assert_eq!(
         stderr.trim_end().lines().last(),
-        Some(no_build_line(&dir).as_str())
+        Some(get_failed_line(&dir, "zan cache get").as_str())
+    );
+}
+
+/// The last line of `zan new` when its get failed and `command` gets the
+/// build files.
+#[cfg(unix)]
+fn get_failed_line(dir: &Path, command: &str) -> String {
+    format!(
+        "The project has no build files of Mathlib. Before `lake build`, run `{command}` in {}",
+        dir.display()
+    )
+}
+
+/// The build files of the one module of Mathlib in [`old_mathlib`]. The
+/// trace has the hash of the header of the file that [`CacheServer`]
+/// sends.
+#[cfg(unix)]
+const OLD_LIB: &str = ".lake/packages/mathlib/.lake/build/lib/lean";
+
+/// The line that the fake `lake` of [`old_mathlib`] logs for the `lake update`
+/// of `zan new`. The `1` is the value of `MATHLIB_NO_CACHE_ON_UPDATE`.
+#[cfg(unix)]
+const UPDATED: &str = "lake update --keep-toolchain 1\n";
+
+/// Install v4.30.0, a release whose `lake update` zan does not know, so
+/// zan runs it. That `lake update` copies the files of a Mathlib project
+/// that has one module and needs no other package. `lake init` writes
+/// a lakefile and `lean-toolchain`, then does the same, and writes the value
+/// of `MATHLIB_NO_CACHE_ON_UPDATE` to `env.log`. The `leantar` writes the
+/// value too. `lake translate-config` answers as in
+/// [`Home::lean_mathlib_toolchain`].
+///
+/// With `hook`, the `lake update` then writes the build files of the
+/// module, as the hook of a Mathlib that does not know the variable does:
+/// with mode 644 and no journal of zan. `lake exe` writes them too, and
+/// exits with `FAKE_CACHE_EXIT`, or 0.
+#[cfg(unix)]
+fn old_mathlib(home: &Home, hook: bool) -> PathBuf {
+    let v30 = "leanprover/lean4:v4.30.0";
+    let rev = "3".repeat(40);
+    let files = home.dir("old-mathlib");
+    fs::write(
+        files.join("lake-manifest.json"),
+        format!(
+            r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"url": "https://github.com/leanprover-community/mathlib4", "type": "git", "subDir": null, "scope": "leanprover-community", "rev": "{rev}", "name": "mathlib", "manifestFile": "lake-manifest.json", "inputRev": "v4.30.0", "inherited": false, "configFile": "lakefile.lean"}}], "name": "old", "lakeDir": ".lake"}}"#
+        ),
+    )
+    .unwrap();
+    let mathlib = home.dir("old-mathlib/.lake/packages/mathlib");
+    fs::write(
+        mathlib.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\n\npackage mathlib\n",
+    )
+    .unwrap();
+    let toml = home.root.join(MATHLIB_TOML);
+    fs::write(&toml, "name = \"mathlib\"\n").unwrap();
+    fs::write(mathlib.join("lean-toolchain"), format!("{v30}\n")).unwrap();
+    fs::write(
+        mathlib.join("lake-manifest.json"),
+        r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [], "name": "mathlib", "lakeDir": ".lake"}"#,
+    )
+    .unwrap();
+    fs::write(mathlib.join("Mathlib.lean"), "").unwrap();
+    zan_cache_mathlib::key::sample::write(&mathlib, 5).unwrap();
+
+    let log = home.root.join("env.log");
+    let toolchain = home.installed("v4.30.0");
+    common::mathlib_toolchain(
+        &toolchain,
+        &toml,
+        &format!(
+            "#!/bin/sh\ncat > /dev/null\necho \"leantar $* ${{MATHLIB_NO_CACHE_ON_UPDATE-unset}}\" >> '{}'\n",
+            log.display()
+        ),
+    );
+    let build = format!(
+        "mkdir -p {OLD_LIB}\nprintf '{{\"depHash\": \"0000000000000007\"}}' > {OLD_LIB}/Mathlib.trace\nprintf olean > {OLD_LIB}/Mathlib.olean\nchmod 644 {OLD_LIB}/Mathlib.trace {OLD_LIB}/Mathlib.olean\n"
+    );
+    let hook = if hook { build.as_str() } else { "" };
+    common::write_program(
+        &toolchain.join("bin/lake"),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = translate-config ]; then\n  for out; do :; done\n  cp '{toml}' \"$out\"\n  exit\nfi\necho \"lake $* ${{MATHLIB_NO_CACHE_ON_UPDATE-unset}}\" >> '{log}'\ncase \"$1\" in\n  update) ;;\n  init) printf 'name = \"old\"\\n\\n[[require]]\\nname = \"mathlib\"\\nscope = \"leanprover-community\"\\n' > lakefile.toml\n    echo {v30} > lean-toolchain ;;\n  exe) {build}    exit ${{FAKE_CACHE_EXIT-0}} ;;\n  *) exit 1 ;;\nesac\ncp -R '{files}/.' .\n{hook}",
+            toml = toml.display(),
+            log = log.display(),
+            files = files.display(),
+        ),
+    );
+    log
+}
+
+/// The variables for a `zan new` that gets the build files of Mathlib
+/// from `cache_url`, as [`cache_vars`] gives them, with no URL map.
+#[cfg(unix)]
+fn old_vars(cache_url: &str) -> Vec<(&'static str, &str)> {
+    cache_vars("{}", cache_url)
+        .into_iter()
+        .filter(|(name, _)| *name != "LAKE_PKG_URL_MAP")
+        .collect()
+}
+
+// zan runs the `lake update` of a toolchain that it does not know with
+// MATHLIB_NO_CACHE_ON_UPDATE=1, and gets the build files itself. Before,
+// with the variable in the shell of the user, `zan new` said "Ready" and
+// the project had no build files.
+#[cfg(unix)]
+#[test]
+fn zan_gets_the_build_files_after_the_lake_update_of_the_toolchain() {
+    for shell in [None, Some("1")] {
+        let home = Home::new();
+        let log = old_mathlib(&home, false);
+        let server = CacheServer::start();
+        let mut vars = old_vars(&server.url);
+        vars.extend(shell.map(|value| ("MATHLIB_NO_CACHE_ON_UPDATE", value)));
+        let stderr = ok(&home.run_with(&home.root, &["new", "old", "--mathlib=v4.30.0"], &vars));
+        assert!(
+            stderr.contains("so it runs the `lake update` of the toolchain"),
+            "{stderr}"
+        );
+        // Only the `lake update` gets the variable from zan.
+        let leantar = shell.unwrap_or("unset");
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("{UPDATED}leantar -x --delete-corrupted -j - {leantar}\n"),
+            "{shell:?} {stderr}"
+        );
+        assert_eq!(server.requests(), 1, "{shell:?} {stderr}");
+        assert_eq!(
+            stderr.trim_end().lines().last(),
+            Some("Ready: cd ./old && lake build"),
+            "{shell:?}"
+        );
+    }
+}
+
+// The hook of an old Mathlib does not know the variable, so it writes the
+// build files. The get of zan then finds them in place.
+#[cfg(unix)]
+#[test]
+fn the_get_takes_the_files_of_an_old_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let log = old_mathlib(&home, true);
+    let server = CacheServer::start();
+    let stderr = ok(&home.run_with(
+        &home.root,
+        &["new", "old", "--mathlib=v4.30.0"],
+        &old_vars(&server.url),
+    ));
+    // zan downloads the file to read its header, and unpacks nothing.
+    assert_eq!(server.requests(), 1, "{stderr}");
+    assert_eq!(fs::read_to_string(&log).unwrap(), UPDATED);
+    let lib = home.root.join("old").join(OLD_LIB);
+    assert_eq!(fs::read(lib.join("Mathlib.olean")).unwrap(), b"olean");
+    let mode = fs::metadata(lib.join("Mathlib.olean"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644);
+    assert_eq!(
+        stderr.trim_end().lines().last(),
+        Some("Ready: cd ./old && lake build")
+    );
+}
+
+// The get of zan fails, so `zan new` says that the build files are
+// missing, and gives the `get` of Mathlib itself.
+#[cfg(unix)]
+#[test]
+fn a_failed_get_after_the_lake_update_of_the_toolchain_names_the_get_of_mathlib() {
+    let home = Home::new();
+    old_mathlib(&home, false);
+    // Nothing listens on port 9, so each download fails.
+    let out = home.run_with(
+        &home.root,
+        &["new", "old", "--mathlib=v4.30.0"],
+        &old_vars("http://127.0.0.1:9"),
+    );
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(!stderr.contains("Ready"), "{stderr}");
+    let dir = home.root.join("old");
+    assert_eq!(
+        stderr.trim_end().lines().last(),
+        Some(get_failed_line(&dir, "lake exe cache get").as_str())
+    );
+}
+
+// zan's get does not know the hash code of this Mathlib, so it runs the
+// get of Mathlib itself, as the hook did before. zan says "Ready" only if
+// that get ends with 0.
+#[cfg(unix)]
+#[test]
+fn an_unknown_hash_code_runs_the_get_of_mathlib() {
+    for code in ["0", "1"] {
+        let home = Home::new();
+        let log = old_mathlib(&home, false);
+        let mathlib = home.root.join("old-mathlib/.lake/packages/mathlib");
+        fs::write(mathlib.join("Cache/Hashing.lean"), "def other := 1\n").unwrap();
+        let server = CacheServer::start();
+        let mut vars = old_vars(&server.url);
+        vars.push(("FAKE_CACHE_EXIT", code));
+        let out = home.run_with(&home.root, &["new", "old", "--mathlib=v4.30.0"], &vars);
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("zan runs Mathlib's own `lake exe cache get`"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("{UPDATED}lake exe cache get unset\n"),
+            "{stderr}"
+        );
+        assert_eq!(server.requests(), 0, "{stderr}");
+        let dir = home.root.join("old");
+        let last = stderr.trim_end().lines().last();
+        if code == "0" {
+            assert!(out.status.success(), "{stderr}");
+            assert_eq!(last, Some("Ready: cd ./old && lake build"));
+            assert!(dir.join(OLD_LIB).join("Mathlib.olean").is_file());
+        } else {
+            assert!(!out.status.success(), "{stderr}");
+            assert!(!stderr.contains("Ready"), "{stderr}");
+            let failed = get_failed_line(&dir, "lake exe cache get");
+            assert_eq!(last, Some(failed.as_str()));
+        }
+    }
+}
+
+// zan runs the `lake init` of an older release with
+// MATHLIB_NO_CACHE_ON_UPDATE=1, and gets the build files after it. Before,
+// with the variable in the shell of the user, `zan new` said "Ready" and
+// the project had no build files.
+#[cfg(unix)]
+#[test]
+fn zan_gets_the_build_files_after_the_lake_init_of_an_old_release() {
+    for shell in [None, Some("1")] {
+        let home = Home::new();
+        let log = old_mathlib(&home, false);
+        let server = CacheServer::start();
+        let mut vars = old_vars(&server.url);
+        vars.extend(shell.map(|value| ("MATHLIB_NO_CACHE_ON_UPDATE", value)));
+        let args = ["+v4.30.0", "new", "old", "--template", "math"];
+        let stderr = ok(&home.run_with(&home.root, &args, &vars));
+        let leantar = shell.unwrap_or("unset");
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            format!("lake init old math.toml 1\nleantar -x --delete-corrupted -j - {leantar}\n"),
+            "{shell:?} {stderr}"
+        );
+        assert_eq!(server.requests(), 1, "{shell:?} {stderr}");
+        assert_eq!(
+            stderr.trim_end().lines().last(),
+            Some("Ready: cd ./old && lake build"),
+            "{shell:?}"
+        );
+    }
+}
+
+// The get after `lake init` fails, so `zan new` says that the build files
+// are missing, and gives the `get` of Mathlib itself.
+#[cfg(unix)]
+#[test]
+fn a_failed_get_after_the_lake_init_of_an_old_release_names_the_get_of_mathlib() {
+    let home = Home::new();
+    old_mathlib(&home, false);
+    let out = home.run_with(
+        &home.root,
+        &["+v4.30.0", "new", "old", "--template", "math"],
+        &old_vars("http://127.0.0.1:9"),
+    );
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(!stderr.contains("Ready"), "{stderr}");
+    let dir = home.root.join("old");
+    assert_eq!(
+        stderr.trim_end().lines().last(),
+        Some(get_failed_line(&dir, "lake exe cache get").as_str())
     );
 }
 

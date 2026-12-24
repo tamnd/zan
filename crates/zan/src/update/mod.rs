@@ -486,6 +486,7 @@ pub(crate) fn update_in(
                 &toolchain,
                 &args.packages,
                 args.no_toolchain_update,
+                &[],
                 global,
                 out,
             )
@@ -509,9 +510,10 @@ pub(crate) fn update_in(
 /// says so. zan then waits for that install only when it needs the
 /// toolchain, for example to read the `lakefile.lean` of Mathlib.
 ///
-/// [`NewProject::lake_ran_hook`] is `true` when zan ran the `lake update`
-/// of the toolchain, because it does not know that Lake. That run has the
-/// hook of Mathlib, which gets the build files.
+/// [`NewProject::delegated`] is `true` when zan ran the `lake update` of
+/// the toolchain, because it does not know that Lake. That `lake update`
+/// gets `MATHLIB_NO_CACHE_ON_UPDATE=1`, so the hook of Mathlib does not get
+/// the build files. zan gets them next, as after its own update.
 ///
 /// While the resolver waits for the toolchain or the probe, zan fetches
 /// the packages that the manifest of Mathlib names (see [`prefetch`]).
@@ -553,9 +555,9 @@ pub(crate) fn new_project(
 pub(crate) struct NewProject {
     /// How the update ended.
     pub(crate) ended: Ended,
-    /// zan ran the `lake update` of the toolchain, with the hook of
-    /// Mathlib.
-    pub(crate) lake_ran_hook: bool,
+    /// zan ran the `lake update` of the toolchain, because it does not
+    /// know that Lake.
+    pub(crate) delegated: bool,
     /// The clones with the files of their commit and no other change: the
     /// directory, relative to the project, and the commit. The cache get
     /// can then use the module hashes that the store saved for them.
@@ -600,12 +602,12 @@ fn new_project_in(
                 Rounds::Done => Ok(finished.map_or_else(
                     || NewProject {
                         ended: Ended::Done,
-                        lake_ran_hook: false,
+                        delegated: false,
                         clean: Vec::new(),
                     },
                     |finished| NewProject {
                         ended: finished.ended,
-                        lake_ran_hook: false,
+                        delegated: false,
                         clean: finished.clean,
                     },
                 )),
@@ -614,13 +616,16 @@ fn new_project_in(
                     if let Some(installing) = installing {
                         let _ = (installing.wait)();
                     }
-                    delegate(&ws, &toolchain, &[], !update_toolchain, global, out).map(|ended| {
-                        NewProject {
+                    // zan gets the build files after this, so the hook of
+                    // Mathlib must not get them too.
+                    let vars = [hooks::NO_CACHE];
+                    delegate(&ws, &toolchain, &[], !update_toolchain, &vars, global, out).map(
+                        |ended| NewProject {
                             ended,
-                            lake_ran_hook: true,
+                            delegated: true,
                             clean: Vec::new(),
-                        }
-                    })
+                        },
+                    )
                 }
             }
         },
@@ -1942,12 +1947,14 @@ pub(crate) fn run_steps(
 }
 
 /// Run the real `lake update` of the toolchain `toolchain`. It asks the
-/// remotes, so an offline zan gives Z0101 and does not start it.
+/// remotes, so an offline zan gives Z0101 and does not start it. Lake
+/// gets the environment variables `vars` in addition to those of zan.
 fn delegate(
     ws: &Path,
     toolchain: &str,
     packages: &[String],
     keep_toolchain: bool,
+    vars: &[(&str, &str)],
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Ended, Diagnostic> {
@@ -1969,7 +1976,8 @@ fn delegate(
     if keep_toolchain {
         lake_args.push("--keep-toolchain");
     }
-    let status = crate::proxy::lake_in(ws, global.toolchain.as_deref(), &lake_args, global)?;
+    let status =
+        crate::proxy::lake_with_vars_in(ws, global.toolchain.as_deref(), &lake_args, vars, global)?;
     Ok(Ended::Lake(status))
 }
 
