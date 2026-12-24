@@ -4,6 +4,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.12 - 2026-12-24
+
 ### Added
 
 - `zan watch [TARGET]...` is a preview. It builds the targets as `zan build` does, and builds them again when a `.lean` file, a lakefile, the manifest, `lean-toolchain` or `zan.toml` changes. A change while Lake runs stops Lake and its `lean` processes. The new dependency `notify` is public domain (CC0-1.0).
