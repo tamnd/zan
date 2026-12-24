@@ -157,6 +157,98 @@ impl Mode {
             Mode::Off | Mode::Check => false,
         }
     }
+
+    /// `true` if zan gives its own answer for the toolchain tag `tag`
+    /// when the probe is built: with [`Mode::On`] for each tag that zan
+    /// compared with its Lake, and with no mode for the tags in
+    /// [`ENABLED_TAGS`]. This is the rule of [`plan_setup`].
+    fn answers_for(self, tag: &str) -> bool {
+        let compared = setup::is_checked(tag) && Epoch::for_tag(tag).is_some();
+        match self {
+            Mode::On => compared,
+            Mode::Default => compared && ENABLED_TAGS.contains(&tag),
+            Mode::Off | Mode::Check => false,
+        }
+    }
+}
+
+/// `false` if [`build_probe`] does nothing for any toolchain: in CI, with
+/// `-q` or `--json`, or when `lake setup-file` gives no answer of zan in
+/// this mode. This needs no toolchain.
+pub(crate) fn may_build_probe(out: &crate::Output) -> bool {
+    !crate::cache_get::in_ci()
+        && matches!(
+            out.mode(),
+            zan_output::Mode::Normal | zan_output::Mode::Verbose
+        )
+        && Mode::get().answers()
+}
+
+/// After a get of the Mathlib cache for the project in `root`, build the
+/// probe for the toolchain in `dir`, if `lake setup-file` needs it for
+/// its own answer and it is not built. With no mode, `lake setup-file`
+/// does not build the probe while the editor waits, so a user who only
+/// gets the cache and opens the editor would else never get the answer of
+/// zan. With `on`, the editor does not wait for the build.
+///
+/// The user already waits for the get, and the build takes seconds, once
+/// for each toolchain. It needs no network. zan does not build it in CI,
+/// where the editor does not run, and not with `-q` or `--json`, where it
+/// cannot say what it does. A failure is a warning: the get has its files,
+/// and `lake setup-file` runs Lake. Ctrl-C stops zan as during the get,
+/// which wrote its files and its record before. The build writes the
+/// probe in a staging directory and moves it in place under a lock (see
+/// `zan_probe::Probe::program`), so two zans build it once, and a killed
+/// build leaves no probe.
+pub(crate) fn build_probe(root: &Path, dir: &Path, store_root: &Path, out: &crate::Output) {
+    if !may_build_probe(out) {
+        return;
+    }
+    let Ok(lean) = zan_probe::Toolchain::open(dir) else {
+        return;
+    };
+    let Some(tag) = lean.release().map(ToString::to_string) else {
+        return;
+    };
+    if !Mode::get().answers_for(&tag) {
+        return;
+    }
+    let Ok(store) = zan_store::Store::open(store_root) else {
+        return;
+    };
+    let mut prober = Prober::new(&store, root, || Ok(dir.to_path_buf()));
+    let Ok((probe, lean)) = prober.project() else {
+        return;
+    };
+    if probe.is_built(lean) {
+        return;
+    }
+    let started = Instant::now();
+    let mut built = false;
+    let result = probe.program_with_progress(lean, &mut |step| match step {
+        zan_probe::Step::Wait { .. } => {
+            out.summary(&format!("Waiting for another zan to build its probe for {tag}"));
+        }
+        zan_probe::Step::Build { .. } => {
+            built = true;
+            out.summary(&format!(
+                "Building the probe of zan for {tag}, once for this toolchain, so that the editor gets the answer of zan"
+            ));
+        }
+        _ => {}
+    });
+    match result {
+        Ok(_) if built => out.summary(&format!(
+            "Built the probe in {}",
+            zan_output::format::duration(started.elapsed())
+        )),
+        Err(e) if built => out.warn(&format!(
+            "zan could not build its probe: {e}. The editor gets the answer of Lake"
+        )),
+        // Another zan built it, or the toolchain has no probe, which gives
+        // an error with no build.
+        _ => {}
+    }
 }
 
 /// Why zan gives no answer: a kind and the details, as `kind: details`.
@@ -1154,6 +1246,18 @@ mod tests {
         // No tag passed the replay yet.
         assert_eq!(ENABLED_TAGS, &[] as &[&str]);
         assert!(!Mode::Default.answers());
+    }
+
+    #[test]
+    fn the_probe_is_needed_only_for_the_tags_with_an_answer() {
+        assert!(Mode::On.answers_for("v4.37.1"));
+        // zan did not compare v4.30.0 with its Lake.
+        assert!(!Mode::On.answers_for("v4.30.0"));
+        assert!(!Mode::Off.answers_for("v4.37.1"));
+        assert!(!Mode::Check.answers_for("v4.37.1"));
+        for tag in ["v4.30.0", "v4.36.0", "v4.37.1"] {
+            assert_eq!(Mode::Default.answers_for(tag), ENABLED_TAGS.contains(&tag));
+        }
     }
 
     #[test]

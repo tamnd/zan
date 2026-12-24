@@ -7,6 +7,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - With `ZAN_NO_SYNC=1`, as setup-zan sets it on GitHub runners, `zan toolchain install` is faster: 7.2 s in place of 10.5 s on `ubuntu-latest`. zan now downloads, unpacks and writes the files at the same time. A normal install, which makes sure that each file is on the disk, takes about as long as before.
+- With `ZAN_SETUP_FILE_NATIVE=on`, `zan cache get`, `lake exe cache get` and `zan new --mathlib` now build zan's probe for the toolchain at their end, so that `lake setup-file` can give its own answer. This runs once for each toolchain. zan does not do it in CI or with `-q` or `--json`.
 
 ### Fixed
 

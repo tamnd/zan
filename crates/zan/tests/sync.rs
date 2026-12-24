@@ -115,6 +115,11 @@ impl Repos {
     }
 
     fn zan(&self, ws: &Path, args: &[&str]) -> Output {
+        self.command(ws, args).output().unwrap()
+    }
+
+    /// The command of [`Repos::zan`], to start it.
+    fn command(&self, ws: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(BIN);
         command
             .args(args)
@@ -144,7 +149,7 @@ impl Repos {
             );
         self.env(&mut command);
         command.envs(self.vars.iter().map(|(k, v)| (k, v)));
-        command.output().unwrap()
+        command
     }
 
     /// Run zan, which must succeed, and give its stderr.
@@ -1133,4 +1138,294 @@ fn a_needed_get_leaves_the_rest_to_a_plain_get_and_sync_check_sees_it() {
     );
     let text = r.ok(&ws, &["sync"]);
     assert_eq!(server.requests(), 4, "{text}");
+}
+
+/// The Lean commit of v4.36.0, which has a probe.
+#[cfg(unix)]
+const GITHASH_V36: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
+
+/// A `lean` that writes `Main.c`, and counts its runs. It first runs the
+/// script `lean-step` next to `bin`, if there is one.
+#[cfg(unix)]
+const PROBE_LEAN: &str = r#"#!/bin/sh
+here=$(dirname "$0")/..
+echo run >> "$here/lean-runs"
+if [ -f "$here/lean-step" ]; then . "$here/lean-step"; fi
+: > Main.c
+"#;
+
+/// A `leanc` that writes `Main.o`, or a probe program.
+#[cfg(unix)]
+const PROBE_LEANC: &str = r#"#!/bin/sh
+case " $* " in
+  *" -c "*) : > Main.o ;;
+  *) printf '#!/bin/sh\n' > zan-probe; chmod +x zan-probe ;;
+esac
+"#;
+
+/// A Mathlib workspace after one `zan cache get`, its cache server, and
+/// the toolchain v4.36.0, with which zan can build its probe. The runs of
+/// zan have `ZAN_SETUP_FILE_NATIVE=on` and no `CI`.
+#[cfg(unix)]
+fn probe_ready() -> (Repos, PathBuf, common::CacheServer, PathBuf) {
+    let mut r = Repos::new();
+    let url = r.mathlib();
+    let ws = r.workspace("mathlib", &url);
+    fs::write(ws.join("lean-toolchain"), format!("{V36}\n")).unwrap();
+    let toolchain = r
+        .root
+        .join("cache/toolchains-v1/leanprover--lean4---v4.36.0");
+    let lib = toolchain.join("lib/lean");
+    let mut header = [0u8; 88];
+    header[..5].copy_from_slice(b"olean");
+    header[5] = 2;
+    header[7..13].copy_from_slice(b"4.36.0");
+    header[40..80].copy_from_slice(GITHASH_V36.as_bytes());
+    fs::write(lib.join("Init.olean"), header).unwrap();
+    for name in ["Lake_shared", "Init_shared", "leanshared"] {
+        fs::write(lib.join(format!("lib{name}.so")), b"").unwrap();
+    }
+    common::write_program(&toolchain.join("bin/lean"), PROBE_LEAN);
+    common::write_program(&toolchain.join("bin/leanc"), PROBE_LEANC);
+    let server = common::CacheServer::start();
+    r.vars = vec![
+        ("MATHLIB_CACHE_GET_URL", server.url.clone()),
+        ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("HTTP_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ALL_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ZAN_HTTP_TIMEOUT", "5".to_owned()),
+        ("CI", String::new()),
+    ];
+    r.ok(&ws, &["sync", "--no-artifacts"]);
+    let text = r.ok(&ws, &["cache", "get"]);
+    assert!(!text.contains("probe"), "{text}");
+    // `zan sync` read the `lakefile.lean` of Mathlib with the probe, so it
+    // built the probe. The tests start with no probe.
+    let probes = r.root.join("cache/tools-v1/probe");
+    if probes.exists() {
+        fs::remove_dir_all(&probes).unwrap();
+    }
+    if toolchain.join("lean-runs").exists() {
+        fs::remove_file(toolchain.join("lean-runs")).unwrap();
+    }
+    r.vars.push(("ZAN_SETUP_FILE_NATIVE", "on".to_owned()));
+    (r, ws, server, toolchain)
+}
+
+/// The runs of the `lean` of [`probe_ready`].
+#[cfg(unix)]
+fn lean_runs(toolchain: &Path) -> usize {
+    fs::read_to_string(toolchain.join("lean-runs"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// The program of the probe for v4.36.0 in the store of `r`, which only a
+/// finished build writes.
+#[cfg(unix)]
+fn probe_program(r: &Repos) -> PathBuf {
+    r.root
+        .join("cache/tools-v1/probe/2")
+        .join(GITHASH_V36)
+        .join("zan-probe")
+}
+
+/// The files under `dir` and their bytes.
+#[cfg(unix)]
+fn files_of(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        for entry in fs::read_dir(&next).unwrap().flatten() {
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else {
+                let bytes = if kind.is_symlink() {
+                    fs::read_link(&path)
+                        .unwrap()
+                        .into_os_string()
+                        .into_encoded_bytes()
+                } else {
+                    fs::read(&path).unwrap()
+                };
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+// When `lake setup-file` gives the answer of zan only with a built probe,
+// `zan cache get` builds the probe after its summary, also when all files
+// were up to date. The next get finds it and builds nothing.
+#[cfg(unix)]
+#[test]
+fn a_cache_get_builds_the_probe_after_its_summary() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws, server, toolchain) = probe_ready();
+    let requests = server.requests();
+    let text = r.ok(&ws, &["cache", "get"]);
+    assert_eq!(server.requests(), requests, "{text}");
+    let got = text.find("Got the Mathlib cache for").expect(&text);
+    let building = text
+        .find("Building the probe of zan for v4.36.0, once for this toolchain")
+        .expect(&text);
+    assert!(got < building, "{text}");
+    assert!(last(&text).starts_with("Built the probe in "), "{text}");
+    assert_eq!(lean_runs(&toolchain), 1);
+    assert!(probe_program(&r).is_file());
+
+    let text = r.ok(&ws, &["cache", "get"]);
+    assert!(!text.contains("probe"), "{text}");
+    assert!(
+        last(&text).starts_with("Got the Mathlib cache for"),
+        "{text}"
+    );
+    assert_eq!(lean_runs(&toolchain), 1);
+}
+
+// zan does not build the probe in CI, with `-q` or `--json`, or when
+// `lake setup-file` does not give the answer of zan for the toolchain.
+#[cfg(unix)]
+#[test]
+fn a_cache_get_does_not_build_the_probe_when_no_answer_needs_it() {
+    if !git_works() {
+        return;
+    }
+    let (mut r, ws, _server, toolchain) = probe_ready();
+    let on = r.vars.clone();
+    for (name, value) in [
+        ("CI", "true"),
+        ("ZAN_SETUP_FILE_NATIVE", ""),
+        ("ZAN_SETUP_FILE_NATIVE", "off"),
+        ("ZAN_SETUP_FILE_NATIVE", "check"),
+    ] {
+        r.vars.clone_from(&on);
+        r.vars.retain(|(k, _)| *k != name);
+        r.vars.push((name, value.to_owned()));
+        let text = r.ok(&ws, &["cache", "get"]);
+        assert!(!text.contains("probe"), "{name}={value}: {text}");
+    }
+    r.vars = on;
+    for flags in [&["-q"][..], &["--json"]] {
+        let args: Vec<&str> = flags.iter().copied().chain(["cache", "get"]).collect();
+        let out = r.zan(&ws, &args);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{flags:?}: {text}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("probe") && !stdout.contains("probe"),
+            "{flags:?}: {text}{stdout}"
+        );
+    }
+    assert_eq!(lean_runs(&toolchain), 0);
+    assert!(!probe_program(&r).exists());
+}
+
+// A probe that does not build is a warning. The get exits with 0, and its
+// files are the same as with no build.
+#[cfg(unix)]
+#[test]
+fn a_probe_that_does_not_build_does_not_change_the_get() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws, _server, toolchain) = probe_ready();
+    let before = files_of(&ws);
+    fs::write(
+        toolchain.join("lean-step"),
+        "echo \"Main.lean:1:0: error: boom\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    let text = r.ok(&ws, &["cache", "get"]);
+    assert!(
+        text.contains("warning: zan could not build its probe: "),
+        "{text}"
+    );
+    assert!(
+        text.find("Got the Mathlib cache for").expect(&text)
+            < text.find("warning: zan could not build").unwrap(),
+        "{text}"
+    );
+    assert_eq!(lean_runs(&toolchain), 1);
+    assert!(!probe_program(&r).exists());
+    assert_eq!(files_of(&ws), before);
+}
+
+// Two gets at the same time build the probe once: one waits for the lock
+// of the other.
+#[cfg(unix)]
+#[test]
+fn two_gets_at_the_same_time_build_the_probe_once() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws, _server, toolchain) = probe_ready();
+    fs::write(toolchain.join("lean-step"), "sleep 2\n").unwrap();
+    let children: Vec<_> = (0..2)
+        .map(|_| {
+            r.command(&ws, &["cache", "get"])
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(lean_runs(&toolchain), 1);
+    assert!(probe_program(&r).is_file());
+}
+
+// Ctrl-C or a kill during the build stops the get as before, and leaves no
+// probe that zan takes as built. The next get builds it.
+#[cfg(unix)]
+#[test]
+fn a_stopped_probe_build_leaves_no_probe() {
+    use std::os::unix::process::CommandExt as _;
+    use std::time::{Duration, Instant};
+    if !git_works() {
+        return;
+    }
+    let (r, ws, _server, toolchain) = probe_ready();
+    fs::write(toolchain.join("lean-step"), "sleep 60\n").unwrap();
+    for (runs, signal) in [(1, "-INT"), (2, "-KILL")] {
+        // As in a shell, zan and its `lean` are in one process group, and
+        // Ctrl-C sends `SIGINT` to the group.
+        let mut child = r
+            .command(&ws, &["cache", "get"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while lean_runs(&toolchain) < runs {
+            assert!(start.elapsed() < Duration::from_secs(60), "no build");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = Command::new("kill")
+            .arg(signal)
+            .arg("--")
+            .arg(format!("-{}", child.id()))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let out = child.wait().unwrap();
+        assert!(!out.success(), "{signal}");
+        assert!(!probe_program(&r).exists(), "{signal}");
+    }
+    fs::remove_file(toolchain.join("lean-step")).unwrap();
+    let text = r.ok(&ws, &["cache", "get"]);
+    assert!(last(&text).starts_with("Built the probe in "), "{text}");
+    assert_eq!(lean_runs(&toolchain), 3);
+    assert!(probe_program(&r).is_file());
 }
