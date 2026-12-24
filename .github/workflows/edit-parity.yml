@@ -1,0 +1,187 @@
+name: edit_parity
+
+# Exit criterion 3.2 of v0.3.0: after a script of random edits, `zan plan`
+# has the same decision as Lake for each module. Each shard makes one
+# project, builds it with the real Lake, and runs its scripts with
+# .github/edit-parity/run.py. The seed of a script gives all its edits, so a
+# script that fails can run again alone. The head of run.py has the checks.
+#
+# A shard fails on a difference. "Cannot tell" is not a difference, but the
+# summary counts it by reason. But a run fails if zan does not know the Lake
+# of a tag, because then it compares almost nothing. The result has no times
+# of zan or Lake.
+#
+# The shards run on GitHub-hosted runners, a few at a time, because the
+# runners are shared by all the repositories of the owner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sets:
+        description: "Sets with ';' between them: RUNNER LEAN SECOND BATTERIES CORPUS:FIRST_SEED:SCRIPTS... LEAN is the tag of the project, SECOND the tag that an edit can select, BATTERIES the tag of Batteries. CORPUS is multi, native, exe or batteries."
+        required: true
+        type: string
+        # Some new seeds, and seeds that once found a fault of zan or of the script.
+        default: "ubuntu-latest v4.37.1 v4.36.0 v4.37.0 multi:1:40 multi:41:40 batteries:1:10 exe:1:20 native:1:20 multi:2033:1 multi:2330:1 multi:2395:1 multi:2450:1 multi:2697:1 batteries:2054:1 native:231:1 native:9001:4"
+
+permissions:
+  contents: read
+
+# `shell: bash` also sets pipefail, so `tee` does not hide a failure.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: edit-parity-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  SETS: ${{ inputs.sets }}
+
+jobs:
+  plan:
+    name: Plan the shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      runners: ${{ steps.plan.outputs.runners }}
+    steps:
+      - name: Check the sets and make the matrix
+        id: plan
+        run: |
+          python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os, re, sys
+          shards, runners, seen = [], [], set()
+          for line in filter(str.strip, os.environ["SETS"].split(";")):
+              runner, lean, second, batteries, *texts = line.split()
+              if runner not in ("ubuntu-latest", "macos-latest", "windows-latest"):
+                  sys.exit(f"bad runner {runner}")
+              for tag in (lean, second, batteries):
+                  if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?", tag):
+                      sys.exit(f"bad tag {tag}")
+              if runner not in runners:
+                  runners.append(runner)
+              if not texts:
+                  sys.exit(f"no shard for {runner} {lean}")
+              for text in texts:
+                  m = re.fullmatch(r"(multi|native|exe|batteries):([0-9]{1,9}):([1-9][0-9]{0,3})", text)
+                  if not m:
+                      sys.exit(f"bad shard {text}")
+                  corpus, first, count = m[1], int(m[2]), int(m[3])
+                  seeds = {(runner, lean, corpus, first + i) for i in range(count)}
+                  if seeds & seen:
+                      sys.exit(f"shard {text} has a seed of another shard")
+                  seen |= seeds
+                  shards.append({"runner": runner, "lean": lean, "second": second, "batteries": batteries,
+                                 "corpus": corpus, "first": first, "count": count})
+          if not shards or len(shards) > 64:
+              sys.exit("give 1 to 64 shards")
+          print("shards=" + json.dumps({"include": shards}))
+          print("runners=" + json.dumps(runners))
+          EOF
+
+  build:
+    name: Build zan (${{ matrix.runner }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.runners) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cargo build --release --locked -p zan
+          exe=zan
+          [ "$RUNNER_OS" != Windows ] || exe=zan.exe
+          cp "target/release/$exe" "$RUNNER_TEMP/bin/$exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zan-${{ matrix.runner }}
+          path: ${{ runner.temp }}/bin
+          retention-days: 7
+
+  scripts:
+    name: ${{ matrix.runner }} ${{ matrix.lean }}, ${{ matrix.corpus }}, ${{ matrix.count }} scripts from seed ${{ matrix.first }}
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zan-${{ matrix.runner }}
+          path: ${{ runner.temp }}/bin
+      - name: Run the scripts
+        env:
+          CORPUS: ${{ matrix.corpus }}
+          FIRST: ${{ matrix.first }}
+          COUNT: ${{ matrix.count }}
+          LEAN_TAG: ${{ matrix.lean }}
+          SECOND_TAG: ${{ matrix.second }}
+          BATTERIES_TAG: ${{ matrix.batteries }}
+        run: |
+          exe=zan python=python3
+          [ "$RUNNER_OS" != Windows ] || { exe=zan.exe python=python; }
+          chmod +x "$RUNNER_TEMP/bin/$exe"
+          mkdir -p "$RUNNER_TEMP/out"
+          # A fixed path, so that a seed gives the same paths in each shard.
+          "$python" -I -X utf8 .github/edit-parity/run.py "$CORPUS" --first "$FIRST" --count "$COUNT" \
+            --zan "$RUNNER_TEMP/bin/$exe" --work "$RUNNER_TEMP/edits" --out "$RUNNER_TEMP/out" \
+            --lean "$LEAN_TAG" --second "$SECOND_TAG" --batteries "$BATTERIES_TAG" 2>&1 \
+            | tee "$RUNNER_TEMP/out/shard.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: scripts-${{ matrix.runner }}-${{ matrix.lean }}-${{ matrix.corpus }}-${{ matrix.first }}
+          path: ${{ runner.temp }}/out
+          retention-days: 30
+
+  summary:
+    name: Summary
+    needs: [plan, scripts]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: scripts-*
+          path: ${{ runner.temp }}/shards
+      - name: Count
+        run: |
+          status=0
+          while read -r runner lean _ _ shards; do
+            [ -n "$runner" ] || continue
+            at="$RUNNER_TEMP/sets/$runner-$lean"
+            mkdir -p "$at"
+            for shard in $shards; do
+              corpus=${shard%%:*} rest=${shard#*:}
+              from="$RUNNER_TEMP/shards/scripts-$runner-$lean-$corpus-${rest%%:*}"
+              [ ! -d "$from" ] || mv "$from" "$at/"
+            done
+            printf '\n# Lean %s on %s\n\n' "$lean" "$runner" | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 -I .github/edit-parity/summary.py "$at" "$shards" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          done <<< "${SETS//;/$'\n'}"
+          exit "$status"
