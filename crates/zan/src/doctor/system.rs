@@ -285,7 +285,9 @@ fn defender(store: &Path, disabled: Option<u32>) -> Check {
              `Add-MpPreference -ExclusionPath {}`, but Defender then does not check the toolchains \
              and packages in it; the `.lake` directory of a project is not in the store; \
              `zan cache get --needed` writes only the Mathlib files that the project imports, \
-             so there is less to scan",
+             so there is less to scan; a Dev Drive keeps the scans: if the store (`ZAN_CACHE_DIR`) \
+             and the project are on a trusted Dev Drive and Defender is in performance mode, \
+             Defender scans each file after zan writes it, not while zan writes it",
             powershell_quote(&store.display().to_string())
         )
     };
@@ -489,6 +491,11 @@ mod tests {
                 check
                     .detail
                     .contains("`zan cache get --needed` writes only"),
+                "{}",
+                check.detail
+            );
+            assert!(
+                check.detail.contains("on a trusted Dev Drive"),
                 "{}",
                 check.detail
             );
