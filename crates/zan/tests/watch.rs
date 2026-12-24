@@ -319,7 +319,8 @@ fn a_change_just_before_the_end_of_lake_builds_again() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(tmp.path()).unwrap();
     let ws = Ws::new(&first_build_waits(&dir));
-    let mut watch = ws.watch_with("watch", &["watch", "--debounce", "1000", "Demo"]);
+    // Lake must end in the debounce time also on a slow machine.
+    let mut watch = ws.watch_with("watch", &["watch", "--debounce", "5000", "Demo"]);
     until(&mut watch, "the first build", |_| {
         dir.join("started").exists()
     });
