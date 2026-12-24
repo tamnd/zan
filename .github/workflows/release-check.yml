@@ -10,6 +10,9 @@ on:
       version:
         description: The release to check, for example 0.0.4
         required: true
+      from:
+        description: The release before it, for the check of `zan self update`
+        required: true
       site-ref:
         description: The branch or commit of tamnd/zan-site with the docs
         required: false
@@ -20,6 +23,7 @@ permissions:
 
 env:
   VERSION: ${{ inputs.version }}
+  FROM: ${{ inputs.from }}
   SITE_REF: ${{ inputs.site-ref }}
 
 jobs:
@@ -58,14 +62,14 @@ jobs:
       - name: Check the release
         run: sh installer/release-check.sh --site-ref "${SITE_REF}" "${VERSION}" "${WAY}"
 
-  macos:
-    name: macOS (${{ matrix.way }})
-    runs-on: macos-latest
+  linux-x64:
+    name: Linux x64 (${{ matrix.way }})
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        way: [curl]
+        way: [curl, curl-version, self-update, docker, brew]
     env:
       WAY: ${{ matrix.way }}
     steps:
@@ -73,4 +77,21 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the release
-        run: sh installer/release-check.sh --site-ref "${SITE_REF}" "${VERSION}" "${WAY}"
+        run: sh installer/release-check.sh --site-ref "${SITE_REF}" --from "${FROM}" "${VERSION}" "${WAY}"
+
+  macos:
+    name: macOS (${{ matrix.way }})
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        way: [curl, self-update]
+    env:
+      WAY: ${{ matrix.way }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the release
+        run: sh installer/release-check.sh --site-ref "${SITE_REF}" --from "${FROM}" "${VERSION}" "${WAY}"
