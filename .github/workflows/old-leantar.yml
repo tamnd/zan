@@ -81,8 +81,8 @@ jobs:
           git clone --quiet --depth 1 --branch "$MATHLIB" https://github.com/leanprover-community/mathlib4 "$RUNNER_TEMP/m"
           cd "$RUNNER_TEMP/m"
           zan toolchain install "$(cat lean-toolchain)"
-          echo "LAKE=$(zan which lake)" >> "$GITHUB_ENV"
-          "$(zan which lake)" build cache
+          echo "LAKE=$(zan toolchain which lake)" >> "$GITHUB_ENV"
+          "$(zan toolchain which lake)" build cache
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" snap . "$RUNNER_TEMP/s0.txt"
       - name: zan cache get, then Lake
         run: |

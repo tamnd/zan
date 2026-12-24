@@ -270,7 +270,7 @@ impl Error {
                 "zan is offline, so it kept the file. Run `zan cache get` when you are online, and zan downloads the file again",
             ),
             Error::NoLeantar(_) => diagnostic
-                .hint("Lean v4.30.0-rc1 and later have `leantar`, and zan has its own for Lean v4.25.0-rc2 to v4.29.x. For older releases and for nightly toolchains before March 2026, zan cannot unpack the Mathlib cache. Run Mathlib's own get with the Lake of the toolchain: `\"$(zan which lake)\" exe cache get`"),
+                .hint("Lean v4.30.0-rc1 and later have `leantar`, and zan has its own for Lean v4.25.0-rc2 to v4.29.x. For older releases and for nightly toolchains before March 2026, zan cannot unpack the Mathlib cache. Run Mathlib's own get with the Lake of the toolchain: `\"$(zan toolchain which lake)\" exe cache get`"),
             Error::ProjectLock(
                 zan_fs::LockError::Timeout { .. } | zan_fs::LockError::WouldBlock { .. },
             ) => diagnostic
