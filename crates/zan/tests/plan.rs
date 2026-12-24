@@ -88,8 +88,14 @@ impl Ws {
     }
 
     fn zan_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        self.command(args, env).output().unwrap()
+    }
+
+    /// The command of `zan_with`, to run with another stdout.
+    fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let home = self.root.join("home");
-        Command::new(BIN)
+        let mut command = Command::new(BIN);
+        command
             .args(args)
             .current_dir(self.project())
             .env_remove("ZAN_JSON")
@@ -109,9 +115,8 @@ impl Ws {
             .env("ZAN_CONFIG_DIR", home.join("config"))
             .env("ELAN_HOME", home.join("elan"))
             .env_remove("ZAN_TRACE_INDEX")
-            .envs(env.iter().copied())
-            .output()
-            .unwrap()
+            .envs(env.iter().copied());
+        command
     }
 
     /// Run `zan plan Demo`: it must exit with 0. The result is stdout.
@@ -223,6 +228,84 @@ fn a_plan_is_exact_with_the_answer_of_lake_for_a_lakefile_toml() {
     assert_eq!(modules(data, "builds"), ["Demo"], "{stdout}");
     assert_eq!(data["counts"]["builds"], 1, "{stdout}");
     same_build_dir(&ws);
+}
+
+/// Run `zan` with a stdout whose reader is closed: each write to it
+/// fails.
+fn closed_stdout(ws: &Ws, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    ws.command(args, env).stdout(writer).output().unwrap()
+}
+
+/// zan prints the plan first and writes the trace index after it. A
+/// reader that closes stdout early, or an index that zan cannot write,
+/// changes neither the plan nor the exit code.
+#[test]
+fn the_trace_index_is_written_after_the_plan() {
+    let ws = Ws::new();
+    // A trace with no schema version makes Lake decide by the times of
+    // the files, and the index keeps no such module.
+    ws.write_tree(&serde_json::json!([toolchain_input()]));
+    ws.plan(false);
+    ws.complete_probe_outputs();
+    let want = ws.plan(false);
+    // Only a file older than the settle time of 4 s goes to the index.
+    std::thread::sleep(std::time::Duration::from_millis(4500));
+    let index = [("ZAN_TRACE_INDEX", "1")];
+    let verbose = ["-v", "plan", "Demo"];
+    let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    // A directory in the place of the index: the write fails.
+    let path = ws.project().join(".lake/zan-trace-index");
+    fs::create_dir(&path).unwrap();
+    let out = ws.zan_with(&verbose, &index);
+    let text = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{text}");
+    assert!(text.contains("1 stored"), "{text}");
+    assert!(text.contains("the trace index is not written"), "{text}");
+    // The answer is a file of its own, so zan keeps it. With it, the
+    // next run computes nothing and writes no index.
+    assert!(text.contains("kept the answer"), "{text}");
+    fs::remove_dir(&path).unwrap();
+    let drop_answers = || {
+        for entry in fs::read_dir(ws.project().join(".lake")).unwrap() {
+            let entry = entry.unwrap();
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("zan-trace-index-answer-")
+            {
+                zan_fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    };
+    drop_answers();
+
+    // A closed stdout: zan writes the index all the same.
+    for args in [&verbose[..], &["--json", "-v", "plan", "Demo"]] {
+        let out = closed_stdout(&ws, args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+        let out = closed_stdout(&ws, args, &index);
+        let text = stderr(&out);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {text}");
+        assert!(
+            path.is_file(),
+            "{args:?}: no index after a closed stdout: {text}"
+        );
+        zan_fs::remove_file(&path).unwrap();
+        drop_answers();
+    }
+
+    // The index gives the same plan.
+    ws.zan_with(&verbose, &index);
+    drop_answers();
+    let out = ws.zan_with(&verbose, &index);
+    let text = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{text}");
+    assert!(text.contains("1 modules reused"), "{text}");
 }
 
 /// A static library, its object file, and what the text says of them.

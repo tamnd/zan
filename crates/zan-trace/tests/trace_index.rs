@@ -8,6 +8,7 @@
 
 #![cfg(unix)]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -905,4 +906,116 @@ fn a_passing_error_is_not_kept() {
     assert!(stats.stored < first.stored, "{stats:?} {first:?}");
     let again = compare(&ws, &config, "after the error, again");
     assert!(again.loaded && again.reused > 0, "{again:?}");
+}
+
+/// The `.tmp` files of an atomic write in `.lake`.
+fn temp_files(lake: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(lake).map_or_default(|dir| {
+        dir.filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "tmp"))
+            .collect()
+    })
+}
+
+/// The child of the kill test: it writes the index and the answer again
+/// and again until the parent kills it.
+fn write_until_killed(root: &Path) -> ! {
+    let mut config = IndexConfig::new(
+        root.join(".lake").join("zan-trace-index"),
+        "salt".to_owned(),
+    );
+    config.settle = SETTLE;
+    let ws = workspace(root);
+    let file = root.join("pmod/Pmod/A.lean");
+    let mut n = 0_u64;
+    loop {
+        n += 1;
+        if n % 2 == 1 {
+            // No index: the next run writes all of it.
+            for path in answers(&config).into_iter().chain([config.path.clone()]) {
+                let _ = zan_fs::remove_file(&path);
+            }
+        } else {
+            let mut text = std::fs::read_to_string(&file).unwrap();
+            writeln!(text, "-- {n}").unwrap();
+            std::fs::write(&file, text).unwrap();
+        }
+        let _ = trace_workspace_with(&ws, &config);
+    }
+}
+
+/// A run that is killed while it writes the index or the answer leaves
+/// the old file or none: the next run reads no damaged file, and its
+/// reports are those with no index. The child is this test in a second
+/// process of the test binary.
+#[test]
+fn a_run_killed_while_it_writes_leaves_the_old_files_or_none() {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    const CHILD: &str = "ZAN_KILL_CHILD";
+    const NAME: &str = "a_run_killed_while_it_writes_leaves_the_old_files_or_none";
+    // The notes of `index::check` and `answer::take` for a file that is
+    // cut or damaged: shorter than the frame, a checksum that differs, or
+    // a body that cannot be read.
+    const BAD: [&str; 3] = ["not an index", "checksum", "damaged"];
+    if let Some(root) = std::env::var_os(CHILD) {
+        write_until_killed(Path::new(&root));
+    }
+    let p = Project::new();
+    let config = p.config();
+    let ws = workspace(&p.root);
+    let lake = p.root.join(".lake");
+    settle();
+    let mut caught = 0;
+    for round in 0..8 {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, &p.root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Kill the child while a temp file is there: then it is in the
+        // middle of a write.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            if !temp_files(&lake).is_empty() {
+                caught += 1;
+                break;
+            }
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // A killed run leaves its temp file; zan does not read it.
+        for path in temp_files(&lake) {
+            zan_fs::remove_file(&path).unwrap();
+        }
+        let at = format!("after kill {round}");
+        let stats = compare(&ws, &config, &at);
+        assert!(
+            !stats
+                .notes
+                .iter()
+                .any(|n| BAD.iter().any(|bad| n.contains(bad))),
+            "{at}: {stats:?}"
+        );
+    }
+    assert!(caught > 0, "no kill came during a write");
+    // The words are the right ones: a cut index gives one of them.
+    settle();
+    let full = compare(&ws, &config, "after the kills");
+    assert!(config.path.is_file(), "{full:?}");
+    let bytes = std::fs::read(&config.path).unwrap();
+    std::fs::write(&config.path, &bytes[..bytes.len() / 2]).unwrap();
+    for path in answers(&config) {
+        zan_fs::remove_file(&path).unwrap();
+    }
+    let (_, cut) = trace_workspace_with(&ws, &config);
+    assert!(
+        cut.notes
+            .iter()
+            .any(|n| BAD.iter().any(|bad| n.contains(bad))),
+        "a cut index: {cut:?}"
+    );
 }

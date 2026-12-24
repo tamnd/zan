@@ -1441,6 +1441,9 @@ jobs:
             # Where the time of a first run goes.
             rm -f "$index" "$index"-answer-*
             ZAN_TRACE_INDEX=1 zan -v plan "$t" 2>&1 > /dev/null | grep 'trace index' | sed 's/^/first run: /' || true
+            # The same evaluate with no index records nothing: the compare
+            # for the time of the recording.
+            zan -v plan --no-index "$t" 2>&1 > /dev/null | grep 'computed modules' | sed 's/^/no index: /' || true
             # One edit of the file of the target: the run computes it and
             # writes all other entries again. Before each edit the index
             # is full: the file is older than the settle time, and a run
