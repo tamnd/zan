@@ -2,9 +2,10 @@
 //! commands that this version of zan runs.
 //!
 //! The test reads the source files of the workspace. It looks at each
-//! `` `zan ...` `` in code that is not a comment or a test, and finds the
-//! longest command path at its start. A path that is not in
-//! [`AVAILABLE`](crate::AVAILABLE) fails the test.
+//! `` `zan ...` `` and `$(zan ...)` in code that is not a comment or a test,
+//! and finds the longest command path at its start. A name that is not a
+//! command, and a path that is not in [`AVAILABLE`](crate::AVAILABLE), fail
+//! the test.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,14 +47,16 @@ pub(crate) fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The words after each `` `zan `` on a line, up to the closing backtick
-/// or the first word that is not a command name, such as an option or a
-/// `{placeholder}`.
+/// The words after each `` `zan `` and `$(zan ` on a line, up to the closing
+/// backtick or parenthesis, or the first word that is not a command name,
+/// such as an option or a `{placeholder}`.
 fn named(line: &str) -> Vec<Vec<&str>> {
-    line.match_indices("`zan ")
+    ["`zan ", "$(zan "]
+        .iter()
+        .flat_map(|start| line.match_indices(start))
         .map(|(at, start)| {
             let rest = &line[at + start.len()..];
-            let inner = rest.split('`').next().unwrap_or(rest);
+            let inner = rest.split(['`', ')']).next().unwrap_or(rest);
             inner
                 .split_whitespace()
                 .take_while(|word| {
@@ -71,6 +74,18 @@ fn command<'a>(words: &[&str], paths: &'a [(String, bool)]) -> Option<&'a (Strin
         let path = words[..n].join(" ");
         paths.iter().find(|(p, _)| *p == path)
     })
+}
+
+/// The text to report when `words` do not start with a command that this
+/// version runs.
+fn unavailable(words: &[&str], paths: &[(String, bool)]) -> Option<String> {
+    match command(words, paths) {
+        // Only an option or a `{placeholder}` comes after `zan`.
+        None => words.first().map(|word| (*word).to_owned()),
+        Some((_, true)) if words.len() > 1 => Some(words[..2].join(" ")),
+        Some((path, false)) if !AVAILABLE.contains(&path.as_str()) => Some(path.clone()),
+        Some(_) => None,
+    }
 }
 
 #[test]
@@ -96,6 +111,13 @@ fn the_scan_finds_commands_in_hints() {
         .collect();
     assert_eq!(found, ["sync", "cache get", "toolchain install"]);
     assert_eq!(named("`zan --version`"), [Vec::<&str>::new()]);
+
+    let wrong = |line| named(line).iter().find_map(|w| unavailable(w, &paths));
+    let lake = r#"`\"$(zan toolchain which lake)\" exe cache get`"#;
+    assert_eq!(wrong(lake), None);
+    assert_eq!(wrong("`zan toolchain` and `zan {name}`"), None);
+    assert_eq!(wrong("$(zan nope lake)").as_deref(), Some("nope"));
+    assert_eq!(wrong("`zan cache nope`").as_deref(), Some("cache nope"));
 }
 
 #[test]
@@ -125,9 +147,7 @@ fn hints_name_only_available_commands() {
                 continue;
             }
             for words in named(line) {
-                if let Some((path, false)) = command(&words, &paths)
-                    && !AVAILABLE.contains(&path.as_str())
-                {
+                if let Some(path) = unavailable(&words, &paths) {
                     wrong.push(format!("{}:{}: `zan {path}`", file.display(), index + 1));
                 }
             }
