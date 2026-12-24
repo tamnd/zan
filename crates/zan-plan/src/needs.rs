@@ -61,6 +61,14 @@ const ARTIFACTS: [&str; 11] = [
 /// The facets of a library that build its modules and nothing else.
 const LEAN_ARTS: [&str; 3] = ["leanArts", "elabArts", "irArts"];
 
+/// Whether zan knows what the facet of a library builds: the facets that
+/// [`library`] plans.
+pub(crate) fn is_known_library_facet(facet: &str) -> bool {
+    IDLE.contains(&facet)
+        || LEAN_ARTS.contains(&facet)
+        || matches!(facet, "shared" | "static" | "static.export")
+}
+
 /// What a library needs.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Needs {
@@ -282,6 +290,10 @@ pub(crate) fn default_links(raw: &Raw) -> Option<String> {
 fn other(loaded: &Loaded, p: usize, name: &Name) -> String {
     match loaded.targets[p].others.iter().find(|(o, _)| o == name) {
         Some((_, kind)) => format!("a target of the kind {kind}"),
+        // A custom target or an `extern_lib` target.
+        None if loaded.targets[p].partial => {
+            "a target that Lake's `translate-config` does not show".to_owned()
+        }
         None => "zan finds no such target".to_owned(),
     }
 }
@@ -368,6 +380,28 @@ mod tests {
         assert_eq!(
             one("dep-b/D"),
             (vec![], line("dep-b/D", "Lake finds no such package"))
+        );
+    }
+
+    #[test]
+    fn a_target_that_lake_does_not_show_has_its_own_line() {
+        let loaded = loaded(&[(
+            "app",
+            r#""partial": true, "custom_targets": null,
+               "inputs": {"lakefile": "lakefile.toml"},
+               "lean_libs": [{"name": "A"}]"#,
+        )]);
+        let raw = Raw {
+            extra: vec!["gen".to_owned()],
+            ..Raw::default()
+        };
+        let out = needs(&loaded, 0, &Name::parse("A"), &raw);
+        assert_eq!(
+            out.rest.not_planned,
+            line(
+                "gen",
+                "a target that Lake's `translate-config` does not show"
+            )
         );
     }
 

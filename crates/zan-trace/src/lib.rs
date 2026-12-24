@@ -107,8 +107,8 @@ pub use file::{
 pub use import::{ExportInfo, ImportInfo, ModuleArtifacts, ResolvedImport};
 pub use index::{IndexConfig, IndexStats, SETTLE};
 pub use known::{
-    KnownDep, KnownJob, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, is_known_widget_lakefile,
-    lakefile_digest,
+    KnownDep, KnownJob, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, is_checked_for_facets,
+    is_known_widget_lakefile, lakefile_digest,
 };
 pub use module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,

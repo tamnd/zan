@@ -126,6 +126,18 @@ pub(crate) fn load(
     toolchain: &zan_probe::Toolchain,
     platform: Option<String>,
 ) -> Result<zan_plan::Loaded> {
+    load_with(dir, probe, toolchain, platform, false)
+}
+
+/// [`load`]. If `lake` is true, Lake's `translate-config` reads each
+/// lakefile in place of the probe, as on Windows.
+pub(crate) fn load_with(
+    dir: &std::path::Path,
+    probe: &Probe,
+    toolchain: &zan_probe::Toolchain,
+    platform: Option<String>,
+    lake: bool,
+) -> Result<zan_plan::Loaded> {
     let tag = toolchain
         .release()
         .map(ToString::to_string)
@@ -136,7 +148,11 @@ pub(crate) fn load(
     };
     let env = zan_plan::LakeEnv::new(|k| std::env::var_os(k), std::env::current_dir()?)
         .ok_or("set LAKE_CACHE_DIR to the value that the build used")?;
-    let mut reader = zan_plan::Reader::new(probe, toolchain);
+    let mut reader = if lake {
+        zan_plan::Reader::with_lake(probe, toolchain)
+    } else {
+        zan_plan::Reader::new(probe, toolchain)
+    };
     let found = zan_workspace::find_root(dir, None)?;
     let ws = zan_workspace::Workspace::load(&found, &mut reader)?;
     let setup = zan_plan::Setup {

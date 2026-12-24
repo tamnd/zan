@@ -35,6 +35,10 @@ name: trace_diff
 # month newer with its toolchain, and it measures the time of `zan build`
 # until the stop.
 #
+# The `mathlib`, `cache`, `tag` and `widget` jobs also compare the plan
+# from the probe with the plan from Lake's `translate-config`, which zan
+# uses when it cannot run the probe (.github/partial-diff.sh).
+#
 # The `packages` job changes the manifest, the clones and
 # `.lake/package-overrides.json` of a small project, and compares
 # `zan plan` with what the real Lake then does with the packages
@@ -71,10 +75,9 @@ name: trace_diff
 #
 # The `gate-os` job checks the build gate on Windows and macOS with a
 # project that imports Mathlib.Order.Basic: an edited dependency and a
-# clone that is not at the commit of the manifest, also with CRLF. On a
-# pull request it runs on Windows only. On Windows the gate cannot check
-# the modules of Mathlib yet, so the job expects the warning and no stop
-# for the edit (a known gap), and stops there.
+# clone that is not at the commit of the manifest, also with CRLF, and an
+# edit in the root project. On a pull request it runs on Windows only. The
+# real Lake with `--no-build` must agree with each answer of the gate.
 #
 # Each week, the `newest` job plans all of Mathlib at its newest tag, after
 # `zan cache get`. It fails if the plan is not exact, for example for a
@@ -98,6 +101,8 @@ on:
       - crates/zan-git/src/clone.rs
       - crates/zan/src/build.rs
       - .github/plan-packages.sh
+      - .github/partial-diff.sh
+      - crates/zan-dev/src/partial_diff.rs
       - .github/workflows/trace-diff.yml
   workflow_dispatch:
   schedule:
@@ -183,6 +188,10 @@ jobs:
             fi
           done
           exit "$status"
+      - name: Compare the plan from translate-config with the plan from the probe
+        env:
+          ZAN_DEV: ${{ github.workspace }}/target/debug/zan-dev
+        run: .github/partial-diff.sh "$RUNNER_TEMP/mathlib" "$RUNNER_TEMP/partial-diff.json"
       - name: Check the plan against Lake
         working-directory: ${{ runner.temp }}/mathlib
         env:
@@ -497,6 +506,9 @@ jobs:
           jq -e '.missing == 0' .lake/zan/cache-get-v2.json > /dev/null \
             || fail "compat-back: the server does not have all files: $(cat "$out/compat-back.log")"
           exit "$status"
+      - name: Compare the plan from translate-config with the plan from the probe
+        if: ${{ !cancelled() }}
+        run: .github/partial-diff.sh "$PROJECT" "$RUNNER_TEMP/plan-cache/partial-diff.json"
       - name: Check zan why-rebuild
         working-directory: ${{ runner.temp }}/planproj
         run: |
@@ -1740,38 +1752,43 @@ jobs:
             done
           }
 
-          # Up to date: the gate has nothing to stop.
+          # real CASE: the real Lake, with no gate, says if it builds
+          # anything. It exits with 0 when all is up to date.
+          real() {
+            local got=0
+            lake build --no-build Planproj.Basic > "$out/$1-real.out" 2>&1 || got=$?
+            echo "$1: lake build --no-build exits with $got"
+            return "$got"
+          }
+
+          # Up to date: the gate has nothing to stop, and it can check all
+          # modules. On Windows, only ProofWidgets can be unsure, if zan
+          # does not know the digest of its lakefile.
+          real up-to-date || fail "up-to-date: Lake builds something: $(tail -20 "$out/up-to-date-real.out")"
           both up-to-date 0
           lacks up-to-date Z0201
-          gap="zan cannot check this build on Windows: it cannot tell if Lake compiles"
-          if [ "$RUNNER_OS" = Windows ]; then
-            has up-to-date "$gap"
+          gap="zan cannot check this build"
+          if [ "$RUNNER_OS" = Windows ] && grep -qF "$gap" "$out/up-to-date-zan.err"; then
+            for cmd in zan lake; do
+              names=$(grep -oE "for \`[^\`]+\`(, \`[^\`]+\`)*" "$out/up-to-date-$cmd.err" | sort -u)
+              [ "$names" = "for \`proofwidgets\`" ] \
+                || fail "up-to-date: $cmd is unsure of other packages than proofwidgets: $(cat "$out/up-to-date-$cmd.err")"
+            done
+            echo "::warning::zan does not know the digest of the lakefile of ProofWidgets, so the gate cannot check its modules"
           else
-            lacks up-to-date "zan cannot check this build"
+            lacks up-to-date "$gap"
           fi
 
           # An edited dependency: the gate stops, and Lake does not start.
           src=.lake/packages/mathlib/Mathlib/Order/Notation.lean
           cp "$src" "$out/Notation.lean"
           printf '\n-- zan\n' >> "$src"
-          if [ "$RUNNER_OS" = Windows ]; then
-            # A KNOWN GAP, NOT A PASS. zan has no probe on Windows, and the
-            # output of Lake's `translate-config` has no custom targets, so
-            # zan does not know the modules of mathlib. The gate does not
-            # stop, and Lake compiles the edited Mathlib.Order.Notation: a
-            # missed stop. When the gate can check these modules, this case
-            # exits 1 and the job fails here. Then remove this branch.
-            both edit 0
-            has edit "$gap"
-            cp "$out/Notation.lean" "$src"
-            # Lake compiled the edit, so the next cases would not start from
-            # the build files of the cache.
-            exit "$status"
-          fi
+          real edit && fail "edit: Lake builds nothing after the edit"
           both edit 1
           has edit "Refusing to compile"
           has edit "Mathlib.Order.Notation compiles because"
           cp "$out/Notation.lean" "$src"
+          real edit-back || fail "edit-back: Lake builds something: $(tail -20 "$out/edit-back-real.out")"
           both edit-back 0
 
           # A clone that is not at the commit of the manifest.
@@ -1821,6 +1838,17 @@ jobs:
           cp "$out/manifest.json" lake-manifest.json
           back
           both moved-back 0
+
+          # An edit in the root project: Lake compiles only the root, and
+          # the gate lets it.
+          root=Planproj/Basic.lean
+          cp "$root" "$out/Basic.lean"
+          printf '\n-- zan: root\n' >> "$root"
+          real root-edit && fail "root-edit: Lake builds nothing after the edit"
+          both root-edit 0
+          lacks root-edit "Refusing to compile"
+          lacks root-edit "$gap"
+          cp "$out/Basic.lean" "$root"
           exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -1987,6 +2015,10 @@ jobs:
             || { echo "::error::the plan does not name the facet"; status=1; }
           exit "$status"
 
+      - name: Compare the plan from translate-config with the plan from the probe
+        if: ${{ !cancelled() }}
+        run: .github/partial-diff.sh "$PW" "$RUNNER_TEMP/partial-diff.json"
+
   tag:
     name: Mathlib ${{ matrix.tag }} from the cache
     if: github.event_name != 'schedule'
@@ -2107,6 +2139,9 @@ jobs:
           zan build Tagproj.Basic > /dev/null 2> "$out/back.err" \
             || fail "back: zan build failed: $(tail -20 "$out/back.err")"
           exit "$status"
+      - name: Compare the plan from translate-config with the plan from the probe
+        if: ${{ !cancelled() }}
+        run: .github/partial-diff.sh "$RUNNER_TEMP/tagproj" "$RUNNER_TEMP/tag/partial-diff.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
