@@ -99,7 +99,11 @@ jobs:
           sh .github/lake-diff/fetch.sh "$corpus" t1
           ls "$corpus"
       - name: Build the test
-        run: cargo test -p zan-probe --locked --test lake_diff --no-run
+        run: cargo test -p zan-probe --locked --test lake_diff --test real_toolchain --no-run
+      - name: Read the settings of the object files
+        run: |
+          cargo test -p zan-probe --locked --test real_toolchain \
+            -- --ignored --nocapture the_settings_of_the_object_files
       - name: Compare the probe with Lake
         run: |
           set -o pipefail

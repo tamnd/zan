@@ -1,0 +1,30 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["41fea13f6ca67245.olean"],
+  "m": false,
+  "i": "5721459d6a1df0c0.ilean",
+  "c": "3efea7106b915bd7.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/lib/lean /home/runner/work/_temp/tf/tc/lean-4.37.1-linux/bin/lean /home/runner/work/_temp/tf/src/v4.37.1/link/Link/my-mod.lean -o /home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/lib/lean/Link/my-mod.olean -i /home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/lib/lean/Link/my-mod.ilean -c /home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/ir/Link/my-mod.c --setup /home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/ir/Link/my-mod.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["link/Link:extraDep", "3bbcb9642bf89ff6"],
+    ["imports", "00000000000006bb"]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.37.1, commit 6be762c4573d467cf3159beda61a8e74cc269a36",
+   "485c9e081f019b16"],
+  ["/home/runner/work/_temp/tf/src/v4.37.1/link/Link/my-mod.lean",
+   "6fde218c54b1b262"],
+  ["options", "00000000000006bb"],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: Link.«my-mod»", "7d1bf5d793476898"],
+  ["Package.id?: (some link)", "e3b64bd84faffaf7"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "54d4c64b6b3a1df6"}

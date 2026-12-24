@@ -324,6 +324,17 @@ unsafe def run (args : Args) : IO UInt32 := do
       some <| Json.mkObj [("name", nameStr decl.name), ("kind", kind)]
   let facets := fileCfg.facetDecls.map fun decl =>
     Json.mkObj [("name", nameStr decl.name), ("on", nameStr decl.config.kind)]
+  let natives := pkg.leanLibs.map fun lib =>
+    let names (shouldExport : Bool) :=
+      toJson <| (lib.nativeFacets shouldExport).map (nameStr ·.name)
+    Json.mkObj [
+      ("name", nameStr lib.name),
+      ("lib_name", lib.libName),
+      ("backend", lib.backend.toString),
+      ("leanc_args", toJson lib.leancArgs),
+      ("link_objs", lib.moreLinkObjs.size),
+      ("facets", names false),
+      ("facets_export", names true)]
   let scripts := pkg.scripts.toList.toArray.map fun (n, script) =>
     Json.mkObj [("name", nameStr n), ("doc", toJson script.doc?)]
 
@@ -336,6 +347,9 @@ unsafe def run (args : Args) : IO UInt32 := do
     ("package", package),
     ("requires", Json.arr requires),
     ("lean_libs", Json.arr (tableArray table LeanLib.keyword)),
+    -- What Lake computes for the object files. `nativeFacets` is a
+    -- function, so the TOML encoder leaves it out.
+    ("lib_natives", Json.arr natives),
     ("lean_exes", Json.arr (tableArray table LeanExe.keyword)),
     ("input_files", Json.arr (tableArray table InputFile.keyword)),
     ("input_dirs", Json.arr (tableArray table InputDir.keyword)),

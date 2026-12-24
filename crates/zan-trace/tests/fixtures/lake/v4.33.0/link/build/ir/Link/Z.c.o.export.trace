@@ -1,0 +1,19 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "9caaaaf5e0e255d6.o",
+ "log":
+ [{"message":
+   ".> /home/runner/work/_temp/tf/tc/lean-4.33.0-linux/bin/clang -c -o /home/runner/work/_temp/tf/src/v4.33.0/link/.lake/build/ir/Link/Z.c.o.export /home/runner/work/_temp/tf/src/v4.33.0/link/.lake/build/ir/Link/Z.c -I /home/runner/work/_temp/tf/tc/lean-4.33.0-linux/include -fstack-clash-protection -ffp-contract=off -fdata-sections -ffunction-sections -fPIC -fvisibility=hidden -Wno-unused-command-line-argument --sysroot /home/runner/work/_temp/tf/tc/lean-4.33.0-linux -nostdinc -isystem /home/runner/work/_temp/tf/tc/lean-4.33.0-linux/include/clang -O3 -DNDEBUG -DPKG_ARG=1 -Wno-unused-variable -DLIB_ARG -DLEAN_EXPORTING",
+   "level": "trace"}],
+ "inputs":
+ [["Link.Z:c",
+   [["/home/runner/work/_temp/tf/src/v4.33.0/link/.lake/build/ir/Link/Z.c",
+     "6ccd8f68268c2baf"],
+    ["Lean 4.33.0, commit d8b18978322de05a8f3dba51ef03cf5461676c17",
+     "3eca9d16ab6c877d"]]],
+  ["Lean 4.33.0, commit d8b18978322de05a8f3dba51ef03cf5461676c17",
+   "3eca9d16ab6c877d"],
+  ["traceArgs: #[-O3, -DNDEBUG, -DPKG_ARG=1, -Wno-unused-variable, -DLIB_ARG, -DLEAN_EXPORTING]",
+   "9eab79ad40e9411a"],
+  ["x86_64-unknown-linux-gnu", "53a0e8937c307c28"]],
+ "depHash": "8dac2492d917ade4"}

@@ -1,0 +1,30 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["b8f70d37ab773078.olean"],
+  "m": false,
+  "i": "5818d0544ad7c2f0.ilean",
+  "c": "99f74a571e650a3c.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/lib/lean /home/runner/work/_temp/tf/tc/lean-4.36.0-linux/bin/lean /home/runner/work/_temp/tf/src/v4.36.0/link/Exp/B9.lean -o /home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/lib/lean/Exp/B9.olean -i /home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/lib/lean/Exp/B9.ilean -c /home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/ir/Exp/B9.c --setup /home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/ir/Exp/B9.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["link/Exp:extraDep", [["@link:extraDep", "00000000000006bb"]]],
+    ["imports", "00000000000006bb"]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.36.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+   "bd5dd4b1191d6a49"],
+  ["/home/runner/work/_temp/tf/src/v4.36.0/link/Exp/B9.lean",
+   "4fad23f1c7981abf"],
+  ["options", "00000000000006bb"],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: Exp.B9", "d89960cdd49cd3ea"],
+  ["Package.id?: (some link)", "e3b64bd84faffaf7"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "2a84b878e241f0de"}

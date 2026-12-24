@@ -31,8 +31,13 @@
 //! - **unknown**: zan does not know what Lake does. Lake decides.
 //! - **up to date**: the trace is the same and the artifacts are there.
 //!
-//! The plan is exact if no module has a mismatch or is unknown, and zan
-//! plans each target.
+//! If the targets have static libraries, the plan also says what Lake does
+//! with each object file (`objects`) and with each static library
+//! (`links`): Lake makes it, may make it, restores it from its artifact
+//! cache, or it is up to date (rule 11).
+//!
+//! The plan is exact if no module has a mismatch, nothing is unknown, and
+//! zan plans each target.
 //! The text and the JSON say if it is not, and why.
 //!
 //! # The rules
@@ -87,8 +92,9 @@
 //!    to date are unknown.
 //! 8. `CLI/Build.lean` (`parseTargetSpecs`): with no target, Lake builds
 //!    the default targets of the root. A name is a target of a package,
-//!    then a package, then a module. zan plans libraries and modules. The
-//!    link of an executable, facets and custom targets are not planned.
+//!    then a package, then a module. zan plans libraries, their `static` and
+//!    `static.export` facets, and modules. The link of an executable or of
+//!    a shared library, other facets and custom targets are not planned.
 //! 9. `Config/LeanExe.lean` (`LeanExe.root`, `LeanExe.toLeanLib`,
 //!    `LeanExeConfig.toLeanLibConfig`): the root module of an executable
 //!    belongs to a library that Lake makes from the configuration of the
@@ -105,6 +111,14 @@
 //!     one line, and the modules stay unknown. If `widget/js/lake.trace`
 //!     does not match the job, Lake runs npm: the plan says so, and is not
 //!     exact. zan assumes no `--rehash` and no `--old`.
+//! 11. `Build/Library.lean` (`LeanLib.recBuildStatic`), `Build/Module.lean`
+//!     (`Module.coFacetConfig`) and `Build/Common.lean` (`buildLeanO`,
+//!     `buildArtifactUnlessUpToDate`): a static library has the object
+//!     files of its modules, and an object file comes from the `.c` file of
+//!     its module. The `native` module of `zan-trace` has the rules. If a
+//!     module builds, its `.c` file can stay the same, so Lake may compile
+//!     and may link. The settings are those that Lake computes in the probe
+//!     (`nativeFacets`, `moreLeancArgs`, `libName`).
 //!
 //! The verbs in the output of `lake build -v` (`JobAction.verb` in
 //! `Build/Job/Basic.lean`) are what the real-build check in the
@@ -126,8 +140,8 @@ use std::fmt;
 
 pub use config::{Loaded, Reader, Setup, load};
 pub use env::LakeEnv;
-pub use plan::{Entry, Plan, plan, plan_with, plan_with_reports};
-pub use zan_trace::{IndexConfig, IndexStats};
+pub use plan::{Entry, File, Plan, plan, plan_with, plan_with_reports};
+pub use zan_trace::{IndexConfig, IndexStats, Make};
 
 /// An error of the plan, with a message for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]

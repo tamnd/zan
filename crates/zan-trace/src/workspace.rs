@@ -38,6 +38,7 @@ use crate::module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
     recorded_extra_dep,
 };
+use crate::native::Native;
 use crate::options::LeanOptions;
 use crate::probe::{self, Fact, Kept, Seen};
 use crate::tree::BuildTrace;
@@ -124,12 +125,15 @@ pub struct Library {
     /// not the files that Lake builds, so zan knows no trace of the
     /// library.
     pub checkout: Option<String>,
+    /// The settings of the object files and of the static library.
+    pub native: Native,
 }
 
 impl Library {
     /// Whether Lake builds a module the same in this library and in
     /// `other`: the same source directory and the same settings. The name,
-    /// the roots and the globs do not enter the build of a module.
+    /// the roots, the globs and the settings of the object files do not
+    /// enter the build of a module.
     pub fn builds_like(&self, other: &Library) -> bool {
         let Library {
             name: _,
@@ -147,6 +151,7 @@ impl Library {
             needs,
             unknown,
             checkout,
+            native: _,
         } = self;
         *src_dir == other.src_dir
             && *options == other.options
@@ -204,6 +209,9 @@ pub struct Package {
     /// The directory of the `.c` and `.ltar` files: the package directory,
     /// then `buildDir`, then `irDir`.
     pub ir_dir: PathBuf,
+    /// The directory of the static libraries: the package directory, then
+    /// `buildDir`, then `nativeLibDir`.
+    pub native_dir: PathBuf,
     /// `Package.isArtifactCacheReadable`: Lake looks for the artifacts in
     /// its artifact cache before it builds.
     pub cache_read: bool,
@@ -568,7 +576,7 @@ enum Blocked {
 
 /// `Workspace.findModules`: for each package that has the module, the
 /// package and the last library that can build it.
-fn find(ws: &Workspace, module: &Name) -> Vec<(usize, usize)> {
+pub(crate) fn find(ws: &Workspace, module: &Name) -> Vec<(usize, usize)> {
     ws.packages
         .iter()
         .enumerate()
@@ -940,12 +948,12 @@ struct Want<'a> {
 }
 
 /// The bytes of a source file if zan read them, its header and its fact.
-type Source = (Option<Vec<u8>>, Result<Header, Unknown>, Seen);
+pub(crate) type Source = (Option<Vec<u8>>, Result<Header, Unknown>, Seen);
 
 /// Read and parse a source file. A file that cannot be read has no
 /// bytes. Its fact comes from the failed read itself: "not there", or an
 /// error that the index does not keep.
-fn read_source(path: &Path) -> Source {
+pub(crate) fn read_source(path: &Path) -> Source {
     let (bytes, seen) = probe::read_with_fp(path);
     let Ok(bytes) = bytes else {
         let why = Unknown::MissingSource(path.to_string_lossy().into_owned());
@@ -1076,17 +1084,9 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
     let lib = pkg.library(li);
     let native = lib.should_precompile || imports().any(|d| d.native);
     let path = module_path(&pkg.lib_dir, &node.name, Some("trace"));
-    let saved = match probe::read(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Saved::Missing,
-        // A trace that is there but cannot be read, such as a directory,
-        // is a Lake error, not a missing trace.
-        Err(e) => {
-            return Done::unknown(Unknown::Trace(format!("{}: {e}", path.display())), native);
-        }
-        Ok(bytes) => match TraceFile::parse(&bytes) {
-            Ok(file) => Saved::Ok(file),
-            Err(e) => Saved::Invalid(e.to_string()),
-        },
+    let saved = match Saved::read(&path) {
+        Ok(saved) => saved,
+        Err(why) => return Done::unknown(why, native),
     };
     // With no trace, or a trace that Lake cannot read or of an old form,
     // Lake decides by the times of the files. The index does not keep it.

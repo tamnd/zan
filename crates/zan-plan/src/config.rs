@@ -13,20 +13,23 @@ use serde_json::{Map, Value};
 use zan_imports::Name;
 use zan_probe::{Probe, ProbeOutput, Request};
 use zan_trace::{
-    Executable, Glob, KnownDep, LeanOptions, Library, OptionValue, Package, Toolchain,
+    Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue, Package, Toolchain,
     UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, Workspace, is_known_widget_lakefile, lakefile_digest,
 };
 use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadError};
 
 use crate::Error;
 use crate::env::LakeEnv;
-use crate::needs::{Raw, needs};
+use crate::needs::{Raw, Rest, needs};
 
 /// The `buildDir` of a package that does not set it.
 const BUILD_DIR: &str = ".lake/build";
 
 /// The `leanLibDir` of a package that does not set it.
 const LEAN_LIB_DIR: &str = "lib/lean";
+
+/// The `nativeLibDir` of a package that does not set it.
+const NATIVE_LIB_DIR: &str = "lib";
 
 /// The `irDir` of a package that does not set it.
 const IR_DIR: &str = "ir";
@@ -135,9 +138,9 @@ pub(crate) struct Targets {
     pub(crate) libs: Vec<Raw>,
     /// The same for each executable, in the order of [`Package::exes`].
     pub(crate) exes: Vec<Raw>,
-    /// What a library or an executable needs and zan does not plan. The
-    /// lines belong to the plan if a module of it is in the plan.
-    pub(crate) needs: Vec<(Name, Vec<String>)>,
+    /// What a library or an executable needs besides modules. It belongs
+    /// to the plan if a module of the library is in the plan.
+    pub(crate) needs: Vec<(Name, Rest)>,
     /// Why Lake may download a build of the package before it builds.
     pub(crate) download: Option<String>,
     /// What the plan says it does not plan when a module of the package
@@ -168,7 +171,22 @@ pub fn load<S: BuildHasher>(
         .env
         .artifact_cache
         .or_else(|| option_flag(root.package(), "enableArtifactCache"));
-    let (first, not_planned) = package(&ws.dir, &ws.config.name, root, ws_cache)?;
+    let platform_target = setup.platform.clone().or_else(|| {
+        root.json()
+            .get("probe")
+            .and_then(|p| p.get("platform"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let windows = platform_target
+        .as_ref()
+        .map_or(cfg!(windows), |t| t.contains("windows"));
+    let read = |dir: &Path, name: &Name, output: &ProbeOutput| {
+        let (mut pkg, not_planned) = package(dir, name, output, ws_cache)?;
+        natives(&mut pkg, output, windows);
+        Ok::<_, Error>((pkg, not_planned))
+    };
+    let (first, not_planned) = read(&ws.dir, &ws.config.name, root)?;
     let mut packages = vec![first];
     let mut targets = vec![Targets {
         not_planned,
@@ -187,20 +205,13 @@ pub fn load<S: BuildHasher>(
         let dir = ws.dir.join(&pkg.rel_dir);
         let built = dir.join(text(output.package(), "buildDir").unwrap_or(BUILD_DIR));
         let download = download(&setup.env, output.package(), &pkg.entry.scope, &built);
-        let (next, not_planned) = package(&dir, name, output, ws_cache)?;
+        let (next, not_planned) = read(&dir, name, output)?;
         packages.push(next);
         targets.push(Targets {
             not_planned,
             ..targets_of(output, download)
         });
     }
-    let platform_target = setup.platform.clone().or_else(|| {
-        root.json()
-            .get("probe")
-            .and_then(|p| p.get("platform"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    });
     let version_core = setup
         .tag
         .trim_start_matches('v')
@@ -235,7 +246,7 @@ fn resolve_needs(loaded: &mut Loaded) {
             // The plan has the job of `widgetJsAll`, or its own line for a
             // lakefile that zan does not know.
             if lib.known_dep.is_some() || !targets.not_planned.is_empty() {
-                found.not_planned.clear();
+                found.rest.not_planned.clear();
             }
             found
         };
@@ -261,9 +272,9 @@ fn resolve_needs(loaded: &mut Loaded) {
             .chain(pkg.exes.iter_mut().map(|e| &mut e.lib));
         for (lib, found) in every.zip(libs.into_iter().chain(exes)) {
             lib.needs = found.targets;
-            if !found.not_planned.is_empty() {
-                let line = (lib.name.clone(), found.not_planned);
-                loaded.targets[p].needs.push(line);
+            if found.rest != Rest::default() {
+                let needs = (lib.name.clone(), found.rest);
+                loaded.targets[p].needs.push(needs);
             }
         }
     }
@@ -387,6 +398,10 @@ fn package(
         text(config, "leanLibDir").unwrap_or(LEAN_LIB_DIR),
     );
     let ir_dir = join(&build_dir, text(config, "irDir").unwrap_or(IR_DIR));
+    let native_dir = join(
+        &build_dir,
+        text(config, "nativeLibDir").unwrap_or(NATIVE_LIB_DIR),
+    );
     let src_dir = join(dir, text(config, "srcDir").unwrap_or("."));
     let custom = output
         .json()
@@ -440,6 +455,7 @@ fn package(
         id,
         lib_dir,
         ir_dir,
+        native_dir,
         cache_read: cache.unwrap_or(true),
         cache_write: cache.unwrap_or(false),
         libs,
@@ -447,6 +463,83 @@ fn package(
         extern_libs,
     };
     Ok((package, not_planned))
+}
+
+/// The settings of the object files of a library before zan knows them.
+fn unknown_native(name: &Name) -> Native {
+    let why = "the probe output has no settings of the object files".to_owned();
+    Native {
+        leanc_args: Err(why.clone()),
+        objects: Err(why.clone()),
+        objects_export: Err(why.clone()),
+        other_objects: Some(why),
+        ..Native::of_name(name.to_string_unescaped())
+    }
+}
+
+/// Fill in [`Library::native`] of the libraries of a package. The probe has
+/// it in `lib_natives`, in the order of the libraries: the values that Lake
+/// computes, because `nativeFacets` is a function. An output without it,
+/// from an older zan or from `lake translate-config`, leaves the settings
+/// unknown. `lake translate-config` leaves out `nativeFacets` with no
+/// message, so zan takes no settings from a partial output.
+fn natives(pkg: &mut Package, output: &ProbeOutput, windows: bool) {
+    if output.is_partial() {
+        return;
+    }
+    let list = output.json().get("lib_natives").and_then(Value::as_array);
+    let list = list.into_iter().flatten().filter_map(Value::as_object);
+    for config in list {
+        let name = text(config, "name").map(Name::parse);
+        let lib = pkg.libs.iter_mut().find(|l| Some(&l.name) == name.as_ref());
+        if let Some(lib) = lib {
+            lib.native = native(config, lib, pkg.id.is_none(), windows);
+        }
+    }
+}
+
+/// The settings of the object files of a library, from its entry in
+/// `lib_natives`.
+fn native(config: &Map<String, Value>, lib: &Library, bootstrap: bool, windows: bool) -> Native {
+    let mut native = unknown_native(&lib.name);
+    if let Some(name) = text(config, "lib_name") {
+        name.clone_into(&mut native.lib_name);
+    }
+    if config.contains_key("leanc_args") {
+        native.leanc_args = match text(config, "backend") {
+            _ if bootstrap => Err("Lake compiles a `bootstrap` package with other files".into()),
+            Some("c" | "default") => Ok(list(config, "leanc_args")),
+            other => Err(format!("the backend {}", other.unwrap_or("is not known"))),
+        };
+    }
+    for (key, facets) in [
+        ("facets", &mut native.objects),
+        ("facets_export", &mut native.objects_export),
+    ] {
+        if config.contains_key(key) {
+            *facets = list(config, key)
+                .iter()
+                .map(|f| object_facet(f, windows))
+                .collect();
+        }
+    }
+    native.other_objects = match config.get("link_objs").and_then(Value::as_u64) {
+        Some(0) => None,
+        _ => Some("the library has `moreLinkObjs`".to_owned()),
+    };
+    native
+}
+
+/// Whether the object file of a facet of a module exports the Lean symbols.
+/// The rules are those of `Module.coFacetConfig` and the facets beside it in
+/// `src/lake/Lake/Build/Module.lean`, for the C backend.
+fn object_facet(facet: &str, windows: bool) -> Result<bool, String> {
+    match facet.strip_prefix("module.").unwrap_or(facet) {
+        "o" | "c.o" => Ok(!windows),
+        "o.export" | "c.o.export" => Ok(true),
+        "o.noexport" | "c.o.noexport" => Ok(false),
+        other => Err(format!("the facet {other} in `nativeFacets`")),
+    }
 }
 
 /// The bytes of the lakefile that the probe read, as Lake would load it
@@ -484,9 +577,17 @@ fn library(
     if partial {
         unknown.push("the targets of a partial probe output".to_owned());
     }
+    // `LeanLib.buildType` is the lower one of the two, and `debug` is the
+    // lowest. It is the only one that sets an option of Lean. The
+    // arguments of `leanc` come from the probe.
+    let mut options = LeanOptions::new();
     for config in [pkg, lib] {
-        if let Some(t) = text(config, "buildType").filter(|t| *t != "release") {
-            unknown.push(format!("buildType {t}"));
+        match text(config, "buildType") {
+            Some("debug") => {
+                options.insert(Name::parse("debugAssertions"), OptionValue::Bool(true));
+            }
+            None | Some("release" | "relWithDebInfo" | "minSizeRel") => {}
+            Some(other) => unknown.push(format!("buildType {other}")),
         }
     }
     let roots = if lib.contains_key("roots") {
@@ -499,7 +600,9 @@ fn library(
     } else {
         roots.iter().cloned().map(Glob::One).collect()
     };
-    let options = lean_options(pkg, &mut unknown).append(&lean_options(lib, &mut unknown));
+    let options = options
+        .append(&lean_options(pkg, &mut unknown))
+        .append(&lean_options(lib, &mut unknown));
     let lean_args = [pkg, lib]
         .iter()
         .flat_map(|c| list(c, "moreLeanArgs"))
@@ -547,6 +650,7 @@ fn library(
         needs: Vec::new(),
         unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
         checkout: None,
+        native: unknown_native(&name),
         name,
     })
 }
@@ -675,8 +779,9 @@ pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
         let output = ProbeOutput::parse(json.to_string().as_bytes(), 1, "0")
             .unwrap_or_else(|e| panic!("{e}"));
         let dir = Path::new("/w").join(name);
-        let (package, _) = package(&dir, &Name::from_strs([*name]), &output, None)
+        let (mut package, _) = package(&dir, &Name::from_strs([*name]), &output, None)
             .unwrap_or_else(|e| panic!("{e}"));
+        natives(&mut package, &output, false);
         all.push(package);
         targets.push(targets_of(&output, None));
     }
@@ -763,7 +868,7 @@ mod tests {
 
     #[test]
     fn what_zan_does_not_compute_is_unknown() {
-        let pkg = object(r#"{"name": "demo", "buildType": "debug", "extraDepTargets": ["t"]}"#);
+        let pkg = object(r#"{"name": "demo", "buildType": "fast", "extraDepTargets": ["t"]}"#);
         let lib = object(
             r#"{"name": "L", "needs": ["+L.X"], "plugins": ["p"], "leanOptions": {"x": 1.5}}"#,
         );
@@ -773,8 +878,33 @@ mod tests {
         assert_eq!(l.native_libs.as_deref(), Some("the dynlibs and plugins p"));
         assert_eq!(
             l.unknown.as_deref(),
-            Some("the targets of a partial probe output; buildType debug; the option x = 1.5")
+            Some("the targets of a partial probe output; buildType fast; the option x = 1.5")
         );
+    }
+
+    #[test]
+    fn only_the_debug_build_type_sets_an_option() {
+        let options = |pkg: &str, lib: &str| {
+            let pkg = object(&format!(r#"{{"name": "demo", "buildType": "{pkg}"}}"#));
+            let lib = object(&format!(r#"{{"name": "L", "buildType": "{lib}"}}"#));
+            let l = library(&pkg, &lib, Path::new("/w"), false, None);
+            let l = l.unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(l.unknown, None);
+            l.options
+        };
+        let mut debug = LeanOptions::new();
+        debug.insert(Name::parse("debugAssertions"), OptionValue::Bool(true));
+        assert_eq!(options("debug", "release"), debug);
+        assert_eq!(options("minSizeRel", "debug"), debug);
+        assert_eq!(options("relWithDebInfo", "minSizeRel"), LeanOptions::new());
+        // The option of the package and of the library come after it.
+        let pkg = object(
+            r#"{"name": "demo", "buildType": "debug", "leanOptions": {"debugAssertions": false}}"#,
+        );
+        let lib = object(r#"{"name": "L"}"#);
+        let l = library(&pkg, &lib, Path::new("/w"), false, None).unwrap_or_else(|e| panic!("{e}"));
+        debug.insert(Name::parse("debugAssertions"), OptionValue::Bool(false));
+        assert_eq!(l.options, debug);
     }
 
     #[test]
@@ -833,6 +963,67 @@ mod tests {
         assert_eq!(l.known_dep, None);
         assert!(needs_widget("t, widgetJsAll"));
         assert!(!needs_widget("widgetJsAllX"));
+    }
+
+    /// The settings of the object files of the library `L`, from an entry
+    /// of `lib_natives`.
+    fn native_of(entry: &str) -> Native {
+        let fields =
+            format!(r#""lean_libs": [{{"name": "L"}}], "lib_natives": [{{"name": "L", {entry}}}]"#);
+        let loaded = loaded(&[("app", &fields)]);
+        loaded.workspace.packages[0].libs[0].native.clone()
+    }
+
+    #[test]
+    fn the_probe_gives_the_settings_of_the_object_files() {
+        let entry = |backend: &str, facets: &str, objs: u8| {
+            format!(
+                r#""lib_name": "own", "backend": "{backend}", "link_objs": {objs},
+                    "leanc_args": ["-O3", "-DX"], "facets": {facets},
+                    "facets_export": ["module.o.export"]"#
+            )
+        };
+        let native = native_of(&entry(
+            "default",
+            r#"["module.o", "module.c.o.noexport"]"#,
+            0,
+        ));
+        let want = Native {
+            lib_name: "own".to_owned(),
+            leanc_args: Ok(vec!["-O3".to_owned(), "-DX".to_owned()]),
+            objects: Ok(vec![true, false]),
+            objects_export: Ok(vec![true]),
+            other_objects: None,
+        };
+        assert_eq!(native, want);
+        let native = native_of(&entry("llvm", r#"["module.bc.o", "module.o"]"#, 1));
+        assert_eq!(native.leanc_args, Err("the backend llvm".to_owned()));
+        let why = "the facet bc.o in `nativeFacets`".to_owned();
+        assert_eq!(native.objects, Err(why));
+        assert!(native.other_objects.is_some());
+    }
+
+    #[test]
+    fn an_older_probe_output_has_no_settings_of_the_object_files() {
+        let loaded = loaded(&[("app", r#""lean_libs": [{"name": "L"}]"#)]);
+        let native = &loaded.workspace.packages[0].libs[0].native;
+        assert!(native.leanc_args.is_err());
+        assert!(native.objects.is_err());
+        assert!(native.objects_export.is_err());
+        assert!(native.other_objects.is_some());
+    }
+
+    #[test]
+    fn a_facet_on_windows_does_not_export() {
+        for (facet, linux, windows) in [
+            ("module.o", true, false),
+            ("c.o", true, false),
+            ("module.o.export", true, true),
+            ("module.c.o.noexport", false, false),
+        ] {
+            assert_eq!(object_facet(facet, false), Ok(linux), "{facet}");
+            assert_eq!(object_facet(facet, true), Ok(windows), "{facet}");
+        }
     }
 
     #[test]

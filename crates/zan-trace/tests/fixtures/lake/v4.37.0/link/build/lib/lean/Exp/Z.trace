@@ -1,0 +1,35 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"rs": "d533d611da34a54d.ir.sig",
+  "r": "acdf656577db91d1.ir",
+  "o":
+  ["166c63116abee8ff.olean",
+   "6a8887835689bedc.olean.server",
+   "1f623dd565f0c81b.olean.private"],
+  "m": true,
+  "i": "2780cd1f85ad1ec6.ilean",
+  "c": "9e1abb3c1e58453e.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/lib/lean /home/runner/work/_temp/tf/tc/lean-4.37.0-linux/bin/lean /home/runner/work/_temp/tf/src/v4.37.0/link/Exp/Z.lean -o /home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/lib/lean/Exp/Z.olean -i /home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/lib/lean/Exp/Z.ilean -c /home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/ir/Exp/Z.c --setup /home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/ir/Exp/Z.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["link/Exp:extraDep", "3bbcb9642bf89ff6"],
+    ["imports", "00000000000006bb"]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.37.0, commit 8ace68f13a4e75a6379035dc8cb6366221ca8c1d",
+   "a46cd4c8c0283f67"],
+  ["/home/runner/work/_temp/tf/src/v4.37.0/link/Exp/Z.lean",
+   "167ebd8cd6f3257a"],
+  ["options", "00000000000006bb"],
+  ["isModule: true", "760fcc16989f4b9b"],
+  ["Module.name: Exp.Z", "ac4c9aa5ba2127b3"],
+  ["Package.id?: (some link)", "e3b64bd84faffaf7"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "78e5c5a829804780"}

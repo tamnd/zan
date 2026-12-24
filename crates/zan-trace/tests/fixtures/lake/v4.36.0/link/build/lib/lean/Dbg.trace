@@ -1,0 +1,29 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["74d5a60543b2148b.olean"],
+  "m": false,
+  "i": "2b3ea6ac2016ba69.ilean",
+  "c": "e0ece907a439b302.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/lib/lean /home/runner/work/_temp/tf/tc/lean-4.36.0-linux/bin/lean /home/runner/work/_temp/tf/src/v4.36.0/link/Dbg.lean -o /home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/lib/lean/Dbg.olean -i /home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/lib/lean/Dbg.ilean -c /home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/ir/Dbg.c --setup /home/runner/work/_temp/tf/src/v4.36.0/link/.lake/build/ir/Dbg.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["link/Dbg:extraDep", [["@link:extraDep", "00000000000006bb"]]],
+    ["imports", "00000000000006bb"]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.36.0, commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+   "bd5dd4b1191d6a49"],
+  ["/home/runner/work/_temp/tf/src/v4.36.0/link/Dbg.lean", "f0951b06661bafe3"],
+  ["options", [["-DdebugAssertions=true", "a560d30e4175b0bd"]]],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: Dbg", "2f6c368199e61d6b"],
+  ["Package.id?: (some link)", "e3b64bd84faffaf7"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "820d52631da31f52"}

@@ -169,6 +169,9 @@ mod tests {
             let line = format!("def epoch : Nat := {}", epoch.number);
             assert!(epoch.source.contains(&line), "epoch {}", epoch.number);
             assert!(epoch.source.starts_with("/-\nCopyright"));
+            // A change of the shared part gives each epoch a new hash.
+            let shared = include_str!("../probe/Probe.lean");
+            assert!(epoch.source.ends_with(shared), "epoch {}", epoch.number);
             assert!(
                 epoch
                     .source

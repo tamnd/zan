@@ -1,20 +1,20 @@
 //! The plan: the targets that `lake build` gets, and what Lake does with
 //! each module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use zan_imports::Name;
 use zan_trace::{
-    Action, Epoch, IndexConfig, IndexStats, Library, Report, Restore, Target, Unknown,
-    trace_workspace, trace_workspace_with,
+    Action, Epoch, IndexConfig, IndexStats, Library, Make, Report, Restore, StaticLib, Target,
+    Unknown, trace_native, trace_workspace, trace_workspace_with,
 };
 
 use crate::Error;
 use crate::config::{Loaded, spec_name};
-use crate::needs::{default_links, default_target};
+use crate::needs::{Rest, default_links, default_statics, default_target, static_lib};
 
 /// The number of modules of a list that the text shows.
 const TEXT_LIMIT: usize = 50;
@@ -34,6 +34,20 @@ pub struct Entry {
     /// (`Replayed`, `Reused` or `Unpacked`), from the rules of
     /// [`zan_trace::Shown`].
     pub job: Option<&'static str>,
+}
+
+/// A file that Lake makes from the `.c` files of modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct File {
+    /// The module or the library with the facet, such as `A.B:c.o.export`
+    /// or `A:static`.
+    pub target: String,
+    /// The package.
+    pub package: Name,
+    /// The path.
+    pub file: PathBuf,
+    /// What Lake does with it.
+    pub make: Make,
 }
 
 /// What `lake build` does with the modules of its targets and of their
@@ -60,6 +74,10 @@ pub struct Plan {
     pub unknown: Vec<Entry>,
     /// These modules are up to date.
     pub up_to_date: Vec<Name>,
+    /// The object files that the static libraries of the targets need.
+    pub objects: Vec<File>,
+    /// The static libraries of the targets.
+    pub links: Vec<File>,
     /// The parts of the targets that zan does not plan, such as the link
     /// of an executable.
     pub not_planned: Vec<String>,
@@ -72,11 +90,19 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Whether the plan says what Lake does with each module of the
-    /// targets: no module has a mismatch or is unknown, and zan plans
-    /// each target.
+    /// Whether the plan says what Lake does with each module and each
+    /// object file of the targets: no module has a mismatch, no module and
+    /// no object file is unknown, and zan plans each target.
     pub fn is_exact(&self) -> bool {
-        self.mismatch.is_empty() && self.unknown.is_empty() && self.not_planned.is_empty()
+        self.mismatch.is_empty()
+            && self.unknown.is_empty()
+            && self.not_planned.is_empty()
+            && self.unknown_objects() == 0
+    }
+
+    fn unknown_objects(&self) -> usize {
+        let unknown = |o: &&File| matches!(o.make, Make::Unknown(_));
+        self.objects.iter().filter(unknown).count()
     }
 
     /// The number of modules in the plan.
@@ -114,6 +140,10 @@ impl Plan {
                 kinds.join(", ")
             ));
         }
+        let objects = self.unknown_objects();
+        if objects > 0 {
+            why.push(format!("{objects} object files are unknown"));
+        }
         if !self.not_planned.is_empty() {
             why.push(format!(
                 "zan does not plan {} parts of the targets",
@@ -143,6 +173,11 @@ impl Plan {
         ] {
             let _ = writeln!(s, "{n:>8}  {what}");
         }
+        for (what, files) in [("objects", &self.objects), ("links", &self.links)] {
+            if !files.is_empty() {
+                let _ = writeln!(s, "{what}: {} ({})", files.len(), counts(what, files));
+            }
+        }
         match self.why_not_exact() {
             None => s.push_str("The plan is exact.\n"),
             Some(why) => {
@@ -170,6 +205,15 @@ impl Plan {
                     list.len() - TEXT_LIMIT
                 );
             }
+        }
+        for f in &self.links {
+            let _ = match &f.make {
+                // The link of an unknown library is in the last list.
+                Make::UpToDate | Make::Unknown(_) => Ok(()),
+                Make::Restores => writeln!(s, "restore: {}: from its artifact cache", f.target),
+                Make::Makes(why) => writeln!(s, "link: {}: {why}", f.target),
+                Make::MayMake(why) => writeln!(s, "may link: {}: {why}", f.target),
+            };
         }
         for what in &self.not_planned {
             let _ = writeln!(s, "not planned: {what}");
@@ -199,6 +243,7 @@ impl Plan {
                 })
                 .collect()
         };
+        let files = |l: &[File]| l.iter().map(File::to_json).collect::<Vec<_>>();
         json!({
             "tag": self.tag,
             "githash": self.githash,
@@ -211,6 +256,8 @@ impl Plan {
                 "mismatch": self.mismatch.len(),
                 "unknown": self.unknown.len(),
                 "up_to_date": self.up_to_date.len(),
+                "objects": self.objects.len(),
+                "links": self.links.len(),
             },
             "builds": list(&self.builds),
             "restores": list(&self.restores),
@@ -218,9 +265,51 @@ impl Plan {
             "mismatch": list(&self.mismatch),
             "unknown": list(&self.unknown),
             "up_to_date": self.up_to_date.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "objects": files(&self.objects),
+            "links": files(&self.links),
             "not_planned": self.not_planned,
         })
     }
+}
+
+impl File {
+    fn to_json(&self) -> Value {
+        let (action, reason) = match &self.make {
+            Make::UpToDate => ("up_to_date", None),
+            Make::Restores => ("restores", None),
+            Make::Makes(why) => ("builds", Some(why)),
+            Make::MayMake(why) => ("may_build", Some(why)),
+            Make::Unknown(why) => ("unknown", Some(why)),
+        };
+        json!({
+            "target": self.target,
+            "package": self.package.to_string(),
+            "file": self.file.display().to_string(),
+            "action": action,
+            "reason": reason,
+        })
+    }
+}
+
+/// How many files Lake makes, may make and so on, as text. `what` is
+/// `objects` or `links`.
+fn counts(what: &str, files: &[File]) -> String {
+    let (make, may) = if what == "objects" {
+        ("compile", "may compile")
+    } else {
+        ("link", "may link")
+    };
+    let count = |is: fn(&Make) -> bool| files.iter().filter(|f| is(&f.make)).count();
+    let kinds = [
+        (make, count(|m| matches!(m, Make::Makes(_)))),
+        ("restore", count(|m| matches!(m, Make::Restores))),
+        (may, count(|m| matches!(m, Make::MayMake(_)))),
+        ("unknown", count(|m| matches!(m, Make::Unknown(_)))),
+        ("up to date", count(|m| matches!(m, Make::UpToDate))),
+    ];
+    let kinds = kinds.iter().filter(|(_, n)| *n > 0);
+    let kinds: Vec<String> = kinds.map(|(kind, n)| format!("{n} {kind}")).collect();
+    kinds.join(", ")
 }
 
 /// The plan of `lake build SPECS` in the loaded workspace. With no specs,
@@ -274,27 +363,104 @@ fn plan_by(
     specs: &[String],
     trace: impl FnOnce(&zan_trace::Workspace) -> Vec<Report>,
 ) -> Result<(Plan, Vec<Report>), Error> {
-    let mut not_planned = Vec::new();
-    let targets = select(loaded, specs, &mut not_planned)?;
+    let mut rest = Rest::default();
+    let targets = select(loaded, specs, &mut rest)?;
     loaded.workspace.targets = Some(targets);
     let reports = trace(&loaded.workspace);
     let mut plan = sort(loaded, &reports);
-    let (lines, half_planned) = package_lines(loaded, &reports);
-    not_planned.extend(lines);
-    plan.not_planned = not_planned;
-    plan.half_planned = half_planned;
+    let needed = package_rest(loaded, &reports);
+    rest.add(&needed.rest);
+    let unknown = link(loaded, &reports, &mut rest, &mut plan);
+    plan.half_planned = needed.half_planned(&unknown);
+    plan.not_planned = rest.not_planned;
     Ok((plan, reports))
 }
 
-/// The lines that the packages of the reports add to `not_planned`: a
-/// ProofWidgets lakefile that zan does not know, what a library needs and
-/// zan does not plan, and a known custom target whose job Lake runs (npm).
-/// Also the packages of the modules that need such a target or job.
-fn package_lines(loaded: &Loaded, reports: &[Report]) -> (Vec<String>, Vec<Name>) {
+/// Plan the static libraries of `rest` and their object files. A library
+/// that is unknown also gets a line in `not_planned`. Gives the unknown
+/// libraries.
+fn link(loaded: &Loaded, reports: &[Report], rest: &mut Rest, plan: &mut Plan) -> Vec<StaticLib> {
+    let mut unknown = Vec::new();
+    let ws = &loaded.workspace;
+    let native = trace_native(ws, reports, &rest.links);
+    // Lake may download a build of the package first, with its files.
+    let make = |p: usize, make: Make| match &loaded.targets[p].download {
+        Some(why) if make != Make::UpToDate => Make::Unknown(why.clone()),
+        _ => make,
+    };
+    for o in native.objects {
+        let facet = if o.export {
+            "c.o.export"
+        } else {
+            "c.o.noexport"
+        };
+        plan.objects.push(File {
+            target: format!("{}:{facet}", o.module),
+            package: ws.packages[o.package].name.clone(),
+            file: o.file,
+            make: make(o.package, o.make),
+        });
+    }
+    for l in native.libs {
+        let StaticLib {
+            package,
+            library,
+            export,
+        } = l.wanted;
+        let pkg = &ws.packages[package];
+        let facet = if export { "static.export" } else { "static" };
+        let target = format!("{}:{facet}", pkg.libs[library].name);
+        let make = make(package, l.make);
+        if let Make::Unknown(why) = &make {
+            unknown.push(l.wanted);
+            rest.line(format!(
+                "the static library {target} of {}: {why}",
+                pkg.name
+            ));
+        }
+        plan.links.push(File {
+            target,
+            package: pkg.name.clone(),
+            file: l.file,
+            make,
+        });
+    }
+    unknown
+}
+
+/// What the packages of the reports add to the plan.
+#[derive(Debug, Default)]
+struct Needed {
+    /// What Lake builds besides the modules.
+    rest: Rest,
+    /// The packages with a library that needs a target or a job that zan
+    /// does not plan.
+    half: Vec<Name>,
+    /// The static libraries that a library of a package needs.
+    links: Vec<(Name, StaticLib)>,
+}
+
+impl Needed {
+    /// The packages that zan plans only in part, when the static libraries
+    /// `unknown` have no answer.
+    fn half_planned(self, unknown: &[StaticLib]) -> Vec<Name> {
+        let links = self.links.into_iter();
+        let links = links.filter(|(_, link)| unknown.contains(link));
+        let mut half = self.half;
+        half.extend(links.map(|(package, _)| package));
+        let mut seen = HashSet::new();
+        half.retain(|package| seen.insert(package.clone()));
+        half
+    }
+}
+
+/// What the packages of the reports add to the targets: a ProofWidgets
+/// lakefile that zan does not know, what a library needs besides modules,
+/// and a known custom target whose job Lake runs (npm).
+fn package_rest(loaded: &Loaded, reports: &[Report]) -> Needed {
     let ws = &loaded.workspace;
     let epoch = Epoch::for_tag(&ws.tag);
-    let mut lines = Vec::new();
-    let mut half = Vec::new();
+    let mut out = Needed::default();
     for (p, pkg) in ws.packages.iter().enumerate() {
         let mine: Vec<&Report> = reports
             .iter()
@@ -303,12 +469,16 @@ fn package_lines(loaded: &Loaded, reports: &[Report]) -> (Vec<String>, Vec<Name>
         if mine.is_empty() {
             continue;
         }
-        lines.extend(loaded.targets[p].not_planned.iter().cloned());
+        for line in &loaded.targets[p].not_planned {
+            out.rest.line(line.clone());
+        }
         for (name, needs) in &loaded.targets[p].needs {
-            if !needs.is_empty() && mine.iter().any(|r| r.library.as_ref() == Some(name)) {
-                lines.extend(needs.iter().cloned());
-                if !half.contains(&pkg.name) {
-                    half.push(pkg.name.clone());
+            if mine.iter().any(|r| r.library.as_ref() == Some(name)) {
+                out.rest.add(needs);
+                let links = needs.links.iter();
+                out.links.extend(links.map(|l| (pkg.name.clone(), *l)));
+                if !needs.not_planned.is_empty() {
+                    out.half.push(pkg.name.clone());
                 }
             }
         }
@@ -326,14 +496,12 @@ fn package_lines(loaded: &Loaded, reports: &[Report]) -> (Vec<String>, Vec<Name>
                 .job(epoch, pkg.cache_write)
                 .is_ok_and(|job| !job.up_to_date)
             {
-                lines.push(dep.not_planned());
-                if !half.contains(&pkg.name) {
-                    half.push(pkg.name.clone());
-                }
+                out.rest.line(dep.not_planned());
+                out.half.push(pkg.name.clone());
             }
         }
     }
-    (lines, half)
+    out
 }
 
 /// Put each module in its list.
@@ -400,11 +568,7 @@ fn sort(loaded: &Loaded, reports: &[Report]) -> Plan {
 
 /// The targets of `lake build SPECS`, as `parseTargetSpecs` in
 /// `src/lake/Lake/CLI/Build.lean` resolves them.
-fn select(
-    loaded: &Loaded,
-    specs: &[String],
-    not_planned: &mut Vec<String>,
-) -> Result<Vec<Target>, Error> {
+fn select(loaded: &Loaded, specs: &[String], rest: &mut Rest) -> Result<Vec<Target>, Error> {
     let mut targets = Vec::new();
     let mut add = |found: Vec<Target>| {
         for t in found {
@@ -414,21 +578,17 @@ fn select(
         }
     };
     for spec in specs {
-        add(resolve(loaded, spec, not_planned)?);
+        add(resolve(loaded, spec, rest)?);
     }
     if specs.is_empty() {
-        add(package_defaults(loaded, 0, not_planned)?);
+        add(package_defaults(loaded, 0, rest)?);
     }
     Ok(targets)
 }
 
 /// One spec: `[@]TARGET[:FACET]`, `[@]PKG/TARGET`, `+MODULE` or
 /// `PKG/+MODULE`.
-fn resolve(
-    loaded: &Loaded,
-    spec: &str,
-    not_planned: &mut Vec<String>,
-) -> Result<Vec<Target>, Error> {
+fn resolve(loaded: &Loaded, spec: &str, rest: &mut Rest) -> Result<Vec<Target>, Error> {
     let (base, facet) = match spec.split(':').collect::<Vec<_>>().as_slice() {
         [base] => (*base, None),
         [base, facet] => (*base, Some(*facet)),
@@ -439,11 +599,17 @@ fn resolve(
         }
     };
     if let Some(facet) = facet.filter(|f| !f.is_empty()) {
-        not_planned.push(format!("the facet `{facet}` of `{spec}`"));
+        if let Some(at) = library_of(loaded, base)
+            && let Some(link) = static_lib(facet, at)
+        {
+            rest.link(link);
+            return Ok(vec![Target::Library(at.0, at.1)]);
+        }
+        rest.line(format!("the facet `{facet}` of `{spec}`"));
         return Ok(Vec::new());
     }
     if Path::new(base).extension().is_some_and(|ext| ext == "lean") {
-        not_planned.push(format!("the file target `{spec}`"));
+        rest.line(format!("the file target `{spec}`"));
         return Ok(Vec::new());
     }
     let (explicit, base) = match base.strip_prefix('@') {
@@ -454,21 +620,45 @@ fn resolve(
         return module_target(loaded, None, module);
     }
     match base.split('/').collect::<Vec<_>>().as_slice() {
-        [""] => package_defaults(loaded, 0, not_planned),
-        [one] if explicit => package_defaults(loaded, package(loaded, one)?, not_planned),
-        [one] => in_workspace(loaded, &spec_name(one), not_planned),
-        [pkg, ""] => package_defaults(loaded, package(loaded, pkg)?, not_planned),
+        [""] => package_defaults(loaded, 0, rest),
+        [one] if explicit => package_defaults(loaded, package(loaded, one)?, rest),
+        [one] => in_workspace(loaded, &spec_name(one), rest),
+        [pkg, ""] => package_defaults(loaded, package(loaded, pkg)?, rest),
         [pkg, target] => {
             let p = package(loaded, pkg)?;
             match target.strip_prefix('+') {
                 Some(module) => module_target(loaded, Some(p), module),
-                None => in_package(loaded, p, &spec_name(target), not_planned),
+                None => in_package(loaded, p, &spec_name(target), rest),
             }
         }
         _ => Err(Error::new(format!(
             "the target `{spec}` has more than one `/`"
         ))),
     }
+}
+
+/// The library that `LIB` or `[@]PKG/LIB` names, if it names one.
+fn library_of(loaded: &Loaded, base: &str) -> Option<(usize, usize)> {
+    let packages = &loaded.workspace.packages;
+    let (packages, name) = match base.split_once('/') {
+        Some((pkg, target)) => {
+            let p = package(loaded, pkg.strip_prefix('@').unwrap_or(pkg)).ok()?;
+            (p..p + 1, spec_name(target))
+        }
+        None => (0..packages.len(), spec_name(base)),
+    };
+    // The first package with a target of the name has it.
+    let p = { packages }.find(|&p| has_target(loaded, p, &name))?;
+    let mut libs = loaded.workspace.packages[p].libs.iter();
+    Some((p, libs.position(|l| l.name == name)?))
+}
+
+fn has_target(loaded: &Loaded, p: usize, name: &Name) -> bool {
+    let pkg = &loaded.workspace.packages[p];
+    let mut others = loaded.targets[p].others.iter();
+    pkg.libs.iter().any(|l| &l.name == name)
+        || pkg.exes.iter().any(|e| &e.lib.name == name)
+        || others.any(|(other, _)| other == name)
 }
 
 /// The package named `text`; empty is the root.
@@ -506,14 +696,10 @@ pub(crate) fn has_module(loaded: &Loaded, pkg: Option<usize>, name: &Name) -> bo
 }
 
 /// `resolveDefaultPackageTarget`.
-fn package_defaults(
-    loaded: &Loaded,
-    p: usize,
-    not_planned: &mut Vec<String>,
-) -> Result<Vec<Target>, Error> {
+fn package_defaults(loaded: &Loaded, p: usize, rest: &mut Rest) -> Result<Vec<Target>, Error> {
     let mut out = Vec::new();
     for name in &loaded.targets[p].defaults {
-        out.extend(in_package(loaded, p, name, not_planned)?);
+        out.extend(in_package(loaded, p, name, rest)?);
     }
     Ok(out)
 }
@@ -523,9 +709,9 @@ fn in_package(
     loaded: &Loaded,
     p: usize,
     name: &Name,
-    not_planned: &mut Vec<String>,
+    rest: &mut Rest,
 ) -> Result<Vec<Target>, Error> {
-    if let Some(found) = decl(loaded, p, name, not_planned) {
+    if let Some(found) = decl(loaded, p, name, rest) {
         return Ok(found);
     }
     if has_module(loaded, Some(p), name) {
@@ -539,13 +725,9 @@ fn in_package(
 
 /// `resolveTargetInWorkspace`: a target of a package, else a package,
 /// else a module.
-fn in_workspace(
-    loaded: &Loaded,
-    name: &Name,
-    not_planned: &mut Vec<String>,
-) -> Result<Vec<Target>, Error> {
+fn in_workspace(loaded: &Loaded, name: &Name, rest: &mut Rest) -> Result<Vec<Target>, Error> {
     for p in 0..loaded.workspace.packages.len() {
-        if let Some(found) = decl(loaded, p, name, not_planned) {
+        if let Some(found) = decl(loaded, p, name, rest) {
             return Ok(found);
         }
     }
@@ -555,7 +737,7 @@ fn in_workspace(
         .iter()
         .position(|p| &p.name == name)
     {
-        return package_defaults(loaded, p, not_planned);
+        return package_defaults(loaded, p, rest);
     }
     if has_module(loaded, None, name) {
         return Ok(vec![Target::Module(name.clone())]);
@@ -569,12 +751,7 @@ fn in_workspace(
 /// has it too, an import finds that library, and Lake builds the module
 /// once: zan plans it only if the library is in the same package and
 /// builds it the same.
-pub(crate) fn exe_root(
-    loaded: &Loaded,
-    p: usize,
-    e: usize,
-    not_planned: &mut Vec<String>,
-) -> Vec<Target> {
+pub(crate) fn exe_root(loaded: &Loaded, p: usize, e: usize, rest: &mut Rest) -> Vec<Target> {
     let packages = &loaded.workspace.packages;
     let exe = &packages[p].exes[e];
     let owners: Vec<(usize, &Library)> = packages
@@ -591,7 +768,7 @@ pub(crate) fn exe_root(
             vec![Target::Module(exe.root.clone())]
         }
         [(q, lib), ..] => {
-            not_planned.push(format!(
+            rest.line(format!(
                 "the root module {} of the executable {}: the library {} of {} has it too, \
                  with other settings or in another package",
                 exe.root, exe.lib.name, lib.name, packages[*q].name
@@ -602,31 +779,29 @@ pub(crate) fn exe_root(
 }
 
 /// The target declaration `name` of the package `p`, if there is one.
-fn decl(
-    loaded: &Loaded,
-    p: usize,
-    name: &Name,
-    not_planned: &mut Vec<String>,
-) -> Option<Vec<Target>> {
+fn decl(loaded: &Loaded, p: usize, name: &Name, rest: &mut Rest) -> Option<Vec<Target>> {
     let pkg = &loaded.workspace.packages[p];
     if let Some(l) = pkg.libs.iter().position(|l| &l.name == name) {
         let raw = &loaded.targets[p].libs[l];
+        for link in default_statics(raw, (p, l)) {
+            rest.link(link);
+        }
         if let Some(facets) = default_links(raw) {
-            not_planned.push(format!(
+            rest.line(format!(
                 "the default facet {facets} of the library {name}; zan plans only the modules"
             ));
         }
         return Some(vec![default_target(raw, (p, l))]);
     }
     if let Some(e) = pkg.exes.iter().position(|exe| &exe.lib.name == name) {
-        not_planned.push(format!(
+        rest.line(format!(
             "the link of the executable {name}; zan plans only its modules"
         ));
-        return Some(exe_root(loaded, p, e, not_planned));
+        return Some(exe_root(loaded, p, e, rest));
     }
     let targets = &loaded.targets[p];
     let (_, kind) = targets.others.iter().find(|(other, _)| other == name)?;
-    not_planned.push(format!("the {kind} target {name} of {}", pkg.name));
+    rest.line(format!("the {kind} target {name} of {}", pkg.name));
     Some(Vec::new())
 }
 
@@ -663,16 +838,112 @@ mod tests {
         ]);
         let mut reports = vec![builds("W.Basic", "widgets", "W")];
         reports.extend((0..500).map(|i| builds(&format!("Mathlib.M{i}"), "mathlib", "Mathlib")));
-        let (lines, half) = package_lines(&loaded, &reports);
+        let needed = package_rest(&loaded, &reports);
         assert_eq!(
-            lines,
+            needed.rest.not_planned,
             ["the target gen that W of widgets needs: a target of the kind custom"]
         );
-        assert_eq!(half, [Name::parse("widgets")]);
+        assert_eq!(needed.half_planned(&[]), [Name::parse("widgets")]);
         // With no module of the library in the plan, the need is not part
         // of it.
-        let (lines, half) = package_lines(&loaded, &reports[1..]);
-        assert_eq!(lines, Vec::<String>::new());
-        assert_eq!(half, Vec::<Name>::new());
+        let needed = package_rest(&loaded, &reports[1..]);
+        assert_eq!(needed.rest, Rest::default());
+        assert_eq!(needed.half_planned(&[]), Vec::<Name>::new());
+    }
+
+    /// The plan of the library `A`, which needs the static library of `B`,
+    /// a library with `objs` entries in `moreLinkObjs`.
+    fn static_need(objs: u8) -> Plan {
+        let app = format!(
+            r#""lean_libs": [{{"name": "A", "needs": ["B:static"]}}, {{"name": "B"}}],
+            "lib_natives": [{{
+                "name": "B", "lib_name": "B", "backend": "default", "leanc_args": [],
+                "facets": ["module.o"], "facets_export": ["module.o"], "link_objs": {objs}
+            }}]"#
+        );
+        let mut loaded = crate::config::loaded(&[("app", &app)]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("B.lean"), "").unwrap();
+        let ws = &mut loaded.workspace;
+        ws.platform_target = Some("x86_64-unknown-linux-gnu".to_owned());
+        ws.packages[0].libs[1].src_dir = dir.path().to_owned();
+        let reports = vec![builds("A", "app", "A"), builds("B", "app", "B")];
+        let trace = |_: &zan_trace::Workspace| reports;
+        plan_by(&mut loaded, &["A".to_owned()], trace).unwrap().0
+    }
+
+    #[test]
+    fn a_static_library_that_zan_plans_does_not_make_its_package_half_planned() {
+        let plan = static_need(0);
+        assert!(
+            matches!(plan.links[0].make, Make::Makes(_)),
+            "{:?}",
+            plan.links
+        );
+        assert_eq!(plan.not_planned, Vec::<String>::new());
+        assert_eq!(plan.half_planned, Vec::<Name>::new());
+    }
+
+    #[test]
+    fn a_static_library_with_no_answer_makes_its_package_half_planned() {
+        let plan = static_need(1);
+        assert!(
+            matches!(plan.links[0].make, Make::Unknown(_)),
+            "{:?}",
+            plan.links
+        );
+        assert_eq!(plan.not_planned.len(), 1, "{:?}", plan.not_planned);
+        assert_eq!(plan.half_planned, [Name::parse("app")]);
+    }
+
+    /// Lake's `translate-config` leaves out `nativeFacets` with no message.
+    /// So zan has no answer for a file that a partial package makes from C
+    /// code, also if the output has `lib_natives`. The library `C` has no
+    /// modules, so no object file makes it unknown.
+    #[test]
+    fn a_partial_output_has_no_answer_for_native_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("B.lean"), "").unwrap();
+        let plan = |partial: bool| {
+            let native = |name: &str| {
+                format!(
+                    r#"{{"name": "{name}", "lib_name": "{name}", "backend": "default",
+                    "leanc_args": [], "facets": ["module.o"], "facets_export": ["module.o"],
+                    "link_objs": 0}}"#
+                )
+            };
+            let app = format!(
+                r#""partial": {partial},
+                "lean_libs": [{{"name": "B"}}, {{"name": "C", "roots": []}}],
+                "lean_exes": [{{"name": "tool", "root": "Tool"}}],
+                "lib_natives": [{}, {}]"#,
+                native("B"),
+                native("C")
+            );
+            let mut loaded = crate::config::loaded(&[("app", &app)]);
+            let ws = &mut loaded.workspace;
+            ws.platform_target = Some("x86_64-unknown-linux-gnu".to_owned());
+            for lib in &mut ws.packages[0].libs {
+                lib.src_dir = dir.path().to_owned();
+            }
+            let specs = ["B:static", "B:static.export", "C:static", "C:static.export"];
+            let specs = specs.into_iter().chain(["B:shared", "tool", "+B:c.o"]);
+            let specs: Vec<String> = specs.map(str::to_owned).collect();
+            let trace = |_: &zan_trace::Workspace| vec![builds("B", "app", "B")];
+            plan_by(&mut loaded, &specs, trace).unwrap().0
+        };
+        // The shared library, the executable and the facet of the module.
+        let full = plan(false);
+        assert_eq!(full.links.len(), 4);
+        assert!(full.links.iter().all(|l| matches!(l.make, Make::Makes(_))));
+        assert_eq!(full.not_planned.len(), 3, "{:?}", full.not_planned);
+
+        let partial = plan(true);
+        assert_eq!(partial.links.len(), 4);
+        for file in partial.links.iter().chain(&partial.objects) {
+            assert!(matches!(file.make, Make::Unknown(_)), "{file:?}");
+        }
+        assert_eq!(partial.not_planned.len(), 7, "{:?}", partial.not_planned);
+        assert!(!partial.is_exact());
     }
 }

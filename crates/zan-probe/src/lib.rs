@@ -675,6 +675,23 @@ pub(crate) fn lean_path(dirs: &[PathBuf]) -> Result<OsString, Error> {
 mod tests {
     use super::*;
 
+    /// A new zan with a new probe source does not use the output that an
+    /// older zan saved: the key of the output is another one.
+    #[test]
+    fn a_new_probe_source_has_its_own_key() {
+        let toolchain = Toolchain::with_githash("/toolchain", "0");
+        let req = Request::new("/ws", "lakefile.lean");
+        let key = |epoch: &Epoch| key_of(epoch, &toolchain, &req, b"import Lake", &[]);
+        for epoch in EPOCHS {
+            let older = Epoch {
+                source: &epoch.source[..epoch.source.len() - 1],
+                ..*epoch
+            };
+            assert_eq!(key(epoch), key(epoch));
+            assert_ne!(key(epoch), key(&older), "epoch {}", epoch.number);
+        }
+    }
+
     #[test]
     fn each_part_of_an_import_is_in_the_key() {
         let dir = tempfile::tempdir().unwrap();

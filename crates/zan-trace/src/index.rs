@@ -151,12 +151,15 @@ pub(crate) fn key(ws: &Workspace, salt: &str) -> [u8; 32] {
     k.0.finalize().into()
 }
 
+/// `native_dir` and [`Library::native`] do not enter: the index has only
+/// modules, and no object files or static libraries.
 fn package_key(k: &mut Key, pkg: &Package) {
     let Package {
         name,
         id,
         lib_dir,
         ir_dir,
+        native_dir: _,
         cache_read,
         cache_write,
         libs,
@@ -198,6 +201,7 @@ fn library_key(k: &mut Key, lib: &Library) {
         needs,
         unknown,
         checkout,
+        native: _,
     } = lib;
     k.put("library", name);
     k.put("src_dir", src_dir);
@@ -720,12 +724,14 @@ mod tests {
             needs: Vec::new(),
             unknown: None,
             checkout: None,
+            native: crate::Native::of_name("L"),
         };
         let pkg = Package {
             name: zan_imports::Name::parse("p"),
             id: None,
             lib_dir: PathBuf::from("/p/lib"),
             ir_dir: PathBuf::from("/p/ir"),
+            native_dir: PathBuf::from("/p/native"),
             cache_read: false,
             cache_write: false,
             libs: vec![lib.clone()],
@@ -836,6 +842,11 @@ mod tests {
         let mut ws = sample();
         ws.packages[0].libs[0].lean_args.push("-y".to_owned());
         assert_ne!(key(&ws, "salt"), base);
+        // The settings of the object files do not enter a module.
+        ws = sample();
+        ws.packages[0].native_dir.push("x");
+        ws.packages[0].libs[0].native.lib_name.push('x');
+        assert_eq!(key(&ws, "salt"), base);
         // The targets choose the modules, not their results.
         ws = sample();
         ws.targets = Some(vec![Target::Library(0, 0)]);

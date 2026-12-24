@@ -199,6 +199,75 @@ package hello
     assert_eq!(names.len(), 0);
 }
 
+/// The settings of the object files of each library, as Lake computes them.
+#[test]
+#[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
+fn the_settings_of_the_object_files_are_in_the_output() {
+    let Some(tc) = toolchain_dir() else { return };
+    let toolchain = Toolchain::open(&tc).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = workspace(
+        tmp.path(),
+        r#"import Lake
+open Lake DSL
+
+package hello where
+  moreLeancArgs := #["-DPKG"]
+
+target extra pkg : System.FilePath := inputBinFile (pkg.dir / "extra.o")
+
+lean_lib Plain
+
+lean_lib Other where
+  libName := "own_name"
+  buildType := .debug
+  backend := .c
+  moreLeancArgs := #["-DLIB"]
+  moreLinkObjs := #[extra]
+  nativeFacets := fun shouldExport =>
+    if shouldExport then #[Module.oExportFacet, Module.coExportFacet]
+    else #[Module.oNoExportFacet, Module.coNoExportFacet]
+
+lean_lib Short where
+  nativeFacets := fun _ => #[Module.oFacet, Module.coFacet]
+"#,
+    );
+    let probe = Probe::new(tmp.path().join("tools"), tmp.path().join("cache"));
+    let loaded = probe
+        .load(&toolchain, &Request::new(&ws, "lakefile.lean"))
+        .unwrap();
+    let expected = serde_json::json!([
+        {
+            "name": "Plain",
+            "lib_name": "hello_Plain",
+            "backend": "default",
+            "leanc_args": ["-O3", "-DNDEBUG", "-DPKG"],
+            "link_objs": 0,
+            "facets": ["module.o"],
+            "facets_export": ["module.o.export"],
+        },
+        {
+            "name": "Other",
+            "lib_name": "own_name",
+            "backend": "c",
+            "leanc_args": ["-O0", "-g", "-DPKG", "-DLIB"],
+            "link_objs": 1,
+            "facets": ["module.o.noexport", "module.c.o.noexport"],
+            "facets_export": ["module.o.export", "module.c.o.export"],
+        },
+        {
+            "name": "Short",
+            "lib_name": "hello_Short",
+            "backend": "default",
+            "leanc_args": ["-O3", "-DNDEBUG", "-DPKG"],
+            "link_objs": 0,
+            "facets": ["module.o", "module.c.o"],
+            "facets_export": ["module.o", "module.c.o"],
+        },
+    ]);
+    assert_eq!(loaded.output.json()["lib_natives"], expected);
+}
+
 #[test]
 #[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
 fn names_keep_their_escapes() {

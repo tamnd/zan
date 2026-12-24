@@ -139,6 +139,16 @@ impl Ws {
 
     /// The same for the outputs of `n` packages.
     fn complete_outputs(&self, n: usize) {
+        self.edit_outputs(n, |map| {
+            map.remove("partial");
+            for field in ["custom_targets", "facets", "scripts", "post_update_hooks"] {
+                map.insert(field.to_owned(), Value::Array(Vec::new()));
+            }
+        });
+    }
+
+    /// Change each of the `n` outputs in the cache of the probe.
+    fn edit_outputs(&self, n: usize, edit: impl Fn(&mut serde_json::Map<String, Value>)) {
         let dir = self.project().join(".lake/zan/probe");
         let mut changed = 0;
         for entry in fs::read_dir(&dir).unwrap() {
@@ -147,11 +157,7 @@ impl Ws {
                 continue;
             }
             let mut output: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            let map = output.as_object_mut().unwrap();
-            map.remove("partial");
-            for field in ["custom_targets", "facets", "scripts", "post_update_hooks"] {
-                map.insert(field.to_owned(), Value::Array(Vec::new()));
-            }
+            edit(output.as_object_mut().unwrap());
             fs::write(&path, serde_json::to_vec(&output).unwrap()).unwrap();
             changed += 1;
         }
@@ -218,6 +224,71 @@ fn a_plan_is_exact_only_with_a_complete_probe_output() {
     assert_eq!(data["why_not_exact"], Value::Null, "{stdout}");
     assert_eq!(modules(data, "builds"), ["Demo"], "{stdout}");
     assert_eq!(data["counts"]["builds"], 1, "{stdout}");
+    same_build_dir(&ws);
+}
+
+/// A static library, its object file, and what the text says of them.
+#[test]
+fn the_plan_of_a_static_library_has_its_object_files() {
+    let ws = Ws::new();
+    let run = |json: bool| {
+        let args = ["plan", "Demo:static", "--json"];
+        let out = ws.zan(&args[..if json { 3 } else { 2 }]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+        stdout
+    };
+    run(false);
+    ws.complete_probe_outputs();
+    // An output of an older zan has no settings of the object files.
+    let text = run(false);
+    assert!(text.contains("The plan is not exact: "), "{text}");
+    assert!(
+        text.contains(
+            "the static library Demo:static of demo: \
+             the probe output has no settings of the object files"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("build: Demo: "), "{text}");
+
+    ws.edit_outputs(1, |map| {
+        let natives = serde_json::json!([{
+            "name": "Demo",
+            "lib_name": "demo_Demo",
+            "backend": "default",
+            "leanc_args": ["-O3", "-DNDEBUG"],
+            "link_objs": 0,
+            "facets": ["module.o"],
+            "facets_export": ["module.o.export"]
+        }]);
+        map.insert("lib_natives".to_owned(), natives);
+        map["probe"]["platform"] = "x86_64-unknown-linux-gnu".into();
+    });
+    let text = run(false);
+    assert!(text.contains("The plan is exact.\n"), "{text}");
+    assert!(text.contains("objects: 1 (1 compile)\n"), "{text}");
+    assert!(text.contains("links: 1 (1 link)\n"), "{text}");
+    assert!(text.contains("link: Demo:static: "), "{text}");
+    let stdout = run(true);
+    let data = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["type"] == "result")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let data = &data["data"];
+    assert_eq!(data["counts"]["objects"], 1, "{stdout}");
+    assert_eq!(data["counts"]["links"], 1, "{stdout}");
+    let object = &data["objects"][0];
+    assert_eq!(object["target"], "Demo:c.o.export", "{stdout}");
+    assert_eq!(object["action"], "builds", "{stdout}");
+    let link = &data["links"][0];
+    assert_eq!(link["target"], "Demo:static", "{stdout}");
+    assert_eq!(link["package"], "demo", "{stdout}");
+    assert_eq!(link["action"], "builds", "{stdout}");
+    let file = link["file"].as_str().unwrap();
+    assert!(file.ends_with(".lake/build/lib/libdemo_Demo.a"), "{stdout}");
     same_build_dir(&ws);
 }
 

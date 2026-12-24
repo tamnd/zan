@@ -1,0 +1,21 @@
+name = "link"
+defaultTargets = ["Link", "Exp", "Dbg"]
+moreLeancArgs = ["-DPKG_ARG=1", "-Wno-unused-variable"]
+
+# The modules come in the order of the imports, not of the names.
+[[lean_lib]]
+name = "Link"
+moreLeancArgs = ["-DLIB_ARG"]
+defaultFacets = ["static"]
+
+# The library has its own file name, and imports a module of `Link`.
+[[lean_lib]]
+name = "Exp"
+libName = "own_name"
+globs = ["Exp.Z", "Exp", "Exp.B9"]
+defaultFacets = ["static.export"]
+
+[[lean_lib]]
+name = "Dbg"
+buildType = "debug"
+defaultFacets = ["static", "static.export"]

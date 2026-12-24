@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 
 use zan_imports::Name;
 use zan_trace::{
-    Glob, IndexConfig, IndexStats, LeanOptions, Library, OptionValue, Package, Report, Target,
-    Toolchain, TraceFile, Workspace, trace_workspace, trace_workspace_with,
+    Glob, IndexConfig, IndexStats, LeanOptions, Library, Native, OptionValue, Package, Report,
+    Target, Toolchain, TraceFile, Workspace, trace_workspace, trace_workspace_with,
 };
 
 const TAG: &str = "v4.36.0";
@@ -47,6 +47,7 @@ fn lib(dir: &Path, name: &str) -> Library {
         needs: Vec::new(),
         unknown: None,
         checkout: None,
+        native: Native::of_name(name),
     }
 }
 
@@ -56,6 +57,7 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
         id: Some(name.to_owned()),
         lib_dir: dir.to_path_buf(),
         ir_dir: dir.to_path_buf(),
+        native_dir: dir.to_path_buf(),
         cache_read: false,
         cache_write: false,
         libs,

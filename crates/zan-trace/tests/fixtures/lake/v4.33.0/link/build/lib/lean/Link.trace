@@ -1,0 +1,33 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["ae48e6e5d17fe17c.olean"],
+  "m": false,
+  "i": "5fd022ec061c82c8.ilean",
+  "c": "dec33475b88604ea.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/_temp/tf/src/v4.33.0/link/.lake/build/lib/lean /home/runner/work/_temp/tf/tc/lean-4.33.0-linux/bin/lean /home/runner/work/_temp/tf/src/v4.33.0/link/Link.lean -o /home/runner/work/_temp/tf/src/v4.33.0/link/.lake/build/lib/lean/Link.olean -i /home/runner/work/_temp/tf/src/v4.33.0/link/.lake/build/lib/lean/Link.ilean -c /home/runner/work/_temp/tf/src/v4.33.0/link/.lake/build/ir/Link.c --setup /home/runner/work/_temp/tf/src/v4.33.0/link/.lake/build/ir/Link.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["link/Link:extraDep", [["@link:extraDep", "00000000000006bb"]]],
+    ["imports",
+     [["Link.Z transitive imports (legacy)", "e8e7a38bba1c4651"],
+      ["Link.Z:importAllArts", "a4765b37140904a9"],
+      ["Link.A transitive imports (legacy)", "cd21c615bc869d1e"],
+      ["Link.A:importAllArts", "74408b6fc01a9089"]]]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.33.0, commit d8b18978322de05a8f3dba51ef03cf5461676c17",
+   "3eca9d16ab6c877d"],
+  ["/home/runner/work/_temp/tf/src/v4.33.0/link/Link.lean", "26ea530480819567"],
+  ["options", "00000000000006bb"],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: Link", "435252a58ef42301"],
+  ["Package.id?: (some link)", "e3b64bd84faffaf7"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "3f397004b2a7d60c"}
