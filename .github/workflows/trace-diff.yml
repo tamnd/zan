@@ -593,7 +593,7 @@ jobs:
           plan() {
             zan --json plan planexe | jq -c 'select(.type == "result") | .data' > "$out/$1.json" \
               || fail "$1: zan plan failed"
-            jq -c '{counts, not_planned}' "$out/$1.json"
+            jq -c '{counts, links, not_planned}' "$out/$1.json"
           }
           # The root is in no library. Lake builds it with the options of
           # the package and of the executable (`LeanExeConfig.toLeanLibConfig`).
@@ -604,8 +604,8 @@ jobs:
           plan before
           jq -e '[.builds[].module] == ["Main"]' "$out/before.json" > /dev/null \
             || fail "before: Main is not the one module that builds"
-          jq -e '.not_planned | index("the link of the executable planexe; zan plans only its modules")' \
-            "$out/before.json" > /dev/null || fail "before: the plan does not name the link"
+          jq -e '.exact and ([.links[] | [.target, .action]] == [["planexe:exe", "builds"]])' \
+            "$out/before.json" > /dev/null || fail "before: the executable does not link"
           if ! lake build -v planexe > "$out/build.log" 2>&1; then
             tail -40 "$out/build.log"
             fail "lake build planexe failed"
@@ -617,6 +617,9 @@ jobs:
           plan after
           jq -e '.up_to_date == ["Main"] and (.builds | length) == 0' "$out/after.json" > /dev/null \
             || fail "after: Main is not up to date"
+          jq -e '.exact and ([.objects[], .links[] | [.target, .action]]
+            == [["Main:c.o.export", "up_to_date"], ["planexe:exe", "up_to_date"]])' \
+            "$out/after.json" > /dev/null || fail "after: the executable is not up to date"
           exit "$status"
       - name: Check the build gate
         working-directory: ${{ runner.temp }}/planproj
@@ -718,10 +721,10 @@ jobs:
             [ "$got" = 1 ] || fail "fail-level: lake build $form exited with $got, not 1"
             grep -qF Z0201 "$out/fail-level.err" || fail "fail-level: lake build $form did not stop: $(tail -20 "$out/fail-level.err")"
           done
-          # zan does not plan the link of planexe, but it still checks the
+          # zan does not plan the shared library, but it still checks the
           # modules that it plans, and stops.
           got=0
-          ZAN_BUILD_GATE=1 lake build Planproj.Basic planexe > /dev/null 2> "$out/not-planned.err" || got=$?
+          ZAN_BUILD_GATE=1 lake build Planproj.Basic Planproj:shared > /dev/null 2> "$out/not-planned.err" || got=$?
           [ "$got" = 1 ] || fail "not-planned: lake build exited with $got, not 1"
           grep -qF Z0201 "$out/not-planned.err" || fail "not-planned: lake build did not stop: $(tail -20 "$out/not-planned.err")"
           # The gate is off in the proxy with no ZAN_BUILD_GATE.

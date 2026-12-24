@@ -1,0 +1,35 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"rs": "88a1963281b9dfb7.ir.sig",
+  "r": "9992dc57ce0a7369.ir",
+  "o":
+  ["b275e05d0569a3be.olean",
+   "3bb9af9174453428.olean.server",
+   "1ad8bc276735e294.olean.private"],
+  "m": true,
+  "i": "a39dbb477e851e54.ilean",
+  "c": "bda9027a4b084396.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/zan/tf/src/v4.33.0/exe/dep/.lake/build/lib/lean:/home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/lib/lean /home/runner/work/zan/tf/tc/lean-4.33.0-linux/bin/lean /home/runner/work/zan/tf/src/v4.33.0/exe/Core/Base.lean -o /home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/lib/lean/Core/Base.olean -i /home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/lib/lean/Core/Base.ilean -c /home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/ir/Core/Base.c --setup /home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/ir/Core/Base.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["exe/Core:extraDep", [["@exe:extraDep", "00000000000006bb"]]],
+    ["imports", "00000000000006bb"]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.33.0, commit d8b18978322de05a8f3dba51ef03cf5461676c17",
+   "3eca9d16ab6c877d"],
+  ["/home/runner/work/zan/tf/src/v4.33.0/exe/Core/Base.lean",
+   "08be43c594b749ec"],
+  ["options", "00000000000006bb"],
+  ["isModule: true", "760fcc16989f4b9b"],
+  ["Module.name: Core.Base", "097173a80d968a5e"],
+  ["Package.id?: (some exe)", "05cce672a9a26337"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "8662888132c3726c"}

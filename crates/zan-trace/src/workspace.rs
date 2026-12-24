@@ -38,7 +38,7 @@ use crate::module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
     recorded_extra_dep,
 };
-use crate::native::Native;
+use crate::native::{ExeLink, Native};
 use crate::options::LeanOptions;
 use crate::probe::{self, Fact, Kept, Seen};
 use crate::tree::BuildTrace;
@@ -201,6 +201,8 @@ pub struct Executable {
     /// The library of the root. It has no roots and no globs, as in Lake,
     /// so no import finds a module in it.
     pub lib: Library,
+    /// The settings of its link.
+    pub link: ExeLink,
 }
 
 /// A package of the workspace.
@@ -219,6 +221,9 @@ pub struct Package {
     /// The directory of the static libraries: the package directory, then
     /// `buildDir`, then `nativeLibDir`.
     pub native_dir: PathBuf,
+    /// The directory of the executables: the package directory, then
+    /// `buildDir`, then `binDir`.
+    pub bin_dir: PathBuf,
     /// `Package.isArtifactCacheReadable`: Lake looks for the artifacts in
     /// its artifact cache before it builds.
     pub cache_read: bool,
@@ -241,7 +246,7 @@ impl Package {
         self.libs.iter().chain(exes).any(Library::brings_modules)
     }
 
-    fn library(&self, id: LibId) -> &Library {
+    pub(crate) fn library(&self, id: LibId) -> &Library {
         match id {
             LibId::Lib(l) => &self.libs[l],
             LibId::Exe(e) => &self.exes[e].lib,
@@ -252,7 +257,7 @@ impl Package {
 /// A library of a package: one of [`Package::libs`], or the library of
 /// one of [`Package::exes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum LibId {
+pub(crate) enum LibId {
     Lib(usize),
     Exe(usize),
 }
@@ -268,6 +273,9 @@ pub struct Workspace {
     pub toolchain: Toolchain,
     /// `System.Platform.target` of the toolchain, if it is known.
     pub platform_target: Option<String>,
+    /// `MACOSX_DEPLOYMENT_TARGET` as Lake gets it, if it is set. It enters
+    /// the link of an executable.
+    pub deployment_target: Option<String>,
     /// The directory of Lake's artifact cache (`Workspace.lakeCache`).
     pub lake_cache: PathBuf,
     /// What `lake build` builds, or `None` for all libraries of all

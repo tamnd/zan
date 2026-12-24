@@ -1,0 +1,28 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "9a15eeab3f02a6c9.exe",
+ "log":
+ [{"message":
+   ".> d:\\a\\zan\\tf\\tc\\lean-4.32.2-windows\\bin\\clang.exe -o D:\\a\\zan\\tf\\src\\v4.32.2\\exe\\.lake\\build\\bin\\own-name.exe @D:\\a\\zan\\tf\\src\\v4.32.2\\exe\\.lake\\build\\bin\\own-name.exe.rsp",
+   "level": "trace"}],
+ "inputs":
+ [["linkObjs",
+   [["D:\\a\\zan\\tf\\src\\v4.32.2\\exe\\.lake\\build\\ir\\Interp.c.o.export",
+     "b6779279e99156ba"],
+    ["D:\\a\\zan\\tf\\src\\v4.32.2\\exe\\.lake\\build\\ir\\Core\\Base.c.o.export",
+     "658f13ed8d7f2467"],
+    ["D:\\a\\zan\\tf\\src\\v4.32.2\\exe\\.lake\\build\\ir\\Util\\A.c.o.export",
+     "cde1b0ca40279bb9"],
+    ["D:\\a\\zan\\tf\\src\\v4.32.2\\exe\\dep\\.lake\\build\\ir\\Dep\\B.c.o.export",
+     "96b66bf8b683c620"],
+    ["D:\\a\\zan\\tf\\src\\v4.32.2\\exe\\dep\\.lake\\build\\ir\\Dep\\A.c.o.export",
+     "db3ce39ce3a8c2e2"],
+    ["D:\\a\\zan\\tf\\src\\v4.32.2\\exe\\dep\\.lake\\build\\ir\\Dep.c.o.export",
+     "5993ea4fa65a315f"]]],
+  ["linkLibs", "00000000000006bb"],
+  ["Lean 4.32.2, commit f3b06c705e6c85f5314019d5d3baab0fec5b580c",
+   "7508232886a2752a"],
+  ["traceArgs: #[-L., -L./more, -L./of_the_exe, -Wl,--whole-archive, -lleanmanifest, -Wl,--no-whole-archive]",
+   "fe58ebb5b0802cb7"],
+  ["x86_64-w64-windows-gnu", "360db333d006d911"]],
+ "depHash": "8f25704774509b2c"}

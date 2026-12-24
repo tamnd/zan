@@ -23,6 +23,10 @@ pub struct LakeEnv {
     /// Whether `ELAN_TOOLCHAIN` is set and not empty. Lake looks for a
     /// Reservoir build of a dependency only then.
     pub elan_toolchain: bool,
+    /// `MACOSX_DEPLOYMENT_TARGET`, if it is set, also if it is empty. Lake
+    /// links an executable for it (`mkBuildContext` in
+    /// `src/lake/Lake/Build/Run.lean` from v4.34.0).
+    pub deployment_target: Option<String>,
     /// The directory where Lake runs. A relative `LAKE_CACHE_DIR` starts
     /// there.
     pub cwd: PathBuf,
@@ -39,6 +43,8 @@ impl LakeEnv {
             artifact_cache: flag("LAKE_ARTIFACT_CACHE"),
             no_cache: flag("LAKE_NO_CACHE").unwrap_or(false),
             elan_toolchain: get("ELAN_TOOLCHAIN").is_some_and(|v| !v.is_empty()),
+            deployment_target: get("MACOSX_DEPLOYMENT_TARGET")
+                .map(|v| v.to_string_lossy().into_owned()),
             cwd,
         })
     }
@@ -113,5 +119,9 @@ mod tests {
         assert_eq!(e.artifact_cache, Some(false));
         assert!(!e.no_cache);
         assert!(e.elan_toolchain);
+        assert_eq!(e.deployment_target, None);
+        let e = env(&[("LAKE_CACHE_DIR", ""), ("MACOSX_DEPLOYMENT_TARGET", "13.0")]);
+        let target = e.and_then(|e| e.deployment_target);
+        assert_eq!(target.as_deref(), Some("13.0"));
     }
 }

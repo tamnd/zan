@@ -1,0 +1,23 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "aa954b4e780b488c",
+ "log":
+ [{"message":
+   ".> /home/runner/work/zan/tf/tc/lean-4.33.0-linux/bin/clang -o /home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/bin/again @/home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/bin/again.rsp",
+   "level": "trace"}],
+ "inputs":
+ [["Core.Again:linkInfo",
+   [["Module.moreLinkObjs",
+     [["/home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/ir/Core/Again.c.o.export",
+       "883bfd41b4ec9b6a"],
+      ["/home/runner/work/zan/tf/src/v4.33.0/exe/.lake/build/ir/Core/Base.c.o.export",
+       "d2376a513139bdad"],
+      ["/home/runner/work/zan/tf/src/v4.33.0/exe/dep/.lake/build/ir/Dep/B.c.o.export",
+       "cf809a23555e4fa2"]]],
+    ["Module.moreLinkLibs", "00000000000006bb"],
+    ["Module.moreLinkArgs: #[-L., -L./more]", "0a316eb7aa6e6a3b"]]],
+  ["LeanExe.exeOnlyLinkArgs: #[]", "00000000000006bb"],
+  ["Lean 4.33.0, commit d8b18978322de05a8f3dba51ef03cf5461676c17",
+   "3eca9d16ab6c877d"],
+  ["x86_64-unknown-linux-gnu", "53a0e8937c307c28"]],
+ "depHash": "f00c189902b52295"}

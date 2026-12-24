@@ -1,0 +1,41 @@
+name = "exe"
+defaultTargets = ["plain", "interp", "my.tool", "again"]
+moreLinkArgs = ["-L.", "-L./more"]
+moreLeancArgs = ["-DPKG_ARG=1"]
+
+[[require]]
+name = "dep"
+path = "dep"
+
+# The modules come in the order of the imports, not of the names.
+[[lean_lib]]
+name = "Util"
+moreLeancArgs = ["-DLIB_ARG"]
+moreLinkArgs = ["-L./of_a_library"]
+
+[[lean_lib]]
+name = "Core"
+
+[[lean_exe]]
+name = "plain"
+root = "Main"
+
+[[lean_exe]]
+name = "interp"
+exeName = "own-name"
+srcDir = "apps"
+root = "Interp"
+supportInterpreter = true
+moreLinkArgs = ["-L./of_the_exe"]
+moreLeancArgs = ["-DEXE_ARG"]
+
+# The file name has a `-` for the dot. The root imports a module of its own.
+[[lean_exe]]
+name = "my.tool"
+srcDir = "apps"
+root = "Tool"
+
+# The root is also a module of the library `Core`, with the same settings.
+[[lean_exe]]
+name = "again"
+root = "Core.Again"

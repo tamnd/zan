@@ -13,8 +13,9 @@ use serde_json::{Map, Value};
 use zan_imports::Name;
 use zan_probe::{Probe, ProbeOutput, Request};
 use zan_trace::{
-    Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue, Package, Toolchain,
-    UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, Workspace, is_known_widget_lakefile, lakefile_digest,
+    ExeLink, Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue, Package,
+    Toolchain, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, Workspace, is_known_widget_lakefile,
+    lakefile_digest,
 };
 use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadError};
 
@@ -33,6 +34,9 @@ const BUILD_DIR: &str = ".lake/build";
 
 /// The `leanLibDir` of a package that does not set it.
 const LEAN_LIB_DIR: &str = "lib/lean";
+
+/// The `binDir` of a package that does not set it.
+const BIN_DIR: &str = "bin";
 
 /// The `nativeLibDir` of a package that does not set it.
 const NATIVE_LIB_DIR: &str = "lib";
@@ -156,6 +160,8 @@ pub(crate) struct Targets {
     /// the probe. Its output leaves out custom targets, so zan cannot be
     /// sure what Lake builds for the package.
     pub(crate) partial: bool,
+    /// Whether the output leaves out targets or facets ([`PARTIAL`]).
+    pub(crate) hidden: bool,
 }
 
 /// The workspace of `zan-trace` for the workspace that `ws` loaded, with
@@ -238,6 +244,7 @@ pub fn load<S: BuildHasher>(
             githash: setup.githash.clone(),
         },
         platform_target,
+        deployment_target: setup.env.deployment_target.clone(),
         lake_cache: setup.env.lake_cache(&ws.dir),
         targets: None,
     };
@@ -261,21 +268,42 @@ fn hide_all(packages: &mut [Package], why: &str) {
             .chain(pkg.exes.iter_mut().map(|e| &mut e.lib));
         for lib in every {
             lib.hidden = Some(with_old(lib.hidden.take()));
-            // The facet can also be one that makes the object files or the
-            // static library, such as `module.c.o` or `lean_lib.static`,
-            // also for a library with no modules.
+            // The facet can also be one that makes the object files, the
+            // static library or the executable, such as `module.c.o`,
+            // `lean_lib.static` or `lean_exe.exe`, also for a library with
+            // no modules.
             let native = &mut lib.native;
             native.leanc_args = Err(why.to_owned());
             native.objects = Err(why.to_owned());
             native.objects_export = Err(why.to_owned());
             native.other_objects = Some(with_old(native.other_objects.take()));
+            native.other_libs = Some(with_old(native.other_libs.take()));
         }
     }
 }
 
 /// Find the targets that each library and each executable needs, now that
 /// all packages are there.
+///
+/// Lake links the `extern_lib` targets of the package of an executable and
+/// of the packages that it requires (`LeanExe.recBuildExe`). zan does not
+/// compute them, so with such a target in any package, the link of an
+/// executable is unknown.
 fn resolve_needs(loaded: &mut Loaded) {
+    let mut packages = loaded.workspace.packages.iter().zip(&loaded.targets);
+    let other = packages.find_map(|(pkg, targets)| {
+        if pkg.extern_libs {
+            Some(format!("the package {} has an `extern_lib`", pkg.name))
+        } else if targets.hidden {
+            Some(format!("the package {}: {PARTIAL}", pkg.name))
+        } else {
+            None
+        }
+    });
+    let packages = loaded.workspace.packages.iter_mut();
+    for exe in packages.flat_map(|pkg| &mut pkg.exes) {
+        exe.link.other.clone_from(&other);
+    }
     let mut all = Vec::new();
     for (p, targets) in loaded.targets.iter().enumerate() {
         let pkg = &loaded.workspace.packages[p];
@@ -341,6 +369,12 @@ fn download(
         .then(|| "Lake downloads a Reservoir build of the package first".to_owned())
 }
 
+/// Whether the output of the probe leaves out targets or facets ([`PARTIAL`]).
+fn hides(output: &ProbeOutput) -> bool {
+    let custom = output.json().get("custom_targets");
+    output.is_partial() || custom.and_then(Value::as_array).is_none()
+}
+
 /// The targets of a package from the output of the probe.
 fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
     let defaults = output
@@ -400,6 +434,7 @@ fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
         download,
         not_planned: Vec::new(),
         partial: output.is_partial(),
+        hidden: hides(output),
     }
 }
 
@@ -440,6 +475,7 @@ fn package(
         &build_dir,
         text(config, "nativeLibDir").unwrap_or(NATIVE_LIB_DIR),
     );
+    let bin_dir = join(&build_dir, text(config, "binDir").unwrap_or(BIN_DIR));
     let src_dir = join(dir, text(config, "srcDir").unwrap_or("."));
     let custom = output
         .json()
@@ -450,7 +486,7 @@ fn package(
             .iter()
             .any(|t| t.get("kind").and_then(Value::as_str) == Some("extern_lib"))
     });
-    let partial = output.is_partial() || custom.is_none();
+    let partial = hides(output);
     let digest = lakefile(dir, output).map(|bytes| lakefile_digest(&bytes));
     let widget = digest
         .as_deref()
@@ -494,6 +530,7 @@ fn package(
         lib_dir,
         ir_dir,
         native_dir,
+        bin_dir,
         cache_read: cache.unwrap_or(true),
         cache_write: cache.unwrap_or(false),
         libs,
@@ -510,34 +547,52 @@ fn unknown_native(name: &Name) -> Native {
         leanc_args: Err(why.clone()),
         objects: Err(why.clone()),
         objects_export: Err(why.clone()),
-        other_objects: Some(why),
+        other_objects: Some(why.clone()),
+        other_libs: Some(why),
         ..Native::of_name(name.to_string_unescaped())
     }
 }
 
-/// Fill in [`Library::native`] of the libraries of a package. The probe has
-/// it in `lib_natives`, in the order of the libraries: the values that Lake
-/// computes, because `nativeFacets` is a function. An output without it,
-/// from an older zan or from `lake translate-config`, leaves the settings
-/// unknown. `lake translate-config` leaves out `nativeFacets` with no
-/// message, so zan takes no settings from a partial output.
+/// Fill in [`Library::native`] of the libraries and the executables of a
+/// package, and [`Executable::link`]. The probe has them in `lib_natives`
+/// and `exe_natives`: the values that Lake computes, because `nativeFacets`
+/// is a function. An output without them, from an older zan or from `lake
+/// translate-config`, leaves the settings unknown. `lake translate-config`
+/// leaves out `nativeFacets` with no message, so zan takes no settings from
+/// a partial output.
 fn natives(pkg: &mut Package, output: &ProbeOutput, windows: bool) {
     if output.is_partial() {
         return;
     }
-    let list = output.json().get("lib_natives").and_then(Value::as_array);
-    let list = list.into_iter().flatten().filter_map(Value::as_object);
-    for config in list {
-        let name = text(config, "name").map(Name::parse);
+    let bootstrap = pkg.id.is_none();
+    let entries = |key: &str| {
+        let list = output.json().get(key).and_then(Value::as_array);
+        let list = list.into_iter().flatten().filter_map(Value::as_object);
+        list.map(|config| (config, text(config, "name").map(Name::parse)))
+    };
+    for (config, name) in entries("lib_natives") {
         let lib = pkg.libs.iter_mut().find(|l| Some(&l.name) == name.as_ref());
         if let Some(lib) = lib {
-            lib.native = native(config, lib, pkg.id.is_none(), windows);
+            lib.native = native(config, lib, bootstrap, windows);
+        }
+    }
+    for (config, name) in entries("exe_natives") {
+        let mut exes = pkg.exes.iter_mut();
+        if let Some(exe) = exes.find(|e| Some(&e.lib.name) == name.as_ref()) {
+            exe.lib.native = native(config, &exe.lib, bootstrap, windows);
+            if let Some(name) = text(config, "file_name") {
+                name.clone_into(&mut exe.link.file_name);
+            }
+            exe.link.interpreter = flag(config, "interpreter");
+            if config.contains_key("link_args") {
+                exe.link.args = Ok(list(config, "link_args"));
+            }
         }
     }
 }
 
-/// The settings of the object files of a library, from its entry in
-/// `lib_natives`.
+/// The settings of the object files of a library or an executable, from its
+/// entry in `lib_natives` or `exe_natives`.
 fn native(config: &Map<String, Value>, lib: &Library, bootstrap: bool, windows: bool) -> Native {
     let mut native = unknown_native(&lib.name);
     if let Some(name) = text(config, "lib_name") {
@@ -561,10 +616,16 @@ fn native(config: &Map<String, Value>, lib: &Library, bootstrap: bool, windows: 
                 .collect();
         }
     }
-    native.other_objects = match config.get("link_objs").and_then(Value::as_u64) {
-        Some(0) => None,
-        _ => Some("the library has `moreLinkObjs`".to_owned()),
-    };
+    for (key, field, other) in [
+        ("link_objs", "moreLinkObjs", &mut native.other_objects),
+        ("link_libs", "moreLinkLibs", &mut native.other_libs),
+    ] {
+        *other = match config.get(key).and_then(Value::as_u64) {
+            Some(0) => None,
+            Some(_) => Some(format!("it has `{field}`")),
+            None => Some(format!("the probe output has no `{field}`")),
+        };
+    }
     native
 }
 
@@ -707,11 +768,19 @@ fn executable(
     let name = text(exe, "name")
         .map(Name::parse)
         .ok_or_else(|| Error::new("an executable in the probe output has no name"))?;
+    let file_name = text(exe, "exeName").map_or_else(
+        || name.to_string_unescaped().replace('.', "-"),
+        str::to_owned,
+    );
+    let link = ExeLink {
+        args: Err("the probe output has no settings of the link".to_owned()),
+        ..ExeLink::of_file(file_name)
+    };
     let root = text(exe, "root").map_or(name, Name::parse);
     let mut config = exe.clone();
     config.insert("roots".to_owned(), Value::Array(Vec::new()));
     let lib = library(pkg, &config, pkg_src, partial, None)?;
-    Ok(Executable { root, lib })
+    Ok(Executable { root, lib, link })
 }
 
 /// `dir / part`, with no `.` part.
@@ -839,6 +908,7 @@ pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
                 githash: "0".to_owned(),
             },
             platform_target: None,
+            deployment_target: None,
             lake_cache: PathBuf::from("/w/.lake/cache"),
             targets: None,
         },
@@ -1091,6 +1161,7 @@ mod tests {
             objects: Ok(vec![true, false]),
             objects_export: Ok(vec![true]),
             other_objects: None,
+            other_libs: Some("the probe output has no `moreLinkLibs`".to_owned()),
         };
         assert_eq!(native, want);
         let native = native_of(&entry("llvm", r#"["module.bc.o", "module.o"]"#, 1));
@@ -1108,6 +1179,44 @@ mod tests {
         assert!(native.objects.is_err());
         assert!(native.objects_export.is_err());
         assert!(native.other_objects.is_some());
+    }
+
+    #[test]
+    fn the_probe_gives_the_settings_of_an_executable() {
+        let loaded = |name: &str, objs: u8, custom: &str| {
+            let fields = format!(
+                r#""lean_exes": [{{"name": "{name}", "exeName": "own"}}],
+                    "custom_targets": [{custom}],
+                    "exe_natives": [{{"name": "a.b", "file_name": "own.exe",
+                    "backend": "default", "link_objs": {objs}, "link_libs": 0,
+                    "leanc_args": ["-O3"], "facets": ["module.o"],
+                    "facets_export": ["module.o.export"],
+                    "interpreter": true, "link_args": ["-L."]}}]"#
+            );
+            let loaded = loaded(&[("app", &fields)]);
+            loaded.workspace.packages[0].exes[0].clone()
+        };
+        let exe = loaded("a.b", 0, "");
+        let want = ExeLink {
+            file_name: "own.exe".to_owned(),
+            interpreter: true,
+            args: Ok(vec!["-L.".to_owned()]),
+            other: None,
+        };
+        assert_eq!(exe.link, want);
+        assert_eq!(exe.lib.native.leanc_args, Ok(vec!["-O3".to_owned()]));
+        assert_eq!(exe.lib.native.other_objects, None);
+        assert_eq!(exe.lib.native.other_libs, None);
+        let why = loaded("a.b", 1, "").lib.native.other_objects;
+        assert_eq!(why.as_deref(), Some("it has `moreLinkObjs`"));
+        // An `extern_lib` of any package is a part of the link.
+        let exe = loaded("a.b", 0, r#"{"name": "x", "kind": "extern_lib"}"#);
+        let why = "the package app has an `extern_lib`";
+        assert_eq!(exe.link.other.as_deref(), Some(why));
+        // An executable without an entry.
+        let exe = loaded("other", 0, "");
+        assert_eq!(exe.link.file_name, "own");
+        assert!(exe.link.args.is_err() && exe.lib.native.leanc_args.is_err());
     }
 
     #[test]
@@ -1136,6 +1245,7 @@ mod tests {
             artifact_cache: None,
             no_cache,
             elan_toolchain: elan,
+            deployment_target: None,
             cwd: PathBuf::from("/"),
         };
         let missing = Path::new("/no/such/dir/.lake/build");

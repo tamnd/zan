@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use zan_imports::Name;
 use zan_trace::{
-    Action, Epoch, IndexConfig, IndexStats, Library, Make, Report, Restore, StaticLib, Target,
-    Unknown, trace_native, trace_workspace, trace_workspace_with,
+    Action, Epoch, IndexConfig, IndexStats, Library, Link, Make, Report, Restore, StaticLib,
+    Target, Unknown, trace_native, trace_workspace, trace_workspace_with,
 };
 
 use crate::Error;
@@ -39,8 +39,8 @@ pub struct Entry {
 /// A file that Lake makes from the `.c` files of modules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
-    /// The module or the library with the facet, such as `A.B:c.o.export`
-    /// or `A:static`.
+    /// The module, the library or the executable with the facet, such as
+    /// `A.B:c.o.export`, `A:static` or `tool:exe`.
     pub target: String,
     /// The package.
     pub package: Name,
@@ -74,12 +74,13 @@ pub struct Plan {
     pub unknown: Vec<Entry>,
     /// These modules are up to date.
     pub up_to_date: Vec<Name>,
-    /// The object files that the static libraries of the targets need.
+    /// The object files that the static libraries and the executables of
+    /// the targets need.
     pub objects: Vec<File>,
-    /// The static libraries of the targets.
+    /// The static libraries and the executables of the targets.
     pub links: Vec<File>,
     /// The parts of the targets that zan does not plan, such as the link
-    /// of an executable.
+    /// of a shared library.
     pub not_planned: Vec<String>,
     /// The packages whose modules need a part in `not_planned`: Lake runs
     /// a target of `needs` that zan does not plan, or the job of a custom
@@ -208,7 +209,7 @@ impl Plan {
         }
         for f in &self.links {
             let _ = match &f.make {
-                // The link of an unknown library is in the last list.
+                // An unknown link is in the last list.
                 Make::UpToDate | Make::Unknown(_) => Ok(()),
                 Make::Restores => writeln!(s, "restore: {}: from its artifact cache", f.target),
                 Make::Makes(why) => writeln!(s, "link: {}: {why}", f.target),
@@ -376,10 +377,10 @@ fn plan_by(
     Ok((plan, reports))
 }
 
-/// Plan the static libraries of `rest` and their object files. A library
-/// that is unknown also gets a line in `not_planned`. Gives the unknown
-/// libraries.
-fn link(loaded: &Loaded, reports: &[Report], rest: &mut Rest, plan: &mut Plan) -> Vec<StaticLib> {
+/// Plan the static libraries and the executables of `rest` and their object
+/// files. One that is unknown also gets a line in `not_planned`. Gives the
+/// unknown ones.
+fn link(loaded: &Loaded, reports: &[Report], rest: &mut Rest, plan: &mut Plan) -> Vec<Link> {
     let mut unknown = Vec::new();
     let ws = &loaded.workspace;
     let native = trace_native(ws, reports, &rest.links);
@@ -401,22 +402,27 @@ fn link(loaded: &Loaded, reports: &[Report], rest: &mut Rest, plan: &mut Plan) -
             make: make(o.package, o.make),
         });
     }
-    for l in native.libs {
-        let StaticLib {
-            package,
-            library,
-            export,
-        } = l.wanted;
+    for l in native.links {
+        let (package, kind, target) = match l.wanted {
+            Link::Static(StaticLib {
+                package,
+                library,
+                export,
+            }) => {
+                let facet = if export { "static.export" } else { "static" };
+                let name = &ws.packages[package].libs[library].name;
+                (package, "static library", format!("{name}:{facet}"))
+            }
+            Link::Exe(package, e) => {
+                let name = &ws.packages[package].exes[e].lib.name;
+                (package, "executable", format!("{name}:exe"))
+            }
+        };
         let pkg = &ws.packages[package];
-        let facet = if export { "static.export" } else { "static" };
-        let target = format!("{}:{facet}", pkg.libs[library].name);
         let make = make(package, l.make);
         if let Make::Unknown(why) = &make {
             unknown.push(l.wanted);
-            rest.line(format!(
-                "the static library {target} of {}: {why}",
-                pkg.name
-            ));
+            rest.line(format!("the {kind} {target} of {}: {why}", pkg.name));
         }
         plan.links.push(File {
             target,
@@ -436,14 +442,15 @@ struct Needed {
     /// The packages with a library that needs a target or a job that zan
     /// does not plan.
     half: Vec<Name>,
-    /// The static libraries that a library of a package needs.
-    links: Vec<(Name, StaticLib)>,
+    /// The static libraries and the executables that a library of a package
+    /// needs.
+    links: Vec<(Name, Link)>,
 }
 
 impl Needed {
-    /// The packages that zan plans only in part, when the static libraries
-    /// `unknown` have no answer.
-    fn half_planned(self, unknown: &[StaticLib]) -> Vec<Name> {
+    /// The packages that zan plans only in part, when the links `unknown`
+    /// have no answer.
+    fn half_planned(self, unknown: &[Link]) -> Vec<Name> {
         let links = self.links.into_iter();
         let links = links.filter(|(_, link)| unknown.contains(link));
         let mut half = self.half;
@@ -599,11 +606,19 @@ fn resolve(loaded: &Loaded, spec: &str, rest: &mut Rest) -> Result<Vec<Target>, 
         }
     };
     if let Some(facet) = facet.filter(|f| !f.is_empty()) {
-        if let Some(at) = library_of(loaded, base)
-            && let Some(link) = static_lib(facet, at)
-        {
-            rest.link(link);
-            return Ok(vec![Target::Library(at.0, at.1)]);
+        if let Some((p, name)) = target_of(loaded, base) {
+            let pkg = &loaded.workspace.packages[p];
+            if let Some(l) = pkg.libs.iter().position(|l| l.name == name)
+                && let Some(link) = static_lib(facet, (p, l))
+            {
+                rest.link(link);
+                return Ok(vec![Target::Library(p, l)]);
+            }
+            if facet == "exe"
+                && let Some(e) = pkg.exes.iter().position(|e| e.lib.name == name)
+            {
+                return Ok(exe_target(loaded, (p, e), rest));
+            }
         }
         rest.line(format!("the facet `{facet}` of `{spec}`"));
         return Ok(Vec::new());
@@ -637,8 +652,9 @@ fn resolve(loaded: &Loaded, spec: &str, rest: &mut Rest) -> Result<Vec<Target>, 
     }
 }
 
-/// The library that `LIB` or `[@]PKG/LIB` names, if it names one.
-fn library_of(loaded: &Loaded, base: &str) -> Option<(usize, usize)> {
+/// The package and the name of the target that `TARGET` or `[@]PKG/TARGET`
+/// names, if it names one.
+fn target_of(loaded: &Loaded, base: &str) -> Option<(usize, Name)> {
     let packages = &loaded.workspace.packages;
     let (packages, name) = match base.split_once('/') {
         Some((pkg, target)) => {
@@ -649,8 +665,7 @@ fn library_of(loaded: &Loaded, base: &str) -> Option<(usize, usize)> {
     };
     // The first package with a target of the name has it.
     let p = { packages }.find(|&p| has_target(loaded, p, &name))?;
-    let mut libs = loaded.workspace.packages[p].libs.iter();
-    Some((p, libs.position(|l| l.name == name)?))
+    Some((p, name))
 }
 
 fn has_target(loaded: &Loaded, p: usize, name: &Name) -> bool {
@@ -751,7 +766,7 @@ fn in_workspace(loaded: &Loaded, name: &Name, rest: &mut Rest) -> Result<Vec<Tar
 /// has it too, an import finds that library, and Lake builds the module
 /// once: zan plans it only if the library is in the same package and
 /// builds it the same.
-pub(crate) fn exe_root(loaded: &Loaded, p: usize, e: usize, rest: &mut Rest) -> Vec<Target> {
+fn exe_root(loaded: &Loaded, p: usize, e: usize, rest: &mut Rest) -> Vec<Target> {
     let packages = &loaded.workspace.packages;
     let exe = &packages[p].exes[e];
     let owners: Vec<(usize, &Library)> = packages
@@ -778,6 +793,17 @@ pub(crate) fn exe_root(loaded: &Loaded, p: usize, e: usize, rest: &mut Rest) -> 
     }
 }
 
+/// The root module and the link of the executable `e` of the package `p`.
+/// An executable whose root zan does not plan has only the line that
+/// [`exe_root`] gives.
+pub(crate) fn exe_target(loaded: &Loaded, (p, e): (usize, usize), rest: &mut Rest) -> Vec<Target> {
+    let root = exe_root(loaded, p, e, rest);
+    if !root.is_empty() {
+        rest.link(Link::Exe(p, e));
+    }
+    root
+}
+
 /// The target declaration `name` of the package `p`, if there is one.
 fn decl(loaded: &Loaded, p: usize, name: &Name, rest: &mut Rest) -> Option<Vec<Target>> {
     let pkg = &loaded.workspace.packages[p];
@@ -794,10 +820,7 @@ fn decl(loaded: &Loaded, p: usize, name: &Name, rest: &mut Rest) -> Option<Vec<T
         return Some(vec![default_target(raw, (p, l))]);
     }
     if let Some(e) = pkg.exes.iter().position(|exe| &exe.lib.name == name) {
-        rest.line(format!(
-            "the link of the executable {name}; zan plans only its modules"
-        ));
-        return Some(exe_root(loaded, p, e, rest));
+        return Some(exe_target(loaded, (p, e), rest));
     }
     let targets = &loaded.targets[p];
     let (_, kind) = targets.others.iter().find(|(other, _)| other == name)?;
@@ -858,7 +881,8 @@ mod tests {
             r#""lean_libs": [{{"name": "A", "needs": ["B:static"]}}, {{"name": "B"}}],
             "lib_natives": [{{
                 "name": "B", "lib_name": "B", "backend": "default", "leanc_args": [],
-                "facets": ["module.o"], "facets_export": ["module.o"], "link_objs": {objs}
+                "facets": ["module.o"], "facets_export": ["module.o"], "link_objs": {objs},
+                "link_libs": 0
             }}]"#
         );
         let mut loaded = crate::config::loaded(&[("app", &app)]);
@@ -898,105 +922,172 @@ mod tests {
 
     /// Lake's `translate-config` leaves out `nativeFacets` with no message.
     /// So zan has no answer for a file that a partial package makes from C
-    /// code, also if the output has `lib_natives`. The library `C` has no
-    /// modules, so no object file makes it unknown.
+    /// code, also if the output has `lib_natives` and `exe_natives`. The
+    /// library `C` has no modules, so no object file makes it unknown.
     #[test]
     fn a_partial_output_has_no_answer_for_native_targets() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("B.lean"), "").unwrap();
-        let plan = |partial: bool| {
+        std::fs::write(dir.path().join("Tool.lean"), "import B\n").unwrap();
+        let plan = |fields: &str| {
             let native = |name: &str| {
                 format!(
                     r#"{{"name": "{name}", "lib_name": "{name}", "backend": "default",
                     "leanc_args": [], "facets": ["module.o"], "facets_export": ["module.o"],
-                    "link_objs": 0}}"#
+                    "link_objs": 0, "link_libs": 0, "link_args": []}}"#
                 )
             };
             let app = format!(
-                r#""partial": {partial},
+                r#"{fields},
                 "lean_libs": [{{"name": "B"}}, {{"name": "C", "roots": []}}],
                 "lean_exes": [{{"name": "tool", "root": "Tool"}}],
-                "lib_natives": [{}, {}]"#,
+                "lib_natives": [{}, {}], "exe_natives": [{}]"#,
                 native("B"),
-                native("C")
+                native("C"),
+                native("tool")
             );
             let mut loaded = crate::config::loaded(&[("app", &app)]);
             let ws = &mut loaded.workspace;
             ws.platform_target = Some("x86_64-unknown-linux-gnu".to_owned());
-            for lib in &mut ws.packages[0].libs {
+            let pkg = &mut ws.packages[0];
+            let exes = pkg.exes.iter_mut().map(|e| &mut e.lib);
+            for lib in pkg.libs.iter_mut().chain(exes) {
                 lib.src_dir = dir.path().to_owned();
             }
             let specs = ["B:static", "B:static.export", "C:static", "C:static.export"];
             let specs = specs.into_iter().chain(["B:shared", "tool", "+B:c.o"]);
             let specs: Vec<String> = specs.map(str::to_owned).collect();
-            let trace = |_: &zan_trace::Workspace| vec![builds("B", "app", "B")];
+            let reports = vec![builds("B", "app", "B"), builds("Tool", "app", "tool")];
+            let trace = |_: &zan_trace::Workspace| reports;
             plan_by(&mut loaded, &specs, trace).unwrap().0
         };
-        // The shared library, the executable and the facet of the module.
-        let full = plan(false);
-        assert_eq!(full.links.len(), 4);
+        // The shared library and the facet of the module.
+        let full = plan(r#""partial": false"#);
+        assert_eq!(full.links.len(), 5);
         assert!(full.links.iter().all(|l| matches!(l.make, Make::Makes(_))));
-        assert_eq!(full.not_planned.len(), 3, "{:?}", full.not_planned);
+        assert_eq!(full.not_planned.len(), 2, "{:?}", full.not_planned);
 
-        let partial = plan(true);
-        assert_eq!(partial.links.len(), 4);
-        for file in partial.links.iter().chain(&partial.objects) {
-            assert!(matches!(file.make, Make::Unknown(_)), "{file:?}");
+        // Lake makes each file, because none is there. But a facet that the
+        // output leaves out can replace the one that makes the file.
+        for fields in [r#""partial": true"#, r#""custom_targets": null"#] {
+            let partial = plan(fields);
+            assert_eq!(partial.links.len(), 5);
+            for file in partial.links.iter().chain(&partial.objects) {
+                let hidden = "a partial probe output leaves out the custom targets";
+                assert!(
+                    matches!(&file.make, Make::Unknown(why) if why.contains(hidden)),
+                    "{file:?}"
+                );
+            }
+            assert!(!partial.is_exact());
         }
+        let partial = plan(r#""partial": true"#);
         assert_eq!(partial.not_planned.len(), 7, "{:?}", partial.not_planned);
-        assert!(!partial.is_exact());
     }
 
-    /// A lakefile can replace a facet of Lake that makes object files or
-    /// static libraries, such as `lean_lib.static` or `module.c.o` (see
-    /// facets.rs). Then zan has no answer for these files, also when the
-    /// static library is not there, and also for the library `C`, which
-    /// has no modules.
+    /// A lakefile can replace a facet of Lake that makes object files,
+    /// static libraries or executables, such as `lean_lib.static`,
+    /// `module.c.o` or `lean_exe.exe` (see facets.rs). Then zan has no
+    /// answer for these files, also when the file is not there, and also
+    /// for the library `C`, which has no modules.
     #[test]
     fn a_replaced_facet_of_lake_leaves_no_answer_for_native_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("B.lean"), "").unwrap();
+        std::fs::write(dir.path().join("Tool.lean"), "import B\n").unwrap();
         let plan = |facet: &str| {
             let native = |name: &str| {
                 format!(
                     r#"{{"name": "{name}", "lib_name": "{name}", "backend": "default",
                     "leanc_args": [], "facets": ["module.o"], "facets_export": ["module.o"],
-                    "link_objs": 0}}"#
+                    "link_objs": 0, "link_libs": 0, "link_args": []}}"#
                 )
             };
             let app = format!(
                 r#""facets": [{{"name": "{facet}", "on": "lean_lib"}}],
                 "lean_libs": [{{"name": "B"}}, {{"name": "C", "roots": []}}],
-                "lib_natives": [{}, {}]"#,
+                "lean_exes": [{{"name": "tool", "root": "Tool"}}],
+                "lib_natives": [{}, {}], "exe_natives": [{}]"#,
                 native("B"),
-                native("C")
+                native("C"),
+                native("tool")
             );
             let mut loaded = crate::config::loaded(&[("app", &app)]);
             let ws = &mut loaded.workspace;
             ws.platform_target = Some("x86_64-unknown-linux-gnu".to_owned());
-            for lib in &mut ws.packages[0].libs {
+            let pkg = &mut ws.packages[0];
+            let exes = pkg.exes.iter_mut().map(|e| &mut e.lib);
+            for lib in pkg.libs.iter_mut().chain(exes) {
                 lib.src_dir = dir.path().to_owned();
             }
-            let specs = vec!["B:static".to_owned(), "C:static".to_owned()];
-            let trace = |_: &zan_trace::Workspace| vec![builds("B", "app", "B")];
+            let specs = ["B:static", "C:static", "tool"].map(str::to_owned);
+            let reports = vec![builds("B", "app", "B"), builds("Tool", "app", "tool")];
+            let trace = |_: &zan_trace::Workspace| reports;
             plan_by(&mut loaded, &specs, trace).unwrap().0
         };
-        // A facet of its own: no static library is there, so Lake makes
-        // both.
+        // A facet of its own: no file is there, so Lake makes each one.
         let own = plan("lean_lib.mine");
-        assert_eq!(own.links.len(), 2);
+        assert_eq!(own.links.len(), 3);
         assert!(
             own.links.iter().all(|l| matches!(l.make, Make::Makes(_))),
             "{:?}",
             own.links
         );
-        for facet in ["lean_lib.static", "module.c.o"] {
+        for facet in ["lean_lib.static", "module.c.o", "lean_exe.exe"] {
             let replaced = plan(facet);
-            assert_eq!(replaced.links.len(), 2, "{facet}");
+            assert_eq!(replaced.links.len(), 3, "{facet}");
             for file in replaced.links.iter().chain(&replaced.objects) {
-                assert!(matches!(file.make, Make::Unknown(_)), "{facet}: {file:?}");
+                assert!(
+                    matches!(&file.make, Make::Unknown(why) if why.contains("which replaces the facet")),
+                    "{facet}: {file:?}"
+                );
             }
             assert!(!replaced.is_exact(), "{facet}");
+        }
+    }
+
+    /// Each way to name the executable `tool` gives its root and its link.
+    #[test]
+    fn a_spec_names_the_link_of_an_executable() {
+        let loaded = crate::config::loaded(&[
+            (
+                "app",
+                r#""lean_libs": [{"name": "A"}], "default_targets": ["tool"],
+                "lean_exes": [{"name": "tool", "root": "Main"}, {"name": "again", "root": "D"}]"#,
+            ),
+            (
+                "dep",
+                r#""lean_libs": [{"name": "D"}], "lean_exes": [{"name": "far", "root": "D"}]"#,
+            ),
+        ]);
+        let select = |specs: &[&str]| {
+            let specs: Vec<String> = specs.iter().map(|s| (*s).to_owned()).collect();
+            let mut rest = Rest::default();
+            let targets = select(&loaded, &specs, &mut rest).unwrap();
+            (targets, rest.links, rest.not_planned)
+        };
+        let tool = || {
+            (
+                vec![Target::Executable(0, 0)],
+                vec![Link::Exe(0, 0)],
+                vec![],
+            )
+        };
+        for spec in ["tool", "tool:exe", "app/tool", "@app/tool:exe", "/tool"] {
+            assert_eq!(select(&[spec]), tool(), "{spec}");
+        }
+        assert_eq!(select(&[]), tool());
+        let far = vec![Target::Module(Name::parse("D"))];
+        assert_eq!(select(&["far:exe"]), (far, vec![Link::Exe(1, 0)], vec![]));
+        // The root is a module of another package too.
+        let (roots, exes, notes) = select(&["again:exe"]);
+        assert_eq!((roots, exes, notes.len()), (vec![], vec![], 1));
+        for spec in ["A:exe", "tool:static", "tool:docs"] {
+            let line = format!(
+                "the facet `{}` of `{spec}`",
+                spec.split_once(':').unwrap().1
+            );
+            assert_eq!(select(&[spec]), (vec![], vec![], vec![line]), "{spec}");
         }
     }
 }

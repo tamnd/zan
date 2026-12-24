@@ -137,6 +137,8 @@ pub(crate) fn key(ws: &Workspace, salt: &str) -> [u8; 32] {
         toolchain,
         platform_target,
         lake_cache,
+        // It enters only the link of an executable.
+        deployment_target: _,
         // The targets choose the modules, not their results.
         targets: _,
     } = ws;
@@ -152,8 +154,9 @@ pub(crate) fn key(ws: &Workspace, salt: &str) -> [u8; 32] {
     k.0.finalize().into()
 }
 
-/// `native_dir` and [`Library::native`] do not enter: the index has only
-/// modules, and no object files or static libraries.
+/// `native_dir`, `bin_dir`, [`Library::native`] and [`Executable::link`]
+/// do not enter: the index has only modules, and no object files, static
+/// libraries or executables.
 fn package_key(k: &mut Key, pkg: &Package) {
     let Package {
         name,
@@ -161,6 +164,7 @@ fn package_key(k: &mut Key, pkg: &Package) {
         lib_dir,
         ir_dir,
         native_dir: _,
+        bin_dir: _,
         cache_read,
         cache_write,
         libs,
@@ -179,7 +183,7 @@ fn package_key(k: &mut Key, pkg: &Package) {
     }
     k.put("exes", &exes.len());
     for exe in exes {
-        let Executable { root, lib } = exe;
+        let Executable { root, lib, link: _ } = exe;
         k.put("root", root);
         library_key(k, lib);
     }
@@ -736,12 +740,14 @@ mod tests {
             lib_dir: PathBuf::from("/p/lib"),
             ir_dir: PathBuf::from("/p/ir"),
             native_dir: PathBuf::from("/p/native"),
+            bin_dir: PathBuf::from("/p/bin"),
             cache_read: false,
             cache_write: false,
             libs: vec![lib.clone()],
             exes: vec![Executable {
                 root: zan_imports::Name::parse("Main"),
                 lib,
+                link: crate::ExeLink::of_file("L"),
             }],
             extern_libs: false,
         };
@@ -753,6 +759,7 @@ mod tests {
                 githash: "abc".to_owned(),
             },
             platform_target: None,
+            deployment_target: None,
             lake_cache: PathBuf::from("/cache"),
             targets: None,
         }

@@ -1,0 +1,31 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "82d1ded3f679ea74",
+ "log":
+ [{"message":
+   ".> MACOSX_DEPLOYMENT_TARGET=99.0 /Users/runner/work/zan/tf/tc/lean-4.32.2-darwin_aarch64/bin/clang -o /Users/runner/work/zan/tf/src/v4.32.2/exe/.lake/build/bin/own-name @/Users/runner/work/zan/tf/src/v4.32.2/exe/.lake/build/bin/own-name.rsp",
+   "level": "trace"},
+  {"message":
+   "stderr:\nld64.lld: warning: directory not found for option -L./more\nld64.lld: warning: directory not found for option -L./of_the_exe",
+   "level": "info"}],
+ "inputs":
+ [["linkObjs",
+   [["/Users/runner/work/zan/tf/src/v4.32.2/exe/.lake/build/ir/Interp.c.o.export",
+     "83155eb85ae3f0b4"],
+    ["/Users/runner/work/zan/tf/src/v4.32.2/exe/.lake/build/ir/Core/Base.c.o.export",
+     "58a6f02b18f79337"],
+    ["/Users/runner/work/zan/tf/src/v4.32.2/exe/.lake/build/ir/Util/A.c.o.export",
+     "1b523dcdad29d7f8"],
+    ["/Users/runner/work/zan/tf/src/v4.32.2/exe/dep/.lake/build/ir/Dep/B.c.o.export",
+     "ad45a5a0a6576f57"],
+    ["/Users/runner/work/zan/tf/src/v4.32.2/exe/dep/.lake/build/ir/Dep/A.c.o.export",
+     "5f62a17aea86e5bb"],
+    ["/Users/runner/work/zan/tf/src/v4.32.2/exe/dep/.lake/build/ir/Dep.c.o.export",
+     "5050dabaa2443b85"]]],
+  ["linkLibs", "00000000000006bb"],
+  ["Lean 4.32.2, commit f3b06c705e6c85f5314019d5d3baab0fec5b580c",
+   "7508232886a2752a"],
+  ["traceArgs: #[-rdynamic, -L., -L./more, -L./of_the_exe]",
+   "eb3c143384754f0f"],
+  ["arm64-apple-darwin24.6.0", "77c16133d139df5a"]],
+ "depHash": "5220bac28e2c3053"}

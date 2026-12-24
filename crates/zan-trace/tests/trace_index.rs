@@ -59,6 +59,7 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
         lib_dir: dir.to_path_buf(),
         ir_dir: dir.to_path_buf(),
         native_dir: dir.to_path_buf(),
+        bin_dir: dir.to_path_buf(),
         cache_read: false,
         cache_write: false,
         libs,
@@ -114,6 +115,7 @@ fn workspace(root: &Path) -> Workspace {
             githash: githash.trim().to_owned(),
         },
         platform_target: Some("x86_64-unknown-linux-gnu".to_owned()),
+        deployment_target: None,
         lake_cache: root.join(".lake").join("cache"),
         targets: None,
     }

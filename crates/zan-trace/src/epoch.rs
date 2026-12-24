@@ -63,6 +63,14 @@ impl Epoch {
         TESTED.iter().map(|(t, _)| *t)
     }
 
+    /// Whether `MACOSX_DEPLOYMENT_TARGET` enters the links on macOS with
+    /// this tested tag (`buildLeanExeSync` from v4.34.0). The epoch
+    /// [`Epoch::V4_33`] has tags of both kinds.
+    pub(crate) fn links_have_deployment_target(tag: &str) -> bool {
+        let new = Epoch::for_tag(tag).is_some_and(|e| e != Epoch::V4_32);
+        new && !tag.starts_with("v4.33.")
+    }
+
     /// Whether the import artifacts of a module file include `.ir.sig`.
     pub(crate) const fn has_ir_sig(self) -> bool {
         !matches!(self, Epoch::V4_32)

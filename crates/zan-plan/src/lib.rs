@@ -31,9 +31,9 @@
 //! - **unknown**: zan does not know what Lake does. Lake decides.
 //! - **up to date**: the trace is the same and the artifacts are there.
 //!
-//! If the targets have static libraries, the plan also says what Lake does
-//! with each object file (`objects`) and with each static library
-//! (`links`): Lake makes it, may make it, restores it from its artifact
+//! If the targets have static libraries or executables, the plan also says
+//! what Lake does with each object file (`objects`), and with each static
+//! library and each executable (`links`): Lake makes it, may make it, restores it from its artifact
 //! cache, or it is up to date (rule 11).
 //!
 //! The plan is exact if no module has a mismatch, nothing is unknown, and
@@ -93,16 +93,16 @@
 //! 8. `CLI/Build.lean` (`parseTargetSpecs`): with no target, Lake builds
 //!    the default targets of the root. A name is a target of a package,
 //!    then a package, then a module. zan plans libraries, their `static` and
-//!    `static.export` facets, and modules. The link of an executable or of
-//!    a shared library, other facets and custom targets are not planned.
+//!    `static.export` facets, executables and modules. The link of a shared
+//!    library, other facets and custom targets are not planned.
 //! 9. `Config/LeanExe.lean` (`LeanExe.root`, `LeanExe.toLeanLib`,
 //!    `LeanExeConfig.toLeanLibConfig`): the root module of an executable
 //!    belongs to a library that Lake makes from the configuration of the
 //!    executable, with no roots. zan plans the root and its imports with
 //!    this library. If a library also has the root, the build key of the
 //!    module is the same, so zan plans it only if that library is in the
-//!    same package and builds it the same. Else the plan names the root.
-//!    The plan of an executable is not exact, as the link is not planned.
+//!    same package and builds it the same. Else the plan names the root,
+//!    and has no link of the executable.
 //! 10. The ProofWidgets lakefile (`widgetJsAll`) and `Build/Common.lean`:
 //!     the libraries of ProofWidgets need the custom target `widgetJsAll`.
 //!     zan computes its job for the lakefiles that it knows (the SHA-256 of
@@ -119,6 +119,14 @@
 //!     module builds, its `.c` file can stay the same, so Lake may compile
 //!     and may link. The settings are those that Lake computes in the probe
 //!     (`nativeFacets`, `moreLeancArgs`, `libName`).
+//! 12. `Build/Executable.lean` (`LeanExe.recBuildExe`), `Build/Module.lean`
+//!     (`Module.recComputeModuleLinkInfo`) and `Build/Common.lean`
+//!     (`buildLeanExe`): an executable has the object files of its root and
+//!     of all modules that the root imports, also those of other packages.
+//!     Its trace has them, `moreLinkArgs`, `supportInterpreter` and, on
+//!     macOS from v4.34.0, `MACOSX_DEPLOYMENT_TARGET`. An executable with
+//!     `moreLinkObjs`, `moreLinkLibs` or an `extern_lib` target is unknown,
+//!     and the plan says why.
 //!
 //! The verbs in the output of `lake build -v` (`JobAction.verb` in
 //! `Build/Job/Basic.lean`) are what the real-build check in the

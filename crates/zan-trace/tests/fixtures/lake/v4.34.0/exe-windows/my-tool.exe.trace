@@ -1,0 +1,22 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "f58410fe90be290f.exe",
+ "log":
+ [{"message":
+   ".> d:\\a\\zan\\tf\\tc\\lean-4.34.0-windows\\bin\\clang.exe -o D:\\a\\zan\\tf\\src\\v4.34.0\\exe\\.lake\\build\\bin\\my-tool.exe @D:\\a\\zan\\tf\\src\\v4.34.0\\exe\\.lake\\build\\bin\\my-tool.exe.rsp",
+   "level": "trace"}],
+ "inputs":
+ [["Tool:linkInfo",
+   [["Module.moreLinkObjs",
+     [["D:\\a\\zan\\tf\\src\\v4.34.0\\exe\\.lake\\build\\ir\\Tool.c.o.noexport",
+       "929e01b06154ae1a"],
+      ["D:\\a\\zan\\tf\\src\\v4.34.0\\exe\\.lake\\build\\ir\\Util\\Z.c.o.noexport",
+       "b9336c96d4c7d053"]]],
+    ["Module.moreLinkLibs", "00000000000006bb"],
+    ["Module.moreLinkArgs: #[-L., -L./more]", "0a316eb7aa6e6a3b"]]],
+  ["LeanExe.exeOnlyLinkArgs: #[-Wl,--whole-archive, -lleanmanifest, -Wl,--no-whole-archive]",
+   "d9dc93f51f923c09"],
+  ["Lean 4.34.0, commit 293d5d0c0c3f3dded4688b3ccd6a33939ac5102b",
+   "a1c6c7aa3e9abfe7"],
+  ["x86_64-w64-windows-gnu", "360db333d006d911"]],
+ "depHash": "ae736cc9c2b47b5b"}
