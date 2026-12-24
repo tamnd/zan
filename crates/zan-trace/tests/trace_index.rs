@@ -703,6 +703,11 @@ fn an_index_of_an_older_format_is_written_again() {
     let sum = zan_hash::murmur64a(&bytes[..end], 0x7a61_6e5f_7472_6163);
     bytes[end..].copy_from_slice(&sum.to_le_bytes());
     std::fs::write(&config.path, &bytes).unwrap();
+    // While nothing changes, zan takes the kept answer and does not read
+    // the index.
+    for answer in answers(&config) {
+        zan_fs::remove_file(answer).unwrap();
+    }
     let old = compare(&ws, &config, "index of format 1");
     assert!(!old.loaded && old.reused == 0 && old.written, "{old:?}");
     assert!(
