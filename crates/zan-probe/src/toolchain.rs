@@ -30,8 +30,8 @@ impl Toolchain {
     /// zan reads the Git commit and the Lean version from the header of
     /// `lib/lean/Init.olean`. This does not start `lean`, so it is fast
     /// enough for each cache lookup. From v4.4.0 to v4.13.0, the header has
-    /// no Lean version. For another header, such as the one before v4.4.0,
-    /// zan asks `lean --githash`.
+    /// no Lean version. If the header has no commit where zan looks, as the
+    /// one before v4.4.0, zan asks `lean --githash`.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, Error> {
         let dir = dir.into();
         let path = dir.join("lib").join("lean").join("Init.olean");
@@ -41,7 +41,10 @@ impl Toolchain {
             .map_err(Error::io("read", &path))?;
         let (githash, release) = match Header::of(&header) {
             Some(Header::V1) => (commit(&header[6..48]), None),
-            Some(Header::V2) => (commit(&header[40..80]), release_of(&header)),
+            Some(Header::V2) => match commit(&header[40..80]) {
+                Some(githash) => (Some(githash), release_of(&header)),
+                None => (ask_lean(&dir), None),
+            },
             Some(Header::Unknown) => (ask_lean(&dir), None),
             None => (None, None),
         };
@@ -122,10 +125,12 @@ enum Header {
     /// From v4.4.0 to v4.13.0: the commit at bytes 6 to 48.
     V1,
     /// From v4.14.0-rc1: the Lean version at bytes 7 to 40, then the commit
-    /// to byte 80.
+    /// to byte 80. The number is 2 to v4.36, 4 in v4.37.0 and 5 in
+    /// v4.38.0-rc2, and the places of the version and the commit stay the
+    /// same. zan also reads a larger number in this form, and asks `lean` if
+    /// it finds no commit there.
     V2,
-    /// A form that this zan does not know, or the one before v4.4.0, which
-    /// has no commit.
+    /// The form before v4.4.0, which has no commit.
     Unknown,
 }
 
@@ -133,9 +138,9 @@ impl Header {
     /// The form of `header`, or `None` if it is not one of an `.olean`.
     fn of(header: &[u8; OLEAN_HEADER]) -> Option<Self> {
         (&header[..5] == OLEAN_MAGIC).then_some(match header[5] {
+            0 => Self::Unknown,
             1 => Self::V1,
-            2 => Self::V2,
-            _ => Self::Unknown,
+            _ => Self::V2,
         })
     }
 }
@@ -208,7 +213,7 @@ mod tests {
     pub(crate) fn header(githash: &str) -> [u8; OLEAN_HEADER] {
         let mut h = [0; OLEAN_HEADER];
         h[..5].copy_from_slice(OLEAN_MAGIC);
-        h[5] = 2;
+        h[5] = 5;
         h[7..19].copy_from_slice(b"4.38.0-rc2\0\0");
         h[40..40 + githash.len()].copy_from_slice(githash.as_bytes());
         h
@@ -256,7 +261,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn asks_lean_for_the_commit_if_the_header_is_new() {
+    fn asks_lean_for_the_commit_if_the_header_has_none() {
         use std::os::unix::fs::PermissionsExt;
 
         let mut h = [0; OLEAN_HEADER];
@@ -275,6 +280,32 @@ mod tests {
         let t = Toolchain::open(dir.path()).unwrap();
         assert_eq!(t.githash(), githash);
         assert_eq!(t.release(), None);
+    }
+
+    /// The headers of the `Init.olean` of v4.36.0, v4.37.0 and v4.38.0-rc2
+    /// have the numbers 2, 4 and 5, with the same places. The number 9 is
+    /// for a later Lean that keeps them.
+    #[test]
+    fn reads_each_number_of_the_new_header() {
+        for (number, version, githash) in [
+            (2, "4.36.0", "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"),
+            (4, "4.37.0", "8ace68f13a4e75a6379035dc8cb6366221ca8c1d"),
+            (5, "4.38.0-rc2", "f0762daa887268d43a6198ba4c4eed7f8e3ad59b"),
+            (9, "4.40.0", "0123456789abcdef0123456789abcdef01234567"),
+        ] {
+            let mut h = [0; OLEAN_HEADER];
+            h[..5].copy_from_slice(OLEAN_MAGIC);
+            h[5] = number;
+            h[6] = 1;
+            h[7..7 + version.len()].copy_from_slice(version.as_bytes());
+            h[40..80].copy_from_slice(githash.as_bytes());
+            h[80..88].copy_from_slice(&[0, 0, 0x0c, 0xb3, 0xc8, 0x03, 0, 0]);
+            let dir = toolchain(&h);
+            let t = Toolchain::open(dir.path()).unwrap();
+            assert_eq!(t.githash(), githash, "number {number}");
+            let release = LeanRelease::parse(&format!("v{version}"));
+            assert_eq!(t.release(), Some(&release), "number {number}");
+        }
     }
 
     #[test]
