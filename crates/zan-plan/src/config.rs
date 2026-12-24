@@ -22,6 +22,11 @@ use crate::Error;
 use crate::env::LakeEnv;
 use crate::needs::{Raw, Rest, needs};
 
+/// Why zan does not see how Lake builds the modules of a package with a
+/// partial probe output, or with an output that does not list the custom
+/// targets.
+const PARTIAL: &str = "a partial probe output leaves out the custom targets and the facets";
+
 /// The `buildDir` of a package that does not set it.
 const BUILD_DIR: &str = ".lake/build";
 
@@ -574,9 +579,9 @@ fn library(
         .map(Name::parse)
         .ok_or_else(|| Error::new("a library in the probe output has no name"))?;
     let mut unknown = Vec::new();
-    if partial {
-        unknown.push("the targets of a partial probe output".to_owned());
-    }
+    // A facet that the output leaves out can replace a facet of Lake, so
+    // zan does not know if Lake builds a module, also with no trace.
+    let hidden = partial.then(|| PARTIAL.to_owned());
     // `LeanLib.buildType` is the lower one of the two, and `debug` is the
     // lowest. It is the only one that sets an option of Lean. The
     // arguments of `leanc` come from the probe.
@@ -649,6 +654,7 @@ fn library(
         known_dep,
         needs: Vec::new(),
         unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
+        hidden,
         checkout: None,
         native: unknown_native(&name),
         name,
@@ -878,8 +884,11 @@ mod tests {
         assert_eq!(l.native_libs.as_deref(), Some("the dynlibs and plugins p"));
         assert_eq!(
             l.unknown.as_deref(),
-            Some("the targets of a partial probe output; buildType fast; the option x = 1.5")
+            Some("buildType fast; the option x = 1.5")
         );
+        assert_eq!(l.hidden.as_deref(), Some(PARTIAL));
+        let l = library(&pkg, &lib, Path::new("/w"), false, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(l.hidden, None);
     }
 
     #[test]

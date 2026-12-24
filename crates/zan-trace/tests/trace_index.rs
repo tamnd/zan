@@ -47,6 +47,7 @@ fn lib(dir: &Path, name: &str) -> Library {
         needs: Vec::new(),
         unknown: None,
         checkout: None,
+        hidden: None,
         native: Native::of_name(name),
     }
 }
@@ -487,6 +488,36 @@ fn an_old_enough_project_comes_from_the_index() {
     std::fs::write(p.root.join("pmod/Pmod/F.lean"), "import Pmod.A\n").unwrap();
     let fourth = compare(&ws, &config, "new module");
     assert!(fourth.computed > 0, "{fourth:?}");
+}
+
+/// An index of an older format, such as the format 1 of zan 0.0.11, is not
+/// read. zan computes each module and writes the index again.
+#[test]
+fn an_index_of_an_older_format_is_written_again() {
+    let p = Project::new();
+    let config = p.config();
+    let ws = workspace(&p.root);
+    settle();
+    let first = compare(&ws, &config, "first run");
+    assert!(first.written && first.stored > 0, "{first:?}");
+    let mut bytes = std::fs::read(&config.path).unwrap();
+    // The format follows the 8 bytes of the magic. The seed of the
+    // checksum is the one of `index.rs`.
+    bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    let end = bytes.len() - 8;
+    let sum = zan_hash::murmur64a(&bytes[..end], 0x7a61_6e5f_7472_6163);
+    bytes[end..].copy_from_slice(&sum.to_le_bytes());
+    std::fs::write(&config.path, &bytes).unwrap();
+    let old = compare(&ws, &config, "index of format 1");
+    assert!(!old.loaded && old.reused == 0 && old.written, "{old:?}");
+    assert!(
+        old.notes
+            .iter()
+            .any(|n| n.contains("another format of the index: Some(1)")),
+        "{old:?}"
+    );
+    let again = compare(&ws, &config, "index written again");
+    assert!(again.loaded && again.reused > 0, "{again:?}");
 }
 
 /// A module that comes in only through the shared library of its library

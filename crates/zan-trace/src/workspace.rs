@@ -120,6 +120,11 @@ pub struct Library {
     pub needs: Vec<Target>,
     /// A value of the configuration that zan does not compute.
     pub unknown: Option<String>,
+    /// Why Lake may build the modules of the library in a way that zan does
+    /// not see, for example with a facet that a lakefile declares and that
+    /// zan cannot read. Then zan does not know if Lake builds a module, also
+    /// when the module has no trace.
+    pub hidden: Option<String>,
     /// What Lake does with the files of the package before it builds, such
     /// as the checkout of another commit. The files on the disk are then
     /// not the files that Lake builds, so zan knows no trace of the
@@ -150,6 +155,7 @@ impl Library {
             known_dep,
             needs,
             unknown,
+            hidden,
             checkout,
             native: _,
         } = self;
@@ -164,6 +170,7 @@ impl Library {
             && *known_dep == other.known_dep
             && *needs == other.needs
             && *unknown == other.unknown
+            && *hidden == other.hidden
             && *checkout == other.checkout
     }
 
@@ -1424,6 +1431,9 @@ fn compute(
     let epoch = cx
         .epoch
         .ok_or_else(|| Blocked::Unknown(Unknown::UntestedLake(cx.ws.tag.clone())))?;
+    if let Some(what) = &lib.hidden {
+        return Err(Blocked::Unknown(Unknown::Hidden(what.clone())));
+    }
     if let Some(what) = &lib.unknown {
         return Err(Blocked::Unknown(Unknown::Config(what.clone())));
     }

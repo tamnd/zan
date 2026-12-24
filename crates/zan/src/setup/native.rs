@@ -712,10 +712,15 @@ fn check_library(
     if config.is_partial() {
         return Err(decline("config", "a partial probe output"));
     }
-    if let Some(why) = [&lib.custom_deps, &lib.native_libs, &lib.unknown]
-        .into_iter()
-        .flatten()
-        .next()
+    if let Some(why) = [
+        &lib.custom_deps,
+        &lib.native_libs,
+        &lib.hidden,
+        &lib.unknown,
+    ]
+    .into_iter()
+    .flatten()
+    .next()
     {
         return Err(decline("config", format!("{name}: {why}")));
     }
@@ -1248,6 +1253,7 @@ mod tests {
             needs: Vec::new(),
             unknown: None,
             checkout: None,
+            hidden: None,
             native: zan_trace::Native::of_name(name),
         }
     }

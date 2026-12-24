@@ -829,3 +829,174 @@ fn dependencies_with_no_manifest_give_no_plan() {
         "{stdout}"
     );
 }
+
+/// With a partial probe output, zan does not know how Lake builds a
+/// module: a facet that the output leaves out can replace a facet of Lake.
+/// So a module with no trace or with a changed source is unknown, and the
+/// plan is not exact.
+#[test]
+fn a_partial_output_never_makes_a_plan_exact() {
+    let ws = Ws::new();
+    let source = ws.project().join("Demo.lean");
+    let source = source.to_str().unwrap().to_owned();
+    let no_trace = |ws: &Ws| fs::remove_file(ws.root.join(TRACE)).unwrap();
+    let changed = |ws: &Ws| {
+        ws.write_tree(&serde_json::json!([
+            toolchain_input(),
+            [source, "0000000000000002"]
+        ]));
+    };
+    for (what, edit) in [
+        ("no trace", &no_trace as &dyn Fn(&Ws)),
+        ("a changed source", &changed),
+    ] {
+        edit(&ws);
+        let text = ws.plan(false);
+        assert!(!text.contains("The plan is exact."), "{what}: {text}");
+        assert!(text.contains("The plan is not exact: "), "{what}: {text}");
+        assert!(text.contains("unknown: Demo: "), "{what}: {text}");
+        let (data, stdout) = ws.dep_plan(false, 0);
+        assert_eq!(data["exact"], false, "{what}: {stdout}");
+        assert_eq!(data["builds"], serde_json::json!([]), "{what}: {stdout}");
+        assert_eq!(modules(&data, "unknown"), ["Demo"], "{what}: {stdout}");
+        assert_eq!(data["unknown"][0]["kind"], "hidden", "{what}: {stdout}");
+    }
+    // With a complete output, zan knows that Lake builds the module.
+    ws.complete_probe_outputs();
+    for (what, edit) in [
+        ("no trace", &no_trace as &dyn Fn(&Ws)),
+        ("a changed source", &changed),
+    ] {
+        edit(&ws);
+        let (data, stdout) = ws.dep_plan(false, 0);
+        assert_eq!(data["exact"], true, "{what}: {stdout}");
+        assert_eq!(modules(&data, "builds"), ["Demo"], "{what}: {stdout}");
+    }
+}
+
+const MATHLIB: &str = "demo/.lake/packages/mathlib";
+
+impl Ws {
+    /// The project `demo`, whose module imports `Mathlib` of the Git
+    /// package `mathlib`. The module `Mathlib` has no trace. Lake writes
+    /// the arguments of `lake build` to the result, and exits with 0.
+    fn with_mathlib() -> (Self, PathBuf) {
+        let ws = Self::new();
+        let log = ws.root.join("build.log");
+        // Lake runs in a copy of the package with `-f FILE`.
+        let lake = format!(
+            "#!/bin/sh\nif [ \"$1\" = build ]; then echo \"$*\" >> '{}'; exit 0; fi\nfor out; do :; done\ncp \"$2\" \"$out\"\n",
+            log.display()
+        );
+        common::write_program(
+            &ws.root
+                .join("home/cache/toolchains-v1/leanprover--lean4---v4.36.0/bin/lake"),
+            &lake,
+        );
+        let require =
+            "\n[[require]]\nname = \"mathlib\"\ngit = \"https://example.invalid/mathlib\"\n";
+        ws.write("demo/lakefile.toml", &format!("{LAKEFILE}{require}"));
+        ws.write("demo/Demo.lean", "import Mathlib\ndef hello := 1\n");
+        ws.write(
+            &format!("{MATHLIB}/lakefile.toml"),
+            "name = \"mathlib\"\n\n[[lean_lib]]\nname = \"Mathlib\"\n",
+        );
+        ws.write(&format!("{MATHLIB}/Mathlib.lean"), "def one := 1\n");
+        ws.write(&format!("{MATHLIB}/.gitignore"), ".lake\n");
+        let dir = ws.root.join(MATHLIB);
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "one"]);
+        let rev = git(&dir, &["rev-parse", "HEAD"]);
+        let entry = git_entry(&rev)
+            .replace("\"dep\"", "\"mathlib\"")
+            .replace("/dep\"", "/mathlib\"");
+        ws.write("demo/lake-manifest.json", &manifest(&entry));
+        (ws, log)
+    }
+
+    /// Run `lake build Demo` through the proxy with the build gate.
+    fn gated_lake(&self) -> Output {
+        let bin = self.root.join("proxy");
+        fs::create_dir_all(&bin).unwrap();
+        let lake = bin.join("lake");
+        if !lake.exists() {
+            common::place(Path::new(BIN), &lake);
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin];
+        paths.extend(std::env::split_paths(&path));
+        let path = std::env::join_paths(paths).unwrap();
+        let home = self.root.join("home");
+        Command::new(&lake)
+            .args(["build", "Demo"])
+            .current_dir(self.project())
+            .env_remove("ZAN_JSON")
+            .env_remove("ZAN_TOOLCHAIN")
+            .env_remove("ELAN_TOOLCHAIN")
+            .env_remove("ZAN_ALLOW_BUILD")
+            .env_remove("ZAN_OFFLINE")
+            .env_remove("LAKE")
+            .env_remove("ELAN")
+            .env_remove("LAKE_CACHE_DIR")
+            .env_remove("LEAN_RECURSION_COUNT")
+            .env_remove("LEAN_GITHASH")
+            .env_remove("ZAN_TRACE_INDEX")
+            .env("PATH", path)
+            .env("NO_COLOR", "1")
+            .env("LC_ALL", "C.UTF-8")
+            .env("HOME", &home)
+            .env("ZAN_HOME", home.join("data"))
+            .env("ZAN_CACHE_DIR", home.join("cache"))
+            .env("ZAN_CONFIG_DIR", home.join("config"))
+            .env("ELAN_HOME", home.join("elan"))
+            .env("ZAN_BUILD_GATE", "1")
+            .output()
+            .unwrap()
+    }
+}
+
+/// A module of Mathlib with no trace in a package with a partial probe
+/// output: zan cannot tell if Lake builds it, so the build gate does not
+/// stop. The warning names `zan cache get`. With a complete output, zan
+/// knows that Lake compiles it, and the gate stops, in `zan build` and in
+/// the proxy.
+#[test]
+fn the_gate_does_not_stop_for_a_module_that_zan_cannot_know() {
+    let (ws, log) = Ws::with_mathlib();
+    let warning = "zan cannot check this build: it cannot tell if Lake compiles 1 module that should come from the cache. No build files are on the disk for 1 of these modules. Run `zan cache get` to get the build files of mathlib";
+    let out = ws.zan(&["build", "Demo"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("Z0201"), "{stderr}");
+    assert!(stderr.contains(warning), "{stderr}");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "build Demo\n");
+    // The proxy reads the saved outputs, which are partial too.
+    let out = ws.gated_lake();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("Z0201"), "{stderr}");
+    assert!(stderr.contains(warning), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "build Demo\nbuild Demo\n"
+    );
+
+    ws.complete_outputs(2);
+    for (what, out) in [
+        ("zan build", ws.zan(&["build", "Demo"])),
+        ("proxy", ws.gated_lake()),
+    ] {
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{what}: {stderr}");
+        assert!(
+            stderr.contains("Refusing to compile 1 module of `mathlib`"),
+            "{what}: {stderr}"
+        );
+        assert!(stderr.contains("Run `zan cache get`"), "{what}: {stderr}");
+    }
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "build Demo\nbuild Demo\n"
+    );
+}

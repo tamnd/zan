@@ -424,6 +424,45 @@ impl Unsure {
     }
 }
 
+impl Unsure {
+    /// Add a hint for the `no_files` cached modules that zan cannot check
+    /// and that have no trace on the disk. The hint says nothing of the
+    /// plan: `zan cache get` gives the files of Mathlib's cache.
+    fn with_no_files(mut self, no_files: usize) -> Self {
+        if no_files > 0 {
+            self.text = format!(
+                "{}. No build files are on the disk for {} of these modules. Run `zan cache get` to get the build files of mathlib",
+                self.text,
+                format::thousands(no_files as u64)
+            );
+        }
+        self
+    }
+}
+
+/// The number of cached modules in `plan` that zan cannot check and that
+/// have no trace on the disk. An allowed package does not count.
+fn no_trace(
+    plan: &zan_plan::Plan,
+    reports: &[Report],
+    cached: &HashSet<Name>,
+    allow: &Allow,
+) -> usize {
+    let names: HashSet<&Name> = plan
+        .unknown
+        .iter()
+        .chain(&plan.may_build)
+        .filter(|e| {
+            cached_package(cached, e).is_some_and(|p| allow.by(&p.to_string_unescaped()).is_none())
+        })
+        .map(|e| &e.module)
+        .collect();
+    reports
+        .iter()
+        .filter(|r| names.contains(&r.module) && r.class == Class::NoTrace)
+        .count()
+}
+
 /// The cached modules of one package that Lake compiles.
 #[derive(Debug)]
 struct Group {
@@ -540,6 +579,7 @@ pub(crate) fn check(
                 }
             }
             Unsure::new(unsure, &partial, cfg!(windows))
+                .with_no_files(no_trace(plan, reports, &cached, allow))
         });
         return Verdict::Go { allowed, unsure };
     }
@@ -1365,6 +1405,17 @@ mod tests {
                 "zan has no probe on Windows, so Lake's `translate-config` read the lakefile of `mathlib`. Its output leaves out custom targets, so zan cannot be sure what Lake builds for these packages. Run `zan plan` to see them"
             )
         );
+
+        let empty = Unsure::new(182, std::slice::from_ref(&mathlib), true).with_no_files(2);
+        assert_eq!(
+            empty.text,
+            format!(
+                "{}. No build files are on the disk for 2 of these modules. Run `zan cache get` to get the build files of mathlib",
+                windows.text
+            )
+        );
+        assert_eq!(empty.why, windows.why);
+        assert_eq!(windows.clone().with_no_files(0), windows);
 
         let other = Unsure::new(1, &[mathlib, batteries], false);
         assert_eq!(

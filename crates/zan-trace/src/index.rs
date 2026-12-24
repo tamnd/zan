@@ -46,8 +46,9 @@ use crate::workspace::{Executable, Library, Package, Workspace};
 const MAGIC: &[u8; 8] = b"ZANTIDX\0";
 
 /// The version of the format. A change of the bytes or of the meaning of
-/// an entry must change it.
-const FORMAT: u32 = 1;
+/// an entry must change it. Format 2 adds the tag 18 of
+/// [`crate::Unknown::Hidden`], which format 1 does not have.
+const FORMAT: u32 = 2;
 
 /// The largest index that zan reads.
 const MAX_SIZE: u64 = 256 << 20;
@@ -200,6 +201,7 @@ fn library_key(k: &mut Key, lib: &Library) {
         known_dep,
         needs,
         unknown,
+        hidden,
         checkout,
         native: _,
     } = lib;
@@ -216,6 +218,7 @@ fn library_key(k: &mut Key, lib: &Library) {
     k.put("known_dep", known_dep);
     k.put("needs", needs);
     k.put("unknown", unknown);
+    k.put("hidden", hidden);
     k.put("checkout", checkout);
 }
 
@@ -724,6 +727,7 @@ mod tests {
             needs: Vec::new(),
             unknown: None,
             checkout: None,
+            hidden: None,
             native: crate::Native::of_name("L"),
         };
         let pkg = Package {
@@ -900,6 +904,25 @@ mod tests {
         }
         std::fs::write(&path, &good[..good.len() - 3]).unwrap_or_else(|e| panic!("{e}"));
         assert!(Index::load(&path, &[7; 32], now).is_err());
+    }
+
+    #[test]
+    fn an_index_of_another_format_is_not_read() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let path = write_one(dir.path(), &[7; 32]);
+        let mut bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
+        // Format 1, as zan 0.0.11 writes it, with a good checksum.
+        assert_ne!(FORMAT, 1);
+        bytes[MAGIC.len()..MAGIC.len() + 4].copy_from_slice(&1_u32.to_le_bytes());
+        let end = bytes.len() - 8;
+        let sum = zan_hash::murmur64a(&bytes[..end], CHECKSUM_SEED);
+        bytes[end..].copy_from_slice(&sum.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e}"));
+        let error = Index::load(&path, &[7; 32], SystemTime::now()).err();
+        assert_eq!(
+            error.as_deref(),
+            Some("another format of the index: Some(1)")
+        );
     }
 
     #[test]

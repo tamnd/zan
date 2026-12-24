@@ -79,6 +79,11 @@ pub enum Unknown {
     /// Lake changes the files of the package before it builds, for example
     /// with a checkout of the commit of the manifest.
     Checkout(String),
+    /// Lake may build the module in a way that zan does not see, for
+    /// example with a facet that a lakefile declares and that zan cannot
+    /// read. Unlike [`Unknown::Config`], zan does not know that Lake builds
+    /// a module with no trace.
+    Hidden(String),
 }
 
 impl Unknown {
@@ -104,6 +109,7 @@ impl Unknown {
             Unknown::Artifact(_) => "artifact",
             Unknown::CacheService(_) => "cache-service",
             Unknown::Checkout(_) => "checkout",
+            Unknown::Hidden(_) => "hidden",
         }
     }
 }
@@ -133,6 +139,12 @@ impl fmt::Display for Unknown {
                 write!(f, "Lake downloads {what} from a cache service")
             }
             Unknown::Checkout(what) => f.write_str(what),
+            Unknown::Hidden(what) => {
+                write!(
+                    f,
+                    "Lake may build the module in a way that zan does not see: {what}"
+                )
+            }
         }
     }
 }

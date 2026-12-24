@@ -67,6 +67,7 @@ fn lib(root: &Path, name: &str, lib_name: &str, globs: &[&str], leanc_args: &[&s
         needs: Vec::new(),
         unknown: None,
         checkout: None,
+        hidden: None,
         native: Native {
             leanc_args: Ok(args(leanc_args)),
             objects: Ok(vec![true]),
