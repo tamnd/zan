@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.11"
+version = "0.0.12"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
@@ -36,30 +36,30 @@ tokio = { version = "1.54.2", default-features = false, features = ["rt", "time"
 unicode-normalization = "0.1.26"
 webpki-root-certs = "1.0.12"
 windows-sys = { version = "0.61.2", default-features = false }
-zan-cache-lake = { path = "crates/zan-cache-lake", version = "0.0.11" }
-zan-cache-mathlib = { path = "crates/zan-cache-mathlib", version = "0.0.11" }
-zan-catalogue = { path = "crates/zan-catalogue", version = "0.0.11" }
-zan-cli = { path = "crates/zan-cli", version = "0.0.11" }
-zan-errors = { path = "crates/zan-errors", version = "0.0.11" }
-zan-fetch = { path = "crates/zan-fetch", version = "0.0.11" }
-zan-fs = { path = "crates/zan-fs", version = "0.0.11" }
-zan-git = { path = "crates/zan-git", version = "0.0.11" }
-zan-hash = { path = "crates/zan-hash", version = "0.0.11" }
-zan-http = { path = "crates/zan-http", version = "0.0.11" }
-zan-imports = { path = "crates/zan-imports", version = "0.0.11" }
-zan-lakefile = { path = "crates/zan-lakefile", version = "0.0.11" }
-zan-manifest = { path = "crates/zan-manifest", version = "0.0.11" }
-zan-output = { path = "crates/zan-output", version = "0.0.11" }
-zan-plan = { path = "crates/zan-plan", version = "0.0.11" }
-zan-probe = { path = "crates/zan-probe", version = "0.0.11" }
-zan-reservoir = { path = "crates/zan-reservoir", version = "0.0.11" }
-zan-resolver = { path = "crates/zan-resolver", version = "0.0.11" }
-zan-self = { path = "crates/zan-self", version = "0.0.11" }
-zan-store = { path = "crates/zan-store", version = "0.0.11" }
-zan-toolchain = { path = "crates/zan-toolchain", version = "0.0.11" }
-zan-trace = { path = "crates/zan-trace", version = "0.0.11" }
-zan-version = { path = "crates/zan-version", version = "0.0.11" }
-zan-workspace = { path = "crates/zan-workspace", version = "0.0.11" }
+zan-cache-lake = { path = "crates/zan-cache-lake", version = "0.0.12" }
+zan-cache-mathlib = { path = "crates/zan-cache-mathlib", version = "0.0.12" }
+zan-catalogue = { path = "crates/zan-catalogue", version = "0.0.12" }
+zan-cli = { path = "crates/zan-cli", version = "0.0.12" }
+zan-errors = { path = "crates/zan-errors", version = "0.0.12" }
+zan-fetch = { path = "crates/zan-fetch", version = "0.0.12" }
+zan-fs = { path = "crates/zan-fs", version = "0.0.12" }
+zan-git = { path = "crates/zan-git", version = "0.0.12" }
+zan-hash = { path = "crates/zan-hash", version = "0.0.12" }
+zan-http = { path = "crates/zan-http", version = "0.0.12" }
+zan-imports = { path = "crates/zan-imports", version = "0.0.12" }
+zan-lakefile = { path = "crates/zan-lakefile", version = "0.0.12" }
+zan-manifest = { path = "crates/zan-manifest", version = "0.0.12" }
+zan-output = { path = "crates/zan-output", version = "0.0.12" }
+zan-plan = { path = "crates/zan-plan", version = "0.0.12" }
+zan-probe = { path = "crates/zan-probe", version = "0.0.12" }
+zan-reservoir = { path = "crates/zan-reservoir", version = "0.0.12" }
+zan-resolver = { path = "crates/zan-resolver", version = "0.0.12" }
+zan-self = { path = "crates/zan-self", version = "0.0.12" }
+zan-store = { path = "crates/zan-store", version = "0.0.12" }
+zan-toolchain = { path = "crates/zan-toolchain", version = "0.0.12" }
+zan-trace = { path = "crates/zan-trace", version = "0.0.12" }
+zan-version = { path = "crates/zan-version", version = "0.0.12" }
+zan-workspace = { path = "crates/zan-workspace", version = "0.0.12" }
 zstd = { version = "0.14.5", default-features = false }
 
 [workspace.lints.rust]
