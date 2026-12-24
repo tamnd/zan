@@ -15,14 +15,8 @@ name: edit_parity
 # runners are shared by all the repositories of the owner.
 
 on:
-  workflow_dispatch:
-    inputs:
-      sets:
-        description: "Sets with ';' between them: RUNNER LEAN SECOND BATTERIES CORPUS:FIRST_SEED:SCRIPTS... LEAN is the tag of the project, SECOND the tag that an edit can select, BATTERIES the tag of Batteries. CORPUS is multi, native, exe or batteries."
-        required: true
-        type: string
-        # Some new seeds, and seeds that once found a fault of zan or of the script.
-        default: "ubuntu-latest v4.37.1 v4.36.0 v4.37.0 multi:1:40 multi:41:40 batteries:1:10 exe:1:20 native:1:20 multi:2033:1 multi:2330:1 multi:2395:1 multi:2450:1 multi:2697:1 batteries:2054:1 native:231:1 native:9001:4"
+  push:
+    branches: [edit-parity-sets]
 
 permissions:
   contents: read
@@ -40,7 +34,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
-  SETS: ${{ inputs.sets }}
+  SETS: "macos-latest v4.37.1 v4.36.0 v4.37.0 multi:2001:4 batteries:2001:1 exe:301:4 native:301:2 native:9001:1; windows-latest v4.37.1 v4.36.0 v4.37.0 multi:2001:4 batteries:2001:1 exe:301:4 native:301:2 native:9001:1; ubuntu-latest v4.37.1 v4.36.0 v4.37.0 exe:301:20 native:301:15 multi:2001:50"
 
 jobs:
   plan:
