@@ -1175,7 +1175,7 @@ fn a_file_that_is_damaged_twice_is_an_error() {
 }
 
 #[test]
-fn a_run_that_stopped_before_the_check_is_checked_next_time() {
+fn a_run_that_stopped_before_the_check_is_unpacked_again_next_time() {
     let fx = Fixture::new();
     let hashes = fx.hashes();
     let server = module_server(&hashes, 0);
@@ -1201,17 +1201,609 @@ fn a_run_that_stopped_before_the_check_is_checked_next_time() {
     let (result, events) = fx.run_with(&server, &options(), config(), Leantar::at(leantar));
     let summary = result.unwrap();
     assert!(
-        events.iter().any(|e| matches!(e, Event::Warning(text) if text.contains("An earlier run unpacked `Mathlib.A`"))),
+        events.iter().any(|e| matches!(e, Event::Warning(text) if text.contains("An earlier run stopped while it unpacked 1 module."))),
         "{events:?}"
     );
+    // The `.ltar` file in the cache is good, so zan unpacks it again.
     assert_eq!(
         (summary.downloaded, summary.unpacked),
-        (1, 1),
+        (0, 1),
         "{summary:?}"
     );
     assert_eq!(fs::read(&a).unwrap(), olean("Mathlib.A"));
     let lists = fx.root.join(".lake/zan/mathlib-unchecked-v1");
     assert_eq!(fs::read_dir(lists).unwrap().count(), 0);
+}
+
+/// The C file of `module`, as Lean writes it.
+fn c_file(module: &str) -> String {
+    format!("c of {module}")
+}
+
+/// The C file of `module` in the project.
+fn c_path(fx: &Fixture, module: &str) -> PathBuf {
+    let (_, package, path) = MODULES.iter().find(|m| m.0 == module).unwrap();
+    fx.root
+        .join(package)
+        .join(".lake/build/ir")
+        .join(format!("{path}.c"))
+}
+
+/// An `.ltar` file that [`renaming_leantar`] can unpack: the header, then
+/// for each file a line with its path and a line with its text. The trace
+/// comes first, as in the Mathlib cache, and has the hashes of the
+/// `.olean` file and the C file.
+fn full_ltar(module: &str, hash: u64) -> Vec<u8> {
+    let (_, package, path) = MODULES.iter().find(|m| m.0 == module).unwrap();
+    let lib = format!("{package}/.lake/build/lib/lean/{path}");
+    let ir = format!("{package}/.lake/build/ir/{path}");
+    let o = zan_hash::Hash::of_bytes(&olean(module));
+    let c = zan_hash::Hash::of_bytes(c_file(module).as_bytes());
+    let trace = format!(
+        r#"{{"depHash": "{:016x}", "outputs": {{"o": ["{o}.olean"], "c": "{c}.c"}}}}"#,
+        hash & 0xff
+    );
+    let mut ltar = b"LTR3".to_vec();
+    ltar.extend_from_slice(&(hash & 0xff).to_le_bytes());
+    let olean = String::from_utf8(olean(module)).unwrap();
+    let c = c_file(module);
+    ltar.extend_from_slice(
+        format!("\n{lib}.trace\n{trace}\n{lib}.olean\n{olean}\n{ir}.c\n{c}\n").as_bytes(),
+    );
+    ltar
+}
+
+/// A server with the [`full_ltar`] of each module.
+fn full_server(hashes: &HashMap<&'static str, u64>) -> Server {
+    server_of(hashes, full_ltar)
+}
+
+/// A server with the `.ltar` file that `ltar` makes for each module.
+fn server_of(hashes: &HashMap<&'static str, u64>, ltar: fn(&str, u64) -> Vec<u8>) -> Server {
+    let files: HashMap<String, Vec<u8>> = hashes
+        .iter()
+        .map(|(module, hash)| {
+            let path = format!("/mathlib4-master/f/{}", ltar_name(*hash));
+            (path, ltar(module, *hash))
+        })
+        .collect();
+    Server::start(move |_, request| match files.get(&request.path) {
+        Some(body) => Reply::ok(body),
+        None => Reply::status(404),
+    })
+}
+
+/// A `leantar` for [`full_ltar`] that works as the real one: it writes
+/// each file of a `.ltar` file to a temporary name `.tmpXXXXXX` and then
+/// renames them, the trace first. With no `-f`, it skips a `.ltar` file
+/// whose trace is there already. With `stop`, it renames only the trace
+/// and fails, as a `leantar` that stops in the middle.
+fn renaming_leantar(fx: &Fixture, stop: bool) -> PathBuf {
+    let name = if stop {
+        "stopping-leantar"
+    } else {
+        "renaming-leantar"
+    };
+    let leantar = fx.log.with_file_name(name);
+    let (rename, end) = if stop {
+        ("mv -f \"$1\" \"$2\"", "exit 1")
+    } else {
+        (
+            "while [ $# -gt 0 ]; do mv -f \"$1\" \"$2\"; shift 2; done",
+            "",
+        )
+    };
+    write_program(
+        &leantar,
+        &format!(
+            r#"#!/bin/sh
+force=
+for arg in "$@"; do [ "$arg" = -f ] && force=1; done
+list=$(cat)
+for f in $(printf '%s' "$list" | grep -o '[^"]*\.ltar'); do
+  tail -c +14 "$f" | {{
+    n=0
+    moves=
+    while read -r path && read -r text; do
+      n=$((n + 1))
+      if [ $n -eq 1 ] && [ -z "$force" ] && [ -f "$path" ] && [ "$(cat "$path")" = "$text" ]; then
+        exit 0
+      fi
+      dir=$(dirname "$path")
+      mkdir -p "$dir"
+      printf '%s' "$text" > "$dir/.tmp00000$n"
+      moves="$moves $dir/.tmp00000$n $path"
+    done
+    set -- $moves
+    {rename}
+  }}
+done
+{end}
+"#
+        ),
+    );
+    leantar
+}
+
+/// The `.tmpXXXXXX` files under the build directories of the project.
+fn temp_files(fx: &Fixture) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![fx.root.join(".lake/packages")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(path);
+            } else if entry.file_name().to_string_lossy().starts_with(".tmp") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Write the list of a run that was killed while `leantar` unpacked
+/// `Mathlib.A`.
+fn killed_run_list(fx: &Fixture, hashes: &HashMap<&'static str, u64>) {
+    let line = serde_json::json!([
+        ltar_name(hashes["Mathlib.A"]),
+        ".lake/packages/mathlib",
+        "Mathlib.A"
+    ]);
+    write(
+        &fx.root.join(".lake/zan/mathlib-unchecked-v1/1-1-0.0"),
+        &format!("{line}\n"),
+    );
+}
+
+// The state that a kill leaves: `leantar` renamed the new trace, and the
+// C file is still under its temporary name. The trace names the C file,
+// but the check does not fail for a missing file, so only the list of the
+// run shows that the module is not whole.
+#[test]
+fn a_kill_after_the_rename_of_the_trace_is_repaired() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = renaming_leantar(&fx, false);
+    let run = || fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    run().0.unwrap();
+    let c = c_path(&fx, "Mathlib.A");
+    assert_eq!(fs::read_to_string(&c).unwrap(), c_file("Mathlib.A"));
+    let temp = c.with_file_name(".tmp000003");
+    fs::rename(&c, &temp).unwrap();
+    killed_run_list(&fx, &hashes);
+
+    let (result, events) = run();
+    let summary = result.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Warning(text) if text.contains("1 module"))),
+        "{events:?}"
+    );
+    assert_eq!(
+        (summary.downloaded, summary.unpacked),
+        (0, 1),
+        "{summary:?}"
+    );
+    assert_eq!(fs::read_to_string(&c).unwrap(), c_file("Mathlib.A"));
+    assert_eq!(temp_files(&fx), Vec::<PathBuf>::new());
+    // The next run finds all files there.
+    let summary = run().0.unwrap();
+    assert_eq!(
+        (summary.unpacked, summary.up_to_date),
+        (0, 3),
+        "{summary:?}"
+    );
+}
+
+// zan 0.0.10 and older, and `lake exe cache get`, kept no list of the
+// modules that they unpacked. A kill there can leave a module with its
+// trace and with no C file. The next `get` sees that the file is missing
+// and unpacks the module again, also with a `leantar` that skips a module
+// whose trace is there.
+#[test]
+fn a_module_with_its_trace_and_no_c_file_is_unpacked_again() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = renaming_leantar(&fx, false);
+    let run = || fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    run().0.unwrap();
+    let c = c_path(&fx, "Mathlib.A");
+    fs::remove_file(&c).unwrap();
+
+    let (result, events) = run();
+    let summary = result.unwrap();
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Warning(text)
+            if text.contains("`Mathlib.A` had its trace but not its file"))),
+        "{events:?}"
+    );
+    assert_eq!(
+        (summary.downloaded, summary.unpacked, summary.up_to_date),
+        (0, 1, 2),
+        "{summary:?}"
+    );
+    assert_eq!(fs::read_to_string(&c).unwrap(), c_file("Mathlib.A"));
+    let summary = run().0.unwrap();
+    assert_eq!(
+        (summary.unpacked, summary.up_to_date),
+        (0, 3),
+        "{summary:?}"
+    );
+}
+
+// With many such modules, zan gives one warning with the count, and the
+// list only as details.
+#[test]
+fn many_modules_with_a_missing_file_give_one_warning() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = renaming_leantar(&fx, false);
+    let run = || fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    run().0.unwrap();
+    fs::remove_file(c_path(&fx, "Mathlib.A")).unwrap();
+    fs::remove_file(c_path(&fx, "Batteries.B")).unwrap();
+
+    let (result, events) = run();
+    assert_eq!(result.unwrap().unpacked, 2);
+    let warnings: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Warning(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1, "{events:?}");
+    assert!(
+        warnings[0].starts_with("2 modules had their trace"),
+        "{warnings:?}"
+    );
+    let details = events
+        .iter()
+        .filter(
+            |e| matches!(e, Event::Detail(text) if text.contains("has its trace but not its file")),
+        )
+        .count();
+    assert_eq!(details, 2, "{events:?}");
+}
+
+/// A [`full_ltar`] with no C file, though its trace names one.
+fn ltar_without_c(module: &str, hash: u64) -> Vec<u8> {
+    let mut ltar = full_ltar(module, hash);
+    let end = ltar.len() - 1;
+    let start = ltar[..end].iter().rposition(|&b| b == b'\n').unwrap();
+    let start = ltar[..start].iter().rposition(|&b| b == b'\n').unwrap();
+    ltar.truncate(start + 1);
+    ltar
+}
+
+// A trace can name a file that the `.ltar` file does not have. zan keeps
+// a list of these files, so the next `get` does not unpack the module
+// again for each run.
+#[test]
+fn a_file_that_the_ltar_lacks_does_not_unpack_again() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = server_of(&hashes, ltar_without_c);
+    let leantar = renaming_leantar(&fx, false);
+    let run = || fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    let summary = run().0.unwrap();
+    assert_eq!(summary.unpacked, 3, "{summary:?}");
+    assert!(olean_path(&fx, "Mathlib.A").is_file());
+    assert!(!c_path(&fx, "Mathlib.A").exists());
+
+    for _ in 0..2 {
+        let (result, events) = run();
+        let summary = result.unwrap();
+        assert_eq!(
+            (summary.unpacked, summary.up_to_date),
+            (0, 3),
+            "{summary:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Warning(_))),
+            "{events:?}"
+        );
+    }
+}
+
+/// Take the write permission from each file and directory under `root`,
+/// or, with `writable`, give it back.
+fn set_writable(root: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        let mode = if writable {
+            mode | 0o200
+        } else {
+            mode & !0o222
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        if meta.is_dir() {
+            for entry in fs::read_dir(&path).unwrap() {
+                stack.push(entry.unwrap().path());
+            }
+        }
+    }
+}
+
+// A `get` with nothing to do needs no lock and writes nothing, so it works
+// in a project that zan cannot write to.
+#[test]
+fn a_get_with_nothing_to_do_works_in_a_read_only_project() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = renaming_leantar(&fx, false);
+    let run = || fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    run().0.unwrap();
+
+    set_writable(&fx.root, false);
+    // A root user can write to the project all the same.
+    let writable = fs::write(fx.root.join("probe"), "").is_ok();
+    let result = run().0;
+    set_writable(&fx.root, true);
+    if writable {
+        return;
+    }
+    let summary = result.unwrap();
+    assert_eq!(
+        (summary.unpacked, summary.up_to_date),
+        (0, 3),
+        "{summary:?}"
+    );
+}
+
+// After an update of Mathlib, a kill can leave the new trace with the
+// build files of the older version. The check finds the old `.olean`
+// file, but zan does not wait for the check: it removes the module.
+#[test]
+fn a_kill_that_left_old_files_is_repaired() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = renaming_leantar(&fx, false);
+    let run = || fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    run().0.unwrap();
+    let old = olean_path(&fx, "Mathlib.A");
+    fs::write(&old, "olean of an older Mathlib.A").unwrap();
+    fs::write(c_path(&fx, "Mathlib.A"), "c of an older Mathlib.A").unwrap();
+    killed_run_list(&fx, &hashes);
+
+    let summary = run().0.unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.unpacked),
+        (0, 1),
+        "{summary:?}"
+    );
+    assert_eq!(fs::read(&old).unwrap(), olean("Mathlib.A"));
+    assert_eq!(
+        fs::read_to_string(c_path(&fx, "Mathlib.A")).unwrap(),
+        c_file("Mathlib.A")
+    );
+}
+
+// A `leantar` that fails after the rename of a trace leaves a module that
+// looks unpacked. zan removes the files of the batch, so the next run
+// unpacks them again.
+#[test]
+fn a_leantar_that_stops_leaves_no_module_that_looks_unpacked() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let stopping = renaming_leantar(&fx, true);
+    let (result, _) = fx.run_with(&server, &options(), config(), Leantar::at(stopping));
+    let Err(Error::Leantar { .. }) = result else {
+        panic!("{result:?}")
+    };
+    for (module, _, _) in MODULES {
+        assert!(!trace_path(&fx, module).exists(), "{module}");
+    }
+    assert_eq!(temp_files(&fx), Vec::<PathBuf>::new());
+
+    let leantar = renaming_leantar(&fx, false);
+    let summary = fx
+        .run_with(&server, &options(), config(), Leantar::at(leantar))
+        .0
+        .unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.unpacked),
+        (0, 3),
+        "{summary:?}"
+    );
+    for (module, _, _) in MODULES {
+        assert_eq!(fs::read(olean_path(&fx, module)).unwrap(), olean(module));
+        assert_eq!(
+            fs::read_to_string(c_path(&fx, module)).unwrap(),
+            c_file(module)
+        );
+    }
+}
+
+/// A fake `leantar` that fails on a batch with a `.ltar` file that has the
+/// word `DAMAGED` in it, as `leantar` does with damaged data behind a good
+/// header. It gives other batches to [`renaming_leantar`].
+fn picky_leantar(fx: &Fixture) -> PathBuf {
+    let renaming = renaming_leantar(fx, false);
+    let leantar = fx.log.with_file_name("picky-leantar");
+    write_program(
+        &leantar,
+        &format!(
+            r#"#!/bin/sh
+list=$(cat)
+for f in $(printf '%s' "$list" | grep -o '[^"]*\.ltar'); do
+  if grep -q DAMAGED "$f"; then echo "bad .ltar file" >&2; exit 1; fi
+done
+printf '%s' "$list" | exec '{}' "$@"
+"#,
+            renaming.display()
+        ),
+    );
+    leantar
+}
+
+/// Put damaged data into the `.ltar` file of `module` in the cache, and
+/// remove the trace of the module, so that the next `get` unpacks it
+/// alone. Give the path of the file.
+fn damage(fx: &Fixture, hashes: &HashMap<&'static str, u64>, module: &str) -> PathBuf {
+    let file = fx.cache.join(ltar_name(hashes[module]));
+    let mut bytes = fs::read(&file).unwrap();
+    bytes.extend_from_slice(b"DAMAGED");
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, bytes).unwrap();
+    fs::remove_file(trace_path(fx, module)).unwrap();
+    file
+}
+
+// A `.ltar` file with a good header and damaged data, for example after a
+// power cut, makes `leantar` fail on a batch of that one file. zan
+// downloads the file again and unpacks it in the same `get`.
+#[test]
+fn a_single_damaged_ltar_file_is_downloaded_again() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = picky_leantar(&fx);
+    let run = || fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    run().0.unwrap();
+    let file = damage(&fx, &hashes, "Mathlib.A");
+
+    let (result, events) = run();
+    let summary = result.unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.unpacked, summary.up_to_date),
+        (1, 1, 2),
+        "{summary:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Warning(text)
+            if text.contains("`leantar` cannot unpack the file"))),
+        "{events:?}"
+    );
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        full_ltar("Mathlib.A", hashes["Mathlib.A"])
+    );
+    assert_eq!(
+        fs::read_to_string(c_path(&fx, "Mathlib.A")).unwrap(),
+        c_file("Mathlib.A")
+    );
+    assert_eq!(temp_files(&fx), Vec::<PathBuf>::new());
+}
+
+// A `leantar` that fails on each file does not make zan download for ever.
+// It downloads the files of a small batch one more time, then gives the
+// error of `leantar`, and keeps the files.
+#[test]
+fn a_leantar_that_always_fails_gives_its_own_error() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let failing = fx.log.with_file_name("failing-leantar");
+    write_program(
+        &failing,
+        "#!/bin/sh\ncat > /dev/null\necho broken >&2\nexit 1\n",
+    );
+    let (result, _) = fx.run_with(&server, &options(), config(), Leantar::at(failing));
+    let Err(Error::Leantar { .. }) = result else {
+        panic!("{result:?}")
+    };
+    for (module, hash) in &hashes {
+        assert!(requests_for(&server, *hash) <= 2, "{module}");
+        assert!(fx.cache.join(ltar_name(*hash)).exists(), "{module}");
+        assert!(!trace_path(&fx, module).exists(), "{module}");
+    }
+}
+
+// Offline, zan cannot download a damaged file again. It keeps the file,
+// and the error names it. The next `get` online repairs the module.
+#[test]
+fn a_damaged_ltar_file_offline_is_kept_and_named() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = picky_leantar(&fx);
+    fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()))
+        .0
+        .unwrap();
+    let file = damage(&fx, &hashes, "Mathlib.A");
+
+    let offline = Config {
+        offline: true,
+        ..config()
+    };
+    let (result, _) = fx.run_with(&server, &options(), offline, Leantar::at(leantar.clone()));
+    let Err(error) = result else {
+        panic!("{result:?}")
+    };
+    let Error::Unreadable { module, path } = &error else {
+        panic!("{error:?}")
+    };
+    assert_eq!((module.as_str(), path), ("Mathlib.A", &file));
+    assert!(
+        error.to_string().contains(&file.display().to_string()),
+        "{error}"
+    );
+    assert!(fs::read(&file).unwrap().ends_with(b"DAMAGED"));
+    assert!(!trace_path(&fx, "Mathlib.A").exists());
+
+    let summary = fx
+        .run_with(&server, &options(), config(), Leantar::at(leantar))
+        .0
+        .unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.unpacked),
+        (1, 1),
+        "{summary:?}"
+    );
+}
+
+// The repair needs the `.ltar` file. If it is not in the cache and zan is
+// offline, `get` fails, and the module does not look unpacked.
+#[test]
+fn a_repair_with_no_ltar_file_offline_fails() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = renaming_leantar(&fx, false);
+    fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()))
+        .0
+        .unwrap();
+    let c = c_path(&fx, "Mathlib.A");
+    fs::remove_file(&c).unwrap();
+    killed_run_list(&fx, &hashes);
+    fs::remove_file(fx.cache.join(ltar_name(hashes["Mathlib.A"]))).unwrap();
+
+    let offline = Config {
+        offline: true,
+        ..config()
+    };
+    let (result, _) = fx.run_with(&server, &options(), offline, Leantar::at(leantar.clone()));
+    let Err(error) = result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(error.code(), Code::OfflineMissing);
+    assert!(!trace_path(&fx, "Mathlib.A").exists());
+    let summary = fx
+        .run_with(&server, &options(), config(), Leantar::at(leantar))
+        .0
+        .unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.unpacked),
+        (1, 1),
+        "{summary:?}"
+    );
+    assert_eq!(fs::read_to_string(&c).unwrap(), c_file("Mathlib.A"));
 }
 
 fn needed() -> Options {

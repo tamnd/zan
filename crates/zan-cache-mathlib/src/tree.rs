@@ -292,13 +292,35 @@ impl ProjectLock {
     /// Take the lock of the project at `root`. If another process holds
     /// it, `on_wait` gets its process id, and zan waits.
     pub(crate) fn take(root: &Path, on_wait: impl FnOnce(Option<u32>)) -> Result<Self, Error> {
+        Self::take_with(root, zan_fs::LockOptions::exclusive(), on_wait)
+    }
+
+    /// Take the lock for a `get` that unpacks. Another `get` can hold it
+    /// for a long download, so zan waits as long as the holder lives,
+    /// unless `ZAN_LOCK_TIMEOUT` sets a limit. The system frees the lock
+    /// when its holder stops, also after a kill.
+    pub(crate) fn take_for_get(
+        root: &Path,
+        on_wait: impl FnOnce(Option<u32>),
+    ) -> Result<Self, Error> {
+        let limit = std::env::var_os(zan_fs::TIMEOUT_VAR).and_then(|v| zan_fs::parse_timeout(&v));
+        Self::take_with(
+            root,
+            zan_fs::LockOptions::exclusive().timeout(limit),
+            on_wait,
+        )
+    }
+
+    fn take_with(
+        root: &Path,
+        options: zan_fs::LockOptions,
+        on_wait: impl FnOnce(Option<u32>),
+    ) -> Result<Self, Error> {
         let path = root.join(LOCK);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
         }
-        let file = zan_fs::LockOptions::exclusive()
-            .lock(&path, on_wait)
-            .map_err(Error::ProjectLock)?;
+        let file = options.lock(&path, on_wait).map_err(Error::ProjectLock)?;
         Ok(Self { _file: file })
     }
 }
@@ -546,9 +568,16 @@ fn link_file(
 /// Copy `from` to `to` as a file of the project, with mode 0644: first to
 /// a new name, then with a rename, so that `to` is never half written.
 /// With `keep_time`, the copy gets the modification time of `from`.
+///
+/// The new name is `to` with `.zan-copy` added, the same in each run. A
+/// killed run can leave this file, and the next copy to `to` removes it.
+/// Two runs cannot use the name at the same time: each caller holds the
+/// lock of the project. These are [`link`] (for the trace, and through
+/// [`link_file`] when a link fails) and [`unshare`]. No check takes the
+/// name for a build file: its extension is not one of Lake.
 fn copy_private(from: &Path, to: &Path, keep_time: bool) -> Result<(), Error> {
     let mut temp = to.as_os_str().to_owned();
-    temp.push(format!(".zan-{}", std::process::id()));
+    temp.push(".zan-copy");
     let temp = PathBuf::from(temp);
     zan_fs::clean_file(&temp);
     let copied = fs::copy(from, &temp)
@@ -1162,6 +1191,50 @@ mod tests {
         assert_eq!((meta.nlink(), meta.mode() & 0o777), (1, 0o644));
         assert_eq!(fs::read(root.join(&olean)).unwrap(), b"olean");
         assert!(!cx.module(&name, package).unwrap());
+    }
+
+    // A killed link can leave the new name of a copy: of the trace, or of
+    // a file that zan copies because the link failed. The module then has
+    // no trace, so the next link copies these files again, to the same
+    // new names, and the old files are gone.
+    #[cfg(unix)]
+    #[test]
+    fn the_next_link_removes_the_copies_that_a_killed_link_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, root) = (dir.path().join("tree"), dir.path().join("project"));
+        let package = Path::new(".lake/packages/mathlib");
+        let name = Name::parse("Mathlib.A");
+        let lib = package.join(LIB_DIR);
+        let trace = lib.join(module_path(&name, "trace"));
+        let olean = lib.join(module_path(&name, "olean"));
+        fs::create_dir_all(tree.join(&lib).join("Mathlib")).unwrap();
+        fs::create_dir_all(root.join(&lib).join("Mathlib")).unwrap();
+        fs::write(tree.join(&trace), r#"{"depHash": "0000000000000001"}"#).unwrap();
+        fs::write(tree.join(&olean), "olean").unwrap();
+        let left = [&trace, &olean].map(|path| {
+            let mut name = root.join(path).into_os_string();
+            name.push(".zan-copy");
+            PathBuf::from(name)
+        });
+        for path in &left {
+            fs::write(path, "half").unwrap();
+        }
+        let files: HashSet<PathBuf> = [trace.clone(), olean.clone()].into_iter().collect();
+        let cx = LinkCx {
+            root: &root,
+            tree: &tree,
+            id: "tree",
+            files: &files,
+            pack: OnceLock::new(),
+            hard_link: refuse,
+            read_trace: trace_dep_hash,
+        };
+        assert!(cx.module(&name, package).unwrap());
+        for path in &left {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        assert_eq!(fs::read(root.join(&olean)).unwrap(), b"olean");
+        assert!(root.join(&trace).is_file());
     }
 
     thread_local! {
