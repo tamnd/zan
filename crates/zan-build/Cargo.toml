@@ -1,0 +1,28 @@
+[package]
+name = "zan-build"
+description = "Build the modules of a Lake workspace with the same files that Lake writes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../INTERNAL.md"
+exclude = ["tests/**"]
+# Not on crates.io until the zan binary uses the engine.
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+zan-errors.workspace = true
+zan-fs.workspace = true
+zan-hash.workspace = true
+zan-imports.workspace = true
+zan-trace.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

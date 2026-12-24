@@ -1,0 +1,86 @@
+//! What the engine does differently for each Lake tag.
+//!
+//! The engine builds a module as `Module.buildLean` and `buildAction` in
+//! `src/lake/Lake/Build/Module.lean` and `Common.lean` of the tag do. The
+//! rules of each tag here come from a line by line read of the Lake and
+//! Lean sources of the tag. No test compares the files yet with those of a
+//! real Lake build. For any other tag the build goes to Lake.
+
+use zan_trace::Epoch;
+
+/// The rules of one Lake tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    /// The tag, such as `v4.37.1`.
+    pub tag: &'static str,
+    /// The epoch of the traces of the tag.
+    pub epoch: Epoch,
+    /// Lake checks after the build that the modification time of the
+    /// source did not change, and else fails the module with
+    /// [`crate::lean::changed_text`]. v4.37.0 added the check.
+    pub checks_source_time: bool,
+    /// `buildAction` deletes the old trace before the build. v4.37.0 added
+    /// this. Before, a failed build leaves the old trace.
+    pub deletes_trace_first: bool,
+    /// When the output of `lean` is not UTF-8, the error of Lean names the
+    /// command and the stream. v4.37.0 changed `IO.Process.output` to do
+    /// this. See [`crate::lean::not_text_error`].
+    pub names_output_stream: bool,
+}
+
+/// The tags that the engine builds for.
+///
+/// - v4.36.0: `buildAction` keeps the old trace until the build is done,
+///   and `Module.buildLean` has no check of the source time.
+/// - v4.37.1: `buildAction` deletes the old trace first,
+///   `Module.buildLean` checks the source time after the run of `lean`,
+///   and the error for output that is not UTF-8 names the stream.
+const PROFILES: [Profile; 2] = [
+    Profile {
+        tag: "v4.36.0",
+        epoch: Epoch::V4_36,
+        checks_source_time: false,
+        deletes_trace_first: false,
+        names_output_stream: false,
+    },
+    Profile {
+        tag: "v4.37.1",
+        epoch: Epoch::V4_37,
+        checks_source_time: true,
+        deletes_trace_first: true,
+        names_output_stream: true,
+    },
+];
+
+impl Profile {
+    /// The profile of a toolchain tag, or `None` if the engine does not
+    /// build for it.
+    ///
+    /// ```
+    /// use zan_build::Profile;
+    /// assert!(Profile::for_tag("v4.37.1").is_some());
+    /// assert!(Profile::for_tag("v4.37.0").is_none());
+    /// ```
+    pub fn for_tag(tag: &str) -> Option<Profile> {
+        PROFILES.iter().copied().find(|p| p.tag == tag)
+    }
+
+    /// The tags that the engine builds for.
+    pub fn tags() -> impl Iterator<Item = &'static str> {
+        PROFILES.iter().map(|p| p.tag)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_tag_has_its_epoch() {
+        for tag in Profile::tags() {
+            let profile = Profile::for_tag(tag).unwrap();
+            assert_eq!(Epoch::for_tag(tag), Some(profile.epoch), "{tag}");
+        }
+        assert!(Profile::for_tag("v4.38.0-rc2").is_none());
+    }
+}
