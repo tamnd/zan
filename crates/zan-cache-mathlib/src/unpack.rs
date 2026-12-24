@@ -98,8 +98,6 @@ pub(crate) struct Item {
 /// The `leantar` command for one project.
 #[derive(Debug, Clone)]
 pub(crate) struct Unpacker {
-    /// The `leantar` program.
-    pub(crate) leantar: PathBuf,
     /// The directory of the project. `leantar` runs there.
     pub(crate) root: PathBuf,
     /// The Mathlib directory, relative to the project.
@@ -132,13 +130,15 @@ impl Unpacker {
         serde_json::Value::Array(list).to_string()
     }
 
-    /// Unpack one batch of files with one `leantar` process.
-    pub(crate) fn run(&self, items: &[Item]) -> Result<(), Error> {
+    /// Unpack one batch of files with one process of the program
+    /// `leantar`. `again` passes `-f` also without [`Unpacker::force`],
+    /// for a batch on which another `leantar` failed.
+    pub(crate) fn run(&self, leantar: &Path, again: bool, items: &[Item]) -> Result<(), Error> {
         if items.is_empty() {
             return Ok(());
         }
-        let mut command = Command::new(&self.leantar);
-        if self.force {
+        let mut command = Command::new(leantar);
+        if self.force || again {
             command.arg("-f");
         }
         command
@@ -148,17 +148,17 @@ impl Unpacker {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
-        let mut child = command
-            .spawn()
-            .map_err(|e| Error::io("run", &self.leantar, e))?;
+        let mut child = command.spawn().map_err(|e| Error::io("run", leantar, e))?;
         let config = self.config(items);
         let written = child
             .stdin
             .take()
             .map(|mut stdin| stdin.write_all(config.as_bytes()));
+        // Only a process that does not start gives the operation `run`
+        // (see `Job::unpack_batch`).
         let status = child
             .wait()
-            .map_err(|e| Error::io("run", &self.leantar, e))?;
+            .map_err(|e| Error::io("wait for", leantar, e))?;
         if !status.success() {
             return Err(Error::Leantar {
                 status: status.to_string(),
@@ -166,7 +166,7 @@ impl Unpacker {
             });
         }
         if let Some(Err(e)) = written {
-            return Err(Error::io("write to", &self.leantar, e));
+            return Err(Error::io("write to", leantar, e));
         }
         Ok(())
     }
@@ -294,7 +294,6 @@ mod tests {
     #[test]
     fn config_uses_a_base_for_mathlib_files() {
         let unpacker = Unpacker {
-            leantar: PathBuf::from("leantar"),
             root: PathBuf::from("."),
             mathlib_dir: PathBuf::from(".lake/packages/mathlib"),
             force: false,
@@ -362,8 +361,8 @@ mod tests {
     #[test]
     fn processes_share_the_files() {
         let dir = tempfile::tempdir().unwrap();
+        let leantar = fake_leantar(dir.path());
         let unpacker = Unpacker {
-            leantar: fake_leantar(dir.path()),
             root: dir.path().to_path_buf(),
             mathlib_dir: PathBuf::from("m"),
             force: false,
@@ -373,7 +372,7 @@ mod tests {
         let batches = Mutex::new(Vec::new());
         unpacker
             .pipeline(None, send(1000), &|batch| {
-                unpacker.run(batch)?;
+                unpacker.run(&leantar, false, batch)?;
                 lock(&batches).push(batch.len());
                 Ok(())
             })
@@ -407,8 +406,8 @@ mod tests {
     fn a_failure_drops_the_other_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("fail"), "").unwrap();
+        let leantar = fake_leantar(dir.path());
         let unpacker = Unpacker {
-            leantar: fake_leantar(dir.path()),
             root: dir.path().to_path_buf(),
             mathlib_dir: PathBuf::from("m"),
             force: false,
@@ -418,7 +417,7 @@ mod tests {
         let done = Mutex::new(0);
         let e = unpacker
             .pipeline(None, send(600), &|batch| {
-                unpacker.run(batch)?;
+                unpacker.run(&leantar, false, batch)?;
                 *lock(&done) += batch.len();
                 Ok(())
             })

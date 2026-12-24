@@ -162,8 +162,8 @@ pub struct GlobalArgs {
 
     /// Get data from a mirror in place of its server, for example `toolchains=https://mirror.example/lean`.
     ///
-    /// The name is `toolchains`, `reservoir`, `mathlib-cache`, or the start
-    /// of an upstream URL, for example `https://github.com=https://git.example`.
+    /// The name is `toolchains`, `reservoir`, `mathlib-cache`, `leantar`, or
+    /// the start of an upstream URL, for example `https://github.com=https://git.example`.
     /// This does not cover ssh remotes such as `git@github.com:a/b`: for
     /// them, give `ssh://github.com=URL` too. zan then asks only the mirror.
     /// Put `;` between two mirrors, or give the option again.

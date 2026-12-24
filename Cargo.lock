@@ -1876,6 +1876,7 @@ name = "zan"
 version = "0.0.10"
 dependencies = [
  "blake3",
+ "flate2",
  "libc",
  "rustix",
  "serde_json",

@@ -1,0 +1,82 @@
+name: leantar_fork
+
+# Unpack the real Mathlib cache with the `leantar` of tamnd/leantar, on x86
+# and on ARM, for each Lean release that zan pins the fork for. A new
+# project with `zan new --mathlib` gets the cache while zan installs the
+# toolchain. Then the job removes the build files of Mathlib and gets them
+# again, first with `--needed` and then all. `zan build` must then find
+# nothing of Mathlib to build.
+#
+# zan falls back to the `leantar` of the toolchain when the fork fails, so
+# a user does not see the fault. CI must see it: .github/leantar-fork/check.py
+# fails the job when the `cache.got` event does not say `"leantar":"fork"`
+# with `"leantar_failures":0`.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/zan/src/leantar.rs
+      - crates/zan/src/cache_get.rs
+      - crates/zan-cache-mathlib/src/lib.rs
+      - crates/zan-cache-mathlib/src/unpack.rs
+      - .github/leantar-fork/**
+      - .github/workflows/leantar-fork.yml
+  pull_request:
+    paths:
+      - crates/zan/src/leantar.rs
+      - crates/zan/src/cache_get.rs
+      - crates/zan-cache-mathlib/src/lib.rs
+      - crates/zan-cache-mathlib/src/unpack.rs
+      - .github/leantar-fork/**
+      - .github/workflows/leantar-fork.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  unpack:
+    name: ${{ matrix.os }}, Lean ${{ matrix.lean }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+        lean: [v4.37.1, v4.38.0-rc2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build zan
+        run: |
+          cargo build --release --locked -p zan
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/zan "$RUNNER_TEMP/bin/zan"
+          rm -rf target
+          echo "ZAN=$RUNNER_TEMP/bin/zan" >> "$GITHUB_ENV"
+      - name: Make a Mathlib project with the fork
+        env:
+          LEAN: ${{ matrix.lean }}
+        run: |
+          cd "$RUNNER_TEMP"
+          "$ZAN" --json new demo --mathlib="$LEAN" > new.json
+          python3 -I "$GITHUB_WORKSPACE/.github/leantar-fork/check.py" new.json
+      - name: Get the cache again, with --needed and then all
+        run: |
+          cd "$RUNNER_TEMP/demo"
+          rm -rf .lake/packages/mathlib/.lake/build
+          printf 'import Mathlib.Data.Real.Basic\n\nexample : (2 : ℝ) + 2 = 4 := by norm_num\n' > Demo/Real.lean
+          "$ZAN" --json cache get --needed > ../needed.json
+          python3 -I "$GITHUB_WORKSPACE/.github/leantar-fork/check.py" ../needed.json
+          "$ZAN" --json cache get > ../all.json
+          python3 -I "$GITHUB_WORKSPACE/.github/leantar-fork/check.py" ../all.json
+      - name: Build the project, with nothing of Mathlib to build
+        run: |
+          cd "$RUNNER_TEMP/demo"
+          "$ZAN" build

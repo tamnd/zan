@@ -6,6 +6,7 @@
 //! that depends on Mathlib. To add a backend, add a variant to [`Backend`]
 //! and a branch in [`get`].
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ use zan_version::{LeanRelease, Pre, ToolchainName};
 
 use crate::Output;
 use crate::active;
+use crate::leantar::{self, Failure, Fork, Plan};
 use crate::toolchain::Context;
 
 /// The shortest time between two progress updates.
@@ -269,11 +271,43 @@ impl Toolchain<'_, '_> {
     fn leantar(&self) -> Leantar<'_> {
         match self {
             Toolchain::Lake(dir) | Toolchain::Ready(dir) => Leantar::at(leantar_in(dir)),
-            Toolchain::Installing(install) => Leantar::later(
-                move || install.wait().as_deref().ok().map(leantar_in),
-                move || matches!(install.poll(), Some(Err(_))),
-            ),
+            Toolchain::Installing(_) => {
+                Leantar::later(move || self.wait_leantar(), move || self.leantar_failed())
+            }
         }
+    }
+
+    /// The path of the `leantar` of the toolchain. This waits for the
+    /// install.
+    fn wait_leantar(&self) -> Option<PathBuf> {
+        match self {
+            Toolchain::Lake(dir) | Toolchain::Ready(dir) => Some(leantar_in(dir)),
+            Toolchain::Installing(install) => install.wait().as_deref().ok().map(leantar_in),
+        }
+    }
+
+    /// The install failed, so the toolchain has no `leantar`. This does
+    /// not wait.
+    fn leantar_failed(&self) -> bool {
+        matches!(self, Toolchain::Installing(install) if matches!(install.poll(), Some(Err(_))))
+    }
+
+    /// The `leantar` for the unpack: the fork if zan has it or gets it in
+    /// time, else the one of the toolchain. When the fork does not start
+    /// or fails on a batch, the one of the toolchain unpacks that batch
+    /// again and the rest of the `get`.
+    fn leantar_with<'f>(&'f self, fork: &'f Fork) -> Leantar<'f> {
+        if fork.off() {
+            return self.leantar();
+        }
+        let own = match fork.ready() {
+            Some(path) => Leantar::at(path.to_path_buf()),
+            None => Leantar::later(
+                move || fork.wait().map(Path::to_path_buf),
+                move || fork.failed(),
+            ),
+        };
+        own.or_else(self.leantar())
     }
 }
 
@@ -476,18 +510,7 @@ fn mathlib(
     let (settings, warnings) =
         MathlibSettings::from_lookup(lookup).map_err(|e| e.to_diagnostic())?;
     let project = open_project(root, toolchain, store_root, global, out)?;
-    // In Mathlib itself, each module is a module of the project.
-    let full;
-    let options = if options.needed && project.is_mathlib() {
-        out.summary("This project is Mathlib, so zan gets all of the Mathlib cache");
-        full = Options {
-            needed: false,
-            ..options.clone()
-        };
-        &full
-    } else {
-        options
-    };
+    let options: &Options = &all_in_mathlib(&project, options, out);
 
     let (cache_dir, staging, store) = if let Some(dir) = user_cache_dir() {
         (dir, None, None)
@@ -522,34 +545,39 @@ fn mathlib(
         toolchain: name,
         now,
     };
-    // A toolchain that is not installed yet had no record. A project that
-    // links a build tree for the first time needs the full `get`.
-    if let Some(dir) = toolchain.known()
-        && (shared.is_none() || tree::record(project.root()).is_some())
-        && let Some(summary) =
-            zan_cache_mathlib::fresh(&project, options, &cache_dir, &leantar_in(dir))
+    let plan = Plan::new(name, store_root, global)?;
+    // A project that links a build tree for the first time needs the full
+    // `get`.
+    let linked = shared.is_none() || tree::record(project.root()).is_some();
+    if let Some(summary) = linked
+        .then(|| fresh(&project, toolchain, &plan, options, &cache_dir))
+        .flatten()
     {
         if let Some(home) = &home {
             projects::note_use(home, record);
         }
-        report(out, &display, &summary, options.needed, started, mirrored);
+        let used = plan.installed().is_some();
+        report(
+            out,
+            &display,
+            &summary,
+            options.needed,
+            started,
+            mirrored,
+            used,
+        );
         save_record(&project, name, &summary, options);
         return Ok(Got::Done);
     }
+    let fork = start_fork(plan, global, toolchain, &display);
 
-    // Mathlib's own `get` reads the same servers. It does not know the
-    // mirrors of zan, and offline it cannot work.
-    let own_server = settings.get_url.is_none()
-        && settings.cache_from.is_none()
-        && settings.base_url == DEFAULT_BASE_URL
-        && !mirrored
-        && !global.offline;
+    let own_server = own_server(&settings, mirrored, global.offline);
     let client = crate::net::client(global)?;
     let cx = MathlibContext {
         client: &client,
         cache_dir,
         staging,
-        leantar: toolchain.leantar(),
+        leantar: toolchain.leantar_with(&fork),
         settings,
         hash_dir: Some(
             store_root
@@ -562,6 +590,7 @@ fn mathlib(
     let _use_lock = use_lock(&cx, out)?;
     let result = zan_cache_mathlib::get(&project, options, &cx, &|event| display.event(event));
     display.clear();
+    fork_failed(&display, &fork, &cx.leantar);
     let summary = match checked(result, toolchain, global.offline, own_server, mirrored)? {
         Ok(summary) => summary,
         Err(got) => return Ok(got),
@@ -574,7 +603,15 @@ fn mathlib(
             display.warning(&e.to_string());
         }
     }
-    report(out, &display, &summary, options.needed, started, mirrored);
+    report(
+        out,
+        &display,
+        &summary,
+        options.needed,
+        started,
+        mirrored,
+        fork.used(),
+    );
     save_record(&project, name, &summary, options);
     Ok(Got::Done)
 }
@@ -653,6 +690,62 @@ fn checked(
         .hint("Check MATHLIB_CACHE_GET_URL, MATHLIB_CACHE_BASE_URL, MATHLIB_CACHE_FROM and the mirrors, or unset them to use the cache server of Mathlib"));
     }
     Ok(Ok(summary))
+}
+
+/// Start to get the fork with `plan`. When zan knows the toolchain, the
+/// wait for `leantar` is the wait for this download.
+fn start_fork(
+    plan: Plan,
+    global: &GlobalArgs,
+    toolchain: &Toolchain<'_, '_>,
+    display: &Display<'_>,
+) -> Fork {
+    let fork = plan.start(global);
+    if fork.fetching() && toolchain.known().is_some() {
+        display.wait_for(format!("the download of leantar {}", leantar::TAG));
+    }
+    fork
+}
+
+/// Mathlib's own `get` reads the same servers as zan with `settings`. It
+/// does not know the mirrors of zan, and offline it cannot work.
+fn own_server(settings: &MathlibSettings, mirrored: bool, offline: bool) -> bool {
+    settings.get_url.is_none()
+        && settings.cache_from.is_none()
+        && settings.base_url == DEFAULT_BASE_URL
+        && !mirrored
+        && !offline
+}
+
+/// The options for `project`. In Mathlib itself, each module is a module
+/// of the project, so `--needed` gets all of the cache.
+fn all_in_mathlib<'o>(project: &Project, options: &'o Options, out: &Output) -> Cow<'o, Options> {
+    if options.needed && project.is_mathlib() {
+        out.summary("This project is Mathlib, so zan gets all of the Mathlib cache");
+        Cow::Owned(Options {
+            needed: false,
+            ..options.clone()
+        })
+    } else {
+        Cow::Borrowed(options)
+    }
+}
+
+/// The summary of the last `get`, if its record says that nothing changed.
+/// The key of the record has the path of the `leantar` that the last `get`
+/// used. A toolchain that is not installed yet had no record.
+fn fresh(
+    project: &Project,
+    toolchain: &Toolchain<'_, '_>,
+    plan: &Plan,
+    options: &Options,
+    cache_dir: &Path,
+) -> Option<zan_cache_mathlib::Summary> {
+    let dir = toolchain.known()?;
+    let program = plan
+        .installed()
+        .map_or_else(|| leantar_in(dir), Path::to_path_buf);
+    zan_cache_mathlib::fresh(project, options, cache_dir, &program)
 }
 
 /// Replace each build file of the project at `root` that a Mathlib build
@@ -785,7 +878,32 @@ pub(crate) fn is_root() -> bool {
     euid == 0
 }
 
-/// Print what a `get` did.
+/// Tell why zan did not use the `leantar` of tamnd/leantar. A wrong
+/// SHA-256 is a warning, because the release or the download is bad.
+///
+/// When the fork did not start, zan removes it from the store, so that
+/// the next `get` downloads it again. A file that a power loss left
+/// empty would else stay there, and each `get` would fall back.
+fn fork_failed(display: &Display<'_>, fork: &Fork, leantar: &Leantar<'_>) {
+    if let Some(failure) = fork.failure() {
+        let line = format!("{failure}. zan used the `leantar` of the toolchain");
+        match failure {
+            Failure::Hash { .. } => display.warning(&line),
+            _ => display.event(MathlibEvent::Detail(line)),
+        }
+    }
+    if leantar.not_started()
+        && let Some(path) = fork.forget()
+    {
+        display.event(MathlibEvent::Detail(format!(
+            "zan removed `{}`, because it did not start, so the next `get` downloads it again",
+            path.display()
+        )));
+    }
+}
+
+/// Print what a `get` did. `fork` tells if it used the `leantar` of
+/// tamnd/leantar.
 fn report(
     out: &Output,
     display: &Display<'_>,
@@ -793,11 +911,14 @@ fn report(
     needed: bool,
     started: Instant,
     mirrored: bool,
+    fork: bool,
 ) {
     let elapsed = started.elapsed();
     let mut event = Event::new("cache.got", out.elapsed_ms())
         .field("backend", "mathlib")
-        .field("needed", needed);
+        .field("needed", needed)
+        .field("leantar", if fork { "fork" } else { "toolchain" })
+        .field("leantar_failures", summary.leantar_failures);
     if let Some(all) = summary.all {
         event = event.field("all", all);
     }
@@ -1077,6 +1198,9 @@ struct Display<'a> {
     out: &'a Output,
     /// The name of the toolchain, for the line of the wait for its install.
     toolchain: &'a str,
+    /// What the `get` waits for when it needs `leantar`, if it is not the
+    /// install of the toolchain.
+    waits_for: OnceLock<String>,
     started: Instant,
     state: Mutex<State>,
 }
@@ -1097,6 +1221,7 @@ impl<'a> Display<'a> {
         Self {
             out,
             toolchain,
+            waits_for: OnceLock::new(),
             started: Instant::now(),
             state: Mutex::new(State::default()),
         }
@@ -1274,13 +1399,19 @@ impl<'a> Display<'a> {
 
     /// The downloads are done, and the unpack waits for the install. The
     /// install shows no progress, so without this line zan looks stuck.
+    /// Say that the `get` waits for `what`, not for the install of the
+    /// toolchain, when it needs `leantar`.
+    fn wait_for(&self, what: String) {
+        let _ = self.waits_for.set(what);
+    }
+
     fn draw_wait(&self, state: &mut State) {
         if self.out.progress {
-            let _ = write!(
-                io::stderr().lock(),
-                "\r\x1b[2KWaiting for the install of {} to finish",
-                self.toolchain,
+            let what = self.waits_for.get().map_or_else(
+                || format!("the install of {}", self.toolchain),
+                Clone::clone,
             );
+            let _ = write!(io::stderr().lock(), "\r\x1b[2KWaiting for {what} to finish");
             state.drawn = true;
         }
     }
