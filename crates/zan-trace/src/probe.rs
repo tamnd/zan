@@ -186,8 +186,12 @@ thread_local! {
     /// The parent directories that this run looked at, while a [`Run`]
     /// lives. A fact that is older than the use is safe: a change after
     /// it changes the fact.
-    static DIRS: RefCell<Option<HashMap<PathBuf, Seen>>> = const { RefCell::new(None) };
+    static DIRS: RefCell<Option<Dirs>> = const { RefCell::new(None) };
 }
+
+/// The facts of the parent directories of a run, with a fast hash: the
+/// map is only in memory.
+type Dirs = HashMap<PathBuf, Seen, foldhash::fast::FixedState>;
 
 /// One run on this thread: the facts of the parent directories are taken
 /// once while this lives.
@@ -197,7 +201,7 @@ pub(crate) struct Run(());
 impl Run {
     /// Start a run on this thread.
     pub(crate) fn start() -> Run {
-        DIRS.with(|d| *d.borrow_mut() = Some(HashMap::new()));
+        DIRS.with(|d| *d.borrow_mut() = Some(Dirs::default()));
         Run(())
     }
 }
@@ -249,6 +253,12 @@ fn recording() -> bool {
 fn push(path: &Path, seen: Seen) {
     with(|s| {
         s.spoiled |= matches!(seen, Seen::Error(_));
+        // A module looks at the same directory for each of its files in
+        // it: its fact is kept once.
+        let mut near = s.facts.iter().rev().take(8);
+        if near.any(|f| f.seen == seen && f.path == path) {
+            return;
+        }
         s.facts.push(Fact {
             path: path.to_path_buf(),
             seen,
@@ -586,7 +596,8 @@ mod tests {
         let (facts, spoiled) = rec.take();
         assert!(!spoiled);
         let paths: Vec<&Path> = facts.iter().map(|f| f.path.as_path()).collect();
-        assert_eq!(paths, [file.as_path(), dir.path(), dir.path()]);
+        // The fact of the directory comes once for its two entries.
+        assert_eq!(paths, [file.as_path(), dir.path()]);
         assert!(matches!(facts[0].seen, Seen::Here(fp) if fp.size == 1));
         drop(rec);
         assert!(exists(&file));

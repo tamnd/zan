@@ -18,6 +18,10 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "deriv
 clap_complete = "4.6.12"
 clap_complete_nushell = "4.6.3"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+# A fast hash and a table that takes it, for the facts of the trace index
+# in memory. Both are in the tree of serde_json already.
+foldhash = { version = "0.2.0", default-features = false }
+hashbrown = { version = "0.17.2", default-features = false }
 libc = "0.2.192"
 # The default feature uses FSEvents on macOS.
 notify = "9.0.1"
