@@ -91,6 +91,28 @@ impl Fp {
         }
     }
 
+    /// The fingerprint in a `stat` of libc, with the casts of
+    /// `std::os::unix::fs::MetadataExt`, so that it is [`Fp::of`] of the
+    /// same file.
+    #[cfg(unix)]
+    #[allow(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_lossless,
+        clippy::unnecessary_cast,
+        reason = "the types of a stat differ by system; std casts them so"
+    )]
+    pub(crate) fn of_stat(st: &libc::stat) -> Fp {
+        Fp {
+            dev: st.st_dev as u64,
+            ino: st.st_ino as u64,
+            mode: st.st_mode as u32,
+            size: st.st_size as u64,
+            mtime: (st.st_mtime as i64, st.st_mtime_nsec as i64),
+            ctime: (st.st_ctime as i64, st.st_ctime_nsec as i64),
+        }
+    }
+
     /// The later of the two times, in nanoseconds since 1970.
     pub(crate) fn newest_ns(&self) -> i128 {
         let ns = |(s, n): (i64, i64)| i128::from(s) * 1_000_000_000 + i128::from(n);
@@ -123,6 +145,24 @@ impl Seen {
 /// `stat` of a path, following symbolic links.
 pub(crate) fn stat(path: &Path) -> Seen {
     Seen::of(&std::fs::metadata(path))
+}
+
+/// `stat` of the entry `name` of the directory `dir`, following symbolic
+/// links: [`stat`] of the path of the entry, with no path to build.
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "std has no fstatat")]
+pub(crate) fn stat_at(dir: &std::os::fd::OwnedFd, name: &std::ffi::CStr) -> Seen {
+    use std::os::fd::AsRawFd as _;
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `name` ends in a 0 byte, `st` has room for a stat, and
+    // `dir` is an open descriptor.
+    let got = unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), 0) };
+    if got != 0 {
+        return Seen::of(&Err(io::Error::last_os_error()));
+    }
+    // SAFETY: fstatat filled `st`.
+    let st = unsafe { st.assume_init() };
+    Seen::Here(Fp::of_stat(&st))
 }
 
 /// One fact: what a `stat` of the path gave before zan used it.
@@ -421,9 +461,117 @@ pub(crate) fn follow(path: &Path) -> io::Result<Metadata> {
     result
 }
 
+/// The kind of file system of `dir` if it is on the network or in user
+/// space (NFS, SMB, FUSE, 9p, the shared folders of a virtual machine).
+/// Such a file system can keep the time of a directory when an entry
+/// changes, and its clock is not the clock of zan, so the index is off
+/// there. `None` for a local file system, or if zan cannot tell.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(unsafe_code, reason = "std has no statfs")]
+pub(crate) fn remote(dir: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` ends in a 0 byte, and `st` has room for a statfs.
+    if unsafe { libc::statfs(path.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statfs filled `st`.
+    let st = unsafe { st.assume_init() };
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::unnecessary_cast,
+        reason = "the type differs by system, and the magic numbers have 32 bits"
+    )]
+    let magic = st.f_type as u32;
+    let kind = match magic {
+        0x6969 => "nfs",
+        0x517b => "smb",
+        0xff53_4d42 => "cifs",
+        0xfe53_4d42 => "smb2",
+        0x6573_5546 => "fuse",
+        0x0102_1997 => "9p",
+        0x00c3_6400 => "ceph",
+        0x5346_414f => "afs",
+        0x7375_7245 => "coda",
+        0x564c => "ncp",
+        0x0bd0_0bd0 => "lustre",
+        0x4750_4653 => "gpfs",
+        0x786f_4256 => "vboxsf",
+        0x7c7c_6673 => "prl_fs",
+        _ => return None,
+    };
+    Some(kind.to_owned())
+}
+
+/// The kind of file system of `dir` if it is on the network or in user
+/// space: it is not local, or it is FUSE. Such a file system can keep the
+/// time of a directory when an entry changes, and its clock is not the
+/// clock of zan, so the index is off there. `None` for a local file
+/// system, or if zan cannot tell.
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code, reason = "std has no statfs")]
+pub(crate) fn remote(dir: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `path` ends in a 0 byte, and `st` has room for a statfs.
+    if unsafe { libc::statfs(path.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statfs filled `st`.
+    let st = unsafe { st.assume_init() };
+    let kind: String = st
+        .f_fstypename
+        .iter()
+        .map(|c| c.to_ne_bytes()[0])
+        .take_while(|&b| b != 0)
+        .map(char::from)
+        .collect();
+    let local = i64::from(st.f_flags) & i64::from(libc::MNT_LOCAL) != 0;
+    (!local || kind.contains("fuse")).then_some(kind)
+}
+
+/// The kind of file system of `dir` if it is on the network: zan cannot
+/// tell on this system.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+pub(crate) fn remote(_: &Path) -> Option<String> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stat_from_the_directory_is_the_stat_of_the_path() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir(dir.path().join("d")).unwrap_or_else(|e| panic!("{e}"));
+        std::os::unix::fs::symlink(&file, dir.path().join("l")).unwrap_or_else(|e| panic!("{e}"));
+        std::os::unix::fs::symlink(dir.path().join("none"), dir.path().join("dangling"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let open = std::fs::File::open(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+        let fd = std::os::fd::OwnedFd::from(open);
+        for name in ["f", "d", "l", "dangling", "none"] {
+            let path = dir.path().join(name);
+            let c = std::ffi::CString::new(Path::new(name).as_os_str().as_bytes())
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(stat_at(&fd, &c), stat(&path), "{name}");
+        }
+        assert_eq!(stat(&dir.path().join("dangling")), Seen::Absent);
+        assert!(matches!(stat(&dir.path().join("d")), Seen::Here(_)));
+    }
+
+    #[test]
+    fn a_temporary_directory_is_local() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(remote(dir.path()), None);
+    }
 
     #[test]
     fn facts_are_recorded_only_while_a_recording_lives() {

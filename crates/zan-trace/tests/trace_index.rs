@@ -201,15 +201,25 @@ fn compare(ws: &Workspace, config: &IndexConfig, at: &str) -> IndexStats {
 }
 
 /// A run with no change since the last one, after the settle time: it
-/// must take modules from the index.
-fn no_change(ws: &Workspace, config: &IndexConfig, at: &str) {
+/// must take modules from the index, and the kept answer if the run
+/// before it kept one. The value says if it took the answer.
+fn no_change(ws: &Workspace, config: &IndexConfig, at: &str) -> bool {
     settle();
-    compare(ws, config, at);
+    let first = compare(ws, config, at);
     let again = compare(ws, config, at);
     assert!(
         again.loaded && again.reused > 0,
         "{at}, no change: {again:?}"
     );
+    if first.answered || kept(&first) {
+        assert!(again.answered, "{at}, no change: {first:?} {again:?}");
+    }
+    again.answered
+}
+
+/// Whether a run kept its answer.
+fn kept(stats: &IndexStats) -> bool {
+    stats.notes.iter().any(|n| n.starts_with("kept the answer"))
 }
 
 fn debug(reports: &[Report]) -> String {
@@ -282,7 +292,9 @@ fn checkout(p: &Project) {
     tree(&p.root, &mut files, &mut dirs);
     for path in files.iter().chain(&dirs) {
         let old = p.pristine.join(path.strip_prefix(&p.root).unwrap());
-        if path.is_dir() && !old.is_dir() {
+        if is_link(path) {
+            zan_fs::remove_file(path).unwrap();
+        } else if path.is_dir() && !old.is_dir() {
             zan_fs::remove_dir_all(path).unwrap();
         } else if !path.is_dir() && !old.is_file() && path.exists() {
             zan_fs::remove_file(path).unwrap();
@@ -300,6 +312,11 @@ fn checkout(p: &Project) {
     }
 }
 
+fn is_link(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+}
+
 /// One random change. The value says what it was.
 fn step(p: &Project, ws: &mut Workspace, rng: &mut Rng, n: usize) -> String {
     let (mut files, mut dirs) = (Vec::new(), Vec::new());
@@ -309,14 +326,18 @@ fn step(p: &Project, ws: &mut Workspace, rng: &mut Rng, n: usize) -> String {
         return "checkout".to_owned();
     }
     let file = files[rng.below(files.len())].clone();
-    match rng.below(15) {
-        k @ 0..=6 => change_file(p, &file, k, rng),
-        7 => {
+    match rng.below(20) {
+        _ if is_link(&file) => {
             checkout(p);
             "checkout".to_owned()
         }
-        k @ 8..=10 => change_glob(p, &files, k, rng, n),
-        11 => {
+        k @ 0..=11 => change_file(p, &file, k, rng, n),
+        12 => {
+            checkout(p);
+            "checkout".to_owned()
+        }
+        k @ 13..=15 => change_glob(p, &files, k, rng, n),
+        16 => {
             let args = &mut ws.packages[1].libs[0].lean_args;
             if args.len() > 1 {
                 args.pop();
@@ -325,7 +346,7 @@ fn step(p: &Project, ws: &mut Workspace, rng: &mut Rng, n: usize) -> String {
             }
             "lakefile option".to_owned()
         }
-        12 => {
+        17 => {
             let githash = &mut ws.toolchain.githash;
             if githash.ends_with('0') {
                 githash.pop();
@@ -334,7 +355,7 @@ fn step(p: &Project, ws: &mut Workspace, rng: &mut Rng, n: usize) -> String {
             }
             "toolchain".to_owned()
         }
-        13 => {
+        18 => {
             let checkout = &mut ws.packages[0].libs[0].checkout;
             *checkout = match checkout {
                 None => Some("another commit".to_owned()),
@@ -347,7 +368,7 @@ fn step(p: &Project, ws: &mut Workspace, rng: &mut Rng, n: usize) -> String {
 }
 
 /// A change of one file, as change `k` says.
-fn change_file(p: &Project, file: &Path, k: usize, rng: &mut Rng) -> String {
+fn change_file(p: &Project, file: &Path, k: usize, rng: &mut Rng, n: usize) -> String {
     let shown = file.strip_prefix(&p.root).unwrap().display().to_string();
     match k {
         0 | 1 => {
@@ -381,7 +402,7 @@ fn change_file(p: &Project, file: &Path, k: usize, rng: &mut Rng) -> String {
             zan_fs::remove_file(file).unwrap();
             format!("delete {shown}")
         }
-        _ => {
+        6 => {
             let link = p.root.join("other-name");
             std::fs::hard_link(file, &link).unwrap();
             let mut bytes = std::fs::read(&link).unwrap();
@@ -390,7 +411,60 @@ fn change_file(p: &Project, file: &Path, k: usize, rng: &mut Rng) -> String {
             zan_fs::remove_file(&link).unwrap();
             format!("write through a hard link {shown}")
         }
+        k => replace_file(p, file, k, n),
     }
+}
+
+/// A change of the inode or of the type of one file, as change `k` says.
+fn replace_file(p: &Project, file: &Path, k: usize, n: usize) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let shown = file.strip_prefix(&p.root).unwrap().display().to_string();
+    match k {
+        7 => {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+            let new = if mode == 0o600 { 0o644 } else { 0o600 };
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(new)).unwrap();
+            format!("chmod {new:o} {shown}")
+        }
+        8 => {
+            let old = mtime(file);
+            let bytes = std::fs::read(file).unwrap();
+            zan_fs::remove_file(file).unwrap();
+            std::fs::write(file, bytes).unwrap();
+            set_mtime(file, old);
+            format!("delete and make again {shown}")
+        }
+        9 => {
+            zan_fs::remove_file(file).unwrap();
+            std::fs::create_dir(file).unwrap();
+            format!("a folder for the file {shown}")
+        }
+        10 => {
+            zan_fs::remove_file(file).unwrap();
+            std::os::unix::fs::symlink(p.root.join(format!("nowhere{n}")), file).unwrap();
+            format!("a dangling link for the file {shown}")
+        }
+        _ => {
+            let Some(hash) = file
+                .extension()
+                .filter(|e| *e == "hash")
+                .map(|_| file.to_path_buf())
+            else {
+                return "not a hash file".to_owned();
+            };
+            other_hash(&hash);
+            format!("another hash in {shown}")
+        }
+    }
+}
+
+/// Another hash in a `.hash` file, with the same length.
+fn other_hash(path: &Path) {
+    let mut text = std::fs::read_to_string(path).unwrap();
+    let last = if text.ends_with('0') { '1' } else { '0' };
+    text.pop();
+    text.push(last);
+    std::fs::write(path, text).unwrap();
 }
 
 /// A change in the directory of the glob `Pmod.*`, as change `k` says.
@@ -398,11 +472,11 @@ fn change_glob(p: &Project, files: &[PathBuf], k: usize, rng: &mut Rng, n: usize
     let glob_dir = p.root.join("pmod").join("Pmod");
     std::fs::create_dir_all(&glob_dir).unwrap();
     match k {
-        8 => {
+        13 => {
             std::fs::write(glob_dir.join(format!("New{n}.lean")), "import Pmod.A\n").unwrap();
             "new module".to_owned()
         }
-        9 => {
+        14 => {
             let sub = glob_dir.join(format!("Sub{n}"));
             std::fs::create_dir_all(&sub).unwrap();
             std::fs::write(sub.join("X.lean"), "import Pmod.D\n").unwrap();
@@ -446,7 +520,7 @@ fn random_changes_give_the_same_reports() {
     let config = p.config();
     let mut ws = workspace(&p.root);
     let mut rng = Rng(seed);
-    let (mut reused, mut stored) = (0, 0);
+    let (mut reused, mut stored, mut answered) = (0, 0, 0);
     compare(&ws, &config, &format!("seed {seed}, first run"));
     for n in 0..usize::try_from(steps).unwrap() {
         let what = step(&p, &mut ws, &mut rng, n);
@@ -459,13 +533,132 @@ fn random_changes_give_the_same_reports() {
         let stats = compare(&ws, &config, &at);
         reused += stats.reused;
         stored += stats.stored;
+        answered += usize::from(stats.answered);
         if n % 25 == 24 {
-            no_change(&ws, &config, &at);
+            answered += usize::from(no_change(&ws, &config, &at));
         }
     }
     if steps >= 50 {
-        assert!(stored > 0 && reused > 0, "seed {seed}: {stored} {reused}");
+        assert!(
+            stored > 0 && reused > 0 && answered > 0,
+            "seed {seed}: {stored} {reused} {answered}"
+        );
     }
+}
+
+/// Each change of a fact that a report depends on: after it, the run does
+/// not take the kept answer. The workspace goes back after each change,
+/// and the answer comes back.
+#[test]
+fn a_kept_answer_is_taken_only_while_nothing_changes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = Project::new();
+    let config = p.config();
+    let mut ws = workspace(&p.root);
+    let dep = p.root.join("dep");
+    let trace = dep.join("Dep.trace");
+    let olean = dep.join("Dep.olean");
+    let hash = dep.join("Dep.olean.hash");
+    assert!(olean.is_file() && hash.is_file());
+    let mut rng = Rng(11);
+    let mut write_in_place = |path: &Path| {
+        let mut bytes = std::fs::read(path).unwrap();
+        same_size(&mut bytes, &mut rng);
+        std::fs::write(path, bytes).unwrap();
+    };
+    assert!(no_change(&ws, &config, "start"));
+    let changes: [(&str, &dyn Fn()); 8] = [
+        ("touch", &|| set_mtime(&trace, SystemTime::now())),
+        ("chmod", &|| {
+            std::fs::set_permissions(&trace, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }),
+        ("delete and make again", &|| {
+            let old = mtime(&olean);
+            zan_fs::remove_file(&olean).unwrap();
+            std::fs::write(&olean, b"other bytes").unwrap();
+            set_mtime(&olean, old);
+        }),
+        ("an output replaced by a folder", &|| {
+            zan_fs::remove_file(&olean).unwrap();
+            std::fs::create_dir(&olean).unwrap();
+        }),
+        ("an output replaced by a dangling link", &|| {
+            zan_fs::remove_file(&olean).unwrap();
+            std::os::unix::fs::symlink(dep.join("nowhere"), &olean).unwrap();
+        }),
+        ("write through a hard link", &|| {
+            let link = p.root.join("other-name");
+            std::fs::hard_link(&trace, &link).unwrap();
+            let mut bytes = std::fs::read(&link).unwrap();
+            bytes.push(b' ');
+            std::fs::write(&link, bytes).unwrap();
+            zan_fs::remove_file(&link).unwrap();
+        }),
+        ("a .hash without its .trace", &|| other_hash(&hash)),
+        ("delete", &|| zan_fs::remove_file(&trace).unwrap()),
+    ];
+    write_in_place(&trace);
+    let stats = compare(&ws, &config, "write in place");
+    assert!(!stats.answered, "write in place: {stats:?}");
+    for (what, change) in changes {
+        checkout(&p);
+        std::fs::set_permissions(&trace, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(no_change(&ws, &config, what), "before {what}");
+        change();
+        let first = compare(&ws, &config, what);
+        assert!(!first.answered, "{what}: {first:?}");
+        // A new state that may be kept at once, such as a file that is not
+        // there, gives a new answer; the old answer is never taken.
+        settle();
+        let again = compare(&ws, &config, what);
+        assert_eq!(again.answered, kept(&first), "{what}, settled: {again:?}");
+    }
+    checkout(&p);
+    assert!(no_change(&ws, &config, "back"));
+    // A clone that Lake moves to another commit first.
+    ws.packages[0].libs[0].checkout = Some("another commit".to_owned());
+    assert!(!no_change(&ws, &config, "another commit"));
+    ws.packages[0].libs[0].checkout = None;
+    assert!(no_change(&ws, &config, "the commit back"));
+    // A lakefile that zan sees only in part: the answer of the whole
+    // lakefile is not taken.
+    ws.packages[0].libs[0].hidden = Some("a part".to_owned());
+    let hidden = compare(&ws, &config, "a hidden part");
+    assert!(!hidden.answered, "a hidden part: {hidden:?}");
+    ws.packages[0].libs[0].hidden = None;
+    assert!(no_change(&ws, &config, "no hidden part"));
+    // A cut answer, as a run that was killed while it wrote would leave if
+    // the write were not atomic: the run computes the reports and keeps a
+    // new answer.
+    let answers = answers(&config);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let bytes = std::fs::read(&answers[0]).unwrap();
+    std::fs::write(&answers[0], &bytes[..bytes.len() / 2]).unwrap();
+    let (with, stats) = trace_workspace_with(&ws, &config);
+    assert_eq!(debug(&with), debug(&trace_workspace(&ws)), "a cut answer");
+    assert!(!stats.answered && kept(&stats), "a cut answer: {stats:?}");
+    assert!(
+        stats
+            .notes
+            .iter()
+            .any(|n| n.starts_with("the kept answer is not used")),
+        "a cut answer: {stats:?}"
+    );
+    assert!(no_change(&ws, &config, "after a cut answer"));
+}
+
+/// The answer files beside the index.
+fn answers(config: &IndexConfig) -> Vec<PathBuf> {
+    let name = config.path.file_name().unwrap().to_string_lossy();
+    let prefix = format!("{name}-answer-");
+    std::fs::read_dir(config.path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
+        })
+        .collect()
 }
 
 #[test]

@@ -28,11 +28,12 @@ use zan_hash::Hash;
 use zan_imports::{Header, Name, Part};
 
 use crate::ahead::{self, Files};
+use crate::answer;
 use crate::epoch::Epoch;
 use crate::fetch::{self, Action, Fetched, Restore, Saved};
 use crate::file::{Form, Input, InputValue, TraceFile};
 use crate::import::{ExportInfo, ImportInfo, ResolvedImport};
-use crate::index::{Index, IndexConfig, IndexStats};
+use crate::index::{self, Index, IndexConfig, IndexStats};
 use crate::known::{KnownDep, KnownJob};
 use crate::module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
@@ -387,12 +388,44 @@ pub fn trace_workspace_with(ws: &Workspace, config: &IndexConfig) -> (Vec<Report
         return (run(ws, None), stats);
     }
     let start = std::time::Instant::now();
-    let mut session = Session::open(ws, config, &mut stats);
+    if let Some(kind) = config.path.parent().and_then(probe::remote) {
+        stats.notes.push(format!(
+            "the trace index is not used: it is on a network file system or in user space ({kind})"
+        ));
+        return (run(ws, None), stats);
+    }
+    let key = index::key(ws, &config.salt);
+    let place = if answer::checks_out(ws) {
+        stats
+            .notes
+            .push("no answer: Lake checks out the commit of a package first".to_owned());
+        None
+    } else {
+        answer::Place::new(config, ws, &key)
+    };
+    if let Some(place) = &place {
+        match answer::take(place, std::time::SystemTime::now()) {
+            Ok((reports, facts)) => {
+                stats.loaded = true;
+                stats.answered = true;
+                stats.reused = reports.len();
+                stats.notes.push(format!(
+                    "nothing changed: {facts} facts are the same, in {:.1?}",
+                    start.elapsed()
+                ));
+                return (reports, stats);
+            }
+            Err(why) => stats
+                .notes
+                .push(format!("the kept answer is not used: {why}")),
+        }
+    }
+    let mut session = Session::open(config, key, place, &mut stats);
     let opened = start.elapsed();
     let reports = run(ws, session.as_mut());
     let ran = start.elapsed();
     if let Some(session) = session {
-        session.finish(&mut stats);
+        session.finish(&mut stats, &reports);
     }
     stats.notes.push(format!(
         "times: open {opened:.1?}, run {:.1?}, finish {:.1?}",

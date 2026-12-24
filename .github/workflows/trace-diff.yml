@@ -1387,13 +1387,13 @@ jobs:
           {
             echo "### The trace index"
             echo
-            echo "| target | modules | no-op, index | no-op, no index | first run, index / no index | one edit, index / no index | cold, index / no index |"
-            echo "| --- | --- | --- | --- | --- | --- | --- |"
+            echo "| target | modules | no-op, index | no-op, frozen, no answer / answer | no-op, no index | first run, index / no index | one edit, index / no index | cold, index / no index |"
+            echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
           } >> "$GITHUB_STEP_SUMMARY"
           for t in "$small" Mathlib; do
             echo "::group::$t"
             n=$(zan --json plan --no-index "$t" | jq 'select(.type == "result") | [.data.counts[]] | add')
-            rm -f "$index"
+            rm -f "$index" "$index"-answer-*
             # The settle time: the index keeps no fact newer than 4 s.
             sleep 5
             same "$t" "$t"
@@ -1404,19 +1404,30 @@ jobs:
             if [ -z "$notes" ] || grep -qE ' 0 modules reused|damaged|checksum' <<< "$notes"; then
               fail "$t: a run with no change did not use the index"
             fi
+            grep -q 'nothing changed' <<< "$notes" \
+              || fail "$t: a run with no change did not take the kept answer"
             noop=$(ZAN_TRACE_INDEX=1 times 100 "$t" | stats)
+            # The index with no kept answer. A run with --frozen keeps no
+            # answer, so each run reads the index. The same frozen run with
+            # the answer is the fair compare.
+            rm -f "$index"-answer-*
+            slow=$(ZAN_TRACE_INDEX=1 times 50 --frozen "$t" | stats)
+            ! compgen -G "$index-answer-*" > /dev/null || fail "$t: a frozen run kept an answer"
+            ZAN_TRACE_INDEX=1 zan plan "$t" > /dev/null
+            ZAN_TRACE_INDEX=1 zan -v --frozen plan "$t" 2>&1 > /dev/null | grep 'trace index' | sed 's/^/frozen: /' || true
+            fast=$(ZAN_TRACE_INDEX=1 times 50 --frozen "$t" | stats)
             base=$(times 20 --no-index "$t" | stats)
             # A first run writes the index. In turns with no index.
             : > "$out/first-index.txt"
             : > "$out/first-none.txt"
             for _ in $(seq 10); do
-              rm -f "$index"
+              rm -f "$index" "$index"-answer-*
               ZAN_TRACE_INDEX=1 times 1 "$t" >> "$out/first-index.txt"
               times 1 --no-index "$t" >> "$out/first-none.txt"
             done
             first="$(median < "$out/first-index.txt") / $(median < "$out/first-none.txt") ms"
             # Where the time of a first run goes.
-            rm -f "$index"
+            rm -f "$index" "$index"-answer-*
             ZAN_TRACE_INDEX=1 zan -v plan "$t" 2>&1 > /dev/null | grep 'trace index' | sed 's/^/first run: /' || true
             # One edit of the file of the target: the run computes it and
             # writes all other entries again. Before each edit the index
@@ -1442,14 +1453,14 @@ jobs:
             : > "$out/cold-index.txt"
             : > "$out/cold-none.txt"
             for _ in $(seq 5); do
-              rm -f "$index"
+              rm -f "$index" "$index"-answer-*
               drop_caches
               ZAN_TRACE_INDEX=1 times 1 "$t" >> "$out/cold-index.txt"
               drop_caches
               times 1 --no-index "$t" >> "$out/cold-none.txt"
             done
             cold="$(median < "$out/cold-index.txt") / $(median < "$out/cold-none.txt") ms"
-            echo "| $t | $n | $noop | $base | $first | $edit | $cold |" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "| $t | $n | $noop | $slow / $fast | $base | $first | $edit | $cold |" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "::endgroup::"
           done
 
@@ -1466,9 +1477,10 @@ jobs:
           same revert Mathlib
           sleep 5
           same revert-settled Mathlib
-          rm -f "$index"
+          rm -f "$index" "$index"-answer-*
           ZAN_TRACE_INDEX=1 zan --frozen plan Mathlib > /dev/null
           [ ! -e "$index" ] || fail "frozen: zan plan wrote the index"
+          ! compgen -G "$index-answer-*" > /dev/null || fail "frozen: zan plan kept an answer"
           exit "$status"
       # The time that the build gate adds to `lake build` through the
       # proxy, against the Lake of the toolchain with no proxy, with no
