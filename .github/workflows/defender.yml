@@ -1,0 +1,46 @@
+name: Defender
+
+# Make a first Mathlib project on Windows with the real-time protection of
+# Defender on, and build one file with it (installer/defender.ps1). The
+# summary of the job shows the times. There is no limit for them, because the
+# processor of the runner is not the same in each run.
+#
+# The runner has Windows Server 2025. GitHub has no runner with Windows 11.
+#
+# It writes about 10 GB and takes about 15 minutes, so it runs only one time
+# each week. The script changes a setting of Defender, so no pull request
+# starts this workflow, and the job has no secret.
+
+on:
+  schedule:
+    - cron: "41 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: defender-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  windows:
+    name: First Mathlib project (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build -p zan --release --locked
+      - name: Test with Defender on
+        shell: pwsh
+        run: ./installer/defender.ps1 -Zan target/release/zan.exe
