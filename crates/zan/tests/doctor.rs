@@ -590,6 +590,93 @@ fn a_damaged_record_of_projects_is_z0517() {
     assert_eq!(out.status.code(), Some(0), "{stdout}");
 }
 
+/// A source file that changed in two toolchains is a warning with one
+/// command. The command puts the right content back in both.
+#[test]
+fn a_changed_source_file_of_lean_is_a_warning() {
+    const FILE: &str = "src/lean/Init.lean";
+    let home = Home::new();
+    home.store();
+    let store = zan_store::Store::open(home.root.join("cache"))
+        .unwrap()
+        .sync(false);
+    let names = ["v4.37.1", "v4.37.0"].map(|v| format!("leanprover/lean4:{v}"));
+    let sources = names.clone().map(|name| {
+        let staging = store.staging("test").unwrap();
+        let file = staging.path().join(FILE);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "prelude\n").unwrap();
+        let adopted = store.adopt(staging.path()).unwrap();
+        let receipt = zan_toolchain::Receipt {
+            name: name.clone(),
+            tree: adopted.tree.id(),
+            files: adopted.files,
+            bytes: adopted.bytes,
+        };
+        let path = staging.path().join(zan_toolchain::RECEIPT);
+        fs::write(path, receipt.encode()).unwrap();
+        let dest = home
+            .dir("cache/toolchains-v1")
+            .join(zan_version::dir_name(&name));
+        store.publish_tree(staging, &dest, &adopted.tree).unwrap();
+        dest.join(FILE)
+    });
+    let out = home.run(&[], &[]);
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("2 installed, all trees valid"), "{stdout}");
+
+    // VS Code does the same when the user selects "Overwrite".
+    let mut permissions = fs::metadata(&sources[0]).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&sources[0], permissions).unwrap();
+    fs::write(&sources[0], "changed\n").unwrap();
+    // Do not open the file in the other toolchain before doctor: that
+    // updates its directory entry on NTFS, and hides a check that uses it.
+
+    let out = home.run(&[], &[]);
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "{}, {}: 2 source files of Lean changed, for example ",
+            names[0], names[1]
+        )),
+        "{stdout}"
+    );
+    assert_eq!(fs::read(&sources[1]).unwrap(), b"changed\n");
+    let fix = format!("`zan toolchain install {} {}`", names[0], names[1]);
+    // The store has one object, so the sample of the store check finds it.
+    assert_eq!(stdout.matches(&fix).count(), 2, "{stdout}");
+    let out = home.run(&["--deep"], &[]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert_eq!(stdout.matches(&fix).count(), 2, "{stdout}");
+
+    // The download of the archive replaces the object. This test has no
+    // archive, so it puts only the right object into the store.
+    store.put_bytes(b"prelude\n", false).unwrap();
+    let out = Command::new(home.root.join("bin").join(format!("zan{EXE}")))
+        .args(["toolchain", "install", &names[0], &names[1]])
+        .current_dir(home.root.join("work"))
+        .env("HOME", &home.root)
+        .env("USERPROFILE", &home.root)
+        .env("ZAN_HOME", home.root.join("data"))
+        .env("ZAN_CACHE_DIR", home.root.join("cache"))
+        .env("ZAN_CONFIG_DIR", home.root.join("config"))
+        .env("ELAN_HOME", home.root.join("elan"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    for source in &sources {
+        assert_eq!(fs::read(source).unwrap(), b"prelude\n");
+        assert!(fs::metadata(source).unwrap().permissions().readonly());
+    }
+    let out = home.run(&["--deep"], &[]);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("2 installed, all trees valid"), "{stdout}");
+}
+
 /// Makes a store tree of `rev` in the repository `repo` of the store, with
 /// the file `a.txt` and its index, as a checkout makes it. With `damaged`,
 /// the file then gets other bytes of the same size and the same time, so

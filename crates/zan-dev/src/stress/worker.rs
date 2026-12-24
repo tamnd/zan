@@ -448,7 +448,7 @@ impl Worker {
         let version = self.version();
         let target = zan_toolchain::resolve(version, &self.root, &self.catalogue, Platform::Linux)?;
         match zan_toolchain::install(&self.store, &self.client, &target, &mut |_| {})? {
-            Outcome::Installed(_) => Ok(Done::Ok),
+            Outcome::Installed(_) | Outcome::Repaired { .. } => Ok(Done::Ok),
             Outcome::Present(_) => Ok(Done::Skip("present")),
         }
     }

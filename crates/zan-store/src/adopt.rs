@@ -10,7 +10,7 @@ use std::thread;
 
 use crate::error::Error;
 use crate::id::ObjectId;
-use crate::store::{Step, Store, hash_reader, hook, refresh, remove_file, unique};
+use crate::store::{State, Step, Store, hash_reader, hook, refresh, remove_file, unique};
 use crate::tree::{Entry, Tree};
 
 /// The largest number of threads that hash files.
@@ -66,6 +66,9 @@ impl Store {
     ///   hard-linked into `objects-v1`. The object keeps the time of the file.
     /// - A file whose object is in the store is replaced with a hard link to
     ///   the object, so the data is on disk one time only.
+    /// - A file whose object was changed by another program, for example an
+    ///   editor, replaces the object. The other links to the old object keep
+    ///   the change.
     /// - If the file system refuses hard links, zan copies the data.
     ///
     /// On macOS a file that dyld loads ([`zan_fs::loaded_by_dyld`]) is a
@@ -193,11 +196,13 @@ impl Store {
             }
             None => hash_reader(&file).map_err(Error::io("read", path))?,
         };
-        if self.object_path(&id, exec).is_file() {
+        let state = self.object_state(&id, exec, size)?;
+        if state == State::Good {
             return Ok(Prepared {
                 id,
                 size,
                 ready: false,
+                damaged: false,
             });
         }
         set_read_only_path(path, exec)?;
@@ -208,6 +213,7 @@ impl Store {
             id,
             size,
             ready: true,
+            damaged: state == State::Damaged,
         })
     }
 
@@ -229,8 +235,15 @@ impl Store {
             id,
             size,
             mut ready,
+            damaged,
         } = prepared;
         let target = self.object_path(&id, exec);
+        if damaged {
+            if self.replace_object(path, &target, clone)? {
+                return Ok((id, size, Outcome::Added));
+            }
+            return self.copy_file(path, id, size, exec);
+        }
         for _ in 0..3 {
             if target.is_file()
                 && let Some(outcome) = self.link_existing(&target, path, exec, clone)?
@@ -279,9 +292,76 @@ impl Store {
                 Err(_) => break,
             }
         }
+        self.copy_file(path, id, size, exec)
+    }
+
+    /// Add a copy of `path` as the object. The file stays as it is.
+    fn copy_file(
+        &self,
+        path: &Path,
+        id: ObjectId,
+        size: u64,
+        exec: bool,
+    ) -> Result<(ObjectId, u64, Outcome), Error> {
         let file = File::open(path).map_err(Error::io("open", path))?;
         self.put_reader(file, exec, Some(id))?;
         Ok((id, size, Outcome::Copied))
+    }
+
+    /// Replace the file at `path`, which another program changed, with a
+    /// link to the object. zan first reads the object. If the store does not
+    /// have it, or it is damaged too, the result is `false`, and the file
+    /// stays as it is.
+    ///
+    /// The file changes with one rename. `path` must not be a file that dyld
+    /// loads, because that file cannot be a hard link.
+    pub fn restore_file(&self, path: &Path, id: &ObjectId, exec: bool) -> Result<bool, Error> {
+        match self.verify_object(id, exec) {
+            Ok(()) => {}
+            Err(Error::Corrupt { .. }) => return Ok(false),
+            Err(Error::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        let target = self.object_path(id, exec);
+        if self.link_existing(&target, path, exec, false)?.is_none() {
+            return Ok(false);
+        }
+        set_read_only_path(path, exec)?;
+        Ok(true)
+    }
+
+    /// Replace the damaged object at `target` with a link to `path`, or with
+    /// a clone. The other links to the damaged file keep it. The result is
+    /// `false` if the file system refuses the link or the rename.
+    fn replace_object(&self, path: &Path, target: &Path, clone: bool) -> Result<bool, Error> {
+        let shard = self.shard(target)?;
+        let temp = self.tmp().join(unique("object"));
+        if share(path, &temp, clone).is_err() {
+            return Ok(false);
+        }
+        let mut guard = RemoveTemp(Some(temp.clone()));
+        let _lock = if clone {
+            self.keep_lock()?
+        } else {
+            self.name_lock()?
+        };
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the caller tries again, and not with the name lock"
+        )]
+        if fs::rename(&temp, target).is_err() {
+            return Ok(false);
+        }
+        guard.0 = None;
+        if clone {
+            refresh(target);
+        } else {
+            crate::store::new_name(target);
+        }
+        self.mark_dirty(shard);
+        Ok(true)
     }
 
     /// Replace the file at `path` with a hard link to the object at
@@ -393,6 +473,8 @@ struct Prepared {
     size: u64,
     /// The file is read-only, and synced or waiting for the one `syncfs`.
     ready: bool,
+    /// The store has the object, but with another content.
+    damaged: bool,
 }
 
 /// Run `f` on each item on up to [`MAX_THREADS`] threads. The results are
@@ -459,7 +541,7 @@ fn same_file(_path: &Path, _target: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn set_read_only_path(path: &Path, exec: bool) -> Result<(), Error> {
+pub(crate) fn set_read_only_path(path: &Path, exec: bool) -> Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
     let mode = if exec { 0o555 } else { 0o444 };
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
@@ -467,7 +549,7 @@ fn set_read_only_path(path: &Path, exec: bool) -> Result<(), Error> {
 }
 
 #[cfg(not(unix))]
-fn set_read_only_path(path: &Path, _exec: bool) -> Result<(), Error> {
+pub(crate) fn set_read_only_path(path: &Path, _exec: bool) -> Result<(), Error> {
     let mut permissions = fs::metadata(path)
         .map_err(Error::io("read the metadata of", path))?
         .permissions();

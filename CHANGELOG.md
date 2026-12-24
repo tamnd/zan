@@ -14,6 +14,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan plan`, `zan why-rebuild` and the build gate now know each `buildType`. Before, each module of a library with a `buildType` other than `release` was unknown.
 - On Windows with Defender on, the first `zan cache get --needed` after a checkout of Mathlib is faster. zan now reads only the sources of the modules that the project needs, and not all 9,211. For a project that needs 641 modules, it took 39 to 43 s in place of 85 to 86 s on a GitHub runner with Windows Server 2025. The summary line and the `cache.got` event no longer have the number of all modules.
 
+### Fixed
+
+- If you save a source file of Lean with "Overwrite" in VS Code, the file changes in each toolchain that has the same file. `zan doctor` now finds such a file and gives the command that puts the right content back: `zan toolchain install` with the names of these toolchains. Before, that command said "already installed", and a new toolchain also got the changed file.
+
 ## 0.0.11 - 2026-12-24
 
 ### Added

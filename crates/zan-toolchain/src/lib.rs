@@ -20,6 +20,8 @@
 //!   records the last use of a toolchain.
 //! - [`repair_links`] replaces the hard links that an older zan made for
 //!   the programs and libraries of a toolchain on macOS.
+//! - [`changed_sources`] finds the source files of Lean that an editor
+//!   changed in a toolchain, and [`install`] puts the right files back.
 //!
 //! - [`Settings`] reads the default toolchain and the directory overrides
 //!   of zan and elan, and [`set_default`] and [`set_override`] change the
@@ -37,6 +39,7 @@
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
 mod active;
+mod changed;
 mod channel_file;
 mod dirs;
 pub mod elan;
@@ -54,6 +57,7 @@ mod settings;
 mod uninstall;
 
 pub use active::{Active, Check, Reason, Request, Resolution, active, canonical_dir, locate};
+pub use changed::{ChangedSource, changed_sources};
 pub use channel_file::{ChannelFileError, GitHub, channel_file, follow};
 pub use dirs::Dirs;
 pub use error::Error;
