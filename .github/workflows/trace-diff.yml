@@ -1422,9 +1422,10 @@ jobs:
               rm -f "$index" "$index"-answer-*
               s=$(date +%s%N); ZAN_TRACE_INDEX=1 "$old" plan "$t" > /dev/null 2>&1; a=$(ms "$s")
               rm -f "$index" "$index"-answer-*
-              s=$(date +%s%N); ZAN_TRACE_INDEX=1 zan plan "$t" > /dev/null 2>&1; b=$(ms "$s")
-              s=$(date +%s%N); zan plan --no-index "$t" > /dev/null 2>&1; c=$(ms "$s")
+              s=$(date +%s%N); ZAN_TRACE_INDEX=1 zan -v plan "$t" 2> "$out/n1" > /dev/null; b=$(ms "$s")
+              s=$(date +%s%N); zan -v plan --no-index "$t" 2> "$out/n2" > /dev/null; c=$(ms "$s")
               echo "run $i: old $a ms, new $b ms, no index $c ms"
+              grep -h -E 'computed modules|times:' "$out/n1" "$out/n2" || true
               echo "$a" >> "$out/old"; echo "$b" >> "$out/new"; echo "$c" >> "$out/none"
             done
             ZAN_TRACE_INDEX=1 zan -v plan "$t" 2>&1 > /dev/null | grep 'trace index' || true
