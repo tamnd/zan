@@ -376,10 +376,6 @@ pub struct Summary {
     /// The files that were unpacked already. With a build tree, the
     /// modules whose links were in place already.
     pub up_to_date: usize,
-    /// For a get of the modules that the project needs: the modules that a
-    /// get of all would have. `None` for other gets, and when the project
-    /// imports no module of the cache.
-    pub all: Option<usize>,
     /// For a get of the modules that the project needs: a digest of the
     /// hashes of its modules (see [`closure_digest`]). A cache of the
     /// build of the project can name the closure with it.
@@ -469,13 +465,16 @@ fn record_key(project: &Project, cache_dir: &Path, leantar: &Path) -> Vec<u8> {
 ///
 /// A run that stopped before it checked the files that it unpacked left a
 /// list of them. zan removes their build files, and this run unpacks them
-/// again.
+/// again. A `get` of some modules unpacks only the ones that it gets. The
+/// others then have no trace, so Lake and the next full `get` see that they
+/// are missing.
 ///
 /// In a project that zan cannot write to, there is no lock and no repair,
 /// and this gives `None`. A `get` with nothing to unpack still works
 /// there.
 fn lock_and_repair(
     project: &Project,
+    options: &Options,
     report: &(dyn Fn(Event) + Sync),
 ) -> Result<Option<tree::ProjectLock>, Error> {
     let lock = match tree::ProjectLock::take_for_get(project.root(), |pid| {
@@ -490,9 +489,14 @@ fn lock_and_repair(
         }
         Err(e) => return Err(e),
     };
+    let then = if options.needed || !options.items.is_empty() {
+        "removed their build files. This run unpacks again only the modules that it gets, and `zan cache get` gets the others."
+    } else {
+        "removed their build files and unpacks them again."
+    };
     unchecked::recover(project, &|count| {
         report(Event::Warning(format!(
-            "An earlier run stopped while it unpacked {count} {}. zan removed their build files and unpacks them again.",
+            "An earlier run stopped while it unpacked {count} {}. zan {then}",
             if count == 1 { "module" } else { "modules" }
         )));
     })?;
@@ -539,11 +543,11 @@ pub fn get(
     // One `get` at a time unpacks into the project, so that the repair
     // does not remove the files that another `get` unpacks now.
     let project_lock = if options.unpack {
-        lock_and_repair(project, report)?
+        lock_and_repair(project, options, report)?
     } else {
         None
     };
-    let Some((hashes, all)) = hash_roots(project, options, cx, threads, report)? else {
+    let Some(hashes) = hash_roots(project, options, cx, threads, report)? else {
         return Ok(Summary::default());
     };
     warn_gaps(&hashes, report);
@@ -572,7 +576,6 @@ pub fn get(
     let mut summary = Summary {
         modules: hashes.modules.len(),
         cached: cached.len(),
-        all,
         closure: options
             .needed
             .then(|| closure_digest(hashes.modules.iter().map(|module| module.hash))),
@@ -642,18 +645,22 @@ pub fn get(
     Ok(summary)
 }
 
-/// The hashes of the modules that `options` ask for. For a get of the
-/// modules that the project needs, also the number of modules of a get of
-/// all. `None` when the project imports no module of the cache.
+/// The hashes of the modules that `options` ask for. `None` when the
+/// project imports no module of the cache.
+///
+/// For a get of the modules that the project needs, zan reads only the
+/// sources of these modules. All of Mathlib is about 9,200 files. With
+/// Defender on, the first read of all of them after a checkout takes about
+/// 45 s on a Windows runner. Later reads take less than 1 s.
 fn hash_roots(
     project: &Project,
     options: &Options,
     cx: &Context<'_>,
     threads: usize,
     report: &(dyn Fn(Event) + Sync),
-) -> Result<Option<(Hashes, Option<usize>)>, Error> {
+) -> Result<Option<Hashes>, Error> {
     if !options.needed {
-        return Ok(Some((module_hashes(project, options, cx, threads)?, None)));
+        return module_hashes(project, options, cx, threads).map(Some);
     }
     if !options.items.is_empty() {
         return Err(Error::BadArgument {
@@ -666,9 +673,7 @@ fn hash_roots(
     if needed.roots.is_empty() {
         return Ok(None);
     }
-    let everything = roots::resolve(project, &[])?;
-    let (hashes, all) = hash::hash_and_count(project, &needed.roots, &everything, threads)?;
-    Ok(Some((hashes, Some(all))))
+    hash::hash_modules(project, &needed.roots, threads).map(Some)
 }
 
 /// Warn for the sources that are missing and for the modules that the

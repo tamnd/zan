@@ -12,6 +12,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - `zan plan` now also plans static libraries and the object files that they need, for `LIB:static`, `LIB:static.export` and `defaultFacets`. The text has the lines `objects:` and `links:`, and the JSON has the lists `objects` and `links`. If zan cannot know whether a file changes, the plan says "may compile" or "may link", or "unknown" with the reason. Executables and shared libraries are still not planned.
 - `zan plan`, `zan why-rebuild` and the build gate now know each `buildType`. Before, each module of a library with a `buildType` other than `release` was unknown.
+- On Windows with Defender on, the first `zan cache get --needed` after a checkout of Mathlib is faster. zan now reads only the sources of the modules that the project needs, and not all 9,211. For a project that needs 641 modules, it took 39 to 43 s in place of 85 to 86 s on a GitHub runner with Windows Server 2025. The summary line and the `cache.got` event no longer have the number of all modules.
 
 ## 0.0.11 - 2026-12-24
 

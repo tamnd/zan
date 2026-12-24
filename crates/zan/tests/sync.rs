@@ -992,6 +992,39 @@ fn the_fork_unpacks_with_nothing_of_the_toolchain() {
     assert!(json.contains(r#""unpacked":1"#), "{json}");
 }
 
+// A get of the needed modules unpacks with the fork too, and with the
+// `leantar` of the toolchain when the fork fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_needed_get_uses_the_fork_and_the_toolchain_leantar_after_it() {
+    if !git_works() {
+        return;
+    }
+    for (code, failures) in [(0, 0), (1, 1)] {
+        let script = format!("#!/bin/sh\ncat > /dev/null\nexit {code}\n");
+        let (r, ws, server) = with_fork(&script, 0o755);
+        fs::write(ws.join("App.lean"), "import Mathlib\n").unwrap();
+        let out = r.zan(&ws, &["--json", "cache", "get", "--needed"]);
+        let text = String::from_utf8_lossy(&out.stderr);
+        let json = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}{json}");
+        assert_eq!(server.requests(), 1, "{text}{json}");
+        assert_eq!(r.unpacks(), failures, "{text}{json}");
+        let got = json
+            .lines()
+            .find(|line| line.contains(r#""type":"cache.got""#))
+            .unwrap();
+        assert!(got.contains(r#""needed":true"#), "{got}");
+        assert!(got.contains(r#""leantar":"fork""#), "{got}");
+        assert!(
+            got.contains(&format!(r#""leantar_failures":{failures}"#)),
+            "{got}"
+        );
+        assert!(got.contains(r#""closure":""#), "{got}");
+        assert!(!got.contains(r#""all":"#), "{got}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn when_both_leantars_fail_the_error_is_the_one_without_the_fork() {
@@ -1073,7 +1106,10 @@ fn a_needed_get_leaves_the_rest_to_a_plain_get_and_sync_check_sees_it() {
 
     let text = r.ok(&ws, &["cache", "get", "--needed"]);
     assert_eq!(server.requests(), 2, "{text}");
-    assert!(last(&text).starts_with("Got 2 of 4 modules"), "{text}");
+    assert!(
+        last(&text).starts_with("Got the 2 modules that the project needs"),
+        "{text}"
+    );
     assert!(
         last(&text).ends_with("Run `zan cache get` to get all"),
         "{text}"

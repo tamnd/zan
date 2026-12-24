@@ -219,27 +219,13 @@ pub fn hash_modules(
     roots: &[(Name, PathBuf)],
     jobs: usize,
 ) -> Result<Hashes, Error> {
-    Ok(hash_and_count(project, roots, &[], jobs)?.0)
-}
-
-/// [`hash_modules`] for `roots`, and the number of modules with a hash
-/// that `roots` and `more` import together. A get of some modules uses it
-/// to say how many modules a get of all would have. zan reads each file
-/// once for both.
-pub fn hash_and_count(
-    project: &Project,
-    roots: &[(Name, PathBuf)],
-    more: &[(Name, PathBuf)],
-    jobs: usize,
-) -> Result<(Hashes, usize), Error> {
     let mathlib = project.root().join(project.mathlib_dir());
     let key = Key::read(&mathlib)?;
     let root = root_hash(&mathlib, key.generation)?;
     let finder = Finder::new(project);
-    let all: Vec<(Name, PathBuf)> = roots.iter().chain(more).cloned().collect();
-    let nodes = read_all(project, &finder, &key, &all, jobs)?;
+    let nodes = read_all(project, &finder, &key, roots, jobs)?;
     let mut memo: HashMap<&Name, Option<u64>> = HashMap::with_capacity(nodes.len());
-    for (name, _) in &all {
+    for (name, _) in roots {
         compute(name, &nodes, root, &mut memo)?;
     }
 
@@ -250,11 +236,6 @@ pub fn hash_and_count(
         }
     }
     let found = closure(roots.iter().map(|(name, _)| name), &nodes, &memo);
-    let count = if more.is_empty() {
-        found.len()
-    } else {
-        closure(all.iter().map(|(name, _)| name), &nodes, &memo).len()
-    };
     hashes.modules = found
         .into_iter()
         .map(|(name, hash)| Module { name, hash })
@@ -268,7 +249,7 @@ pub fn hash_and_count(
         .collect();
     missing.sort();
     hashes.missing_sources = missing;
-    Ok((hashes, count))
+    Ok(hashes)
 }
 
 /// The modules with a hash that `roots` import, with the roots, and their

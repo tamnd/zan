@@ -919,9 +919,6 @@ fn report(
         .field("needed", needed)
         .field("leantar", if fork { "fork" } else { "toolchain" })
         .field("leantar_failures", summary.leantar_failures);
-    if let Some(all) = summary.all {
-        event = event.field("all", all);
-    }
     if let Some(closure) = summary.closure {
         event = event.field("closure", format!("{closure:016x}"));
     }
@@ -967,21 +964,21 @@ fn report(
     let got = format::thousands(summary.modules.saturating_sub(summary.missing) as u64);
     let modules = format::thousands(summary.modules as u64);
     let elapsed_text = format::duration(elapsed);
-    match (needed, summary.all) {
-        (true, None) => out.summary(
+    match (needed, summary.missing > 0) {
+        (true, _) if summary.closure.is_none() => out.summary(
             "No file of the project imports a module of the Mathlib cache, so zan got nothing",
         ),
-        (true, Some(_)) if summary.missing > 0 => out.summary(&format!(
+        (true, true) => out.summary(&format!(
             "Got {got} of the {modules} modules that the project needs in {elapsed_text}{detail}"
         )),
-        (true, Some(all)) => out.summary(&format!(
-            "Got {modules} of {} modules in {elapsed_text}{detail}. Run `zan cache get` to get all",
-            format::thousands(all as u64),
+        (true, false) => out.summary(&format!(
+            "Got the {} that the project needs in {elapsed_text}{detail}. Run `zan cache get` to get all",
+            format::count(summary.modules as u64, "module", "modules"),
         )),
-        (false, _) if summary.missing > 0 => out.summary(&format!(
+        (false, true) => out.summary(&format!(
             "Got the Mathlib cache for {got} of {modules} modules in {elapsed_text}{detail}"
         )),
-        (false, _) => out.summary(&format!(
+        (false, false) => out.summary(&format!(
             "Got the Mathlib cache for {} in {elapsed_text}{detail}",
             format::count(summary.modules as u64, "module", "modules"),
         )),

@@ -162,7 +162,12 @@ impl Fixture {
 
     /// The hashes that `lake exe cache` gives, from the formula.
     fn hashes(&self) -> HashMap<&'static str, u64> {
-        let root = root_hash(&self.mathlib(), 5).unwrap();
+        self.hashes_of(5)
+    }
+
+    /// [`Fixture::hashes`] with another `rootHashGeneration`.
+    fn hashes_of(&self, generation: u64) -> HashMap<&'static str, u64> {
+        let root = root_hash(&self.mathlib(), generation).unwrap();
         let read = |path: PathBuf| content_hash(&fs::read(path).unwrap());
         let b = file_hash(
             root,
@@ -1825,10 +1830,16 @@ fn a_needed_get_takes_the_imports_of_the_project_and_leaves_the_rest() {
         "/- A comment\n  /- nested -/ -/\n-- a line\nmodule\n\npublic meta import all Batteries.B\nimport Proj.Util -- of the project\n\ndef p := 1\n",
     );
     write(&fx.root.join("Proj/Util.lean"), "import Lean.Elab\n");
+    // zan does not read the sources that the project does not need: this
+    // one is not UTF-8, which stops a plain get.
+    let unread = fx.root.join(".lake/packages/mathlib/Mathlib/A.lean");
+    let text = fs::read(&unread).unwrap();
+    fs::write(&unread, b"\xff").unwrap();
     settle();
     let (result, events) = fx.run(&server, &needed(), config());
+    fs::write(&unread, text).unwrap();
     let summary = result.unwrap();
-    assert_eq!((summary.modules, summary.all), (1, Some(3)));
+    assert_eq!(summary.modules, 1);
     assert_eq!(summary.downloaded, 1);
     assert_eq!(
         summary.closure,
@@ -1849,13 +1860,8 @@ fn a_needed_get_takes_the_imports_of_the_project_and_leaves_the_rest() {
     let (result, _) = fx.run(&server, &options(), config());
     let summary = result.unwrap();
     assert_eq!(
-        (
-            summary.modules,
-            summary.downloaded,
-            summary.all,
-            summary.closure
-        ),
-        (3, 2, None, None)
+        (summary.modules, summary.downloaded, summary.closure),
+        (3, 2, None)
     );
     assert!(fx.fresh(&options()).is_some());
 
@@ -1895,7 +1901,7 @@ fn a_needed_get_reads_the_packages_that_the_cache_does_not_build() {
     );
     let (result, events) = fx.run(&server, &needed(), config());
     let summary = result.unwrap();
-    assert_eq!((summary.modules, summary.all), (2, Some(3)));
+    assert_eq!(summary.modules, 2);
     assert!(
         events.iter().any(|e| matches!(e, Event::Detail(text)
             if text.contains("of the project and of extra: 1 module"))),
@@ -1923,6 +1929,105 @@ fn a_needed_get_of_a_project_without_mathlib_imports_gets_nothing() {
     };
     let (result, _) = fx.run(&server, &both, config());
     assert!(matches!(result, Err(Error::BadArgument { .. })));
+}
+
+// zan hashes only the needed sources, but with the same cache key as a
+// plain get. Without the key it hashes nothing, so that the caller can run
+// Mathlib's own `lake exe cache get`.
+#[test]
+fn a_needed_get_uses_the_cache_key_of_the_checkout() {
+    let fx = Fixture::new();
+    zan_cache_mathlib::key::sample::write(&fx.mathlib(), 4).unwrap();
+    let hashes = fx.hashes_of(4);
+    assert_ne!(hashes["Mathlib.A"], fx.hashes()["Mathlib.A"]);
+    let server = server(&hashes.values().copied().collect::<Vec<_>>());
+    fx.write_traces(&hashes);
+    write(&fx.root.join("Proj.lean"), "import Mathlib.A\n");
+    let (result, _) = fx.run(&server, &needed(), config());
+    let summary = result.unwrap();
+    assert_eq!(
+        (summary.modules, summary.downloaded, summary.missing),
+        (2, 2, 0)
+    );
+    for module in ["Mathlib.A", "Batteries.B"] {
+        assert!(fx.cache.join(ltar_name(hashes[module])).is_file());
+    }
+
+    fs::remove_file(fx.mathlib().join("Cache/IO.lean")).unwrap();
+    fs::remove_dir_all(&fx.cache).unwrap();
+    let requests = server.requests().len();
+    let (result, _) = fx.run(&server, &needed(), config());
+    assert!(matches!(result, Err(Error::CacheKey { .. })), "{result:?}");
+    assert_eq!(server.requests().len(), requests);
+    let files = fs::read_dir(&fx.cache).map_or(0, Iterator::count);
+    assert_eq!(files, 0);
+}
+
+// A killed run can leave a list with modules that the project does not
+// need. A needed get removes their build files and does not unpack them,
+// and a plain get then sees that they are missing.
+#[test]
+fn a_needed_get_repairs_the_modules_of_a_killed_run() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = full_server(&hashes);
+    let leantar = renaming_leantar(&fx, false);
+    let run = |options: &Options| {
+        let (result, events) =
+            fx.run_with(&server, options, config(), Leantar::at(leantar.clone()));
+        let warned = events.iter().any(|e| {
+            matches!(e, Event::Warning(text) if text.contains("1 module.")
+                && text.contains("only the modules that it gets"))
+        });
+        (result.unwrap(), warned)
+    };
+    run(&options());
+    let c = c_path(&fx, "Mathlib.A");
+    let kill = || {
+        fs::rename(&c, c.with_file_name(".tmp000003")).unwrap();
+        killed_run_list(&fx, &hashes);
+    };
+
+    // The project does not need the module of the list.
+    write(&fx.root.join("Proj.lean"), "import Batteries.B\n");
+    kill();
+    let (summary, warned) = run(&needed());
+    assert!(warned);
+    assert_eq!(
+        (summary.modules, summary.unpacked, summary.up_to_date),
+        (1, 0, 1),
+        "{summary:?}"
+    );
+    for path in [
+        trace_path(&fx, "Mathlib.A"),
+        olean_path(&fx, "Mathlib.A"),
+        c.clone(),
+    ] {
+        assert!(!path.exists(), "{}", path.display());
+    }
+    assert_eq!(temp_files(&fx), Vec::<PathBuf>::new());
+    assert_eq!(fx.fresh(&options()), None);
+    let (summary, _) = run(&options());
+    assert_eq!(
+        (summary.downloaded, summary.unpacked, summary.up_to_date),
+        (0, 1, 2),
+        "{summary:?}"
+    );
+    assert_eq!(fs::read_to_string(&c).unwrap(), c_file("Mathlib.A"));
+
+    // The project needs the module of the list.
+    write(&fx.root.join("Proj.lean"), "import Mathlib.A\n");
+    kill();
+    let (summary, warned) = run(&needed());
+    assert!(warned);
+    assert_eq!(
+        (summary.modules, summary.downloaded, summary.unpacked),
+        (2, 0, 1),
+        "{summary:?}"
+    );
+    assert_eq!(fs::read_to_string(&c).unwrap(), c_file("Mathlib.A"));
+    assert_eq!(temp_files(&fx), Vec::<PathBuf>::new());
+    assert!(!run(&needed()).1);
 }
 
 /// A store for the build trees, which does not sync, as on a CI runner.
