@@ -140,18 +140,18 @@ pub(crate) fn unstage(
     Ok(())
 }
 
-fn read_manifest(root: &Path) -> Result<Manifest, Diagnostic> {
+pub(crate) fn read_manifest(root: &Path) -> Result<Manifest, Diagnostic> {
     let path = root.join("lake-manifest.json");
     let bytes = std::fs::read(&path).map_err(|e| {
         Diagnostic::new(Code::NoProject, format!("cannot read `{}`", path.display()))
             .cause(e.to_string())
-            .hint("Run `zan cache unstage` in a Lake project after `lake update`")
+            .hint("Run the command in a Lake project after `lake update`")
     })?;
     zan_manifest::parse(&bytes).map_err(|e| e.to_diagnostic("lake-manifest.json"))
 }
 
 /// Lake's `cacheScope` of the root package.
-fn root_name(manifest: &Manifest) -> Result<String, Diagnostic> {
+pub(crate) fn root_name(manifest: &Manifest) -> Result<String, Diagnostic> {
     if manifest.name.is_anonymous() {
         return Err(Diagnostic::new(
             Code::ManifestUnreadable,
@@ -164,7 +164,7 @@ fn root_name(manifest: &Manifest) -> Result<String, Diagnostic> {
 
 /// The package that `spec` names, as Lake's `parsePackageSpec`: the root
 /// or a package of the manifest.
-fn find_package(manifest: &Manifest, spec: &str) -> Result<String, Diagnostic> {
+pub(crate) fn find_package(manifest: &Manifest, spec: &str) -> Result<String, Diagnostic> {
     // Lake's `stringToLegalOrSimpleName`.
     let parsed = Name::parse(spec);
     let wanted = if parsed.is_anonymous() {
@@ -189,7 +189,7 @@ fn scope_arg(args: &CacheUnstageArgs) -> Result<Option<Scope>, Diagnostic> {
 }
 
 /// Lake's `validateRepo?`: a GitHub repository name `owner/name`.
-fn check_repo(repo: &str) -> Result<(), String> {
+pub(crate) fn check_repo(repo: &str) -> Result<(), String> {
     if !repo
         .chars()
         .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
@@ -241,7 +241,7 @@ fn find_service(root: &Path, name: &str) -> Result<Service, Diagnostic> {
 }
 
 /// Lake v4.37's `validateScopeCore`.
-fn check_scope(service: &Service, scope: Option<&Scope>) -> Result<(), Diagnostic> {
+pub(crate) fn check_scope(service: &Service, scope: Option<&Scope>) -> Result<(), Diagnostic> {
     let message = match (service.has_package_scopes(), scope.is_some()) {
         (true, false) => "service requires `--scope` or `--repo` to be set",
         (false, true) => "service does not support `--scope` or `--repo`",

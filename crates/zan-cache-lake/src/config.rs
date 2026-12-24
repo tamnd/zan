@@ -128,6 +128,7 @@ impl LakeEnv {
 pub struct Services {
     services: BTreeMap<String, Service>,
     default: String,
+    upload: Option<String>,
 }
 
 impl Services {
@@ -139,6 +140,7 @@ impl Services {
         Self {
             services,
             default: "reservoir".to_owned(),
+            upload: None,
         }
     }
 
@@ -190,10 +192,25 @@ impl Services {
                  please add a `cache.service` with that name"
             )));
         };
+        let upload = string("defaultUploadService")?;
+        let upload = if upload.is_empty() {
+            None
+        } else if services.contains_key(&upload) {
+            Some(upload)
+        } else {
+            return Err(config(format!(
+                "the configured default cache upload service `{upload}` is not defined; \
+                 please add a `cache.service` with that name"
+            )));
+        };
         services
             .entry("reservoir".to_owned())
             .or_insert_with(|| Service::reservoir(reservoir_api));
-        Ok(Self { services, default })
+        Ok(Self {
+            services,
+            default,
+            upload,
+        })
     }
 
     /// The service with this name.
@@ -204,6 +221,12 @@ impl Services {
     /// The default download service, `cache.defaultService`.
     pub fn default_service(&self) -> &Service {
         &self.services[&self.default]
+    }
+
+    /// The default upload service, `cache.defaultUploadService`, if the
+    /// file sets one.
+    pub fn default_upload_service(&self) -> Option<&Service> {
+        self.upload.as_ref().map(|name| &self.services[name])
     }
 
     /// The names of the services, in order.
@@ -414,6 +437,26 @@ mod tests {
         assert_eq!(
             err("[[cache.service]]\nname = \"x\"\ntype = \"s3\"\nartifactEndpoint = \"a\""),
             "c.toml: cache service `x` is missing required key `revisionEndpoint`"
+        );
+    }
+
+    #[test]
+    fn default_upload_service() {
+        let text = "[cache]\ndefaultUploadService = \"up\"\n\
+                    [[cache.service]]\nname = \"up\"\nkind = \"s3\"\n\
+                    artifactEndpoint = \"https://a\"\nrevisionEndpoint = \"https://r\"\n";
+        let services = Services::parse("c.toml", text, API).unwrap();
+        let up = services.default_upload_service().unwrap();
+        assert_eq!(up.name.as_deref(), Some("up"));
+        assert_eq!(services.default_service(), &Service::reservoir(API));
+        assert!(Services::builtin(API).default_upload_service().is_none());
+        let err = Services::parse("c.toml", "[cache]\ndefaultUploadService = \"x\"", API)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "c.toml: the configured default cache upload service `x` is not defined; \
+             please add a `cache.service` with that name"
         );
     }
 

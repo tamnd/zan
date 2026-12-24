@@ -827,16 +827,25 @@ pub enum ToolchainCommand {
 pub enum CacheCommand {
     /// Download build artifacts for the workspace.
     Get(CacheGetArgs),
-    /// Upload artifacts to a configured Lake cache service.
-    Put,
+    /// Upload the artifacts of a mappings file from the Lake cache to an
+    /// S3 cache service, as `lake cache put` does.
+    ///
+    /// The key is in `LAKE_CACHE_KEY` as `ID:SECRET`, and a session token
+    /// can be in `LAKE_CACHE_SESSION_TOKEN`. The global `--toolchain` sets
+    /// the toolchain of the upload.
+    Put(CachePutArgs),
     /// Copy the artifacts of a mappings file to a staging directory, as
     /// `lake cache stage` does.
     Stage(CacheStageArgs),
     /// Copy the artifacts of a staging directory into the Lake cache and
     /// write their outputs files, as `lake cache unstage` does.
     Unstage(CacheUnstageArgs),
-    /// Upload the staged artifacts.
-    PutStaged,
+    /// Upload the artifacts of a staging directory to an S3 cache service,
+    /// as `lake cache put-staged` does.
+    ///
+    /// The global `--toolchain` sets the toolchain of the upload. There is
+    /// none by default.
+    PutStaged(CachePutStagedArgs),
     /// Remove all cached data from the store.
     Clean {
         /// Not supported yet: the store does not keep the data of each
@@ -898,6 +907,61 @@ pub struct CacheUnstageArgs {
     /// cache.
     #[arg(long)]
     pub force_overwrite: bool,
+}
+
+/// The options that `zan cache put` and `zan cache put-staged` share.
+#[derive(Debug, Clone, Args)]
+pub struct CacheUploadArgs {
+    /// The cache service. zan looks for it only in the Lake system
+    /// configuration, as Lake does for uploads.
+    #[arg(long, value_name = "NAME")]
+    pub service: Option<String>,
+    /// Upload under this scope, as it is.
+    #[arg(long, value_name = "SCOPE", conflicts_with = "repo")]
+    pub scope: Option<String>,
+    /// Upload under this GitHub repository, as `owner/name`, with the
+    /// platform and the toolchain.
+    #[arg(long, value_name = "REPO")]
+    pub repo: Option<String>,
+    /// The platform of the upload, for example `x86_64-unknown-linux-gnu`.
+    #[arg(long, value_name = "TARGET")]
+    pub platform: Option<String>,
+    /// Replace the artifacts and the mappings file that are on the service.
+    #[arg(long)]
+    pub force_overwrite: bool,
+    /// The most uploads at the same time.
+    #[arg(long, value_name = "N", default_value_t = 16)]
+    pub max_transfers: usize,
+}
+
+/// Arguments of `zan cache put`.
+#[derive(Debug, Clone, Args)]
+pub struct CachePutArgs {
+    /// The mappings file, for example from `lake build -o`.
+    pub mappings: PathBuf,
+    /// The package of the outputs. The default is the root package.
+    #[arg(long, value_name = "NAME")]
+    pub package: Option<String>,
+    /// Not supported: use `zan cache stage` and `zan cache put-staged` to
+    /// upload for another revision.
+    #[arg(long, value_name = "REV", hide = true)]
+    pub rev: Option<String>,
+    /// The options of the upload.
+    #[command(flatten)]
+    pub upload: CacheUploadArgs,
+}
+
+/// Arguments of `zan cache put-staged`.
+#[derive(Debug, Clone, Args)]
+pub struct CachePutStagedArgs {
+    /// The staging directory.
+    pub dir: PathBuf,
+    /// The Git revision of the outputs.
+    #[arg(long, value_name = "REV")]
+    pub rev: Option<String>,
+    /// The options of the upload.
+    #[command(flatten)]
+    pub upload: CacheUploadArgs,
 }
 
 /// Arguments of `zan cache get`.
@@ -1118,10 +1182,10 @@ impl CacheCommand {
     fn name(&self) -> &'static str {
         match self {
             Self::Get(_) => "get",
-            Self::Put => "put",
+            Self::Put(_) => "put",
             Self::Stage(_) => "stage",
             Self::Unstage(_) => "unstage",
-            Self::PutStaged => "put-staged",
+            Self::PutStaged(_) => "put-staged",
             Self::Clean { .. } => "clean",
             Self::Prune { .. } => "prune",
             Self::Dir => "dir",
