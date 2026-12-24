@@ -48,6 +48,18 @@
 //! counts the native results of the requests that waited apart from the
 //! others, and counts the same answers for each Lean tag.
 //!
+//! With `--out`, the report has a record of each request (`records`): the
+//! step, the file, the Lean tag, the count of changes before it, the state
+//! and the content of the project, and the native result. The content is a
+//! hash of the edits, the lakefile, the manifest and `lean-toolchain`. The
+//! state is a hash of the content and of the count of touches and builds.
+//! Two runs of one zan-dev on one project give the same hashes for the same
+//! files. From the records, the replay counts, for the native answers that
+//! were the same as Lake's, the distinct files, the distinct (state, file)
+//! pairs, the edited pairs, and the pairs only after a touch or a rebuild.
+//! An edited pair is a distinct (content, file) pair with a content other
+//! than the first one, so a touch or a rebuild does not make one.
+//!
 //! The command writes to the files of the project and puts them back at the
 //! end. Run it on a copy of the project.
 
@@ -493,15 +505,26 @@ impl Project {
         Ok(fs::read_to_string(self.root.join(file))?)
     }
 
-    /// A hash of all the files that the replay changes, as they are now.
+    /// A hash of all the files that the replay changes, as they are now:
+    /// [`Project::content`] and the count of touches and builds.
     fn state(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.content().hash(&mut hasher);
+        self.generation.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// A hash of the contents of the files that the replay changes: the
+    /// sources with their imports and bodies, the removed source, the
+    /// lakefile with its options, the manifest and `lean-toolchain`. A touch
+    /// or a rebuild does not change it.
+    fn content(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         for source in self.sources.values() {
             source.import.hash(&mut hasher);
             source.body.hash(&mut hasher);
         }
         self.removed.hash(&mut hasher);
-        self.generation.hash(&mut hasher);
         for path in [
             self.lakefile.clone(),
             self.root.join("lake-manifest.json"),
@@ -1157,6 +1180,44 @@ struct Tally {
     /// `lean-toolchain`. Only these count toward a tag.
     same_by_tag: BTreeMap<String, usize>,
     differences: Vec<Difference>,
+    /// The state and the content of the project before the first change.
+    start: u64,
+    start_content: u64,
+    /// One record for each request.
+    records: Vec<Record>,
+}
+
+/// One request of the run.
+#[derive(Debug, Clone)]
+struct Record {
+    step: usize,
+    request: Request,
+    /// The text of `lean-toolchain`.
+    tag: String,
+    /// The count of changes of the project before the request.
+    change: usize,
+    /// [`Project::state`] before the request.
+    state: u64,
+    /// [`Project::content`] before the request.
+    content: u64,
+    /// The native result ([`native_lines`]), `-` with none, or `during` for
+    /// a request with an edit while the proxy ran.
+    outcome: String,
+}
+
+/// How far the native answers that were the same as Lake's spread.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Spread {
+    /// The distinct files.
+    files: usize,
+    /// The distinct (state, file) pairs.
+    pairs: usize,
+    /// The distinct (content, file) pairs with a content other than the
+    /// first one. A touch or a rebuild does not make a new one.
+    edited: usize,
+    /// The (state, file) pairs that differ from another pair only by
+    /// touches and rebuilds.
+    touched: usize,
 }
 
 /// The times of each part of the native answers, in the order of the
@@ -1276,6 +1337,121 @@ impl Tally {
             .push(wall);
     }
 
+    /// Keep the record of `request` at `step`, with the native result in
+    /// `stderr`, or `during` with `during`.
+    fn record(&mut self, step: usize, request: &Request, at: At<'_>, stderr: &[u8], during: bool) {
+        let outcome = if during {
+            "during".to_owned()
+        } else {
+            native_lines(stderr)
+                .into_iter()
+                .next()
+                .map_or_else(|| "-".to_owned(), |(kind, _)| kind)
+        };
+        self.records.push(Record {
+            step,
+            request: request.clone(),
+            tag: at.tag.to_owned(),
+            change: at.change,
+            state: at.state,
+            content: at.content,
+            outcome,
+        });
+    }
+
+    /// Count the call `run` of the proxy for `request` at `step`, with the
+    /// edit `text` while it ran.
+    fn edit_during(
+        &mut self,
+        step: usize,
+        request: &Request,
+        at: At<'_>,
+        run: &Run,
+        own_peak: Option<u64>,
+        text: &str,
+    ) {
+        self.history.push(format!("{step}: during the run: {text}"));
+        self.during.push(format!("{step}: {text}"));
+        self.record(step, request, at, &run.stderr, true);
+        self.ran_lake(&request.file, run, own_peak);
+        self.misses.push(run.wall);
+    }
+
+    /// Count the call `run` of the proxy for `file`, as an answer from the
+    /// record or a run of Lake. `repeat` is `true` for a file that was asked
+    /// for with no change since.
+    fn count_run(&mut self, file: &Path, run: &Run, own_peak: Option<u64>, repeat: bool) {
+        let ran_lake = self.ran_lake(file, run, own_peak);
+        if repeat {
+            self.repeats += 1;
+            self.repeats_with_lake += usize::from(ran_lake);
+        }
+        if ran_lake {
+            self.misses.push(run.wall);
+        } else {
+            self.hits.push(run.wall);
+        }
+    }
+
+    /// The spread of the native answers that were the same as Lake's.
+    fn same_spread(&self) -> Spread {
+        let same = || self.records.iter().filter(|r| r.outcome == NATIVE_SAME);
+        let files: BTreeSet<&Path> = same().map(|r| r.request.file.as_path()).collect();
+        let pairs: BTreeSet<(u64, &Path)> = same()
+            .map(|r| (r.state, r.request.file.as_path()))
+            .collect();
+        let contents: BTreeSet<(u64, &Path)> = same()
+            .map(|r| (r.content, r.request.file.as_path()))
+            .collect();
+        let edited = contents
+            .iter()
+            .filter(|(content, _)| *content != self.start_content)
+            .count();
+        Spread {
+            files: files.len(),
+            pairs: pairs.len(),
+            edited,
+            touched: pairs.len().saturating_sub(contents.len()),
+        }
+    }
+
+    /// The records as compact JSON: a table of the files and one of the
+    /// tags, and one row for each request.
+    fn records_json(&self) -> Value {
+        let mut files: Vec<String> = Vec::new();
+        let mut tags: Vec<&str> = Vec::new();
+        let mut rows = Vec::with_capacity(self.records.len());
+        for r in &self.records {
+            let file = r.request.file.display().to_string();
+            let file = files.iter().position(|f| *f == file).unwrap_or_else(|| {
+                files.push(file);
+                files.len() - 1
+            });
+            let tag = tags.iter().position(|t| *t == r.tag).unwrap_or_else(|| {
+                tags.push(&r.tag);
+                tags.len() - 1
+            });
+            rows.push(json!([
+                r.step,
+                file,
+                tag,
+                r.change,
+                format!("{:016x}", r.state),
+                format!("{:016x}", r.content),
+                r.outcome,
+                u8::from(r.request.no_build),
+            ]));
+        }
+        json!({
+            "start": format!("{:016x}", self.start),
+            "start_content": format!("{:016x}", self.start_content),
+            "columns": ["step", "file", "tag", "change", "state", "content", "outcome", "no_build"],
+            "files": files,
+            "tags": tags,
+            "rows": rows,
+        })
+    }
+
     /// The count of native answers that were not the answer of Lake.
     fn native_differences(&self) -> usize {
         self.native.get(NATIVE_DIFFERS).copied().unwrap_or(0)
@@ -1322,6 +1498,27 @@ impl Tally {
             self.lake.len(),
         );
     }
+}
+
+/// Where the project is at a request: its Lean tag, the count of changes
+/// before it, its state and its content.
+#[derive(Debug, Clone, Copy)]
+struct At<'a> {
+    tag: &'a str,
+    change: usize,
+    state: u64,
+    content: u64,
+}
+
+/// The index of a request in `requests`, at random. With the other
+/// toolchain, only a file that needs no dependency can be asked for, and
+/// `None` if there is none.
+fn pick(project: &Project, requests: &[Request], rng: &mut Rng) -> Result<Option<usize>> {
+    let alternative = project.on_alternative()?;
+    let allowed: Vec<usize> = (0..requests.len())
+        .filter(|&i| !alternative || project.is_light(&module_name(&requests[i].file)))
+        .collect();
+    Ok(allowed.get(rng.below(allowed.len())).copied())
 }
 
 /// Runs the real Lake and the proxy.
@@ -1475,7 +1672,11 @@ fn replay(
     runner: &mut Runner,
     rng: &mut Rng,
 ) -> Result<Tally> {
-    let mut tally = Tally::default();
+    let mut tally = Tally {
+        start: project.state(),
+        start_content: project.content(),
+        ..Tally::default()
+    };
     let mut answers: HashMap<(usize, u64, u64), Seal> = HashMap::new();
     let mut warned = false;
     let mut asked: HashMap<usize, usize> = HashMap::new();
@@ -1493,11 +1694,7 @@ fn replay(
             epoch += 1;
             quiet = Instant::now();
         }
-        let alternative = project.on_alternative()?;
-        let allowed: Vec<usize> = (0..requests.len())
-            .filter(|&i| !alternative || project.is_light(&module_name(&requests[i].file)))
-            .collect();
-        let Some(&index) = allowed.get(rng.below(allowed.len())) else {
+        let Some(index) = pick(project, requests, rng)? else {
             // No file can be asked for with the other toolchain. Go back.
             project.change(Event::Toolchain, rng)?;
             epoch += 1;
@@ -1510,6 +1707,13 @@ fn replay(
         let mut hasher = DefaultHasher::new();
         header.hash(&mut hasher);
         let key = (index, hasher.finish(), project.state());
+        let tag = project.toolchain_now()?;
+        let at = At {
+            tag: &tag,
+            change: epoch,
+            state: key.2,
+            content: project.content(),
+        };
         if let Entry::Vacant(entry) = answers.entry(key) {
             let (answer, run) = runner.lake(request, &header)?;
             quiet = Instant::now();
@@ -1525,14 +1729,9 @@ fn replay(
             if let Some(text) = edit {
                 // The answer comes from the project before and after the
                 // edit. The next requests show if the proxy kept it.
-                tally
-                    .history
-                    .push(format!("{step}: during the run: {text}"));
-                tally.during.push(format!("{step}: {text}"));
+                tally.edit_during(step, request, at, &run, own_peak, &text);
                 epoch += 1;
                 asked.insert(index, epoch);
-                tally.ran_lake(&request.file, &run, own_peak);
-                tally.misses.push(run.wall);
                 quiet = Instant::now();
                 continue;
             }
@@ -1541,25 +1740,17 @@ fn replay(
             let settle = options.settle > 0 && rng.below(options.settle) == 0;
             zan_settled(
                 runner,
-                project,
                 request,
                 &header,
                 &mut tally,
+                &tag,
                 settle.then_some(quiet),
             )?
         };
         quiet = Instant::now();
+        tally.record(step, request, at, &run.stderr, false);
         let repeat = asked.insert(index, epoch) == Some(epoch);
-        let ran_lake = tally.ran_lake(&request.file, &run, own_peak);
-        if repeat {
-            tally.repeats += 1;
-            tally.repeats_with_lake += usize::from(ran_lake);
-        }
-        if ran_lake {
-            tally.misses.push(run.wall);
-        } else {
-            tally.hits.push(run.wall);
-        }
+        tally.count_run(&request.file, &run, own_peak, repeat);
         if answers[&key] != zan.seal() {
             let (fresh, lake_run) = runner.lake(request, &header)?;
             quiet = Instant::now();
@@ -1590,21 +1781,22 @@ fn warn_peak(warned: &mut bool, own_peak: Option<u64>, step: usize) {
     }
 }
 
-/// Run the proxy for `request`, and count its native answer. With `quiet`,
-/// first wait until `SETTLE` has gone by since that last write to the project.
+/// Run the proxy for `request` in the project with the Lean `tag`, and
+/// count its native answer. With `quiet`, first wait until `SETTLE` has gone
+/// by since that last write to the project.
 fn zan_settled(
     runner: &Runner,
-    project: &Project,
     request: &Request,
     header: &[u8],
     tally: &mut Tally,
+    tag: &str,
     quiet: Option<Instant>,
 ) -> Result<(Answer, Run)> {
     if let Some(quiet) = quiet {
         std::thread::sleep((quiet + SETTLE).saturating_duration_since(Instant::now()));
     }
     let (zan, run) = runner.zan(request, header)?;
-    tally.count_native(&run.stderr, &project.toolchain_now()?, quiet.is_some());
+    tally.count_native(&run.stderr, tag, quiet.is_some());
     Ok((zan, run))
 }
 
@@ -1725,6 +1917,7 @@ fn report(
             )
         })
         .collect();
+    let spread = tally.same_spread();
     json!({
         "seed": options.seed,
         "project": options.project,
@@ -1759,8 +1952,15 @@ fn report(
         "native_settled": tally.settled,
         "native_unsettled": tally.unsettled,
         "native_same_by_tag": tally.same_by_tag,
+        "native_same_spread": {
+            "files": spread.files,
+            "pairs": spread.pairs,
+            "edited_pairs": spread.edited,
+            "touched_pairs": spread.touched,
+        },
         "differences": differences,
         "history": tally.history,
+        "records": tally.records_json(),
     })
 }
 
@@ -1834,6 +2034,11 @@ fn print_summary(tally: &Tally, load_after: Option<[f64; 3]>) {
         print_counts("native with no wait", &tally.unsettled);
         print_counts("native after a wait of 2.1 s", &tally.settled);
         print_counts("native same as Lake, by toolchain", &tally.same_by_tag);
+        let spread = tally.same_spread();
+        println!(
+            "{} distinct (state, file) pairs with a same answer, in {} files; {} edited (content, file) pairs, and {} pairs only after a touch or a rebuild",
+            spread.pairs, spread.files, spread.edited, spread.touched
+        );
         print_files(tally);
         print_split(tally);
         print_declines(tally);
@@ -1981,6 +2186,71 @@ mod tests {
         assert_eq!(tally.settled["same"], 1);
         assert_eq!(tally.same_by_tag[tag], 2);
         assert_eq!(tally.same_by_tag.len(), 1);
+    }
+
+    #[test]
+    fn the_spread_counts_distinct_states_and_files() {
+        let mut tally = Tally {
+            start: 1,
+            start_content: 10,
+            ..Tally::default()
+        };
+        let same = b"zan: setup-file: native: same (zan 1.0 ms)\n";
+        let declined = b"zan: setup-file: native: declined: trace: A: Builds (zan 1.0 ms)\n";
+        let tag = "leanprover/lean4:v4.37.1";
+        let request = |file: &str| Request {
+            file: PathBuf::from(file),
+            no_build: false,
+        };
+        let at = |change, state, content| At {
+            tag,
+            change,
+            state,
+            content,
+        };
+        // A.lean in the first state two times, after a touch, after an
+        // edit, and after the edit and a touch.
+        tally.record(0, &request("A.lean"), at(0, 1, 10), same, false);
+        tally.record(1, &request("A.lean"), at(0, 1, 10), same, false);
+        tally.record(2, &request("A.lean"), at(1, 2, 10), same, false);
+        tally.record(3, &request("A.lean"), at(2, 3, 20), same, false);
+        tally.record(4, &request("A.lean"), at(3, 4, 20), same, false);
+        // B.lean only declines, or has an edit while the proxy ran.
+        tally.record(5, &request("B.lean"), at(3, 4, 20), declined, false);
+        tally.record(6, &request("B.lean"), at(3, 4, 20), same, true);
+        // C.lean in the first state, and in the content of the edit with
+        // other touches.
+        tally.record(7, &request("C.lean"), at(3, 1, 10), same, false);
+        tally.record(8, &request("C.lean"), at(4, 5, 20), same, false);
+        assert_eq!(
+            tally.same_spread(),
+            Spread {
+                files: 2,
+                pairs: 6,
+                edited: 2,
+                touched: 2,
+            }
+        );
+        let json = tally.records_json();
+        assert_eq!(json["files"], json!(["A.lean", "B.lean", "C.lean"]));
+        assert_eq!(json["tags"], json!([tag]));
+        assert_eq!(json["start"], "0000000000000001");
+        assert_eq!(json["start_content"], "000000000000000a");
+        assert_eq!(
+            json["rows"][3],
+            json!([
+                3,
+                0,
+                0,
+                2,
+                "0000000000000003",
+                "0000000000000014",
+                "same",
+                0
+            ])
+        );
+        assert_eq!(json["rows"][5][6], "declined: trace");
+        assert_eq!(json["rows"][6][6], "during");
     }
 
     #[test]
