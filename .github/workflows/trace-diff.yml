@@ -59,7 +59,21 @@ name: trace_diff
 # the plan with the trace index (`ZAN_TRACE_INDEX=1`) is the plan with
 # `--no-index`, after changes. It writes the times of a no-op plan with and
 # with no index, of a first run and of a cold run, for a target of about
-# 3,900 modules and for all of Mathlib.
+# 3,900 modules and for all of Mathlib. Then it times a no-op `lake build`
+# and `lake build Mathlib` through the proxy with ZAN_BUILD_GATE=1 against
+# the Lake of the toolchain, warm and cold, with no index, and the first
+# run after an edit of the root lakefile.lean. The root imports
+# Mathlib.Order.Basic. Before it times a build, the step checks that the
+# gate stops an edit of a Mathlib module of the build. A warm time over the
+# limits of the gate (0.3 s for the small root, 1.5 s for all of Mathlib)
+# gives a warning.
+#
+# The `gate-os` job checks the build gate on Windows and macOS with a
+# project that imports Mathlib.Order.Basic: an edited dependency and a
+# clone that is not at the commit of the manifest, also with CRLF. On a
+# pull request it runs on Windows only. On Windows the gate cannot check
+# the modules of Mathlib yet, so the job expects the warning and no stop
+# for the edit (a known gap), and stops there.
 #
 # Each week, the `newest` job plans all of Mathlib at its newest tag, after
 # `zan cache get`. It fails if the plan is not exact, for example for a
@@ -1260,7 +1274,7 @@ jobs:
     name: The trace index on Mathlib v4.36.0
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1452,11 +1466,351 @@ jobs:
           ZAN_TRACE_INDEX=1 zan --frozen plan Mathlib > /dev/null
           [ ! -e "$index" ] || fail "frozen: zan plan wrote the index"
           exit "$status"
+      # The time that the build gate adds to `lake build` through the
+      # proxy, against the Lake of the toolchain with no proxy, with no
+      # trace index. The runs take turns. Warm: the files are in the page
+      # cache. Cold: the page cache is empty before each run. The limits
+      # for the time that the gate adds (warm) are 0.3 s for the small root
+      # and 1.5 s for all of Mathlib. A time over a limit gives a warning.
+      # The last table is the first run after an edit of the lakefile, in
+      # which the gate runs the probe for the root.
+      - name: Time the build gate
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}/indexproj
+        run: |
+          out="$RUNNER_TEMP/plan-index/gate"
+          mkdir -p "$out"
+          status=0
+          fail() { echo "::error::$1"; status=1; }
+          drop_caches() { sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null; }
+          unset ZAN_TRACE_INDEX ZAN_BUILD_GATE
+          real=$(zan toolchain which lake)
+          # The three sides. `run` calls them by name.
+          # shellcheck disable=SC2329
+          plain() { "$real" build "$@"; }
+          # shellcheck disable=SC2329
+          proxy() { lake build "$@"; }
+          # shellcheck disable=SC2329
+          gated() { ZAN_BUILD_GATE=1 lake build "$@"; }
+          # The small root imports a part of Mathlib, as a project does.
+          printf 'import Mathlib.Order.Basic\n\ndef hello := "world"\n' > Indexproj/Basic.lean
+          notation=.lake/packages/mathlib/Mathlib/Order/Notation.lean
+          # run FILE CMD...: add the time of CMD in microseconds to FILE.
+          run() {
+            local file=$1 start
+            shift
+            start=$(date +%s%N)
+            "$@" > /dev/null 2>&1 || fail "$* failed ($file)"
+            echo $(( ($(date +%s%N) - start) / 1000 )) >> "$out/$file"
+          }
+          median() { sort -n "$out/$1" | awk '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)] }'; }
+          # stats FILE: the minimum, the median and the maximum.
+          stats() { sort -n "$out/$1" | awk '{ a[NR] = $1 } END { print a[1], a[int((NR + 1) / 2)], a[NR] }'; }
+          ms() { awk -v u="$1" 'BEGIN { printf "%.0f ms", u / 1000 }'; }
+          # cell MIN MEDIAN MAX: a cell of the cold table.
+          cell() { echo "$(ms "$2") (min $(ms "$1"), max $(ms "$3"))"; }
+          # checks CASE TARGET...: Lake builds nothing, and the gate checks
+          # this build. The gate must stop an edit of Mathlib.Order.Notation,
+          # which the build imports: this proves that the gate plans the
+          # modules in this state, so that a timed run is no skip. It sets
+          # `modules` to the number of modules in the plan.
+          checks() {
+            local id=$1 got=0
+            shift
+            "$real" build --no-build "$@" > "$out/$id-no-build.log" 2>&1 \
+              || fail "$id: Lake builds something: $(tail -20 "$out/$id-no-build.log")"
+            ZAN_BUILD_GATE=1 lake build -v "$@" > /dev/null 2> "$out/$id-gate.err" \
+              || fail "$id: lake build with the gate failed: $(tail -20 "$out/$id-gate.err")"
+            ! grep -F "build gate of zan does not check" "$out/$id-gate.err" \
+              || fail "$id: the gate does not check the build"
+            zan --json plan "$@" | jq -c 'select(.type == "result") | .data.counts' > "$out/$id-counts.json" \
+              || fail "$id: zan plan failed"
+            modules=$(jq '[.[]] | add' "$out/$id-counts.json")
+            echo "$id: the plan has ${modules:-no} modules: $(cat "$out/$id-counts.json")"
+            [ "${modules:-0}" -gt 2 ] || fail "$id: the plan has no modules of Mathlib"
+            cp "$notation" "$out/Notation.lean"
+            printf '\n-- zan: timing\n' >> "$notation"
+            ZAN_BUILD_GATE=1 lake build -v "$@" > /dev/null 2> "$out/$id-stop.err" || got=$?
+            cp "$out/Notation.lean" "$notation"
+            if [ "$got" != 1 ] || ! grep -qF "Mathlib.Order.Notation compiles because" "$out/$id-stop.err"; then
+              fail "$id: the gate did not stop an edit of Mathlib.Order.Notation (exit $got): $(tail -20 "$out/$id-stop.err")"
+            fi
+            "$real" build --no-build "$@" > "$out/$id-no-build.log" 2>&1 \
+              || fail "$id: after the edit, Lake builds something: $(tail -20 "$out/$id-no-build.log")"
+          }
+          {
+            echo "### The time of the build gate"
+            echo
+            echo "No trace index. Medians of 10 warm runs, in turns. Before each build is timed, the gate stops an edit of Mathlib.Order.Notation in the same state, so it plans the modules of the build."
+            echo
+            echo "Cold: 7 runs of each side, in turns, with an empty page cache before each run. The runner is a virtual machine, so the disk below it can keep its own cache. The cells give the median, the minimum and the maximum. If the spread of a side is larger than the difference of the medians, the table says \"no conclusion\"."
+            echo
+            echo "| build | modules | runs | Lake | proxy, no gate | proxy, gate | gate adds | limit |"
+            echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # time CASE LABEL LIMIT_MS TARGET...
+          time_case() {
+            local id=$1 label=$2 limit=$3
+            shift 3
+            echo "::group::$label"
+            plain "$@" > /dev/null 2>&1 || fail "$id: lake build failed"
+            checks "$id" "$@"
+            for kind in warm cold; do
+              : > "$out/$id-$kind-plain.txt"
+              : > "$out/$id-$kind-proxy.txt"
+              : > "$out/$id-$kind-gated.txt"
+            done
+            for i in $(seq 10); do
+              # The order changes in each turn.
+              case $(( i % 3 )) in
+                0) order="plain proxy gated" ;;
+                1) order="proxy gated plain" ;;
+                *) order="gated plain proxy" ;;
+              esac
+              for side in $order; do run "$id-warm-$side.txt" "$side" "$@"; done
+            done
+            for i in $(seq 7); do
+              case $(( i % 3 )) in
+                0) order="plain proxy gated" ;;
+                1) order="proxy gated plain" ;;
+                *) order="gated plain proxy" ;;
+              esac
+              for side in $order; do
+                drop_caches
+                run "$id-cold-$side.txt" "$side" "$@"
+              done
+            done
+            local p x g added
+            p=$(median "$id-warm-plain.txt")
+            x=$(median "$id-warm-proxy.txt")
+            g=$(median "$id-warm-gated.txt")
+            added=$(( g - p ))
+            [ "$added" -le $(( limit * 1000 )) ] \
+              || echo "::warning::$label: the gate adds $(ms "$added") to a warm no-op build, over the limit of $limit ms"
+            echo "| $label | $modules | warm | $(ms "$p") | $(ms "$x") | $(ms "$g") | $(ms "$added") | $limit ms |" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            local pmin pmax xmin xmax gmin gmax spread diff
+            read -r pmin p pmax <<< "$(stats "$id-cold-plain.txt")"
+            read -r xmin x xmax <<< "$(stats "$id-cold-proxy.txt")"
+            read -r gmin g gmax <<< "$(stats "$id-cold-gated.txt")"
+            spread=$(( pmax - pmin > gmax - gmin ? pmax - pmin : gmax - gmin ))
+            diff=$(( g - p ))
+            added="$(ms "$diff")"
+            [ "$spread" -le "${diff#-}" ] || added="no conclusion (spread $(ms "$spread"))"
+            echo "| $label | $modules | cold | $(cell "$pmin" "$p" "$pmax") | $(cell "$xmin" "$x" "$xmax") | $(cell "$gmin" "$g" "$gmax") | $added | - |" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::endgroup::"
+          }
+          time_case root "\`lake build\` (small root that imports Mathlib.Order.Basic)" 300
+          time_case mathlib "\`lake build Mathlib\`" 1500 Mathlib
+
+          # The first run after an edit of the lakefile. The root gets a
+          # lakefile.lean, and `zan plan` builds the probe first.
+          echo "::group::lakefile"
+          cp lakefile.toml "$out/lakefile.toml"
+          "$real" translate-config lean "$out/lakefile.lean" || fail "lakefile: lake translate-config failed"
+          rm lakefile.toml
+          cp "$out/lakefile.lean" lakefile.lean
+          cat lakefile.lean
+          zan plan > /dev/null || fail "lakefile: zan plan failed"
+          checks lakefile
+          : > "$out/lakefile-plain.txt"
+          : > "$out/lakefile-gated.txt"
+          for i in $(seq 10); do
+            order="plain gated"
+            [ $(( i % 2 )) = 0 ] || order="gated plain"
+            for side in $order; do
+              printf '\n-- zan: edit %s %s\n' "$i" "$side" >> lakefile.lean
+              run "lakefile-$side.txt" "$side"
+            done
+          done
+          p=$(median lakefile-plain.txt)
+          g=$(median lakefile-gated.txt)
+          {
+            echo
+            echo "| first run after an edit of the root lakefile.lean | Lake | proxy, gate | gate adds |"
+            echo "| --- | --- | --- | --- |"
+            echo "| \`lake build\` (small root, $modules modules), median of 10 | $(ms "$p") | $(ms "$g") | $(ms $(( g - p ))) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          rm lakefile.lean
+          mv "$out/lakefile.toml" lakefile.toml
+          plain > /dev/null 2>&1 || fail "lakefile: lake build with lakefile.toml again failed"
+          echo "::endgroup::"
+          exit "$status"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: trace-diff-index-${{ env.MATHLIB_TAG }}
           path: ${{ runner.temp }}/plan-index
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The build gate on Windows and macOS: the proxy path, a changed
+  # dependency, and a clone that is not at the commit of the manifest
+  # (also with CRLF line ends), each for `zan build` and for `lake build`
+  # through the proxy with ZAN_BUILD_GATE=1.
+  #
+  # On a pull request only Windows runs: macOS uses the Unix code of the
+  # Linux jobs, and its runners are the slowest queue. macOS runs on
+  # workflow_dispatch and in the weekly schedule.
+  gate-os:
+    name: The build gate on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest"]') || fromJSON('["windows-latest", "macos-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build zan
+        run: |
+          cargo build --release --locked -p zan
+          exe=""
+          [ "$RUNNER_OS" != Windows ] || exe=.exe
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          # The proxies are copies, as the hard links of install.ps1.
+          for name in zan lean lake; do cp "target/release/zan$exe" "$bin/$name$exe"; done
+          rm -rf target
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$bin" >> "$GITHUB_PATH"; else echo "$bin" >> "$GITHUB_PATH"; fi
+          "$bin/zan$exe" --version
+      - name: Make a project that imports Mathlib.Order.Basic
+        run: |
+          cd "$RUNNER_TEMP"
+          zan new planproj --mathlib="$MATHLIB_TAG" --no-artifacts
+          printf 'import Mathlib.Order.Basic\n\ndef hello := "world"\n' > planproj/Planproj/Basic.lean
+          cd planproj
+          zan cache get --needed
+          # Lake compiles only the root.
+          lake build Planproj.Basic
+      - name: Check the build gate
+        working-directory: ${{ runner.temp }}/planproj
+        run: |
+          out="$RUNNER_TEMP/gate-os"
+          mkdir -p "$out"
+          status=0
+          fail() { echo "::error::$1"; status=1; }
+          skip="build gate of zan does not check"
+          # both CASE CODE: `zan build` and `lake build` with the gate exit
+          # with CODE, and the gate of the proxy checks the build.
+          both() {
+            local name=$1 code=$2 got=0
+            zan build Planproj.Basic > "$out/$name-zan.out" 2> "$out/$name-zan.err" || got=$?
+            [ "$got" = "$code" ] || fail "$name: zan build exited with $got, not $code: $(tail -20 "$out/$name-zan.err")"
+            got=0
+            ZAN_BUILD_GATE=1 lake build -v Planproj.Basic > "$out/$name-lake.out" 2> "$out/$name-lake.err" || got=$?
+            [ "$got" = "$code" ] || fail "$name: lake build exited with $got, not $code: $(tail -20 "$out/$name-lake.err")"
+            ! grep -F "$skip" "$out/$name-lake.err" || fail "$name: the gate of the proxy does not check the build"
+          }
+          # has CASE TEXT: both errors of CASE have TEXT.
+          has() {
+            for cmd in zan lake; do
+              grep -qF -- "$2" "$out/$1-$cmd.err" || fail "$1: the error of $cmd has no '$2': $(cat "$out/$1-$cmd.err")"
+            done
+          }
+          # lacks CASE TEXT: no error of CASE has TEXT.
+          lacks() {
+            for cmd in zan lake; do
+              ! grep -qF -- "$2" "$out/$1-$cmd.err" || fail "$1: the error of $cmd has '$2': $(cat "$out/$1-$cmd.err")"
+            done
+          }
+
+          # Up to date: the gate has nothing to stop.
+          both up-to-date 0
+          lacks up-to-date Z0201
+          gap="zan cannot check this build on Windows: it cannot tell if Lake compiles"
+          if [ "$RUNNER_OS" = Windows ]; then
+            has up-to-date "$gap"
+          else
+            lacks up-to-date "zan cannot check this build"
+          fi
+
+          # An edited dependency: the gate stops, and Lake does not start.
+          src=.lake/packages/mathlib/Mathlib/Order/Notation.lean
+          cp "$src" "$out/Notation.lean"
+          printf '\n-- zan\n' >> "$src"
+          if [ "$RUNNER_OS" = Windows ]; then
+            # A KNOWN GAP, NOT A PASS. zan has no probe on Windows, and the
+            # output of Lake's `translate-config` has no custom targets, so
+            # zan does not know the modules of mathlib. The gate does not
+            # stop, and Lake compiles the edited Mathlib.Order.Notation: a
+            # missed stop. When the gate can check these modules, this case
+            # exits 1 and the job fails here. Then remove this branch.
+            both edit 0
+            has edit "$gap"
+            cp "$out/Notation.lean" "$src"
+            # Lake compiled the edit, so the next cases would not start from
+            # the build files of the cache.
+            exit "$status"
+          fi
+          both edit 1
+          has edit "Refusing to compile"
+          has edit "Mathlib.Order.Notation compiles because"
+          cp "$out/Notation.lean" "$src"
+          both edit-back 0
+
+          # A clone that is not at the commit of the manifest.
+          m=.lake/packages/mathlib
+          r0=$(git -C "$m" rev-parse HEAD)
+          cp lake-manifest.json "$out/manifest.json"
+          back() { git -C "$m" checkout -q --detach -f "$r0"; }
+          # commit CASE: commit the changes in the clone, pin the commit in
+          # the manifest, and go back.
+          commit() {
+            # With core.autocrlf, git would commit LF in place of CRLF.
+            git -C "$m" -c core.autocrlf=false add -A
+            git -C "$m" -c core.autocrlf=false -c user.name=zan -c user.email=zan@example.invalid commit -q -m "zan: $1" \
+              || fail "$1: nothing to commit"
+            rev=$(git -C "$m" rev-parse HEAD)
+            back
+            jq --arg rev "$rev" '(.packages[] | select(.name == "mathlib") | .rev) = $rev' \
+              "$out/manifest.json" > lake-manifest.json
+          }
+          # moved CASE CODE: first the real Lake with no gate, which checks
+          # out the commit and says if it builds. Then both with the gate,
+          # each from the old commit.
+          moved() {
+            local name=$1 code=$2 got=0
+            back
+            lake build --no-build Planproj.Basic > "$out/$name-real.out" 2>&1 || got=$?
+            echo "$name: lake build --no-build exits with $got"
+            [ "$(git -C "$m" rev-parse HEAD)" = "$rev" ] || fail "$name: Lake did not check out $rev"
+            case $code,$got in
+              1,0) fail "$name: Lake builds nothing, so the gate must not stop" ;;
+              0,0 | 1,*) ;;
+              *) fail "$name: Lake builds (exit $got), so the gate must stop" ;;
+            esac
+            back
+            both "$name" "$code"
+            back
+          }
+          printf '\n-- zan: moved\n' >> "$m/Mathlib/Order/Notation.lean"
+          commit edit
+          moved moved-edit 1
+          has moved-edit "Lake checks out the commit in lake-manifest.json first"
+          # The same text with CRLF: Lake reads CRLF as LF.
+          perl -pi -e 's/\r?\n/\r\n/' "$m/Mathlib/Order/Notation.lean"
+          commit crlf
+          moved moved-crlf 0
+          lacks moved-crlf Z0201
+          cp "$out/manifest.json" lake-manifest.json
+          back
+          both moved-back 0
+          exit "$status"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trace-diff-gate-${{ matrix.os }}
+          path: ${{ runner.temp }}/gate-os
           if-no-files-found: warn
           retention-days: 14
 
