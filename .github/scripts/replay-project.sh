@@ -53,6 +53,14 @@ pin() {
   docgen:v4.37.1) echo leanprover/doc-gen4 86f2462bb9e6c2033861adecd18314e8e7ecd485 ;;
   docgen:v4.36.0) echo leanprover/doc-gen4 b3ed25bf7905565f793c47f2a13737d742d96f14 ;;
   analysis:v4.36.0) echo teorth/analysis 554b68e71ada4b4af7d48e860179a67400fc4ec7 ;;
+  # Plain Lake projects at the commits that Mathlib of the same release
+  # requires.
+  qq:v4.37.1) echo leanprover-community/quote4 18f91fdfbd847b5caa9f53cab0431d61a070bb7e ;;
+  qq:v4.36.0) echo leanprover-community/quote4 ff055a2fcc835935e0ae607339b455a5f5896b4b ;;
+  plausible:v4.37.1) echo leanprover-community/plausible a8bf4891aaf66ddc65658bd750547a9bf92d24e9 ;;
+  plausible:v4.36.0) echo leanprover-community/plausible 054b228ce0ac61d767c6e71ba73a24728f191b72 ;;
+  importgraph:v4.37.1) echo leanprover-community/import-graph f0ec96a5dd1e6b3bc30b24b8d4a8654f44400fb4 ;;
+  importgraph:v4.36.0) echo leanprover-community/import-graph 8370c640afcd1cc3fb1cb9bf1560cc66eafee5e0 ;;
   esac
 }
 
