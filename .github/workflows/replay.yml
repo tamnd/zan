@@ -252,6 +252,8 @@ jobs:
               print(f"- native answers in zan: {zan.get('n', 0)}, median {zan.get('median')} ms; native answers of the proxy: {answers.get('n', 0)}, median {answers.get('median')} ms")
               print(f"- native with no wait: {d.get('native_unsettled', {})}; after a wait of 2.1 s (one in {d.get('settle', 0)}): {d.get('native_settled', {})}")
               print(f"- native same as Lake, by toolchain: {d.get('native_same_by_tag', {})}")
+              spread = d.get("native_same_spread", {})
+              print(f"- same answers: {spread.get('pairs', 0)} distinct (state, file) pairs in {spread.get('files', 0)} files; {spread.get('edited_pairs', 0)} edited (content, file) pairs; {spread.get('touched_pairs', 0)} pairs only after a touch or a rebuild")
           print(f"- changes: {d['events']}")
           print(f"- differences: {len(d['differences'])}")
           EOF
@@ -263,3 +265,64 @@ jobs:
           path: |
             ${{ runner.temp }}/replay-*.json
             ${{ runner.temp }}/replay-*.log
+
+  sum:
+    name: Sum the shards
+    needs: [replay]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: replay-*
+          path: ${{ runner.temp }}/shards
+
+      - name: Sum the native results by corpus and tag
+        run: |
+          python3 - "$RUNNER_TEMP/shards" >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          # The state and the content of a record are hashes that one
+          # zan-dev gives for the same files of a project, so the pairs of
+          # the shards of a corpus can be put together. The state also
+          # counts touches and rebuilds, the content does not: an edited
+          # pair has a content other than the start content, and counts one
+          # time for each content.
+          import collections, glob, json, os, sys
+          rows = collections.defaultdict(collections.Counter)
+          files = collections.defaultdict(set)
+          pairs = collections.defaultdict(set)
+          contents = collections.defaultdict(set)
+          edited = collections.defaultdict(set)
+          differences = 0
+          shards = sorted(glob.glob(os.path.join(sys.argv[1], "*", "replay-*.json")))
+          for path in shards:
+              d = json.load(open(path))
+              corpus = os.path.basename(path).split("-")[1]
+              differences += len(d["differences"])
+              rec = d.get("records")
+              if not rec:
+                  continue
+              for row in rec["rows"]:
+                  r = dict(zip(rec["columns"], row))
+                  file, tag = rec["files"][r["file"]], rec["tags"][r["tag"]].split(":")[-1]
+                  outcome = r["outcome"]
+                  for key in [(corpus, tag), ("all", tag)]:
+                      rows[key][outcome] += 1
+                      if outcome == "same":
+                          files[key].add((corpus, file))
+                          pairs[key].add((corpus, r["state"], file))
+                          contents[key].add((corpus, r["content"], file))
+                          if r["content"] != rec["start_content"]:
+                              edited[key].add((corpus, r["content"], file))
+          print(f"## Native results of {len(shards)} shards")
+          print()
+          print(f"Differences: {differences}")
+          print()
+          print("| corpus | tag | requests | same | declined | differs | projects | files | (state, file) pairs | edited pairs | touch/rebuild pairs |")
+          print("|---|---|---|---|---|---|---|---|---|---|---|")
+          for key in sorted(rows, key=lambda k: (k[0] == "all", k)):
+              c = rows[key]
+              declined = sum(n for k, n in c.items() if k.startswith("declined"))
+              total = sum(c.values())
+              print(f"| {key[0]} | {key[1]} | {total} | {c['same']} | {declined} ({100 * declined / max(total, 1):.0f}%) | {c['differs']} | {len({p for p, _ in files[key]})} | {len(files[key])} | {len(pairs[key])} | {len(edited[key])} | {len(pairs[key]) - len(contents[key])} |")
+          EOF

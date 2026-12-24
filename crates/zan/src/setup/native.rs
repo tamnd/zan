@@ -13,9 +13,9 @@
 //!   before (the record, then Lake).
 //!
 //! With no value, the path is on only for the toolchain tags in
-//! [`ENABLED_TAGS`]. A tag goes into that list only after 10,000 replayed
+//! [`ENABLED_TAGS`]. A tag goes into that list only after replayed
 //! requests gave the same answers as the real Lake of that tag, with no
-//! difference.
+//! difference, over many files and edited states (see [`ENABLED_TAGS`]).
 //!
 //! zan gives an answer only when it can show that Lake would build nothing
 //! and write nothing, and that it knows each input of the answer. In all
@@ -77,9 +77,24 @@ use crate::update::Prober;
 /// Lake does not read it, so it is not part of the key of a record.
 pub(crate) const MODE: &str = "ZAN_SETUP_FILE_NATIVE";
 
-/// The toolchain tags for which the native path is on by default. Each tag
-/// must first pass 10,000 replayed requests with the same answers as its
-/// real Lake.
+/// The toolchain tags for which the native path is on by default. Before a
+/// tag goes in, `zan-dev replay-setup-file` in `check` mode, on the commit
+/// that enables it, must give for that tag:
+///
+/// - at least 10,000 native answers with the same bytes as its real Lake,
+///   and no answer that differs;
+/// - same answers for at least 2,000 distinct files and 1,000 edited
+///   pairs, from the records of the replay. An edited pair is a distinct
+///   (content, file) pair with a content of the project other than the
+///   first one. A touch or a rebuild changes no content, so it does not
+///   make a pair edited: the report shows those pairs on their own;
+/// - same answers in at least 7 projects, with Mathlib as the root project,
+///   so that the files of Mathlib itself are edited.
+///
+/// Many answers for a few files in a few states are weak evidence, so the
+/// count of same answers alone is not enough. The decline rate of each
+/// project goes into the report too: a tag where zan mostly declines gains
+/// the users nothing.
 const ENABLED_TAGS: &[&str] = &[];
 
 /// The directory in `.lake/zan` where `check` keeps both answers when they
