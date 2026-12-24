@@ -1,0 +1,88 @@
+name: clone_tree2_bench
+
+# Temporary: the second try of `--link-mode clone` (the second project
+# makes the tree from the clones of the first) on XFS, btrfs and APFS.
+# Not for main.
+on:
+  push:
+    branches: [clone-tree2-bench]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  LEAN: v4.37.1
+  ROUNDS: "5"
+  CACHES: cold warm
+
+jobs:
+  linux:
+    name: ${{ matrix.fs }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [xfs, btrfs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Tools
+        run: |
+          command -v mkfs.xfs > /dev/null && command -v mkfs.btrfs > /dev/null \
+            || { sudo apt-get update -q && sudo apt-get install -y -q xfsprogs btrfs-progs; }
+          uname -r
+          nproc
+      - name: Build
+        run: |
+          cargo build --release --locked -p zan
+          cp target/release/zan "$RUNNER_TEMP/"
+          rm -rf target
+      - name: Measure
+        env:
+          FS: ${{ matrix.fs }}
+        run: |
+          set -euo pipefail
+          M=/mnt/ctb
+          img=$RUNNER_TEMP/ctb.img
+          truncate -s 80G "$img"
+          case $FS in
+            xfs) mkfs.xfs -q -f "$img" ;;
+            btrfs) mkfs.btrfs -q -f "$img" ;;
+          esac
+          sudo mkdir -p "$M"
+          sudo mount -o loop "$img" "$M"
+          sudo chown "$(id -u):$(id -g)" "$M"
+          bash .github/scripts/ctb/ctb.sh "$FS" "$M" "$RUNNER_TEMP/zan" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  macos:
+    name: apfs
+    runs-on: macos-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          df -h /
+          sw_vers
+          sysctl -n hw.ncpu
+          cargo build --release --locked -p zan
+          cp target/release/zan "$RUNNER_TEMP/"
+          rm -rf target
+      - name: Measure
+        run: |
+          set -euo pipefail
+          M=$RUNNER_TEMP/ctb
+          mkdir -p "$M"
+          diskutil info / | grep -E 'File System Personality|Volume Name' || true
+          sudo mdutil -i off / > /dev/null 2>&1 || true
+          bash .github/scripts/ctb/ctb.sh apfs "$M" "$RUNNER_TEMP/zan" | tee -a "$GITHUB_STEP_SUMMARY"
