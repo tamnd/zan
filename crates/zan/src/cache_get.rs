@@ -1394,14 +1394,14 @@ impl<'a> Display<'a> {
         }
     }
 
-    /// The downloads are done, and the unpack waits for the install. The
-    /// install shows no progress, so without this line zan looks stuck.
     /// Say that the `get` waits for `what`, not for the install of the
     /// toolchain, when it needs `leantar`.
     fn wait_for(&self, what: String) {
         let _ = self.waits_for.set(what);
     }
 
+    /// The downloads are done, and the unpack waits for the install. The
+    /// install shows no progress, so without this line zan looks stuck.
     fn draw_wait(&self, state: &mut State) {
         if self.out.progress {
             let what = self.waits_for.get().map_or_else(

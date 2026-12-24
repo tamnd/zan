@@ -46,10 +46,10 @@ use zan_fetch::Sha256;
 use zan_store::Store;
 
 /// The tag of the release.
-pub(crate) const TAG: &str = "v0.1.21-zan.2";
+pub(crate) const TAG: &str = "v0.1.21-zan.3";
 
 /// The first line of `leantar --version` for [`TAG`].
-const VERSION: &str = "leantar 0.1.21-zan.2";
+const VERSION: &str = "leantar 0.1.21-zan.3";
 
 /// The URL of the releases. `ZAN_LEANTAR_URL` replaces it, and the mirror
 /// `leantar` covers it.
@@ -61,31 +61,31 @@ pub(crate) const BASE_URL: &str = "https://github.com/tamnd/leantar/releases/dow
 const PINS: [(&str, &str); 7] = [
     (
         "aarch64-apple-darwin",
-        "cb7e055684a17c51eeb1d7923494aa7babf1151c6b28a675b4c3d2ebb5dd1a75",
+        "c3bac07229990f44c0f068477ab432180ef55f76646227b00478369ea9a79757",
     ),
     (
         "aarch64-unknown-linux-gnu",
-        "d760c5d4c4e87688923700ac406ed5332298b1a212d21ab15719232c68e6dbd7",
+        "9bf3df947a7152a0f54cb0e49bb5171dd7f6dcbe7ae34b31f638a876463cb157",
     ),
     (
         "aarch64-unknown-linux-musl",
-        "caf5ea78f03313a8a4f8ca6b81d40f1b00174d2d9f2e17a9dc11e0b3a5e6f03c",
+        "2faca9b5b9fc5419d2506fc7c9be5e20cc44de33a599ac2eab266dae03cb953e",
     ),
     (
         "x86_64-apple-darwin",
-        "2a86f458bedf6fc8b218681bad48347e10f0c4750482f6efdb42ae93eec8a7ae",
+        "ce4198c5a7d1928bf961ea7e0e7365b905eba53bdffe8135d435a8af5f8e766d",
     ),
     (
         "x86_64-pc-windows-msvc",
-        "21d517dc489760d84698fdcaa43b95a2c431139b7448576c889b6fa2c51b710b",
+        "538b6e46eaa52cf10977e69dcbc8da80406436037525d60b7f0c0e950843135d",
     ),
     (
         "x86_64-unknown-linux-gnu",
-        "f0ba252a712b692a1db47b05b57118cb3eedeeb98785c80851d474c83110025e",
+        "afee10520b220480bc5c9076756f162abf56385e506d42f33997c40f7cb9c21c",
     ),
     (
         "x86_64-unknown-linux-musl",
-        "adbbb57f22aae7a7bd65c97d84bf59a3c9c845873336cba13fcde1e218e073e2",
+        "3487cae918df2d67f56f392bf71bf930790232c706db1e8c944abba39df5263a",
     ),
 ];
 
@@ -619,11 +619,11 @@ mod tests {
     fn asset_names_follow_the_release() {
         assert_eq!(
             asset("x86_64-unknown-linux-gnu"),
-            "leantar-v0.1.21-zan.2-x86_64-unknown-linux-gnu.tar.gz"
+            "leantar-v0.1.21-zan.3-x86_64-unknown-linux-gnu.tar.gz"
         );
         assert_eq!(
             asset("x86_64-pc-windows-msvc"),
-            "leantar-v0.1.21-zan.2-x86_64-pc-windows-msvc.zip"
+            "leantar-v0.1.21-zan.3-x86_64-pc-windows-msvc.zip"
         );
         assert_eq!(program_name("x86_64-pc-windows-msvc"), "leantar.exe");
     }

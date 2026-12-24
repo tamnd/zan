@@ -865,7 +865,7 @@ fn with_fork(script: &str, mode: u32) -> (Repos, PathBuf, common::CacheServer) {
     for target in FORK_TARGETS {
         let dir = r
             .root
-            .join("cache/tools-v1/leantar/v0.1.21-zan.2")
+            .join("cache/tools-v1/leantar/v0.1.21-zan.3")
             .join(target);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("leantar");
@@ -912,7 +912,7 @@ fn the_toolchain_leantar_unpacks_again(script: &str, mode: u32, kept: bool) {
         .iter()
         .filter(|target| {
             r.root
-                .join("cache/tools-v1/leantar/v0.1.21-zan.2")
+                .join("cache/tools-v1/leantar/v0.1.21-zan.3")
                 .join(target)
                 .join("leantar")
                 .is_file()
@@ -979,7 +979,7 @@ fn the_fork_unpacks_with_nothing_of_the_toolchain() {
         .filter_map(|target| {
             fs::read_to_string(
                 r.root
-                    .join("cache/tools-v1/leantar/v0.1.21-zan.2")
+                    .join("cache/tools-v1/leantar/v0.1.21-zan.3")
                     .join(target)
                     .join("fork.log"),
             )
