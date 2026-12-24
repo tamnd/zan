@@ -285,7 +285,14 @@ pub enum Command {
     Plan(TargetsArgs),
     /// Tell which input of a module is different from the last build.
     WhyRebuild(WhyRebuildArgs),
-    /// Build the affected modules again when files change.
+    /// Build the targets again each time a source file changes (preview).
+    ///
+    /// Each round plans the build, checks it with the build gate, and
+    /// runs `lake build TARGETS`, as `zan build` does. A change while Lake
+    /// runs stops Lake and its `lean` processes. Press Ctrl-C to stop.
+    ///
+    /// zan watches the files under the project root. It does not watch a
+    /// package by path outside the root, or a directory behind a link.
     Watch(WatchArgs),
     /// Build and run an executable.
     #[command(visible_alias = "exe")]
@@ -631,7 +638,8 @@ pub struct WhyRebuildArgs {
 pub struct WatchArgs {
     /// The targets.
     pub targets: Vec<String>,
-    /// The time to wait after a change, in milliseconds.
+    /// The time to wait after the last change before a new round, in
+    /// milliseconds. The default is 50.
     #[arg(long, value_name = "MS")]
     pub debounce: Option<u64>,
 }

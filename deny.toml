@@ -20,6 +20,11 @@ allow = [
   "BSL-1.0",
   "MPL-2.0",
 ]
+# The file watcher of `zan watch` is public domain (CC0-1.0). The text of
+# CC0 gives up all rights, so the program has no conditions to meet.
+exceptions = [
+  { allow = ["CC0-1.0"], crate = "notify" },
+]
 
 [bans]
 multiple-versions = "warn"

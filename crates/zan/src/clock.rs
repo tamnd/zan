@@ -13,14 +13,34 @@ pub(crate) fn minute_after(time: SystemTime) -> String {
         secs = secs - secs % 60 + 60;
     }
     match local(secs) {
-        Some((hour, minute)) => format!("{hour:02}:{minute:02}"),
+        Some((hour, minute, _)) => format!("{hour:02}:{minute:02}"),
         None => format!("{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60),
     }
 }
 
-/// The local hour and minute of a time in seconds after the Unix epoch.
+/// The local time of day of `time`, as `HH:MM:SS`, for the lines of
+/// `zan watch`. If the system gives no local time, the result is the UTC
+/// time with `UTC` after it.
+pub(crate) fn time_of_day(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    match local(secs) {
+        Some((hour, minute, second)) => format!("{hour:02}:{minute:02}:{second:02}"),
+        None => format!(
+            "{:02}:{:02}:{:02} UTC",
+            secs / 3600 % 24,
+            secs / 60 % 60,
+            secs % 60
+        ),
+    }
+}
+
+/// The local hour, minute and second of a time in seconds after the Unix
+/// epoch.
 #[cfg(unix)]
-fn local(secs: u64) -> Option<(u32, u32)> {
+fn local(secs: u64) -> Option<(u32, u32, u32)> {
     #[allow(
         deprecated,
         reason = "musl marks the name `time_t` as deprecated, but `localtime_r` takes this type"
@@ -39,12 +59,14 @@ fn local(secs: u64) -> Option<(u32, u32)> {
     Some((
         u32::try_from(tm.tm_hour).ok()?,
         u32::try_from(tm.tm_min).ok()?,
+        u32::try_from(tm.tm_sec).ok()?,
     ))
 }
 
-/// The local hour and minute of a time in seconds after the Unix epoch.
+/// The local hour, minute and second of a time in seconds after the Unix
+/// epoch.
 #[cfg(windows)]
-fn local(secs: u64) -> Option<(u32, u32)> {
+fn local(secs: u64) -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     // A FILETIME counts 100 ns steps from 1601-01-01.
@@ -68,12 +90,16 @@ fn local(secs: u64) -> Option<(u32, u32)> {
         }
         local
     };
-    Some((u32::from(local.wHour), u32::from(local.wMinute)))
+    Some((
+        u32::from(local.wHour),
+        u32::from(local.wMinute),
+        u32::from(local.wSecond),
+    ))
 }
 
 /// Other systems give no local time.
 #[cfg(not(any(unix, windows)))]
-fn local(_secs: u64) -> Option<(u32, u32)> {
+fn local(_secs: u64) -> Option<(u32, u32, u32)> {
     None
 }
 
@@ -94,5 +120,19 @@ mod tests {
         assert_ne!(at(1_800_000_001), at(1_800_000_000));
         assert_eq!(at(1_800_000_001), at(1_800_000_040));
         assert_eq!(at(1_800_000_001), at(1_800_000_060));
+    }
+
+    #[test]
+    fn the_time_of_day_has_seconds() {
+        let at = |secs| time_of_day(UNIX_EPOCH + Duration::from_secs(secs));
+        let text = at(1_800_000_007);
+        let hms = text.trim_end_matches(" UTC");
+        assert_eq!(hms.len(), 8, "{text}");
+        assert!(hms.ends_with(":07"), "{text}");
+        let secs = |secs| UNIX_EPOCH + Duration::from_secs(secs);
+        assert_eq!(
+            &at(1_800_000_000)[..5],
+            &minute_after(secs(1_800_000_000))[..5]
+        );
     }
 }

@@ -38,7 +38,19 @@ NOT_CHOSEN = {("zstd-sys", "zstd/COPYING")}
 
 # The license that zan uses for a crate that lets you choose, when the other
 # choice has more conditions for the program.
-CHOSEN = {"priority-queue": "MPL-2.0"}
+CHOSEN = {
+    "priority-queue": "MPL-2.0",
+    # The text of MIT is in KEPT.
+    "objc2-core-foundation": "MIT",
+    "objc2-core-services": "MIT",
+}
+
+# Crates whose package has no license file. The file here is the one in the
+# repository of the crate.
+KEPT = {
+    "objc2-core-foundation": "installer/licenses/objc2-LICENSE-MIT.txt",
+    "objc2-core-services": "installer/licenses/objc2-LICENSE-MIT.txt",
+}
 
 
 def metadata(target):
@@ -104,12 +116,16 @@ def main():
             for path in license_files(root)
             if (package["name"], path.relative_to(root).as_posix()) not in NOT_CHOSEN
         ]
+        labels = [path.relative_to(root).as_posix() for path in files]
+        if not files and package["name"] in KEPT:
+            files = [Path(__file__).parent.parent / KEPT[package["name"]]]
+            labels = [f"{Path(KEPT[package['name']]).name} of {source}"]
         if not files:
             missing.append(f"{name} ({license}, {source})")
-        for path in files:
+        for path, label in zip(files, labels):
             text = path.read_text(encoding="utf-8", errors="replace")
             text = "\n".join(line.rstrip() for line in text.splitlines()).strip("\n")
-            texts.setdefault(text, []).append(f"{name}: {path.relative_to(root).as_posix()}")
+            texts.setdefault(text, []).append(f"{name}: {label}")
     if missing:
         sys.exit("No license file in these crates:\n  " + "\n  ".join(missing))
 

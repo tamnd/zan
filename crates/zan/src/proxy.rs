@@ -342,6 +342,37 @@ pub(crate) fn lake_output_in(
     command.output().map_err(|e| run_error(&command, e))
 }
 
+/// The command that runs `lake` with `args` in `dir`, as [`lake_in`]
+/// runs it, but not started. Lake writes its stdout to the stderr of zan
+/// and reads no stdin. The caller starts the command and waits for it.
+/// zan does not run Lake again after exit code 4.
+pub(crate) fn lake_command_in(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    vars: &[(&str, &str)],
+    global: &GlobalArgs,
+) -> Result<Command, Diagnostic> {
+    let global = GlobalArgs {
+        toolchain: toolchain.map(str::to_owned),
+        directory: Some(dir.to_path_buf()),
+        ..global.clone()
+    };
+    let line = [std::env::args_os().next().unwrap_or_default()];
+    let prepared = prepare("lake", &line, &global)?;
+    #[cfg(unix)]
+    keep_tree(&prepared.name, dir)?;
+    let mut command = prepared.command;
+    command
+        .args(args)
+        .envs(vars.iter().copied())
+        .envs(global.offline.then_some(("GIT_ALLOW_PROTOCOL", "file")))
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(io::stderr()));
+    Ok(command)
+}
+
 /// The steps of [`lake_in`]. `vars` are added to the environment, and
 /// `stdout` gives the stdout of each run. `check` runs before a second
 /// run.
