@@ -141,6 +141,14 @@ impl Ws {
     }
 
     fn zan_with(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        let run = self.zan_unplanned(args, env);
+        // Else the gate checks nothing.
+        assert!(!run.stderr.contains("cannot plan the build"), "{run:?}");
+        run
+    }
+
+    /// The same when zan perhaps cannot plan the build.
+    fn zan_unplanned(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
         let home = self.root.join("home");
         let log = self.root.join("log");
         let _ = fs::remove_file(&log);
@@ -169,10 +177,7 @@ impl Ws {
             .envs(env.iter().copied())
             .output()
             .unwrap();
-        let run = Run::new(&out, &log);
-        // Else the gate checks nothing.
-        assert!(!run.stderr.contains("cannot plan the build"), "{run:?}");
-        run
+        Run::new(&out, &log)
     }
 
     /// Make the output of the probe for the project complete, with these
@@ -555,16 +560,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-// If the gate stops one driver, no driver runs. The hint has the command
-// again.
-#[test]
-fn the_gate_stops_all_drivers() {
-    const MATHLIB: &str = "demo/.lake/packages/mathlib";
-    let ws = Ws::with_drivers(
-        "lakefile.toml",
-        "testDriver = \"Tests\"\n",
-        "[\"smoke\", \"More\"]",
-    );
+const MATHLIB: &str = "demo/.lake/packages/mathlib";
+
+/// Add the package `mathlib`, which the gate wants from the cache. It is a
+/// clone at the commit of the manifest.
+fn add_mathlib(ws: &Ws) {
     let lakefile = ws.root.join("demo/lakefile.toml");
     let text = fs::read_to_string(&lakefile).unwrap();
     fs::write(
@@ -572,7 +572,6 @@ fn the_gate_stops_all_drivers() {
         format!("{text}\n[[require]]\nname = \"mathlib\"\ngit = \"https://example.invalid/m\"\n"),
     )
     .unwrap();
-    ws.write("demo/More.lean", "import Mathlib\ndef one := 1\n");
     ws.write(
         &format!("{MATHLIB}/lakefile.toml"),
         "name = \"mathlib\"\n\n[[lean_lib]]\nname = \"Mathlib\"\n",
@@ -590,6 +589,19 @@ fn the_gate_stops_all_drivers() {
             r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "name": "demo", "lakeDir": ".lake", "packages": [{{"type": "git", "name": "mathlib", "url": "https://example.invalid/m", "rev": "{rev}", "inputRev": null, "scope": "", "subDir": null, "inherited": false, "manifestFile": "lake-manifest.json", "configFile": "lakefile.toml"}}]}}"#
         ),
     );
+}
+
+// If the gate stops one driver, no driver runs. The hint has the command
+// again.
+#[test]
+fn the_gate_stops_all_drivers() {
+    let ws = Ws::with_drivers(
+        "lakefile.toml",
+        "testDriver = \"Tests\"\n",
+        "[\"smoke\", \"More\"]",
+    );
+    ws.write("demo/More.lean", "import Mathlib\ndef one := 1\n");
+    add_mathlib(&ws);
     // The first run reads the lakefiles. The gate needs complete outputs.
     let run = ws.zan(&["plan", "Tests"]);
     assert_eq!(run.code, Some(0), "{run:?}");
@@ -624,5 +636,156 @@ fn the_gate_stops_all_drivers() {
     ws.zan(&["test", "--", "x"]).stopped(
         1,
         &["error[Z0201]", "`zan test --allow-build=mathlib -- x`"],
+    );
+}
+
+// `zan lint` and `zan check` are the commands of Lake: the same arguments,
+// exit code, stdout and stderr.
+#[test]
+fn lint_and_check_are_those_of_lake() {
+    for head in [
+        "",
+        "defaultTargets = [\"Tests\"]\nlintDriver = \"smoke\"\n",
+        "defaultTargets = [\"smoke\"]\nlintDriver = \"hello\"\nbuiltinLint = true\n",
+        "lintDriver = \"Typo\"\n",
+    ] {
+        let ws = Ws::new("lakefile.toml", head);
+        ws.zan(&["plan", "Tests"]);
+        ws.complete(&["hello"]);
+        for args in [
+            &["lint"][..],
+            &["lint", "--", "-x", "--", "a b"],
+            &["lint", "--builtin-lint", "Tests", "--wfail"],
+            &["lint", "--linters=.x", "Tests", "--", "-v"],
+            &["check"],
+            &["check", "--paranoid", "--json"],
+            &["check", "--from-export", "x"],
+        ] {
+            let line = args.join(" ");
+            let run = ws.zan(args);
+            assert_eq!(run.code, Some(0), "{head}: {run:?}");
+            assert_eq!(run.lake, [&*line], "{head}");
+            assert_eq!(run.stdout, format!("out: {line}\n"), "{head}");
+            assert_eq!(run.stderr, format!("err: {line}\n"), "{head}");
+            let run = ws.zan_with(args, &[("FAIL_3", "*")]);
+            assert_eq!(run.code, Some(3), "{head}: {run:?}");
+        }
+    }
+}
+
+// zan takes its own options first. Lake gets the ones that it has too.
+#[test]
+fn lint_and_check_give_options_to_lake() {
+    let ws = Ws::new("lakefile.lean", "lintDriver = \"hello\"\n");
+    let run = ws.zan(&["-v", "lint", "--", "x"]);
+    assert_eq!(run.lake, ["lint -v -- x"], "{run:?}");
+    assert!(
+        run.stderr
+            .contains("note: zan does not know what the script `hello` builds"),
+        "{run:?}"
+    );
+    let run = ws.zan(&["lint", "-q"]);
+    assert_eq!(run.lake, ["lint -q"], "{run:?}");
+
+    // `lake lint` writes text and `lake check --json` one JSON value.
+    let run = ws.zan(&["lint", "--json"]);
+    assert_eq!(run.lake, ["lint"], "{run:?}");
+    assert_eq!(run.stdout, "", "{run:?}");
+    assert!(run.stderr.contains("out: lint\n"), "{run:?}");
+    let run = ws.zan_unplanned(&["check", "--json", "-d", "."], &[]);
+    assert_eq!(run.lake, ["check --json -d ."], "{run:?}");
+    assert_eq!(run.stdout, "out: check --json -d .\n", "{run:?}");
+
+    // zan does not know what these do.
+    assert!(
+        run.stderr.contains(
+            "warning: zan cannot plan the build, so it does not check it: `lake check` has `-d`"
+        ),
+        "{run:?}"
+    );
+    let run = ws.zan_unplanned(&["lint", "-K", "x=1"], &[]);
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(run.lake, ["lint -K x=1"]);
+    assert!(run.stderr.contains("`lake lint` has `-K`"), "{run:?}");
+}
+
+// A lakefile can be a bad program. `lake check` runs it in a sandbox, so
+// `zan check` uses only what an earlier command saved.
+#[test]
+fn check_runs_no_lakefile() {
+    let ws = Ws::new("lakefile.toml", "defaultTargets = [\"Tests\"]\n");
+    let run = ws.zan_unplanned(&["check"], &[]);
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(run.lake, ["check"]);
+    assert_eq!(run.stdout, "out: check\n");
+    assert!(
+        run.stderr.contains("`zan check` does not run a lakefile"),
+        "{run:?}"
+    );
+    assert!(!ws.root.join("demo/.lake/zan/probe").exists());
+}
+
+// The gate stops the linters and the build of `lake check`.
+#[test]
+fn the_gate_stops_lint_and_check() {
+    let ws = Ws::new(
+        "lakefile.toml",
+        "defaultTargets = [\"Tests\"]\nlintDriver = \"smoke\"\n",
+    );
+    for module in ["Tests", "Smoke"] {
+        ws.write(
+            &format!("demo/{module}.lean"),
+            "import Mathlib\ndef one := 1\n",
+        );
+    }
+    add_mathlib(&ws);
+    let run = ws.zan(&["plan", "More"]);
+    assert_eq!(run.code, Some(0), "{run:?}");
+    ws.complete(&[]);
+
+    for (args, hint) in [
+        (&["lint"][..], "`zan lint --allow-build=mathlib`"),
+        (
+            &["lint", "--", "x"],
+            "`zan lint --allow-build=mathlib -- x`",
+        ),
+        (
+            &["lint", "--builtin-only"],
+            "`zan lint --allow-build=mathlib --builtin-only`",
+        ),
+        (&["check"], "`zan check --allow-build=mathlib`"),
+        (
+            &["check", "--paranoid"],
+            "`zan check --allow-build=mathlib --paranoid`",
+        ),
+    ] {
+        ws.zan(args).stopped(1, &["error[Z0201]", hint]);
+        let run = ws.zan_with(args, &[("ZAN_BUILD_GATE", "0")]);
+        assert_eq!(run.lake, [args.join(" ")], "{run:?}");
+    }
+    let run = ws.zan(&["check", "--allow-build=mathlib", "--paranoid"]);
+    assert_eq!(run.lake, ["check --paranoid"], "{run:?}");
+    assert!(run.stderr.contains("Z0211"), "{run:?}");
+    // The module `More` does not use Mathlib, and an export has no build.
+    for args in [
+        &["lint", "--builtin-only", "More"][..],
+        &["check", "--from-export", "x"],
+    ] {
+        let run = ws.zan(args);
+        assert_eq!(run.lake, [args.join(" ")], "{run:?}");
+    }
+
+    // The clone is at a different commit. zan runs no Lake of the project
+    // for the plan, because that has no sandbox.
+    let clone = ws.root.join(MATHLIB);
+    ws.write(&format!("{MATHLIB}/Mathlib.lean"), "def two := 2\n");
+    git(&clone, &["commit", "-q", "-a", "-m", "two"]);
+    let run = ws.zan_unplanned(&["check"], &[]);
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(run.lake, ["check"], "{run:?}");
+    assert!(
+        run.stderr
+            .contains("a dependency is not at the commit of lake-manifest.json"),
+        "{run:?}"
     );
 }

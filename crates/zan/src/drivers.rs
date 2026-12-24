@@ -50,6 +50,7 @@ pub(crate) struct Package {
     name: Name,
     /// The test driver of Lake, or an empty text.
     test_driver: String,
+    lint: Lint,
     exes: Vec<Name>,
     libs: Vec<Name>,
     /// The scripts, or `None` if zan does not know them: the output of
@@ -59,6 +60,87 @@ pub(crate) struct Package {
     read: bool,
     /// Lake's `translate-config` read the lakefile, not the probe.
     partial: bool,
+}
+
+/// The settings of a package for `lake lint`.
+#[derive(Debug, Default)]
+struct Lint {
+    /// The lint driver, or an empty text.
+    driver: String,
+    /// `builtinLint = true`: the linters of Lake run too.
+    builtin: bool,
+    /// The modules of `checks`, which Lake builds for its linters.
+    checks: Vec<String>,
+    /// The targets for the roots of the default targets.
+    roots: Vec<String>,
+}
+
+impl Lint {
+    fn new(package: &Name, output: &ProbeOutput) -> Self {
+        let text = |item: &Value| item.as_str().map(str::to_owned);
+        let list = |value: Option<&Value>| -> Option<Vec<String>> {
+            Some(value?.as_array()?.iter().filter_map(text).collect())
+        };
+        let mut roots = Vec::new();
+        for target in output.default_targets() {
+            let is_target =
+                |item: &&Value| item.get("name").and_then(Value::as_str) == Some(target);
+            if let Some(lib) = output.lean_libs().iter().find(is_target) {
+                let modules = list(lib.get("roots")).unwrap_or_else(|| vec![target.to_owned()]);
+                roots.extend(modules.iter().map(|module| format!("+{module}")));
+            } else if output.lean_exes().iter().any(|exe| is_target(&exe)) {
+                // The build of the executable has the build of its root.
+                roots.push(format!("@{}/{}", word(package), word(&name_of(target))));
+            }
+        }
+        let package = output.package();
+        Self {
+            driver: package.get("lintDriver").and_then(text).unwrap_or_default(),
+            builtin: package.get("builtinLint") == Some(&Value::Bool(true)),
+            checks: list(package.get("checks")).unwrap_or_default(),
+            roots,
+        }
+    }
+}
+
+/// What zan knows of the build of `lake lint`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LintTargets {
+    /// The targets of the lint driver and of the linters of Lake.
+    pub(crate) targets: Vec<String>,
+    /// The lint driver if it is a script. zan does not know what it builds.
+    pub(crate) script: Option<String>,
+}
+
+/// What `lake lint` builds. `builtin` turns the linters of Lake on, for
+/// `modules` or, with none, for the roots of the default targets. `checks`
+/// are more modules that they need. If zan does not find the lint driver,
+/// Lake says so.
+pub(crate) fn lint_targets(
+    packages: &[Package],
+    builtin: bool,
+    driver: bool,
+    (modules, checks): (&[String], &[String]),
+) -> LintTargets {
+    let lint = &packages[0].lint;
+    let mut targets = Vec::new();
+    if builtin || lint.builtin {
+        if modules.is_empty() {
+            targets.extend(lint.roots.iter().cloned());
+        }
+        let modules = modules.iter().chain(checks).chain(&lint.checks);
+        targets.extend(modules.map(|module| format!("+{module}")));
+    }
+    let mut script = None;
+    if driver && !lint.driver.is_empty() {
+        match find(packages, &lint.driver, None) {
+            Ok(found) if found.kind == Kind::Exe => targets.extend(found.target()),
+            Ok(found) if found.kind == Kind::Script => script = Some(found.label),
+            Err(Miss::Scripts) => script = Some(lint.driver.clone()),
+            _ => {}
+        }
+    }
+    LintTargets { targets, script }
 }
 
 /// The packages of the workspace, with the root first. `outputs` has the
@@ -97,6 +179,7 @@ impl Package {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
+            lint: output.map_or_else(Lint::default, |o| Lint::new(name, o)),
             exes: output.map_or_else(Vec::new, |o| names(o.lean_exes())),
             libs: output.map_or_else(Vec::new, |o| names(o.lean_libs())),
             scripts,
@@ -698,7 +781,7 @@ fn not_a_driver(text: &str, all: &[Driver], file: &Path) -> Diagnostic {
 }
 
 /// What zan says of a script driver.
-fn script_note(name: &str) -> String {
+pub(crate) fn script_note(name: &str) -> String {
     format!(
         "zan does not know what the script `{name}` builds, so it does not check if that compiles modules that should come from the cache"
     )
@@ -716,6 +799,7 @@ mod tests {
         Package {
             name: name_of(name),
             test_driver: String::new(),
+            lint: Lint::default(),
             exes: names(exes),
             libs: names(libs),
             scripts: scripts.map(names),
@@ -771,6 +855,60 @@ mod tests {
             assert_eq!(driver.words(&target, &args).join(" "), words);
             driver.own = true;
             assert_eq!(driver.words(&target, &args).join(" "), "test -- -x");
+        }
+    }
+
+    #[test]
+    fn what_lake_lint_builds() {
+        let mut packages = workspace();
+        packages[0].lint = Lint {
+            driver: "my-dep/probe".to_owned(),
+            builtin: false,
+            checks: vec!["Demo.Checks".to_owned()],
+            roots: vec!["+Demo".to_owned(), "@demo/smoke-two".to_owned()],
+        };
+        let none: &[String] = &[];
+        let modules: &[String] = &["Demo.A".to_owned()];
+        let of = |packages: &[Package], builtin, driver, modules, checks| {
+            let found = lint_targets(packages, builtin, driver, (modules, checks));
+            (found.targets.join(" "), found.script)
+        };
+        for (builtin, driver, modules, checks, targets) in [
+            (false, true, none, none, "@my-dep/probe"),
+            // Lake says that it takes no modules here.
+            (false, true, modules, none, "@my-dep/probe"),
+            (
+                true,
+                true,
+                none,
+                none,
+                "+Demo @demo/smoke-two +Demo.Checks @my-dep/probe",
+            ),
+            (true, false, modules, none, "+Demo.A +Demo.Checks"),
+            (
+                true,
+                false,
+                none,
+                modules,
+                "+Demo @demo/smoke-two +Demo.A +Demo.Checks",
+            ),
+        ] {
+            let found = of(&packages, builtin, driver, modules, checks);
+            assert_eq!(found, (targets.to_owned(), None));
+        }
+        packages[0].lint.builtin = true;
+        for (driver, script) in [
+            ("lint", Some("lint")),
+            ("my-dep/run-all", Some("my-dep/run-all")),
+            // A library and an unknown name are errors of Lake.
+            ("Demo.Tests", None),
+            ("Typo", None),
+            ("", None),
+        ] {
+            driver.clone_into(&mut packages[0].lint.driver);
+            let found = of(&packages, false, true, modules, none);
+            let targets = "+Demo.A +Demo.Checks".to_owned();
+            assert_eq!(found, (targets, script.map(str::to_owned)), "{driver}");
         }
     }
 

@@ -174,6 +174,14 @@ pub(crate) fn check_project(
             return Ok(project.root);
         }
     };
+    if !movers.is_empty() && matches!(command, Command::Check(_)) {
+        // The next step can run the Lake of the project with no sandbox.
+        cannot_plan(
+            out,
+            "a dependency is not at the commit of lake-manifest.json",
+        );
+        return Ok(project.root);
+    }
     if !movers.is_empty() {
         match crate::gate::moved((&project, &reports), &movers, allow, command, global, out) {
             Moved::Stop(diagnostic) => return Err(diagnostic),

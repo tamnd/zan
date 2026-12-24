@@ -27,6 +27,7 @@ mod graph;
 #[cfg(unix)]
 mod lake;
 mod leantar;
+mod lint;
 mod lock;
 mod maintain;
 mod mirror;
@@ -88,6 +89,8 @@ const AVAILABLE: &[&str] = &[
     "plan",
     "build",
     "test",
+    "lint",
+    "check",
     "why-rebuild",
     "watch",
     "lock",
@@ -219,6 +222,8 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Plan(args) => plan::run(&args, &cli.global, &out),
         Command::Build(args) => build::run(&args, &cli.global, &out),
         Command::Test(args) => drivers::run_test(&args, &cli.global, &out),
+        Command::Lint(args) => lint::run(lint::Tool::Lint, &args, &cli.global, &out),
+        Command::Check(args) => lint::run(lint::Tool::Check, &args, &cli.global, &out),
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         Command::Watch(args) => watch::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),

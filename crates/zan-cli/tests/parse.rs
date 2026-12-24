@@ -125,6 +125,44 @@ fn trailing_arguments_pass_through() {
     }
 }
 
+// Lake gets all from the first word that is not an option of zan, also a
+// `--` that comes first.
+#[test]
+fn arguments_for_lake() {
+    let args = |line: &[&str]| match parse(line).command {
+        Command::Lint(args) | Command::Check(args) => (args.allow_build, args.args),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(args(&["lint"]), (None, vec![]));
+    for (line, words) in [
+        (
+            &["lint", "--", "-x", "--", "a b"][..],
+            &["--", "-x", "--", "a b"][..],
+        ),
+        (&["lint", "--"], &["--"]),
+        (&["lint", "-v", "--", "-v"], &["--", "-v"]),
+        (
+            &["lint", "--builtin-lint", "A", "-v"],
+            &["--builtin-lint", "A", "-v"],
+        ),
+        (&["lint", "A", "--", "x"], &["A", "--", "x"]),
+        (
+            &["lint", "--linters=.x", "--json"],
+            &["--linters=.x", "--json"],
+        ),
+        (&["check", "--paranoid"], &["--paranoid"]),
+        (&["check", "--json", "--paranoid"], &["--paranoid"]),
+        (&["check", "-q"], &[]),
+    ] {
+        let (allow, got) = args(line);
+        assert_eq!(allow, None, "{line:?}");
+        assert_eq!(got, words, "{line:?}");
+    }
+    let (allow, words) = args(&["lint", "--allow-build=a,b", "--", "x"]);
+    assert_eq!(allow.unwrap(), ["a", "b"]);
+    assert_eq!(words, ["--", "x"]);
+}
+
 #[test]
 fn usage_errors() {
     for args in [

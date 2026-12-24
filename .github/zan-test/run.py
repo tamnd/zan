@@ -1,10 +1,11 @@
-"""Check that `zan test` is `lake test`, and that several drivers work.
+"""Check that `zan test` is `lake test`, and that several drivers work. Check
+the same for `zan lint` and `zan check`.
 
 Usage: python -I run.py ZAN WORK OUT
 
 ZAN is a zan binary. zan does not install a release before v4.20.0, so elan
-must have installed v4.8.0 and v4.9.0. zan uses the toolchains of elan. WORK is an empty directory for the projects, and OUT gets
-the table of the results.
+must have installed v4.8.0 and v4.9.0. zan uses the toolchains of elan. WORK is
+an empty directory for the projects, and OUT gets the table of the results.
 
 Part 1 has no `zan.toml`. For each toolchain and each kind of driver, the
 script makes a new project and runs `lake test` two times, with the `lake` of
@@ -12,11 +13,20 @@ the toolchain. Then it makes the same project at the same path and runs
 `zan test` two times. The first run builds, and the second one finds the build.
 The exit code, stdout and stderr must be the same. Only the build times are
 left out, such as `(1.2s)`. A driver that must run must also show it, so two
-runs that fail in the same way do not pass.
+runs that fail in the same way do not pass. A new macOS does not start an
+executable of v4.8.0 or v4.9.0, so there the two may fail, but in the same way.
+
+A project with a dependency gets its manifest from `lake update`. One case has
+no manifest: the first `zan test` must show one warning more than `lake test`,
+that it cannot plan the build. All else must be the same, also the second run.
 
 Part 2 has drivers in `zan.toml`. All must run in order, each one time, and
 the exit code must be that of the first one that failed. A name that is not a
-driver must stop the command before a driver runs.
+driver must stop the command before a driver runs, and so must a dependency
+with no manifest.
+
+Part 3 is part 1 for `lake lint` and `lake check`. Here `zan plan` runs first,
+because `zan check` uses only what zan saved before.
 
 The exit status is 0 only if all is right.
 """
@@ -33,6 +43,7 @@ OLD = "v4.8.0"
 OF_ELAN = [OLD, "v4.9.0"]
 TOOLCHAINS = [*OF_ELAN, "v4.31.0", "v4.36.0", "v4.38.0-rc2"]
 TIME = re.compile(rb" \(\d+(\.\d+)?(ms|s|m|h)\)")
+PID = re.compile(rb"(?<=^dyld)\[\d+\]", re.MULTILINE)
 
 DEP = {
     "dep/lakefile.lean": """import Lake
@@ -64,8 +75,8 @@ GOOD = {"Tests.lean": '#eval IO.println "ran Tests"\n'}
 BAD = {"Tests.lean": "example : 1 = 2 := rfl\n"}
 
 
-def toml(driver, rest):
-    line = f'testDriver = "{driver}"\n' if driver else ""
+def toml(driver, rest, key="testDriver"):
+    line = f'{key} = "{driver}"\n' if driver else ""
     return {"lakefile.toml": f'name = "demo"\n{line}\n{rest}'}
 
 
@@ -115,6 +126,31 @@ OLD_CASES = [
     ("no driver", toml("", LIB) | GOOD, [], 1, None),
 ]
 
+LINTED = toml("", 'defaultTargets = ["Tests"]\n\n' + LIB) | GOOD
+# As CASES, with the whole command line. With no exit code, that of Lake can be
+# each one: some runners have no sandbox, and an old Lake has no such command.
+LINT_CASES = [
+    ("lint script", script("lint_driver"), ["lint", "--", "a", "b c"], 0, "ran run-all [a, b c]"),
+    ("lint script that fails", script("lint_driver"), ["lint", "--", "fail"], 4, "ran run-all"),
+    ("lint exe", lean_exe("lint_driver"), ["lint", "--", "--", "-v"], 0, "ran smoke [--, -v]"),
+    (
+        "lint exe of a dependency",
+        toml("dep/probe", REQUIRE, "lintDriver") | DEP,
+        ["lint"],
+        0,
+        "ran probe []",
+    ),
+    ("lint library", toml("Tests", LIB, "lintDriver") | GOOD, ["lint"], 1, None),
+    ("no lint driver", LINTED, ["lint"], 1, None),
+    ("builtin lint", LINTED, ["lint", "--builtin-lint"], None, None),
+    ("builtin lint of a module", LINTED, ["lint", "--builtin-only", "Tests"], None, None),
+    ("check", LINTED, ["check"], None, None),
+    ("check with JSON", LINTED, ["check", "--json"], None, None),
+    ("check with a name", LINTED, ["check", "Tests"], 1, None),
+]
+
+CANNOT_PLAN = b"warning: zan cannot plan the build, so it does not check it: "
+NO_MANIFEST = b"there is no lake-manifest.json"
 SEVERAL = {
     "lakefile.lean": f"""{HEAD}package demo
 
@@ -141,6 +177,9 @@ script other (args) do
 
 
 def main():
+    # Lake writes a `✔`, and the code page of Windows has none.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     zan, work, out = (pathlib.Path(arg).resolve() for arg in sys.argv[1:4])
     out.mkdir(parents=True, exist_ok=True)
     rows = []
@@ -154,7 +193,13 @@ def main():
             for case in OLD_CASES if version == OLD else CASES:
                 rows.append((version, case[0], same_as_lake(zan, work, version, case)))
                 show(rows[-1])
-            checks = [hidden_driver] if version == OLD else [several, wrong_name]
+            for case in LINT_CASES if version != OLD else []:
+                faults = same_as_lake(zan, work, version, case, whole=True)
+                rows.append((version, case[0], faults))
+                show(rows[-1])
+            checks = [hidden_driver] if version == OLD else [no_manifest, needs_manifest, wrong_name]
+            if version != OLD and not no_exe(version):
+                checks.append(several)
             for function in checks:
                 name = function.__doc__
                 rows.append((version, name, function(zan, work, version)))
@@ -172,19 +217,30 @@ def show(row):
         print("  " + fault.replace("\n", "\n  "), flush=True)
 
 
-def same_as_lake(zan, work, version, case):
-    """Give the faults of one case of part 1."""
-    _, files, args, code, shows = case
-    words = ["test", *(["--", *args] if args else [])]
-    project = fresh(work, version, files)
-    lake = run([zan, "toolchain", "which", "lake"], project)
-    lake = pathlib.Path(text(lake.stdout).strip())
-    if not lake.is_file():
-        sys.exit(f"no lake for {version}: {lake}")
+def no_exe(version):
+    """Tell if this system does not start an executable of this Lean."""
+    return sys.platform == "darwin" and version in OF_ELAN
+
+
+def same_as_lake(zan, work, version, case, whole=False, manifest=True):
+    """Give the faults of one case of part 1, or of part 3 if the case has the
+    whole command line."""
+    title, files, args, code, shows = case
+    if "exe" in title.split() and no_exe(version):
+        code, shows = None, None
+    words = args if whole else ["test", *(["--", *args] if args else [])]
+    project = fresh(zan, work, version, files, manifest)
+    lake = lake_of(zan, project)
     first = [run([lake, *words], project) for _ in range(2)]
-    project = fresh(work, version, files)
+    project = fresh(zan, work, version, files, manifest)
+    if whole:
+        run([zan, "plan"], project)
     second = [run([zan, *words], project) for _ in range(2)]
     faults = []
+    if not manifest:
+        warning, _, second[0].stderr = second[0].stderr.partition(b"\n")
+        if not warning.startswith(CANNOT_PLAN) or NO_MANIFEST not in warning:
+            faults.append(f"run 1: the first line is not the warning of zan: {text(warning)}")
     if "smoke-two" in "".join(files.values()):
         # Lake writes the name with escapes, and zan must find it. On Windows,
         # Lean cannot read a `«` in an argument.
@@ -193,20 +249,43 @@ def same_as_lake(zan, work, version, case):
             if build.returncode != 0 or b"cannot plan" in build.stderr:
                 faults.append(f"zan build {name}:\n{text(build.stderr)}")
     for number, (a, b) in enumerate(zip(first, second), 1):
-        if a.returncode != code:
-            faults.append(f"run {number}: lake test exited with {a.returncode}, not {code}")
+        if code is not None and a.returncode != code:
+            faults.append(f"run {number}: lake {words[0]} exited with {a.returncode}, not {code}")
         if shows and shows not in text(a.stdout):
-            faults.append(f"run {number}: the driver of lake test did not run")
+            faults.append(f"run {number}: the driver of lake {words[0]} did not run")
         if a.returncode != b.returncode:
             faults.append(f"run {number}: exit code {a.returncode} of Lake, {b.returncode} of zan")
         for name in ("stdout", "stderr"):
-            of_lake, of_zan = (TIME.sub(b"", getattr(done, name)) for done in (a, b))
+            of_lake, of_zan = (
+                PID.sub(b"", TIME.sub(b"", getattr(done, name))) for done in (a, b)
+            )
             if of_lake != of_zan:
                 faults.append(
                     f"run {number}: other {name}\n--- lake\n{text(of_lake)}\n--- zan\n{text(of_zan)}"
                 )
         if faults and number == 1:
-            faults.append(f"stderr of lake test:\n{text(a.stderr)}")
+            faults.append(f"stderr of lake {words[0]}:\n{text(a.stderr)}")
+    return faults
+
+
+def no_manifest(zan, work, version):
+    """a dependency and no manifest"""
+    files = toml("dep/«dep-script»", REQUIRE) | DEP
+    case = ("", files, ["a"], 0, "ran dep-script [a]")
+    return same_as_lake(zan, work, version, case, manifest=False)
+
+
+def needs_manifest(zan, work, version):
+    """drivers in zan.toml, a dependency and no manifest"""
+    project = fresh(zan, work, version, SEVERAL, manifest=False)
+    done = run([zan, "test"], project)
+    faults = []
+    expect(faults, done, 1, [])
+    message = text(done.stderr)
+    if not message.startswith("error[Z0320]: ") or "hint: Run `zan sync` " not in message:
+        faults.append(f"no Z0320 with its hint:\n{message}")
+    if (project / "lake-manifest.json").exists() or (project / ".lake/build").exists():
+        faults.append("Lake ran before the error")
     return faults
 
 
@@ -218,7 +297,7 @@ def several(zan, work, version):
         # Windows, Lean cannot read a `«` in an argument.
         script = "depScript"
     files = {name: content.replace("dep-script", script) for name, content in SEVERAL.items()}
-    project = fresh(work, version, files)
+    project = fresh(zan, work, version, files)
     faults = []
     # `Tests` is a library: its text is in the build log, on stderr or stdout.
     every = ["run-all []", "smoke []", "other []", "probe []", f"{script} []"]
@@ -229,8 +308,7 @@ def several(zan, work, version):
     expect(faults, run([zan, "test", "Tests"], project), 0, [])
     expect(faults, run([zan, "test", "Tests", "other", "--", "a"], project), 2, [])
     # Lake and other tools do not see the settings of zan.
-    lake = pathlib.Path(text(run([zan, "toolchain", "which", "lake"], project).stdout).strip())
-    expect(faults, run([lake, "test"], project), 0, ["run-all []"])
+    expect(faults, run([lake_of(zan, project), "test"], project), 0, ["run-all []"])
     return faults
 
 
@@ -239,7 +317,7 @@ def wrong_name(zan, work, version):
     faults = []
     for name in ("othre", "dep/Smoke", "nothing/probe", "Demo"):
         files = SEVERAL | {"zan.toml": f'[test]\ndrivers = ["smoke-two", "{name}"]\n'}
-        done = run([zan, "test"], fresh(work, version, files))
+        done = run([zan, "test"], fresh(zan, work, version, files))
         expect(faults, done, 1, [])
         if f"names the test driver `{name}`, but" not in text(done.stderr):
             faults.append(f"no message for `{name}`:\n{text(done.stderr)}")
@@ -251,7 +329,7 @@ def hidden_driver(zan, work, version):
     files = script("test_runner")
     lakefile = files["lakefile.lean"] + "\nscript other do\n  IO.println \"ran other\"\n  return 0\n"
     files = {"lakefile.lean": lakefile, "zan.toml": '[test]\ndrivers = ["other"]\n'}
-    done = run([zan, "test"], fresh(work, version, files))
+    done = run([zan, "test"], fresh(zan, work, version, files))
     faults = []
     expect(faults, done, 1, [])
     if "zan cannot tell its name" not in text(done.stderr):
@@ -280,7 +358,7 @@ def text(data):
     return data.decode("utf-8", "replace")
 
 
-def fresh(work, version, files):
+def fresh(zan, work, version, files, manifest=True):
     """Make the project new, always at the same path."""
     project = work / "demo"
     if project.exists():
@@ -290,7 +368,18 @@ def fresh(work, version, files):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content.encode())
     (project / "lean-toolchain").write_bytes(f"leanprover/lean4:{version}\n".encode())
+    if manifest and DEP.keys() <= files.keys():
+        done = run([lake_of(zan, project), "update"], project)
+        if done.returncode != 0:
+            sys.exit(f"no manifest for {version}:\n{text(done.stderr)}")
     return project
+
+
+def lake_of(zan, project):
+    lake = pathlib.Path(text(run([zan, "toolchain", "which", "lake"], project).stdout).strip())
+    if not lake.is_file():
+        sys.exit(f"no lake for {project}: {lake}")
+    return lake
 
 
 def writable(function, path, _):
