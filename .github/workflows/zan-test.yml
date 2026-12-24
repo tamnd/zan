@@ -76,6 +76,14 @@ jobs:
           for version in v4.8.0 v4.9.0; do
             "$HOME/.elan/bin/elan" toolchain install "leanprover/lean4:$version"
           done
+      # `lake check` needs bubblewrap, and Ubuntu lets no program make a
+      # sandbox without root by default.
+      - name: Give lake check its sandbox
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Compare zan test with lake test
         run: python -I .github/zan-test/run.py "target/release/zan${{ runner.os == 'Windows' && '.exe' || '' }}" "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
       - name: Show the table

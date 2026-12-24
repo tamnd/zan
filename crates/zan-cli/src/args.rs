@@ -317,6 +317,9 @@ pub enum Command {
     /// with the checkers of the toolchain. The exit code is the one of
     /// Lake. A Lean with no `lake check` gives an error.
     ///
+    /// Lake needs a lake-manifest.json here. If the project has none, run
+    /// `lake build` there first.
+    ///
     /// Options of zan come first. zan gives all from the first other
     /// argument on to Lake, for example `--paranoid`. `lake check --help`
     /// shows the options of Lake. With `--json`, stdout has only the report

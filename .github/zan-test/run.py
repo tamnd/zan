@@ -16,9 +16,10 @@ left out, such as `(1.2s)`. A driver that must run must also show it, so two
 runs that fail in the same way do not pass. A new macOS does not start an
 executable of v4.8.0 or v4.9.0, so there the two may fail, but in the same way.
 
-A project with a dependency gets its manifest from `lake update`. One case has
-no manifest: the first `zan test` must show one warning more than `lake test`,
-that it cannot plan the build. All else must be the same, also the second run.
+A project with a dependency gets its manifest from `lake update`, and so does
+one for `lake check`. One case has no manifest: the first `zan test` must show
+one warning more than `lake test`, that it cannot plan the build. All else must
+be the same, also the second run.
 
 Part 2 has drivers in `zan.toml`. All must run in order, each one time, and
 the exit code must be that of the first one that failed. A name that is not a
@@ -26,7 +27,9 @@ driver must stop the command before a driver runs, and so must a dependency
 with no manifest.
 
 Part 3 is part 1 for `lake lint` and `lake check`. Here `zan plan` runs first,
-because `zan check` uses only what zan saved before.
+because `zan check` uses only what zan saved before. On Linux, the linters of
+Lake and `lake check` must succeed. In other cases Lake can fail, and the table
+then gives the last line that it wrote. `check` runs only one time.
 
 The exit status is 0 only if all is right.
 """
@@ -126,9 +129,12 @@ OLD_CASES = [
     ("no driver", toml("", LIB) | GOOD, [], 1, None),
 ]
 
-LINTED = toml("", 'defaultTargets = ["Tests"]\n\n' + LIB) | GOOD
+LINTED = toml("", 'defaultTargets = ["Demo"]\n\n[[lean_lib]]\nname = "Demo"\n') | {
+    "Demo.lean": "import Demo.Basic\n",
+    "Demo/Basic.lean": "/-- One is one. -/\ntheorem one_is_one : 1 = 1 := rfl\n",
+}
 # As CASES, with the whole command line. With no exit code, that of Lake can be
-# each one: some runners have no sandbox, and an old Lake has no such command.
+# each one, but see `must_succeed`.
 LINT_CASES = [
     ("lint script", script("lint_driver"), ["lint", "--", "a", "b c"], 0, "ran run-all [a, b c]"),
     ("lint script that fails", script("lint_driver"), ["lint", "--", "fail"], 4, "ran run-all"),
@@ -143,10 +149,11 @@ LINT_CASES = [
     ("lint library", toml("Tests", LIB, "lintDriver") | GOOD, ["lint"], 1, None),
     ("no lint driver", LINTED, ["lint"], 1, None),
     ("builtin lint", LINTED, ["lint", "--builtin-lint"], None, None),
-    ("builtin lint of a module", LINTED, ["lint", "--builtin-only", "Tests"], None, None),
+    ("builtin lint of a module", LINTED, ["lint", "--builtin-only", "Demo.Basic"], None, None),
     ("check", LINTED, ["check"], None, None),
     ("check with JSON", LINTED, ["check", "--json"], None, None),
-    ("check with a name", LINTED, ["check", "Tests"], 1, None),
+    ("check with no sandbox", LINTED, ["check", "--inadvisably-no-sandbox"], None, None),
+    ("check with a name", LINTED, ["check", "Demo"], 1, None),
 ]
 
 CANNOT_PLAN = b"warning: zan cannot plan the build, so it does not check it: "
@@ -191,28 +198,28 @@ def main():
                 if done.returncode != 0:
                     sys.exit(f"cannot install {toolchain}:\n{text(done.stderr)}")
             for case in OLD_CASES if version == OLD else CASES:
-                rows.append((version, case[0], same_as_lake(zan, work, version, case)))
+                rows.append((version, case[0], *same_as_lake(zan, work, version, case)))
                 show(rows[-1])
             for case in LINT_CASES if version != OLD else []:
-                faults = same_as_lake(zan, work, version, case, whole=True)
-                rows.append((version, case[0], faults))
+                rows.append((version, case[0], *same_as_lake(zan, work, version, case, whole=True)))
                 show(rows[-1])
             checks = [hidden_driver] if version == OLD else [no_manifest, needs_manifest, wrong_name]
             if version != OLD and not no_exe(version):
                 checks.append(several)
             for function in checks:
                 name = function.__doc__
-                rows.append((version, name, function(zan, work, version)))
+                rows.append((version, name, function(zan, work, version), ""))
                 show(rows[-1])
     finally:
         write_table(out / "table.md", rows)
-    if any(faults for _, _, faults in rows):
+    if any(faults for _, _, faults, _ in rows):
         sys.exit("zan test is not right, see above")
 
 
 def show(row):
-    version, name, faults = row
-    print(f"{version} {name}: {'ok' if not faults else 'FAULT'}", flush=True)
+    version, name, faults, codes = row
+    note = f" (Lake: {codes})" if codes else ""
+    print(f"{version} {name}: {'ok' if not faults else 'FAULT'}{note}", flush=True)
     for fault in faults:
         print("  " + fault.replace("\n", "\n  "), flush=True)
 
@@ -222,20 +229,34 @@ def no_exe(version):
     return sys.platform == "darwin" and version in OF_ELAN
 
 
+def must_succeed(words, version):
+    """Tell if this command of part 3 must succeed. `lake lint` has its own
+    linters from v4.31.0 on, and `lake check` is in Lake from v4.36.0 on."""
+    if sys.platform != "linux" or version in OF_ELAN:
+        return False
+    if words[0] == "lint":
+        return any(word.startswith("--builtin-") for word in words)
+    return version != "v4.31.0"
+
+
 def same_as_lake(zan, work, version, case, whole=False, manifest=True):
     """Give the faults of one case of part 1, or of part 3 if the case has the
-    whole command line."""
+    whole command line. Also give the exit codes of Lake."""
     title, files, args, code, shows = case
     if "exe" in title.split() and no_exe(version):
         code, shows = None, None
     words = args if whole else ["test", *(["--", *args] if args else [])]
+    if whole and code is None and must_succeed(words, version):
+        code = 0
     project = fresh(zan, work, version, files, manifest)
     lake = lake_of(zan, project)
-    first = [run([lake, *words], project) for _ in range(2)]
+    # `lake check` checks all of `Init` each time: about one minute.
+    runs = range(1 if words[0] == "check" else 2)
+    first = [run([lake, *words], project) for _ in runs]
     project = fresh(zan, work, version, files, manifest)
     if whole:
         run([zan, "plan"], project)
-    second = [run([zan, *words], project) for _ in range(2)]
+    second = [run([zan, *words], project) for _ in runs]
     faults = []
     if not manifest:
         warning, _, second[0].stderr = second[0].stderr.partition(b"\n")
@@ -265,14 +286,19 @@ def same_as_lake(zan, work, version, case, whole=False, manifest=True):
                 )
         if faults and number == 1:
             faults.append(f"stderr of lake {words[0]}:\n{text(a.stderr)}")
-    return faults
+    codes = ", ".join(str(done.returncode) for done in first)
+    if code is None and first[-1].returncode != 0:
+        lines = text(first[-1].stderr or first[-1].stdout).split("\n")
+        codes += ": " + next((line.strip() for line in reversed(lines) if line.strip()), "")
+    return faults, codes
 
 
 def no_manifest(zan, work, version):
     """a dependency and no manifest"""
     files = toml("dep/«dep-script»", REQUIRE) | DEP
     case = ("", files, ["a"], 0, "ran dep-script [a]")
-    return same_as_lake(zan, work, version, case, manifest=False)
+    faults, _ = same_as_lake(zan, work, version, case, manifest=False)
+    return faults
 
 
 def needs_manifest(zan, work, version):
@@ -368,7 +394,8 @@ def fresh(zan, work, version, files, manifest=True):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content.encode())
     (project / "lean-toolchain").write_bytes(f"leanprover/lean4:{version}\n".encode())
-    if manifest and DEP.keys() <= files.keys():
+    # `lake check` stops if there is no manifest.
+    if manifest and (DEP.keys() <= files.keys() or files is LINTED):
         done = run([lake_of(zan, project), "update"], project)
         if done.returncode != 0:
             sys.exit(f"no manifest for {version}:\n{text(done.stderr)}")
@@ -389,9 +416,11 @@ def writable(function, path, _):
 
 
 def write_table(path, rows):
-    lines = ["| Lean | Case | Result |", "| --- | --- | --- |"]
-    lines += [f"| {v} | {name} | {'ok' if not f else 'FAULT'} |" for v, name, f in rows]
-    path.write_text("\n".join(lines) + "\n")
+    lines = ["| Lean | Case | Result | Exit codes of Lake |", "| --- | --- | --- | --- |"]
+    for version, name, faults, codes in rows:
+        result = "ok" if not faults else "FAULT"
+        lines.append(f"| {version} | {name} | {result} | {codes.replace('|', '/')} |")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
