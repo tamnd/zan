@@ -2154,6 +2154,85 @@ fn a_project_that_unpacked_before_gets_links() {
     assert!(tree::record(&fx.root).is_some());
 }
 
+/// Write the build files of each module as the `lake exe cache get` of
+/// Mathlib leaves them: the files of [`module_ltar`], with mode 644, the
+/// time of the archive, and no journal or record of zan. Its `.ltar` files
+/// are in the cache of Mathlib, not in the cache of zan.
+fn unpack_as_lake(fx: &Fixture, hashes: &HashMap<&'static str, u64>) {
+    use std::os::unix::fs::PermissionsExt;
+    let archive_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (module, _, _) in MODULES {
+        let want = zan_hash::Hash::of_bytes(&olean(module));
+        let trace = format!(
+            r#"{{"depHash": "{:016x}", "outputs": {{"o": ["{want}.olean"]}}}}"#,
+            hashes[module] & 0xff
+        );
+        for (path, bytes) in [
+            (trace_path(fx, module), trace.into_bytes()),
+            (olean_path(fx, module), olean(module)),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(archive_time).unwrap();
+        }
+    }
+}
+
+// An old Mathlib runs its own `get` in the hook of `lake update`, and
+// `zan new` runs the get of zan after it.
+#[test]
+fn a_get_takes_the_files_that_the_get_of_mathlib_unpacked() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let server = module_server(&hashes, 0);
+    unpack_as_lake(&fx, &hashes);
+    settle();
+    let leantar = unpacking_leantar(&fx);
+    let (result, events) = fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    let summary = result.unwrap();
+    assert_eq!(notes(&events), Vec::<&str>::new());
+    // zan downloads each file to read its header, and unpacks nothing.
+    assert_eq!(
+        (summary.downloaded, summary.unpacked, summary.up_to_date),
+        (3, 0, 3),
+        "{summary:?}"
+    );
+    assert_eq!(summary.missing, 0);
+    assert_eq!(fx.log(), "");
+    for (module, _, _) in MODULES {
+        let file = olean_path(&fx, module);
+        assert_eq!(fs::read(&file).unwrap(), olean(module));
+        assert_eq!(mode(&file), 0o644);
+    }
+    // The get is complete. The `.ltar` files that it downloaded can be too
+    // young to trust, so a second get after a pause writes the record.
+    settle();
+    let (result, _) = fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()));
+    let summary = result.unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.unpacked, summary.up_to_date),
+        (0, 0, 3),
+        "{summary:?}"
+    );
+    // The record has the path of `leantar` in its key.
+    let project = Project::open(&fx.root).unwrap();
+    let summary = fresh(&project, &options(), &fx.cache, &leantar).expect("nothing changed");
+    assert_eq!((summary.modules, summary.up_to_date), (3, 3));
+
+    // With a build tree, zan links the files of the tree in their place.
+    let (_store_dir, store) = tree_store();
+    let (result, _) = fx.run_shared(&server, &store, &leantar);
+    let summary = result.unwrap();
+    assert_eq!((summary.linked, summary.missing), (3, 0), "{summary:?}");
+    for (module, _, _) in MODULES {
+        let file = olean_path(&fx, module);
+        assert_eq!(fs::read(&file).unwrap(), olean(module));
+        assert_eq!(links(&file), 2, "{module}");
+    }
+}
+
 // A process that is killed during the build leaves a tree with no marker.
 // One that is killed during the links leaves a module with no trace.
 #[test]

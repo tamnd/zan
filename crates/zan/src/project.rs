@@ -11,7 +11,8 @@
 //! of Mathlib as `zan cache get` does, in the same process, so that
 //! `lake build` does not build Mathlib from source. `--no-artifacts`
 //! skips that step. If the toolchain is not installed, zan installs it on
-//! another thread during these two steps.
+//! another thread during these two steps. The `lake init` of an older
+//! release gets Mathlib itself, and zan then gets the build files.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
@@ -133,7 +134,7 @@ fn create(
 
     let mut chosen = choose(&cx, &dir, global, request.mathlib)?;
     // The real `lake init` also gets Mathlib, so zan does not run
-    // `lake update` after it.
+    // `lake update` after it. zan gets the build files after it.
     let delegated = rev.is_none() && needs_lake(&chosen.name);
     let mathlib_next = template.is_math() && !global.offline && !delegated;
     let writes = Writes {
@@ -148,13 +149,8 @@ fn create(
 
     let mut mathlib_rev = None;
     let files = if delegated {
-        let mut args = vec!["init", name_text.as_str()];
         let spec = format!("{}.{}", template.name(), lang.name());
-        args.push(&spec);
-        if global.offline {
-            args.push("--offline");
-        }
-        let status = proxy::lake_in(&dir, Some(&toolchain), &args, global)?;
+        let status = lake_init(&dir, &toolchain, &name_text, &spec, global)?;
         if !status.success() {
             return Ok(lake_failed(status, "init", &dir, out));
         }
@@ -207,6 +203,12 @@ fn create(
             Got::Stop(code) => return Ok(code),
             Got::All => {}
             Got::NoBuildFiles => no_build = true,
+        }
+    } else if delegated && template.is_math() && !global.offline {
+        if request.no_artifacts {
+            no_build = true;
+        } else if let Got::Stop(code) = get_build_files(&dir, None, &[], true, global, out) {
+            return Ok(code);
         }
     } else if template.is_math() && global.offline {
         out.summary(
@@ -362,13 +364,34 @@ fn mathlib_steps(
     {
         return Ok(Got::Stop(lake_failed(status, "update", dir, out)));
     }
-    // The hook of Mathlib in that `lake update` got the build files.
-    if new.lake_ran_hook {
-        return Ok(Got::All);
-    }
     if mathlib.no_artifacts {
         return Ok(Got::NoBuildFiles);
     }
+    // The get clones, hashes and downloads while the install goes on.
+    let running = install.map(|install| (mathlib.toolchain, install));
+    Ok(get_build_files(
+        dir,
+        running,
+        &new.clean,
+        new.delegated,
+        global,
+        out,
+    ))
+}
+
+/// Get the build files of Mathlib into the project `dir`. `running` is
+/// the install that goes on, and `clean` is as in
+/// [`update::NewProject::clean`].
+/// `delegated` is true when the Lake of the toolchain got the packages.
+/// If the get fails, this prints the error and [`get_failed`].
+fn get_build_files(
+    dir: &Path,
+    running: Option<(&str, &Install<'_>)>,
+    clean: &[(String, String)],
+    delegated: bool,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Got {
     let args = CacheGetArgs {
         items: Vec::new(),
         service: None,
@@ -378,16 +401,30 @@ fn mathlib_steps(
         force: false,
         needed: false,
     };
-    // The get clones, hashes and downloads while the install goes on.
-    let running = install.map(|install| (mathlib.toolchain, install));
-    match crate::cache_get::get_in(dir, &args, running, &new.clean, global, out) {
-        Ok(()) => Ok(Got::All),
+    match crate::cache_get::get_in(dir, &args, running, clean, global, out) {
+        Ok(()) => Got::All,
         Err(diagnostic) => {
             let code = out.finish(Err(diagnostic));
-            out.summary(&no_build_files(dir));
-            Ok(Got::Stop(code))
+            out.summary(&get_failed(dir, delegated));
+            Got::Stop(code)
         }
     }
+}
+
+/// The last line when the get of `zan new` failed. When zan ran the
+/// `lake update` or `lake init` of the toolchain (`delegated`), zan does not know that
+/// Lake, so it gives the `get` of Mathlib itself, which knows each Mathlib
+/// that has it.
+fn get_failed(dir: &Path, delegated: bool) -> String {
+    let command = if delegated {
+        "lake exe cache get"
+    } else {
+        "zan cache get"
+    };
+    format!(
+        "The project has no build files of Mathlib. Before `lake build`, run `{command}` in {}",
+        dir.display()
+    )
 }
 
 /// The last line when the project has no build files of Mathlib.
@@ -675,6 +712,25 @@ fn shown_path(request: &Request<'_>, dir: &Path, cwd: &Path) -> String {
         None if dir == cwd => ".".to_owned(),
         None => dir.display().to_string(),
     }
+}
+
+/// Run `lake init NAME SPEC` of `toolchain` in `dir`. `spec` is the
+/// template and the language, as in `math.toml`.
+fn lake_init(
+    dir: &Path,
+    toolchain: &str,
+    name: &str,
+    spec: &str,
+    global: &GlobalArgs,
+) -> Result<ExitStatus, Diagnostic> {
+    let mut args = vec!["init", name, spec];
+    if global.offline {
+        args.push("--offline");
+    }
+    // zan gets the build files after this, so the hook of Mathlib must not
+    // get them too.
+    let vars = [update::hooks::NO_CACHE];
+    proxy::lake_with_vars_in(dir, Some(toolchain), &args, &vars, global)
 }
 
 /// Lake printed its error. Tell what zan did and exit as Lake did.

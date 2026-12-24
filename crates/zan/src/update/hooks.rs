@@ -64,6 +64,10 @@ use crate::Output;
 /// The name of Mathlib, whose hook only gets the build cache.
 pub(super) const MATHLIB: &str = "mathlib";
 
+/// The variable that stops the hook of Mathlib before it gets the build
+/// cache. The first tag of Mathlib with the hook, v4.3.0-rc2, knows it.
+pub(crate) const NO_CACHE: (&str, &str) = ("MATHLIB_NO_CACHE_ON_UPDATE", "1");
+
 /// The packages of a new manifest that have `post_update` hooks.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Hooks {
@@ -292,13 +296,8 @@ pub(crate) fn run(
     }
     let toolchain_file = ws.join(TOOLCHAIN_FILE);
     let toolchain_before = std::fs::read(&toolchain_file).ok();
-    let status = crate::proxy::lake_with_vars_in(
-        ws,
-        Some(last.toolchain),
-        &args,
-        &[("MATHLIB_NO_CACHE_ON_UPDATE", "1")],
-        global,
-    )?;
+    let status =
+        crate::proxy::lake_with_vars_in(ws, Some(last.toolchain), &args, &[NO_CACHE], global)?;
     if !status.success() {
         return Ok(failed(status, out));
     }
