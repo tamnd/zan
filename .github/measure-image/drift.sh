@@ -6,7 +6,9 @@ Z=$1; shift
 W=$(mktemp -d); cd "$W" || exit
 one() {
     export ZAN_CACHE_DIR="$W/s-$1"
-    "$Z" new "$W/p" --mathlib="$1" > "$W/log" 2>&1 || { tail -20 "$W/log"; rm -rf "$W/p"; return 1; }
+    "$Z" new "$W/p" --mathlib="$1" --no-artifacts > "$W/log" 2>&1
+    (cd "$W/p" && cp .lake/packages/mathlib/lean-toolchain lean-toolchain && "$Z" cache get) >> "$W/log" 2>&1 || { tail -20 "$W/log"; rm -rf "$W/p"; return 1; }
+    grep -E '^(Got|Installed)' "$W/log"
     echo "lean-toolchain: $(cat "$W/p/lean-toolchain")"
     find "$ZAN_CACHE_DIR" -name '*.ltar' -printf '%f %s\n' | sort > "$W/$1.ltar"
     (cd "$W/p/.lake/packages" && find . -name .git -prune -o -type f \( -name '*.olean*' -o -name '*.ilean' -o -name '*.ir*' -o -name '*.c' \) -print0 | xargs -0 -P4 -n200 sha256sum | cut -c1-64 | sort -u) > "$W/$1.sha"
