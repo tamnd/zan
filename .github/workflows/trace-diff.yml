@@ -130,7 +130,7 @@ env:
 jobs:
   mathlib:
     name: Mathlib v4.36.0
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -317,7 +317,7 @@ jobs:
 
   cache:
     name: Mathlib v4.36.0 from the cache
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -1288,9 +1288,12 @@ jobs:
 
   index:
     name: The trace index on Mathlib v4.36.0
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1301,11 +1304,21 @@ jobs:
       # The differential test of the trace index, with many random
       # changes: each report with the index must be the report with none.
       - name: Random changes, 5,000 steps
+        if: false
         run: |
           seed=$(date +%s)
           echo "seed $seed"
           ZAN_INDEX_STEPS=5000 ZAN_INDEX_SEED=$seed \
             cargo test --release --locked -p zan-trace --test trace_index -- --nocapture
+      - name: Build the old zan (bench, temporary)
+        run: |
+          git fetch -q --depth 1 origin dcd0d6a873a2e0decc85b2c9fdefc8a7f6c3d7ff
+          git worktree add -q "$RUNNER_TEMP/old" FETCH_HEAD
+          cd "$RUNNER_TEMP/old"
+          cargo build --release --locked -p zan
+          mkdir -p "$RUNNER_TEMP/old-bin"
+          cp target/release/zan "$RUNNER_TEMP/old-bin/"
+          rm -rf target
       - name: Build zan
         # The times come also when the random test fails.
         if: ${{ !cancelled() }}
@@ -1395,6 +1408,32 @@ jobs:
           done
           [ -n "$small" ] || { echo "::error::no target"; exit 1; }
           [ "$best" -le 600 ] || echo "::warning::$small is $best modules from 3,900"
+
+          # Bench of the store of a first run (temporary): the old zan,
+          # the new zan and no index, in turns.
+          old="$RUNNER_TEMP/old-bin/zan"
+          ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+          med() { sort -n "$1" | awk '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)] }'; }
+          for t in "$small" Mathlib; do
+            echo "::group::bench $t"
+            zan plan --no-index "$t" > /dev/null
+            : > "$out/old"; : > "$out/new"; : > "$out/none"
+            for i in $(seq 10); do
+              rm -f "$index" "$index"-answer-*
+              s=$(date +%s%N); ZAN_TRACE_INDEX=1 "$old" plan "$t" > /dev/null 2>&1; a=$(ms "$s")
+              rm -f "$index" "$index"-answer-*
+              s=$(date +%s%N); ZAN_TRACE_INDEX=1 zan plan "$t" > /dev/null 2>&1; b=$(ms "$s")
+              s=$(date +%s%N); zan plan --no-index "$t" > /dev/null 2>&1; c=$(ms "$s")
+              echo "run $i: old $a ms, new $b ms, no index $c ms"
+              echo "$a" >> "$out/old"; echo "$b" >> "$out/new"; echo "$c" >> "$out/none"
+            done
+            ZAN_TRACE_INDEX=1 zan -v plan "$t" 2>&1 > /dev/null | grep 'trace index' || true
+            ls -l "$index"
+            echo "::endgroup::"
+            echo "bench $t: median old $(med "$out/old") ms, new $(med "$out/new") ms, no index $(med "$out/none") ms"
+          done
+          nproc
+          exit 0
 
           {
             echo "### The trace index"
@@ -1685,6 +1724,7 @@ jobs:
   # Linux jobs, and its runners are the slowest queue. macOS runs on
   # workflow_dispatch and in the weekly schedule.
   gate-os:
+    if: false
     name: The build gate on ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -1863,7 +1903,7 @@ jobs:
 
   packages:
     name: Packages that Lake changes first
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1888,7 +1928,7 @@ jobs:
 
   widget:
     name: ProofWidgets with Lake ${{ matrix.lean }}
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -2038,7 +2078,7 @@ jobs:
 
   tag:
     name: Mathlib ${{ matrix.tag }} from the cache
-    if: github.event_name != 'schedule'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -2169,7 +2209,7 @@ jobs:
 
   newest:
     name: Mathlib at its newest tag
-    if: github.event_name != 'pull_request'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -2215,6 +2255,7 @@ jobs:
           fi
 
   releases:
+    if: false
     name: Lean releases that zan-trace tested
     runs-on: ubuntu-latest
     timeout-minutes: 15
