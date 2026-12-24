@@ -120,6 +120,14 @@ pub enum Error {
         /// the trace says 47b9a79f0c14f079`.
         why: String,
     },
+    /// `leantar` cannot unpack a `.ltar` file, and zan is offline, so it
+    /// keeps the file and does not download it again.
+    Unreadable {
+        /// The module, for example `Mathlib.Algebra.Group.Defs`.
+        module: String,
+        /// The `.ltar` file in the cache.
+        path: PathBuf,
+    },
     /// `leantar` failed.
     Leantar {
         /// The exit status, as text.
@@ -185,7 +193,9 @@ impl Error {
             Error::Store(e) => e.code(),
             Error::ProjectLock(zan_fs::LockError::Io(e)) => Code::of_io(e.io()),
             Error::ProjectLock(_) => Code::LockTimeout,
-            Error::NotLtar { .. } | Error::Damaged { .. } => Code::VerifyFailed,
+            Error::NotLtar { .. } | Error::Damaged { .. } | Error::Unreadable { .. } => {
+                Code::VerifyFailed
+            }
             Error::NoLeantar(_) | Error::NoToolchain => Code::ArtifactMissing,
             Error::Leantar { .. } | Error::CacheKey { .. } => Code::ToolOutput,
             Error::Io { source, .. } => Code::of_io(source),
@@ -255,6 +265,9 @@ impl Error {
             }
             Error::Damaged { why, .. } => diagnostic.cause(why.clone()).hint(
                 "zan removed the files. Run the command again later, or build the module with `lake build`",
+            ),
+            Error::Unreadable { .. } => diagnostic.hint(
+                "zan is offline, so it kept the file. Run `zan cache get` when you are online, and zan downloads the file again",
             ),
             Error::NoLeantar(_) => diagnostic
                 .hint("Use a Lean toolchain from March 2026 or later, which has `leantar`"),
@@ -342,6 +355,11 @@ impl fmt::Display for Error {
             Error::Damaged { module, path, .. } => write!(
                 f,
                 "the file `{}` of `{module}` does not match its trace, also after a new download",
+                path.display()
+            ),
+            Error::Unreadable { module, path } => write!(
+                f,
+                "`leantar` cannot unpack the file `{}` of `{module}`",
                 path.display()
             ),
             Error::Leantar { status, files } => {

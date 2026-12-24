@@ -53,7 +53,7 @@ pub mod roots;
 pub mod tree;
 pub mod verify;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -368,6 +368,54 @@ fn record_key(project: &Project, cache_dir: &Path, leantar: &Path) -> Vec<u8> {
     ])
 }
 
+/// Take the lock of the project for a `get` that unpacks, and repair the
+/// modules of an earlier run that stopped.
+///
+/// A run that stopped before it checked the files that it unpacked left a
+/// list of them. zan removes their build files, and this run unpacks them
+/// again.
+///
+/// In a project that zan cannot write to, there is no lock and no repair,
+/// and this gives `None`. A `get` with nothing to unpack still works
+/// there.
+fn lock_and_repair(
+    project: &Project,
+    report: &(dyn Fn(Event) + Sync),
+) -> Result<Option<tree::ProjectLock>, Error> {
+    let lock = match tree::ProjectLock::take_for_get(project.root(), |pid| {
+        report(Event::WaitingForProject { pid });
+    }) {
+        Ok(lock) => lock,
+        Err(e) if read_only(&e) => {
+            report(Event::Note(format!(
+                "zan cannot lock the project, so it does not look for an earlier run that stopped: {e}"
+            )));
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    unchecked::recover(project, &|count| {
+        report(Event::Warning(format!(
+            "An earlier run stopped while it unpacked {count} {}. zan removed their build files and unpacks them again.",
+            if count == 1 { "module" } else { "modules" }
+        )));
+    })?;
+    Ok(Some(lock))
+}
+
+/// The error says that zan cannot write to the place.
+fn read_only(error: &Error) -> bool {
+    let kind = match error {
+        Error::Io { source, .. } => source.kind(),
+        Error::ProjectLock(zan_fs::LockError::Io(e)) => e.io().kind(),
+        _ => return false,
+    };
+    matches!(
+        kind,
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
 /// Get the cache for `project`: compute the hashes, download what is
 /// missing, and unpack.
 ///
@@ -392,17 +440,13 @@ pub fn get(
     let (started, inputs) = settled_inputs(project, keeps_record(options));
     project.check()?;
     let threads = threads();
-    // A run that stopped before it checked the files that it unpacked left
-    // a list of them. Their `.ltar` files are gone after this when they
-    // failed, so this run downloads them again.
-    unchecked::recover(project, &cx.cache_dir, threads, &|item, failed| {
-        report(Event::Warning(format!(
-            "An earlier run unpacked `{}` and stopped before the check. The file `{}` {}, so zan removed the files of the module.",
-            item.module,
-            failed.bad.path.display(),
-            failed.why()
-        )));
-    })?;
+    // One `get` at a time unpacks into the project, so that the repair
+    // does not remove the files that another `get` unpacks now.
+    let project_lock = if options.unpack {
+        lock_and_repair(project, report)?
+    } else {
+        None
+    };
     let Some((hashes, all)) = hash_roots(project, options, cx, threads, report)? else {
         return Ok(Summary::default());
     };
@@ -447,13 +491,20 @@ pub fn get(
     let modules = (cached.as_slice(), to_download.as_slice());
     let mut linked = false;
     if let Some(shared) = &cx.shared {
-        match tree::plan(project, options, shared, &hashes) {
-            Ok(plan) => linked = work.share(shared, &plan, modules, &mut summary)?,
-            Err(why) => report(Event::Note(why)),
+        match (tree::plan(project, options, shared, &hashes), &project_lock) {
+            (Ok(plan), Some(project_lock)) => {
+                linked = work.share(shared, &plan, project_lock, modules, &mut summary)?;
+            }
+            // A plan needs an unpack, and then zan holds the lock, unless
+            // it cannot write to the project.
+            (Ok(_), None) => {}
+            (Err(why), _) => report(Event::Note(why)),
         }
     }
     if !linked {
-        work.unpack(&hashes, modules, &mut summary)?;
+        work.unpack(&hashes, modules, project_lock.is_some(), &mut summary)?;
+        // `forget` takes the lock itself.
+        drop(project_lock);
         // The files that zan unpacked replace the links, so the project no
         // longer uses the tree, and gc can remove it.
         if summary.unpacked > 0 {
@@ -843,11 +894,14 @@ struct Work<'a> {
 }
 
 impl Work<'_> {
-    /// Unpack the files into the project, with no build tree.
+    /// Unpack the files into the project, with no build tree. zan keeps
+    /// the lists of [`Journal`] only when it holds the lock of the project,
+    /// that is when it is `locked`.
     fn unpack(
         self,
         hashes: &Hashes,
         modules: (&[&Module], &[&Module]),
+        locked: bool,
         summary: &mut Summary,
     ) -> Result<(), Error> {
         // A tree that zan could not finish leaves its downloads in the
@@ -862,20 +916,24 @@ impl Work<'_> {
         } else {
             modules
         };
-        let journal = if self.options.unpack {
+        let journal = if self.options.unpack && locked {
             Some(Journal::open(self.project.root())?)
         } else {
             None
         };
-        let job = Job::new(
-            self.project,
-            self.options,
-            self.cx,
-            self.report,
-            self.project.root(),
-            journal,
-        );
+        let job = Job {
+            lacking: unchecked::read_lacking(self.project.root()),
+            ..Job::new(
+                self.project,
+                self.options,
+                self.cx,
+                self.report,
+                self.project.root(),
+                journal,
+            )
+        };
         let unpacked = job.run(cached, to_download, self.threads);
+        job.finish();
         let mut counts = job.counts;
         counts.error(unpacked)?;
         counts.add_to(summary);
@@ -890,10 +948,11 @@ impl Work<'_> {
         self,
         shared: &Shared<'_>,
         plan: &tree::Plan,
+        project_lock: &tree::ProjectLock,
         modules: (&[&Module], &[&Module]),
         summary: &mut Summary,
     ) -> Result<bool, Error> {
-        match self.share_or_fail(shared, plan, modules, summary) {
+        match self.share_or_fail(shared, plan, project_lock, modules, summary) {
             Err(e) if store_fault(&e, shared.store.root()) => {
                 (self.report)(Event::Note(format!(
                     "The store failed, so zan unpacks into the project: {e}"
@@ -904,18 +963,17 @@ impl Work<'_> {
         }
     }
 
-    /// [`Work::share`] without the fallback for a store that failed.
+    /// [`Work::share`] without the fallback for a store that failed. The
+    /// caller holds `project_lock`.
     fn share_or_fail(
         self,
         shared: &Shared<'_>,
         plan: &tree::Plan,
+        project_lock: &tree::ProjectLock,
         modules: (&[&Module], &[&Module]),
         summary: &mut Summary,
     ) -> Result<bool, Error> {
         // The lock order: the project first, then the tree.
-        let project_lock = tree::ProjectLock::take(self.project.root(), |pid| {
-            (self.report)(Event::WaitingForProject { pid });
-        })?;
         let mut lock = tree::lock(plan, false, self.report)?;
         if !plan.complete() {
             drop(lock);
@@ -924,9 +982,8 @@ impl Work<'_> {
                 return Ok(false);
             }
         }
-        let linked = tree::link(self.project, plan, self.threads, &project_lock)?;
+        let linked = tree::link(self.project, plan, self.threads, project_lock)?;
         drop(lock);
-        drop(project_lock);
         summary.linked = linked.linked;
         summary.up_to_date = linked.up_to_date;
         Ok(true)
@@ -955,6 +1012,7 @@ impl Work<'_> {
             )
         };
         let ran = job.run(cached, to_download, self.threads);
+        job.finish();
         let hashes = job.hashes.map_or_else(HashMap::new, |hashes| {
             hashes.into_inner().unwrap_or_else(PoisonError::into_inner)
         });
@@ -994,6 +1052,27 @@ fn store_fault(error: &Error, store: &Path) -> bool {
     }
 }
 
+/// The most runs of `leantar` that zan makes to find the `.ltar` files
+/// that `leantar` cannot unpack in a batch that failed. One bad file in a
+/// batch of 8,192 files needs 26 runs.
+const MAX_SPLIT_RUNS: usize = 64;
+
+/// The largest batch in which zan takes each `.ltar` file as damaged
+/// when `leantar` fails on each file alone. A file with a good header and
+/// damaged data, for example after a power cut, does that. In a larger
+/// batch it is more probably `leantar` or the disk.
+const SMALL_BATCH: usize = 8;
+
+/// What [`Job::split`] found so far.
+struct Split {
+    /// The runs of `leantar` that zan can still make.
+    runs: usize,
+    /// The indexes of the `.ltar` files that `leantar` cannot unpack.
+    bad: Vec<usize>,
+    /// At least one run of `leantar` worked.
+    worked: bool,
+}
+
 /// One call of [`get`]. Its threads share it.
 struct Job<'a> {
     project: &'a Project,
@@ -1014,6 +1093,13 @@ struct Job<'a> {
     /// The `.hash` files that zan read after the check of each module,
     /// for the pack of a new tree. `None` when zan builds no tree.
     hashes: Option<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    /// The lines of [`unchecked::LACKING`] when the job started.
+    lacking: HashSet<String>,
+    /// The lines for [`unchecked::LACKING`] that this job found.
+    found: Mutex<Vec<String>>,
+    /// The modules whose trace names a file that is missing, with the
+    /// first such file.
+    incomplete: Mutex<Vec<(String, PathBuf)>>,
 }
 
 impl<'a> Job<'a> {
@@ -1037,6 +1123,40 @@ impl<'a> Job<'a> {
             journal,
             retry: Mutex::new(Vec::new()),
             hashes: None,
+            lacking: HashSet::new(),
+            found: Mutex::new(Vec::new()),
+            incomplete: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Report the modules that were not complete, in one warning, and
+    /// keep the files that the `.ltar` files lack. Call it after
+    /// [`Job::run`], also when it failed.
+    fn finish(&self) {
+        let incomplete = std::mem::take(
+            &mut *self
+                .incomplete
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if let Some((module, path)) = incomplete.first() {
+            let message = if incomplete.len() == 1 {
+                format!(
+                    "The module `{module}` had its trace but not its file `{}`, so zan unpacked it again.",
+                    path.display()
+                )
+            } else {
+                format!(
+                    "{} modules had their trace but not all their build files, so zan unpacked them again. The first is `{module}`, without `{}`.",
+                    incomplete.len(),
+                    path.display()
+                )
+            };
+            (self.report)(Event::Warning(message));
+        }
+        let found = std::mem::take(&mut *self.found.lock().unwrap_or_else(PoisonError::into_inner));
+        if self.journal.is_some() && !found.is_empty() {
+            unchecked::save_lacking(self.root, self.lacking.clone(), found, &self.cx.cache_dir);
         }
     }
 
@@ -1209,14 +1329,33 @@ impl<'a> Job<'a> {
             .as_ref()
             .map(|journal| journal.note(batch))
             .transpose()?;
-        let ran = unpacker.run(batch);
-        // Also after a failure: `leantar` can have unpacked some files.
-        let failed = unchecked::check(self.root, batch, unpacker.threads)?;
+        // The list names these modules before zan removes their files.
+        let incomplete: Vec<Item> = batch
+            .iter()
+            .filter(|item| item.incomplete)
+            .cloned()
+            .collect();
+        unchecked::discard(self.root, &incomplete)?;
+        let bad = match unpacker.run(batch) {
+            Ok(()) => Vec::new(),
+            Err(e) => self.find_bad(unpacker, batch, e, list, second)?,
+        };
+        let unchecked::Checked { failed, lacking } =
+            unchecked::check(self.root, batch, unpacker.threads)?;
         if let (Some(journal), Some(list)) = (&self.journal, list) {
             journal.done(list);
+            // The files are missing right after this unpack, so the
+            // `.ltar` files do not have them. The next run must not unpack
+            // these modules again for them.
+            let lines = lacking
+                .iter()
+                .map(|(index, path)| unchecked::lacking_line(&batch[*index].file, path));
+            self.found
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(lines);
         }
-        ran?;
-        let files = batch.len() - failed.len();
+        let files = batch.len() - failed.len() - bad.len();
         self.counts.unpacked.fetch_add(files, Ordering::Relaxed);
         if let Some(hashes) = &self.hashes {
             // Read them now, while they are in memory.
@@ -1224,6 +1363,7 @@ impl<'a> Job<'a> {
             for (index, item) in batch.iter().enumerate() {
                 if let Some(package) = &item.package
                     && !failed.iter().any(|failed| failed.index == index)
+                    && !bad.contains(&index)
                 {
                     tree::read_hashes(self.root, package, &item.module, &mut read);
                 }
@@ -1252,7 +1392,107 @@ impl<'a> Job<'a> {
             )));
             retry.push(item.clone());
         }
+        for index in bad {
+            let item = &batch[index];
+            if second {
+                return Err(Error::Damaged {
+                    module: item.module.clone(),
+                    path: item.file.clone(),
+                    why: "`leantar` cannot unpack it".to_owned(),
+                });
+            }
+            if self.cx.client.config().offline {
+                return Err(Error::Unreadable {
+                    module: item.module.clone(),
+                    path: item.file.clone(),
+                });
+            }
+            unchecked::remove(&item.file)?;
+            (self.report)(Event::Warning(format!(
+                "`leantar` cannot unpack the file `{}` of `{}`. zan removed it and downloads it again.",
+                item.file.display(),
+                item.module
+            )));
+            retry.push(item.clone());
+        }
         Ok(())
+    }
+
+    /// `leantar` failed on `batch` with `error`. Find the `.ltar` files
+    /// that it cannot unpack, and give their indexes.
+    ///
+    /// zan removes the files of the batch, runs `leantar` on each half, and
+    /// does the same again for each half that fails. If no run works, each
+    /// file of a batch of [`SMALL_BATCH`] or fewer files is bad, but only
+    /// the first time: when the new download fails too, it is `leantar` or
+    /// the disk. If no run works in a larger batch, or zan needs more than
+    /// [`MAX_SPLIT_RUNS`] runs, `leantar` itself fails, for example on a
+    /// full disk. Then zan removes the files of the batch and gives
+    /// `error`; the next run unpacks them. `list` is the number of the list
+    /// of the batch in the journal.
+    fn find_bad(
+        &self,
+        unpacker: &Unpacker,
+        batch: &[Item],
+        error: Error,
+        list: Option<usize>,
+        second: bool,
+    ) -> Result<Vec<usize>, Error> {
+        // The check removes a module with a damaged file and its `.ltar`
+        // file, so that the next run downloads it again. `leantar` can also
+        // have renamed the trace of a module and not its other files. A
+        // check does not find each missing file, so zan then removes the
+        // files of the batch.
+        unchecked::check(self.root, batch, unpacker.threads)?;
+        unchecked::discard(self.root, batch)?;
+        let mut split = Split {
+            runs: MAX_SPLIT_RUNS,
+            bad: Vec::new(),
+            worked: false,
+        };
+        let mid = batch.len() / 2;
+        let found = batch.len() > 1
+            && self.split(unpacker, batch, 0..mid, &mut split)?
+            && self.split(unpacker, batch, mid..batch.len(), &mut split)?;
+        if found && split.worked {
+            return Ok(split.bad);
+        }
+        if !second && batch.len() <= SMALL_BATCH {
+            return Ok((0..batch.len()).collect());
+        }
+        unchecked::discard(self.root, batch)?;
+        if let (Some(journal), Some(list)) = (&self.journal, list) {
+            journal.done(list);
+        }
+        Err(error)
+    }
+
+    /// Run `leantar` on the items of `batch` in `range`, and if it fails,
+    /// on each half. Give `false` when zan has no more runs.
+    fn split(
+        &self,
+        unpacker: &Unpacker,
+        batch: &[Item],
+        range: std::ops::Range<usize>,
+        split: &mut Split,
+    ) -> Result<bool, Error> {
+        let Some(runs) = split.runs.checked_sub(1) else {
+            return Ok(false);
+        };
+        split.runs = runs;
+        let part = &batch[range.clone()];
+        if unpacker.run(part).is_ok() {
+            split.worked = true;
+            return Ok(true);
+        }
+        unchecked::discard(self.root, part)?;
+        if part.len() == 1 {
+            split.bad.push(range.start);
+            return Ok(true);
+        }
+        let mid = range.start + part.len() / 2;
+        Ok(self.split(unpacker, batch, range.start..mid, split)?
+            && self.split(unpacker, batch, mid..range.end, split)?)
     }
 
     /// Download the files of the modules that failed the check again, and
@@ -1276,14 +1516,31 @@ impl<'a> Job<'a> {
     /// The file of `module` to unpack, or `None` if it is unpacked already.
     fn needs(&self, module: &Module) -> Option<Item> {
         let file = self.cx.cache_dir.join(ltar_name(module.hash));
-        if !self.options.force_unpack && is_unpacked(self.project, self.root, module, &file) {
-            return None;
+        let mut incomplete = false;
+        if !self.options.force_unpack {
+            match unpacked(self.project, self.root, module, &file, &self.lacking) {
+                Unpacked::Yes => return None,
+                Unpacked::No => {}
+                Unpacked::Lacks(path) => {
+                    (self.report)(Event::Detail(format!(
+                        "The module `{}` has its trace but not its file `{}`. zan removes the build files of the module and unpacks it again.",
+                        module.name,
+                        path.display()
+                    )));
+                    self.incomplete
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((module.name.to_string(), path));
+                    incomplete = true;
+                }
+            }
         }
         Some(Item {
             file,
             in_mathlib: !self.project.is_mathlib() && in_mathlib(&module.name),
             module: module.name.to_string(),
             package: self.project.source_dir(&module.name).map(Path::to_path_buf),
+            incomplete,
         })
     }
 
@@ -1306,20 +1563,71 @@ fn in_mathlib(name: &Name) -> bool {
     matches!(name.parts().first(), Some(Part::Str(root)) if root == "Mathlib")
 }
 
-/// The build files of `module` are there already under `root`: its trace
-/// has the hash that the header of the `.ltar` file has.
-fn is_unpacked(project: &Project, root: &Path, module: &Module, ltar: &Path) -> bool {
+/// Whether the build files of a module are there already.
+#[derive(Debug, PartialEq, Eq)]
+enum Unpacked {
+    /// The trace has the hash that the header of the `.ltar` file has, and
+    /// each file that the trace names is there.
+    Yes,
+    /// There is no trace, or it has another hash.
+    No,
+    /// The trace has the hash of the `.ltar` file, but this file that it
+    /// names is missing. A `leantar` or a `lake exe cache get` that was
+    /// killed can leave a module so, and Lake cannot use it.
+    Lacks(PathBuf),
+}
+
+/// Whether the build files of `module` under `root` are the files of the
+/// `.ltar` file `ltar`.
+///
+/// zan reads the trace, and looks for each file that its `outputs` name,
+/// in the places where [`verify`] looks. It does not read these files, so
+/// a file of an older Mathlib with the same name counts as there. A file
+/// that has a line in `lacking` ([`unchecked::LACKING`]) is not in the
+/// `.ltar` file, so it can be missing.
+fn unpacked(
+    project: &Project,
+    root: &Path,
+    module: &Module,
+    ltar: &Path,
+    lacking: &HashSet<String>,
+) -> Unpacked {
     let Some(src) = project.source_dir(&module.name) else {
-        return false;
+        return Unpacked::No;
     };
-    let trace = root
-        .join(src)
-        .join(LIB_DIR)
-        .join(module_path(&module.name, "trace"));
-    match (ltar_dep_hash(ltar), trace_dep_hash(&trace)) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
+    let dir = root.join(src);
+    let trace = dir.join(LIB_DIR).join(module_path(&module.name, "trace"));
+    let Some(json) = unpack::read_trace(&trace) else {
+        return Unpacked::No;
+    };
+    match (ltar_dep_hash(ltar), unpack::dep_hash(&json)) {
+        (Some(a), Some(b)) if a == b => {}
+        _ => return Unpacked::No,
     }
+    // A trace of Lake v4.24.0 or older names no file, and then zan has
+    // nothing to look for.
+    let Some(Ok(Some(outputs))) = json.get("outputs").map(zan_trace::output_artifacts) else {
+        return Unpacked::Yes;
+    };
+    for (_, artifact) in outputs {
+        let name = module_path(&module.name, &artifact.ext);
+        // Lake puts C files in `ir` and the other files in `lib/lean`.
+        let mut places = [Path::new(LIB_DIR), Path::new(verify::IR_DIR)];
+        if artifact.ext == "c" || artifact.ext == "bc" {
+            places.reverse();
+        }
+        if places
+            .iter()
+            .any(|place| dir.join(place).join(&name).is_file())
+        {
+            continue;
+        }
+        let path = places[0].join(&name);
+        if !lacking.contains(&unchecked::lacking_line(ltar, &path)) {
+            return Unpacked::Lacks(dir.join(path));
+        }
+    }
+    Unpacked::Yes
 }
 
 #[cfg(test)]

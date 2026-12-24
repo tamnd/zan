@@ -1,0 +1,70 @@
+name: unpack_kill
+
+# Kill `get` of zan-cache-mathlib while the real `leantar` unpacks, and
+# check that the next run gives the same files as a run that nobody
+# stopped. See crates/zan-cache-mathlib/tests/kill.rs. The other tests use
+# fake `leantar` programs, and this one needs the real program.
+on:
+  pull_request:
+    paths:
+      - crates/zan-cache-mathlib/**
+      - .github/workflows/unpack-kill.yml
+  push:
+    branches: [main]
+    paths:
+      - crates/zan-cache-mathlib/**
+      - .github/workflows/unpack-kill.yml
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: Seeds of the kill points, for example "1 2 3 4". Empty gives one random seed.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  LEANTAR_VERSION: v0.1.21
+  LEANTAR_SHA256: 03cfda294d68bf10ac16c26692a108f3d88082d3d692d5a38df29d5128c7576b
+
+jobs:
+  kill:
+    name: Kill the unpack
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.seeds && 120 || 30 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Get leantar
+        run: |
+          name="leantar-$LEANTAR_VERSION-x86_64-unknown-linux-musl"
+          mkdir "$RUNNER_TEMP/leantar"
+          cd "$RUNNER_TEMP/leantar"
+          curl -fsSL --retry 5 -o leantar.tar.gz \
+            "https://github.com/digama0/leangz/releases/download/$LEANTAR_VERSION/$name.tar.gz"
+          echo "$LEANTAR_SHA256  leantar.tar.gz" | sha256sum -c -
+          tar xzf leantar.tar.gz
+          echo "ZAN_TEST_LEANTAR=$RUNNER_TEMP/leantar/$name/leantar" >> "$GITHUB_ENV"
+      - name: Kill the unpack
+        env:
+          SEEDS: ${{ inputs.seeds }}
+        run: |
+          if [ -z "$SEEDS" ]; then
+            exec cargo test --locked -p zan-cache-mathlib --test kill -- --nocapture
+          fi
+          fail=0
+          for seed in $SEEDS; do
+            case $seed in *[!0-9]*) echo "not a seed: $seed"; exit 1;; esac
+            ZAN_TEST_KILL_SEED=$seed cargo test --locked -p zan-cache-mathlib --test kill -- \
+              --nocapture --exact a_killed_unpack_ends_with_the_files_of_a_plain_unpack || fail=1
+          done
+          exit "$fail"

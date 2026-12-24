@@ -58,8 +58,17 @@ pub fn ltar_dep_hash(path: &Path) -> Option<u64> {
 
 /// The `depHash` of a Lake `.trace` file.
 pub fn trace_dep_hash(path: &Path) -> Option<u64> {
+    dep_hash(&read_trace(path)?)
+}
+
+/// The JSON of a Lake `.trace` file, or `None` if zan cannot read it.
+pub(crate) fn read_trace(path: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read(path).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&text).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+/// The `depHash` of the JSON of a Lake `.trace` file.
+pub(crate) fn dep_hash(json: &serde_json::Value) -> Option<u64> {
     let hex = json.get("depHash")?.as_str()?;
     if hex.is_empty() {
         return None;
@@ -80,6 +89,10 @@ pub(crate) struct Item {
     /// The directory of the package of the module, relative to the project.
     /// `None` if no package has the module; zan does not check it then.
     pub(crate) package: Option<PathBuf>,
+    /// The trace of the module is the trace of the file, but a build file
+    /// that it names is missing. `leantar` with no `-f` skips such a
+    /// module, so zan removes its build files before `leantar` runs.
+    pub(crate) incomplete: bool,
 }
 
 /// The `leantar` command for one project.
@@ -294,12 +307,14 @@ mod tests {
                 in_mathlib: true,
                 module: "Mathlib.A".to_owned(),
                 package: None,
+                incomplete: false,
             },
             Item {
                 file: PathBuf::from("/c/b.ltar"),
                 in_mathlib: false,
                 module: "B".to_owned(),
                 package: None,
+                incomplete: false,
             },
         ];
         assert_eq!(
@@ -336,6 +351,7 @@ mod tests {
                     in_mathlib: false,
                     module: format!("M{i}"),
                     package: None,
+                    incomplete: false,
                 })
                 .unwrap();
         }
