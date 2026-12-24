@@ -67,8 +67,8 @@ pub enum Unknown {
     Cycle(String),
     /// The trace on the disk cannot be read.
     Trace(String),
-    /// A value of the configuration that zan does not compute, such as a
-    /// `buildType` other than `release`.
+    /// A value of the configuration that zan does not compute, such as an
+    /// option with a value that Lake does not accept.
     Config(String),
     /// An artifact, its `.hash` file or a file of Lake's artifact cache
     /// cannot be read.

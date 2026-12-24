@@ -1,0 +1,33 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs":
+ {"o": ["cd306865605d665e.olean"],
+  "m": false,
+  "i": "4e8684a4017484ce.ilean",
+  "c": "d180436a1ffe8264.c"},
+ "log":
+ [{"message":
+   ".> LEAN_PATH=/home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/lib/lean /home/runner/work/_temp/tf/tc/lean-4.37.0-linux/bin/lean /home/runner/work/_temp/tf/src/v4.37.0/link/Exp.lean -o /home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/lib/lean/Exp.olean -i /home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/lib/lean/Exp.ilean -c /home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/ir/Exp.c --setup /home/runner/work/_temp/tf/src/v4.37.0/link/.lake/build/ir/Exp.setup.json --json",
+   "level": "trace"}],
+ "inputs":
+ [["deps",
+   [["link/Exp:extraDep", "3bbcb9642bf89ff6"],
+    ["imports",
+     [["Link.A transitive imports (legacy)", "8be8c8cc3b9dba61"],
+      ["Link.A:importAllArts", "e9988dd880147b11"],
+      ["Exp.B10 transitive imports (legacy)", "00000000000006bb"],
+      ["Exp.B10:importAllArts", "68fb86394d1cc8dd"]]]]],
+  ["libs",
+   [["import dynlibs", "00000000000006bb"],
+    ["package external libraries", "00000000000006bb"],
+    ["module dynlibs", "00000000000006bb"],
+    ["module plugins", "00000000000006bb"]]],
+  ["Lean 4.37.0, commit 8ace68f13a4e75a6379035dc8cb6366221ca8c1d",
+   "a46cd4c8c0283f67"],
+  ["/home/runner/work/_temp/tf/src/v4.37.0/link/Exp.lean", "6d74e03c43d24496"],
+  ["options", "00000000000006bb"],
+  ["isModule: false", "feefd2a0d3a1847e"],
+  ["Module.name: Exp", "85538b5270e8bd10"],
+  ["Package.id?: (some link)", "e3b64bd84faffaf7"],
+  ["Module.leanArgs: #[]", "00000000000006bb"]],
+ "depHash": "ce465cc1ca686a5a"}

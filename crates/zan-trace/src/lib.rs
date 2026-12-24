@@ -29,8 +29,9 @@
 //! - `LEAN_GITHASH`: if it is set and not empty, Lake uses it in place of
 //!   the commit of the toolchain in the Lean input of each module trace.
 //! - `MACOSX_DEPLOYMENT_TARGET`: on macOS only, it enters the traces of
-//!   the C compile jobs (`.c.o` files), not the trace of a module. If it is
-//!   not set, Lake uses `99.0`.
+//!   the links of shared libraries and executables from v4.34.0. It does
+//!   not enter the trace of a module, of an object file or of a static
+//!   library.
 //!
 //! Other variables (`LAKE_*`, `ELAN_TOOLCHAIN`, `LEAN_PATH`) do not enter
 //! a trace.
@@ -88,6 +89,7 @@ pub mod json;
 mod known;
 mod module;
 mod name;
+mod native;
 mod options;
 mod probe;
 pub mod setup;
@@ -112,6 +114,10 @@ pub use module::{
     recorded_extra_dep,
 };
 pub use name::{name_hash, quick_cmp};
+pub use native::{
+    Make, Native, NativeReports, ObjectReport, StaticLib, StaticReport, object_trace, static_trace,
+    trace_native,
+};
 pub use options::{LeanOptions, OptionValue};
 pub use tree::BuildTrace;
 pub use workspace::{

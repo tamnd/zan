@@ -1,0 +1,12 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "6a906674e7d454c1.a",
+ "log":
+ [{"message":
+   ".> /home/runner/work/_temp/tf/tc/lean-4.37.1-linux/bin/llvm-ar rcs /home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/lib/liblink_Dbg.a.export @/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/lib/liblink_Dbg.a.export.rsp",
+   "level": "trace"}],
+ "inputs":
+ [["objs",
+   [["/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/ir/Dbg.c.o.export",
+     "916dcae4e23b0da5"]]]],
+ "depHash": "64012811f4579435"}

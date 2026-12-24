@@ -13,6 +13,11 @@ each module and compares it with the `.trace` file next to the source.
 - `dep`, `pmod`, `lfile`: the sources and the lakefiles. Each `.trace`
   file is next to its source; Lake wrote it to `.lake/build/lib/lean`.
 
+- `link`: a project with three libraries, and in `link/build` the `.trace`
+  and `.hash` files of its `.lake/build` after `lake build Link Exp Dbg`.
+  Lake made the object files and the static libraries of all three.
+  `tests/native_traces.rs` computes their traces.
+
 Do not change these files by hand. The `.gitattributes` file keeps the
 bytes, also the CRLF line ends of `pmod/Crlf.lean`.
 
@@ -43,6 +48,12 @@ The fixtures of v4.32.0, v4.36.0 and v4.38.0-rc2 come from run
 v4.32.1, v4.32.2, v4.33.0, v4.33.1, v4.34.0, v4.34.1 and v4.35.0 from run
 51321911472. That run also built v4.37.0 again, and its traces had the
 same bytes as the fixtures here.
+
+The `link` folders of all tags come from run 51445886376, with the script
+`link.sh` (below) in place of `run.sh`. It needs the Lean files and the
+lakefile of a `link` folder here in `.tracefix/projects/link`. The folder
+`build` here is `.lake/build` of the artifact. That run built each project
+two times, and the second build made nothing.
 
 ### `.github/workflows/tracefix.yml`
 
@@ -159,4 +170,41 @@ def main : IO Unit := do
     |>.insert `t (.ofBool false) |>.insert `s (.ofString "second")⟩
   let line := vals.values.foldl (init := "") fun s n v => s ++ s!"value -D{n}={v.asCliFlagValue}\n"
   IO.print line
+```
+
+### `.tracefix/link.sh`
+
+```sh
+#!/bin/sh
+# link.sh WORK VERSION...: build the project `link` with Lake VERSION and put
+# the traces, the hashes and the logs in WORK/out/vVERSION/link.
+set -eu
+work=$1
+shift
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$work/out"
+for v in "$@"; do
+  d="lean-$v-linux"
+  tc="$work/tc/$d"
+  mkdir -p "$work/tc"
+  curl -fsSL --retry 5 -o "$work/tc/$d.tar.zst" \
+    "https://github.com/leanprover/lean4/releases/download/v$v/$d.tar.zst"
+  tar --zstd -xf "$work/tc/$d.tar.zst" -C "$work/tc"
+  rm "$work/tc/$d.tar.zst"
+  out="$work/out/v$v/link"
+  src="$work/src/v$v/link"
+  mkdir -p "$out" "$work/src/v$v"
+  cp -R "$here/projects/link" "$src"
+  build() {
+    (cd "$src" && PATH="$tc/bin:$PATH" lake build -v Link Exp Dbg)
+  }
+  build > "$out/build.log" 2>&1 || echo "build failed: $?" >> "$out/build.log"
+  # Build again: each object file and each library must be up to date.
+  build > "$out/rebuild.log" 2>&1 || echo "build failed: $?" >> "$out/rebuild.log"
+  (cd "$src" && find . \( -name '*.lean' -o -name 'lakefile.*' -o -name '*.trace' \
+    -o -name '*.hash' -o -name 'lake-manifest.json' \) -print | tar -cf - -T -) | tar -xf - -C "$out"
+  (cd "$src" && find .lake/build -type f | LC_ALL=C sort) > "$out/files.txt"
+  echo "v$v: $(find "$out" -name '*.o*.trace' | wc -l) object traces, $(find "$out" -name '*.a*.trace' | wc -l) library traces, $(grep -c failed "$out/build.log" || true) failed"
+  rm -rf "$tc"
+done
 ```

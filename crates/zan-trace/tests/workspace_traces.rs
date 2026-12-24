@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use zan_imports::Name;
 use zan_trace::{
-    Action, Class, Executable, Glob, KnownDep, LeanOptions, Library, OptionValue, Package, Report,
-    Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
+    Action, Class, Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue, Package,
+    Report, Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace, trace_workspace,
 };
 
 const TAGS: [&str; 12] = [
@@ -58,6 +58,7 @@ fn lib(dir: &Path, name: &str) -> Library {
         needs: Vec::new(),
         unknown: None,
         checkout: None,
+        native: Native::of_name(name),
     }
 }
 
@@ -67,6 +68,7 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
         id: Some(name.to_owned()),
         lib_dir: dir.to_path_buf(),
         ir_dir: dir.to_path_buf(),
+        native_dir: dir.to_path_buf(),
         cache_read: false,
         cache_write: false,
         libs,
@@ -522,7 +524,9 @@ fn copy(tag: &str) -> tempfile::TempDir {
         }
     }
     let dir = tempfile::tempdir().unwrap();
-    walk(&fixture(tag), dir.path());
+    for project in ["dep", "pmod", "lfile"] {
+        walk(&fixture(tag).join(project), &dir.path().join(project));
+    }
     dir
 }
 

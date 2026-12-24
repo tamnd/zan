@@ -728,6 +728,12 @@ fn check_library(
         .filter_map(Value::as_object)
         .nth(index)
         .ok_or_else(|| decline("config", format!("{name}: not in the probe output")))?;
+    for config in [config.package(), lib_config] {
+        let build_type = config.get("buildType").filter(|t| **t != "release");
+        if let Some(t) = build_type {
+            return Err(decline("config", format!("{name}: buildType {t}")));
+        }
+    }
     for (key, value) in [config.package(), lib_config]
         .iter()
         .flat_map(|c| ["moreServerOptions", "moreServerArgs"].map(|k| (k, c.get(k))))
@@ -1242,6 +1248,7 @@ mod tests {
             needs: Vec::new(),
             unknown: None,
             checkout: None,
+            native: zan_trace::Native::of_name(name),
         }
     }
 
@@ -1251,6 +1258,7 @@ mod tests {
             id: Some(name.to_owned()),
             lib_dir: PathBuf::from(format!("/w/{name}/.lake/build/lib/lean")),
             ir_dir: PathBuf::from(format!("/w/{name}/.lake/build/ir")),
+            native_dir: PathBuf::from(format!("/w/{name}/.lake/build/lib")),
             cache_read: true,
             cache_write: false,
             libs,

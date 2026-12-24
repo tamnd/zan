@@ -4,6 +4,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Changed
+
+- `zan plan` now also plans static libraries and the object files that they need, for `LIB:static`, `LIB:static.export` and `defaultFacets`. The text has the lines `objects:` and `links:`, and the JSON has the lists `objects` and `links`. If zan cannot know whether a file changes, the plan says "may compile" or "may link", or "unknown" with the reason. Executables and shared libraries are still not planned.
+- `zan plan`, `zan why-rebuild` and the build gate now know each `buildType`. Before, each module of a library with a `buildType` other than `release` was unknown.
+
 ## 0.0.11 - 2026-12-24
 
 ### Added

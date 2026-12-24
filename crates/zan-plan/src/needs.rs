@@ -12,7 +12,7 @@
 //! nothing.
 
 use zan_imports::Name;
-use zan_trace::{Target, WIDGET_TARGET};
+use zan_trace::{StaticLib, Target, WIDGET_TARGET};
 
 use crate::config::{Loaded, spec_name};
 use crate::plan::{exe_root, has_module};
@@ -66,8 +66,36 @@ const LEAN_ARTS: [&str; 3] = ["leanArts", "elabArts", "irArts"];
 pub(crate) struct Needs {
     /// The targets whose modules zan follows.
     pub(crate) targets: Vec<Target>,
+    /// What else Lake builds.
+    pub(crate) rest: Rest,
+}
+
+/// What targets give besides modules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Rest {
+    /// The static libraries.
+    pub(crate) links: Vec<StaticLib>,
     /// What zan does not plan, one line for each.
     pub(crate) not_planned: Vec<String>,
+}
+
+impl Rest {
+    pub(crate) fn link(&mut self, link: StaticLib) {
+        if !self.links.contains(&link) {
+            self.links.push(link);
+        }
+    }
+
+    pub(crate) fn line(&mut self, line: String) {
+        if !self.not_planned.contains(&line) {
+            self.not_planned.push(line);
+        }
+    }
+
+    pub(crate) fn add(&mut self, other: &Rest) {
+        other.links.iter().for_each(|l| self.link(*l));
+        other.not_planned.iter().for_each(|l| self.line(l.clone()));
+    }
 }
 
 /// What Lake builds before the modules of the library `lib`, of the package
@@ -150,20 +178,32 @@ fn need(loaded: &Loaded, p: usize, key: &str, owner: &str, out: &mut Needs) {
     let name = spec_name(target);
     let pkg = &loaded.workspace.packages[q];
     if let Some(l) = pkg.libs.iter().position(|l| l.name == name) {
-        let target = library(loaded, (q, l), facet, |why| out.other(key, owner, why));
-        out.targets_of(target);
+        match library(loaded, (q, l), facet) {
+            Some((target, links, other)) => {
+                if let Some(t) = target {
+                    out.target(t);
+                }
+                for l in links {
+                    out.rest.link(l);
+                }
+                if let Some(facets) = other {
+                    let what =
+                        format!("the facet {facets} of a library; zan plans only the modules");
+                    out.other(key, owner, &what);
+                }
+            }
+            None => out.other(key, owner, "a facet of a library that zan does not know"),
+        }
         return;
     }
     if let Some(e) = pkg.exes.iter().position(|e| e.lib.name == name) {
         if facet.is_none_or(|f| f == "default" || f == "exe") {
-            let mut lines = Vec::new();
-            for t in exe_root(loaded, q, e, &mut lines) {
+            let mut rest = Rest::default();
+            for t in exe_root(loaded, q, e, &mut rest) {
                 out.target(t);
             }
             out.other(key, owner, "an executable; zan plans only its modules");
-            for line in lines {
-                out.line(line);
-            }
+            out.rest.add(&rest);
         } else {
             out.other(key, owner, "a facet of an executable");
         }
@@ -172,32 +212,43 @@ fn need(loaded: &Loaded, p: usize, key: &str, owner: &str, out: &mut Needs) {
     out.other(key, owner, &other(loaded, q, &name));
 }
 
-/// The target of the library `l` of the package `p` with a facet. `line`
-/// gets what zan does not plan.
-fn library(
-    loaded: &Loaded,
-    (p, l): (usize, usize),
-    facet: Option<&str>,
-    mut line: impl FnMut(&str),
-) -> Option<Target> {
-    let raw = &loaded.targets[p].libs[l];
-    let (target, linked) = match facet {
-        None | Some("default") => (Some(default_target(raw, (p, l))), default_links(raw)),
-        Some(f) if IDLE.contains(&f) => (None, None),
-        Some(f) if LEAN_ARTS.contains(&f) => (Some(Target::Library(p, l)), None),
-        Some("shared") => (Some(Target::Shared(p, l)), Some("shared".to_owned())),
-        Some(f @ ("static" | "static.export")) => (Some(Target::Library(p, l)), Some(f.to_owned())),
-        Some(_) => {
-            line("a facet of a library that zan does not know");
-            return None;
+/// What a facet of a library builds: its modules, its static libraries, and
+/// the facets that zan does not plan.
+type Built = (Option<Target>, Vec<StaticLib>, Option<String>);
+
+/// What the library `l` of the package `p` builds with a facet, or `None`
+/// for a facet that zan does not know.
+fn library(loaded: &Loaded, at: (usize, usize), facet: Option<&str>) -> Option<Built> {
+    let raw = &loaded.targets[at.0].libs[at.1];
+    let modules = Some(Target::Library(at.0, at.1));
+    Some(match facet {
+        None | Some("default") => (
+            Some(default_target(raw, at)),
+            default_statics(raw, at),
+            default_links(raw),
+        ),
+        Some(f) if IDLE.contains(&f) => (None, Vec::new(), None),
+        Some(f) if LEAN_ARTS.contains(&f) => (modules, Vec::new(), None),
+        Some("shared") => {
+            let target = Target::Shared(at.0, at.1);
+            (Some(target), Vec::new(), Some("shared".to_owned()))
         }
+        Some(f) => (modules, vec![static_lib(f, at)?], None),
+    })
+}
+
+/// The static library of a facet, if the facet is one.
+pub(crate) fn static_lib(facet: &str, (package, library): (usize, usize)) -> Option<StaticLib> {
+    let export = match facet {
+        "static" => false,
+        "static.export" => true,
+        _ => return None,
     };
-    if let Some(facets) = linked {
-        line(&format!(
-            "the facet {facets} of a library; zan plans only the modules"
-        ));
-    }
-    target
+    Some(StaticLib {
+        package,
+        library,
+        export,
+    })
 }
 
 /// The target of `lake build LIB` for a library.
@@ -209,6 +260,12 @@ pub(crate) fn default_target(raw: &Raw, (p, l): (usize, usize)) -> Target {
     }
 }
 
+/// The static libraries in the default facets of a library.
+pub(crate) fn default_statics(raw: &Raw, at: (usize, usize)) -> Vec<StaticLib> {
+    let facets = raw.facets.iter().flatten();
+    facets.filter_map(|f| static_lib(f, at)).collect()
+}
+
 /// The default facets of a library that zan does not plan, if there are
 /// any.
 pub(crate) fn default_links(raw: &Raw) -> Option<String> {
@@ -218,6 +275,7 @@ pub(crate) fn default_links(raw: &Raw) -> Option<String> {
         .flatten()
         .map(String::as_str)
         .filter(|f| !LEAN_ARTS.contains(f) && !IDLE.contains(f))
+        .filter(|f| static_lib(f, (0, 0)).is_none())
         .collect();
     (!facets.is_empty()).then(|| facets.join(", "))
 }
@@ -232,28 +290,17 @@ fn other(loaded: &Loaded, p: usize, name: &Name) -> String {
 }
 
 impl Needs {
-    fn targets_of(&mut self, target: Option<Target>) {
-        if let Some(target) = target {
-            self.target(target);
-        }
-    }
-
     fn target(&mut self, target: Target) {
         if !self.targets.contains(&target) {
             self.targets.push(target);
         }
     }
 
-    fn line(&mut self, line: String) {
-        if !self.not_planned.contains(&line) {
-            self.not_planned.push(line);
-        }
-    }
-
     fn other(&mut self, key: &str, owner: &str, what: &str) {
         // The job of `widgetJsAll` has its own lines in the plan.
         if key != WIDGET_TARGET {
-            self.line(format!("the target {key} that {owner} needs: {what}"));
+            self.rest
+                .line(format!("the target {key} that {owner} needs: {what}"));
         }
     }
 }
@@ -292,7 +339,8 @@ mod tests {
             ..Raw::default()
         };
         let out = needs(&sample(), 0, &Name::parse("A"), &raw);
-        (out.targets, out.not_planned)
+        assert_eq!(out.rest.links, []);
+        (out.targets, out.rest.not_planned)
     }
 
     fn line(key: &str, what: &str) -> Vec<String> {
@@ -332,11 +380,8 @@ mod tests {
         for (key, target, facet) in [
             ("B:shared", Target::Shared(0, 1), "shared"),
             ("dep-a/D:shared", Target::Shared(1, 0), "shared"),
-            ("B:static", Target::Library(0, 1), "static"),
-            ("B:static.export", Target::Library(0, 1), "static.export"),
             // The facet comes from `defaultFacets`.
             ("S", Target::Shared(0, 2), "shared"),
-            ("T", Target::Library(0, 3), "static"),
         ] {
             assert_eq!(one(key), (vec![target], line(key, &what(facet))), "{key}");
         }
@@ -347,6 +392,31 @@ mod tests {
                 line("B:docs", "a facet of a library that zan does not know")
             )
         );
+    }
+
+    #[test]
+    fn a_need_names_a_static_library() {
+        for (key, (package, library), export) in [
+            ("B:static", (0, 1), false),
+            ("B:static.export", (0, 1), true),
+            ("dep-a/D:static", (1, 0), false),
+            // The facet comes from `defaultFacets`.
+            ("T", (0, 3), false),
+        ] {
+            let raw = Raw {
+                needs: vec![key.to_owned()],
+                ..Raw::default()
+            };
+            let out = needs(&sample(), 0, &Name::parse("A"), &raw);
+            assert_eq!(out.targets, [Target::Library(package, library)], "{key}");
+            let link = StaticLib {
+                package,
+                library,
+                export,
+            };
+            assert_eq!(out.rest.links, [link], "{key}");
+            assert_eq!(out.rest.not_planned, Vec::<String>::new(), "{key}");
+        }
     }
 
     #[test]
@@ -403,7 +473,10 @@ mod tests {
         };
         let out = needs(&sample(), 0, &Name::parse("A"), &raw);
         assert_eq!(out.targets, vec![]);
-        assert_eq!(out.not_planned, line("gen", "a target of the kind custom"));
+        assert_eq!(
+            out.rest.not_planned,
+            line("gen", "a target of the kind custom")
+        );
     }
 
     /// Each library and each executable gets its targets, also when two
@@ -427,7 +500,13 @@ mod tests {
         assert_eq!(pkg.exes[0].lib.needs, [Target::Library(0, 1)]);
         assert_eq!(
             loaded.targets[0].needs,
-            [(Name::parse("A"), line("gen", "a target of the kind custom"))]
+            [(
+                Name::parse("A"),
+                Rest {
+                    links: Vec::new(),
+                    not_planned: line("gen", "a target of the kind custom"),
+                }
+            )]
         );
     }
 }

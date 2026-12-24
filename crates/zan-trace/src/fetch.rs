@@ -171,6 +171,19 @@ pub(crate) enum Saved {
 }
 
 impl Saved {
+    /// Read the trace file at `path`. A trace that is there but cannot be
+    /// read, such as a directory, is a Lake error, not a missing trace.
+    pub(crate) fn read(path: &Path) -> Result<Saved, Unknown> {
+        match probe::read(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Saved::Missing),
+            Err(e) => Err(Unknown::Trace(format!("{}: {e}", path.display()))),
+            Ok(bytes) => Ok(match TraceFile::parse(&bytes) {
+                Ok(file) => Saved::Ok(file),
+                Err(e) => Saved::Invalid(e.to_string()),
+            }),
+        }
+    }
+
     pub(crate) fn file(&self) -> Option<&TraceFile> {
         match self {
             Saved::Ok(file) => Some(file),
@@ -376,7 +389,7 @@ fn up_to_date(m: &Item<'_>, saved: &Saved) -> Result<Fetched, Unknown> {
 /// `fetchFileHash`: the hash in `<file>.hash` if `trust` and Lake can read
 /// it, or else the hash of the bytes. The flag says if the hash came from
 /// the `.hash` file.
-fn file_hash(file: &Path, trust: bool) -> Result<(Hash, bool), Unknown> {
+pub(crate) fn file_hash(file: &Path, trust: bool) -> Result<(Hash, bool), Unknown> {
     if trust {
         // `Hash.load?` gives `none` on any error.
         if let Some(hash) = probe::read(&hash_file(file))
@@ -448,28 +461,42 @@ enum Miss {
     Unknown(Unknown),
 }
 
-/// `getArtifacts?`: the outputs of the trace, then the outputs file of
-/// the cache.
+/// [`search`] for the outputs of a module.
 fn lookup(
     m: &Item<'_>,
     cache: &Path,
     input_hash: Hash,
     saved: &Saved,
 ) -> Result<Option<Found>, Unknown> {
+    let of = |data: &Value, service| resolve_outputs(m.epoch, cache, data, service);
+    let hit = search((cache, m.pkg, m.trace), input_hash, saved, of)?;
+    Ok(hit.map(|(arts, from)| found(arts, &from)))
+}
+
+/// `getArtifacts?`: the outputs of the trace, then the outputs file of
+/// the cache. `resolve` finds the artifacts of an outputs value in the
+/// cache; the flag says whether a cache service is named. The path is the
+/// file with the outputs.
+fn search<T>(
+    (cache, pkg, trace): (&Path, &Package, &Path),
+    input_hash: Hash,
+    saved: &Saved,
+    resolve: impl Fn(&Value, bool) -> Result<Option<T>, Miss>,
+) -> Result<Option<(T, PathBuf)>, Unknown> {
     if let Some(out) = saved
         .file()
         .filter(|f| f.dep_hash == input_hash)
         .and_then(|f| f.outputs.as_ref())
     {
-        match resolve_outputs(m.epoch, cache, out, false) {
-            Ok(Some(arts)) => return Ok(Some(found(arts, m.trace))),
+        match resolve(out, false) {
+            Ok(Some(arts)) => return Ok(Some((arts, trace.to_path_buf()))),
             Ok(None) | Err(Miss::Absent) => {}
             Err(Miss::Unknown(why)) => return Err(why),
         }
     }
     let file = cache
         .join("outputs")
-        .join(m.pkg.name.to_string_unescaped())
+        .join(pkg.name.to_string_unescaped())
         .join(format!("{input_hash}.json"));
     let bytes = match probe::read(&file) {
         Ok(bytes) => bytes,
@@ -483,11 +510,48 @@ fn lookup(
     let Some((data, service)) = cache_output(&json) else {
         return Ok(None);
     };
-    match resolve_outputs(m.epoch, cache, data, service) {
-        Ok(Some(arts)) => Ok(Some(found(arts, &file))),
+    match resolve(data, service) {
+        Ok(Some(arts)) => Ok(Some((arts, file))),
         Ok(None) | Err(Miss::Absent) => Ok(None),
         Err(Miss::Unknown(why)) => Err(why),
     }
+}
+
+/// The hash of a file with one artifact, such as an object file, in the
+/// cache: its outputs value is the name of the artifact.
+pub(crate) fn one_in_cache(
+    at: (&Path, &Package, &Path),
+    input_hash: Hash,
+    saved: &Saved,
+) -> Result<Option<Hash>, Unknown> {
+    let of = |data: &Value, service| {
+        let Some(descr) = data.as_str().and_then(descr) else {
+            return Ok(None);
+        };
+        resolve(at.0, &descr, service)?;
+        Ok(Some(descr.0))
+    };
+    Ok(search(at, input_hash, saved, of)?.map(|(hash, _)| hash))
+}
+
+/// The hash of the `.c` file of a module that has its artifacts in the
+/// cache. `None` if the cache has only an `.ltar` archive, or nothing.
+pub(crate) fn c_in_cache(
+    m: &Item<'_>,
+    cache: &Path,
+    input_hash: Hash,
+    saved: &Saved,
+) -> Result<Option<Hash>, Unknown> {
+    let of = |data: &Value, service| {
+        let Some(d) = Descrs::parse(m.epoch, data) else {
+            return Ok(None);
+        };
+        d.all()
+            .try_for_each(|a| resolve(cache, a, service).map(drop))?;
+        Ok(d.c.map(|(hash, _)| hash))
+    };
+    let hit = search((cache, m.pkg, m.trace), input_hash, saved, of)?;
+    Ok(hit.map(|(hash, _)| hash))
 }
 
 fn found(arts: Resolved, from: &Path) -> Found {

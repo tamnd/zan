@@ -1,0 +1,20 @@
+{"synthetic": false,
+ "schemaVersion": "2025-09-10",
+ "outputs": "ae824033cdc061ba.a",
+ "log":
+ [{"message":
+   ".> /home/runner/work/_temp/tf/tc/lean-4.37.1-linux/bin/llvm-ar rcs /home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/lib/liblink_Link.a @/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/lib/liblink_Link.a.rsp",
+   "level": "trace"}],
+ "inputs":
+ [["objs",
+   [["/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/ir/Link/Base.c.o.export",
+     "b7de7b3713b4bffc"],
+    ["/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/ir/Link/my-mod.c.o.export",
+     "e5ca51763d114c1e"],
+    ["/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/ir/Link/Z.c.o.export",
+     "5310039915f702de"],
+    ["/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/ir/Link/A.c.o.export",
+     "19a90716e82e6f33"],
+    ["/home/runner/work/_temp/tf/src/v4.37.1/link/.lake/build/ir/Link.c.o.export",
+     "d255844c22e9db2b"]]]],
+ "depHash": "ff7d95ca7abd9cdd"}
