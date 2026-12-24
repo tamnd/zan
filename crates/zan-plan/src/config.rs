@@ -14,20 +14,16 @@ use zan_imports::Name;
 use zan_probe::{Probe, ProbeOutput, Request};
 use zan_trace::{
     ExeLink, Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue, Package,
-    Toolchain, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, Workspace, is_known_widget_lakefile,
-    lakefile_digest,
+    Toolchain, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, Workspace, is_checked_for_facets,
+    is_known_widget_lakefile, lakefile_digest,
 };
 use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadError};
 
 use crate::Error;
 use crate::env::LakeEnv;
 use crate::facets;
-use crate::needs::{Raw, Rest, needs};
-
-/// Why zan does not see how Lake builds the modules of a package with a
-/// partial probe output, or with an output that does not list the custom
-/// targets.
-const PARTIAL: &str = "a partial probe output leaves out the custom targets and the facets";
+use crate::hidden::scan;
+use crate::needs::{Raw, Rest, is_known_library_facet, needs};
 
 /// The `buildDir` of a package that does not set it.
 const BUILD_DIR: &str = ".lake/build";
@@ -51,6 +47,7 @@ pub struct Reader<'a> {
     probe: &'a Probe,
     toolchain: &'a zan_probe::Toolchain,
     outputs: HashMap<String, ProbeOutput>,
+    lake: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -60,6 +57,17 @@ impl<'a> Reader<'a> {
             probe,
             toolchain,
             outputs: HashMap::new(),
+            lake: false,
+        }
+    }
+
+    /// A reader that asks Lake's `translate-config` for each lakefile, as
+    /// zan does when it cannot run the probe (on Windows, for example).
+    /// `zan-dev partial-diff` compares the two.
+    pub fn with_lake(probe: &'a Probe, toolchain: &'a zan_probe::Toolchain) -> Self {
+        Reader {
+            lake: true,
+            ..Reader::new(probe, toolchain)
         }
     }
 
@@ -76,10 +84,12 @@ impl ConfigReader for Reader<'_> {
         request.rel_dir = PathBuf::from(at.rel_dir);
         request.idx = at.idx;
         request.name = at.name.map_or_else(String::new, Name::to_string);
-        let loaded = self
-            .probe
-            .load(self.toolchain, &request)
-            .map_err(ReadError::Probe)?;
+        let loaded = if self.lake {
+            self.probe.ask_lake(self.toolchain, &request)
+        } else {
+            self.probe.load(self.toolchain, &request)
+        }
+        .map_err(ReadError::Probe)?;
         let config = zan_workspace::config_of(&loaded.output)?;
         self.outputs.insert(at.rel_dir.to_owned(), loaded.output);
         Ok(config)
@@ -109,9 +119,18 @@ pub struct Loaded {
     /// The targets of each package, in the order of
     /// [`Workspace::packages`].
     pub(crate) targets: Vec<Targets>,
+    /// See [`Loaded::hidden_facets`].
+    pub(crate) facets: Option<String>,
 }
 
 impl Loaded {
+    /// Why no module of the workspace is known, if the reason is that a
+    /// `lakefile.lean` that Lake's `translate-config` read may declare a
+    /// facet.
+    pub fn hidden_facets(&self) -> Option<&str> {
+        self.facets.as_deref()
+    }
+
     /// Why Lake may download a build of the package before it builds, if
     /// it may.
     pub fn download(&self, package: &Name) -> Option<&str> {
@@ -123,15 +142,18 @@ impl Loaded {
         self.targets[p].download.as_deref()
     }
 
-    /// Whether Lake's `translate-config` read the lakefile of the package
-    /// in place of the probe. Its output leaves out custom targets, so zan
-    /// cannot be sure what Lake builds for the package.
-    pub fn partial(&self, package: &Name) -> bool {
-        self.workspace
+    /// Why zan cannot tell what Lake builds for some modules of the
+    /// package, if the reason is that Lake's `translate-config` read a
+    /// lakefile in place of the probe and does not show all of it. A
+    /// package that `translate-config` read and that hides nothing has
+    /// no reason.
+    pub fn hidden(&self, package: &Name) -> Option<&str> {
+        let p = self
+            .workspace
             .packages
             .iter()
-            .position(|pkg| &pkg.name == package)
-            .is_some_and(|p| self.targets[p].partial)
+            .position(|pkg| &pkg.name == package)?;
+        self.targets[p].hidden.as_deref()
     }
 }
 
@@ -157,11 +179,66 @@ pub(crate) struct Targets {
     /// is in the plan.
     pub(crate) not_planned: Vec<String>,
     /// Whether Lake's `translate-config` read the lakefile in place of
-    /// the probe. Its output leaves out custom targets, so zan cannot be
-    /// sure what Lake builds for the package.
+    /// the probe. Its output does not show custom targets.
     pub(crate) partial: bool,
-    /// Whether the output leaves out targets or facets ([`PARTIAL`]).
-    pub(crate) hidden: bool,
+    /// Why Lake may link targets of the package that the output does not
+    /// show: the `extern_lib` targets of a `lakefile.lean` that
+    /// `translate-config` read, or of an output with no list of custom
+    /// targets. A `lakefile.toml` cannot declare them.
+    pub(crate) unseen: Option<String>,
+    /// See [`Loaded::hidden`].
+    pub(crate) hidden: Option<String>,
+}
+
+/// How zan read the lakefile of a package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// The probe. Its output has all of the configuration.
+    Probe,
+    /// Lake's `translate-config` read a `lakefile.toml`. Its output has
+    /// all that such a file can declare.
+    Toml,
+    /// Lake's `translate-config` read a `lakefile.lean`. Its output does
+    /// not show `target`, `extern_lib`, facets, scripts, hooks and
+    /// `nativeFacets` (see the `hidden` module).
+    Lean,
+    /// An output of the probe with no list of custom targets.
+    NoTargets,
+}
+
+impl Source {
+    fn of(output: &ProbeOutput) -> Source {
+        if output.is_partial() {
+            match lakefile_name(output) {
+                Some(file) if Path::new(file).extension().is_some_and(|e| e == "toml") => {
+                    Source::Toml
+                }
+                _ => Source::Lean,
+            }
+        } else if output
+            .json()
+            .get("custom_targets")
+            .is_some_and(Value::is_array)
+        {
+            Source::Probe
+        } else {
+            Source::NoTargets
+        }
+    }
+}
+
+/// A package from the output of the probe.
+struct Read {
+    package: Package,
+    /// What the plan says it does not plan when a module of the package
+    /// is in the plan.
+    not_planned: Vec<String>,
+    /// Why some libraries of the package are unknown because
+    /// `translate-config` does not show all of the lakefile.
+    hidden: Option<String>,
+    /// Why no library of the workspace is known: the lakefile can declare
+    /// a facet that `translate-config` does not show.
+    facets: Option<String>,
 }
 
 /// The workspace of `zan-trace` for the workspace that `ws` loaded, with
@@ -194,15 +271,17 @@ pub fn load<S: BuildHasher>(
         .as_ref()
         .map_or(cfg!(windows), |t| t.contains("windows"));
     let read = |dir: &Path, name: &Name, output: &ProbeOutput| {
-        let (mut pkg, not_planned) = package(dir, name, output, ws_cache)?;
-        natives(&mut pkg, output, windows);
-        Ok::<_, Error>((pkg, not_planned))
+        let mut read = package(dir, name, output, ws_cache)?;
+        natives(&mut read.package, output, windows);
+        Ok::<_, Error>(read)
     };
-    let (first, not_planned) = read(&ws.dir, &ws.config.name, root)?;
+    let first = read(&ws.dir, &ws.config.name, root)?;
     let mut replaced = facets::replaced(&ws.config.name, root, &setup.tag);
-    let mut packages = vec![first];
+    let mut hidden_facets = first.facets;
+    let mut packages = vec![first.package];
     let mut targets = vec![Targets {
-        not_planned,
+        not_planned: first.not_planned,
+        hidden: first.hidden,
         ..targets_of(root, None)
     }];
     for pkg in &ws.packages {
@@ -218,16 +297,21 @@ pub fn load<S: BuildHasher>(
         let dir = ws.dir.join(&pkg.rel_dir);
         let built = dir.join(text(output.package(), "buildDir").unwrap_or(BUILD_DIR));
         let download = download(&setup.env, output.package(), &pkg.entry.scope, &built);
-        let (next, not_planned) = read(&dir, name, output)?;
+        let next = read(&dir, name, output)?;
         replaced = replaced.or_else(|| facets::replaced(name, output, &setup.tag));
-        packages.push(next);
+        hidden_facets = hidden_facets.or(next.facets);
+        packages.push(next.package);
         targets.push(Targets {
-            not_planned,
+            not_planned: next.not_planned,
+            hidden: next.hidden,
             ..targets_of(output, download)
         });
     }
     if let Some(why) = &replaced {
-        hide_all(&mut packages, why);
+        hide_libs(&mut packages, why);
+    }
+    if let Some(why) = &hidden_facets {
+        hide_all(&mut packages, &mut targets, why);
     }
     let version_core = setup
         .tag
@@ -248,38 +332,13 @@ pub fn load<S: BuildHasher>(
         lake_cache: setup.env.lake_cache(&ws.dir),
         targets: None,
     };
-    let mut loaded = Loaded { workspace, targets };
+    let mut loaded = Loaded {
+        workspace,
+        targets,
+        facets: hidden_facets,
+    };
     resolve_needs(&mut loaded);
     Ok(loaded)
-}
-
-/// Make each library and each executable of `packages` unknown for the
-/// reason `why`: Lake may build them in a way that zan does not see, so a
-/// module with no trace or with a changed source is unknown too.
-fn hide_all(packages: &mut [Package], why: &str) {
-    let with_old = |old: Option<String>| match old {
-        Some(old) => format!("{why}; {old}"),
-        None => why.to_owned(),
-    };
-    for pkg in packages {
-        let every = pkg
-            .libs
-            .iter_mut()
-            .chain(pkg.exes.iter_mut().map(|e| &mut e.lib));
-        for lib in every {
-            lib.hidden = Some(with_old(lib.hidden.take()));
-            // The facet can also be one that makes the object files, the
-            // static library or the executable, such as `module.c.o`,
-            // `lean_lib.static` or `lean_exe.exe`, also for a library with
-            // no modules.
-            let native = &mut lib.native;
-            native.leanc_args = Err(why.to_owned());
-            native.objects = Err(why.to_owned());
-            native.objects_export = Err(why.to_owned());
-            native.other_objects = Some(with_old(native.other_objects.take()));
-            native.other_libs = Some(with_old(native.other_libs.take()));
-        }
-    }
 }
 
 /// Find the targets that each library and each executable needs, now that
@@ -293,12 +352,10 @@ fn resolve_needs(loaded: &mut Loaded) {
     let mut packages = loaded.workspace.packages.iter().zip(&loaded.targets);
     let other = packages.find_map(|(pkg, targets)| {
         if pkg.extern_libs {
-            Some(format!("the package {} has an `extern_lib`", pkg.name))
-        } else if targets.hidden {
-            Some(format!("the package {}: {PARTIAL}", pkg.name))
-        } else {
-            None
+            return Some(format!("the package {} has an `extern_lib`", pkg.name));
         }
+        let unseen = targets.unseen.as_ref();
+        unseen.map(|why| format!("the package {}: {why}", pkg.name))
     });
     let packages = loaded.workspace.packages.iter_mut();
     for exe in packages.flat_map(|pkg| &mut pkg.exes) {
@@ -369,10 +426,17 @@ fn download(
         .then(|| "Lake downloads a Reservoir build of the package first".to_owned())
 }
 
-/// Whether the output of the probe leaves out targets or facets ([`PARTIAL`]).
-fn hides(output: &ProbeOutput) -> bool {
-    let custom = output.json().get("custom_targets");
-    output.is_partial() || custom.and_then(Value::as_array).is_none()
+/// Why Lake may link targets of a package that zan read from `source`
+/// and does not see (see [`Targets::unseen`]).
+fn unseen(source: Source) -> Option<String> {
+    match source {
+        Source::Probe | Source::Toml => None,
+        Source::Lean => Some(
+            "Lake's `translate-config` does not show the `extern_lib` targets of a `lakefile.lean`"
+                .to_owned(),
+        ),
+        Source::NoTargets => Some("the probe output does not list the custom targets".to_owned()),
+    }
 }
 
 /// The targets of a package from the output of the probe.
@@ -434,7 +498,8 @@ fn targets_of(output: &ProbeOutput, download: Option<String>) -> Targets {
         download,
         not_planned: Vec::new(),
         partial: output.is_partial(),
-        hidden: hides(output),
+        unseen: unseen(Source::of(output)),
+        hidden: None,
     }
 }
 
@@ -457,7 +522,7 @@ fn package(
     base: &Name,
     output: &ProbeOutput,
     ws_cache: Option<bool>,
-) -> Result<(Package, Vec<String>), Error> {
+) -> Result<Read, Error> {
     let config = output.package();
     let orig = config
         .get("name")
@@ -486,24 +551,41 @@ fn package(
             .iter()
             .any(|t| t.get("kind").and_then(Value::as_str) == Some("extern_lib"))
     });
-    let partial = hides(output);
-    let digest = lakefile(dir, output).map(|bytes| lakefile_digest(&bytes));
+    let source = Source::of(output);
+    let bytes = lakefile(dir, output);
+    let digest = bytes.as_deref().map(lakefile_digest);
     let widget = digest
         .as_deref()
         .is_some_and(is_known_widget_lakefile)
         .then_some(dir);
+    let facets = (source == Source::Lean)
+        .then(|| facets_hidden(base, bytes.as_deref(), digest.as_deref()))
+        .flatten();
     let mut libs = output
         .lean_libs()
         .iter()
         .filter_map(Value::as_object)
-        .map(|lib| library(config, lib, &src_dir, partial, widget))
+        .map(|lib| library(config, lib, &src_dir, source, widget))
         .collect::<Result<Vec<_>, Error>>()?;
     let exes = output
         .lean_exes()
         .iter()
         .filter_map(Value::as_object)
-        .map(|exe| executable(config, exe, &src_dir, partial))
+        .map(|exe| executable(config, exe, &src_dir, source))
         .collect::<Result<Vec<_>, Error>>()?;
+    let mut hidden: Vec<String> = Vec::new();
+    for target in output.lean_libs().iter().chain(output.lean_exes()) {
+        for why in target
+            .as_object()
+            .map(|t| hidden_reasons(config, t, source))
+            .into_iter()
+            .flatten()
+        {
+            if !hidden.contains(&why) {
+                hidden.push(why);
+            }
+        }
+    }
     // A ProofWidgets lakefile that zan does not know: its modules stay
     // unknown, and the plan says why in one line.
     let mut not_planned = Vec::new();
@@ -537,7 +619,136 @@ fn package(
         exes,
         extern_libs,
     };
-    Ok((package, not_planned))
+    Ok(Read {
+        package,
+        not_planned,
+        hidden: (!hidden.is_empty()).then(|| hidden.join("; ")),
+        facets,
+    })
+}
+
+/// Why a facet that `translate-config` does not show may change the
+/// modules of the workspace, for a `lakefile.lean` that only
+/// `translate-config` read, if it may. A lakefile of the table of known
+/// lakefiles that says so declares no facet. Else zan scans the text (see
+/// the `hidden` module).
+fn facets_hidden(base: &Name, bytes: Option<&[u8]>, digest: Option<&str>) -> Option<String> {
+    if digest.is_some_and(is_checked_for_facets) {
+        return None;
+    }
+    let why = match bytes.map(std::str::from_utf8) {
+        None => format!("zan cannot read the lakefile of `{base}`"),
+        Some(Err(_)) => format!("the lakefile of `{base}` is not UTF-8"),
+        Some(Ok(text)) => format!("the lakefile of `{base}` {}", scan(text)?),
+    };
+    Some(format!(
+        "{why}, so it may declare facets that Lake's `translate-config` does not show"
+    ))
+}
+
+/// Why `translate-config` may hide what Lake builds for the modules of
+/// the library or executable `target`: the reasons that are not visible in
+/// its output.
+fn hidden_reasons(
+    pkg: &Map<String, Value>,
+    target: &Map<String, Value>,
+    source: Source,
+) -> Vec<String> {
+    let mut why = Vec::new();
+    if source == Source::NoTargets {
+        why.push("the probe output does not list the custom targets".to_owned());
+    }
+    // `LeanLib.precompileImports`: Lake builds the `extern_lib` targets of
+    // the package before such a module, and `translate-config` does not
+    // show them.
+    let precompile = ["precompileModules", "precompileImports"]
+        .iter()
+        .any(|k| flag(pkg, k) || flag(target, k));
+    if source == Source::Lean && precompile {
+        why.push(
+            "it precompiles imports, and Lake's `translate-config` does not show the `extern_lib` targets"
+                .to_owned(),
+        );
+    }
+    // A default facet that zan does not know can be one that the lakefile
+    // declares.
+    if source != Source::Probe {
+        for facet in list(target, "defaultFacets") {
+            let facet = facet.strip_prefix("lean_lib.").unwrap_or(&facet);
+            if !is_known_library_facet(facet) {
+                why.push(format!(
+                    "the default facet {facet}, which Lake's `translate-config` may not show"
+                ));
+            }
+        }
+    }
+    why
+}
+
+/// Make each library and each executable of `packages` unknown for the
+/// reason `why`, with its object files and its static library: a facet
+/// with the name of a facet of Lake (see the `facets` module), or a facet
+/// that `translate-config` does not show.
+fn hide_libs(packages: &mut [Package], why: &str) {
+    for pkg in packages {
+        let every = pkg
+            .libs
+            .iter_mut()
+            .chain(pkg.exes.iter_mut().map(|e| &mut e.lib));
+        for lib in every {
+            add_hidden(lib, why);
+            // The facet can also be one that makes the object files, the
+            // static library or the executable, such as `module.c.o`,
+            // `lean_lib.static` or `lean_exe.exe`, also for a library with
+            // no modules.
+            let native = &mut lib.native;
+            native.leanc_args = Err(why.to_owned());
+            native.objects = Err(why.to_owned());
+            native.objects_export = Err(why.to_owned());
+            native.other_objects = Some(with_old(why, native.other_objects.take()));
+            native.other_libs = Some(with_old(why, native.other_libs.take()));
+        }
+    }
+}
+
+/// `why`, then the reasons in `old`.
+fn with_old(why: &str, old: Option<String>) -> String {
+    match old {
+        Some(old) => format!("{why}; {old}"),
+        None => why.to_owned(),
+    }
+}
+
+/// Make each library and executable of the workspace unknown: a facet that
+/// a lakefile declares can change each module of the workspace. The reason
+/// is also the reason that `translate-config` hides something of each
+/// package.
+fn hide_all(packages: &mut [Package], targets: &mut [Targets], why: &str) {
+    hide_libs(packages, why);
+    for targets in targets {
+        targets.hidden = Some(match targets.hidden.take() {
+            Some(old) => format!("{why}; {old}"),
+            None => why.to_owned(),
+        });
+    }
+}
+
+/// Add a reason to the reasons that Lake may build the modules of a
+/// library in a way that zan does not see.
+fn add_hidden(lib: &mut Library, why: &str) {
+    lib.hidden = Some(match lib.hidden.take() {
+        Some(old) => format!("{why}; {old}"),
+        None => why.to_owned(),
+    });
+}
+
+/// The name of the lakefile that the probe read, as it is in the output.
+fn lakefile_name(output: &ProbeOutput) -> Option<&str> {
+    output
+        .json()
+        .get("inputs")
+        .and_then(|i| i.get("lakefile"))
+        .and_then(Value::as_str)
 }
 
 /// The settings of the object files of a library before zan knows them.
@@ -644,12 +855,7 @@ fn object_facet(facet: &str, windows: bool) -> Result<bool, String> {
 /// The bytes of the lakefile that the probe read, as Lake would load it
 /// now, or `None` if zan cannot read it.
 fn lakefile(dir: &Path, output: &ProbeOutput) -> Option<Vec<u8>> {
-    let file = output
-        .json()
-        .get("inputs")
-        .and_then(|i| i.get("lakefile"))
-        .and_then(Value::as_str)?;
-    std::fs::read(dir.join(file)).ok()
+    std::fs::read(dir.join(lakefile_name(output)?)).ok()
 }
 
 /// Whether a list of custom targets names `widgetJsAll`.
@@ -664,7 +870,7 @@ fn library(
     pkg: &Map<String, Value>,
     lib: &Map<String, Value>,
     pkg_src: &Path,
-    partial: bool,
+    source: Source,
     widget: Option<&Path>,
 ) -> Result<Library, Error> {
     let name = lib
@@ -673,9 +879,10 @@ fn library(
         .map(Name::parse)
         .ok_or_else(|| Error::new("a library in the probe output has no name"))?;
     let mut unknown = Vec::new();
-    // A facet that the output leaves out can replace a facet of Lake, so
-    // zan does not know if Lake builds a module, also with no trace.
-    let hidden = partial.then(|| PARTIAL.to_owned());
+    // A facet or a target that the output does not show can change how
+    // Lake builds a module, so zan does not know if Lake builds it, also
+    // with no trace.
+    let hidden = hidden_reasons(pkg, lib, source);
     // `LeanLib.buildType` is the lower one of the two, and `debug` is the
     // lowest. It is the only one that sets an option of Lean. The
     // arguments of `leanc` come from the probe.
@@ -748,7 +955,7 @@ fn library(
         known_dep,
         needs: Vec::new(),
         unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
-        hidden,
+        hidden: (!hidden.is_empty()).then(|| hidden.join("; ")),
         checkout: None,
         native: unknown_native(&name),
         name,
@@ -763,7 +970,7 @@ fn executable(
     pkg: &Map<String, Value>,
     exe: &Map<String, Value>,
     pkg_src: &Path,
-    partial: bool,
+    source: Source,
 ) -> Result<Executable, Error> {
     let name = text(exe, "name")
         .map(Name::parse)
@@ -779,7 +986,7 @@ fn executable(
     let root = text(exe, "root").map_or(name, Name::parse);
     let mut config = exe.clone();
     config.insert("roots".to_owned(), Value::Array(Vec::new()));
-    let lib = library(pkg, &config, pkg_src, partial, None)?;
+    let lib = library(pkg, &config, pkg_src, source, None)?;
     Ok(Executable { root, lib, link })
 }
 
@@ -868,9 +1075,16 @@ fn lean_options(config: &Map<String, Value>, unknown: &mut Vec<String>) -> LeanO
 /// package as the probe writes them. The first package is the root.
 #[cfg(test)]
 pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
+    loaded_in(Path::new("/w"), packages)
+}
+
+/// [`loaded`], with the package `name` in `dir/name`.
+#[cfg(test)]
+pub(crate) fn loaded_in(root: &Path, packages: &[(&str, &str)]) -> Loaded {
     let mut all = Vec::new();
     let mut targets = Vec::new();
     let mut replaced = None;
+    let mut hidden_facets = None;
     for (name, fields) in packages {
         let mut json = serde_json::json!({
             "schema": "zan-probe/1",
@@ -887,17 +1101,23 @@ pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
         }
         let output = ProbeOutput::parse(json.to_string().as_bytes(), 1, "0")
             .unwrap_or_else(|e| panic!("{e}"));
-        let dir = Path::new("/w").join(name);
+        let dir = root.join(name);
         let base = Name::from_strs([*name]);
-        let (mut package, _) =
-            package(&dir, &base, &output, None).unwrap_or_else(|e| panic!("{e}"));
-        natives(&mut package, &output, false);
+        let mut read = package(&dir, &base, &output, None).unwrap_or_else(|e| panic!("{e}"));
+        natives(&mut read.package, &output, false);
+        all.push(read.package);
         replaced = replaced.or_else(|| facets::replaced(&base, &output, "v4.37.1"));
-        all.push(package);
-        targets.push(targets_of(&output, None));
+        hidden_facets = hidden_facets.or(read.facets);
+        targets.push(Targets {
+            hidden: read.hidden,
+            ..targets_of(&output, None)
+        });
     }
     if let Some(why) = &replaced {
-        hide_all(&mut all, why);
+        hide_libs(&mut all, why);
+    }
+    if let Some(why) = &hidden_facets {
+        hide_all(&mut all, &mut targets, why);
     }
     let mut loaded = Loaded {
         workspace: Workspace {
@@ -913,6 +1133,7 @@ pub(crate) fn loaded(packages: &[(&str, &str)]) -> Loaded {
             targets: None,
         },
         targets,
+        facets: hidden_facets,
     };
     resolve_needs(&mut loaded);
     loaded
@@ -943,8 +1164,8 @@ mod tests {
                 "moreLeanArgs": ["-Dx=1"], "leanOptions": {"maxRecDepth": 800},
                 "precompileLibrary": true}"#,
         );
-        let l =
-            library(&pkg, &lib, Path::new("/w/src"), false, None).unwrap_or_else(|e| panic!("{e}"));
+        let l = library(&pkg, &lib, Path::new("/w/src"), Source::Probe, None)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l.name.to_string(), "«my-lib»");
         assert_eq!(l.src_dir, Path::new("/w/src/lib"));
         assert_eq!(l.roots, vec![Name::parse("«my-lib»")]);
@@ -973,12 +1194,139 @@ mod tests {
         assert_eq!(l.unknown, None);
     }
 
+    /// The fields of an output of `translate-config` for `lakefile`, with
+    /// one library.
+    fn lake_read(lakefile: &str, lib: &str) -> String {
+        format!(
+            r#""partial": true, "custom_targets": null, "facets": null, "scripts": null,
+               "inputs": {{"lakefile": "{lakefile}"}}, "lean_libs": [{lib}]"#
+        )
+    }
+
+    /// The unknown text of the first library of each package.
+    fn unknown(loaded: &Loaded) -> Vec<Option<&str>> {
+        let packages = loaded.workspace.packages.iter();
+        packages.map(|p| p.libs[0].unknown.as_deref()).collect()
+    }
+
+    /// The hidden text of the first library of each package.
+    fn hidden_of(loaded: &Loaded) -> Vec<Option<&str>> {
+        let packages = loaded.workspace.packages.iter();
+        packages.map(|p| p.libs[0].hidden.as_deref()).collect()
+    }
+
     #[test]
-    fn a_package_that_lake_read_is_partial() {
-        let loaded = loaded(&[("app", ""), ("mathlib", r#""partial": true"#)]);
-        assert!(!loaded.partial(&Name::from_strs(["app"])));
-        assert!(loaded.partial(&Name::from_strs(["mathlib"])));
-        assert!(!loaded.partial(&Name::from_strs(["other"])));
+    fn a_library_that_lake_read_is_unknown_only_for_a_reason_that_lake_hides() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let lean = "import Lake\nopen Lake DSL\n\n-- macro in a comment\npackage p\n@[default_target] lean_lib L\n";
+        for dir in ["lean", "pre"] {
+            std::fs::create_dir_all(tmp.path().join(dir)).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(tmp.path().join(dir).join("lakefile.lean"), lean)
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        let loaded = loaded_in(
+            tmp.path(),
+            &[
+                ("app", r#""lean_libs": [{"name": "App"}]"#),
+                (
+                    "toml",
+                    &lake_read(
+                        "lakefile.toml",
+                        r#"{"name": "T", "precompileModules": true}"#,
+                    ),
+                ),
+                (
+                    "lean",
+                    &lake_read("lakefile.lean", r#"{"name": "L", "buildType": "fast"}"#),
+                ),
+                (
+                    "pre",
+                    &lake_read(
+                        "lakefile.lean",
+                        r#"{"name": "P", "precompileModules": true}"#,
+                    ),
+                ),
+                (
+                    "facet",
+                    &lake_read(
+                        "lakefile.toml",
+                        r#"{"name": "F", "defaultFacets": ["leanArts", "lean_lib.mine"]}"#,
+                    ),
+                ),
+            ],
+        );
+        let precompile = "it precompiles imports, and Lake's `translate-config` does not show the `extern_lib` targets";
+        let facet = "the default facet mine, which Lake's `translate-config` may not show";
+        assert_eq!(
+            unknown(&loaded),
+            [None, None, Some("buildType fast"), None, None]
+        );
+        assert_eq!(
+            hidden_of(&loaded),
+            [None, None, None, Some(precompile), Some(facet)]
+        );
+        let hidden: Vec<_> = ["app", "toml", "lean", "pre", "facet"]
+            .iter()
+            .map(|p| loaded.hidden(&Name::from_strs([*p])))
+            .collect();
+        assert_eq!(hidden, [None, None, None, Some(precompile), Some(facet)]);
+        assert_eq!(loaded.hidden(&Name::from_strs(["other"])), None);
+    }
+
+    #[test]
+    fn only_a_lakefile_lean_hides_the_extern_lib_targets_of_a_link() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = tmp.path().join("lean");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let text = "import Lake\nopen Lake DSL\npackage lean\nlean_lib L\n";
+        std::fs::write(dir.join("lakefile.lean"), text).unwrap_or_else(|e| panic!("{e}"));
+        let app = format!(
+            r#"{}, "lean_exes": [{{"name": "tool"}}]"#,
+            lake_read("lakefile.toml", r#"{"name": "A"}"#)
+        );
+        let others = |loaded: &Loaded| -> Vec<Option<String>> {
+            let packages = loaded.workspace.packages.iter();
+            let exes = packages.flat_map(|p| &p.exes);
+            exes.map(|e| e.link.other.clone()).collect()
+        };
+        // A `lakefile.toml` cannot declare an `extern_lib`.
+        let toml = loaded_in(tmp.path(), &[("app", &app)]);
+        assert_eq!(others(&toml), [None]);
+        assert_eq!(hidden_of(&toml), [None]);
+        // Lake links the `extern_lib` targets of the `lakefile.lean` too, and
+        // `translate-config` does not show them.
+        let lean = loaded_in(
+            tmp.path(),
+            &[
+                ("app", &app),
+                ("lean", &lake_read("lakefile.lean", r#"{"name": "L"}"#)),
+            ],
+        );
+        let why = "the package lean: Lake's `translate-config` does not show the `extern_lib` targets of a `lakefile.lean`";
+        assert_eq!(others(&lean), [Some(why.to_owned())]);
+        assert_eq!(hidden_of(&lean), [None, None]);
+    }
+
+    #[test]
+    fn a_lakefile_that_can_declare_a_facet_makes_the_workspace_unknown() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let dir = tmp.path().join("dep");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let text = "import Lake\nopen Lake DSL\npackage dep\n@[module_facet] def x : ModuleFacetDecl := sorry\n";
+        std::fs::write(dir.join("lakefile.lean"), text).unwrap_or_else(|e| panic!("{e}"));
+        let packages = [
+            ("app", r#""lean_libs": [{"name": "App"}]"#.to_owned()),
+            ("dep", lake_read("lakefile.lean", r#"{"name": "D"}"#)),
+        ];
+        let packages: Vec<(&str, &str)> = packages.iter().map(|(n, f)| (*n, f.as_str())).collect();
+        let loaded = loaded_in(tmp.path(), &packages);
+        let why = "the lakefile of `dep` has `module_facet`, so it may declare facets that Lake's `translate-config` does not show";
+        assert_eq!(hidden_of(&loaded), [Some(why), Some(why)]);
+        assert_eq!(loaded.hidden(&Name::from_strs(["app"])), Some(why));
+        // A lakefile that zan cannot read may declare one too.
+        let loaded = loaded_in(Path::new("/nowhere"), &packages);
+        let why = "zan cannot read the lakefile of `dep`, so it may declare facets that Lake's `translate-config` does not show";
+        assert_eq!(hidden_of(&loaded), [Some(why), Some(why)]);
     }
 
     #[test]
@@ -987,7 +1335,8 @@ mod tests {
         let lib = object(
             r#"{"name": "L", "needs": ["+L.X"], "plugins": ["p"], "leanOptions": {"x": 1.5}}"#,
         );
-        let l = library(&pkg, &lib, Path::new("/w"), true, None).unwrap_or_else(|e| panic!("{e}"));
+        let l = library(&pkg, &lib, Path::new("/w"), Source::NoTargets, None)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l.globs, vec![Glob::One(Name::parse("L"))]);
         assert_eq!(l.custom_deps.as_deref(), Some("t, +L.X"));
         assert_eq!(l.native_libs.as_deref(), Some("the dynlibs and plugins p"));
@@ -995,8 +1344,12 @@ mod tests {
             l.unknown.as_deref(),
             Some("buildType fast; the option x = 1.5")
         );
-        assert_eq!(l.hidden.as_deref(), Some(PARTIAL));
-        let l = library(&pkg, &lib, Path::new("/w"), false, None).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            l.hidden.as_deref(),
+            Some("the probe output does not list the custom targets")
+        );
+        let l = library(&pkg, &lib, Path::new("/w"), Source::Probe, None)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l.hidden, None);
     }
 
@@ -1005,7 +1358,7 @@ mod tests {
         let options = |pkg: &str, lib: &str| {
             let pkg = object(&format!(r#"{{"name": "demo", "buildType": "{pkg}"}}"#));
             let lib = object(&format!(r#"{{"name": "L", "buildType": "{lib}"}}"#));
-            let l = library(&pkg, &lib, Path::new("/w"), false, None);
+            let l = library(&pkg, &lib, Path::new("/w"), Source::Probe, None);
             let l = l.unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(l.unknown, None);
             l.options
@@ -1020,7 +1373,8 @@ mod tests {
             r#"{"name": "demo", "buildType": "debug", "leanOptions": {"debugAssertions": false}}"#,
         );
         let lib = object(r#"{"name": "L"}"#);
-        let l = library(&pkg, &lib, Path::new("/w"), false, None).unwrap_or_else(|e| panic!("{e}"));
+        let l = library(&pkg, &lib, Path::new("/w"), Source::Probe, None)
+            .unwrap_or_else(|e| panic!("{e}"));
         debug.insert(Name::parse("debugAssertions"), OptionValue::Bool(false));
         assert_eq!(l.options, debug);
     }
@@ -1082,8 +1436,8 @@ mod tests {
                 "moreLeanArgs": ["-De=1"], "leanOptions": {"maxRecDepth": 800},
                 "moreLinkArgs": ["-lm"], "supportInterpreter": true}"#,
         );
-        let e =
-            executable(&pkg, &exe, Path::new("/w/src"), false).unwrap_or_else(|e| panic!("{e}"));
+        let e = executable(&pkg, &exe, Path::new("/w/src"), Source::Probe)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(e.root, Name::parse("Cli.Main"));
         assert_eq!(e.lib.name, Name::from_strs(["demo-cli"]));
         assert_eq!(e.lib.src_dir, Path::new("/w/src/app"));
@@ -1097,10 +1451,11 @@ mod tests {
         );
         assert_eq!(e.lib.unknown, None);
         let plain = object(r#"{"name": "Main"}"#);
-        let e = executable(&pkg, &plain, Path::new("/w"), false).unwrap_or_else(|e| panic!("{e}"));
+        let e = executable(&pkg, &plain, Path::new("/w"), Source::Probe)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(e.root, Name::parse("Main"));
         assert_eq!(e.lib.src_dir, Path::new("/w"));
-        assert!(executable(&pkg, &object("{}"), Path::new("/w"), false).is_err());
+        assert!(executable(&pkg, &object("{}"), Path::new("/w"), Source::Probe).is_err());
     }
 
     #[test]
@@ -1108,10 +1463,11 @@ mod tests {
         let pkg = object(r#"{"name": "proofwidgets"}"#);
         let dir = Path::new("/w/pw");
         let needs = object(r#"{"name": "ProofWidgets", "needs": ["widgetJsAll"]}"#);
-        let l = library(&pkg, &needs, dir, false, Some(dir)).unwrap_or_else(|e| panic!("{e}"));
+        let l =
+            library(&pkg, &needs, dir, Source::Probe, Some(dir)).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l.known_dep, Some(KnownDep::WidgetJsAll(dir.to_path_buf())));
         assert_eq!(l.custom_deps, None);
-        let l = library(&pkg, &needs, dir, false, None).unwrap_or_else(|e| panic!("{e}"));
+        let l = library(&pkg, &needs, dir, Source::Probe, None).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l.known_dep, None);
         assert_eq!(l.custom_deps.as_deref(), Some("widgetJsAll"));
         // Another target, or the target in another place, stays recorded.
@@ -1120,13 +1476,14 @@ mod tests {
             r#"{"name": "L", "needs": ["widgetJsAll", "t"]}"#,
             r#"{"name": "L", "extraDepTargets": ["widgetJsAll"]}"#,
         ] {
-            let l = library(&pkg, &object(text), dir, false, Some(dir))
+            let l = library(&pkg, &object(text), dir, Source::Probe, Some(dir))
                 .unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(l.known_dep, None, "{text}");
             assert!(l.custom_deps.is_some(), "{text}");
         }
         let extra = object(r#"{"name": "proofwidgets", "extraDepTargets": ["widgetJsAll"]}"#);
-        let l = library(&extra, &needs, dir, false, Some(dir)).unwrap_or_else(|e| panic!("{e}"));
+        let l = library(&extra, &needs, dir, Source::Probe, Some(dir))
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(l.known_dep, None);
         assert!(needs_widget("t, widgetJsAll"));
         assert!(!needs_widget("widgetJsAllX"));

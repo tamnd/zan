@@ -969,11 +969,18 @@ mod tests {
 
         // Lake makes each file, because none is there. But a facet that the
         // output leaves out can replace the one that makes the file.
-        for fields in [r#""partial": true"#, r#""custom_targets": null"#] {
+        // zan cannot read the `lakefile.lean` of this test, so it may
+        // declare a facet.
+        for (fields, hidden) in [
+            (r#""partial": true"#, "so it may declare facets"),
+            (
+                r#""custom_targets": null"#,
+                "the probe output does not list the custom targets",
+            ),
+        ] {
             let partial = plan(fields);
             assert_eq!(partial.links.len(), 5);
             for file in partial.links.iter().chain(&partial.objects) {
-                let hidden = "a partial probe output leaves out the custom targets";
                 assert!(
                     matches!(&file.make, Make::Unknown(why) if why.contains(hidden)),
                     "{file:?}"

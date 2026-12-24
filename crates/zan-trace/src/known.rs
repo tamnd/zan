@@ -60,16 +60,20 @@ use crate::file::{TraceFile, read_hash_file};
 use crate::probe;
 
 /// The ProofWidgets lakefiles whose `widgetJsAll` job zan computes: the
-/// SHA-256 of the text with LF line ends, and the ProofWidgets4 commits
-/// with that lakefile.
-const WIDGET_LAKEFILES: &[(&str, &str)] = &[
+/// SHA-256 of the text with LF line ends, the ProofWidgets4 commits with
+/// that lakefile, and whether a person read the lakefile and found no
+/// facet declaration and no other way to declare one (see
+/// [`is_checked_for_facets`]).
+const WIDGET_LAKEFILES: &[(&str, &str, bool)] = &[
     (
         "6595d250dd00c32ded9338d93f203d845a84826e5e6b4ed1c2407688b1da7f6d",
         "1e89957, 197b8bd, 2f0f352, b73b242, a4e3128",
+        true,
     ),
     (
         "0a319fffbf511dab4c3307dc105f8e8fdb4f6160020995cef5f442061cc0abca",
         "df72b02, 106ff4f, 4be2e3d, a8acbfd, 6e311e2",
+        true,
     ),
 ];
 
@@ -107,7 +111,17 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 /// Whether the digest is that of a ProofWidgets lakefile whose job zan
 /// computes.
 pub fn is_known_widget_lakefile(digest: &str) -> bool {
-    WIDGET_LAKEFILES.iter().any(|(d, _)| *d == digest)
+    WIDGET_LAKEFILES.iter().any(|(d, _, _)| *d == digest)
+}
+
+/// Whether the digest is that of a known lakefile that declares no facet
+/// and has no command that can declare one. Such a lakefile hides nothing
+/// that changes the modules when Lake's `translate-config` reads it in
+/// place of the probe, apart from its custom targets.
+pub fn is_checked_for_facets(digest: &str) -> bool {
+    WIDGET_LAKEFILES
+        .iter()
+        .any(|(d, _, checked)| *d == digest && *checked)
 }
 
 /// A custom target whose job zan computes.

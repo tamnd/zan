@@ -2,10 +2,11 @@
 //! answers `lake translate-config` with a TOML file, as in the tests of
 //! `zan new` (see [`common::mathlib_toolchain`]). Its `Init.olean` says
 //! Lean 4.36.0, and its `bin/lean` fails. The answer of Lake is a partial
-//! probe output, so the first plan is not exact. The test then makes the
-//! output in the cache of the probe complete, as the probe writes it, and
-//! the next plan is exact. The tests of `zan why-rebuild` use the same
-//! project.
+//! probe output. For a `lakefile.toml` it shows all that the file can
+//! declare, so the plan is exact. For a `lakefile.lean` that can declare a
+//! facet, the plan is not exact. Some tests make the output in the cache
+//! of the probe complete, as the probe writes it. The tests of
+//! `zan why-rebuild` use the same project.
 
 #![cfg(unix)]
 
@@ -194,14 +195,11 @@ fn same_build_dir(ws: &Ws) {
 }
 
 #[test]
-fn a_plan_is_exact_only_with_a_complete_probe_output() {
+fn a_plan_is_exact_with_the_answer_of_lake_for_a_lakefile_toml() {
     let ws = Ws::new();
     let text = ws.plan(false);
-    assert!(
-        text.contains("The plan is not exact: ") && text.contains("partial probe output"),
-        "{text}"
-    );
-    assert!(text.contains("unknown: Demo: "), "{text}");
+    assert!(text.contains("The plan is exact.\n"), "{text}");
+    assert!(text.contains("build: Demo: "), "{text}");
     same_build_dir(&ws);
 
     ws.complete_probe_outputs();
@@ -342,6 +340,35 @@ fn the_plan_of_an_executable_has_its_link() {
     same_build_dir(&ws);
 }
 
+#[test]
+fn a_plan_is_not_exact_if_a_lakefile_lean_can_declare_a_facet() {
+    let ws = Ws::new();
+    fs::remove_file(ws.project().join("lakefile.toml")).unwrap();
+    let lakefile =
+        "import Lake\nopen Lake DSL\n\npackage demo\n\n@[default_target]\nlean_lib Demo\n";
+    // A word in a comment does not count.
+    ws.write(
+        "demo/lakefile.lean",
+        &format!("{lakefile}-- a macro could declare a facet\n"),
+    );
+    let text = ws.plan(false);
+    assert!(text.contains("The plan is exact.\n"), "{text}");
+    assert!(text.contains("build: Demo: "), "{text}");
+
+    ws.write(
+        "demo/lakefile.lean",
+        &format!("{lakefile}macro \"x\" : command => `(def x := 1)\n"),
+    );
+    let text = ws.plan(false);
+    assert!(text.contains("The plan is not exact: "), "{text}");
+    assert!(text.contains("unknown: Demo: "), "{text}");
+    assert!(
+        text.contains("the lakefile of `demo` has `macro`, so it may declare facets that Lake's `translate-config` does not show"),
+        "{text}"
+    );
+    same_build_dir(&ws);
+}
+
 impl Ws {
     /// Put the facet declarations `facets` in each output in the cache of
     /// the probe, as the probe writes them.
@@ -460,10 +487,9 @@ fn toolchain_input() -> Value {
 #[test]
 fn why_rebuild_names_one_input() {
     let ws = Ws::new();
-    // The probe output is partial, so zan does not know the trace.
+    // The probe output is partial, but it shows all of a lakefile.toml.
     let data = ws.why_rebuild("Demo");
-    assert_eq!(data["verdict"], "unknown", "{data}");
-    assert_eq!(data["cause"]["kind"], "unknown", "{data}");
+    assert_eq!(data["verdict"], "rebuilds", "{data}");
     ws.complete_probe_outputs();
 
     // A trace with only the depHash, as in the Mathlib cache.
@@ -932,13 +958,20 @@ fn dependencies_with_no_manifest_give_no_plan() {
     );
 }
 
-/// With a partial probe output, zan does not know how Lake builds a
-/// module: a facet that the output leaves out can replace a facet of Lake.
-/// So a module with no trace or with a changed source is unknown, and the
-/// plan is not exact.
+/// The lakefile of `demo`, with a macro that can declare a facet.
+const MACRO_LAKEFILE: &str = "import Lake\nopen Lake DSL\n\npackage demo\n\n@[default_target]\nlean_lib Demo\nmacro \"x\" : command => `(def x := 1)\n";
+
+/// With a partial probe output of a `lakefile.lean` that can declare a
+/// facet, zan does not know how Lake builds a module: the facet can
+/// replace a facet of Lake. So a module with no trace or with a changed
+/// source is unknown, and the plan is not exact. A `lakefile.toml` cannot
+/// declare a facet or a custom target, so with its partial output zan
+/// knows that Lake builds the module.
 #[test]
-fn a_partial_output_never_makes_a_plan_exact() {
+fn a_lakefile_that_can_hide_a_facet_never_makes_a_plan_exact() {
     let ws = Ws::new();
+    fs::remove_file(ws.project().join("lakefile.toml")).unwrap();
+    ws.write("demo/lakefile.lean", MACRO_LAKEFILE);
     let source = ws.project().join("Demo.lean");
     let source = source.to_str().unwrap().to_owned();
     let no_trace = |ws: &Ws| fs::remove_file(ws.root.join(TRACE)).unwrap();
@@ -963,8 +996,9 @@ fn a_partial_output_never_makes_a_plan_exact() {
         assert_eq!(modules(&data, "unknown"), ["Demo"], "{what}: {stdout}");
         assert_eq!(data["unknown"][0]["kind"], "hidden", "{what}: {stdout}");
     }
-    // With a complete output, zan knows that Lake builds the module.
-    ws.complete_probe_outputs();
+    // The partial output of a `lakefile.toml` shows all of it.
+    fs::remove_file(ws.project().join("lakefile.lean")).unwrap();
+    ws.write("demo/lakefile.toml", LAKEFILE);
     for (what, edit) in [
         ("no trace", &no_trace as &dyn Fn(&Ws)),
         ("a changed source", &changed),
@@ -980,14 +1014,17 @@ const MATHLIB: &str = "demo/.lake/packages/mathlib";
 
 impl Ws {
     /// The project `demo`, whose module imports `Mathlib` of the Git
-    /// package `mathlib`. The module `Mathlib` has no trace. Lake writes
-    /// the arguments of `lake build` to the result, and exits with 0.
+    /// package `mathlib`. The module `Mathlib` has no trace. The
+    /// `lakefile.lean` of `mathlib` has a macro, so it can declare a facet.
+    /// Lake writes the arguments of `lake build` to the result, and exits
+    /// with 0.
     fn with_mathlib() -> (Self, PathBuf) {
         let ws = Self::new();
         let log = ws.root.join("build.log");
-        // Lake runs in a copy of the package with `-f FILE`.
+        // Lake runs in a copy of the package with `-f FILE`. For a
+        // `lakefile.lean`, its answer is the file `answer.toml` next to it.
         let lake = format!(
-            "#!/bin/sh\nif [ \"$1\" = build ]; then echo \"$*\" >> '{}'; exit 0; fi\nfor out; do :; done\ncp \"$2\" \"$out\"\n",
+            "#!/bin/sh\nif [ \"$1\" = build ]; then echo \"$*\" >> '{}'; exit 0; fi\nfor out; do :; done\ncase \"$2\" in *.lean) cp answer.toml \"$out\" ;; *) cp \"$2\" \"$out\" ;; esac\n",
             log.display()
         );
         common::write_program(
@@ -995,12 +1032,22 @@ impl Ws {
                 .join("home/cache/toolchains-v1/leanprover--lean4---v4.36.0/bin/lake"),
             &lake,
         );
+        // zan keeps the answer of Lake for a `lakefile.lean` only if the
+        // toolchain has each module that it imports.
+        ws.write(
+            "home/cache/toolchains-v1/leanprover--lean4---v4.36.0/lib/lean/Lake.olean",
+            "",
+        );
         let require =
             "\n[[require]]\nname = \"mathlib\"\ngit = \"https://example.invalid/mathlib\"\n";
         ws.write("demo/lakefile.toml", &format!("{LAKEFILE}{require}"));
         ws.write("demo/Demo.lean", "import Mathlib\ndef hello := 1\n");
         ws.write(
-            &format!("{MATHLIB}/lakefile.toml"),
+            &format!("{MATHLIB}/lakefile.lean"),
+            "import Lake\nopen Lake DSL\n\npackage mathlib\n\nlean_lib Mathlib\nmacro \"x\" : command => `(def x := 1)\n",
+        );
+        ws.write(
+            &format!("{MATHLIB}/answer.toml"),
             "name = \"mathlib\"\n\n[[lean_lib]]\nname = \"Mathlib\"\n",
         );
         ws.write(&format!("{MATHLIB}/Mathlib.lean"), "def one := 1\n");
@@ -1012,7 +1059,8 @@ impl Ws {
         let rev = git(&dir, &["rev-parse", "HEAD"]);
         let entry = git_entry(&rev)
             .replace("\"dep\"", "\"mathlib\"")
-            .replace("/dep\"", "/mathlib\"");
+            .replace("/dep\"", "/mathlib\"")
+            .replace("lakefile.toml", "lakefile.lean");
         ws.write("demo/lake-manifest.json", &manifest(&entry));
         (ws, log)
     }
@@ -1059,8 +1107,8 @@ impl Ws {
 }
 
 /// A module of Mathlib with no trace in a package with a partial probe
-/// output: zan cannot tell if Lake builds it, so the build gate does not
-/// stop. The warning names `zan cache get`. With a complete output, zan
+/// output of a lakefile that can declare a facet: zan cannot tell if Lake
+/// builds it, so the build gate does not stop. The warning names `zan cache get`. With a complete output, zan
 /// knows that Lake compiles it, and the gate stops, in `zan build` and in
 /// the proxy.
 #[test]
