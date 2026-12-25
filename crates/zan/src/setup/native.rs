@@ -99,10 +99,9 @@ pub(crate) const MODE: &str = "ZAN_SETUP_FILE_NATIVE";
 /// project goes into the report too: a tag where zan mostly declines gains
 /// the users nothing.
 ///
-/// v4.37.1 is the toolchain of a new project. v4.36.0 is the last release
-/// of Lean 4.36. For each tag, the sweep of the replay (`--sweep`) gave
-/// its evidence on the commit that put it here.
-const ENABLED_TAGS: &[&str] = &["v4.37.1", "v4.36.0"];
+/// v4.37.1 is the toolchain of a new project. For each tag, the sweep of
+/// the replay (`--sweep`) gave its evidence on the commit that put it here.
+const ENABLED_TAGS: &[&str] = &["v4.38.0-rc2", "v4.37.1", "v4.37.0", "v4.36.0", "v4.35.0"];
 
 /// The directory in `.lake/zan` where `check` keeps both answers when they
 /// differ.
@@ -1255,12 +1254,15 @@ mod tests {
         assert!(!Mode::Check.answers());
         assert!(!Mode::Off.answers());
         assert!(Mode::On.answers());
-        assert_eq!(ENABLED_TAGS, &["v4.37.1", "v4.36.0"]);
+        assert_eq!(
+            ENABLED_TAGS,
+            &["v4.38.0-rc2", "v4.37.1", "v4.37.0", "v4.36.0", "v4.35.0"]
+        );
         assert!(Mode::Default.answers());
     }
 
     #[test]
-    fn with_no_mode_the_other_tags_decline() {
+    fn with_no_mode_only_the_enabled_tags_answer() {
         let dir = tempfile::tempdir().unwrap();
         let given = BTreeMap::from([(
             OsString::from("LAKE_CACHE_DIR"),
@@ -1272,22 +1274,18 @@ mod tests {
                 .with_release(zan_version::LeanRelease::parse(tag));
             plan_setup(&given, &lean, dir.path().to_path_buf(), mode).map(|s| s.tag)
         };
-        for tag in ENABLED_TAGS {
-            assert_eq!(tag_of(tag, Mode::Default).unwrap(), *tag);
-        }
-        let others: Vec<&str> = setup::CHECKED_TAGS
-            .iter()
-            .copied()
-            .filter(|tag| !ENABLED_TAGS.contains(tag))
-            .collect();
-        assert!(others.contains(&"v4.37.0"), "{others:?}");
-        for tag in others {
-            assert_eq!(
-                tag_of(tag, Mode::Default).unwrap_err(),
-                format!("toolchain: not on for {tag}")
-            );
-            assert_eq!(tag_of(tag, Mode::On).unwrap(), tag);
-            assert_eq!(tag_of(tag, Mode::Check).unwrap(), tag);
+        for tag in setup::CHECKED_TAGS {
+            let with_no_mode = tag_of(tag, Mode::Default);
+            if ENABLED_TAGS.contains(tag) {
+                assert_eq!(with_no_mode.unwrap(), *tag);
+            } else {
+                assert_eq!(
+                    with_no_mode.unwrap_err(),
+                    format!("toolchain: not on for {tag}")
+                );
+            }
+            assert_eq!(tag_of(tag, Mode::On).unwrap(), *tag);
+            assert_eq!(tag_of(tag, Mode::Check).unwrap(), *tag);
         }
         // A tag that zan did not compare with its Lake declines in each mode.
         for mode in [Mode::Default, Mode::On, Mode::Check] {
