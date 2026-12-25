@@ -16,6 +16,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - With `ZAN_TRACE_INDEX=1`, zan no longer drops its index when somebody makes a hard link to the zan binary or changes its mode. The plan was right before too, but slower.
 - `zan new` and `zan init` with Mathlib now refuse the name of Mathlib or of a package that it needs, such as `mathlib` or `aesop`. Before, `zan new mathlib --mathlib` made a project that could not build.
 - When you cannot write in the store, for example because it belongs to another user, the hint now says so. Before, it said that another zan process was running. `zan sync`, `zan cache get` and `zan plan` now also work there when they have nothing to write.
+- `zan new --mathlib=<commit>` now uses the Lean version of that Mathlib commit. Before, it took the newest stable Lean, so `zan cache get` then stopped with Z0403.
 
 ### Added
 

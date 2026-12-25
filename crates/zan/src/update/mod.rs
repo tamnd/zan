@@ -100,6 +100,7 @@ use zan_git::Rev;
 use zan_imports::Name;
 use zan_output::Event as OutEvent;
 use zan_reservoir::Reservoir;
+use zan_resolver::select;
 use zan_resolver::{
     ConfigLang, ExistingClone, Input, InputVer, Level, Outcome, Ref, Refs, Require, RequireSource,
     Root, Step, UpdateEpoch,
@@ -548,6 +549,82 @@ pub(crate) fn new_project(
         prefetch.stop();
         result
     })
+}
+
+/// The toolchain of Mathlib at `rev`: a branch, a tag or the full hash of
+/// a commit. `zan new` in `dir` needs it before the project exists.
+/// `None` if Mathlib has no `lean-toolchain` there.
+///
+/// The URL of Mathlib comes from `LAKE_PKG_URL_MAP`, or else from
+/// Reservoir, as in [`new_project`]. zan keeps what it fetches in the
+/// store, so [`new_project`] does not fetch it again.
+pub(crate) fn mathlib_toolchain(
+    cx: &Context,
+    dir: &Path,
+    rev: &str,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Option<ToolchainVer>, Diagnostic> {
+    let url_map = url_map()?;
+    let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
+    let client = crate::net::client(global)?;
+    let api = zan_reservoir::api_url(|name| std::env::var(name).ok());
+    let reservoir = Reservoir::new(&client, api, &store)
+        .refresh(false)
+        .max_age(std::time::Duration::MAX);
+    let url = match url_map.get(&lake_name(MATHLIB)) {
+        // This path starts at the project, and there is no project yet.
+        Some(url) if url.starts_with('.') => return Ok(None),
+        Some(url) => url.clone(),
+        None => reservoir
+            .package(MATHLIB_SCOPE, MATHLIB)
+            .map_err(|e| e.to_diagnostic())?
+            .and_then(|package| package.git)
+            .map(|git| git.url)
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    Code::GitNotFound,
+                    format!("Reservoir has no Git repository for {MATHLIB_SCOPE}/{MATHLIB}"),
+                )
+            })?,
+    };
+    let mut git = LazyGit::for_command(&store, global)?;
+    let mut prober = Prober::new(&store, dir, || Err(invariant("no lakefile to read")));
+    let user_urls = user_urls(&[], &url_map);
+    let mut source = RealSource::new(
+        dir,
+        &store,
+        &mut git,
+        &reservoir,
+        &mut prober,
+        "",
+        user_urls,
+        None,
+    );
+    let wanted = select::Wanted {
+        name: MATHLIB,
+        url: &url,
+        sub_dir: None,
+        versions: &[],
+        mathlib: true,
+    };
+    let found = select::at_rev(&wanted, rev, &mut source).map_err(|e| e.to_diagnostic())?;
+    let missing = match found {
+        Some(_) => None,
+        None => zan_resolver::Source::missing_ref(&mut source, &url, rev),
+    };
+    if let Some(age) = git.age_of_refs(SystemTime::now()) {
+        out.note(&format!("zan is offline: {age}"));
+    }
+    match (found, missing) {
+        (Some(found), _) => Ok(found.toolchain),
+        (None, Some(e)) => Err(source_diagnostic("", &e)),
+        (None, None) => Err(Diagnostic::new(
+            Code::GitNotFound,
+            format!("{} has no branch or tag `{rev}`", zan_git::redact(&url)),
+        )
+        .hint("Give a branch, a tag or the full hash of a commit, with 40 digits")),
+    }
 }
 
 /// How [`new_project`] ended.

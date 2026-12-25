@@ -658,6 +658,46 @@ fn a_mathlib_branch_takes_the_toolchain_of_mathlib() {
     );
 }
 
+/// The build files of Mathlib only fit its own toolchain, and Lake never
+/// goes back to an older one. So the newest stable release is wrong here.
+#[test]
+fn a_mathlib_commit_selects_the_toolchain_of_mathlib() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    home.installed("v4.36.0");
+    let mathlib = fake_mathlib(&home);
+    let url_map = mathlib.url_map();
+    let vars = [("LAKE_PKG_URL_MAP", url_map.as_str())];
+    let rev = format!("--mathlib={}", mathlib.tag);
+    let stderr = ok(&home.run_with(
+        &home.root,
+        &["new", "pinned", &rev, "--no-artifacts"],
+        &vars,
+    ));
+    assert!(
+        stderr.contains(&format!("Toolchain {V36} (installed)")),
+        "{stderr}"
+    );
+    let dir = home.root.join("pinned");
+    assert_eq!(
+        fs::read_to_string(dir.join("lean-toolchain")).unwrap(),
+        format!("{V36}\n")
+    );
+    assert_eq!(entry(&manifest(&dir), "mathlib")["rev"], mathlib.tag);
+
+    // The first digits of a commit are not a revision for git. zan says so
+    // before it makes the project.
+    let short = format!("--mathlib={}", &mathlib.tag[..10]);
+    let out = home.run_with(&home.root, &["new", "short", &short], &vars);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("Z0109"), "{stderr}");
+    assert!(stderr.contains("the full hash of a commit"), "{stderr}");
+    assert!(!home.root.join("short").exists());
+}
+
 /// The last line of `zan new` when the project has no build files of
 /// Mathlib.
 fn no_build_line(dir: &Path) -> String {
