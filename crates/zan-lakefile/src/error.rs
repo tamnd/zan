@@ -22,13 +22,13 @@ pub enum NameError {
         /// The part.
         part: String,
     },
-    /// The project needs Mathlib, and the name is the one of Mathlib or of
-    /// a package that Mathlib needs.
+    /// The project needs Mathlib, and the name is the one of a library of
+    /// Mathlib or of a package that Mathlib needs.
     Mathlib {
         /// The name.
         name: String,
-        /// The package with that name.
-        package: &'static str,
+        /// The library with that name.
+        library: &'static str,
     },
 }
 
@@ -59,10 +59,10 @@ impl NameError {
                 name,
                 format!("the part `{part}` is not a file name, so it cannot be a module name"),
             ),
-            NameError::Mathlib { name, package } => (
+            NameError::Mathlib { name, library } => (
                 name,
                 format!(
-                    "a project with Mathlib also has the package `{package}`, and Lean cannot tell the modules of the two apart"
+                    "a project with Mathlib also has the library `{library}`, and Lean cannot tell the modules of the two apart"
                 ),
             ),
         };
@@ -83,9 +83,9 @@ impl fmt::Display for NameError {
             NameError::Part { name, part } => {
                 write!(f, "package name '{name}' has the part '{part}'")
             }
-            NameError::Mathlib { name, package } => write!(
+            NameError::Mathlib { name, library } => write!(
                 f,
-                "package name '{name}' is the name of the dependency '{package}'"
+                "package name '{name}' is the name of the library '{library}'"
             ),
         }
     }

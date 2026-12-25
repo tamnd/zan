@@ -280,27 +280,28 @@ fn a_reserved_name_is_refused() {
 /// Such a project cannot build, because two packages have the module
 /// `Mathlib`.
 #[test]
-fn a_project_with_mathlib_cannot_have_the_name_of_a_package() {
+fn a_project_with_mathlib_cannot_have_the_name_of_a_library() {
     let home = Home::new();
     home.installed("v4.36.0");
+    // The root has the folder `cache` of zan itself.
+    let work = home.root.join("work");
+    fs::create_dir_all(&work).unwrap();
     for args in [
         ["new", "mathlib", "--mathlib"],
         ["new", "Aesop", "--template=math"],
+        ["new", "cache", "--mathlib"],
         ["new", "import-graph", "--template=math-lax"],
         ["init", "mathlib", "--mathlib"],
     ] {
-        let out = home.run(
-            &home.root,
-            &[&["+v4.36.0", "--offline"], &args[..]].concat(),
-        );
+        let out = home.run(&work, &[&["+v4.36.0", "--offline"], &args[..]].concat());
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         let stderr = text(&out.stderr);
         assert!(stderr.contains("Z0315"), "{stderr}");
         assert!(stderr.contains("a project with Mathlib"), "{stderr}");
-        assert!(!home.root.join(args[1]).exists(), "{args:?}");
+        assert!(!work.join(args[1]).exists(), "{args:?}");
     }
     // With no Mathlib there is no other package.
-    ok(&home.run(&home.root, &["+v4.36.0", "--offline", "new", "mathlib"]));
+    ok(&home.run(&work, &["+v4.36.0", "--offline", "new", "mathlib"]));
 }
 
 #[test]

@@ -15,17 +15,22 @@ use crate::error::NameError;
 /// The names that Lake keeps for itself, compared in lower case.
 const RESERVED: [&str; 4] = ["init", "lean", "lake", "main"];
 
-/// The packages of a project with Mathlib, in Mathlib v4.9.0 to v4.37.1.
-/// The library of each package has the same name in another case.
-const MATHLIB_PACKAGES: [&str; 9] = [
-    "mathlib",
-    "batteries",
+/// Libraries of a project with Mathlib, in Mathlib v4.9.0 to v4.37.1: the
+/// ones of Mathlib, and the main one of each package that it needs.
+const MATHLIB_LIBRARIES: [&str; 14] = [
+    "Mathlib",
+    "Archive",
+    "Cache",
+    "Counterexamples",
+    "MathlibTest",
+    "Wanted",
+    "Batteries",
     "Qq",
-    "aesop",
-    "proofwidgets",
-    "importGraph",
+    "Aesop",
+    "ProofWidgets",
+    "ImportGraph",
     "LeanSearchClient",
-    "plausible",
+    "Plausible",
     "Cli",
 ];
 
@@ -186,8 +191,8 @@ impl PackageName {
         })
     }
 
-    /// Check that the name is not the one of a package that a project with
-    /// Mathlib needs. Lean looks for a module by the first part of its
+    /// Check that the name is not the one of a library that a project with
+    /// Mathlib has. Lean looks for a module by the first part of its
     /// name, so `Mathlib.Order` would come from the new project. The case
     /// does not count, because some file systems ignore it.
     ///
@@ -200,17 +205,18 @@ impl PackageName {
     ///
     /// # Errors
     ///
-    /// The name is the one of Mathlib or of a package that it needs.
+    /// The name is the one of a library of Mathlib or of a package that
+    /// Mathlib needs.
     pub fn check_mathlib(&self) -> Result<(), NameError> {
         let root = self.root();
         let first = root.parts().first().map_or("", String::as_str);
-        match MATHLIB_PACKAGES
+        match MATHLIB_LIBRARIES
             .iter()
-            .find(|package| package.eq_ignore_ascii_case(first))
+            .find(|library| library.eq_ignore_ascii_case(first))
         {
-            Some(package) => Err(NameError::Mathlib {
+            Some(library) => Err(NameError::Mathlib {
                 name: self.name.plain(),
-                package,
+                library,
             }),
             None => Ok(()),
         }
@@ -434,21 +440,26 @@ mod tests {
     }
 
     #[test]
-    fn a_project_with_mathlib_cannot_have_the_name_of_its_packages() {
+    fn a_project_with_mathlib_cannot_have_the_name_of_its_libraries() {
         let check = |text: &str| PackageName::parse(text).unwrap().check_mathlib();
-        for (text, package) in [
-            ("mathlib", "mathlib"),
-            ("Mathlib", "mathlib"),
-            ("mathlib.extra", "mathlib"),
-            ("import-graph", "importGraph"),
-            ("proof_widgets", "proofwidgets"),
+        for (text, library) in [
+            ("mathlib", "Mathlib"),
+            ("Mathlib", "Mathlib"),
+            ("mathlib.extra", "Mathlib"),
+            ("mathlib-test", "MathlibTest"),
+            ("cache", "Cache"),
+            ("archive", "Archive"),
+            ("Counterexamples", "Counterexamples"),
+            ("wanted", "Wanted"),
+            ("import-graph", "ImportGraph"),
+            ("proof_widgets", "ProofWidgets"),
             ("cli", "Cli"),
         ] {
             assert_eq!(
                 check(text),
                 Err(NameError::Mathlib {
                     name: text.to_owned(),
-                    package
+                    library
                 })
             );
         }
