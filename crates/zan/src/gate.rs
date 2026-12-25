@@ -395,9 +395,8 @@ impl Unsure {
     /// The text for `unsure` cached modules that zan cannot check. In
     /// `hidden`, Lake's `translate-config` read the lakefiles in place of
     /// the probe, and does not show all that Lake builds for these
-    /// packages, for the reason next to each one. `windows` is true if
-    /// the reason is that zan has no probe on Windows.
-    fn new(unsure: usize, hidden: &[(Name, String)], windows: bool) -> Self {
+    /// packages, for the reason next to each one.
+    fn new(unsure: usize, hidden: &[(Name, String)]) -> Self {
         if hidden.is_empty() {
             return Self {
                 text: format!(
@@ -408,12 +407,6 @@ impl Unsure {
                 why: None,
             };
         }
-        let on = if windows { " on Windows" } else { "" };
-        let cause = if windows {
-            "zan has no probe on Windows"
-        } else {
-            "zan did not use the probe"
-        };
         // One line for each reason, with the packages that it applies to.
         let mut reasons: Vec<(&str, Vec<String>)> = Vec::new();
         for (package, why) in hidden {
@@ -430,12 +423,12 @@ impl Unsure {
             .collect();
         Self {
             text: format!(
-                "zan cannot check this build{on}: it cannot tell if Lake compiles {} that should come from the cache",
+                "zan cannot check this build: it cannot tell if Lake compiles {} that should come from the cache",
                 modules(unsure)
             ),
             plain: true,
             why: Some(format!(
-                "{cause}, so Lake's `translate-config` read the lakefiles. Its output does not show all that Lake builds: {}. Run `zan plan` to see them",
+                "zan did not use the probe, so Lake's `translate-config` read the lakefiles. Its output does not show all that Lake builds: {}. Run `zan plan` to see them",
                 reasons.join("; ")
             )),
         }
@@ -597,8 +590,7 @@ pub(crate) fn check(
                     hidden.push((package.clone(), why.to_owned()));
                 }
             }
-            Unsure::new(unsure, &hidden, cfg!(windows))
-                .with_no_files(no_trace(plan, reports, &cached, allow))
+            Unsure::new(unsure, &hidden).with_no_files(no_trace(plan, reports, &cached, allow))
         });
         return Verdict::Go { allowed, unsure };
     }
@@ -1421,7 +1413,7 @@ mod tests {
     fn the_text_for_modules_that_zan_cannot_check_says_why_with_v() {
         let mathlib = Name::from_strs(["mathlib"]);
         let batteries = Name::from_strs(["batteries"]);
-        let usual = Unsure::new(3, &[], true);
+        let usual = Unsure::new(3, &[]);
         assert_eq!(
             usual.text,
             "zan cannot tell if Lake compiles 3 modules of dependencies that should come from the cache. Run `zan plan` to see them"
@@ -1430,29 +1422,29 @@ mod tests {
         assert_eq!(usual.why, None);
 
         let facets = "the lakefile of `mathlib` has `macro`, so it may declare facets that Lake's `translate-config` does not show".to_owned();
-        let windows = Unsure::new(182, &[(mathlib.clone(), facets.clone())], true);
+        let one = Unsure::new(182, &[(mathlib.clone(), facets.clone())]);
         assert_eq!(
-            windows.text,
-            "zan cannot check this build on Windows: it cannot tell if Lake compiles 182 modules that should come from the cache"
+            one.text,
+            "zan cannot check this build: it cannot tell if Lake compiles 182 modules that should come from the cache"
         );
-        assert!(windows.plain);
+        assert!(one.plain);
         assert_eq!(
-            windows.why.as_deref(),
+            one.why.as_deref(),
             Some(
-                "zan has no probe on Windows, so Lake's `translate-config` read the lakefiles. Its output does not show all that Lake builds: for `mathlib`, the lakefile of `mathlib` has `macro`, so it may declare facets that Lake's `translate-config` does not show. Run `zan plan` to see them"
+                "zan did not use the probe, so Lake's `translate-config` read the lakefiles. Its output does not show all that Lake builds: for `mathlib`, the lakefile of `mathlib` has `macro`, so it may declare facets that Lake's `translate-config` does not show. Run `zan plan` to see them"
             )
         );
 
-        let empty = Unsure::new(182, &[(mathlib.clone(), facets.clone())], true).with_no_files(2);
+        let empty = Unsure::new(182, &[(mathlib.clone(), facets.clone())]).with_no_files(2);
         assert_eq!(
             empty.text,
             format!(
                 "{}. No build files are on the disk for 2 of these modules. Run `zan cache get` to get the build files of mathlib",
-                windows.text
+                one.text
             )
         );
-        assert_eq!(empty.why, windows.why);
-        assert_eq!(windows.clone().with_no_files(0), windows);
+        assert_eq!(empty.why, one.why);
+        assert_eq!(one.clone().with_no_files(0), one);
 
         let precompile = "it precompiles imports, and Lake's `translate-config` does not show the `extern_lib` targets".to_owned();
         let other = Unsure::new(
@@ -1462,7 +1454,6 @@ mod tests {
                 (batteries, facets),
                 (Name::from_strs(["ffi"]), precompile),
             ],
-            false,
         );
         assert_eq!(
             other.text,

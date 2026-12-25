@@ -25,12 +25,12 @@
 //! chooses. If that is another manifest, zan does not run the hooks, and
 //! says so.
 //!
-//! zan counts the hooks with the probe. When the probe cannot run, for
-//! example on Windows, Lake's `translate-config` reads the lakefile, and
-//! its answer has no hooks. zan then does not know if the package has
-//! hooks, so it runs `lake update` as for a package with hooks, and Lake
-//! runs the hooks if there are any. zan says this in a note. If zan
-//! cannot count the hooks of Mathlib, it acts as if Mathlib has its hook.
+//! zan counts the hooks with the probe. When zan cannot build or start
+//! the probe, Lake's `translate-config` reads the lakefile, and its answer
+//! has no hooks. zan then does not know if the package has hooks, so it
+//! runs `lake update` as for a package with hooks, and Lake runs the hooks
+//! if there are any. zan says this in a note. If zan cannot count the hooks
+//! of Mathlib, it acts as if Mathlib has its hook.
 //!
 //! zan reads `LAKE_SANDBOX` with the rules of `zan_probe::SandboxAsk`.
 //! When the user asks for a sandbox, `lake update` gets the variable too.

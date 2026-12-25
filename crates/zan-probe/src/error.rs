@@ -56,11 +56,6 @@ pub enum Error {
         /// The Lean release, if zan knows it.
         release: Option<String>,
     },
-    /// The probe cannot run on this operating system yet.
-    Unsupported {
-        /// The operating system, as in `std::env::consts::OS`.
-        os: &'static str,
-    },
     /// The directory is not a toolchain that zan can read.
     Toolchain {
         /// The toolchain directory.
@@ -164,7 +159,6 @@ impl Error {
     pub fn code(&self) -> Code {
         match self {
             Error::UnknownToolchain { .. }
-            | Error::Unsupported { .. }
             | Error::Eval { .. }
             | Error::Lake { .. }
             | Error::Limit { .. } => Code::LakefileEval,
@@ -265,7 +259,6 @@ impl fmt::Display for Error {
                     "zan has no lakefile probe for the toolchain with Lean commit {githash}"
                 ),
             },
-            Error::Unsupported { os } => write!(f, "zan cannot run the lakefile probe on {os}"),
             Error::Toolchain { dir, message } => {
                 write!(
                     f,
