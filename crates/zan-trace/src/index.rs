@@ -37,11 +37,13 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::hash::BuildHasher as _;
 use std::io::{Read as _, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hashbrown::HashTable;
 use sha2::{Digest as _, Sha256};
 
 use crate::ahead;
@@ -588,7 +590,8 @@ pub(crate) struct Builder {
     /// Whether the old entries go as their bytes.
     raw: bool,
     facts: Vec<Fact>,
-    ids: HashMap<Fact, usize>,
+    /// For each new fact, its place in `facts`, found by [`fact_hash`].
+    ids: HashTable<usize>,
     entries: Out,
     n_entries: usize,
     listings: Out,
@@ -614,7 +617,9 @@ impl Builder {
     /// index has only the facts that it uses.
     pub(crate) fn on(old: &Index) -> Builder {
         if old.unused * 4 > old.facts.len() {
-            return Builder::default();
+            let mut b = Builder::default();
+            b.reserve(old.facts.len() - old.unused);
+            return b;
         }
         Builder {
             base: old.facts.len(),
@@ -624,14 +629,25 @@ impl Builder {
         }
     }
 
+    /// Make room for `n` new facts.
+    pub(crate) fn reserve(&mut self, n: usize) {
+        self.facts.reserve(n);
+        let facts = &self.facts;
+        self.ids.reserve(n, |&i| fact_hash(&facts[i]));
+    }
+
+    /// The number of a fact: one hash, and one copy of a new fact.
     fn id(&mut self, fact: &Fact) -> usize {
-        if let Some(&id) = self.ids.get(fact) {
-            return id;
+        let hash = fact_hash(fact);
+        let facts = &self.facts;
+        if let Some(&i) = self.ids.find(hash, |&i| facts[i] == *fact) {
+            return self.base + i;
         }
-        let id = self.base + self.facts.len();
+        let i = self.facts.len();
         self.facts.push(fact.clone());
-        self.ids.insert(fact.clone(), id);
-        id
+        let facts = &self.facts;
+        self.ids.insert_unique(hash, i, |&j| fact_hash(&facts[j]));
+        self.base + i
     }
 
     /// Add an entry. `false` if a path cannot be written.
@@ -783,6 +799,12 @@ pub(crate) fn write_file(
     file.write_all(&out.0).map_err(|e| e.to_string())?;
     file.commit().map_err(|e| e.to_string())?;
     Ok(out.0.len())
+}
+
+/// The hash of a fact in the table of a [`Builder`]. It is only in
+/// memory: no file depends on it.
+fn fact_hash(fact: &Fact) -> u64 {
+    foldhash::fast::FixedState::default().hash_one(fact)
 }
 
 fn codec_path_ok(path: &Path) -> bool {
@@ -1168,5 +1190,62 @@ mod tests {
         assert!(later.keeps(&Seen::Absent));
         assert!(!later.keeps(&Seen::Error(13)));
         assert!(Racy::new(now, SETTLE, &dir.path().join("none")).is_none());
+    }
+
+    /// The numbers of the facts, and so the bytes of the file, do not
+    /// depend on how the builder finds them: the same entries give the
+    /// same file as with the `HashMap` of the builder before.
+    #[test]
+    fn the_same_entries_give_the_same_bytes() {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let fp = |ino| Fp {
+            dev: 1,
+            ino,
+            mode: 0o100_644,
+            size: 3,
+            mtime: (1_700_000_000, 5),
+            ctime: (1_700_000_000, 7),
+        };
+        // The same fact many times, and the same path with another
+        // fingerprint.
+        let facts: Vec<Fact> = (0..40_u64)
+            .map(|i| {
+                let k = i % 11;
+                let seen = match k % 3 {
+                    0 => Seen::Absent,
+                    1 => Seen::Here(fp(k)),
+                    _ => Seen::Error(2),
+                };
+                fact(&format!("/p/{}", k % 4), seen)
+            })
+            .collect();
+        let mut b = Builder::default();
+        for (n, chunk) in facts.chunks(6).enumerate() {
+            let name = format!("M{n}");
+            assert!(b.entry(&NewEntry {
+                name: name.as_bytes(),
+                source: chunk.last(),
+                header: b"h",
+                ident: b"i",
+                imports: n as u128,
+                public: 7,
+                facts: chunk,
+                done: b"d",
+            }));
+        }
+        b.listing((0, 1, 2), b"names", &facts[3..9]);
+        let path = dir.path().join("index");
+        let start = UNIX_EPOCH + Duration::from_hours(500_000);
+        b.write(&path, &[9; 32], start)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
+        let mut sum = String::new();
+        for byte in Sha256::digest(&bytes) {
+            write!(sum, "{byte:02x}").unwrap_or_else(|e| panic!("{e}"));
+        }
+        // The SHA-256 of the file from the builder before the hash table.
+        let want = "f12a25293e7c6d285c101ed399f97df6af38a275846557f9a2eed61804ca12d1";
+        assert_eq!(sum, want, "{} bytes", bytes.len());
     }
 }
