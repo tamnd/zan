@@ -1,0 +1,80 @@
+name: build_engine_jobs
+
+# Count the `lean` processes of `lake build` and of the engine of zan, with
+# `zan build -j N` for N = 1, 2 and 4, and measure their memory. Each build
+# must give the same files as `lake build`. See
+# .github/build-engine/jobs.py.
+on:
+  pull_request:
+    paths:
+      - crates/zan-build/src/**
+      - crates/zan/src/engine.rs
+      - crates/zan/src/build.rs
+      - .github/build-engine/jobs.py
+      - .github/workflows/build-engine-jobs.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  measure:
+    name: ${{ matrix.project }} with Lean ${{ matrix.tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        project: [batteries, mathlib, small]
+        tag: [v4.36.0, v4.37.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Free disk space
+        if: matrix.project == 'mathlib'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Build zan
+        run: |
+          cargo build --release --locked -p zan
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/zan "$RUNNER_TEMP/bin/"
+          rm -rf target
+      - name: Measure the builds
+        env:
+          PROJECT: ${{ matrix.project }}
+          TAG: ${{ matrix.tag }}
+        run: |
+          nproc
+          if [ "$PROJECT" = small ]; then projects="chain pre"; else projects="$PROJECT"; fi
+          status=0
+          for project in $projects; do
+            python3 -I .github/build-engine/jobs.py "$RUNNER_TEMP/bin/zan" "$project" "$TAG" \
+              "$RUNNER_TEMP/work-$project" "$RUNNER_TEMP/results/$project" || status=1
+          done
+          exit "$status"
+      - name: Show the tables
+        if: always()
+        run: cat "$RUNNER_TEMP"/results/*/table.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: jobs-${{ matrix.project }}-${{ matrix.tag }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
