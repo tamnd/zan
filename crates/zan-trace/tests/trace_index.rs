@@ -218,6 +218,29 @@ fn no_change(ws: &Workspace, config: &IndexConfig, at: &str) -> bool {
     again.answered
 }
 
+/// Undo each change that keeps zan from keeping an answer: the files as
+/// at the start, and no package that Lake checks out first.
+fn restore(p: &Project, ws: &mut Workspace) {
+    checkout(p);
+    for pkg in &mut ws.packages {
+        let exes = pkg.exes.iter_mut().map(|e| &mut e.lib);
+        for lib in pkg.libs.iter_mut().chain(exes) {
+            lib.checkout = None;
+        }
+    }
+}
+
+/// A run after [`restore`] and the settle time: zan must keep the answer,
+/// and the next run with no change must take it.
+fn must_answer(ws: &Workspace, config: &IndexConfig, at: &str) -> bool {
+    settle();
+    let first = compare(ws, config, at);
+    assert!(first.answered || kept(&first), "{at}, restored: {first:?}");
+    let again = compare(ws, config, at);
+    assert!(again.answered, "{at}, restored: {first:?} {again:?}");
+    again.answered
+}
+
 /// Whether a run kept its answer.
 fn kept(stats: &IndexStats) -> bool {
     stats.notes.iter().any(|n| n.starts_with("kept the answer"))
@@ -253,7 +276,11 @@ fn tree(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    // The order of `read_dir` depends on the file system. In the order of
+    // the names, a seed gives the same steps on each file system.
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
         let path = entry.path();
         if entry.file_name() == ".lake" {
             continue;
@@ -521,7 +548,7 @@ fn random_changes_give_the_same_reports() {
     let config = p.config();
     let mut ws = workspace(&p.root);
     let mut rng = Rng(seed);
-    let (mut reused, mut stored, mut answered) = (0, 0, 0);
+    let (mut reused, mut stored, mut answered, mut samples) = (0, 0, 0, 0);
     compare(&ws, &config, &format!("seed {seed}, first run"));
     for n in 0..usize::try_from(steps).unwrap() {
         let what = step(&p, &mut ws, &mut rng, n);
@@ -536,13 +563,22 @@ fn random_changes_give_the_same_reports() {
         stored += stats.stored;
         answered += usize::from(stats.answered);
         if n % 25 == 24 {
-            answered += usize::from(no_change(&ws, &config, &at));
+            // A checkout of a package or a module that cannot be kept
+            // allows no answer, and such a state can last many steps.
+            // Then the sample undoes it, and the answer must come.
+            samples += 1;
+            if no_change(&ws, &config, &at) {
+                answered += 1;
+            } else {
+                restore(&p, &mut ws);
+                answered += usize::from(must_answer(&ws, &config, &at));
+            }
         }
     }
     if steps >= 50 {
         assert!(
-            stored > 0 && reused > 0 && answered > 0,
-            "seed {seed}: {stored} {reused} {answered}"
+            stored > 0 && reused > 0 && answered >= samples,
+            "seed {seed}: {stored} {reused} {answered} of {samples}"
         );
     }
 }
