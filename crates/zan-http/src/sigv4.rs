@@ -122,7 +122,7 @@ impl Credentials {
 
 /// Why [`Credentials::from_user`] refused a key. The error never holds
 /// the key or the token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialsError {
     /// The key is not `ID:SECRET` with an ID and a secret that are not
     /// empty.
@@ -595,7 +595,11 @@ mod tests {
             ("AKIDX:s3cr3tX", Some("t0k\nX"), TokenCharacter),
             ("AKIDX:s3cr3tX", Some("t0k\u{7f}X"), TokenCharacter),
         ] {
-            assert_eq!(Credentials::from_user(user, token), Err(error), "{user:?}");
+            assert_eq!(
+                Credentials::from_user(user, token),
+                Err(error.clone()),
+                "{user:?}"
+            );
             // The error does not show the key or the token.
             let shown = format!("{}", error.to_diagnostic());
             for part in ["AKI", "s3cr", "t0k"] {
