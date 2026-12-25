@@ -136,9 +136,7 @@ pub(crate) fn key(ws: &Workspace, salt: &str) -> [u8; 32] {
     k.put("format", &FORMAT);
     k.put("zan", &env!("CARGO_PKG_VERSION"));
     k.put("commit", &option_env!("ZAN_BUILD_COMMIT"));
-    // Two builds of the same version have other binaries.
-    let exe = std::env::current_exe().map_or(Seen::Error(0), |p| probe::stat(&p));
-    k.put("exe", &exe);
+    k.put("exe", &exe_identity());
     k.put("os", &(std::env::consts::OS, std::env::consts::ARCH));
     let Workspace {
         packages,
@@ -161,6 +159,20 @@ pub(crate) fn key(ws: &Workspace, salt: &str) -> [u8; 32] {
     }
     k.put("salt", &salt);
     k.0.finalize().into()
+}
+
+/// The binary of zan as the key sees it: the device, the inode, the size
+/// and the time of the last change of the bytes. Two builds of the same
+/// version have other binaries, and a new build or an update writes a new
+/// file. The time of the last change of the inode and the mode do not
+/// enter: a hard link to the binary or a `chmod` changes them, but not the
+/// bytes. `None` if zan cannot find or `stat` its binary.
+fn exe_identity() -> Option<(u64, u64, u64, (i64, i64))> {
+    let path = std::env::current_exe().ok()?;
+    let Seen::Here(fp) = probe::stat(&path) else {
+        return None;
+    };
+    Some((fp.dev, fp.ino, fp.size, fp.mtime))
 }
 
 /// `native_dir`, `bin_dir`, [`Library::native`] and [`Executable::link`]
@@ -786,6 +798,25 @@ mod tests {
             path: PathBuf::from(path),
             seen,
         }
+    }
+
+    /// A `chmod` of the binary changes the time of its inode, as a hard
+    /// link does. The full `stat` of the binary changes with it, so a key
+    /// with that `stat` would change too. The identity in the key stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_chmod_of_the_binary_keeps_its_identity() {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        let identity = exe_identity();
+        assert!(identity.is_some());
+        let seen = probe::stat(&exe);
+        std::thread::sleep(Duration::from_millis(50));
+        let mode = std::fs::metadata(&exe)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .permissions();
+        std::fs::set_permissions(&exe, mode).unwrap_or_else(|e| panic!("{e}"));
+        assert_ne!(probe::stat(&exe), seen);
+        assert_eq!(exe_identity(), identity);
     }
 
     fn write_one(dir: &Path, key: &[u8; 32]) -> PathBuf {

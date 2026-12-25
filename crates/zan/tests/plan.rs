@@ -238,6 +238,21 @@ fn closed_stdout(ws: &Ws, args: &[&str], env: &[(&str, &str)]) -> Output {
     ws.command(args, env).stdout(writer).output().unwrap()
 }
 
+/// Remove the kept answers of the trace index, so that the next run must
+/// use the index itself.
+fn drop_answers(ws: &Ws) {
+    for entry in fs::read_dir(ws.project().join(".lake")).unwrap() {
+        let entry = entry.unwrap();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("zan-trace-index-answer-")
+        {
+            zan_fs::remove_file(entry.path()).unwrap();
+        }
+    }
+}
+
 /// zan prints the plan first and writes the trace index after it. A
 /// reader that closes stdout early, or an index that zan cannot write,
 /// changes neither the plan nor the exit code.
@@ -269,19 +284,7 @@ fn the_trace_index_is_written_after_the_plan() {
     // next run computes nothing and writes no index.
     assert!(text.contains("kept the answer"), "{text}");
     fs::remove_dir(&path).unwrap();
-    let drop_answers = || {
-        for entry in fs::read_dir(ws.project().join(".lake")).unwrap() {
-            let entry = entry.unwrap();
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("zan-trace-index-answer-")
-            {
-                zan_fs::remove_file(entry.path()).unwrap();
-            }
-        }
-    };
-    drop_answers();
+    drop_answers(&ws);
 
     // A closed stdout: zan writes the index all the same.
     for args in [&verbose[..], &["--json", "-v", "plan", "Demo"]] {
@@ -295,14 +298,50 @@ fn the_trace_index_is_written_after_the_plan() {
             "{args:?}: no index after a closed stdout: {text}"
         );
         zan_fs::remove_file(&path).unwrap();
-        drop_answers();
+        drop_answers(&ws);
     }
 
     // The index gives the same plan.
     ws.zan_with(&verbose, &index);
-    drop_answers();
+    drop_answers(&ws);
     let out = ws.zan_with(&verbose, &index);
     let text = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{text}");
+    assert!(text.contains("1 modules reused"), "{text}");
+}
+
+/// Two runs with the same binary and the same settings use the same
+/// trace index. A hard link to the binary between them changes the time
+/// of its inode, but not its bytes, so the index stays. Other tests make
+/// such links while this one runs.
+#[test]
+fn a_link_to_the_binary_keeps_the_trace_index() {
+    let ws = Ws::new();
+    ws.write_tree(&serde_json::json!([toolchain_input()]));
+    ws.plan(false);
+    ws.complete_probe_outputs();
+    let want = ws.plan(false);
+    // Only a file older than the settle time of 4 s goes to the index.
+    std::thread::sleep(std::time::Duration::from_millis(4500));
+    let index = [("ZAN_TRACE_INDEX", "1")];
+    let verbose = ["-v", "plan", "Demo"];
+    let out = ws.zan_with(&verbose, &index);
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("1 stored, written"), "{text}");
+    drop_answers(&ws);
+    // Where no link can be made (the temporary folder is on another
+    // device), a `chmod` with the same mode also changes the time of the
+    // inode.
+    let link = ws.root.join("zan");
+    if fs::hard_link(BIN, &link).is_ok() {
+        zan_fs::remove_file(&link).unwrap();
+    } else {
+        fs::set_permissions(BIN, fs::metadata(BIN).unwrap().permissions()).unwrap();
+    }
+    let out = ws.zan_with(&verbose, &index);
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{text}");
     assert!(text.contains("1 modules reused"), "{text}");

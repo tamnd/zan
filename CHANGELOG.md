@@ -13,6 +13,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - With `ZAN_BUILD_GATE=1`, the check before `lake build` never builds the helper program of zan. Before, this could add a few seconds after Lake updated a dependency. Now zan prints a warning and lets Lake run.
 - `zan cache get` for Mathlib now works with Lean v4.25.0-rc2 to v4.29.x. These versions come without `leantar`, so zan downloads a pinned one and checks its SHA-256. Before, it stopped with Z0206.
+- With `ZAN_TRACE_INDEX=1`, zan no longer drops its index when somebody makes a hard link to the zan binary or changes its mode. The plan was right before too, but slower.
 
 ### Added
 
