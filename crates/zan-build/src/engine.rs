@@ -591,6 +591,9 @@ fn read_node(config: &Config, name: &Name, package: usize, library: usize) -> Re
         .libs
         .get(library)
         .ok_or_else(|| format!("{name} has no library"))?;
+    if let Some(why) = &lib.lake_only {
+        return Err(format!("{why} (the build needs {name})"));
+    }
     let path =
         module_path(name).ok_or_else(|| format!("the engine does not take the name {name}"))?;
     let paths = Paths::new(&lib.src_dir, &pkg.lib_dir, &pkg.ir_dir, &path);

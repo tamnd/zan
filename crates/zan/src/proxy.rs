@@ -394,6 +394,35 @@ pub(crate) fn lake_command_in(
     Ok(command)
 }
 
+/// The `lake` program that [`lake_checked_in`] runs in `dir`, and the
+/// whole environment that it gives the program, with `vars` added. The
+/// build engine runs `lean` with this environment, as Lake does.
+pub(crate) fn lake_env(
+    dir: &Path,
+    toolchain: Option<&str>,
+    vars: &[(&str, &str)],
+    global: &GlobalArgs,
+) -> Result<(PathBuf, Vec<(OsString, OsString)>), Diagnostic> {
+    let global = GlobalArgs {
+        toolchain: toolchain.map(str::to_owned),
+        directory: Some(dir.to_path_buf()),
+        ..global.clone()
+    };
+    let line = [std::env::args_os().next().unwrap_or_default()];
+    let command = prepare("lake", &line, &global)?.command;
+    let set = command
+        .get_envs()
+        .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+        .chain(vars.iter().map(|(k, v)| (k.into(), Some(v.into()))))
+        .chain(
+            global
+                .offline
+                .then(|| ("GIT_ALLOW_PROTOCOL".into(), Some("file".into()))),
+        );
+    let env = crate::engine::env_list(std::env::vars_os(), set);
+    Ok((PathBuf::from(command.get_program()), env))
+}
+
 /// The steps of [`lake_in`]. `vars` are added to the environment, and
 /// `stdout` gives the stdout of each run. `check` runs before a second
 /// run.

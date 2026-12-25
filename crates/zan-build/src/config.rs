@@ -36,6 +36,12 @@ pub struct Library {
     pub weak_lean_args: Vec<String>,
     /// `platformIndependent` of the library, or else of the package.
     pub platform_independent: Option<bool>,
+    /// Why only Lake can build the modules of the library, if it is so:
+    /// for example `precompileModules` or `extraDepTargets`. The engine
+    /// gives [`crate::Outcome::Fallback`] with this reason when the build
+    /// needs a module of the library, also if a source changed after the
+    /// caller made its plan.
+    pub lake_only: Option<String>,
 }
 
 impl Library {
@@ -153,6 +159,7 @@ mod tests {
             lean_args: Vec::new(),
             weak_lean_args: Vec::new(),
             platform_independent: None,
+            lake_only: None,
         }
     }
 

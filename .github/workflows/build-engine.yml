@@ -1,0 +1,63 @@
+name: build_engine
+
+# `ZAN_BUILD_ENGINE=native zan build` must write the same files as `lake
+# build`. The job builds projects once with real Lake and once with the
+# engine of zan, at the same path, and compares each file of `.lake/build`
+# byte for byte. It also stops the engine with SIGKILL and checks that Lake
+# then builds a good tree. See .github/build-engine/run.py.
+on:
+  pull_request:
+    paths:
+      - crates/zan-build/**
+      - crates/zan-trace/src/**
+      - crates/zan-plan/src/**
+      - crates/zan/src/engine.rs
+      - crates/zan/src/build.rs
+      - .github/build-engine/**
+      - .github/workflows/build-engine.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  compare:
+    name: Engine and Lake ${{ matrix.tag }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        tag: [v4.36.0, v4.37.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build --release --locked -p zan
+      - name: Compare the builds
+        env:
+          TAG: ${{ matrix.tag }}
+        run: python -I .github/build-engine/run.py target/release/zan "$TAG" "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
+      - name: Show the table
+        if: always()
+        run: cat "$RUNNER_TEMP/results/table.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.os }}-${{ matrix.tag }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
