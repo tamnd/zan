@@ -55,12 +55,13 @@ The engine must do each build. When zan gives a build to Lake, the build
 fails, with the reason that zan gives. The only exception is the clean
 build of Aesop: Lake can download a build of Batteries first, and zan uses
 no network, so zan gives that build to Lake. A build of the engine that
-builds no module also fails, because each build has a change.
+builds no module also fails when Lake changed files of the build.
 """
 
 import argparse
 import collections
 import difflib
+import hashlib
 import json
 import os
 import pathlib
@@ -316,6 +317,7 @@ def side(ctx, edit, use_zan):
     fresh(ctx)
     case = ctx["case"]
     what = edit(case) if edit else None
+    before = digests(build_bytes(ctx, case))
     targets = ctx["spec"]["targets"]
     tag = ctx["tag"]
     if use_zan:
@@ -330,16 +332,22 @@ def side(ctx, edit, use_zan):
         "no-build": no_build.returncode,
         "log": log,
         "bytes": build_bytes(ctx, case),
+        "changed": None,
         "fallback": next((line.split(FALLBACK, 1)[1] for line in log.splitlines() if FALLBACK in line), None),
         "counts": counts(log),
         "errors": errors(log),
         "downloads": DOWNLOAD.findall(log),
     }
+    result["changed"] = digests(result["bytes"]) != before
     now = package_files(case) if ctx["mathlib"] else {}
     if now != ctx["frozen"]:
         changed = sorted(p for p in set(ctx["frozen"]) | set(now) if ctx["frozen"].get(p) != now.get(p))
         raise Failure(f"{'zan' if use_zan else 'Lake'} changed build files of the packages: {changed[:20]}")
     return result
+
+
+def digests(files):
+    return {path: hashlib.blake2b(data).digest() for path, data in files.items()}
 
 
 def counts(log):
@@ -453,8 +461,8 @@ def check(ctx, name, lake_side, zan_side, unstable, row, download=None):
     fallback = zan_side["fallback"]
     if fallback is not None and not (download and fallback.endswith(download)):
         raise Failure(f"the engine must do this build, but zan gave it to Lake: {fallback}")
-    if fallback is None and zan_side["counts"] is not None and zan_side["counts"][0] == 0:
-        raise Failure("the engine built no module, but the build has a change")
+    if fallback is None and zan_side["counts"] is not None and zan_side["counts"][0] == 0 and lake_side["changed"]:
+        raise Failure("the engine built no module, but Lake changed files of the build")
     if lake_side["code"] != 0:
         row["errors"] = "same" if lake_side["errors"] == zan_side["errors"] else "other"
     if fallback is None and lake_side["code"] != 0 and lake_side["errors"] != zan_side["errors"]:
