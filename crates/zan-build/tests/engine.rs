@@ -89,6 +89,7 @@ impl Work {
             lean_args: vec!["-DmaxHeartbeats=1".into()],
             weak_lean_args: vec!["-DmaxRecDepth=2".into()],
             platform_independent: None,
+            lake_only: None,
         };
         let package = Package {
             name: Name::parse("app"),
@@ -301,4 +302,26 @@ fn cases_that_the_engine_does_not_model_go_to_lake() {
     let mut config = work.config(&["App"], 1);
     config.packages[0].dir.push('/');
     assert!(matches!(run(&config).0, Outcome::Fallback(_)));
+}
+
+#[test]
+fn an_import_from_a_library_for_lake_only_gives_the_build_to_lake() {
+    let work = Work::new(&[("App.lean", "import Pre\n"), ("Pre.lean", "def p := 1\n")]);
+    let mut config = work.config(&["App"], 1);
+    let mut pre = config.packages[0].libs[0].clone();
+    pre.name = Name::parse("Pre");
+    pre.roots = vec![Name::parse("Pre")];
+    pre.globs = vec![Glob::One(Name::parse("Pre"))];
+    pre.lake_only = Some("the library Pre: is precompiled".into());
+    config.packages[0].libs.push(pre);
+    let (outcome, events) = run(&config);
+    let Outcome::Fallback(reason) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(
+        reason,
+        "the library Pre: is precompiled (the build needs Pre)"
+    );
+    assert_eq!(events, []);
+    assert!(!work.exists(".lake/build/lib/lean/App.trace"));
 }

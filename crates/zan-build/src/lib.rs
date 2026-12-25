@@ -1,9 +1,12 @@
 //! A build engine that runs `lean` on the modules of a Lake workspace and
 //! writes the same files as `lake build`.
 //!
-//! The `zan` binary does not use the engine yet. When the engine meets a
-//! case that it does not model, it stops and the caller must give the
-//! build to Lake ([`Outcome::Fallback`]).
+//! `zan build` uses the engine when `ZAN_BUILD_ENGINE` is `native`. When
+//! the engine meets a case that it does not model, it stops and the caller
+//! must give the build to Lake ([`Outcome::Fallback`]). The caller also
+//! gives the build to Lake before the engine starts when a library needs
+//! more than its modules, such as `extraDepTargets`, `precompileModules`
+//! or native libraries, because the engine does not see these.
 //!
 //! The engine builds only the modules of `lean_lib` targets, for the Lake
 //! tags of [`Profile::tags`]. For each module it writes the files that

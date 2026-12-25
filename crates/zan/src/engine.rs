@@ -1,0 +1,578 @@
+//! `ZAN_BUILD_ENGINE=native zan build`: zan builds the modules itself
+//! with the `zan-build` crate, in place of `lake build`.
+//!
+//! zan uses the engine only when the plan of the build gate says exactly
+//! what Lake does, and Lake would only build and replay modules of
+//! `lean_lib` targets. Some examples that go to Lake: a module that Lake
+//! restores from an archive or from its artifact cache, a package that
+//! writes to the artifact cache or has outputs in it, a library with
+//! `extraDepTargets`, `needs`, `precompileModules` or native libraries,
+//! an executable, a lakefile that zan cannot read in full, and a toolchain
+//! that the engine does not know. zan then writes why on stderr and runs
+//! `lake build` as usual. When the engine stops in the middle of a build,
+//! Lake finds the modules that the engine built up to date.
+//!
+//! The engine takes `.lake/zan/build.lock` exclusive for the whole build.
+//! If zan had to wait for the lock, it plans again, because the other
+//! build can have changed the files. When the engine gives the build to
+//! Lake, it frees the lock first, and the Lake that zan starts takes the
+//! lock shared. With the variable not set, zan does not touch the lock.
+//!
+//! Each library that Lake must build is marked for the engine. If a
+//! source changes after the plan and imports a module of such a library,
+//! the engine meets it and gives the build to Lake.
+
+use std::ffi::OsString;
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Mutex;
+
+use zan_cli::args::GlobalArgs;
+use zan_errors::Diagnostic;
+use zan_fs::{LockFile, LockOptions};
+use zan_imports::Name;
+
+use crate::Output;
+use crate::gate::Planned;
+
+/// The variable that turns the engine on.
+pub(crate) const VAR: &str = "ZAN_BUILD_ENGINE";
+
+/// Whether `ZAN_BUILD_ENGINE` is `native`.
+pub(crate) fn is_on() -> bool {
+    std::env::var(VAR).is_ok_and(|v| v.trim() == "native")
+}
+
+/// What `zan build` does after [`build`].
+#[derive(Debug)]
+pub(crate) enum Ran {
+    /// The engine did the build. This is the exit code of zan.
+    Done(ExitCode),
+    /// Lake must do the build. zan keeps the lock, if it has one, until
+    /// Lake stops.
+    Lake(Option<LockFile>),
+    /// zan waited for the lock, so the plan can be old. zan must plan
+    /// again and call [`build`] again with this lock.
+    Again(LockFile),
+}
+
+/// Why the engine does not do the build.
+enum Why {
+    /// Lake does the build. The text says why.
+    Lake(String),
+    /// An error that would also stop Lake, such as a toolchain that is not
+    /// there.
+    Error(Diagnostic),
+}
+
+impl From<String> for Why {
+    fn from(text: String) -> Why {
+        Why::Lake(text)
+    }
+}
+
+/// Build `targets` of the workspace at `root` with the engine, from the
+/// plan that the gate checked. With no plan, Lake does the build. `held`
+/// is the lock from a call that gave [`Ran::Again`].
+pub(crate) fn build(
+    root: &Path,
+    planned: Option<&Planned>,
+    (targets, held): (&[String], Option<LockFile>),
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Ran, Diagnostic> {
+    let config = match planned {
+        Some(planned) => config(root, planned, targets, global),
+        None => Err(Why::Lake("zan has no plan of the build".to_owned())),
+    };
+    let config = match config {
+        Ok(config) => config,
+        Err(Why::Error(diagnostic)) => return Err(diagnostic),
+        Err(Why::Lake(why)) => {
+            drop(held);
+            return to_lake(root, &why, out);
+        }
+    };
+    let waited = std::cell::Cell::new(false);
+    let lock = match held {
+        Some(lock) => Ok(lock),
+        None => zan_build::lock::take(root, LockOptions::exclusive(), |pid| {
+            waited.set(true);
+            wait_line(root, pid, out);
+        }),
+    };
+    let lock = match lock {
+        Ok(lock) if waited.get() => return Ok(Ran::Again(lock)),
+        Ok(lock) => lock,
+        Err(e) if zan_build::lock::is_unsupported(&e) => {
+            note_lake(
+                &format!("the file system cannot lock {}", root.display()),
+                out,
+            );
+            return Ok(Ran::Lake(None));
+        }
+        Err(e) => return Err(e.to_diagnostic()),
+    };
+    let printer = Printer::new(global.verbose > 0);
+    match zan_build::build(&config, &|event| printer.event(event)) {
+        zan_build::Outcome::Done(summary) => {
+            drop(lock);
+            Ok(Ran::Done(printer.finish(&summary)))
+        }
+        zan_build::Outcome::Fallback(why) => {
+            drop(lock);
+            to_lake(root, &why, out)
+        }
+    }
+}
+
+/// Say why Lake does the build, and take the lock for Lake.
+fn to_lake(root: &Path, why: &str, out: &Output) -> Result<Ran, Diagnostic> {
+    note_lake(why, out);
+    let lock = zan_build::lock::take(root, LockOptions::shared(), |pid| wait_line(root, pid, out));
+    match lock {
+        Ok(lock) => Ok(Ran::Lake(Some(lock))),
+        Err(e) if zan_build::lock::is_unsupported(&e) => Ok(Ran::Lake(None)),
+        Err(e) => Err(e.to_diagnostic()),
+    }
+}
+
+fn note_lake(why: &str, out: &Output) {
+    out.note(&format!(
+        "Lake does the build, not the engine of zan: {why}"
+    ));
+}
+
+fn wait_line(root: &Path, pid: Option<u32>, out: &Output) {
+    out.summary(&format!(
+        "Waiting for {} to finish the build of {}",
+        crate::cache_get::who(pid),
+        root.display()
+    ));
+}
+
+/// The configuration of the engine for the plan, or why the engine does
+/// not do the build.
+fn config(
+    root: &Path,
+    planned: &Planned,
+    targets: &[String],
+    global: &GlobalArgs,
+) -> Result<zan_build::Config, Why> {
+    if cfg!(windows) {
+        return Err("the engine does not run on Windows".to_owned().into());
+    }
+    if let Some(flag) = targets.iter().find(|t| t.starts_with('-')) {
+        return Err(format!("the engine does not take the Lake option {flag}").into());
+    }
+    let Planned { project, plan, .. } = planned;
+    let ws = &project.loaded.workspace;
+    let profile = zan_build::Profile::for_tag(&ws.tag)
+        .ok_or_else(|| format!("the engine does not know the Lake of {}", ws.tag))?;
+    check_plan(plan)?;
+    if let Some(why) = project.loaded.hidden_facets() {
+        return Err(why.to_owned().into());
+    }
+    if std::fs::canonicalize(root).ok().as_deref() != Some(root) {
+        return Err(format!(
+            "{} is not a real path, and Lake writes the real path in its files",
+            root.display()
+        )
+        .into());
+    }
+    if !root.join("lake-manifest.json").is_file() {
+        return Err("Lake first writes lake-manifest.json".to_owned().into());
+    }
+    if root.join(zan_cache_mathlib::tree::RECORD).exists() {
+        return Err("the project links a Mathlib build tree".to_owned().into());
+    }
+    if std::env::var_os("LAKE_OVERRIDE_LEAN").is_some_and(|v| !v.is_empty()) {
+        return Err("LAKE_OVERRIDE_LEAN is set".to_owned().into());
+    }
+    let mut packages = Vec::with_capacity(ws.packages.len());
+    for (p, package) in ws.packages.iter().enumerate() {
+        let joined = if p == 0 {
+            project.ws.dir.clone()
+        } else {
+            let entry = project
+                .ws
+                .packages
+                .get(p - 1)
+                .ok_or_else(|| format!("zan cannot find the directory of {}", package.name))?;
+            project.ws.dir.join(&entry.rel_dir)
+        };
+        let dir = lake_dir(&joined)?;
+        packages.push(engine_package(
+            p,
+            package,
+            (&joined, &dir),
+            &project.loaded,
+        )?);
+    }
+    // A module that may build is fine: the engine computes its trace when
+    // its imports are done, as Lake does.
+    let modules = plan
+        .builds
+        .iter()
+        .chain(&plan.may_build)
+        .map(|e| &e.module)
+        .chain(&plan.up_to_date);
+    // The engine gives the build to Lake when it meets a module of a
+    // library that Lake must build, also one that is not in the plan.
+    for (p, package) in packages.iter_mut().enumerate() {
+        for (l, lib) in package.libs.iter_mut().enumerate() {
+            lib.lake_only = check_library(ws, &project.loaded, p, l).err();
+        }
+    }
+    let mut chosen = Vec::new();
+    for module in modules {
+        let (p, l) = find(&packages, module)?;
+        if let Some(why) = &packages[p].libs[l].lake_only {
+            return Err(why.clone().into());
+        }
+        chosen.push(zan_build::Target {
+            module: module.clone(),
+            package: p,
+            library: l,
+        });
+    }
+    let (lake, env) = crate::proxy::lake_env(
+        root,
+        global.toolchain.as_deref(),
+        crate::build::frozen_vars(global),
+        global,
+    )
+    .map_err(Why::Error)?;
+    let lean = zan_build::lean::lean_of_lake(&lake)
+        .ok()
+        .filter(|lean| lean.is_file())
+        .ok_or_else(|| format!("zan cannot find the lean of {}", lake.display()))?;
+    Ok(zan_build::Config {
+        profile,
+        toolchain: ws.toolchain.clone(),
+        platform_target: ws.platform_target.clone(),
+        packages,
+        targets: chosen,
+        lean,
+        env,
+        cwd: root.to_path_buf(),
+        jobs: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+    })
+}
+
+/// Fail if Lake would do more with the plan than build and replay
+/// modules.
+fn check_plan(plan: &zan_plan::Plan) -> Result<(), String> {
+    if let Some(why) = plan.why_not_exact() {
+        return Err(format!("the plan is not exact: {why}"));
+    }
+    let parts = [
+        (
+            plan.restores.len(),
+            "modules come from an archive or a cache",
+        ),
+        (plan.objects.len(), "object files are in the targets"),
+        (
+            plan.links.len(),
+            "libraries or executables are in the targets",
+        ),
+        (plan.half_planned.len(), "packages are only half planned"),
+    ];
+    for (n, what) in parts {
+        if n > 0 {
+            return Err(format!("{n} {what}"));
+        }
+    }
+    Ok(())
+}
+
+/// The directory of a package as Lake writes it: `joined` with no `.` and
+/// no `..` parts. For a symbolic link Lake can write another path, so the
+/// directory must be its real path.
+fn lake_dir(joined: &Path) -> Result<PathBuf, String> {
+    let mut dir = PathBuf::new();
+    for part in joined.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                dir.pop();
+            }
+            other => dir.push(other),
+        }
+    }
+    if std::fs::canonicalize(&dir).ok().as_deref() == Some(dir.as_path()) {
+        Ok(dir)
+    } else {
+        Err(format!(
+            "{} is not a real path, and Lake writes the real path in its files",
+            joined.display()
+        ))
+    }
+}
+
+/// `path` under `dir` in place of `joined`. zan joins the directories of
+/// a package with the directory as the manifest gives it, and Lake with
+/// the directory with no `..` part.
+fn moved(path: &Path, (joined, dir): (&Path, &Path)) -> PathBuf {
+    match path.strip_prefix(joined) {
+        Ok(rest) if rest.as_os_str().is_empty() => dir.to_path_buf(),
+        Ok(rest) => dir.join(rest),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
+/// The package of the engine for the package `p` of the workspace. zan
+/// found the package at `joined`, and Lake writes `dir` for it.
+fn engine_package(
+    p: usize,
+    package: &zan_trace::Package,
+    (joined, dir): (&Path, &Path),
+    loaded: &zan_plan::Loaded,
+) -> Result<zan_build::Package, String> {
+    let at = |path: &Path| text(&moved(path, (joined, dir)));
+    let libs = package
+        .libs
+        .iter()
+        .enumerate()
+        .map(|(l, lib)| {
+            let weak = loaded
+                .weak_lean_args(p, l)
+                .ok_or_else(|| format!("zan has no weakLeanArgs for {}", lib.name))?;
+            Ok(zan_build::Library {
+                name: lib.name.clone(),
+                src_dir: at(&lib.src_dir)?,
+                roots: lib.roots.clone(),
+                globs: lib.globs.clone(),
+                options: lib.options.clone(),
+                lean_args: lib.lean_args.clone(),
+                weak_lean_args: weak.to_vec(),
+                platform_independent: lib.platform_independent,
+                lake_only: None,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(zan_build::Package {
+        name: package.name.clone(),
+        id: package.id.clone(),
+        dir: text(dir)?,
+        lib_dir: at(&package.lib_dir)?,
+        ir_dir: at(&package.ir_dir)?,
+        libs,
+    })
+}
+
+/// The path as text. The engine writes paths in JSON, so it takes only
+/// UTF-8 paths.
+fn text(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("the path {} is not UTF-8", path.display()))
+}
+
+/// The package and the library of `module`, as the engine finds the
+/// imports: exactly one library must have it.
+fn find(packages: &[zan_build::Package], module: &Name) -> Result<(usize, usize), String> {
+    let mut found = None;
+    for (p, package) in packages.iter().enumerate() {
+        for (l, lib) in package.libs.iter().enumerate() {
+            if lib.is_buildable(module) {
+                if found.is_some() {
+                    return Err(format!("more than one library has {module}"));
+                }
+                found = Some((p, l));
+            }
+        }
+    }
+    found.ok_or_else(|| format!("no lean_lib has {module}"))
+}
+
+/// Fail if Lake does more for a module of the library `l` of the package
+/// `p` than the engine does.
+fn check_library(
+    ws: &zan_trace::Workspace,
+    loaded: &zan_plan::Loaded,
+    p: usize,
+    l: usize,
+) -> Result<(), String> {
+    let package = &ws.packages[p];
+    let lib = &package.libs[l];
+    let name = &lib.name;
+    if let Some(why) = loaded.hidden(&package.name) {
+        return Err(why.to_owned());
+    }
+    if let Some(why) = loaded.download(&package.name) {
+        return Err(why.to_owned());
+    }
+    // Lake reads its artifact cache by default. With no outputs of the
+    // package in the cache, Lake builds as with no cache.
+    if package.cache_write {
+        return Err(format!(
+            "the package {} writes to the artifact cache",
+            package.name
+        ));
+    }
+    if package.cache_read
+        && zan_trace::cache_may_have_outputs(&ws.lake_cache, &package.name.to_string_unescaped())
+    {
+        return Err(format!(
+            "the artifact cache of Lake may have outputs of the package {}",
+            package.name
+        ));
+    }
+    let reasons = [
+        lib.custom_deps.as_ref().map(|d| format!("needs {d}")),
+        lib.known_dep
+            .as_ref()
+            .map(|_| "needs a custom target".to_owned()),
+        (!lib.needs.is_empty()).then(|| "needs other targets".to_owned()),
+        lib.native_libs.as_ref().map(|n| format!("loads {n}")),
+        (lib.precompile_imports || lib.should_precompile).then(|| "is precompiled".to_owned()),
+        lib.unknown.clone(),
+        lib.hidden.clone(),
+        lib.checkout.clone(),
+    ];
+    match reasons.into_iter().flatten().next() {
+        Some(why) => Err(format!("the library {name}: {why}")),
+        None => Ok(()),
+    }
+}
+
+/// Writes the modules of the build to stderr, in the form of Lake.
+struct Printer {
+    /// Show the entries at the level `trace`, as `lake build -v` does.
+    verbose: bool,
+    /// The modules that failed, in the order that they failed.
+    failed: Mutex<Vec<String>>,
+}
+
+impl Printer {
+    fn new(verbose: bool) -> Printer {
+        Printer {
+            verbose,
+            failed: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn event(&self, event: &zan_build::Event<'_>) {
+        let shown: Vec<&zan_build::LogEntry> = event
+            .log
+            .iter()
+            .filter(|e| self.verbose || e.level != zan_build::Level::Trace)
+            .collect();
+        let line = match event.kind {
+            zan_build::Kind::Built => format!("✔ Built {}", event.module),
+            zan_build::Kind::Replayed if shown.is_empty() => return,
+            zan_build::Kind::Replayed => format!("⚠ Replayed {}", event.module),
+            zan_build::Kind::Failed => {
+                self.failed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event.module.to_string());
+                format!("✖ Building {}", event.module)
+            }
+        };
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{line}");
+        for entry in shown {
+            let _ = writeln!(err, "{}: {}", entry.level.as_str(), entry.message);
+        }
+    }
+
+    /// Write the end of the build and give the exit code: 1 if a module
+    /// failed, as with Lake.
+    fn finish(&self, summary: &zan_build::Summary) -> ExitCode {
+        let mut err = io::stderr().lock();
+        if summary.is_success() {
+            let _ = writeln!(
+                err,
+                "Build completed successfully: zan built {} modules and {} were up to date.",
+                summary.built, summary.replayed
+            );
+            return ExitCode::SUCCESS;
+        }
+        let failed = self
+            .failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = writeln!(err, "Some required targets logged failures:");
+        for module in failed.iter() {
+            let _ = writeln!(err, "- {module}");
+        }
+        let _ = writeln!(err, "error: build failed");
+        ExitCode::from(1)
+    }
+}
+
+/// `base` with the variables of `set`: a value sets the variable, and
+/// `None` removes it. The list is sorted by name.
+pub(crate) fn env_list(
+    base: impl Iterator<Item = (OsString, OsString)>,
+    set: impl Iterator<Item = (OsString, Option<OsString>)>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: std::collections::BTreeMap<OsString, OsString> = base.collect();
+    for (key, value) in set {
+        match value {
+            Some(value) => env.insert(key, value),
+            None => env.remove(&key),
+        };
+    }
+    env.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_of_lake_adds_and_removes_variables() {
+        let base = [("A", "1"), ("B", "2")]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let set = [("B", None), ("C", Some("3"))]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), v.map(OsString::from)));
+        let env = env_list(base, set);
+        let pairs: Vec<(&str, &str)> = env
+            .iter()
+            .map(|(k, v)| (k.to_str().unwrap(), v.to_str().unwrap()))
+            .collect();
+        assert_eq!(pairs, [("A", "1"), ("C", "3")]);
+    }
+
+    #[test]
+    fn the_paths_of_a_package_move_to_the_directory_of_lake() {
+        let pair = (Path::new("/w/../dep"), Path::new("/dep"));
+        assert_eq!(
+            moved(Path::new("/w/../dep/.lake/build"), pair),
+            Path::new("/dep/.lake/build")
+        );
+        assert_eq!(moved(Path::new("/w/../dep"), pair), Path::new("/dep"));
+        assert_eq!(moved(Path::new("/other"), pair), Path::new("/other"));
+    }
+
+    #[test]
+    fn a_package_directory_loses_its_dot_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(real.join("dep")).unwrap();
+        let joined = real.join("w").join("..").join(".").join("dep");
+        assert_eq!(lake_dir(&joined).unwrap(), real.join("dep"));
+        assert!(lake_dir(&real.join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_plan_with_a_restore_goes_to_lake() {
+        let mut plan = zan_plan::Plan::default();
+        assert!(check_plan(&plan).is_ok());
+        plan.restores.push(zan_plan::Entry {
+            module: Name::parse("A"),
+            package: None,
+            reason: "an archive".to_owned(),
+            kind: None,
+            job: None,
+        });
+        let why = check_plan(&plan).unwrap_err();
+        assert_eq!(why, "1 modules come from an archive or a cache");
+    }
+}

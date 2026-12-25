@@ -10,6 +10,9 @@
 //! not at the commit of the manifest and zan cannot tell what Lake does,
 //! zan first runs `lake build --no-build TARGETS` and plans again.
 //!
+//! With `ZAN_BUILD_ENGINE=native`, zan builds the modules of the plan
+//! itself when it can, and Lake does not run (see the `engine` module).
+//!
 //! With a manifest, `lake build` writes neither `lake-manifest.json` nor
 //! `lean-toolchain` (Lake v4.9.0 to v4.38.0-rc2: a package that the
 //! manifest does not have is an error). With no manifest, Lake writes one
@@ -24,7 +27,8 @@ use zan_cli::args::{BuildArgs, GlobalArgs};
 use zan_errors::{Diagnostic, Exit};
 
 use crate::Output;
-use crate::gate::{Again, Allow, Command, Moved, Verdict};
+use crate::engine::Ran;
+use crate::gate::{Again, Allow, Command, Moved, Planned, Verdict};
 use crate::pinned::Hold;
 use crate::plan::{Lakefiles, Project};
 
@@ -39,10 +43,33 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
             return out.error(&crate::missing(&format!("zan build {flag}")), Exit::Usage);
         }
     }
-    let (root, allow) = match gated(args, global, out) {
+    let (mut root, mut allow, mut planned) = match gated(args, global, out) {
         Ok(gated) => gated,
         Err(diagnostic) => return out.finish(Err(diagnostic)),
     };
+    // With the engine on, Lake holds the build lock shared until it stops.
+    let mut lock = None;
+    let mut held = None;
+    while crate::engine::is_on() {
+        let targets = (args.targets.as_slice(), held.take());
+        match crate::engine::build(&root, planned.as_deref(), targets, global, out) {
+            Ok(Ran::Done(code)) => return code,
+            Ok(Ran::Lake(kept)) => {
+                lock = kept;
+                break;
+            }
+            // Another build ran while zan waited. Plan again with the lock.
+            Ok(Ran::Again(kept)) => {
+                held = Some(kept);
+                (root, allow, planned) = match gated(args, global, out) {
+                    Ok(gated) => gated,
+                    Err(diagnostic) => return out.finish(Err(diagnostic)),
+                };
+            }
+            Err(diagnostic) => return out.finish(Err(diagnostic)),
+        }
+    }
+    drop(planned);
     let mut words = vec!["build"];
     words.extend(args.targets.iter().map(String::as_str));
     let vars = frozen_vars(global);
@@ -54,29 +81,31 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
         Some(allow) => check(&args.targets, global, out, allow).map(|_| ()),
         None => Ok(()),
     };
-    match crate::proxy::lake_checked_in(&root, toolchain, &words, vars, global, &mut again) {
+    let ran = crate::proxy::lake_checked_in(&root, toolchain, &words, vars, global, &mut again);
+    drop(lock);
+    match ran {
         Ok(status) => crate::proxy::exit(status),
         Err(diagnostic) => out.finish(Err(diagnostic)),
     }
 }
 
-/// The directory where Lake runs, after the checks before the build, and
-/// the packages that Lake can compile. With `ZAN_BUILD_GATE=0`, zan does
-/// not check the plan, and there are no packages.
-fn gated(
-    args: &BuildArgs,
-    global: &GlobalArgs,
-    out: &Output,
-) -> Result<(PathBuf, Option<Allow>), Diagnostic> {
+/// What [`gated`] gives: the directory where Lake runs, the packages that
+/// Lake can compile, and the plan that the gate checked.
+type Gated = (PathBuf, Option<Allow>, Option<Box<Planned>>);
+
+/// The directory where Lake runs, after the checks before the build, the
+/// packages that Lake can compile, and the plan that the gate checked.
+/// With `ZAN_BUILD_GATE=0`, zan does not check the plan, and there are no
+/// packages and no plan.
+fn gated(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> Result<Gated, Diagnostic> {
     let root = root(global)?;
     hold(&root, global, "`zan build`")?;
-    checked(
-        &root,
-        &args.targets,
-        args.allow_build.as_deref(),
-        global,
-        out,
-    )
+    if crate::gate::is_off() {
+        return Ok((root, None, None));
+    }
+    let allow = Allow::load(args.allow_build.as_deref(), &root)?;
+    let (root, planned) = check(&args.targets, global, out, &allow)?;
+    Ok((root, Some(allow), planned))
 }
 
 /// Load what may build and check the build of `targets` in the workspace
@@ -94,7 +123,7 @@ pub(crate) fn checked(
         return Ok((root.to_path_buf(), None));
     }
     let allow = Allow::load(allow_build, root)?;
-    let root = check(targets, global, out, &allow)?;
+    let (root, _) = check(targets, global, out, &allow)?;
     Ok((root, Some(allow)))
 }
 
@@ -125,13 +154,13 @@ pub(crate) fn hold(root: &Path, global: &GlobalArgs, command: &str) -> Result<()
 }
 
 /// Plan the build of `targets` and check it. Give the directory where
-/// Lake runs, or the error of the gate.
+/// Lake runs and the plan, or the error of the gate.
 fn check(
     targets: &[String],
     global: &GlobalArgs,
     out: &Output,
     allow: &Allow,
-) -> Result<PathBuf, Diagnostic> {
+) -> Result<(PathBuf, Option<Box<Planned>>), Diagnostic> {
     match crate::plan::load(global, "the build") {
         Ok(project) => check_project(
             project,
@@ -142,22 +171,24 @@ fn check(
         ),
         Err(d) => {
             cannot_plan(out, d.message());
-            root(global)
+            Ok((root(global)?, None))
         }
     }
 }
 
 /// Plan the build of `targets` in `project` and check it. With no
 /// targets, this is the build of the default targets. `command` is the
-/// command of zan for the hints. Give the directory where Lake runs, or
-/// the error of the gate.
+/// command of zan for the hints. Give the directory where Lake runs and
+/// the plan that the gate checked, or the error of the gate. There is no
+/// plan when zan cannot make one, or when a checkout is not at the commit
+/// of the manifest.
 pub(crate) fn check_project(
     mut project: Project,
     targets: &[String],
     command: &Command,
     (global, out): (&GlobalArgs, &Output),
     allow: &Allow,
-) -> Result<PathBuf, Diagnostic> {
+) -> Result<(PathBuf, Option<Box<Planned>>), Diagnostic> {
     for warning in allow.unknown(&project.ws, &project.root) {
         out.warn(&warning);
     }
@@ -167,11 +198,12 @@ pub(crate) fn check_project(
         }
         _ => Vec::new(),
     };
+    let mut exact = true;
     let (mut plan, mut reports) = match zan_plan::plan_with_reports(&mut project.loaded, targets) {
         Ok(planned) => planned,
         Err(e) => {
             cannot_plan(out, &e.to_string());
-            return Ok(project.root);
+            return Ok((project.root, None));
         }
     };
     if !movers.is_empty() && matches!(command, Command::Check(_)) {
@@ -180,14 +212,14 @@ pub(crate) fn check_project(
             out,
             "a dependency is not at the commit of lake-manifest.json",
         );
-        return Ok(project.root);
+        return Ok((project.root, None));
     }
     if !movers.is_empty() {
         match crate::gate::moved((&project, &reports), &movers, allow, command, global, out) {
             Moved::Stop(diagnostic) => return Err(diagnostic),
             Moved::Skip(why) => {
                 cannot_plan(out, &why);
-                return Ok(project.root);
+                return Ok((project.root, None));
             }
             Moved::Unsure(why) => {
                 let root = project.root.clone();
@@ -199,7 +231,7 @@ pub(crate) fn check_project(
                     (why, global.quiet == 0),
                 ) {
                     Again::Plan(again) => {
-                        crate::gate::Planned {
+                        Planned {
                             project,
                             plan,
                             reports,
@@ -211,7 +243,7 @@ pub(crate) fn check_project(
                         if let Some(warning) = warning {
                             out.warn(&warning);
                         }
-                        return Ok(root);
+                        return Ok((root, None));
                     }
                 }
             }
@@ -222,6 +254,8 @@ pub(crate) fn check_project(
                     }
                 }
                 ignore.apply(&mut plan);
+                // The plan leaves out what Lake does with these checkouts.
+                exact = false;
             }
         }
     }
@@ -245,7 +279,15 @@ pub(crate) fn check_project(
                     out.note(why);
                 }
             }
-            Ok(project.root)
+            let root = project.root.clone();
+            let planned = exact.then(|| {
+                Box::new(Planned {
+                    project,
+                    plan,
+                    reports,
+                })
+            });
+            Ok((root, planned))
         }
     }
 }

@@ -10,8 +10,6 @@ homepage.workspace = true
 authors.workspace = true
 readme = "../INTERNAL.md"
 exclude = ["tests/**"]
-# Not on crates.io until the zan binary uses the engine.
-publish = false
 
 [dependencies]
 serde_json.workspace = true

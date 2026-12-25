@@ -2007,6 +2007,7 @@ dependencies = [
  "tempfile",
  "terminal_size",
  "windows-sys 0.61.2",
+ "zan-build",
  "zan-cache-lake",
  "zan-cache-mathlib",
  "zan-catalogue",

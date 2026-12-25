@@ -20,9 +20,10 @@ pub fn lock_path(root: &Path) -> PathBuf {
     root.join(".lake").join("zan").join("build.lock")
 }
 
-/// Take the lock for the engine. `options` must be exclusive, and give the
-/// time to wait. `on_wait` gets the process id of the holder, if the lock is
-/// held, before the wait.
+/// Take the build lock of the workspace. `options` give the kind of lock
+/// and the time to wait: exclusive for the engine, shared for a Lake run
+/// that zan starts. `on_wait` gets the process id of the holder, if the
+/// lock is held, before the wait.
 ///
 /// # Errors
 ///
