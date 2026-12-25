@@ -196,6 +196,8 @@ def main():
     failed = [row for row in rows if row["result"] != "pass"]
     if failed:
         sys.exit(f"{len(failed)} of {len(rows)} builds failed")
+    if ctx["mathlib"] and not mathlib_edits(rows):
+        sys.exit("the engine built no edit of a module that imports Mathlib")
 
 
 def run(args, cwd=None, env=None, check=True, timeout=3600):
@@ -580,6 +582,10 @@ class Editor:
             text = ensure_newline(text) + f"theorem zanBad{n} : False := trivial\n"
             what = f"an error in {m}"
         write_keep(path, text)
+        # The mathlib job must show that the engine builds a module that
+        # imports Mathlib itself, not only through other modules.
+        if any(i.split(".")[0] == "Mathlib" for i in graph[m]):
+            what += f"; {m} imports Mathlib"
         return what
 
 
@@ -625,6 +631,16 @@ def importers(graph):
     return out
 
 
+def mathlib_edits(rows):
+    """The edits of a module that imports Mathlib that the engine built
+    with no error."""
+    return [
+        row for row in rows
+        if "imports Mathlib" in row.get("edit", "") and row.get("codes") == "0/0"
+        and str(row.get("zan", "")).startswith("engine") and row["result"] == "pass"
+    ]
+
+
 def write_table(out, args, rows, unstable):
     fallbacks = collections.Counter(row["fallback"] for row in rows if row.get("fallback"))
     engine = sum(1 for row in rows if str(row.get("zan", "")).startswith("engine"))
@@ -636,6 +652,8 @@ def write_table(out, args, rows, unstable):
         + (f": {', '.join(unstable)}." if unstable else "."),
         f"The engine did {engine} of {len(rows)} builds. zan gave {sum(fallbacks.values())} to Lake.",
     ]
+    if args.project == "mathlib":
+        lines.append(f"The engine built {len(mathlib_edits(rows))} edits of a module that imports Mathlib.")
     if fallbacks:
         lines += ["", "| Reason that zan gave | Builds |", "|---|---|"]
         lines += [f"| {reason} | {n} |" for reason, n in fallbacks.most_common()]

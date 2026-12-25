@@ -7,7 +7,9 @@ name: build_engine_real
 # Batteries already there), then makes 20 random edits and
 # builds each with both. It compares each file of `.lake/build` byte for
 # byte. A build that zan gives to Lake fails, except the clean build of
-# Aesop, where Lake can download a build of Batteries first.
+# Aesop, where Lake can download a build of Batteries first. The Mathlib
+# project also runs on macOS, and its job fails if the engine built no
+# edit of a module that imports Mathlib.
 # The jobs measure no times. See .github/build-engine/real.py.
 #
 # The jobs are long, so they run only when the engine or this test changes,
@@ -49,15 +51,23 @@ env:
 
 jobs:
   compare:
-    name: ${{ matrix.project }} with Lean ${{ matrix.tag }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.project }} with Lean ${{ matrix.tag }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         project: [batteries, aesop, mathlib]
         tag: [v4.36.0, v4.37.1]
+        os: [ubuntu-latest]
+        include:
+          - project: mathlib
+            tag: v4.36.0
+            os: macos-latest
+          - project: mathlib
+            tag: v4.37.1
+            os: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,7 +76,7 @@ jobs:
         with:
           save-if: false
       - name: Free disk space
-        if: matrix.project == 'mathlib'
+        if: matrix.project == 'mathlib' && runner.os == 'Linux'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
@@ -91,6 +101,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: real-${{ matrix.project }}-${{ matrix.tag }}
+          name: real-${{ matrix.project }}-${{ matrix.tag }}-${{ matrix.os }}
           path: ${{ runner.temp }}/results
           if-no-files-found: warn
