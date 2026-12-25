@@ -1048,12 +1048,12 @@ fn the_language_server_gets_the_lake_proxy() {
     assert_eq!(line(&ok(&out), "LAKE="), "/my/lake");
 }
 
-/// A Lake that writes each call to `$LAKE_LOG`, and changes the
+/// A Lake that writes each call to `$FAKE_LAKE_LOG`, and changes the
 /// environment as Lake does.
-const FAKE_LAKE: &str = r#"echo "$*" >> "$LAKE_LOG"
+const FAKE_LAKE: &str = r#"echo "$*" >> "$FAKE_LAKE_LOG"
 if [ "$1" = --version ]; then echo "Lake version fake"; exit 0; fi
 if [ "$1" = setup-file ]; then
-  if [ "$3" = - ]; then cat > "$LAKE_LOG.stdin"; fi
+  if [ "$3" = - ]; then cat > "$FAKE_LAKE_LOG.stdin"; fi
   if [ -n "$SETUP_EXIT" ]; then echo "out of date" >&2; exit "$SETUP_EXIT"; fi
   if [ -n "$SETUP_RUN" ]; then eval "$SETUP_RUN"; fi
   printf '%s\n' "$SETUP_ANSWER"
@@ -1122,7 +1122,7 @@ fn lake_version_is_recorded() {
         let out = home
             .command(&lake, &project, &[bin])
             .arg("--version")
-            .env("LAKE_LOG", home.root.join("lake.log"))
+            .env("FAKE_LAKE_LOG", home.root.join("lake.log"))
             .output()
             .unwrap();
         assert_eq!(ok(&out), "Lake version fake\n");
@@ -1139,7 +1139,7 @@ fn lake_env_is_recorded() {
         let mut command = home.command(&lake, &project, path);
         command
             .arg("env")
-            .env("LAKE_LOG", home.root.join("lake.log"));
+            .env("FAKE_LAKE_LOG", home.root.join("lake.log"));
         for (name, value) in extra {
             command.env(name, value);
         }
@@ -1192,7 +1192,7 @@ fn lake_env_runs_the_program_with_the_recorded_environment() {
             .args(["env", "sh", "-c"])
             .arg(r#"echo "$NEW|$LEAN_PATH|${GONE-unset}|$PATH|$*"; exit 3"#)
             .args(["sh", "a b"])
-            .env("LAKE_LOG", home.root.join("lake.log"))
+            .env("FAKE_LAKE_LOG", home.root.join("lake.log"))
             .env("GONE", gone)
             .output()
             .unwrap()
@@ -1232,7 +1232,7 @@ fn lake_env_without_a_workspace_runs_lake() {
         let out = home
             .command(&lake, &project, &[lake.parent().unwrap()])
             .arg("env")
-            .env("LAKE_LOG", home.root.join("lake.log"))
+            .env("FAKE_LAKE_LOG", home.root.join("lake.log"))
             .output()
             .unwrap();
         ok(&out);
@@ -1324,7 +1324,7 @@ fn setup_file_running(
         .command(lake, project, &[lake.parent().unwrap()])
         .args(["setup-file", "B.lean", "-"])
         .args(extra)
-        .env("LAKE_LOG", home.root.join("lake.log"))
+        .env("FAKE_LAKE_LOG", home.root.join("lake.log"))
         .env("SETUP_ANSWER", answer)
         .env("SETUP_RUN", script)
         .env("ZAN_DEBUG_SETUP_FILE", "1")
@@ -1587,7 +1587,7 @@ fn lake_setup_file_records_only_safe_answers() {
         let out = home
             .command(&lake, &project, &[lake.parent().unwrap()])
             .args(["setup-file", "B.lean", "-"])
-            .env("LAKE_LOG", home.root.join("lake.log"))
+            .env("FAKE_LAKE_LOG", home.root.join("lake.log"))
             .env("SETUP_EXIT", "3")
             .stdin(Stdio::null())
             .output()
@@ -1620,6 +1620,45 @@ fn lake_setup_file_records_only_safe_answers() {
 }
 
 #[test]
+fn lake_setup_file_with_no_mode_does_not_build_the_probe() {
+    let home = Home::new();
+    let (project, lake, answer) = setup_project(&home);
+    home.file("p/B.lean", "import A\n");
+    // The header of v4.37.1, the tag that is on with no mode.
+    let toolchain = home
+        .root
+        .join("cache/toolchains-v1/leanprover--lean4---v4.37.1");
+    let mut header = [0u8; 88];
+    header[..5].copy_from_slice(b"olean");
+    header[5] = 4;
+    header[7..13].copy_from_slice(b"4.37.1");
+    header[40..80].copy_from_slice(b"6be762c4573d467cf3159beda61a8e74cc269a36");
+    fs::write(toolchain.join("lib/lean/Init.olean"), header).unwrap();
+    // A `lean` that counts its runs: a compile of the probe would run it.
+    home.program(
+        "v4.37.1",
+        "lean",
+        "echo run >> \"$(dirname \"$0\")/../lean-runs\"; exit 1\n",
+    );
+    // The header as the language server writes it.
+    let header = r#"{"imports":[{"importAll":false,"isExported":false,"isMeta":false,"module":"A"}],"isModule":false}"#;
+    let out = setup_file(&home, &project, &lake, &answer, header, &[]);
+    assert_eq!(ok(&out), format!("{answer}\n"));
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("zan: setup-file: native: declined: probe: not built"),
+        "{stderr}"
+    );
+    assert_eq!(calls(&home), 1, "Lake gives the answer");
+    assert!(
+        !toolchain.join("lean-runs").exists(),
+        "zan compiled the probe"
+    );
+    assert!(!home.root.join("cache/tools-v1/probe").exists(), "{stderr}");
+    assert!(!project.join(".lake/zan/probe").exists(), "{stderr}");
+}
+
+#[test]
 fn lake_setup_file_with_a_change_while_lake_runs() {
     let home = Home::new();
     let (project, lake, answer) = setup_project(&home);
@@ -1630,9 +1669,12 @@ fn lake_setup_file_with_a_change_while_lake_runs() {
         let out = setup_file_running(&home, &project, &lake, &answer, HEADER, &[], script);
         assert_eq!(ok(&out), format!("{answer}\n"));
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        // On v4.37.1 zan first tries its own answer, and the fake
+        // toolchain makes it decline.
         let lines: Vec<&str> = stderr
             .lines()
             .filter_map(|line| line.strip_prefix("zan: setup-file: "))
+            .filter(|line| !line.starts_with("native: declined: "))
             .collect();
         assert_eq!(lines.len(), 1, "{stderr}");
         lines[0].split(" (").next().unwrap().to_owned()
@@ -1746,7 +1788,7 @@ fn serve(
     command
         .arg("serve")
         .args(args)
-        .env("LAKE_LOG", home.root.join("lake.log"))
+        .env("FAKE_LAKE_LOG", home.root.join("lake.log"))
         .env("GONE", "x")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1875,10 +1917,10 @@ fn lake_serve_with_server_args_runs_lake() {
 
 /// A Lake that makes a small Mathlib on `lake env`, as the real Lake
 /// clones a package of the manifest that is not on disk. It writes its
-/// arguments to `$LAKE_LOG`. `lake exe` fails if the file `fail` is in
+/// arguments to `$FAKE_LAKE_LOG`. `lake exe` fails if the file `fail` is in
 /// the project, and other commands fail.
 const CLONING_LAKE: &str = r#"
-printf '%s\n' "$*" >> "$LAKE_LOG"
+printf '%s\n' "$*" >> "$FAKE_LAKE_LOG"
 if [ "$1" = exe ]; then
   if [ -e fail ]; then exit 7; fi
   exit 0
@@ -1914,7 +1956,7 @@ fn lake_exe_cache_get_in_a_fresh_clone_lets_lake_clone_the_packages() {
     let out = home
         .command(&lake, &project, &[bin])
         .args(["exe", "cache", "get"])
-        .env("LAKE_LOG", &log)
+        .env("FAKE_LAKE_LOG", &log)
         .env("MATHLIB_CACHE_GET_URL", server.url())
         .output()
         .unwrap();
@@ -1979,7 +2021,7 @@ fn a_lake_run_lets_the_next_cache_get_skip_lake() {
         let out = home
             .command(&lake, &project, &[bin])
             .args(["exe", "cache", "get"])
-            .env("LAKE_LOG", &log)
+            .env("FAKE_LAKE_LOG", &log)
             .env("MATHLIB_CACHE_GET_URL", server.url())
             .output()
             .unwrap();
@@ -2307,7 +2349,7 @@ fn cache_get_clones_the_packages_itself_and_keeps_local_changes() {
     home.program(
         "v4.37.1",
         "lake",
-        "printf '%s\\n' \"$*\" >> \"$LAKE_LOG\"\nexit 7\n",
+        "printf '%s\\n' \"$*\" >> \"$FAKE_LAKE_LOG\"\nexit 7\n",
     );
     home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
@@ -2316,7 +2358,7 @@ fn cache_get_clones_the_packages_itself_and_keeps_local_changes() {
     let out = output_within(
         home.command(Path::new(BIN), &project, &[bin])
             .args(["cache", "get"])
-            .env("LAKE_LOG", &log)
+            .env("FAKE_LAKE_LOG", &log)
             .env("ZAN_OFFLINE", "1"),
     );
     let stderr = text(&out.stderr);
@@ -2365,7 +2407,7 @@ fn cache_get_lets_lake_clone_when_the_manifest_is_not_enough() {
         let out = output_within(
             home.command(Path::new(BIN), &project, &[bin])
                 .args(["cache", "get"])
-                .env("LAKE_LOG", &log)
+                .env("FAKE_LAKE_LOG", &log)
                 .env("MATHLIB_CACHE_GET_URL", server.url())
                 .envs(vars.iter().copied()),
         );
@@ -2780,7 +2822,7 @@ fn ctrl_c_after_lake_stops_the_download() {
     let log = home.root.join("lake.log");
     let server = Server::start(&ltar_body(), Answer::Stall);
     let mut command = get_from(&home, &server, "http://127.0.0.1:9");
-    command.env("LAKE_LOG", &log);
+    command.env("FAKE_LAKE_LOG", &log);
     let out = interrupt_when(&mut command, || server.requests() > 0);
     let stderr = text(&out.stderr);
     assert_eq!(out.status.signal(), Some(2), "{stderr}");
@@ -2803,7 +2845,7 @@ fn ignored_ctrl_c_stays_ignored_after_lake() {
     let log = home.root.join("lake.log");
     let server = Server::start(&ltar_body(), Answer::Late);
     let mut zan = get_from(&home, &server, "http://127.0.0.1:9");
-    zan.env("LAKE_LOG", &log);
+    zan.env("FAKE_LAKE_LOG", &log);
     // `exec` keeps the process, so the signal goes to zan.
     let mut command = Command::new("/bin/sh");
     command
@@ -3034,7 +3076,7 @@ fn the_build_gate_does_not_compile_the_probe_after_lake_checks_out() {
         "v4.38.0-rc2",
         "lake",
         &format!(
-            r#"echo "$*" >> "$LAKE_LOG"
+            r#"echo "$*" >> "$FAKE_LAKE_LOG"
 if [ "$2" = --no-build ]; then
   printf '%s\n' {REV} > .lake/packages/mathlib/.git/HEAD
   printf 'import Lake\nopen Lake DSL\npackage mathlib\n' > .lake/packages/mathlib/lakefile.lean
@@ -3059,7 +3101,7 @@ fi
             .command(&lake, &project, &[bin])
             .arg("build")
             .env("ZAN_BUILD_GATE", "1")
-            .env("LAKE_LOG", &log)
+            .env("FAKE_LAKE_LOG", &log)
             .output()
             .unwrap();
         let stderr = text(&out.stderr);

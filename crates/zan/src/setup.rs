@@ -5,8 +5,9 @@
 //! workspace, builds the imports and writes a `ModuleSetup` as JSON. This
 //! takes seconds on a large project, also when nothing changed.
 //!
-//! zan can compute this answer itself (see [`native`]), but that path is
-//! off by default. When Lake answers with exit code 0, zan records the
+//! zan can compute this answer itself (see [`native`]). By default it does
+//! so only for the toolchain tags that the replay checked, and it runs Lake
+//! when it declines. When Lake answers with exit code 0, zan records the
 //! answer. The next time, zan gives the recorded
 //! answer and does not start Lake, if all the inputs of Lake are the same:
 //!
