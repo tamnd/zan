@@ -135,7 +135,7 @@ fn create(
     // `--mathlib=<rev>` with a revision that is not empty.
     let rev = request.mathlib.filter(|rev| !rev.is_empty());
 
-    let mut chosen = choose(&cx, &dir, global, request.mathlib)?;
+    let mut chosen = choose(&cx, &dir, global, request.mathlib, out)?;
     // The real `lake init` also gets Mathlib, so zan does not run
     // `lake update` after it. zan gets the build files after it.
     let delegated = rev.is_none() && needs_lake(&chosen.name);
@@ -563,7 +563,8 @@ fn target(request: &Request<'_>, cwd: &Path) -> Result<(PathBuf, String), Diagno
 /// The toolchain for a package in `dir`.
 ///
 /// `--mathlib` without a toolchain from the user selects the release of
-/// the Mathlib tag, or the newest stable release. Otherwise zan finds the
+/// the Mathlib tag, the toolchain of another Mathlib revision, or the
+/// newest stable release. Otherwise zan finds the
 /// active toolchain for `dir`, as a proxy does. If there is none, zan uses
 /// the newest stable release. A channel becomes its release, so
 /// `lean-toolchain` always names a release.
@@ -572,6 +573,7 @@ fn choose(
     dir: &Path,
     global: &GlobalArgs,
     mathlib: Option<&str>,
+    out: &Output,
 ) -> Result<Chosen, Diagnostic> {
     let zan_toolchain = std::env::var("ZAN_TOOLCHAIN").ok();
     let elan_toolchain = std::env::var("ELAN_TOOLCHAIN").ok();
@@ -584,10 +586,15 @@ fn choose(
 
     let name = match mathlib {
         Some(rev) if !from_user => {
+            // The build files of Mathlib only fit its own toolchain, so
+            // zan looks at the toolchain of a revision that is no release.
             let text = if is_release_tag(rev) {
                 format!("leanprover/lean4:{rev}")
-            } else {
+            } else if rev.is_empty() {
                 "stable".to_owned()
+            } else {
+                update::mathlib_toolchain(cx, dir, rev, global, out)?
+                    .map_or_else(|| "stable".to_owned(), |toolchain| toolchain.to_string())
             };
             ToolchainName::Remote(
                 zan_toolchain::canonical(&text, start, cx.catalogue())
