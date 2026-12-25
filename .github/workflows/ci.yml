@@ -21,6 +21,8 @@ env:
   RUST_BACKTRACE: short
   RUSTFLAGS: -D warnings
 
+# GitHub gives us only a few macOS runners at a time. A pull request uses one
+# of them, for the tests. The other macOS jobs run on main.
 jobs:
   fmt:
     name: Format
@@ -40,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,7 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -268,6 +270,7 @@ jobs:
     # store, and `lake` failed at times with "Library not loaded" on macOS.
     # The test installs a real toolchain, runs the steps of an install 50
     # times with the real lake, and repairs a toolchain of zan 0.0.4.
+    if: github.event_name != 'pull_request'
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -294,7 +297,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]' || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -317,9 +320,12 @@ jobs:
     steps:
       - name: Check that all jobs passed
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
+          EVENT: ${{ github.event_name }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "${RESULTS}"
-          if echo "${RESULTS}" | grep -qE '"(failure|cancelled|skipped)"'; then
-            exit 1
-          fi
+          jq 'map_values(.result)' <<< "${NEEDS}"
+          # Only a pull request may skip a job, and only this one.
+          jq -e --arg event "${EVENT}" 'to_entries | all(
+            .value.result == "success" or
+            (.key == "macos-dyld" and .value.result == "skipped" and $event == "pull_request")
+          )' <<< "${NEEDS}"
