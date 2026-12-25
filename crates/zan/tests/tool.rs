@@ -4,8 +4,11 @@
 
 #![cfg(unix)]
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -192,7 +195,9 @@ impl Ws {
     }
 
     fn run(&self, dir: &str, args: &[&str]) -> Output {
-        self.zan(dir, args).output().unwrap()
+        let mut command = self.zan(dir, args);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        ended(command.spawn().unwrap())
     }
 
     /// Run the tool in the project and check that it is the one of commit
@@ -208,8 +213,18 @@ impl Ws {
     fn start_held(&self) -> Child {
         self.write("hold", "");
         let _ = fs::remove_file(self.root.join("pid"));
-        let child = self
-            .zan("demo", &["tool", "run", "repl"])
+        let mut command = self.zan("demo", &["tool", "run", "repl"]);
+        // A shell starts a command in the background with SIGINT ignored,
+        // and zan keeps it ignored. The test can run that way too.
+        #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
+        // SAFETY: `signal` is safe between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let child = command
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -238,6 +253,24 @@ impl Ws {
             .collect()
     }
 
+    /// What is in `tmp/` and in the bucket of the tool, for a failure.
+    fn left(&self) -> String {
+        let bucket = Path::new(TOOL).parent().unwrap();
+        let mut dirs = vec![self.root.join("home/cache/tmp"), self.root.join(bucket)];
+        let mut text = String::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = path.strip_prefix(&self.root).unwrap();
+                writeln!(text, "{}", name.display()).unwrap();
+                if path.is_dir() && name.components().count() < 8 {
+                    dirs.push(path);
+                }
+            }
+        }
+        text
+    }
+
     fn gc(&self, args: &[&str]) -> Value {
         let args = [&["--json", "gc"], args].concat();
         let output = self.run("demo", &args);
@@ -249,6 +282,19 @@ impl Ws {
             .find(|event| event["tools"].is_u64())
             .unwrap()
     }
+}
+
+/// Wait for the end of a process, but not for ever.
+fn ended(child: Child) -> Output {
+    let pid = child.id().to_string();
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::spawn(move || send.send(child.wait_with_output()));
+    recv.recv_timeout(Duration::from_secs(120))
+        .unwrap_or_else(|_| {
+            signal("-KILL", &pid);
+            panic!("zan did not stop");
+        })
+        .unwrap()
 }
 
 fn until(what: &str, done: impl Fn() -> bool) {
@@ -276,7 +322,7 @@ fn the_tool_gets_the_environment_of_the_project() {
         .stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
     child.stdin.take().unwrap().write_all(b"{}\n").unwrap();
-    let output = child.wait_with_output().unwrap();
+    let output = ended(child);
     let root = ws.root.display();
     assert_eq!(
         text(&output.stdout),
@@ -428,8 +474,8 @@ fn two_runs_at_once_build_one_time() {
         .unwrap();
     std::thread::sleep(Duration::from_millis(200));
     fs::remove_file(ws.root.join("held")).unwrap();
-    let second = second.wait_with_output().unwrap();
-    let first = first.wait_with_output().unwrap();
+    let second = ended(second);
+    let first = ended(first);
     assert_eq!(first.status.code(), Some(7), "{first:?}");
     assert_eq!(second.status.code(), Some(7), "{second:?}");
     assert_eq!(ws.builds(), 1);
@@ -438,10 +484,10 @@ fn two_runs_at_once_build_one_time() {
 #[test]
 fn ctrl_c_stops_the_build() {
     let ws = Ws::new();
-    let mut child = ws.start_held();
+    let child = ws.start_held();
     let lake = fs::read_to_string(ws.root.join("pid")).unwrap();
     signal("-INT", &child.id().to_string());
-    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(ended(child).status.code(), Some(130));
     assert!(!signal("-0", lake.trim()), "lake still runs");
     assert_eq!(ws.work(), [""; 0].map(PathBuf::from));
     assert!(!ws.root.join(TOOL).exists());
@@ -465,7 +511,7 @@ fn a_lake_of_a_killed_zan_cannot_change_a_later_build() {
     let ws = Ws::new();
     let mut child = ws.start_held();
     child.kill().unwrap();
-    child.wait().unwrap();
+    ended(child);
     let old = ws.work();
     assert_eq!(old.len(), 1);
     ws.commit("2");
@@ -520,7 +566,7 @@ fn a_kill_during_the_clone_leaves_nothing_to_run() {
         .unwrap();
     until("the fetch starts", || ws.root.join("held").exists());
     child.kill().unwrap();
-    child.wait().unwrap();
+    ended(child);
     assert!(!ws.root.join(TOOL).exists());
     assert_eq!(ws.builds(), 0);
     fs::remove_file(ws.root.join("held")).unwrap();
@@ -546,7 +592,7 @@ fn a_kill_near_the_rename_never_leaves_a_bad_tool() {
         until("Lake ends", || ws.root.join("ended").exists());
         std::thread::sleep(Duration::from_millis(round * 4));
         child.kill().unwrap();
-        child.wait().unwrap();
+        ended(child);
         // The tool of another commit shows if zan runs an old program.
         if ws.root.join(format!("{TOOL}.ok")).exists() {
             after += 1;
@@ -557,10 +603,15 @@ fn a_kill_near_the_rename_never_leaves_a_bad_tool() {
         }
         // gc removes what is left and the tool, so each round builds.
         ws.gc(&["--keep-days", "0"]);
-        until("gc removes the rest", || {
+        let start = Instant::now();
+        while !ws.work().is_empty() || tool.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "round {round}: gc leaves\n{}",
+                ws.left()
+            );
             ws.gc(&["--keep-days", "0"]);
-            ws.work().is_empty() && !tool.exists()
-        });
+        }
     }
     assert_eq!(before + after, 25);
     ws.check("1");
@@ -590,6 +641,26 @@ fn a_directory_with_no_marker_never_runs() {
     assert_eq!(ws.builds(), 1);
 }
 
+/// gc removes a tool directory with no marker at once, for each point where
+/// a build can stop.
+#[test]
+fn gc_removes_a_directory_with_no_marker() {
+    let ws = Ws::new();
+    let tool = ws.root.join(TOOL);
+    // Make the store.
+    ws.check("1");
+    assert_eq!(ws.gc(&["--keep-days", "0"])["tools"], 1);
+    for mode in [None, Some(0o755), Some(0o555)] {
+        fs::create_dir_all(&tool).unwrap();
+        if let Some(mode) = mode {
+            fs::write(tool.join("repl"), "x").unwrap();
+            fs::set_permissions(tool.join("repl"), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(ws.gc(&[])["tools"], 1);
+        assert!(!tool.exists(), "{mode:?}: {}", ws.left());
+    }
+}
+
 #[test]
 fn gc_keeps_a_tool_in_use_and_a_new_one() {
     let ws = Ws::new();
@@ -617,7 +688,7 @@ fn gc_keeps_a_tool_in_use_and_a_new_one() {
     assert!(output.status.success(), "{output:?}");
     assert!(ws.root.join(TOOL).join("repl").is_file());
     drop(child.stdin.take());
-    assert_eq!(child.wait().unwrap().code(), Some(7));
+    assert_eq!(ended(child).status.code(), Some(7));
 
     let gc = ws.gc(&["--keep-days", "0", "--dry-run"]);
     assert_eq!(gc["tools"], 1);
