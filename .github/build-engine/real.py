@@ -87,7 +87,7 @@ USE_MODULES = {
     "Use/C1.lean": "import Mathlib.Data.List.Basic\n\n"
     "def Use.c1 (l : List ℕ) : ℕ := l.length + 1\n\n"
     "theorem Use.c1_pos (l : List ℕ) : 0 < Use.c1 l := Nat.succ_pos _\n",
-    "Use/C2.lean": "import Use.C1\nimport Mathlib.Logic.Basic\n\n"
+    "Use/C2.lean": "import Use.C1\nimport Mathlib.Logic.Function.Basic\n\n"
     "theorem Use.c2 (p q : Prop) (hp : p) (hq : q) : p ∧ q := ⟨hp, hq⟩\n",
     "Use/C3.lean": "import Use.C2\nimport Use.B4\nimport Use.A4\n\ntheorem Use.c3 : 0 < Use.c1 [] := Use.c1_pos []\n",
 }
