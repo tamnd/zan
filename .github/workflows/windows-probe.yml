@@ -8,11 +8,8 @@ on:
     inputs:
       versions:
         description: Lean versions as a JSON list, for example ["4.37.1"]
-        default: '["4.37.1"]'
+        default: '["4.36.0", "4.37.1", "4.38.0-rc2"]'
         type: string
-  # Only while this branch has no pull request.
-  push:
-    branches: [probe-windows]
   pull_request:
     paths:
       - crates/zan-probe/**
@@ -40,7 +37,7 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        lean: ${{ fromJSON(inputs.versions || '["4.37.1"]') }}
+        lean: ${{ fromJSON(inputs.versions || '["4.36.0", "4.37.1", "4.38.0-rc2"]') }}
     defaults:
       run:
         shell: bash
