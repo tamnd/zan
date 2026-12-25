@@ -127,6 +127,9 @@ fn create(
     let cx = Context::new(global)?;
     let (dir, name_text) = target(request, &cx.cwd)?;
     let name = PackageName::parse(&name_text).map_err(|e| e.to_diagnostic())?;
+    if template.is_math() {
+        name.check_mathlib().map_err(|e| e.to_diagnostic())?;
+    }
     no_lakefile(&dir)?;
     let lang = if request.lean { Lang::Lean } else { Lang::Toml };
     // `--mathlib=<rev>` with a revision that is not empty.
