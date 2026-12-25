@@ -52,7 +52,7 @@ pub enum ColorArg {
 /// The value of `--link-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LinkModeArg {
-    /// No effect in this version: zan unpacks the files into the project.
+    /// Copy-on-write clones of a tree in the store, for the build files of Mathlib on Linux and macOS.
     Clone,
     /// Hard links to one copy in the store, for the build files of Mathlib on Linux.
     Hardlink,
@@ -141,11 +141,14 @@ pub struct GlobalArgs {
 
     /// How `zan cache get` puts the Mathlib build files into a project.
     ///
-    /// `hardlink` links them from the store, only on Linux. `copy` replaces
-    /// each linked build file of the project by its own copy, also with
-    /// `--needed` or a list of modules. In all other cases zan unpacks the
-    /// files into the project. On Windows, a note says that zan does not
-    /// link.
+    /// With no mode, zan clones the files from a tree in the store if the
+    /// store and the project are on XFS or btrfs, and unpacks them in all
+    /// other cases. `clone` clones them on each file system that can, for
+    /// example APFS. `hardlink` links them from the store, only on Linux.
+    /// `copy` unpacks the files into the project and does not clone. It
+    /// also replaces each linked build file of the project by its own
+    /// copy, also with `--needed` or a list of modules. On Windows zan
+    /// does not clone or link, and a note says so.
     #[arg(long, global = true, value_name = "MODE", env = "ZAN_LINK_MODE")]
     pub link_mode: Option<LinkModeArg>,
 
