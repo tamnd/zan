@@ -9,7 +9,7 @@ ls -la /zan; find /zan -name '*.lock' | head -40
 sudo useradd -m other; sudo chown -R root:root /zan; sudo chmod -R go-w,a+rX /zan
 sudo cp "$OLD" /usr/local/bin/zan-old; sudo cp "$NEW" /usr/local/bin/zan-new
 as() { local b=$1 d=$2; shift 2
-  echo "::group::$b $*"; sudo -u other env HOME=/home/other ZAN_CACHE_DIR=/zan ${X:-A=1} sh -c 'cd "$1"; shift; "$@"' sh "$d" "$b" "$@" > /tmp/out 2>&1; local c=$?
+  echo "::group::$b $*"; sudo -u other env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/other ZAN_CACHE_DIR=/zan ${X:-A=1} sh -c 'cd "$1"; shift; "$@"' sh "$d" "$b" "$@" > /tmp/out 2>&1; local c=$?
   tail -30 /tmp/out; echo "::endgroup::"; echo "RESULT $S | $b $* | exit $c"; grep -E '^(error|warning|hint|  cause)' /tmp/out | sort | uniq -c | head -12; }
 all() { for b in zan-old zan-new; do
     sudo rm -rf /c; sudo mkdir -m 777 /c; sudo cp -r /w/base /c/p; sudo chown -R other /c/p
@@ -24,4 +24,4 @@ sudo mount --bind /zan /zan; sudo mount -o remount,ro,bind /zan; S="read-only mo
 echo "== a new store that cannot be made"
 sudo umount /zan; S="no store"; for b in zan-old zan-new; do X=ZAN_CACHE_DIR=/root-only/zan; sudo mkdir -p /root-only; as $b /c toolchain list; as $b /c new z; done
 echo "== a gc of the owner while another user holds the lock"
-X=A=1; sudo -u other flock -s /zan/.prune.lock sleep 20 & sleep 1; time sudo env ZAN_CACHE_DIR=/zan /usr/local/bin/zan-new cache prune; wait
+X=A=1; ls -la /zan/.lock; sudo -u other flock -s /zan/.lock sleep 20 & sleep 1; time sudo env ZAN_CACHE_DIR=/zan /usr/local/bin/zan-new cache prune; wait
