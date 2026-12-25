@@ -1,0 +1,87 @@
+name: build_engine_real
+
+# `ZAN_BUILD_ENGINE=native zan build` against `lake build` on real
+# projects: Batteries, Aesop with Batteries as a Git dependency, and a new
+# project on Mathlib with the build files from the cache. Each job builds
+# its project clean with Lake and with zan, then makes 20 random edits and
+# builds each with both. It compares each file of `.lake/build` byte for
+# byte and counts how often zan gives the build to Lake, with the reason.
+# The jobs measure no times. See .github/build-engine/real.py.
+on:
+  pull_request:
+    paths:
+      - .github/build-engine/real.py
+      - .github/workflows/build-engine-real.yml
+  workflow_dispatch:
+    inputs:
+      edits:
+        description: "The number of random edits of each project"
+        required: false
+        default: "20"
+        type: string
+      seed:
+        description: "The seed of the edits"
+        required: false
+        default: "20261225"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  compare:
+    name: ${{ matrix.project }} with Lean ${{ matrix.tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        project: [batteries, aesop, mathlib]
+        tag: [v4.36.0, v4.37.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Free disk space
+        if: matrix.project == 'mathlib'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Build zan
+        run: |
+          cargo build --release --locked -p zan
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/zan "$RUNNER_TEMP/bin/"
+          rm -rf target
+      - name: Compare the builds
+        env:
+          PROJECT: ${{ matrix.project }}
+          TAG: ${{ matrix.tag }}
+          EDITS: ${{ inputs.edits || '20' }}
+          SEED: ${{ inputs.seed || '20261225' }}
+        run: |
+          python3 -I .github/build-engine/real.py "$RUNNER_TEMP/bin/zan" "$PROJECT" "$TAG" \
+            "$RUNNER_TEMP/work" "$RUNNER_TEMP/results" --edits "$EDITS" --seed "$SEED"
+      - name: Show the table
+        if: always()
+        run: cat "$RUNNER_TEMP/results/table.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: real-${{ matrix.project }}-${{ matrix.tag }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
