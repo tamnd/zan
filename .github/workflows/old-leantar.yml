@@ -12,7 +12,12 @@ name: old_leantar
 # - Lake finds the build files of zan up to date (`lake build --no-build`),
 #   and its `get` after zan changes no byte;
 # - a `zan cache get` after Lake unpacks nothing
-#   (.github/old-leantar/check.py).
+#   (.github/old-leantar/check.py);
+# - Mathlib's own program wants the same .ltar names as zan
+#   (.github/old-leantar/names.py).
+#
+# The job `names` checks the names for each Mathlib tag of v4.25.0-rc2 to
+# v4.29.1, on Linux (.github/old-leantar/names.sh).
 #
 # Mathlib's own `get` runs with the real Lake of the toolchain, as the
 # `lake` proxy of zan would run `zan cache get` in its place. It reads the
@@ -23,6 +28,7 @@ on:
       - crates/zan/src/leantar.rs
       - crates/zan/src/cache_get.rs
       - crates/zan-cache-mathlib/src/lib.rs
+      - crates/zan-cache-mathlib/src/location.rs
       - crates/zan-cache-mathlib/src/unpack.rs
       - .github/old-leantar/**
       - .github/workflows/old-leantar.yml
@@ -88,13 +94,22 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/m"
-          zan --json cache get > "$RUNNER_TEMP/zan.json"
+          zan --json cache get > "$RUNNER_TEMP/zan.json" || { cat "$RUNNER_TEMP/zan.json"; exit 1; }
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/check.py" unpack "$RUNNER_TEMP/zan.json"
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/zan.txt"
           "$LAKE" build --no-build Mathlib
           MATHLIB_CACHE_DIR="$ZAN_CACHE_DIR/mathlib-v1" "$LAKE" exe cache get
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/zan-lake.txt"
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" cmp "$RUNNER_TEMP/zan.txt" "$RUNNER_TEMP/zan-lake.txt"
+      - name: The .ltar names of zan and of Mathlib
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/m"
+          names=$RUNNER_TEMP/names
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/names.py" copy "$ZAN_CACHE_DIR/mathlib-v1" "$names"
+          MATHLIB_CACHE_DIR="$names" "$LAKE" exe cache get-
+          MATHLIB_CACHE_DIR="$names" "$LAKE" exe cache clean
+          python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/names.py" cmp "$ZAN_CACHE_DIR/mathlib-v1" "$names"
       - name: Lake, then zan cache get
         run: |
           set -euo pipefail
@@ -103,7 +118,39 @@ jobs:
           MATHLIB_CACHE_DIR="$ZAN_CACHE_DIR/mathlib-v1" "$LAKE" exe cache get
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/lake.txt"
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" cmp "$RUNNER_TEMP/lake.txt" "$RUNNER_TEMP/zan.txt"
-          zan --json cache get > "$RUNNER_TEMP/zan-again.json"
+          zan --json cache get > "$RUNNER_TEMP/zan-again.json" || { cat "$RUNNER_TEMP/zan-again.json"; exit 1; }
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/check.py" fresh "$RUNNER_TEMP/zan-again.json"
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/lake-zan.txt"
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" cmp "$RUNNER_TEMP/lake.txt" "$RUNNER_TEMP/lake-zan.txt"
+
+  names:
+    name: ubuntu-latest, the .ltar names of each Mathlib tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      ZAN_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build zan
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p zan
+          mkdir -p "$RUNNER_TEMP/bin"
+          for name in zan lake lean; do cp target/release/zan "$RUNNER_TEMP/bin/$name"; done
+          rm -rf target
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "ZAN_CACHE_DIR=$RUNNER_TEMP/zc" >> "$GITHUB_ENV"
+      - name: zan cache get and the names of Mathlib for each tag
+        run: |
+          bash .github/old-leantar/names.sh \
+            v4.25.0-rc2 v4.25.0 v4.25.1 v4.25.2 \
+            v4.26.0-rc1 v4.26.0-rc2 v4.26.0 \
+            v4.27.0-rc1 v4.27.0 \
+            v4.28.0-rc1 v4.28.0 v4.28.1 \
+            v4.29.0-rc1 v4.29.0-rc2 v4.29.0-rc3 v4.29.0-rc4 v4.29.0-rc6 \
+            v4.29.0-rc7 v4.29.0-rc8 v4.29.0 v4.29.1

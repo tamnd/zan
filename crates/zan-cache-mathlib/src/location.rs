@@ -5,7 +5,15 @@
 //! at `https://cache.mathlib.org/mathlib4-master/f/<hash>.ltar`. A fork
 //! reads from `master` first and then from the `forks` container, under
 //! its repository and the commit of its checkout.
+//!
+//! Mathlib v4.25.0-rc2 to v4.31.x read from Azure, at
+//! `https://lakecache.blob.core.windows.net/mathlib4/f/<hash>.ltar`, and a
+//! fork reads `f/<repo>/<hash>.ltar` after that. `cache.mathlib.org` does
+//! not have all of their files. For a checkout whose `Cache/Requests.lean`
+//! names that URL, zan reads Azure after the other locations (see
+//! [`Settings::locations_for`]).
 
+use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -16,6 +24,14 @@ pub const CANONICAL_REPO: &str = "leanprover-community/mathlib4";
 
 /// The cache server that Mathlib uses when no variable changes it.
 pub const DEFAULT_BASE_URL: &str = "https://cache.mathlib.org";
+
+/// The cache server of Mathlib v4.25.0-rc2 to v4.31.x, in their
+/// `Cache/Requests.lean`.
+pub const AZURE_URL: &str = "https://lakecache.blob.core.windows.net/mathlib4";
+
+/// The file of the checkout that has the URL of the cache server, relative
+/// to the Mathlib package.
+pub const REQUESTS_FILE: &str = "Cache/Requests.lean";
 
 /// The number of parallel downloads when `MATHLIB_CACHE_PARALLEL_MAX` is
 /// not set. This is the default of `curl --parallel-max`.
@@ -85,6 +101,17 @@ impl Location {
     /// A short name for messages, such as `master`.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// A location on the Azure server ([`AZURE_URL`]). A fork has its
+    /// files under its repository, with the case of the remote, as
+    /// `mkFileURL` of Mathlib makes the URL.
+    fn azure(repo: Option<&str>) -> Self {
+        Location {
+            root: AZURE_URL.to_owned(),
+            label: "azure".to_owned(),
+            files_dir: repo.map_or_else(|| "f".to_owned(), |repo| format!("f/{repo}")),
+        }
     }
 
     /// The URL of the cache file with this name.
@@ -225,6 +252,45 @@ impl Settings {
             })
             .collect()
     }
+}
+
+impl Settings {
+    /// [`Settings::locations`], then the Azure server if the Mathlib
+    /// checkout in `mathlib` reads from it and no variable changes the
+    /// server. The canonical files come first, then those of the fork, as
+    /// in `getFiles` of Mathlib.
+    pub fn locations_for(
+        &self,
+        repo: &str,
+        mathlib: &Path,
+        head: impl FnOnce() -> Option<String>,
+    ) -> Vec<Location> {
+        let mut locations = self.locations(repo, head);
+        let default = self.get_url.is_none()
+            && self.cache_from.is_none()
+            && self.base_url == DEFAULT_BASE_URL;
+        if default && reads_azure(mathlib) {
+            locations.push(Location::azure(None));
+            if repo.to_lowercase() != CANONICAL_REPO {
+                locations.push(Location::azure(Some(repo)));
+            }
+        }
+        locations
+    }
+}
+
+/// Whether `Cache/Requests.lean` of the Mathlib checkout in `mathlib` names
+/// [`AZURE_URL`]. Mathlib v4.25.0-rc2 to v4.31.x do. A file that zan cannot
+/// read counts as no.
+pub fn reads_azure(mathlib: &Path) -> bool {
+    requests_has(mathlib, &format!("\"{AZURE_URL}\""))
+}
+
+/// Whether `Cache/Requests.lean` of the Mathlib checkout in `mathlib` has
+/// `text`. A file that zan cannot read counts as no.
+pub fn requests_has(mathlib: &Path, text: &str) -> bool {
+    fs::read(mathlib.join(REQUESTS_FILE))
+        .is_ok_and(|file| file.windows(text.len()).any(|w| w == text.as_bytes()))
 }
 
 /// Whether `url` is an `http://` URL of another computer.
@@ -413,6 +479,48 @@ mod tests {
                 assert!(!text.contains("token") && !text.contains("sig="), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_checkout_that_names_azure_reads_it_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let urls = |s: &Settings, repo: &str| -> Vec<String> {
+            s.locations_for(repo, dir.path(), || Some("abc".into()))
+                .iter()
+                .map(|l| l.file_url("x.ltar"))
+                .collect()
+        };
+        let (s, _) = settings(&[]);
+        assert_eq!(
+            urls(&s, CANONICAL_REPO),
+            ["https://cache.mathlib.org/mathlib4-master/f/x.ltar"]
+        );
+        fs::create_dir_all(dir.path().join("Cache")).unwrap();
+        fs::write(
+            dir.path().join(REQUESTS_FILE),
+            "    else\n      \"https://lakecache.blob.core.windows.net/mathlib4\"\n",
+        )
+        .unwrap();
+        assert!(reads_azure(dir.path()));
+        assert_eq!(
+            urls(&s, CANONICAL_REPO),
+            [
+                "https://cache.mathlib.org/mathlib4-master/f/x.ltar",
+                "https://lakecache.blob.core.windows.net/mathlib4/f/x.ltar"
+            ]
+        );
+        assert_eq!(
+            urls(&s, "Me/mathlib4"),
+            [
+                "https://cache.mathlib.org/mathlib4-master/f/x.ltar",
+                "https://cache.mathlib.org/mathlib4-forks/f/me/mathlib4/abc/x.ltar",
+                "https://lakecache.blob.core.windows.net/mathlib4/f/x.ltar",
+                "https://lakecache.blob.core.windows.net/mathlib4/f/Me/mathlib4/x.ltar"
+            ]
+        );
+        // A variable that changes the server turns Azure off.
+        let (s, _) = settings(&[("MATHLIB_CACHE_GET_URL", "https://mirror")]);
+        assert_eq!(urls(&s, CANONICAL_REPO), ["https://mirror/f/x.ltar"]);
     }
 
     #[test]

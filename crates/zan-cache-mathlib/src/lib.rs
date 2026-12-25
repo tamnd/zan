@@ -1369,7 +1369,7 @@ impl<'a> Job<'a> {
                 .unwrap_or_else(|| CANONICAL_REPO.to_owned());
             self.cx
                 .settings
-                .locations(&repo, || location::head_commit(&mathlib_dir))
+                .locations_for(&repo, &mathlib_dir, || location::head_commit(&mathlib_dir))
         })
     }
 
