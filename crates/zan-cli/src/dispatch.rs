@@ -87,11 +87,13 @@ pub fn take_toolchain_override(args: &mut Vec<OsString>) -> Result<Option<String
     Ok(Some(name))
 }
 
-/// Rewrites `zanx <tool> [args]` as `zan tool run <tool> -- [args]`.
+/// Rewrites `zanx <tool> [args]` as `zan tool run <tool> -- [args]`, and
+/// `zanx +<toolchain> <tool>` as `zan +<toolchain> tool run <tool> --`.
 pub fn zanx_to_zan(args: Vec<OsString>) -> Vec<OsString> {
-    let mut iter = args.into_iter();
-    let mut out: Vec<OsString> = vec!["zan".into(), "tool".into(), "run".into()];
-    iter.next();
+    let mut iter = args.into_iter().skip(1).peekable();
+    let mut out: Vec<OsString> = vec!["zan".into()];
+    out.extend(iter.next_if(|arg| arg.as_encoded_bytes().first() == Some(&b'+')));
+    out.extend(["tool".into(), "run".into()]);
     if let Some(tool) = iter.next() {
         out.push(tool);
         out.push("--".into());
@@ -159,6 +161,10 @@ mod tests {
         assert_eq!(
             zanx_to_zan(args(&["zanx", "repl", "-x", "--y"])),
             args(&["zan", "tool", "run", "repl", "--", "-x", "--y"])
+        );
+        assert_eq!(
+            zanx_to_zan(args(&["zanx", "+v4.36.0", "repl", "+x"])),
+            args(&["zan", "+v4.36.0", "tool", "run", "repl", "--", "+x"])
         );
         assert_eq!(zanx_to_zan(args(&["zanx"])), args(&["zan", "tool", "run"]));
     }

@@ -22,6 +22,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - New commands `zan cache stage` and `zan cache unstage`: copy build outputs from the Lake cache to a folder, and back. You can build in one CI job and upload in another. `unstage` checks the hash of each file, and stops if a file is damaged.
 - Preview: with `ZAN_BUILD_ENGINE=native`, `zan build` compiles the modules itself and writes the same files as `lake build`. This works for Lean v4.36.0 and v4.37.1 on Linux and macOS. In all other cases zan says why and runs Lake.
+- `zan tool run repl` and `zanx repl` run the REPL of leanprover-community. The first run builds it from source for the toolchain of the project, and later runs start it from the cache. If `repl` has no version for the toolchain, zan names the nearest ones, and `zanx repl@v4.37.0` takes one of them.
 
 ## 0.0.12 - 2026-12-24
 

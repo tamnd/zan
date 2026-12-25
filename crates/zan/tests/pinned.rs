@@ -154,6 +154,11 @@ const ROWS: &[Row] = &[
         changes: false,
         ..row("watch", &["watch"], Start::NoManifest)
     },
+    // `lake env` writes a manifest when there is none.
+    Row {
+        changes: false,
+        ..row("tool run", &["tool", "run", "repl"], Start::NoManifest)
+    },
     // The toolchain stays, and Mathlib gives a new manifest.
     Row {
         changes: false,
