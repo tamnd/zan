@@ -112,6 +112,19 @@ jobs:
           id="$(docker create "ghcr.io/tamnd/zan:$ZAN")"; docker cp "$id:/usr/local/bin/zan" ~/zan
           bash .github/measure-image/odd.sh ~/zan "$LEAN"
 
+  names:
+    if: contains(github.event.head_commit.message, '[names]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          id="$(docker create "ghcr.io/tamnd/zan:$ZAN")"; docker cp "$id:/usr/local/bin/zan" ~/zan
+          bash .github/measure-image/names.sh ~/zan "$LEAN" demo cache archive counterexamples MathlibTest
+
   short:
     if: contains(github.event.head_commit.message, '[short]')
     runs-on: ubuntu-latest
