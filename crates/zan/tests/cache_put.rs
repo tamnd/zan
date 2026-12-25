@@ -373,6 +373,47 @@ fn put_uploads_the_artifacts_and_the_mappings() {
 }
 
 #[test]
+fn a_lakefile_lean_wins_over_a_lakefile_toml() {
+    let f = Fixture::new();
+    // The `lakefile.toml` says platform independent, but Lake uses the
+    // `lakefile.lean`, which keeps the default.
+    fs::write(
+        f.project().join("lakefile.toml"),
+        "name = \"demo\"\nplatformIndependent = true\n",
+    )
+    .unwrap();
+    fs::write(
+        f.project().join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\n\npackage demo\n",
+    )
+    .unwrap();
+    f.git(&["add", "."]);
+    f.git(&["commit", "-q", "-m", "both"]);
+    let s3 = S3::start(None);
+    let args = [
+        "cache",
+        "put",
+        "mappings.jsonl",
+        "--repo",
+        "owner/demo",
+        "--platform",
+        PLATFORM,
+    ];
+    let out = f.run(&s3, &args);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let rev = f.rev();
+    let tc = "leanprover--lean4---v4.38.0-rc2";
+    assert!(
+        s3.object(&format!("/r/owner/demo/pt/{PLATFORM}/tc/{tc}/{rev}.jsonl"))
+            .is_some()
+    );
+    assert!(
+        s3.object(&format!("/r/owner/demo/tc/{tc}/{rev}.jsonl"))
+            .is_none()
+    );
+}
+
+#[test]
 fn different_mappings_stay_without_force_overwrite() {
     let f = Fixture::new();
     let s3 = S3::start(None);

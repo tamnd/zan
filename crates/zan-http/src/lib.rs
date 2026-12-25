@@ -34,12 +34,13 @@ pub mod sigv4;
 mod tls;
 
 pub use body::{Body, Progress};
+pub use bytes::Bytes;
 pub use config::Config;
 pub use error::{Error, ErrorKind, redact_url};
 pub use exchange::{ERROR_BODY_LIMIT, Exchange, Reply};
 pub use mirror::{Mirrored, Mirrors};
 pub use reqwest::{Method, header};
-pub use sigv4::Credentials;
+pub use sigv4::{Credentials, CredentialsError};
 
 use std::collections::HashMap;
 use std::net::IpAddr;

@@ -30,7 +30,7 @@ use std::thread;
 use std::time::Duration;
 
 use zan_http::header::{CONTENT_TYPE, HeaderValue, IF_NONE_MATCH};
-use zan_http::{Client, Credentials, Method, Reply, redact_url};
+use zan_http::{Bytes, Client, Credentials, Method, Reply, redact_url};
 
 use crate::descr::ArtifactDescr;
 use crate::error::Error;
@@ -234,7 +234,7 @@ impl<'a> Putter<'a> {
         }
 
         let mut done = self.upload_all(artifacts, &jobs)?;
-        done.mappings = self.put_mappings(revision_url, mappings)?;
+        done.mappings = self.put_mappings(revision_url, &Bytes::copy_from_slice(mappings))?;
         Ok(done)
     }
 
@@ -307,16 +307,17 @@ impl<'a> Putter<'a> {
             problem,
         })?;
         let len = bytes.len() as u64;
-        Ok((self.put_artifact(url, &bytes)?, len))
+        // A retry shares these bytes and does not copy them.
+        Ok((self.put_artifact(url, &Bytes::from(bytes))?, len))
     }
 
     /// Upload one artifact. Its name is its hash, so an object with the
     /// name has the same bytes.
-    fn put_artifact(&self, url: &str, bytes: &[u8]) -> Result<Stored, Error> {
+    fn put_artifact(&self, url: &str, bytes: &Bytes) -> Result<Stored, Error> {
         let mut conflicts = 0;
         loop {
             let conditional = !self.overwrite && !self.no_conditional.load(Ordering::Relaxed);
-            let reply = self.send_put(url, ARTIFACT_CONTENT_TYPE, bytes.to_vec(), conditional)?;
+            let reply = self.send_put(url, ARTIFACT_CONTENT_TYPE, bytes.clone(), conditional)?;
             match reply.status {
                 _ if reply.is_success() => return Ok(Stored::Uploaded),
                 412 if conditional => return Ok(Stored::Present),
@@ -348,9 +349,9 @@ impl<'a> Putter<'a> {
 
     /// Upload the mappings file. Without overwrite, a file that is on the
     /// service stays, and zan compares it with `bytes`.
-    fn put_mappings(&self, url: &str, bytes: &[u8]) -> Result<MappingsOutcome, Error> {
+    fn put_mappings(&self, url: &str, bytes: &Bytes) -> Result<MappingsOutcome, Error> {
         if self.overwrite {
-            let reply = self.send_put(url, MAPPINGS_CONTENT_TYPE, bytes.to_vec(), false)?;
+            let reply = self.send_put(url, MAPPINGS_CONTENT_TYPE, bytes.clone(), false)?;
             return if reply.is_success() {
                 Ok(MappingsOutcome::Replaced)
             } else {
@@ -362,7 +363,7 @@ impl<'a> Putter<'a> {
             if self.no_conditional.load(Ordering::Relaxed) {
                 return self.put_mappings_after_head(url, bytes);
             }
-            let reply = self.send_put(url, MAPPINGS_CONTENT_TYPE, bytes.to_vec(), true)?;
+            let reply = self.send_put(url, MAPPINGS_CONTENT_TYPE, bytes.clone(), true)?;
             match reply.status {
                 _ if reply.is_success() => return Ok(MappingsOutcome::Uploaded),
                 412 => return self.compare(url, bytes, false),
@@ -384,11 +385,11 @@ impl<'a> Putter<'a> {
 
     /// For a service that does not know `If-None-Match`: ask with `HEAD`
     /// first, and upload only if there is no file.
-    fn put_mappings_after_head(&self, url: &str, bytes: &[u8]) -> Result<MappingsOutcome, Error> {
+    fn put_mappings_after_head(&self, url: &str, bytes: &Bytes) -> Result<MappingsOutcome, Error> {
         let head = self.send(Method::HEAD, url, REVISION_LIMIT)?;
         match head.status {
             404 => {
-                let reply = self.send_put(url, MAPPINGS_CONTENT_TYPE, bytes.to_vec(), false)?;
+                let reply = self.send_put(url, MAPPINGS_CONTENT_TYPE, bytes.clone(), false)?;
                 if reply.is_success() {
                     Ok(MappingsOutcome::Uploaded)
                 } else {
@@ -424,7 +425,7 @@ impl<'a> Putter<'a> {
         &self,
         url: &str,
         content_type: &'static str,
-        bytes: Vec<u8>,
+        bytes: Bytes,
         conditional: bool,
     ) -> Result<Reply, Error> {
         let mut request = self

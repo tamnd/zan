@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::server::{Reply, Server};
-use zan_http::{Client, Config, ErrorKind};
+use zan_http::{Client, Config, Credentials, ErrorKind, Method};
 
 #[test]
 #[allow(unsafe_code)]
@@ -48,6 +48,21 @@ fn this_computer_goes_around_the_proxy() {
     let e = client.get(&server.url("/away")).bytes().unwrap_err();
     assert_eq!(e.kind(), &ErrorKind::Redirect);
     assert!(proxy.requests().is_empty());
+
+    // A signed request over plain HTTP to this computer is direct too, so
+    // the session token does not go to the proxy.
+    let credentials = Credentials::from_user("AKIDX:s3cr3tX", Some("t0kX")).unwrap();
+    let reply = client
+        .exchange(Method::PUT, &server.url("/signed"))
+        .body(b"x".to_vec())
+        .sign(&credentials)
+        .send()
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert!(proxy.requests().is_empty());
+    let signed = server.requests().pop().unwrap();
+    assert_eq!(signed.path, "/signed");
+    assert_eq!(signed.header("x-amz-security-token"), Some("t0kX"));
 
     // Another computer: through the proxy. This shows that the proxy is
     // set for this process.

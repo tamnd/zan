@@ -136,8 +136,11 @@ impl Package {
     /// The package that `--package` names, else the root package.
     fn find(root: &Path, spec: Option<&str>) -> Result<Self, Diagnostic> {
         let Some(spec) = spec.filter(|s| !s.is_empty()) else {
+            // Lake uses `lakefile.lean` when both files are there.
+            let lean = root.join(DEFAULT_CONFIG_FILE).with_extension("lean");
             let toml = root.join(DEFAULT_CONFIG_FILE).with_extension("toml");
             let cache = match std::fs::read_to_string(&toml) {
+                Ok(_) if lean.is_file() => None,
                 Ok(text) => Some(
                     PackageCache::parse(&toml.display().to_string(), &text)
                         .map_err(|e| e.to_diagnostic())?,
@@ -326,16 +329,10 @@ impl Upload {
             .map(|key| key.trim_ascii().to_owned());
         let service = upload_service(args.service.as_deref(), &env, &services, key.is_some())?;
         let token = std::env::var("LAKE_CACHE_SESSION_TOKEN").ok();
-        let credentials = key
-            .as_deref()
-            .and_then(|key| Credentials::from_user(key, token.as_deref()))
-            .ok_or_else(|| {
-                Diagnostic::new(
-                    Code::SettingInvalid,
-                    "`LAKE_CACHE_KEY` must have the form `ID:SECRET`",
-                )
-                .hint("Set `LAKE_CACHE_KEY` to the access key ID, a colon, and the secret key")
-            })?;
+        // `upload_service` refuses an upload without a key.
+        let credentials =
+            Credentials::from_user(key.as_deref().unwrap_or_default(), token.as_deref())
+                .map_err(|e| e.to_diagnostic())?;
         let scope = scope_arg(args)?;
         check_scope(&service, scope.as_ref())?;
         Ok(Self {

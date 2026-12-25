@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use reqwest::Url;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use sha2::{Digest as _, Sha256};
+use zan_errors::{Code, Diagnostic};
 
 /// The region that Lake gives to `curl --aws-sigv4`.
 pub const REGION: &str = "auto";
@@ -43,26 +44,42 @@ impl fmt::Debug for Credentials {
 impl Credentials {
     /// Read a key in the form of `curl --user`, `ID:SECRET`, as Lake gives
     /// `LAKE_CACHE_KEY` to curl. The key splits at the first `:`. A blank
-    /// `token` counts as no token, as in Lake. `None` means that the key
-    /// has no `:`, or that the ID or the secret is empty.
+    /// `token` counts as no token, as in Lake.
     ///
     /// ```
-    /// use zan_http::Credentials;
+    /// use zan_http::{Credentials, CredentialsError};
     /// let c = Credentials::from_user(" id:se:cret ", Some(" ")).unwrap();
     /// assert_eq!(c.id(), "id");
     /// assert!(c.token().is_none());
-    /// assert!(Credentials::from_user("no-colon", None).is_none());
+    /// assert_eq!(Credentials::from_user("no-colon", None), Err(CredentialsError::Form));
     /// ```
-    pub fn from_user(user: &str, token: Option<&str>) -> Option<Self> {
-        let (id, secret) = user.trim_ascii().split_once(':')?;
+    ///
+    /// # Errors
+    ///
+    /// The key has no `:`, the ID or the secret is empty, or the ID, the
+    /// secret or the token has a control character, such as a line break.
+    /// Such a character cannot go in an HTTP header, so the request would
+    /// go out without a signature.
+    pub fn from_user(user: &str, token: Option<&str>) -> Result<Self, CredentialsError> {
+        let (id, secret) = user
+            .trim_ascii()
+            .split_once(':')
+            .ok_or(CredentialsError::Form)?;
         if id.is_empty() || secret.is_empty() {
-            return None;
+            return Err(CredentialsError::Form);
+        }
+        let has_control = |text: &str| text.chars().any(char::is_control);
+        if has_control(id) || has_control(secret) {
+            return Err(CredentialsError::KeyCharacter);
         }
         let token = token
             .map(str::trim_ascii)
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
-        Some(Self {
+        if token.as_deref().is_some_and(has_control) {
+            return Err(CredentialsError::TokenCharacter);
+        }
+        Ok(Self {
             id: id.to_owned(),
             secret: secret.to_owned(),
             token,
@@ -102,6 +119,56 @@ impl Credentials {
         text
     }
 }
+
+/// Why [`Credentials::from_user`] refused a key. The error never holds
+/// the key or the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialsError {
+    /// The key is not `ID:SECRET` with an ID and a secret that are not
+    /// empty.
+    Form,
+    /// The key ID or the secret has a control character.
+    KeyCharacter,
+    /// The session token has a control character.
+    TokenCharacter,
+}
+
+impl CredentialsError {
+    /// The error code.
+    pub fn code(&self) -> Code {
+        Code::SettingInvalid
+    }
+
+    /// The diagnostic to show. It does not show the key or the token.
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let diagnostic = Diagnostic::new(self.code(), self.to_string());
+        match self {
+            Self::Form => diagnostic
+                .hint("Set `LAKE_CACHE_KEY` to the access key ID, a colon, and the secret key"),
+            Self::KeyCharacter => diagnostic.hint(
+                "Set `LAKE_CACHE_KEY` again, without a line break or another control character",
+            ),
+            Self::TokenCharacter => diagnostic.hint(
+                "Set `LAKE_CACHE_SESSION_TOKEN` again, without a line break or another \
+                 control character",
+            ),
+        }
+    }
+}
+
+impl fmt::Display for CredentialsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Form => "`LAKE_CACHE_KEY` must have the form `ID:SECRET`",
+            Self::KeyCharacter => "`LAKE_CACHE_KEY` has a control character, such as a line break",
+            Self::TokenCharacter => {
+                "`LAKE_CACHE_SESSION_TOKEN` has a control character, such as a line break"
+            }
+        })
+    }
+}
+
+impl std::error::Error for CredentialsError {}
 
 /// The SHA-256 of `bytes` in lower-case hex.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -514,6 +581,30 @@ mod tests {
         for part in ["AKIDX", "s3cr3tX", "t0kX"] {
             assert!(!shown.contains(part), "{shown}");
         }
+    }
+
+    #[test]
+    fn control_characters_are_refused() {
+        use CredentialsError::{Form, KeyCharacter, TokenCharacter};
+        for (user, token, error) in [
+            ("AKIDX", None, Form),
+            (":s3cr3tX", None, Form),
+            ("AKIDX:", None, Form),
+            ("AKI\nDX:s3cr3tX", None, KeyCharacter),
+            ("AKIDX:s3cr\r3tX", None, KeyCharacter),
+            ("AKIDX:s3cr3tX", Some("t0k\nX"), TokenCharacter),
+            ("AKIDX:s3cr3tX", Some("t0k\u{7f}X"), TokenCharacter),
+        ] {
+            assert_eq!(Credentials::from_user(user, token), Err(error), "{user:?}");
+            // The error does not show the key or the token.
+            let shown = format!("{}", error.to_diagnostic());
+            for part in ["AKI", "s3cr", "t0k"] {
+                assert!(!shown.contains(part), "{shown}");
+            }
+        }
+        // A line break at the ends is blank space, as in Lake.
+        let creds = Credentials::from_user("AKIDX:s3cr3tX\n", Some("t0kX\n")).unwrap();
+        assert_eq!(creds.token(), Some("t0kX"));
     }
 
     #[test]
