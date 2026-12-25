@@ -201,6 +201,7 @@ impl Input {
         let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
         let toolchain = active::find(cx, global.toolchain.as_deref(), &settings)?;
         let name = toolchain.name.to_string();
+        zan_workspace::lake_version(Some(&name))?;
         let mut targets = Vec::new();
         for &platform in platforms {
             let target =
@@ -245,8 +246,8 @@ impl Input {
 }
 
 /// The import unpacks the build files of Mathlib with the `leantar` of the
-/// toolchain, because it cannot download one. The Lean releases before
-/// v4.30.0 have none.
+/// toolchain, because it cannot download one. The nightly toolchains before
+/// March 2026 have none.
 fn find_leantar(name: &str, dir: Option<&Path>) -> Result<PathBuf, Diagnostic> {
     let Some(dir) = dir else {
         return Err(Diagnostic::new(

@@ -179,6 +179,7 @@ fn toolchain(
 ) -> Result<Option<PathBuf>, Diagnostic> {
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let found = active::find(cx, global.toolchain.as_deref(), &settings)?;
+    zan_workspace::lake_version(Some(&found.name.to_string()))?;
     crate::proxy::note_project(cx, &cx.cwd, &found.name.to_string());
     if let Some((dir, _)) = found.location {
         return Ok(Some(dir));

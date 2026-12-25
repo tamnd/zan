@@ -468,14 +468,14 @@ pub(crate) fn cache_dir(store_root: &Path) -> PathBuf {
 enum Got {
     /// zan did the work.
     Done,
-    /// zan cannot compute the names of the `.ltar` files, for the reason
-    /// in the text. Mathlib's own `lake exe cache get` must do the work.
+    /// zan cannot do the work, for the reason in the text. Mathlib's own
+    /// `lake exe cache get` must do it.
     Mathlib(String),
 }
 
 /// [`mathlib`], and Mathlib's own `lake exe cache get` when zan cannot
-/// compute the names of the files. The result says which of the two did
-/// the work.
+/// compute the names of the files or the Lean release is too old for zan.
+/// The result says which of the two did the work.
 fn get_mathlib(
     root: &Path,
     toolchain: &Toolchain<'_, '_>,
@@ -485,7 +485,11 @@ fn get_mathlib(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Got, Diagnostic> {
-    let got = mathlib(root, toolchain, name, store_root, options, global, out)?;
+    let got = match zan_workspace::lake_version(Some(name)) {
+        Err(e) if !global.offline => Got::Mathlib(e.to_string()),
+        Err(e) => return Err(e.to_diagnostic()),
+        Ok(_) => mathlib(root, toolchain, name, store_root, options, global, out)?,
+    };
     let Got::Mathlib(why) = &got else {
         return Ok(got);
     };
@@ -605,8 +609,6 @@ fn mathlib(
         return Ok(Got::Done);
     }
     let fork = start_fork(plan, global, toolchain, &display);
-    let leantar = unpacker(toolchain, &fork, name, options, global.offline)
-        .inspect_err(|_| display.clear())?;
 
     let own_server = own_server(&settings, mirrored, global.offline);
     let client = crate::net::client(global)?;
@@ -614,7 +616,7 @@ fn mathlib(
         client: &client,
         cache_dir,
         staging,
-        leantar,
+        leantar: toolchain.leantar_with(&fork),
         settings,
         hash_dir: Some(
             store_root
@@ -760,25 +762,6 @@ fn checked(
         .hint("Check MATHLIB_CACHE_GET_URL, MATHLIB_CACHE_BASE_URL, MATHLIB_CACHE_FROM and the mirrors, or unset them to use the cache server of Mathlib"));
     }
     Ok(Ok(summary))
-}
-
-/// The `leantar` for the unpack. A toolchain of [`leantar::needs_fork`]
-/// has none, so the fork is the only program there, and the `get` fails
-/// without it.
-fn unpacker<'f>(
-    toolchain: &'f Toolchain<'_, '_>,
-    fork: &'f Fork,
-    name: &str,
-    options: &Options,
-    offline: bool,
-) -> Result<Leantar<'f>, Diagnostic> {
-    if !(options.unpack && leantar::needs_fork(name)) {
-        return Ok(toolchain.leantar_with(fork));
-    }
-    let path = fork
-        .wait()
-        .ok_or_else(|| leantar::not_got(name, fork.failure(), offline))?;
-    Ok(Leantar::at(path.to_path_buf()))
 }
 
 /// Start to get the fork with `plan`. When zan knows the toolchain, the
@@ -1536,7 +1519,9 @@ pub(crate) fn from_lake(
         Ok(Ran::Lake(status))
     };
     let words: Option<Vec<&str>> = args.iter().skip(3).map(|a| a.to_str()).collect();
-    let (true, Some(words)) = (ready(&lake.cwd, &lake.dir), words) else {
+    let ready =
+        zan_workspace::lake_version(Some(&lake.name)).is_ok() && ready(&lake.cwd, &lake.dir);
+    let (true, Some(words)) = (ready, words) else {
         return run_lake(lake);
     };
     let (command, items) = words

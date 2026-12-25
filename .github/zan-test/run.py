@@ -3,9 +3,8 @@ the same for `zan lint` and `zan check`.
 
 Usage: python -I run.py ZAN WORK OUT
 
-ZAN is a zan binary. zan does not install a release before v4.20.0, so elan
-must have installed v4.8.0 and v4.9.0. zan uses the toolchains of elan. WORK is
-an empty directory for the projects, and OUT gets the table of the results.
+ZAN is a zan binary. WORK is an empty directory for the projects, and OUT gets
+the table of the results.
 
 Part 1 has no `zan.toml`. For each toolchain and each kind of driver, the
 script makes a new project and runs `lake test` two times, with the `lake` of
@@ -13,8 +12,7 @@ the toolchain. Then it makes the same project at the same path and runs
 `zan test` two times. The first run builds, and the second one finds the build.
 The exit code, stdout and stderr must be the same. Only the build times are
 left out, such as `(1.2s)`. A driver that must run must also show it, so two
-runs that fail in the same way do not pass. A new macOS does not start an
-executable of v4.8.0 or v4.9.0, so there the two may fail, but in the same way.
+runs that fail in the same way do not pass.
 
 A project with a dependency gets its manifest from `lake update`, and so does
 one for `lake check`. One case has no manifest: the first `zan test` must show
@@ -42,9 +40,7 @@ import stat
 import subprocess
 import sys
 
-OLD = "v4.8.0"
-OF_ELAN = [OLD, "v4.9.0"]
-TOOLCHAINS = [*OF_ELAN, "v4.31.0", "v4.36.0", "v4.38.0-rc2"]
+TOOLCHAINS = ["v4.31.0", "v4.36.0", "v4.38.0-rc2"]
 TIME = re.compile(rb" \(\d+(\.\d+)?(ms|s|m|h)\)")
 PID = re.compile(rb"(?<=^dyld)\[\d+\]", re.MULTILINE)
 
@@ -122,12 +118,6 @@ CASES = [
     ("no driver", toml("", LIB) | GOOD, [], 1, None),
     ("unknown driver", toml("Typo", LIB) | GOOD, [], 1, None),
 ]
-OLD_CASES = [
-    ("script", script("test_runner"), ["a", "b c"], 0, "ran run-all [a, b c]"),
-    ("exe", lean_exe("test_runner"), ["a"], 0, "ran smoke [a]"),
-    ("exe that fails", lean_exe("test_runner"), ["fail"], 7, "ran smoke [fail]"),
-    ("no driver", toml("", LIB) | GOOD, [], 1, None),
-]
 
 LINTED = toml("", 'defaultTargets = ["Demo"]\n\n[[lean_lib]]\nname = "Demo"\n') | {
     "Demo.lean": "import Demo.Basic\n",
@@ -193,20 +183,16 @@ def main():
     try:
         for version in TOOLCHAINS:
             toolchain = f"leanprover/lean4:{version}"
-            if version not in OF_ELAN:
-                done = run([zan, "toolchain", "install", toolchain], work.parent)
-                if done.returncode != 0:
-                    sys.exit(f"cannot install {toolchain}:\n{text(done.stderr)}")
-            for case in OLD_CASES if version == OLD else CASES:
+            done = run([zan, "toolchain", "install", toolchain], work.parent)
+            if done.returncode != 0:
+                sys.exit(f"cannot install {toolchain}:\n{text(done.stderr)}")
+            for case in CASES:
                 rows.append((version, case[0], *same_as_lake(zan, work, version, case)))
                 show(rows[-1])
-            for case in LINT_CASES if version != OLD else []:
+            for case in LINT_CASES:
                 rows.append((version, case[0], *same_as_lake(zan, work, version, case, whole=True)))
                 show(rows[-1])
-            checks = [hidden_driver] if version == OLD else [no_manifest, needs_manifest, wrong_name]
-            if version != OLD and not no_exe(version):
-                checks.append(several)
-            for function in checks:
+            for function in (no_manifest, needs_manifest, wrong_name, several):
                 name = function.__doc__
                 rows.append((version, name, function(zan, work, version), ""))
                 show(rows[-1])
@@ -224,15 +210,10 @@ def show(row):
         print("  " + fault.replace("\n", "\n  "), flush=True)
 
 
-def no_exe(version):
-    """Tell if this system does not start an executable of this Lean."""
-    return sys.platform == "darwin" and version in OF_ELAN
-
-
 def must_succeed(words, version):
-    """Tell if this command of part 3 must succeed. `lake lint` has its own
-    linters from v4.31.0 on, and `lake check` is in Lake from v4.36.0 on."""
-    if sys.platform != "linux" or version in OF_ELAN:
+    """Tell if this command of part 3 must succeed. `lake check` is in Lake
+    from v4.36.0 on."""
+    if sys.platform != "linux":
         return False
     if words[0] == "lint":
         return any(word.startswith("--builtin-") for word in words)
@@ -242,9 +223,7 @@ def must_succeed(words, version):
 def same_as_lake(zan, work, version, case, whole=False, manifest=True):
     """Give the faults of one case of part 1, or of part 3 if the case has the
     whole command line. Also give the exit codes of Lake."""
-    title, files, args, code, shows = case
-    if "exe" in title.split() and no_exe(version):
-        code, shows = None, None
+    _, files, args, code, shows = case
     words = args if whole else ["test", *(["--", *args] if args else [])]
     if whole and code is None and must_succeed(words, version):
         code = 0
@@ -317,16 +296,10 @@ def needs_manifest(zan, work, version):
 
 def several(zan, work, version):
     """several drivers"""
-    script = "dep-script"
-    if os.name == "nt" and version in OF_ELAN:
-        # This `lake script run` finds the name only with escapes, and on
-        # Windows, Lean cannot read a `«` in an argument.
-        script = "depScript"
-    files = {name: content.replace("dep-script", script) for name, content in SEVERAL.items()}
-    project = fresh(zan, work, version, files)
+    project = fresh(zan, work, version, SEVERAL)
     faults = []
     # `Tests` is a library: its text is in the build log, on stderr or stdout.
-    every = ["run-all []", "smoke []", "other []", "probe []", f"{script} []"]
+    every = ["run-all []", "smoke []", "other []", "probe []", "dep-script []"]
     expect(faults, run([zan, "test"], project), 0, every)
     names = ["other", "smoke-two", "run-all", "dep/probe", "demo/other"]
     done = run([zan, "test", *names, "--", "fail"], project)
@@ -347,19 +320,6 @@ def wrong_name(zan, work, version):
         expect(faults, done, 1, [])
         if f"names the test driver `{name}`, but" not in text(done.stderr):
             faults.append(f"no message for `{name}`:\n{text(done.stderr)}")
-    return faults
-
-
-def hidden_driver(zan, work, version):
-    """a driver that zan does not see"""
-    files = script("test_runner")
-    lakefile = files["lakefile.lean"] + "\nscript other do\n  IO.println \"ran other\"\n  return 0\n"
-    files = {"lakefile.lean": lakefile, "zan.toml": '[test]\ndrivers = ["other"]\n'}
-    done = run([zan, "test"], fresh(zan, work, version, files))
-    faults = []
-    expect(faults, done, 1, [])
-    if "zan cannot tell its name" not in text(done.stderr):
-        faults.append(f"no message:\n{text(done.stderr)}")
     return faults
 
 

@@ -109,9 +109,8 @@ pub enum ReadError {
     Lakefile(LakefileError),
     /// The lakefile cannot be read from the disk.
     Io(io::Error),
-    /// The Lake of the toolchain does not read `lakefile.toml`. Lake reads
-    /// it from v4.8.0.
-    OldLake {
+    /// The toolchain is a release of Lean before [`LakeVersion::OLDEST`].
+    OldLean {
         /// The toolchain, as in `lean-toolchain`.
         toolchain: String,
     },
@@ -135,7 +134,8 @@ impl ReadError {
             ReadError::Lakefile(e) => e.code(),
             ReadError::Io(e) => Code::of_io(e),
             ReadError::Unsupported { .. } => Code::Internal,
-            ReadError::Invalid { .. } | ReadError::OldLake { .. } => Code::LakefileInvalid,
+            ReadError::Invalid { .. } => Code::LakefileInvalid,
+            ReadError::OldLean { .. } => Code::LeanTooOld,
         }
     }
 
@@ -145,8 +145,12 @@ impl ReadError {
             ReadError::Probe(e) => e.to_diagnostic(),
             ReadError::Lakefile(e) => e.to_diagnostic(),
             ReadError::Io(e) => Diagnostic::new(self.code(), self.to_string()).cause(e.to_string()),
-            ReadError::OldLake { .. } => Diagnostic::new(self.code(), self.to_string())
-                .hint("Use Lean v4.8.0 or later, or write a lakefile.lean"),
+            ReadError::OldLean { .. } => {
+                Diagnostic::new(self.code(), self.to_string()).hint(format!(
+                    "Use Lean {}.0 or later, or run Lake itself, such as `lake build`, `lake update` or `lake exe cache get`",
+                    LakeVersion::OLDEST
+                ))
+            }
             _ => Diagnostic::new(self.code(), self.to_string()),
         }
     }
@@ -158,15 +162,22 @@ impl fmt::Display for ReadError {
             ReadError::Probe(e) => e.fmt(f),
             ReadError::Lakefile(e) => e.fmt(f),
             ReadError::Io(_) => f.write_str("could not read the lakefile"),
-            ReadError::OldLake { toolchain } => write!(
+            ReadError::OldLean { toolchain } => write!(
                 f,
-                "the Lake of {toolchain} is older than v4.8.0 and does not read lakefile.toml"
+                "zan needs Lean {}.0 or later for this, and the toolchain is {toolchain}",
+                LakeVersion::OLDEST
             ),
             ReadError::Unsupported { lang } => {
                 write!(f, "this reader cannot read a {}", file_name(*lang))
             }
             ReadError::Invalid { message } => f.write_str(message),
         }
+    }
+}
+
+impl From<ReadError> for Diagnostic {
+    fn from(e: ReadError) -> Diagnostic {
+        e.to_diagnostic()
     }
 }
 
@@ -179,6 +190,23 @@ impl std::error::Error for ReadError {
             _ => None,
         }
     }
+}
+
+/// The release of Lake in `toolchain`, a name as in `lean-toolchain`. With
+/// no toolchain, or with one that zan does not know, such as a nightly, it
+/// is [`LakeVersion::NEWEST`].
+///
+/// # Errors
+///
+/// [`ReadError::OldLean`] for a release of Lean that is too old for zan.
+/// Each command that reads or writes a project itself gives this error.
+pub fn lake_version(toolchain: Option<&str>) -> Result<LakeVersion, ReadError> {
+    let Some(toolchain) = toolchain else {
+        return Ok(LakeVersion::NEWEST);
+    };
+    LakeVersion::of_toolchain(toolchain).ok_or_else(|| ReadError::OldLean {
+        toolchain: toolchain.trim().to_owned(),
+    })
 }
 
 /// The usual name of a lakefile in this language.
@@ -268,7 +296,6 @@ fn request_of(at: &ConfigAt<'_>) -> Request {
 #[derive(Debug)]
 pub struct Lakefiles<'a> {
     toolchain: Option<String>,
-    lake: Option<LakeVersion>,
     probe: Option<ProbeReader<'a>>,
     warnings: Vec<Diagnostic>,
 }
@@ -283,7 +310,6 @@ impl<'a> Lakefiles<'a> {
         let toolchain = toolchain.map(str::trim_ascii);
         Lakefiles {
             toolchain: toolchain.map(str::to_owned),
-            lake: toolchain.map_or(Some(LakeVersion::NEWEST), LakeVersion::of_toolchain),
             probe: None,
             warnings: Vec::new(),
         }
@@ -317,11 +343,7 @@ impl ConfigReader for Lakefiles<'_> {
                 None => Err(ReadError::Unsupported { lang: at.lang }),
             },
             ConfigLang::Toml => {
-                let Some(lake) = self.lake else {
-                    return Err(ReadError::OldLake {
-                        toolchain: self.toolchain.clone().unwrap_or_default(),
-                    });
-                };
+                let lake = lake_version(self.toolchain.as_deref())?;
                 let path = at.path();
                 let text = fs::read_to_string(&path).map_err(ReadError::Io)?;
                 let file = path.display().to_string();

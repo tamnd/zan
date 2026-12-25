@@ -179,11 +179,11 @@ version = "git#v1"
     write(&dir, "lakefile.toml", text);
     let found = find_root(&dir, None).unwrap();
 
-    // Lake v4.20 keeps the version as text, and ignores it for a package
+    // Lake v4.31 keeps the version as text, and ignores it for a package
     // with a source.
     let ws = Workspace::load(
         &found,
-        &mut Lakefiles::new(Some("leanprover/lean4:v4.20.0")),
+        &mut Lakefiles::new(Some("leanprover/lean4:v4.31.0")),
     )
     .unwrap();
     let versions: Vec<_> = ws.config.requires.iter().map(|r| &r.version).collect();
@@ -196,7 +196,7 @@ version = "git#v1"
         ]
     );
 
-    // Lake v4.20 supports no other text for a package from Reservoir,
+    // Lake v4.31 supports no other text for a package from Reservoir,
     // also not a range, but fails only when it fetches the package. So
     // the load keeps the text, also in the lakefile of a dependency.
     write(
@@ -206,7 +206,7 @@ version = "git#v1"
     );
     let ws = Workspace::load(
         &found,
-        &mut Lakefiles::new(Some("leanprover/lean4:v4.20.0")),
+        &mut Lakefiles::new(Some("leanprover/lean4:v4.31.0")),
     )
     .unwrap();
     assert_eq!(
@@ -214,19 +214,22 @@ version = "git#v1"
         InputVer::Unsupported("^1.0".to_owned())
     );
 
-    // The Lake of Lean v4.7.0 does not read `lakefile.toml`.
-    let err =
-        Workspace::load(&found, &mut Lakefiles::new(Some("leanprover/lean4:v4.7.0"))).unwrap_err();
+    // Lean v4.29 is too old for zan.
+    let err = Workspace::load(
+        &found,
+        &mut Lakefiles::new(Some("leanprover/lean4:v4.29.1")),
+    )
+    .unwrap_err();
     assert!(matches!(
         &err,
         Error::Config {
-            source: ReadError::OldLake { .. },
+            source: ReadError::OldLean { .. },
             ..
         }
     ));
     assert!(
         err.to_string().ends_with(
-            "the Lake of leanprover/lean4:v4.7.0 is older than v4.8.0 and does not read lakefile.toml"
+            "zan needs Lean v4.30.0 or later for this, and the toolchain is leanprover/lean4:v4.29.1"
         ),
         "{err}"
     );
