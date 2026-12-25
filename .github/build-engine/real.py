@@ -26,7 +26,9 @@ build runs at the same path, WORK/case, from a copy of the same tree:
 1. clean: Lake builds the project twice from nothing, then zan builds it
    once. A file that differs between the two Lake builds is "unstable".
    A second zan run must build nothing and change no file.
-2. Then N random edits, one at a time. Each edit starts from the tree of
+2. own (Aesop only): the tree of the clean Lake build, without the build
+   directory of Aesop. Batteries stays as Lake built or downloaded it.
+3. Then N random edits, one at a time. Each edit starts from the tree of
    the last good Lake build. Lake builds the edit in one copy and zan in
    another. An edit that adds an error is not kept for the next edit.
 
@@ -35,16 +37,25 @@ For each build the script compares:
 - the exit code of the build,
 - each file of `.lake/build` of the root and, for Aesop, of Batteries,
   byte for byte,
-- the exit code of `lake build --no-build` after the build.
+- the exit code of `lake build --no-build` after the build,
+- for an edit that fails on both sides, the first line of each error that
+  Lean gives, after `error: <file>:<line>:<column>:`.
+
+Each `lake` gets `ELAN_TOOLCHAIN`, as zan and elan give it. With it, Lake
+can download a build of a dependency from Reservoir.
 
 For the mathlib project, the build files of the packages come from the
 cache and are hard links in each copy. The script checks that no build
 changes them.
 
 A file that differs fails the build, unless it is unstable. The table lists
-each file that differs with its reason, and OUT/diffs has its diff. When
-zan gives the build to Lake, this is not a failure: the table counts it
-with the reason that zan gives.
+each file that differs with its reason, and OUT/diffs has its diff.
+
+The engine must do each build. When zan gives a build to Lake, the build
+fails, with the reason that zan gives. The only exception is the clean
+build of Aesop: Lake can download a build of Batteries first, and zan uses
+no network, so zan gives that build to Lake. A build of the engine that
+builds no module also fails, because each build has a change.
 """
 
 import argparse
@@ -63,6 +74,10 @@ FALLBACK = "Lake does the build, not the engine of zan: "
 IMPORT = re.compile(
     r"^((?:public |private |meta )*)import (all )?([\w.«»']+)[ \t]*(?:--[^\r\n]*)?(?=\r?$)", re.MULTILINE
 )
+# The first line of an error of Lean, as Lake and zan show it.
+ERROR = re.compile(r"^error: (?:\./)*(\S+\.lean:\d+:\d+: .*)$", re.MULTILINE)
+# The lines of Lake about a download.
+DOWNLOAD = re.compile(r"^.*(?:barrel|release|reservoir|download).*$", re.MULTILINE | re.IGNORECASE)
 # The `module` keyword after the first comments.
 HEADER = re.compile(r"\A((?:\s+|--[^\n]*\n|/-(?!-|!).*?-/)*)module\b[ \t]*\r?\n", re.DOTALL)
 START = re.compile(r"\A(?:\s+|--[^\n]*\n|/-(?!-|!).*?-/)*", re.DOTALL)
@@ -94,10 +109,12 @@ USE_MODULES = {
 
 # The libraries that the builds name, the modules that an edit may change,
 # and the packages whose build files the script compares.
+# `download` is the reason for which zan may give the clean build to Lake.
 PROJECTS = {
     "batteries": {"targets": ["Batteries", "BatteriesTest"], "edit": ("Batteries", "BatteriesTest"),
                   "packages": ["."]},
-    "aesop": {"targets": ["Aesop"], "edit": ("Aesop",), "packages": [".", ".lake/packages/batteries"]},
+    "aesop": {"targets": ["Aesop"], "edit": ("Aesop",), "packages": [".", ".lake/packages/batteries"],
+              "download": "download)"},
     "mathlib": {"targets": ["Use"], "edit": ("Use",), "packages": ["."]},
 }
 
@@ -129,6 +146,7 @@ def main():
         "base": work / "base",
         "next": work / "next",
         "diffs": out / "diffs",
+        "tag": args.tag,
     }
 
     make(ctx, args.project, args.tag)
@@ -148,6 +166,15 @@ def main():
 
     if "lake-tree" in row:
         replace(row.pop("lake-tree"), ctx["base"])
+    if args.project == "aesop":
+        row = {"case": "own", "edit": "Aesop from nothing, Batteries as Lake left it"}
+        try:
+            own(ctx, unstable, row)
+            row["result"] = "pass"
+        except Failure as e:
+            row["result"] = f"FAIL: {e}"
+        print(row, flush=True)
+        rows.append(row)
     for index in range(1, args.edits + 1):
         r = random.Random(args.seed * 1000 + index)
         row = {"case": str(index)}
@@ -173,21 +200,22 @@ def main():
 def run(args, cwd=None, env=None, check=True, timeout=3600):
     """Run a command. With `check`, stop the script if it fails."""
     done = subprocess.run(
-        [str(arg) for arg in args], cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
+        [str(arg) for arg in args], check=False, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
     )
     if check and done.returncode != 0:
         sys.exit(f"{args} failed with {done.returncode}:\n{done.stdout[-4000:]}\n{done.stderr[-4000:]}")
     return done
 
 
-def lake_env():
+def lake_env(tag):
     env = dict(os.environ)
     env.pop("ZAN_BUILD_ENGINE", None)
+    env["ELAN_TOOLCHAIN"] = f"leanprover/lean4:{tag}"
     return env
 
 
-def zan_env():
-    env = lake_env()
+def zan_env(tag):
+    env = lake_env(tag)
     env["ZAN_BUILD_ENGINE"] = "native"
     return env
 
@@ -223,7 +251,7 @@ def make(ctx, project, tag):
     lake = run([zan, "toolchain", "which", "lake"], cwd=base).stdout.strip()
     manifest = (base / "lake-manifest.json").read_bytes()
     # Lake clones the packages of the manifest when it loads the workspace.
-    run([lake, "env", "true"], cwd=base, env=lake_env())
+    run([lake, "env", "true"], cwd=base, env=lake_env(tag))
     if (base / "lake-manifest.json").read_bytes() != manifest:
         sys.exit("Lake changed lake-manifest.json")
     for package in json.loads(manifest)["packages"]:
@@ -289,12 +317,13 @@ def side(ctx, edit, use_zan):
     case = ctx["case"]
     what = edit(case) if edit else None
     targets = ctx["spec"]["targets"]
+    tag = ctx["tag"]
     if use_zan:
-        done = run([ctx["zan"], "build", *targets], cwd=case, env=zan_env(), check=False)
+        done = run([ctx["zan"], "build", *targets], cwd=case, env=zan_env(tag), check=False)
     else:
-        done = run([ctx["lake"], "build", *targets], cwd=case, env=lake_env(), check=False)
+        done = run([ctx["lake"], "build", *targets], cwd=case, env=lake_env(tag), check=False)
     log = done.stdout + done.stderr
-    no_build = run([ctx["lake"], "build", "--no-build", *targets], cwd=case, env=lake_env(), check=False)
+    no_build = run([ctx["lake"], "build", "--no-build", *targets], cwd=case, env=lake_env(tag), check=False)
     result = {
         "edit": what,
         "code": done.returncode,
@@ -303,6 +332,8 @@ def side(ctx, edit, use_zan):
         "bytes": build_bytes(ctx, case),
         "fallback": next((line.split(FALLBACK, 1)[1] for line in log.splitlines() if FALLBACK in line), None),
         "counts": counts(log),
+        "errors": errors(log),
+        "downloads": DOWNLOAD.findall(log),
     }
     now = package_files(case) if ctx["mathlib"] else {}
     if now != ctx["frozen"]:
@@ -319,6 +350,11 @@ def counts(log):
             words = line.split(marker, 1)[1].split()
             return int(words[0]), int(words[3])
     return None
+
+
+def errors(log):
+    """The first line of each error of Lean, in order."""
+    return sorted(set(ERROR.findall(log)))
 
 
 def who(result):
@@ -340,17 +376,46 @@ def clean(ctx, unstable, row):
         raise Failure("two clean Lake builds have other files")
     unstable.update(p for p in again["bytes"] if again["bytes"][p] != lake_side["bytes"][p])
     zan_side = side(ctx, None, use_zan=True)
-    check(ctx, "clean", lake_side, zan_side, unstable, row)
+    row["download"] = downloads(lake_side, zan_side)
+    check(ctx, "clean", lake_side, zan_side, unstable, row, ctx["spec"].get("download"))
     if lake_side["code"] != 0:
         raise Failure(f"the clean Lake build failed:\n{lake_side['log'][-4000:]}")
     if zan_side["fallback"] is None:
         before = build_bytes(ctx, ctx["case"])
-        done = run([ctx["zan"], "build", *ctx["spec"]["targets"]], cwd=ctx["case"], env=zan_env(), check=False)
+        done = run([ctx["zan"], "build", *ctx["spec"]["targets"]], cwd=ctx["case"], env=zan_env(ctx["tag"]),
+                   check=False)
         log = done.stdout + done.stderr
         if done.returncode != 0 or (counts(log) or (None,))[0] != 0 or FALLBACK in log:
             raise Failure(f"the second zan build did work:\n{log[-4000:]}")
         if build_bytes(ctx, ctx["case"]) != before:
             raise Failure("the second zan build changed files")
+
+
+def downloads(lake_side, zan_side):
+    """What Lake said about a download, in each build."""
+    parts = []
+    for name, result in (("Lake", lake_side), ("zan", zan_side)):
+        lines = result["downloads"]
+        parts.append(f"{name}: {lines[0].strip()[:200]}" if lines else f"{name}: none")
+    return "; ".join(parts)
+
+
+def own(ctx, unstable, row):
+    """Build Aesop from nothing, with the build of Batteries that the clean
+    Lake build left. The plan has no download, so the engine must build."""
+
+    def edit(case):
+        remove(case / ".lake" / "build")
+        if not (case / ".lake" / "packages" / "batteries" / ".lake" / "build").is_dir():
+            raise Failure("the clean Lake build left no build of Batteries")
+        return row["edit"]
+
+    lake_side = side(ctx, edit, use_zan=False)
+    zan_side = side(ctx, edit, use_zan=True)
+    row["download"] = downloads(lake_side, zan_side)
+    check(ctx, "own", lake_side, zan_side, unstable, row)
+    if lake_side["code"] != 0:
+        raise Failure(f"the Lake build failed:\n{lake_side['log'][-4000:]}")
 
 
 def edit_step(ctx, r, unstable, row):
@@ -371,7 +436,9 @@ def edit_step(ctx, r, unstable, row):
     check(ctx, row["case"], lake_side, zan_side, unstable, row)
 
 
-def check(ctx, name, lake_side, zan_side, unstable, row):
+def check(ctx, name, lake_side, zan_side, unstable, row, download=None):
+    """Compare the two builds. `download` is the end of the reason for which
+    zan may give the build to Lake."""
     row["codes"] = f"{lake_side['code']}/{zan_side['code']}"
     row["no-build"] = f"{lake_side['no-build']}/{zan_side['no-build']}"
     row["zan"] = who(zan_side)
@@ -383,6 +450,15 @@ def check(ctx, name, lake_side, zan_side, unstable, row):
         if lake_side[key] != zan_side[key]:
             raise Failure(f"{key}: Lake {lake_side[key]}, zan {zan_side[key]}:\n{zan_side['log'][-4000:]}")
     compare(ctx, (lake_side["bytes"], zan_side["bytes"]), unstable, ctx["diffs"] / name, row)
+    fallback = zan_side["fallback"]
+    if fallback is not None and not (download and fallback.endswith(download)):
+        raise Failure(f"the engine must do this build, but zan gave it to Lake: {fallback}")
+    if fallback is None and zan_side["counts"] is not None and zan_side["counts"][0] == 0:
+        raise Failure("the engine built no module, but the build has a change")
+    if lake_side["code"] != 0:
+        row["errors"] = "same" if lake_side["errors"] == zan_side["errors"] else "other"
+    if fallback is None and lake_side["code"] != 0 and lake_side["errors"] != zan_side["errors"]:
+        raise Failure(f"other errors: Lake {lake_side['errors'][:5]}, zan {zan_side['errors'][:5]}")
 
 
 def compare(ctx, pair, unstable, diffs, row):
@@ -557,16 +633,21 @@ def write_table(out, args, rows, unstable):
         lines += [f"| {reason} | {n} |" for reason, n in fallbacks.most_common()]
     lines += [
         "",
-        "| Build | Edit | Exit codes (Lake/zan) | --no-build after (Lake/zan) | zan | Files compared"
-        " | Files that differ | Result |",
-        "|---|---|---|---|---|---|---|---|",
+        (
+            "| Build | Edit | Exit codes (Lake/zan) | --no-build after (Lake/zan) | zan | Files compared"
+            " | Files that differ | Errors | Result |"
+        ),
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for row in rows:
         lines.append(
             f"| {row['case']} | {row.get('edit', '')} | {row.get('codes', '')} | {row.get('no-build', '')}"
             f" | {row.get('zan', '')} | {row.get('files', '')} | {row.get('differ', '') or 'none'}"
-            f" | {row['result'][:300]} |"
+            f" | {row.get('errors', '')} | {row['result'][:300]} |"
         )
+    downloads = [f"{row['case']}: {row['download']}" for row in rows if row.get("download")]
+    if downloads:
+        lines += ["", "What Lake said about a download: " + ". ".join(downloads) + "."]
     (out / "table.md").write_text("\n".join(lines) + "\n")
     (out / "rows.json").write_text(json.dumps(rows, indent=1) + "\n")
     print((out / "table.md").read_text())

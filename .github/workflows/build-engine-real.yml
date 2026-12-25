@@ -3,13 +3,22 @@ name: build_engine_real
 # `ZAN_BUILD_ENGINE=native zan build` against `lake build` on real
 # projects: Batteries, Aesop with Batteries as a Git dependency, and a new
 # project on Mathlib with the build files from the cache. Each job builds
-# its project clean with Lake and with zan, then makes 20 random edits and
+# its project clean with Lake and with zan (for Aesop also with the build of
+# Batteries already there), then makes 20 random edits and
 # builds each with both. It compares each file of `.lake/build` byte for
-# byte and counts how often zan gives the build to Lake, with the reason.
+# byte. A build that zan gives to Lake fails, except the clean build of
+# Aesop, where Lake can download a build of Batteries first.
 # The jobs measure no times. See .github/build-engine/real.py.
+#
+# The jobs are long, so they run only when the engine or this test changes,
+# and by hand.
 on:
   pull_request:
     paths:
+      - crates/zan-build/src/**
+      - crates/zan-plan/src/**
+      - crates/zan/src/engine.rs
+      - crates/zan/src/build.rs
       - .github/build-engine/real.py
       - .github/workflows/build-engine-real.yml
   workflow_dispatch:
