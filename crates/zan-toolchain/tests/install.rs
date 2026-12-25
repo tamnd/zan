@@ -406,6 +406,55 @@ fn a_mirror_serves_the_archive_and_the_catalogue_checks_it() {
     assert!(e.hints().iter().any(|h| h.contains("mirror")), "{text}");
 }
 
+/// A computer with no network installs from the archive in a bundle. The
+/// checks are the ones of a download.
+#[test]
+fn an_archive_in_a_file() {
+    let a = archive("4.0.0");
+    let server = serve(Vec::new());
+    let catalogue = catalogue(&server, &[("4.0.0", &a)], None);
+    let s = setup();
+    let target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let file = s.dirs.cache.join("the archive");
+    let install = |bytes: &[u8]| {
+        fs::write(&file, bytes).unwrap();
+        zan_toolchain::install_file(&s.store, &file, &target, &mut |e| {
+            assert_eq!(e, Event::Storing);
+        })
+    };
+    let mut other = a.clone();
+    *other.last_mut().unwrap() ^= 1;
+    for bad in [&other[..], &a[..a.len() - 1], &[&a[..], b"x"].concat(), b""] {
+        install(bad).unwrap_err();
+        assert_nothing_installed(&s);
+    }
+
+    let Outcome::Installed(done) = install(&a).unwrap() else {
+        panic!("not installed");
+    };
+    assert_eq!(
+        fs::read(done.path.join("lib/Init.olean")).unwrap(),
+        b"4.0.0"
+    );
+    assert_read_only(&done.path);
+    assert_eq!(install(b"").unwrap(), Outcome::Present(done.path.clone()));
+
+    // An editor changed a file and its object, so the repair reads the
+    // archive again.
+    let source = done.path.join("src/Init.lean");
+    overwrite(&source);
+    install(b"").unwrap_err();
+    assert_eq!(
+        install(&a).unwrap(),
+        Outcome::Repaired {
+            path: done.path,
+            files: vec![source.clone()],
+        }
+    );
+    assert_eq!(fs::read(&source).unwrap(), SOURCE);
+    assert_eq!(server.requests().len(), 0);
+}
+
 /// VS Code changes a read-only file when the user selects "Overwrite": it
 /// makes the file writable and writes into it. The file is a hard link, so
 /// each toolchain with the same file changes.

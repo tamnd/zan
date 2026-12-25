@@ -1,7 +1,7 @@
 //! Install a toolchain into the store.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -67,6 +67,15 @@ pub enum Outcome {
     },
 }
 
+/// Where the archive of the toolchain is.
+#[derive(Clone, Copy)]
+enum Archive<'a> {
+    /// At the URL of the target.
+    Url(&'a zan_http::Client),
+    /// In this file.
+    File(&'a Path),
+}
+
 /// Install a toolchain into the store.
 ///
 /// zan takes the lock `toolchains-v1/<dir>.lock`, so that two processes do
@@ -106,6 +115,30 @@ pub fn install_until(
     stop: &AtomicBool,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<Outcome, Error> {
+    install_from(store, Archive::Url(client), target, stop, on_event)
+}
+
+/// The same as [`install`], but the archive is in the file `archive`, for
+/// example from a bundle of `zan pack`, and zan uses no network. The checks
+/// are the same: the size and the SHA-256 of the catalogue, and the tree of
+/// the release if the catalogue has it.
+pub fn install_file(
+    store: &Store,
+    archive: &Path,
+    target: &Target<'_>,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Outcome, Error> {
+    let from = Archive::File(archive);
+    install_from(store, from, target, &AtomicBool::new(false), on_event)
+}
+
+fn install_from(
+    store: &Store,
+    from: Archive<'_>,
+    target: &Target<'_>,
+    stop: &AtomicBool,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Outcome, Error> {
     let stopped = |e: Error| {
         if stop.load(Ordering::Acquire) {
             Error::Stopped(target.name.to_string())
@@ -122,11 +155,11 @@ pub fn install_until(
         .lock_until(&lock, stop, |pid| on_event(Event::Waiting { pid }))
         .map_err(|e| stopped(Error::store_lock(e)))?;
     if fs::symlink_metadata(&dest).is_ok() {
-        return repair(store, client, target, dest, stop, on_event).map_err(stopped);
+        return repair(store, from, target, dest, stop, on_event).map_err(stopped);
     }
 
     let start = Instant::now();
-    let (staging, adopted) = fetch(store, client, target, stop, on_event).map_err(stopped)?;
+    let (staging, adopted) = fetch(store, from, target, stop, on_event).map_err(stopped)?;
     if stop.load(Ordering::Acquire) {
         return Err(Error::Stopped(target.name.to_string()));
     }
@@ -157,7 +190,7 @@ pub fn install_until(
 /// in `dest`. The caller holds the lock of the toolchain.
 fn repair(
     store: &Store,
-    client: &zan_http::Client,
+    from: Archive<'_>,
     target: &Target<'_>,
     dest: PathBuf,
     stop: &AtomicBool,
@@ -171,7 +204,7 @@ fn repair(
     let left = restore(store, changed)?;
     if !left.is_empty() {
         // The download replaces the damaged objects.
-        let (_staging, adopted) = fetch(store, client, target, stop, on_event)?;
+        let (_staging, adopted) = fetch(store, from, target, stop, on_event)?;
         if store.syncs() {
             store.flush()?;
         }
@@ -198,11 +231,11 @@ fn changed_in(store: &Store, dir: &Path) -> (String, Vec<ChangedSource>) {
     (receipt.tree.to_hex(), changed)
 }
 
-/// Download the archive into a staging directory, and make its files store
+/// Unpack the archive into a staging directory, and make its files store
 /// objects. When `stop` becomes true, the result is an error.
 fn fetch(
     store: &Store,
-    client: &zan_http::Client,
+    from: Archive<'_>,
     target: &Target<'_>,
     stop: &AtomicBool,
     on_event: &mut dyn FnMut(Event),
@@ -224,16 +257,24 @@ fn fetch(
     } else {
         options.limits = Limits::for_archive(target.asset.size);
     }
-    on_event(Event::Downloading);
-    let unpacked = zan_fetch::download_until(
-        client,
-        &target.url,
-        staging.path(),
-        &expected,
-        &options,
-        stop,
-        &mut |progress| on_event(Event::Progress(progress)),
-    )?;
+    if let Archive::Url(_) = from {
+        on_event(Event::Downloading);
+    }
+    let unpacked = match from {
+        Archive::Url(client) => zan_fetch::download_until(
+            client,
+            &target.url,
+            staging.path(),
+            &expected,
+            &options,
+            stop,
+            &mut |progress| on_event(Event::Progress(progress)),
+        )?,
+        Archive::File(archive) => {
+            let file = File::open(archive).map_err(Error::io("open", archive))?;
+            zan_fetch::unpack(file, staging.path(), &expected, &options)?
+        }
+    };
     if stop.load(Ordering::Acquire) {
         return Err(Error::Stopped(target.name.to_string()));
     }

@@ -18,7 +18,8 @@ use zan_store::Store;
 use crate::config;
 use crate::error::{Error, NotInStore};
 use crate::git::{Git, GitVersion};
-use crate::pack::RevPack;
+use crate::pack::{RevPack, pack_name, sync_read_only};
+use crate::quarantine::Quarantine;
 use crate::refs::{self, SavedRefs};
 use crate::rev::Rev;
 use crate::toolchain_file::{Entry, SavedFile, is_toolchain_file};
@@ -733,6 +734,89 @@ impl Repo<'_> {
         Ok(())
     }
 
+    /// Whether the store has the commit `rev` with all its files, so that a
+    /// checkout needs no network.
+    pub fn has_all(&self, rev: &Rev) -> bool {
+        self.has(rev) && self.missing(rev).is_ok_and(|missing| missing.is_empty())
+    }
+
+    /// Puts the pack that another person made into the store. A later
+    /// checkout of its commit then needs no network. The store does not
+    /// have the tags of the remote, until a fetch gets them.
+    ///
+    /// This runs [`Quarantine::check`] first. The files move out of the
+    /// quarantine, which must be on the disk of the store. The index is the
+    /// last file, and the ref comes after it, so after a kill the store
+    /// either has the complete commit or zan does not take it as there.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BadPack`] and [`Error::TimeLimit`]: the pack is not good,
+    /// and the store does not change.
+    pub fn import_pack(&self, quarantine: &Quarantine<'_>) -> Result<(), Error> {
+        let idx = quarantine.check()?;
+        let pack = quarantine.pack();
+        let rev = quarantine.rev();
+        let name = pack_name(&pack, &idx, rev.as_str().len() / 2)
+            .map_err(Error::io("read", &pack))?
+            .ok_or_else(|| Error::BadPack {
+                rev: rev.to_string(),
+                op: "index-pack",
+                stderr: "the index does not belong to the pack".to_owned(),
+            })?;
+        // As after a fetch with a filter: git may ask the remote for an
+        // object that the pack does not have, for example for the trees of
+        // an older commit.
+        let promisor = pack.with_extension("promisor");
+        write(&promisor, "")?;
+
+        let lock = self.lock()?;
+        self.prepare()?;
+        let dir = self.path.join("objects/pack");
+        fs::create_dir_all(&dir).map_err(Error::io("create directory", &dir))?;
+        let files = [("promisor", &promisor), ("pack", &pack), ("idx", &idx)]
+            .map(|(end, from)| (from, dir.join(format!("pack-{name}.{end}"))));
+        // An import that stopped can leave the first ones.
+        for (_, to) in files.iter().rev() {
+            zan_store::remove_tree(to).map_err(Error::io("remove", to))?;
+        }
+        for (from, to) in &files {
+            sync_read_only(from)?;
+            zan_fs::rename(from, to).map_err(Error::io("rename", from.as_path()))?;
+        }
+        zan_fs::sync_dir(&dir)?;
+        self.remove_ref(rev)?;
+        let mut cmd = self.store.git.local();
+        cmd.arg("--git-dir")
+            .arg(&self.path)
+            .args(["update-ref", "--no-deref"])
+            .arg(format!("refs/zan/{rev}"))
+            .arg(rev.as_str());
+        self.store.git.run_locked(cmd, "update-ref", None, &lock)?;
+        Ok(())
+    }
+
+    /// The trees and files of `rev` that git knows of and the store does
+    /// not have, one id on each line.
+    fn missing(&self, rev: &Rev) -> Result<Vec<u8>, Error> {
+        let git = &self.store.git;
+        let mut list = git.local();
+        list.env("GIT_NO_LAZY_FETCH", "1")
+            .arg("--git-dir")
+            .arg(&self.path)
+            .args(["rev-list", "--objects", "--missing=print", "--no-walk"])
+            .arg(rev.as_str());
+        let listed = git.run(list, "rev-list", None)?.stdout;
+        let mut missing = Vec::new();
+        for line in listed.split(|&b| b == b'\n') {
+            if let Some(id) = line.strip_prefix(b"?") {
+                missing.extend_from_slice(id);
+                missing.push(b'\n');
+            }
+        }
+        Ok(missing)
+    }
+
     /// Fetches the trees and files of `rev` that the store does not have.
     /// Each fetch asks for all missing objects that git knows of. A tree
     /// comes with all trees under it, but with no files, so the next round
@@ -741,20 +825,7 @@ impl Repo<'_> {
     fn fetch_objects(&self, rev: &Rev, from: &RemoteUrl) -> Result<(), Error> {
         let git = &self.store.git;
         for _ in 0..MISSING_ROUNDS {
-            let mut list = git.local();
-            list.env("GIT_NO_LAZY_FETCH", "1")
-                .arg("--git-dir")
-                .arg(&self.path)
-                .args(["rev-list", "--objects", "--missing=print", "--no-walk"])
-                .arg(rev.as_str());
-            let listed = git.run(list, "rev-list", None)?.stdout;
-            let mut missing = Vec::new();
-            for line in listed.split(|&b| b == b'\n') {
-                if let Some(id) = line.strip_prefix(b"?") {
-                    missing.extend_from_slice(id);
-                    missing.push(b'\n');
-                }
-            }
+            let missing = self.missing(rev)?;
             if missing.is_empty() {
                 return Ok(());
             }
@@ -946,6 +1017,15 @@ impl Repo<'_> {
         Ok(())
     }
 
+    /// Removes a broken ref of `rev`, because git refuses to update it.
+    fn remove_ref(&self, rev: &Rev) -> Result<(), Error> {
+        let ref_file = self.path.join(format!("refs/zan/{rev}"));
+        match zan_fs::remove_file(&ref_file) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::io("remove", &ref_file)(e)),
+            _ => Ok(()),
+        }
+    }
+
     fn fetch_locked(&self, rev: &Rev, from: &RemoteUrl, lock: &LockFile) -> Result<bool, Error> {
         if self.has(rev) {
             return Ok(false);
@@ -960,14 +1040,7 @@ impl Repo<'_> {
                 missing: NotInStore::Commit(rev.to_string()),
             });
         }
-        // git refuses to update a broken ref, so remove it first.
-        let ref_file = self.path.join(format!("refs/zan/{rev}"));
-        match zan_fs::remove_file(&ref_file) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                return Err(Error::io("remove", &ref_file)(e));
-            }
-            _ => {}
-        }
+        self.remove_ref(rev)?;
         // The tags let `git describe` work in a package as in a clone, as
         // Lake fetches them too. They are commits and tag objects only. One
         // fetch gets the revision and the tags. If it fails for a cause

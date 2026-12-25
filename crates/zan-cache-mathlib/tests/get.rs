@@ -17,7 +17,8 @@ use common::server::{Reply, Server};
 use zan_cache_mathlib::hash::{content_hash, file_hash, ltar_name, path_hash, root_hash};
 use zan_cache_mathlib::location::{CANONICAL_REPO, Settings};
 use zan_cache_mathlib::{
-    Context, Error, Event, Leantar, Options, Project, Shared, Summary, archives, fresh, get, tree,
+    Context, Error, Event, Leantar, Options, Project, Shared, Summary, archives, fresh, get, hash,
+    roots, tree, trial,
 };
 use zan_errors::Code;
 use zan_http::{Client, Config};
@@ -2870,4 +2871,95 @@ fn a_read_only_store_unpacks_into_the_project() {
     assert!(notes[0].starts_with("The store failed"), "{}", notes[0]);
     assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 1);
     assert_eq!(tree::record(&fx.root), None);
+}
+
+/// Put the file of each module of [`Fixture`] into the cache and run
+/// [`trial`] on them. `change` gets the bytes of the file of `Mathlib.A`.
+/// Gives the number of good files. The directory of the trial must be empty
+/// after it.
+fn run_trial(fx: &Fixture, leantar: &Path, change: impl Fn(&mut Vec<u8>)) -> Result<usize, Error> {
+    fs::create_dir_all(&fx.cache).unwrap();
+    for (module, hash) in fx.hashes() {
+        let mut bytes = module_ltar(module, hash, &olean(module));
+        // The fake `leantar` does not know the base directory, so the file
+        // names it. The first 12 bytes are the header.
+        let text = String::from_utf8(bytes.split_off(12)).unwrap();
+        let text = text.replace(".lake/packages/mathlib/", "mathlib/");
+        bytes.extend_from_slice(text.as_bytes());
+        if module == "Mathlib.A" {
+            change(&mut bytes);
+        }
+        fs::write(fx.cache.join(ltar_name(hash)), bytes).unwrap();
+    }
+    let project = Project::open(&fx.root).unwrap();
+    let wanted = roots::resolve(&project, &[]).unwrap();
+    let modules = hash::hash_modules(&project, &wanted, 2).unwrap().modules;
+    assert_eq!(modules.len(), 3);
+    let dir = fx.dir.join("trial");
+    fs::create_dir_all(&dir).unwrap();
+    let good = AtomicUsize::new(0);
+    let result = trial(&project, &modules, &fx.cache, leantar, &dir, &|n| {
+        good.fetch_add(n, Ordering::SeqCst);
+    });
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    result.map(|()| good.into_inner())
+}
+
+/// The reason of the error for the file of `Mathlib.A`.
+fn bad_archive(result: Result<usize, Error>) -> String {
+    match result {
+        Err(Error::BadArchive { module, why, .. }) if module == "Mathlib.A" => why,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_trial_reads_each_file_to_its_end() {
+    let fx = Fixture::new();
+    let leantar = unpacking_leantar(&fx);
+    assert_eq!(run_trial(&fx, &leantar, |_| ()).unwrap(), 3);
+    // It leaves the project as it was.
+    for (module, _, _) in MODULES {
+        assert!(!olean_path(&fx, module).exists(), "{module}");
+    }
+
+    // One changed byte at the end, in the `.olean` file.
+    let why = bad_archive(run_trial(&fx, &leantar, |bytes| {
+        *bytes.last_mut().unwrap() ^= 1;
+    }));
+    assert!(why.contains("A.olean"), "{why}");
+
+    // The header has the hash of another trace.
+    let why = bad_archive(run_trial(&fx, &leantar, |bytes| bytes[5] ^= 1));
+    assert!(why.starts_with("its header has the hash"), "{why}");
+
+    // The build files of another module.
+    let why = bad_archive(run_trial(&fx, &leantar, |bytes| {
+        let text = String::from_utf8(bytes.split_off(12)).unwrap();
+        bytes.extend_from_slice(text.replace("Mathlib/A.", "Mathlib/X.").as_bytes());
+    }));
+    assert_eq!(why, "it has no trace of the module");
+}
+
+#[test]
+fn a_trial_names_the_file_that_leantar_cannot_unpack() {
+    let fx = Fixture::new();
+    let picky = fx.log.with_file_name("picky");
+    write_program(
+        &picky,
+        &format!(
+            "#!/bin/sh\nlist=$(cat)\nfor f in $(printf '%s' \"$list\" | grep -o '[^\"]*\\.ltar'); do\n  if grep -q DAMAGED \"$f\"; then echo bad >&2; exit 1; fi\ndone\nprintf '%s' \"$list\" | exec '{}' \"$@\"\n",
+            unpacking_leantar(&fx).display()
+        ),
+    );
+    let why = bad_archive(run_trial(&fx, &picky, |bytes| {
+        bytes.extend_from_slice(b"DAMAGED");
+    }));
+    assert_eq!(why, "`leantar` cannot unpack it");
+
+    // A `leantar` that never works says nothing about the files.
+    let broken = fx.log.with_file_name("broken");
+    write_program(&broken, "#!/bin/sh\ncat > /dev/null\nexit 1\n");
+    let result = run_trial(&fx, &broken, |_| ());
+    assert!(matches!(result, Err(Error::Leantar { .. })), "{result:?}");
 }

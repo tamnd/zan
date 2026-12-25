@@ -268,7 +268,25 @@ pub enum Command {
     Outdated,
     /// Copy all sources, toolchains and artifacts that the project needs, for offline use.
     Vendor(VendorArgs),
-    /// Write a single-file offline bundle, or load one.
+    /// Write one file with all that a computer with no network needs to open the project, or load it there.
+    ///
+    /// The bundle has the Git packages at their pins, the Lean toolchain
+    /// for each platform, zan, and the build files of Mathlib. It has no
+    /// file of the project itself: copy the project in the usual way. On
+    /// the other computer, run `zan pack import FILE`, then
+    /// `zan sync --offline` in the project.
+    ///
+    /// The bundle is a tar file. On a computer with no zan, take zan out of
+    /// it first, with the `tar` that Linux, macOS and Windows have:
+    /// `tar -xf FILE zan/linux-x86_64/zan`. The other names are
+    /// `zan/macos-aarch64/zan` and `zan/windows-x86_64/zan.exe`.
+    ///
+    /// This zan and the build files are only as trustworthy as the person
+    /// who made the bundle. zan prints a bundle id on both sides. Compare
+    /// the two, and send the id in another way than the bundle.
+    ///
+    /// The URL of each Git package is in the bundle, so the receiver can
+    /// see the name of a private server.
     Pack(PackArgs),
     /// Write files for other build systems.
     #[command(subcommand)]
@@ -629,6 +647,15 @@ pub struct PackArgs {
 #[derive(Debug, Subcommand)]
 pub enum PackCommand {
     /// Load a bundle into the store. This uses no network.
+    ///
+    /// zan checks the toolchain against its own catalogue, and Git checks
+    /// each package against its commit. Nothing can prove that the build
+    /// files of Mathlib come from its sources: they are only as
+    /// trustworthy as the person who made the bundle. zan prints the bundle
+    /// id first. Ask that person for the id, in another way than you got
+    /// the bundle, and compare the two.
+    ///
+    /// zan never runs a program from the bundle.
     Import {
         /// The bundle file.
         file: PathBuf,

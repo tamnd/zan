@@ -2033,6 +2033,7 @@ dependencies = [
  "zan-trace",
  "zan-version",
  "zan-workspace",
+ "zstd",
 ]
 
 [[package]]

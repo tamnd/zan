@@ -1,13 +1,15 @@
 //! `zan pack` with a Git package, with archives from a server on this
-//! computer, and with the build files of a small Mathlib.
+//! computer, and with the build files of a small Mathlib. Then
+//! `zan pack import` on a computer that has nothing: a new home and a new
+//! store, with good bundles and with bundles of a hostile person.
 //!
-//! `ZAN_TEST_PACK` turns the command on, and `ZAN_TEST_CATALOGUE` has the
-//! SHA-256 of the test archives. A release build has neither, so these
-//! tests need a build with debug assertions.
+//! `ZAN_TEST_CATALOGUE` has the SHA-256 of the test archives. A release
+//! build does not read it, so these tests need a build with debug
+//! assertions.
 #![cfg(debug_assertions)]
 
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::{Cursor, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -15,10 +17,17 @@ use std::sync::{Arc, Mutex};
 
 use zan_catalogue::{Asset, Catalogue, Origin, Platform, Release};
 use zan_fetch::Sha256;
-use zan_pack::{Kind, Reader, platform_name, zan_target};
+use zan_pack::{
+    Archive, Commit, Index, Kind, Reader, Writer, git_path, platform_name, toolchain_path,
+    zan_path, zan_target,
+};
 use zan_version::Channel;
 
 mod common;
+#[path = "../../zan-fetch/tests/common/mod.rs"]
+mod tar_writer;
+
+use tar_writer::Tar;
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -98,11 +107,44 @@ fn tar_gz(path: &str, data: &[u8]) -> Vec<u8> {
     gz.finish().unwrap()
 }
 
-/// The test toolchain archive for `platform`. zan looks at its first four
-/// bytes, but does not unpack it.
+/// The toolchain archive for `platform`, with programs that only fail.
 fn archive(platform: Platform) -> Vec<u8> {
-    let text = format!("the archive for {}\n", platform_name(platform)).repeat(9000);
-    [b"\x28\xb5\x2f\xfd", text.as_bytes()].concat()
+    let top = format!("lean-4.37.1-{}", platform.as_str());
+    let end = if platform == Platform::Windows {
+        ".exe"
+    } else {
+        ""
+    };
+    // Data that zstd cannot make smaller, so that the archive is not tiny.
+    let mut noise = vec![0; 100_000];
+    blake3::Hasher::new()
+        .update(top.as_bytes())
+        .finalize_xof()
+        .fill(&mut noise);
+    let tar = Tar::new()
+        .dir(&format!("{top}/"))
+        .dir(&format!("{top}/bin/"))
+        .exe(&format!("{top}/bin/lean{end}"), b"#!/bin/sh\nexit 3\n")
+        .exe(&format!("{top}/bin/lake{end}"), b"#!/bin/sh\nexit 3\n")
+        .dir(&format!("{top}/lib/"))
+        .file(&format!("{top}/lib/noise"), &noise)
+        .finish();
+    tar_writer::zstd(&tar)
+}
+
+/// The platforms in the test catalogue: [`PLATFORMS`] and this computer.
+fn known() -> Vec<Platform> {
+    let mut known = PLATFORMS.to_vec();
+    if !known.contains(&host()) {
+        known.push(host());
+    }
+    // A catalogue has its platforms in this order.
+    known.sort_unstable();
+    known
+}
+
+fn host() -> Platform {
+    Platform::host().unwrap()
 }
 
 fn binary(platform: Platform) -> Vec<u8> {
@@ -126,14 +168,14 @@ impl World {
         world
     }
 
-    /// The servers, the catalogue and the installed toolchain.
-    fn empty() -> Self {
+    /// A computer with git and nothing of zan.
+    fn computer() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         // Git on Windows does not read a `\\?\` path.
         let text = root.to_str().unwrap();
         let root = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text));
-        let mut world = Self {
+        let world = Self {
             _tmp: tmp,
             server: Server::start(root.join("files")),
             root,
@@ -145,6 +187,27 @@ impl World {
              [init]\n\tdefaultBranch = main\n\
              [core]\n\tautocrlf = false\n",
         );
+        world
+    }
+
+    /// The computer of another person, with a copy of the project and no
+    /// network. It knows the same releases.
+    fn receiver(&self) -> Self {
+        let mut other = Self::computer();
+        for name in ["lakefile.toml", "lean-toolchain", "lake-manifest.json"] {
+            other.file(
+                &format!("app/{name}"),
+                fs::read(self.app().join(name)).unwrap(),
+            );
+        }
+        let catalogue = self.root.join("catalogue").to_str().unwrap().to_owned();
+        other.vars.push(("ZAN_TEST_CATALOGUE", catalogue));
+        other
+    }
+
+    /// The servers, the catalogue and the installed toolchain.
+    fn empty() -> Self {
+        let mut world = Self::computer();
         let bin = world.toolchain().join("bin");
         fs::create_dir_all(&bin).unwrap();
         for name in ["lean", "lake"] {
@@ -166,7 +229,6 @@ impl World {
         world.file(&format!("files/zan/v{VERSION}/sha256.sum"), sums.concat());
         world.catalogue(true);
         for (name, value) in [
-            ("ZAN_TEST_PACK", "1".to_owned()),
             (
                 "ZAN_TEST_CATALOGUE",
                 world.root.join("catalogue").to_str().unwrap().to_owned(),
@@ -189,7 +251,8 @@ impl World {
             version: "4.37.1".into(),
             channel: Channel::Stable,
             created_at: 0,
-            assets: PLATFORMS
+            assets: known()
+                .into_iter()
                 .map(|platform| Asset {
                     platform,
                     size: archive(platform).len() as u64,
@@ -197,7 +260,7 @@ impl World {
                     computed: false,
                     unpacked: None,
                 })
-                .into(),
+                .collect(),
         };
         let catalogue = Catalogue {
             generated_at: 0,
@@ -213,6 +276,8 @@ impl World {
             }],
         };
         let bytes = zan_catalogue::encode(&catalogue);
+        // zan uses its own catalogue if it cannot read this one.
+        zan_catalogue::decode(&bytes).unwrap();
         self.file("catalogue", bytes);
     }
 
@@ -351,6 +416,30 @@ impl World {
         self.no_staging();
     }
 
+    /// Import `bundle`, which must fail with each of `parts` in its text.
+    /// The text also has the id, and the store has no new toolchain.
+    fn refuses(&self, bundle: &Bundle, parts: &[&str]) {
+        let file = self.root.join("hostile.zanpack");
+        let id = bundle.write(&file);
+        let out = self.zan(&["pack", "import", file.to_str().unwrap()]);
+        let text = stderr(&out);
+        assert!(!out.status.success(), "{text}");
+        assert!(text.contains(&format!("Bundle id: {id}\n")), "{text}");
+        for part in parts {
+            assert!(text.contains(part), "no `{part}` in: {text}");
+        }
+        assert!(!self.toolchain().exists(), "{text}");
+        self.no_staging();
+    }
+
+    /// The project opens with no network.
+    fn opens(&self) {
+        self.ok(&["sync", "--offline"]);
+        let dep = self.app().join(".lake/packages/dep/lakefile.toml");
+        assert_eq!(fs::read_to_string(dep).unwrap(), "name = \"dep\"\n");
+        assert_eq!(self.server.requests(), 0);
+    }
+
     fn no_staging(&self) {
         let left: Vec<PathBuf> = walk(&self.root.join("cache"))
             .into_iter()
@@ -412,13 +501,95 @@ fn read(path: &Path) -> (String, Vec<(Kind, String, Vec<u8>)>) {
     (id, parts)
 }
 
-/// The `pack` event of a run with `--json`.
-fn event(out: &Output) -> serde_json::Value {
+/// The parts of a bundle, for a test that changes them.
+#[derive(Clone)]
+struct Bundle {
+    toolchain: String,
+    archives: Vec<Archive>,
+    commits: Vec<Commit>,
+    parts: Vec<(String, Vec<u8>)>,
+}
+
+impl Bundle {
+    /// The bundle of `zan pack` for the project in `world`. It is also for
+    /// this computer.
+    fn new(world: &World) -> Self {
+        let file = world.root.join("good.zanpack");
+        world.ok(&["pack", file.to_str().unwrap(), "--platform", LIST]);
+        let reader = Reader::open(File::open(&file).unwrap()).unwrap();
+        let index = reader.index();
+        let mut bundle = Self {
+            toolchain: index.toolchain().to_owned(),
+            archives: index.archives().to_vec(),
+            commits: index.commits().to_vec(),
+            parts: Vec::new(),
+        };
+        drop(reader);
+        let parts = read(&file).1;
+        bundle.parts = parts.into_iter().map(|(_, p, data)| (p, data)).collect();
+        if !PLATFORMS.contains(&host()) {
+            let asset = format!("lean-4.37.1-{}.tar.zst", host().as_str());
+            let bytes = archive(host());
+            bundle.archives.push(Archive {
+                platform: host(),
+                asset: asset.clone(),
+                sha256: Sha256::of(&bytes),
+            });
+            bundle.parts.push((toolchain_path(&asset), bytes));
+            bundle.parts.push((zan_path(host()), binary(host())));
+        }
+        bundle
+    }
+
+    /// Write the bundle to the file `path`, and give its id.
+    fn write(&self, path: &Path) -> String {
+        let sizes = self
+            .parts
+            .iter()
+            .map(|(path, data)| (path.clone(), data.len() as u64))
+            .collect();
+        let index = Index::plan(
+            VERSION.to_owned(),
+            self.toolchain.clone(),
+            self.archives.clone(),
+            self.commits.clone(),
+            sizes,
+        )
+        .unwrap();
+        let mut writer = Writer::new(Cursor::new(Vec::new()), index).unwrap();
+        while let Some(i) = writer.next() {
+            let path = &writer.index().parts()[i].path;
+            let (_, data) = self.parts.iter().find(|(p, _)| p == path).unwrap();
+            writer.add(data.as_slice()).unwrap();
+        }
+        let (bytes, index) = writer.finish().unwrap();
+        fs::write(path, bytes.into_inner()).unwrap();
+        index.id().to_string()
+    }
+
+    fn part(&mut self, path: &str) -> &mut Vec<u8> {
+        &mut self.parts.iter_mut().find(|(p, _)| p == path).unwrap().1
+    }
+
+    /// The entry of the archive for this computer.
+    fn host_archive(&mut self) -> &mut Archive {
+        let mut all = self.archives.iter_mut();
+        all.find(|a| a.platform == host()).unwrap()
+    }
+
+    /// Give the part `from` the name `to`.
+    fn rename(&mut self, from: &str, to: String) {
+        self.parts.iter_mut().find(|(p, _)| p == from).unwrap().0 = to;
+    }
+}
+
+/// The event `name` of a run with `--json`.
+fn event(out: &Output, name: &str) -> serde_json::Value {
     assert!(out.status.success(), "{}", stderr(out));
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .find(|event| event["type"] == "pack")
+        .find(|event| event["type"] == name)
         .unwrap()
 }
 
@@ -435,6 +606,10 @@ fn a_bundle_with_a_git_package() {
         "{text}"
     );
     assert!(text.contains(&format!("Bundle id: {id}\n")), "{text}");
+    assert!(
+        text.contains("`tar -xf a.zanpack zan/linux-x86_64/zan`"),
+        "{text}"
+    );
     assert!(text.contains("only as trustworthy as"), "{text}");
     assert!(
         text.contains("the bundle has no build files of app and dep"),
@@ -491,7 +666,7 @@ fn a_bundle_with_a_git_package() {
     // The bundle keeps the id, although the store now has no pack.
     fs::remove_dir_all(world.root.join("cache/git-v1")).unwrap();
     let out = world.zan(&["pack", "b.zanpack", "--platform", LIST, "--json"]);
-    let event = event(&out);
+    let event = event(&out, "pack");
     assert_eq!(event["id"], id.as_str());
     assert_eq!(
         event["bytes"],
@@ -510,22 +685,6 @@ fn a_bundle_with_a_git_package() {
     world.fails(&[], &["a.zanpack` exists already"]);
     assert!(fs::read(&file).unwrap() == before);
     assert_eq!(world.server.requests(), requests);
-}
-
-#[test]
-fn the_command_is_not_available() {
-    let mut world = World::empty();
-    world.project(&format!("{GIT}/dep"));
-    world.vars.retain(|(name, _)| *name != "ZAN_TEST_PACK");
-    for args in [&["pack", "a.zanpack"][..], &["pack", "import", "a.zanpack"]] {
-        let out = world.zan(args);
-        assert!(!out.status.success());
-        assert!(stderr(&out).contains("not available"), "{}", stderr(&out));
-    }
-    // There is no import at all.
-    world.vars.push(("ZAN_TEST_PACK", "1".to_owned()));
-    let out = world.zan(&["pack", "import", "a.zanpack"]);
-    assert!(stderr(&out).contains("not available"), "{}", stderr(&out));
 }
 
 #[test]
@@ -575,8 +734,10 @@ fn projects_that_are_not_complete() {
     world.git(&clone, &["reset", "-q", "--hard", "HEAD~1"]);
 
     // A platform without an archive, and a toolchain that zan does not know.
+    let mut all = Platform::ALL.into_iter();
+    let unknown = all.find(|p| !known().contains(p)).unwrap();
     world.fails(
-        &["--platform", "windows-x86_64"],
+        &["--platform", platform_name(unknown)],
         &["in the catalogue of zan"],
     );
     world.catalogue(false);
@@ -646,12 +807,27 @@ fn a_project_with_no_packages() {
     );
 }
 
+/// A `leantar` that writes only traces, and only in the check of
+/// `zan pack`, which makes a directory `mathlib`. Each file of
+/// [`common::CacheServer`] has the hash 7.
 #[cfg(unix)]
-#[test]
-fn a_bundle_with_the_build_files_of_mathlib() {
+const LEANTAR: &str = r#"#!/bin/sh
+cat > /dev/null
+[ -d mathlib ] || exit 0
+lib=mathlib/.lake/build/lib/lean
+mkdir -p $lib/Mathlib
+for module in Mathlib Mathlib/A Mathlib/B Mathlib/C; do
+  echo '{"depHash": "0000000000000007"}' > $lib/$module.trace
+done
+"#;
+
+/// A project that needs two of the four modules of a small Mathlib, and the
+/// server with its build files.
+#[cfg(unix)]
+fn mathlib_project() -> (World, common::CacheServer) {
     let mut world = World::empty();
     // `Mathlib` imports `Mathlib.A` and `Mathlib.C`, and `Mathlib.A`
-    // imports `Mathlib.B`. The project needs only two of the four.
+    // imports `Mathlib.B`.
     world.file(
         "git/mathlib/lakefile.lean",
         "import Lake\nopen Lake DSL\n\npackage mathlib\n",
@@ -675,7 +851,7 @@ fn a_bundle_with_the_build_files_of_mathlib() {
     common::mathlib_toolchain(
         &world.toolchain(),
         &world.root.join("mathlib.toml"),
-        "#!/bin/sh\ncat > /dev/null\n",
+        LEANTAR,
     );
     world.project(&format!("{GIT}/mathlib"));
     world.file("app/App.lean", "import Mathlib.A\n");
@@ -684,6 +860,13 @@ fn a_bundle_with_the_build_files_of_mathlib() {
         .vars
         .push(("MATHLIB_CACHE_GET_URL", server.url.clone()));
     world.ok(&["sync", "--no-artifacts"]);
+    (world, server)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_with_the_build_files_of_mathlib() {
+    let (world, server) = mathlib_project();
     let hint = "`zan cache get --force`";
     world.fails(&[], &["does not have 4 of the 4 build files", hint]);
 
@@ -709,6 +892,30 @@ fn a_bundle_with_the_build_files_of_mathlib() {
         })
         .collect();
     assert_eq!(found, ltars);
+    world.no_staging();
+
+    // The other computer gets the same files.
+    let other = world.receiver();
+    let good = world.app().join("good.zanpack");
+    if PLATFORMS.contains(&host()) {
+        other.ok(&["pack", "import", good.to_str().unwrap()]);
+        let received = other.root.join("cache/mathlib-v1");
+        for name in &ltars {
+            let same =
+                fs::read(received.join(name)).unwrap() == fs::read(store.join(name)).unwrap();
+            assert!(same, "{name}");
+        }
+    }
+
+    // The size and the start of a file are right, but not its content.
+    let whole = fs::read(store.join(&ltars[2])).unwrap();
+    let mut changed = whole.clone();
+    changed[4] = 8;
+    fs::remove_file(store.join(&ltars[2])).unwrap();
+    fs::write(store.join(&ltars[2]), changed).unwrap();
+    world.fails(&[], &["is damaged", "its header has the hash", hint]);
+    fs::remove_file(store.join(&ltars[2])).unwrap();
+    fs::write(store.join(&ltars[2]), whole).unwrap();
 
     // One file is gone, and one is not an archive.
     fs::remove_file(store.join(&ltars[0])).unwrap();
@@ -718,4 +925,215 @@ fn a_bundle_with_the_build_files_of_mathlib() {
     // A toolchain of an old Lean has no `leantar`.
     fs::remove_file(world.toolchain().join("bin/leantar")).unwrap();
     world.fails(&[], &["has no `leantar`"]);
+}
+
+#[test]
+fn an_import_opens_the_project_with_no_network() {
+    let world = World::new();
+    let bundle = Bundle::new(&world);
+    let other = world.receiver();
+    let file = other.root.join("course.zanpack");
+    let id = bundle.write(&file);
+    let file = file.to_str().unwrap();
+
+    let out = other.zan(&["sync", "--offline"]);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    let text = other.ok(&["--offline", "pack", "import", file]);
+    // The id and what it means come before zan unpacks anything.
+    let at = |part: &str| {
+        text.find(part)
+            .unwrap_or_else(|| panic!("no `{part}` in: {text}"))
+    };
+    assert!(
+        at(&format!("Bundle id: {id}\n")) < at("Installed"),
+        "{text}"
+    );
+    assert!(
+        at("only as trustworthy as the person") < at("Installed"),
+        "{text}"
+    );
+    assert!(text.contains("Added 1 Git package to the store"), "{text}");
+    other.no_staging();
+    other.opens();
+
+    // The second import changes nothing.
+    let text = other.ok(&["pack", "import", file]);
+    assert!(text.contains("The store has all of the bundle"), "{text}");
+    let out = other.zan(&["pack", "import", file, "--json"]);
+    let event = event(&out, "pack.imported");
+    assert_eq!(event["id"], id.as_str());
+    assert_eq!(event["git_new"], 0);
+    assert_eq!(event["git_present"], 1);
+    other.opens();
+}
+
+/// The file ends in the toolchain archive, so the import stops there. What
+/// is in the store is good, and the next import goes on from it.
+#[test]
+fn an_import_that_stops_leaves_nothing_that_is_not_complete() {
+    let world = World::new();
+    let bundle = Bundle::new(&world);
+    let other = world.receiver();
+    let file = other.root.join("course.zanpack");
+    bundle.write(&file);
+    let good = fs::read(&file).unwrap();
+    let archive = archive(host());
+    let start = good
+        .windows(archive.len())
+        .position(|w| w == archive)
+        .unwrap();
+    fs::write(&file, &good[..start + 1000]).unwrap();
+    // A killed import leaves its directory in the store.
+    other.file("cache/tmp/pack-1-1/toolchain", &archive[..1000]);
+    let args = ["pack", "import", file.to_str().unwrap()];
+    let out = other.zan(&args);
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert!(!other.toolchain().exists());
+
+    fs::write(&file, good).unwrap();
+    let out = other.zan(&[&args[..], &["--json"]].concat());
+    let event = event(&out, "pack.imported");
+    assert_eq!(event["git_present"], 1);
+    other.opens();
+}
+
+#[test]
+fn a_toolchain_that_is_not_the_one_of_the_release() {
+    let world = World::new();
+    let other = world.receiver();
+    let good = Bundle::new(&world);
+    let bundle = || good.clone();
+
+    // Another archive, first with its own SHA-256 and then with the right
+    // one.
+    let mut wrong = bundle();
+    let asset = wrong.host_archive().asset.clone();
+    let data = wrong.part(&toolchain_path(&asset));
+    data[5000] ^= 1;
+    let sum = Sha256::of(data);
+    other.refuses(&wrong, &["SHA-256"]);
+    wrong.host_archive().sha256 = sum;
+    other.refuses(&wrong, &["is not the one of the release"]);
+
+    // Names that are one file on Windows and macOS, and that Windows keeps
+    // for itself. zan never makes a file with such a name.
+    let mut names = bundle();
+    for (n, name) in ["con.tar.zst", "CON.tar.zst"].into_iter().enumerate() {
+        let old = std::mem::replace(&mut names.archives[n].asset, name.to_owned());
+        names.rename(&toolchain_path(&old), toolchain_path(name));
+    }
+    other.refuses(&names, &["is not the one of the release"]);
+
+    let mut unknown = bundle();
+    unknown.toolchain = "leanprover/lean4:v4.99.0".to_owned();
+    other.refuses(
+        &unknown,
+        &["only installs a toolchain that is in its catalogue"],
+    );
+    let mut short = bundle();
+    short.toolchain = "v4.37.1".to_owned();
+    other.refuses(&short, &["does not name its toolchain in full"]);
+
+    // The bundle is for other computers.
+    let mut away = bundle();
+    let asset = away.host_archive().asset.clone();
+    away.archives.retain(|a| a.platform != host());
+    away.parts
+        .retain(|(p, _)| *p != toolchain_path(&asset) && *p != zan_path(host()));
+    other.refuses(
+        &away,
+        &[
+            &format!("and not for {}", platform_name(host())),
+            &format!("`--platform {}`", platform_name(host())),
+        ],
+    );
+}
+
+#[test]
+fn a_git_pack_that_is_not_the_commit() {
+    let world = World::new();
+    let other = world.receiver();
+    let url = format!("the package is {GIT}/dep");
+
+    let good = Bundle::new(&world);
+    let mut damaged = good.clone();
+    let path = git_path(&damaged.commits[0]);
+    let data = damaged.part(&path);
+    let middle = data.len() / 2;
+    data[middle] ^= 1;
+    other.refuses(&damaged, &[&url]);
+
+    // A good pack, but of another commit.
+    let mut wrong = good;
+    wrong.commits[0].rev = "1".repeat(40);
+    wrong.rename(&path, git_path(&wrong.commits[0]));
+    other.refuses(&wrong, &[&url]);
+
+    // Nothing of the two is in the store.
+    let out = other.zan(&["sync", "--offline"]);
+    assert!(!out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn the_import_keeps_the_build_files_of_the_store() {
+    let world = World::new();
+    let other = world.receiver();
+    let mut bundle = Bundle::new(&world);
+    let name = |hash: u64| format!("{hash:016x}.ltar");
+    for (hash, data) in [
+        (7, "LTR4 of the bundle"),
+        (8, "LTR4 the same"),
+        (9, "LTR4 new"),
+    ] {
+        let path = format!("mathlib/{}", name(hash));
+        bundle.parts.push((path, data.as_bytes().to_vec()));
+    }
+    let store = "cache/mathlib-v1";
+    for (hash, data) in [
+        (7, "LTR4 of the store"),
+        (8, "LTR4 the same"),
+        (9, "<html>"),
+    ] {
+        other.file(&format!("{store}/{}", name(hash)), data);
+    }
+    let file = other.root.join("course.zanpack");
+    bundle.write(&file);
+    let out = other.zan(&["pack", "import", file.to_str().unwrap(), "--json"]);
+    let event = event(&out, "pack.imported");
+    assert_eq!(event["mathlib_kept"], 1);
+    assert_eq!(event["mathlib_present"], 1);
+    assert_eq!(event["mathlib_new"], 1);
+    for (hash, data) in [
+        (7, "LTR4 of the store"),
+        (8, "LTR4 the same"),
+        (9, "LTR4 new"),
+    ] {
+        let file = other.root.join(store).join(name(hash));
+        assert_eq!(fs::read_to_string(file).unwrap(), data);
+    }
+
+    // A part that is no archive.
+    let other = world.receiver();
+    bundle.parts.last_mut().unwrap().1 = b"<html>".to_vec();
+    let file = other.root.join("course.zanpack");
+    bundle.write(&file);
+    let out = other.zan(&["pack", "import", file.to_str().unwrap()]);
+    let text = stderr(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("is no archive of build files"), "{text}");
+    assert!(!other.root.join(store).join(name(9)).exists());
+    other.no_staging();
+}
+
+#[test]
+fn a_file_that_is_not_a_bundle() {
+    let other = World::computer();
+    other.file("app/other.zip", "PK");
+    for name in ["other.zip", "missing.zanpack"] {
+        let out = other.zan(&["pack", "import", name]);
+        let text = stderr(&out);
+        assert!(!out.status.success(), "{text}");
+        assert!(text.contains(name) || text.contains("bundle"), "{text}");
+        assert!(!text.contains("Bundle id"), "{text}");
+    }
 }

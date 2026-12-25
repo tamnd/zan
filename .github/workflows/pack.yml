@@ -1,0 +1,145 @@
+name: pack
+
+# Exit criterion 5.4: a project opens on a computer with no network. One job
+# makes a bundle for three systems with `zan pack`. Then a runner of each
+# system cuts its network, checks that it is off, and runs `zan pack import`,
+# `zan sync --offline` and `zan build`.
+#
+# The receiver starts with no zan, no Lean and an empty home directory.
+#
+# `zan pack` puts the zan release with its own version into the bundle. With
+# `zan: branch`, both sides use zan built from this branch, and this fails
+# between a new version number and its release. With `zan: bundle`, the maker
+# uses the newest release, and the receiver has only the zan in the bundle.
+#
+# A pull request uses a small project with one package. For the project with
+# all of Mathlib, and for macOS, start the workflow by hand.
+on:
+  pull_request:
+    paths:
+      - crates/zan-pack/**
+      - crates/zan/src/pack.rs
+      - crates/zan/src/pack_import.rs
+      - crates/zan-git/src/quarantine.rs
+      - crates/zan-cache-mathlib/src/trial.rs
+      - .github/pack/**
+      - .github/workflows/pack.yml
+  workflow_dispatch:
+    inputs:
+      project:
+        description: The project in the bundle
+        type: choice
+        options: [mathlib, small]
+        default: mathlib
+      zan:
+        description: The zan that both sides use
+        type: choice
+        options: [branch, bundle]
+        default: branch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pack-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  make:
+    name: Make the bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build zan
+        if: inputs.zan != 'bundle'
+        run: |
+          cargo build --release --locked -p zan
+          mkdir -p "${RUNNER_TEMP}/bin"
+          cp target/release/zan "${RUNNER_TEMP}/bin/"
+          rm -rf target
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - name: Download the newest release of zan
+        if: inputs.zan == 'bundle'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/bin"
+          gh release download --repo "${GITHUB_REPOSITORY}" \
+            --pattern zan-x86_64-unknown-linux-gnu.tar.gz --output - |
+            tar -xz -C "${RUNNER_TEMP}/bin" --strip-components=1
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+      - name: Make a project and its bundle
+        env:
+          PROJECT: ${{ inputs.project || 'small' }}
+          ZAN_GITHUB_TOKEN: ${{ github.token }}
+        run: bash .github/pack/make.sh "${PROJECT}" "${RUNNER_TEMP}/bundle"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle
+          path: ${{ runner.temp }}/bundle
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  receive:
+    name: No network, ${{ matrix.os }}
+    needs: make
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build zan
+        if: inputs.zan != 'bundle'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p zan
+          exe=; [ "${RUNNER_OS}" != Windows ] || exe=.exe
+          cp "target/release/zan${exe}" "${RUNNER_TEMP}/"
+          rm -rf target
+          echo "BRANCH_ZAN=${RUNNER_TEMP}/zan${exe}" >> "${GITHUB_ENV}"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
+          path: ${{ runner.temp }}/bundle
+      # A network namespace with no interface.
+      - name: Open the project with no network
+        if: runner.os == 'Linux'
+        run: |
+          sudo unshare -n sudo -u "$(id -un)" env "PATH=${PATH}" \
+            bash .github/pack/receive.sh "${RUNNER_TEMP}/bundle" "${RUNNER_TEMP}/new" "${BRANCH_ZAN:-}"
+      - name: Open the project with no network
+        if: runner.os == 'macOS'
+        run: |
+          sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+            bash .github/pack/receive.sh "${RUNNER_TEMP}/bundle" "${RUNNER_TEMP}/new" "${BRANCH_ZAN:-}"
+      # The firewall stops each program but the one that runs this job.
+      - name: Open the project with no network
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-Process -Name Runner.* | Select-Object -ExpandProperty Path -Unique | ForEach-Object {
+            New-NetFirewallRule -DisplayName "Runner $_" -Direction Outbound -Program $_ -Action Allow | Out-Null
+          }
+          Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Allow -DefaultOutboundAction Block
+          try {
+            & "$env:ProgramFiles\Git\bin\bash.exe" .github/pack/receive.sh "$env:RUNNER_TEMP\bundle" "$env:RUNNER_TEMP\new" "$env:BRANCH_ZAN"
+            $code = $LASTEXITCODE
+          } finally {
+            Set-NetFirewallProfile -All -DefaultOutboundAction Allow
+          }
+          exit $code
