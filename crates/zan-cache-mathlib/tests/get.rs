@@ -1518,6 +1518,207 @@ fn a_file_that_the_ltar_lacks_does_not_unpack_again() {
     }
 }
 
+/// Remove each `.ltar` file from the cache.
+fn empty_cache(fx: &Fixture) {
+    fs::remove_dir_all(&fx.cache).unwrap();
+}
+
+fn offline() -> Config {
+    Config {
+        offline: true,
+        ..config()
+    }
+}
+
+// The build files stay in the project when the `.ltar` files go, for
+// example in a container image. The record proves that they are right, so
+// zan downloads nothing.
+#[test]
+fn build_files_in_place_need_no_ltar_files() {
+    for ltar in [full_ltar, ltar_without_c] {
+        let fx = Fixture::new();
+        let server = server_of(&fx.hashes(), ltar);
+        let leantar = renaming_leantar(&fx, false);
+        let run = |config| fx.run_with(&server, &options(), config, Leantar::at(leantar.clone()));
+        let nothing_to_do = || {
+            let project = Project::open(&fx.root).unwrap();
+            fresh(&project, &options(), &fx.cache, &leantar).is_some()
+        };
+        run(config()).0.unwrap();
+        assert_eq!(server.requests().len(), 3);
+
+        for config in [offline(), config()] {
+            assert!(nothing_to_do());
+            empty_cache(&fx);
+            assert!(!nothing_to_do());
+            let (result, events) = run(config);
+            let summary = result.unwrap();
+            assert_eq!(
+                (summary.downloaded, summary.unpacked, summary.up_to_date),
+                (0, 0, 3),
+                "{summary:?}"
+            );
+            assert!(
+                !events.iter().any(|e| matches!(e, Event::Warning(_))),
+                "{events:?}"
+            );
+        }
+        assert!(nothing_to_do());
+        assert_eq!(server.requests().len(), 3);
+    }
+}
+
+// The size and the time of the changed file are as before, so only its
+// content tells.
+#[test]
+fn a_changed_or_missing_build_file_is_gotten_again() {
+    let change = |path: &Path| {
+        let time = fs::metadata(path).unwrap().modified().unwrap();
+        let mut bytes = fs::read(path).unwrap();
+        bytes[2] ^= 0x01;
+        fs::write(path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    let remove = |path: &Path| fs::remove_file(path).unwrap();
+    for damage in [&change as &dyn Fn(&Path), &remove] {
+        for file in [olean_path, c_path] {
+            let fx = Fixture::new();
+            let hashes = fx.hashes();
+            let server = full_server(&hashes);
+            let leantar = renaming_leantar(&fx, false);
+            let run =
+                |config| fx.run_with(&server, &options(), config, Leantar::at(leantar.clone()));
+            run(config()).0.unwrap();
+            let file = file(&fx, "Mathlib.A");
+            let good = fs::read(&file).unwrap();
+            damage(&file);
+            empty_cache(&fx);
+
+            let (result, events) = run(offline());
+            assert_eq!(result.unwrap_err().code(), Code::OfflineMissing);
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert!(
+                events.iter().any(|e| matches!(e, Event::Warning(text)
+                    if text.contains(name) && text.contains("changed or is missing"))),
+                "{events:?}"
+            );
+
+            let summary = run(config()).0.unwrap();
+            assert_eq!(
+                (summary.downloaded, summary.unpacked, summary.up_to_date),
+                (1, 1, 2),
+                "{summary:?}"
+            );
+            assert_eq!(requests_for(&server, hashes["Mathlib.A"]), 2);
+            assert_eq!(fs::read(&file).unwrap(), good);
+            empty_cache(&fx);
+            assert_eq!(run(offline()).0.unwrap().up_to_date, 3);
+        }
+    }
+}
+
+// Lake hashes a build file again when it cannot read the `.hash` file, so
+// such a `.hash` file does no harm. Some files of Mathlib have 15 digits.
+// Lake believes a `.hash` file that it can read, so a wrong one counts.
+#[test]
+fn a_hash_file_that_lake_cannot_read_changes_nothing() {
+    for (text, right) in [
+        ("862738888366786", true),
+        ("", true),
+        ("0862738888366786", false),
+    ] {
+        let fx = Fixture::new();
+        let server = full_server(&fx.hashes());
+        let leantar = renaming_leantar(&fx, false);
+        let run = |config| {
+            fx.run_with(&server, &options(), config, Leantar::at(leantar.clone()))
+                .0
+        };
+        run(config()).unwrap();
+        let mut path = olean_path(&fx, "Mathlib.A").into_os_string();
+        path.push(".hash");
+        let path = PathBuf::from(path);
+        // The `.hash` files of an unpack are read-only.
+        let _ = fs::remove_file(&path);
+        write(&path, text);
+        empty_cache(&fx);
+
+        let result = run(offline());
+        if right {
+            assert_eq!(result.unwrap().up_to_date, 3, "{text:?}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        } else {
+            assert_eq!(result.unwrap_err().code(), Code::OfflineMissing);
+        }
+    }
+}
+
+// The build files are right for one version of the sources only. A project
+// with no record, for example from an older zan, proves nothing.
+#[test]
+fn build_files_of_other_sources_or_with_no_record_prove_nothing() {
+    let fx = Fixture::new();
+    let old = fx.hashes();
+    let source = fx.mathlib().join("Mathlib/A.lean");
+    let text = fs::read_to_string(&source).unwrap();
+    let server = full_server(&old);
+    let leantar = renaming_leantar(&fx, false);
+    let run = |server: &Server, config| {
+        fx.run_with(server, &options(), config, Leantar::at(leantar.clone()))
+            .0
+    };
+    run(&server, config()).unwrap();
+    empty_cache(&fx);
+    write(&source, &format!("{text}def c := 3\n"));
+    let new = fx.hashes();
+    assert_ne!(old["Mathlib.A"], new["Mathlib.A"]);
+    assert!(run(&server, offline()).is_err());
+    let summary = run(&full_server(&new), config()).unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.up_to_date),
+        (2, 1),
+        "{summary:?}"
+    );
+
+    fs::remove_file(fx.root.join(".lake/zan/mathlib-unpacked-v1")).unwrap();
+    empty_cache(&fx);
+    assert!(run(&server, offline()).is_err());
+    let summary = run(&full_server(&new), config()).unwrap();
+    assert_eq!(summary.downloaded, 3, "{summary:?}");
+}
+
+// A `get` that only downloads, or that must do all again, needs the files.
+#[test]
+fn a_get_that_wants_the_ltar_files_downloads_them() {
+    let fx = Fixture::new();
+    let server = full_server(&fx.hashes());
+    let leantar = renaming_leantar(&fx, false);
+    let run = |options| {
+        fx.run_with(&server, &options, config(), Leantar::at(leantar.clone()))
+            .0
+            .unwrap()
+    };
+    run(options());
+    for wants in [
+        Options {
+            unpack: false,
+            ..options()
+        },
+        Options {
+            force_unpack: true,
+            ..options()
+        },
+    ] {
+        empty_cache(&fx);
+        assert_eq!(run(wants).downloaded, 3);
+    }
+}
+
 /// Take the write permission from each file and directory under `root`,
 /// or, with `writable`, give it back.
 fn set_writable(root: &Path, writable: bool) {
@@ -2153,6 +2354,37 @@ fn a_project_that_unpacked_before_gets_links() {
     assert_eq!((summary.linked, summary.up_to_date), (3, 0), "{summary:?}");
     assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 2);
     assert!(tree::record(&fx.root).is_some());
+}
+
+// zan makes the record from the unpack, from the traces that it reads when
+// there is nothing to unpack, or from the linked files.
+#[test]
+fn each_get_writes_the_same_record_of_the_build_files() {
+    let (_store_dir, store) = tree_store();
+    let fx = Fixture::new();
+    let server = module_server(&fx.hashes(), 0);
+    let leantar = unpacking_leantar(&fx);
+    let path = fx.root.join(".lake/zan/mathlib-unpacked-v1");
+    let take = || {
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        text
+    };
+    let copy = || {
+        fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()))
+            .0
+            .unwrap()
+    };
+    let link = || fx.run_shared(&server, &store, &leantar).0.unwrap();
+    assert_eq!(copy().unpacked, 3);
+    let unpacked = take();
+    assert_eq!(unpacked.lines().count(), 3, "{unpacked}");
+    assert_eq!(copy().up_to_date, 3);
+    assert_eq!(take(), unpacked);
+    assert_eq!(link().linked, 3);
+    assert_eq!(take(), unpacked);
+    assert_eq!(link().up_to_date, 3);
+    assert_eq!(take(), unpacked);
 }
 
 /// Write the build files of each module as the `lake exe cache get` of
@@ -2809,6 +3041,32 @@ fn a_forced_get_leaves_the_tree_alone() {
     assert_eq!(after.2, 1);
     assert_eq!(links(&olean_path(&fx, "Mathlib.A")), 1);
     assert_eq!(tree::record(&fx.root), None);
+}
+
+// The store lost the tree and the `.ltar` files, but the project still has
+// its build files. zan downloads nothing to build the tree again.
+#[test]
+fn build_files_in_place_need_no_new_tree() {
+    let fx = Fixture::new();
+    let hashes = fx.hashes();
+    let (_tmp, store) = tree_store();
+    let server = module_server(&hashes, 0);
+    let leantar = unpacking_leantar(&fx);
+    let run = || fx.run_shared(&server, &store, &leantar).0.unwrap();
+    assert_eq!(run().linked, 3);
+    let (tree, marker) = the_tree(&store);
+    set_writable(&tree, true);
+    fs::remove_dir_all(&tree).unwrap();
+    fs::remove_file(&marker).unwrap();
+    empty_cache(&fx);
+
+    let summary = run();
+    assert_eq!(
+        (summary.downloaded, summary.linked, summary.up_to_date),
+        (0, 0, 3),
+        "{summary:?}"
+    );
+    assert_eq!(server.requests().len(), 3);
 }
 
 // A module with a missing file is linked again, also when its trace is

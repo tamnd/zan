@@ -10,7 +10,9 @@
 //! files arrive, some `leantar` processes side by side unpack the files
 //! that arrived before they started. A file that is unpacked already,
 //! because its trace has the hash in the `.ltar` header, is not unpacked
-//! again.
+//! again. When the `.ltar` file is not in the cache, zan checks the build
+//! files against the record of the last `get`, and downloads the file only
+//! if one of them is not right.
 //!
 //! After the unpack, zan hashes the build files of each module that it
 //! unpacked and compares them with the hashes in its trace (see
@@ -37,6 +39,7 @@ mod download;
 mod error;
 mod pack;
 mod parallel;
+mod proof;
 mod stamp;
 mod state;
 mod trial;
@@ -562,10 +565,18 @@ pub fn get(
         hashes.modules.iter().partition(|module| {
             !options.force_download && cx.cache_dir.join(ltar_name(module.hash)).is_file()
         });
+    let unpacked = proof::Record::read(project.root());
+    let proven = prove(project, options, &unpacked, &to_download, threads, report)?;
+    // The files that no build file replaces. A build tree needs all files.
+    let to_get: Vec<&Module> = to_download
+        .iter()
+        .filter(|module| !proven.right.contains(&module.hash))
+        .copied()
+        .collect();
     report(Event::Hashed {
         modules: hashes.modules.len(),
         cached: cached.len(),
-        to_download: to_download.len(),
+        to_download: to_get.len(),
     });
     if options.unpack
         && cx.leantar.fallback.is_none()
@@ -589,12 +600,17 @@ pub fn get(
         cx,
         report,
         threads,
+        changed: &proven.changed,
     };
-    let modules = (cached.as_slice(), to_download.as_slice());
     let mut linked = false;
+    let mut found = proof::Digests::new();
     if let Some(shared) = &cx.shared {
         match (tree::plan(project, options, shared, &hashes), &project_lock) {
+            // The project has all its build files, so zan downloads nothing
+            // to build a tree.
+            (Ok(plan), _) if in_place(&proven, &to_get) && !plan.complete() => {}
             (Ok(plan), Some(project_lock)) => {
+                let modules = (cached.as_slice(), to_download.as_slice());
                 linked = work.share(shared, &plan, project_lock, modules, &mut summary)?;
             }
             // A plan needs an unpack, and then zan holds the lock, unless
@@ -604,7 +620,9 @@ pub fn get(
         }
     }
     if !linked {
-        work.unpack(&hashes, modules, project_lock.is_some(), &mut summary)?;
+        let modules = (cached.as_slice(), to_get.as_slice());
+        summary.up_to_date += proven.right.len();
+        found = work.unpack(modules, project_lock.is_some(), &mut summary)?;
         // `forget` takes the lock itself.
         drop(project_lock);
         // The files that zan unpacked replace the links, so the project no
@@ -614,37 +632,97 @@ pub fn get(
         }
     }
     let names = hashes.modules.iter().map(|module| ltar_name(module.hash));
-    archives::save(
-        project.root(),
-        names,
-        !options.items.is_empty() || options.needed,
-    );
+    let some = !options.items.is_empty() || options.needed;
+    archives::save(project.root(), names, some);
+    if options.unpack {
+        let all: Vec<&Module> = hashes.modules.iter().collect();
+        if linked && (summary.linked > 0 || unpacked.count(&all) < all.len()) {
+            found = proof::of_linked(project, &hashes.modules, &cx.cache_dir, threads);
+        }
+        unpacked.save(project.root(), &hashes.modules, &found, some);
+    }
     let complete =
         summary.missing == 0 && hashes.missing_sources.is_empty() && hashes.uncovered.is_empty();
     summary.leantar_failures = cx.leantar.failures();
     // The key has the path of the `leantar` that unpacks now. Without a
     // toolchain, nothing was to unpack, and zan keeps no record, so the
     // next `get` looks again.
-    let leantar = if complete && keeps_record(options) {
-        cx.leantar.current(report).0
-    } else {
-        None
-    };
-    if let Some(leantar) = leantar {
-        let (sources, builds) = module_dirs(project, &hashes);
-        let mut entries = inputs;
-        entries.extend(stamps(project.root(), sources));
-        for entry in &mut entries {
-            entry.1 = entry.1.trusted(started);
-        }
-        // The directory of the `.ltar` files is not in the project, so its
-        // path is absolute. `Path::join` keeps an absolute path as it is.
-        let outputs = builds.into_iter().chain([cx.cache_dir.clone()]);
-        entries.extend(settled_outputs(project.root(), outputs));
-        let key = record_key(project, &cx.cache_dir, leantar);
-        state::save(project.root(), &key, summary.modules as u64, entries);
+    if complete
+        && keeps_record(options)
+        && let Some(leantar) = cx.leantar.current(report).0
+    {
+        save_record(project, &hashes, &cx.cache_dir, leantar, (started, inputs));
     }
     Ok(summary)
+}
+
+/// Write the record for the next [`fresh`]. `inputs` are the stamps from
+/// before the `get` read the inputs, and the time from before that.
+fn save_record(
+    project: &Project,
+    hashes: &Hashes,
+    cache_dir: &Path,
+    leantar: &Path,
+    (started, inputs): (SystemTime, Vec<Entry>),
+) {
+    let (sources, builds) = module_dirs(project, hashes);
+    let mut entries = inputs;
+    entries.extend(stamps(project.root(), sources));
+    for entry in &mut entries {
+        entry.1 = entry.1.trusted(started);
+    }
+    // The directory of the `.ltar` files is not in the project, so its
+    // path is absolute. `Path::join` keeps an absolute path as it is.
+    let outputs = builds.into_iter().chain([cache_dir.to_owned()]);
+    entries.extend(settled_outputs(project.root(), outputs));
+    let key = record_key(project, cache_dir, leantar);
+    state::save(project.root(), &key, hashes.modules.len() as u64, entries);
+}
+
+/// Find the modules of `to_download` whose build files are in the project
+/// and right (see [`proof`]). A `get` that only downloads, or that must
+/// download or unpack each file again, needs the `.ltar` files.
+fn prove(
+    project: &Project,
+    options: &Options,
+    record: &proof::Record,
+    to_download: &[&Module],
+    threads: usize,
+    report: &(dyn Fn(Event) + Sync),
+) -> Result<proof::Proven, Error> {
+    if !options.unpack || options.force_download || options.force_unpack {
+        return Ok(proof::Proven::default());
+    }
+    let count = record.count(to_download);
+    if count == 0 {
+        return Ok(proof::Proven::default());
+    }
+    report(Event::Detail(format!(
+        "The cache does not have the files of {count} unpacked {}. zan checks the build files in the project.",
+        if count == 1 { "module" } else { "modules" }
+    )));
+    let proven = record.prove(project, to_download, threads)?;
+    if let Some((module, path)) = &proven.first {
+        let count = proven.changed.len();
+        report(Event::Warning(if count == 1 {
+            format!(
+                "The file `{}` of `{module}` changed or is missing, so zan gets the module again.",
+                path.display()
+            )
+        } else {
+            format!(
+                "{count} modules have build files that changed or are missing, so zan gets them again. The first is `{}` of `{module}`.",
+                path.display()
+            )
+        }));
+    }
+    Ok(proven)
+}
+
+/// Each file that is not in the cache is of a module whose build files are
+/// right, and there is at least one.
+fn in_place(proven: &proof::Proven, to_get: &[&Module]) -> bool {
+    !proven.right.is_empty() && to_get.is_empty()
 }
 
 /// The hashes of the modules that `options` ask for. `None` when the
@@ -997,26 +1075,29 @@ struct Work<'a> {
     cx: &'a Context<'a>,
     report: &'a (dyn Fn(Event) + Sync),
     threads: usize,
+    /// The modules whose build files in the project changed.
+    changed: &'a HashSet<u64>,
 }
 
 impl Work<'_> {
     /// Unpack the files into the project, with no build tree. zan keeps
     /// the lists of [`Journal`] only when it holds the lock of the project,
-    /// that is when it is `locked`.
+    /// that is when it is `locked`. Give the digests of the modules.
     fn unpack(
         self,
-        hashes: &Hashes,
         modules: (&[&Module], &[&Module]),
         locked: bool,
         summary: &mut Summary,
-    ) -> Result<(), Error> {
+    ) -> Result<proof::Digests, Error> {
         // A tree that zan could not finish leaves its downloads in the
         // cache, so look again.
         let again: (Vec<&Module>, Vec<&Module>);
         let (cached, to_download) = if summary.downloaded > 0 {
-            again = hashes
-                .modules
+            again = modules
+                .0
                 .iter()
+                .chain(modules.1)
+                .copied()
                 .partition(|module| self.cx.cache_dir.join(ltar_name(module.hash)).is_file());
             (again.0.as_slice(), again.1.as_slice())
         } else {
@@ -1029,6 +1110,7 @@ impl Work<'_> {
         };
         let job = Job {
             lacking: unchecked::read_lacking(self.project.root()),
+            changed: self.changed.clone(),
             ..Job::new(
                 self.project,
                 self.options,
@@ -1043,7 +1125,10 @@ impl Work<'_> {
         let mut counts = job.counts;
         counts.error(unpacked)?;
         counts.add_to(summary);
-        Ok(())
+        Ok(job
+            .digests
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Link the build files from the tree of `plan`, and build the tree
@@ -1201,11 +1286,17 @@ struct Job<'a> {
     hashes: Option<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// The lines of [`unchecked::LACKING`] when the job started.
     lacking: HashSet<String>,
+    /// The modules whose build files changed. zan removes these files
+    /// before it unpacks the module, also if the trace looks right.
+    changed: HashSet<u64>,
     /// The lines for [`unchecked::LACKING`] that this job found.
     found: Mutex<Vec<String>>,
     /// The modules whose trace names a file that is missing, with the
     /// first such file.
     incomplete: Mutex<Vec<(String, PathBuf)>>,
+    /// The digests of the modules whose build files are right, for
+    /// [`proof::Record`].
+    digests: Mutex<proof::Digests>,
 }
 
 impl<'a> Job<'a> {
@@ -1230,8 +1321,10 @@ impl<'a> Job<'a> {
             retry: Mutex::new(Vec::new()),
             hashes: None,
             lacking: HashSet::new(),
+            changed: HashSet::new(),
             found: Mutex::new(Vec::new()),
             incomplete: Mutex::new(Vec::new()),
+            digests: Mutex::default(),
         }
     }
 
@@ -1438,8 +1531,12 @@ impl<'a> Job<'a> {
             Ok(()) => Vec::new(),
             Err(e) => self.find_bad(unpacker, batch, e, list, second)?,
         };
-        let unchecked::Checked { failed, lacking } =
-            unchecked::check(self.root, batch, unpacker.threads)?;
+        let unchecked::Checked {
+            failed,
+            lacking,
+            digests,
+        } = unchecked::check(self.root, batch, unpacker.threads)?;
+        self.keep_digests(batch, digests);
         if let (Some(journal), Some(list)) = (&self.journal, list) {
             journal.done(list);
             // The files are missing right after this unpack, so the
@@ -1514,6 +1611,22 @@ impl<'a> Job<'a> {
             retry.push(item.clone());
         }
         Ok(())
+    }
+
+    /// Keep the digests of the modules of `batch` whose trace has the hash
+    /// in the header of the `.ltar` file. A digest comes with the index of
+    /// its module.
+    fn keep_digests(&self, batch: &[Item], digests: Vec<(usize, proof::Digest)>) {
+        let digests: Vec<(String, proof::Digest)> = digests
+            .into_iter()
+            .map(|(index, digest)| (&batch[index], digest))
+            .filter(|(item, digest)| ltar_dep_hash(&item.file) == Some(digest.dep_hash))
+            .map(|(item, digest)| (item.module.clone(), digest))
+            .collect();
+        self.digests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(digests);
     }
 
     /// `leantar` failed on `batch` with `error`. Find the `.ltar` files
@@ -1644,10 +1757,18 @@ impl<'a> Job<'a> {
     /// The file of `module` to unpack, or `None` if it is unpacked already.
     fn needs(&self, module: &Module) -> Option<Item> {
         let file = self.cx.cache_dir.join(ltar_name(module.hash));
-        let mut incomplete = false;
-        if !self.options.force_unpack {
+        let mut incomplete = self.changed.contains(&module.hash);
+        if !self.options.force_unpack && !incomplete {
             match unpacked(self.project, self.root, module, &file, &self.lacking) {
-                Unpacked::Yes => return None,
+                Unpacked::Yes(digest) => {
+                    if let Some(digest) = digest {
+                        self.digests
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(module.name.to_string(), digest);
+                    }
+                    return None;
+                }
                 Unpacked::No => {}
                 Unpacked::Lacks(path) => {
                     (self.report)(Event::Detail(format!(
@@ -1695,8 +1816,9 @@ fn in_mathlib(name: &Name) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 enum Unpacked {
     /// The trace has the hash that the header of the `.ltar` file has, and
-    /// each file that the trace names is there.
-    Yes,
+    /// each file that the trace names is there. A trace with no hashes of
+    /// the outputs has no digest.
+    Yes(Option<proof::Digest>),
     /// There is no trace, or it has another hash.
     No,
     /// The trace has the hash of the `.ltar` file, but this file that it
@@ -1728,16 +1850,17 @@ fn unpacked(
     let Some(json) = unpack::read_trace(&trace) else {
         return Unpacked::No;
     };
-    match (ltar_dep_hash(ltar), unpack::dep_hash(&json)) {
-        (Some(a), Some(b)) if a == b => {}
+    let dep_hash = match (ltar_dep_hash(ltar), unpack::dep_hash(&json)) {
+        (Some(a), Some(b)) if a == b => a,
         _ => return Unpacked::No,
-    }
+    };
     // A trace of Lake v4.24.0 or older names no file, and then zan has
     // nothing to look for.
     let Some(Ok(Some(outputs))) = json.get("outputs").map(zan_trace::output_artifacts) else {
-        return Unpacked::Yes;
+        return Unpacked::Yes(None);
     };
-    for (_, artifact) in outputs {
+    let mut present = Vec::with_capacity(outputs.len());
+    for (key, artifact) in outputs {
         let name = module_path(&module.name, &artifact.ext);
         // Lake puts C files in `ir` and the other files in `lib/lean`.
         let mut places = [Path::new(LIB_DIR), Path::new(verify::IR_DIR)];
@@ -1748,6 +1871,7 @@ fn unpacked(
             .iter()
             .any(|place| dir.join(place).join(&name).is_file())
         {
+            present.push((key, artifact));
             continue;
         }
         let path = places[0].join(&name);
@@ -1755,7 +1879,7 @@ fn unpacked(
             return Unpacked::Lacks(dir.join(path));
         }
     }
-    Unpacked::Yes
+    Unpacked::Yes(Some(proof::Digest::new(dep_hash, &present)))
 }
 
 #[cfg(test)]
