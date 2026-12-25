@@ -604,16 +604,7 @@ fn mathlib(
         save_record(&project, name, &summary, options);
         return finish(&project, toolchain, name, store_root, None, out);
     }
-    // As Mathlib does, zan gets the release of ProofWidgets before the
-    // unpack. If that fails, zan still gets the modules, and then gives the
-    // error.
-    let widgets = options
-        .unpack
-        .then(|| {
-            let toolchain = || toolchain.dir().map(|_| global.toolchain.clone());
-            crate::widgets::get(&project, toolchain, global, out).err()
-        })
-        .flatten();
+    let widgets = widgets(&project, toolchain, options, global, out);
     let fork = start_fork(plan, global, toolchain, &display);
     let leantar = unpacker(toolchain, &fork, name, options, global.offline)
         .inspect_err(|_| display.clear())?;
@@ -661,6 +652,23 @@ fn mathlib(
     );
     save_record(&project, name, &summary, options);
     finish(&project, toolchain, name, store_root, widgets, out)
+}
+
+/// As Mathlib does, zan gets the cloud release of ProofWidgets before the
+/// unpack. If that fails, zan still gets the modules, and gives the error
+/// at the end.
+fn widgets(
+    project: &Project,
+    toolchain: &Toolchain<'_, '_>,
+    options: &Options,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Option<Diagnostic> {
+    if !options.unpack {
+        return None;
+    }
+    let toolchain = || toolchain.dir().map(|_| global.toolchain.clone());
+    crate::widgets::get(project, toolchain, global, out).err()
 }
 
 /// The end of a get that zan did: the probe, then the error of the cloud
