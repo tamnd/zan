@@ -307,16 +307,16 @@ impl<'a> Putter<'a> {
             problem,
         })?;
         let len = bytes.len() as u64;
-        Ok((self.put_artifact(url, bytes)?, len))
+        Ok((self.put_artifact(url, &bytes)?, len))
     }
 
     /// Upload one artifact. Its name is its hash, so an object with the
     /// name has the same bytes.
-    fn put_artifact(&self, url: &str, bytes: Vec<u8>) -> Result<Stored, Error> {
+    fn put_artifact(&self, url: &str, bytes: &[u8]) -> Result<Stored, Error> {
         let mut conflicts = 0;
         loop {
             let conditional = !self.overwrite && !self.no_conditional.load(Ordering::Relaxed);
-            let reply = self.send_put(url, ARTIFACT_CONTENT_TYPE, bytes.clone(), conditional)?;
+            let reply = self.send_put(url, ARTIFACT_CONTENT_TYPE, bytes.to_vec(), conditional)?;
             match reply.status {
                 _ if reply.is_success() => return Ok(Stored::Uploaded),
                 412 if conditional => return Ok(Stored::Present),

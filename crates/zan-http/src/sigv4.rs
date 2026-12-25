@@ -373,6 +373,14 @@ mod tests {
     }
 
     #[test]
+    fn hmac_rfc_4231_case_1() {
+        assert_eq!(
+            hex(&hmac(&[0x0b; 20], b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
     fn hmac_rfc_4231_case_2() {
         assert_eq!(
             hex(&hmac(b"Jefe", b"what do ya want for nothing?")),
@@ -388,6 +396,19 @@ mod tests {
                 b"Test Using Larger Than Block-Size Key - Hash Key First"
             )),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn hmac_long_key_and_data_rfc_4231_case_7() {
+        assert_eq!(
+            hex(&hmac(
+                &[0xaa; 131],
+                b"This is a test using a larger than block-size key and a larger than \
+                  block-size data. The key needs to be hashed before being used by the \
+                  HMAC algorithm."
+            )),
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
         );
     }
 

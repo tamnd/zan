@@ -126,7 +126,7 @@ impl LakeEnv {
 /// The services of the Lake system configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Services {
-    services: BTreeMap<String, Service>,
+    by_name: BTreeMap<String, Service>,
     default: String,
     upload: Option<String>,
 }
@@ -138,7 +138,7 @@ impl Services {
         let mut services = BTreeMap::new();
         services.insert("reservoir".to_owned(), Service::reservoir(reservoir_api));
         Self {
-            services,
+            by_name: services,
             default: "reservoir".to_owned(),
             upload: None,
         }
@@ -207,7 +207,7 @@ impl Services {
             .entry("reservoir".to_owned())
             .or_insert_with(|| Service::reservoir(reservoir_api));
         Ok(Self {
-            services,
+            by_name: services,
             default,
             upload,
         })
@@ -215,23 +215,23 @@ impl Services {
 
     /// The service with this name.
     pub fn get(&self, name: &str) -> Option<&Service> {
-        self.services.get(name)
+        self.by_name.get(name)
     }
 
     /// The default download service, `cache.defaultService`.
     pub fn default_service(&self) -> &Service {
-        &self.services[&self.default]
+        &self.by_name[&self.default]
     }
 
     /// The default upload service, `cache.defaultUploadService`, if the
     /// file sets one.
     pub fn default_upload_service(&self) -> Option<&Service> {
-        self.upload.as_ref().map(|name| &self.services[name])
+        self.upload.as_ref().map(|name| &self.by_name[name])
     }
 
     /// The names of the services, in order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.services.keys().map(String::as_str)
+        self.by_name.keys().map(String::as_str)
     }
 
     /// Find a service by name as Lake's `findCacheService?` does: first in
