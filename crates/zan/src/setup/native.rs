@@ -99,9 +99,9 @@ pub(crate) const MODE: &str = "ZAN_SETUP_FILE_NATIVE";
 /// project goes into the report too: a tag where zan mostly declines gains
 /// the users nothing.
 ///
-/// v4.37.1 is the toolchain of a new project. v4.36.0 is the release
-/// before it. For each tag, the sweep of the replay (`--sweep`) gave its
-/// evidence on the commit that put it here.
+/// v4.37.1 is the toolchain of a new project. v4.36.0 is the last release
+/// of Lean 4.36. For each tag, the sweep of the replay (`--sweep`) gave
+/// its evidence on the commit that put it here.
 const ENABLED_TAGS: &[&str] = &["v4.37.1", "v4.36.0"];
 
 /// The directory in `.lake/zan` where `check` keeps both answers when they
