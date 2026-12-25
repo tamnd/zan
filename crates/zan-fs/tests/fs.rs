@@ -187,6 +187,60 @@ fn shared_locks_share() {
 }
 
 #[test]
+fn a_shared_lock_works_on_a_file_that_the_user_cannot_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.lock");
+    fs::write(&path, b"").unwrap();
+    // The owner of the store opened the file before.
+    let owner = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    set_readonly(&path, true);
+    if fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        // Root can write each file.
+        return;
+    }
+
+    // An exclusive lock writes the process id, so it needs the file.
+    let error = LockOptions::exclusive().try_lock(&path).unwrap_err();
+    assert!(error.is_not_writable(), "{error:?}");
+    // A shared lock holds off the owner, and the owner holds it off.
+    let shared = LockOptions::shared().try_lock(&path).unwrap();
+    assert!(owner.try_lock().is_err());
+    drop(shared);
+    owner.try_lock().unwrap();
+    let error = LockOptions::shared().try_lock(&path).unwrap_err();
+    assert!(matches!(error, LockError::WouldBlock { .. }), "{error:?}");
+    assert!(!error.is_not_writable());
+    owner.unlock().unwrap();
+    set_readonly(&path, false);
+}
+
+fn set_readonly(path: &Path, readonly: bool) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(readonly);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+/// With no lock file there is nothing that a gc would wait for, so this
+/// must not look like a lock.
+#[cfg(unix)]
+#[test]
+fn a_shared_lock_needs_a_lock_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    fs::create_dir(&store).unwrap();
+    set_readonly(&store, true);
+    if fs::write(store.join("probe"), b"").is_ok() {
+        // Root can write in each directory.
+        return;
+    }
+    let error = LockOptions::shared()
+        .try_lock(&store.join("s.lock"))
+        .unwrap_err();
+    assert!(error.is_not_writable(), "{error:?}");
+    set_readonly(&store, false);
+}
+
+#[test]
 fn lock_times_out_and_calls_on_wait_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("t.lock");

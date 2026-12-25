@@ -35,6 +35,18 @@ impl Diagnostic {
             self
         }
     }
+
+    /// Add a hint for an error of a file in the store of zan, if the user
+    /// cannot write there: the store is on a read-only file system or
+    /// belongs to another user.
+    #[must_use]
+    pub fn store_hint(self) -> Self {
+        if self.code == Code::PermissionDenied {
+            self.hint("You cannot write in the store of zan. Set `ZAN_CACHE_DIR` to a directory that you can write")
+        } else {
+            self
+        }
+    }
 }
 
 /// The hint for a file or a directory that another process has open on

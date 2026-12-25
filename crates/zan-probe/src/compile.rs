@@ -171,10 +171,22 @@ pub(crate) fn ensure(
     fs::create_dir_all(parent).map_err(Error::io("create", parent))?;
     let lock_path = parent.join(format!("{}.lock", toolchain.githash()));
     let wait = lock_wait(std::env::var_os(zan_fs::TIMEOUT_VAR).as_deref());
-    let _lock = LockOptions::exclusive()
+    let lib =
+        std::path::absolute(toolchain.lib_dir()).map_err(Error::io("find", toolchain.lib_dir()))?;
+    let _lock = match LockOptions::exclusive()
         .timeout(wait)
         .lock(&lock_path, |holder| progress(Step::Wait { holder }))
-        .map_err(Error::Lock)?;
+    {
+        Ok(lock) => lock,
+        Err(e) => {
+            // The store can be read-only or of another user. A probe that is
+            // ready needs no lock: a builder renames a complete directory or
+            // link into place, and removes only a probe of another source.
+            return built(tools, epoch, toolchain)
+                .filter(|_| e.is_not_writable() && links_to(&dir, &lib))
+                .ok_or(Error::Lock(e));
+        }
+    };
 
     if built(tools, epoch, toolchain).is_none() {
         progress(Step::Build {
@@ -182,8 +194,6 @@ pub(crate) fn ensure(
         });
         build(&dir, epoch, toolchain)?;
     }
-    let lib =
-        std::path::absolute(toolchain.lib_dir()).map_err(Error::io("find", toolchain.lib_dir()))?;
     link_lib(&dir, &lib)?;
     built(tools, epoch, toolchain).ok_or_else(|| Error::Toolchain {
         dir: toolchain.dir().to_owned(),
@@ -220,14 +230,19 @@ fn build(dir: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Result<(), Error> 
     result
 }
 
+/// Whether the link `<dir>/lib` points to `lib`.
+fn links_to(dir: &Path, lib: &Path) -> bool {
+    fs::read_link(dir.join(LIB)).is_ok_and(|target| target == lib)
+}
+
 /// Point the link `<dir>/lib` to `lib`, if it points somewhere else or
 /// nowhere. A new link replaces the old one in one rename, so a probe that
 /// starts at the same time sees the old link or the new one.
 fn link_lib(dir: &Path, lib: &Path) -> Result<(), Error> {
-    let link = dir.join(LIB);
-    if fs::read_link(&link).is_ok_and(|target| target == lib) {
+    if links_to(dir, lib) {
         return Ok(());
     }
+    let link = dir.join(LIB);
     let temp = dir.join(temp_name(".lib"));
     symlink_dir(lib, &temp).map_err(Error::io("link", &temp))?;
     zan_fs::rename(&temp, &link).map_err(|e| {
@@ -431,6 +446,39 @@ mod tests {
     fn the_run_path_is_relative_to_the_probe() {
         assert!(RPATH.ends_with("/lib"));
         assert!(!RPATH.contains(",/"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ready_probe_in_a_store_of_another_user_needs_no_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let tools = root.path().join("tools");
+        let known = crate::epoch::KNOWN.last().unwrap();
+        let epoch = crate::epoch::get(known.epoch).unwrap();
+        let toolchain = Toolchain::with_githash(root.path().join("lean"), known.githash);
+        let dir = probe_dir(&tools, epoch, &toolchain);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(PROGRAM), b"").unwrap();
+        link_lib(&dir, &toolchain.lib_dir()).unwrap();
+        let lock = dir.with_extension("lock");
+        fs::write(&lock, b"").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&lock).is_ok() {
+            // Root can write each file.
+            return;
+        }
+
+        // The probe has no stamp, so it can be of another source.
+        let error = ensure(&tools, epoch, &toolchain, &mut |_| {}).unwrap_err();
+        assert!(matches!(error, Error::Lock(_)), "{error:?}");
+        fs::write(dir.join(STAMP), epoch.source_hash().to_hex().as_str()).unwrap();
+        let program = ensure(&tools, epoch, &toolchain, &mut |_| {}).unwrap();
+        assert_eq!(program, dir.join(PROGRAM));
+        // The link must point to the toolchain in use.
+        let moved = Toolchain::with_githash(root.path().join("moved"), known.githash);
+        ensure(&tools, epoch, &moved, &mut |_| {}).unwrap_err();
     }
 
     #[cfg(unix)]

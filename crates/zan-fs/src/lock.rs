@@ -114,6 +114,14 @@ impl fmt::Display for LockError {
     }
 }
 
+impl LockError {
+    /// Whether the lock failed because the user cannot write the lock file
+    /// or its directory.
+    pub fn is_not_writable(&self) -> bool {
+        matches!(self, Self::Io(e) if not_writable(e.io()))
+    }
+}
+
 impl std::error::Error for LockError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -203,13 +211,7 @@ impl LockFile {
         stop: Option<&AtomicBool>,
         on_wait: impl FnOnce(Option<u32>),
     ) -> Result<Self, LockError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .at("open lock", path)?;
+        let file = open(path, options.kind).at("open lock", path)?;
         let start = Instant::now();
         let mut on_wait = Some(on_wait);
         let mut poll = FIRST_POLL;
@@ -313,6 +315,35 @@ impl Drop for LockFile {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
+}
+
+/// Opens the lock file, and makes it if it is missing.
+///
+/// A shared holder writes nothing into the file. So when the user cannot
+/// write it, for example in the store of another user or on a read-only
+/// file system, a shared lock opens the file only to read. The OS lock is
+/// on the file and not on the handle, so an exclusive holder of the same
+/// file still waits for it. If the file is missing too, there is nothing
+/// to lock, and this gives the first error.
+fn open(path: &Path, kind: LockKind) -> io::Result<File> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path);
+    match opened {
+        Err(e) if kind == LockKind::Shared && not_writable(&e) => File::open(path).map_err(|_| e),
+        opened => opened,
+    }
+}
+
+/// Whether the error says that the user cannot write the file.
+fn not_writable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
 }
 
 /// Whether a child of an earlier holder still has a handle of

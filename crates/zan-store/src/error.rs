@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use zan_errors::{Code, Diagnostic};
 
@@ -66,6 +66,14 @@ pub enum Error {
     /// The directory exists, but it has no `VERSION` file or no valid
     /// `CACHEDIR.TAG`, so zan does not take it as a store.
     NotAStore(PathBuf),
+    /// The user cannot write in the directory where zan wants to make a new
+    /// store.
+    NoStore {
+        /// The directory of the store.
+        root: PathBuf,
+        /// The file or the directory that zan could not make.
+        source: Box<Error>,
+    },
     /// The store lock or the lock of an entry was not free.
     Lock(zan_fs::LockError),
     /// On Windows, zan could not move a directory out of the way, because
@@ -84,10 +92,24 @@ impl Error {
         move |source| Error::Io { op, path, source }
     }
 
+    /// The error for a new store at `root`: [`Error::NoStore`] if the user
+    /// cannot write there.
+    pub(crate) fn of_new_store(self, root: &Path) -> Self {
+        if self.code() == Code::PermissionDenied {
+            Error::NoStore {
+                root: root.to_owned(),
+                source: Box::new(self),
+            }
+        } else {
+            self
+        }
+    }
+
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self {
             Error::Io { source, .. } => Code::of_io(source),
+            Error::NoStore { source, .. } => source.code(),
             Error::Fs(e) | Error::Lock(zan_fs::LockError::Io(e)) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
             Error::InUse { .. } => Code::DirInUse,
@@ -120,6 +142,9 @@ impl Error {
             Error::NotAStore(_) => diagnostic
                 .cause("the directory has no `VERSION` file or no valid `CACHEDIR.TAG`")
                 .hint("Set `ZAN_CACHE_DIR` or `--cache-dir` to the directory of the store"),
+            Error::NoStore { .. } | Error::Lock(zan_fs::LockError::Io(_)) => {
+                diagnostic.store_hint()
+            }
             Error::Lock(_) => diagnostic.hint(
                 "Wait for the other zan process to finish, then run the command again",
             ),
@@ -170,6 +195,9 @@ impl fmt::Display for Error {
                 "`{}` is not a zan store, so zan will not remove data in it",
                 path.display()
             ),
+            Error::NoStore { root, .. } => {
+                write!(f, "cannot make the store of zan at `{}`", root.display())
+            }
             Error::Lock(e) => e.fmt(f),
             Error::InUse { path, .. } => write!(
                 f,
@@ -185,6 +213,7 @@ impl std::error::Error for Error {
         match self {
             Error::Io { source, .. } | Error::InUse { source, .. } => Some(source),
             Error::Fs(e) => Some(e.io()),
+            Error::NoStore { source, .. } => Some(source.as_ref()),
             Error::Lock(e) => e.source(),
             _ => None,
         }

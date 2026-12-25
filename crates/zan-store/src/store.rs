@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zan_fs::{AtomicOptions, LockError, LockFile, LockOptions};
+use zan_fs::{AtomicOptions, LockFile, LockOptions};
 
 use crate::adopt::set_read_only_path;
 use crate::error::Error;
@@ -65,7 +65,9 @@ impl Store {
         let version = root.join("VERSION");
         match fs::read_to_string(&version) {
             Ok(text) => check_version(&text)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => init(&root)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                init(&root).map_err(|e| e.of_new_store(&root))?;
+            }
             Err(e) => return Err(Error::io("read", version)(e)),
         }
         Ok(Self {
@@ -309,19 +311,13 @@ impl Store {
     /// an object or a tree. Hold it only for a check and a refresh or a
     /// link, because a prune waits for it.
     ///
-    /// The result is `None` if the user cannot write the store. Then no
-    /// prune of this user can delete from it either.
+    /// The result is `None` if the user cannot write the store and the store
+    /// has no lock file. Then no prune of this user can delete from it
+    /// either.
     pub(crate) fn keep_lock(&self) -> Result<Option<LockFile>, Error> {
         match LockOptions::shared().lock(&self.root.join(PRUNE_LOCK), |_| {}) {
             Ok(lock) => Ok(Some(lock)),
-            Err(LockError::Io(e))
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-                ) =>
-            {
-                Ok(None)
-            }
+            Err(e) if e.is_not_writable() => Ok(None),
             Err(e) => Err(e.into()),
         }
     }

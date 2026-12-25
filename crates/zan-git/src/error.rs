@@ -280,6 +280,7 @@ impl Error {
             Error::Offline { .. } => {
                 diagnostic.hint("Run the same command once without --offline")
             }
+            Error::Lock(zan_fs::LockError::Io(_)) => diagnostic.store_hint(),
             Error::Lock(_) => {
                 diagnostic.hint("Another zan process, or a git that a stopped zan left, fetches from this repository. Wait for it, or set ZAN_LOCK_TIMEOUT")
             }

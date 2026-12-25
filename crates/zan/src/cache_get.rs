@@ -702,7 +702,7 @@ fn use_lock(cx: &MathlibContext<'_>, out: &Output) -> Result<Option<LockFile>, D
                 who(pid)
             ));
         })
-        .map_err(|e| zan_toolchain::Error::Lock(e).to_diagnostic())?;
+        .map_err(|e| zan_toolchain::Error::store_lock(e).to_diagnostic())?;
     Ok(Some(lock))
 }
 
