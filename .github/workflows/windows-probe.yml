@@ -1,0 +1,79 @@
+name: windows_probe
+
+# Build and run the lakefile probe of zan-probe on Windows with a real
+# toolchain: the ignored tests crates/zan-probe/tests/real_toolchain.rs.
+# They fail when the answer comes from Lake and not from the probe.
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: Lean versions as a JSON list, for example ["4.37.1"]
+        default: '["4.37.1"]'
+        type: string
+  # Only while this branch has no pull request.
+  push:
+    branches: [probe-windows]
+  pull_request:
+    paths:
+      - crates/zan-probe/**
+      - .github/workflows/windows-probe.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  probe:
+    name: v${{ matrix.lean }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        lean: ${{ fromJSON(inputs.versions || '["4.37.1"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      LEAN_VERSION: ${{ matrix.lean }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Download Lean
+        run: |
+          if ! printf '%s\n' "$LEAN_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$'; then
+            echo "::error::'$LEAN_VERSION' is not a Lean version such as 4.37.1"
+            exit 1
+          fi
+          d="lean-$LEAN_VERSION-windows"
+          tc="$(cygpath -u "$RUNNER_TEMP")/tc"
+          mkdir -p "$tc" && cd "$tc"
+          curl -fsSL --retry 5 -o "$d.tar.zst" \
+            "https://github.com/leanprover/lean4/releases/download/v$LEAN_VERSION/$d.tar.zst"
+          sha256sum "$d.tar.zst"
+          zstd -dc "$d.tar.zst" | tar -xf - && rm "$d.tar.zst"
+          echo "ZAN_PROBE_TOOLCHAIN=$(cygpath -w "$tc/$d")" >> "$GITHUB_ENV"
+          "$d/bin/lean" --version
+      - name: Build the tests
+        run: cargo test -p zan-probe --locked --no-run
+      - name: Test the probe with Lean
+        run: |
+          cargo test -p zan-probe --locked --no-fail-fast --test real_toolchain \
+            -- --ignored --nocapture --test-threads=1
+      - name: Other tests of zan-probe
+        if: '!cancelled()'
+        run: cargo test -p zan-probe --locked --no-fail-fast

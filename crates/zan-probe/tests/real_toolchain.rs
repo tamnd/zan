@@ -10,9 +10,8 @@
 //! ```
 //!
 //! The first test makes two copies of the toolchain with hard links, next to
-//! the toolchain, and removes them at the end.
-
-#![cfg(unix)]
+//! the toolchain, and removes them at the end. It needs `cp`, and one test
+//! needs `sh`: on Windows, those of Git.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +19,8 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use zan_probe::{Error, Limit, Limits, Probe, Request, Toolchain};
+use serde_json::Value;
+use zan_probe::{Error, Limit, Limits, Probe, ProbeOutput, Request, Toolchain, for_githash};
 
 fn toolchain_dir() -> Option<PathBuf> {
     std::env::var_os("ZAN_PROBE_TOOLCHAIN").map(PathBuf::from)
@@ -420,4 +420,293 @@ fn the_cpu_limit_stops_a_loop_and_not_a_wait() {
         .load(&toolchain, &Request::new(&ws, "lakefile.lean"))
         .unwrap();
     assert_eq!(loaded.output.name(), Some("nap"));
+}
+
+/// The probe made this output, and not Lake's `translate-config`.
+fn assert_from_probe(output: &ProbeOutput, toolchain: &Toolchain) {
+    let epoch = for_githash(toolchain.githash()).expect("a known toolchain");
+    assert!(!output.is_partial());
+    assert_eq!(output.epoch(), epoch.number);
+}
+
+/// The project and the probe are in directories with a space and letters
+/// that are not ASCII. A second load runs the probe that the first one built.
+#[test]
+#[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
+#[allow(clippy::print_stderr)]
+fn a_path_with_a_space_and_letters_that_are_not_ascii() {
+    let Some(tc) = toolchain_dir() else { return };
+    let toolchain = Toolchain::open(&tc).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Übung für Lean λ");
+    let ws = root.join("mein Projekt ä");
+    fs::create_dir_all(ws.join("sub dir")).unwrap();
+    fs::write(
+        ws.join("lakefile.lean"),
+        r#"import Lake
+open Lake DSL
+
+package "hello-world" where
+  description := "größer"
+  srcDir := "src/lean"
+  buildDir := ".lake" / "out"
+  moreLinkArgs := #["-L" ++ __dir__.toString]
+
+require dep from "sub dir" / "dep"
+
+@[default_target]
+lean_lib Hello
+
+lean_exe tool where
+  root := `Main
+
+script hi do
+  IO.println "hi"
+  return 0
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("sub dir").join("lakefile.toml"),
+        "name = \"part\"\ndefaultTargets = [\"Part\"]\n\n[[lean_lib]]\nname = \"Part\"\n\n\
+         [[require]]\nname = \"other\"\npath = \"../other dir\"\n",
+    )
+    .unwrap();
+
+    let new_probe = || Probe::new(root.join("the tools é"), ws.join(".lake").join("the cache"));
+    let mut sub = Request::new(&ws, "lakefile.toml");
+    sub.rel_dir = PathBuf::from("sub dir");
+    sub.idx = 1;
+    sub.name = "part".to_owned();
+    for (round, builds) in [(0, 1), (1, 0)] {
+        let mut steps = Vec::new();
+        for req in [&Request::new(&ws, "lakefile.lean"), &sub] {
+            let loaded = new_probe()
+                .reconfigure(true)
+                .load_with_progress(&toolchain, req, &mut |s| steps.push(format!("{s:?}")))
+                .unwrap();
+            assert!(loaded.fresh);
+            assert_from_probe(&loaded.output, &toolchain);
+        }
+        eprintln!("round {round}: {steps:?}");
+        let count = |name: &str| steps.iter().filter(|s| s.starts_with(name)).count();
+        assert_eq!(count("Build"), builds);
+        assert_eq!(count("Read"), 2);
+        assert_eq!(count("Lake"), 0);
+    }
+
+    let probe = new_probe();
+    for req in [Request::new(&ws, "lakefile.lean"), sub] {
+        let loaded = probe.load(&toolchain, &req).unwrap();
+        assert!(!loaded.fresh, "the output is in the cache");
+        assert_from_probe(&loaded.output, &toolchain);
+        let lake = probe.ask_lake(&toolchain, &req).unwrap();
+        assert!(lake.output.is_partial());
+        for field in ["lean_libs", "lean_exes", "default_targets"] {
+            assert_eq!(
+                loaded.output.json()[field],
+                lake.output.json()[field],
+                "{field}"
+            );
+        }
+        // Lake reads a copy of the lakefile, so `__dir__` is another
+        // directory there.
+        let package = |out: &ProbeOutput| {
+            let mut package = out.package().clone();
+            let args = package.remove("moreLinkArgs");
+            (package, args)
+        };
+        let (of_probe, args) = package(&loaded.output);
+        assert_eq!(of_probe, package(&lake.output).0);
+        if req.idx == 0 {
+            let args = args.unwrap();
+            let dir = args[0].as_str().unwrap().strip_prefix("-L").unwrap();
+            assert!(!dir.starts_with(r"\\?\"), "{dir}");
+            assert_eq!(
+                fs::canonicalize(dir).unwrap(),
+                fs::canonicalize(&ws).unwrap()
+            );
+            assert_eq!(loaded.output.package()["description"], "größer");
+            assert_eq!(loaded.output.scripts().len(), 1);
+            assert_eq!(
+                loaded.output.json()["inputs"]["imports"],
+                serde_json::json!([])
+            );
+        }
+        let requires = |out: &ProbeOutput| {
+            let list = out.requires().into_iter();
+            list.map(|r| (r.name, r.version, r.source, r.options))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(requires(&loaded.output), requires(&lake.output));
+    }
+}
+
+/// The words of the verbose log of Lake: Lake writes a command with one
+/// space between its arguments. The paths of the test have no spaces.
+fn command<'a>(log: &'a str, output: &str) -> Vec<&'a str> {
+    let found: Vec<Vec<&str>> = log
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .filter(|words| {
+            let at = words.iter().position(|w| *w == "-o");
+            at.and_then(|at| words.get(at + 1))
+                .and_then(|w| w.rsplit(['/', '\\']).next())
+                == Some(output)
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "commands for {output} in\n{log}");
+    found[0].clone()
+}
+
+/// The strings of an array of the output.
+fn strings(v: &Value) -> Vec<&str> {
+    let list = v.as_array().unwrap().iter();
+    list.map(|v| v.as_str().unwrap()).collect()
+}
+
+/// Lake builds two executables that call C code of an `extern_lib`. The
+/// settings of the object files in the output of the probe are those of the
+/// commands that Lake ran.
+#[test]
+#[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
+#[allow(clippy::print_stderr)]
+fn the_settings_are_those_of_the_commands_of_lake() {
+    let Some(tc) = toolchain_dir() else { return };
+    let toolchain = Toolchain::open(&tc).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = workspace(
+        tmp.path(),
+        r#"import Lake
+open Lake DSL
+
+package hello where
+  moreLeancArgs := #["-DPKG=1"]
+  moreLinkArgs := #["-L."]
+
+target ffi.o pkg : System.FilePath := do
+  let src ← inputTextFile <| pkg.dir / "c" / "ffi.c"
+  let weak := #["-I", (← getLeanIncludeDir).toString]
+  buildO (pkg.buildDir / "c" / "ffi.o") src weak #["-DTIMES=2"] (← getLeanc)
+
+extern_lib libffi pkg := do
+  let o ← ffi.o.fetch
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "helloffi") #[o]
+
+lean_lib Hello where
+  moreLeancArgs := #["-DLIB=1"]
+
+@[default_target]
+lean_exe app where
+  root := `Main
+
+@[default_target]
+lean_exe shared where
+  root := `Shared
+  buildType := .debug
+  supportInterpreter := true
+  moreLeancArgs := #["-DEXE=1"]
+  moreLinkArgs := #["-Lexe"]
+"#,
+    );
+    fs::create_dir_all(ws.join("c")).unwrap();
+    fs::write(
+        ws.join("c").join("ffi.c"),
+        "#include <lean/lean.h>\n\
+         LEAN_EXPORT uint32_t hello_twice(uint32_t n) { return TIMES * n; }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("Hello.lean"),
+        "@[extern \"hello_twice\"]\nopaque twice (n : UInt32) : UInt32\n",
+    )
+    .unwrap();
+    for name in ["Main", "Shared"] {
+        fs::write(
+            ws.join(format!("{name}.lean")),
+            "import Hello\n\ndef main : IO Unit :=\n  IO.println s!\"{twice 21}\"\n",
+        )
+        .unwrap();
+    }
+
+    let probe = Probe::new(tmp.path().join("tools"), tmp.path().join("cache"));
+    let loaded = probe
+        .load(&toolchain, &Request::new(&ws, "lakefile.lean"))
+        .unwrap();
+    assert_from_probe(&loaded.output, &toolchain);
+    let json = loaded.output.json();
+    let targets: Vec<&str> = json["custom_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(targets.len(), 2, "{targets:?}");
+
+    let bin = tc.join("bin");
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let out = Command::new(bin.join("lake"))
+        .current_dir(&ws)
+        .env("PATH", &path)
+        .args(["build", "-v"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    eprintln!("{log}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success());
+
+    // On Windows, `module.o` does not export the symbols of Lean.
+    let suffix = if cfg!(windows) { "noexport" } else { "export" };
+    let mut defaults: Vec<Vec<&str>> = Vec::new();
+    for (natives, name, root) in [
+        ("lib_natives", "Hello", "Hello"),
+        ("exe_natives", "app", "Main"),
+        ("exe_natives", "shared", "Shared"),
+    ] {
+        let natives = json[natives].as_array().unwrap();
+        let native = natives.iter().find(|n| n["name"] == name).unwrap();
+        let mut args = strings(&native["leanc_args"]);
+        if !cfg!(windows) || name == "shared" {
+            args.push("-DLEAN_EXPORTING");
+        }
+        // An executable with the interpreter links the objects that export.
+        let suffix = if name == "shared" { "export" } else { suffix };
+        let line = command(&log, &format!("{root}.c.o.{suffix}"));
+        eprintln!("{name}: {args:?}\n  {line:?}");
+        let (of_toolchain, of_config) = line.split_at(line.len() - args.len());
+        assert_eq!(of_config, args, "{name}");
+        // Two arguments before the flags of the toolchain are the files.
+        let at = of_toolchain.iter().position(|w| *w == "-I").unwrap();
+        defaults.push(of_toolchain[at..].to_vec());
+    }
+    // So Lake adds nothing to the settings of one target that zan does not
+    // know.
+    assert_eq!(defaults[0], defaults[1]);
+    assert_eq!(defaults[0], defaults[2]);
+    let line = command(&log, "ffi.o");
+    assert_eq!(line.last(), Some(&"-DTIMES=2"));
+
+    let bin_dir = ws.join(".lake").join("build").join("bin");
+    for exe in json["exe_natives"].as_array().unwrap() {
+        let program = bin_dir.join(exe["file_name"].as_str().unwrap());
+        let out = Command::new(&program)
+            .env("PATH", &path)
+            .env("LD_LIBRARY_PATH", tc.join("lib").join("lean"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+        let mut rsp = program.into_os_string();
+        rsp.push(".rsp");
+        let rsp = fs::read_to_string(&rsp).unwrap();
+        let words: Vec<&str> = rsp.lines().map(|l| l.trim_matches('"')).collect();
+        for arg in strings(&exe["link_args"]) {
+            assert!(words.contains(&arg), "{arg} in {words:?}");
+        }
+        assert_eq!(exe["interpreter"], exe["name"] == "shared");
+        assert_eq!(words.contains(&"-lLake_shared"), exe["name"] == "shared");
+    }
 }

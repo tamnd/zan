@@ -242,7 +242,8 @@ pub(crate) fn build_probe(root: &Path, dir: &Path, store_root: &Path, out: &crat
             "Built the probe in {}",
             zan_output::format::duration(started.elapsed())
         )),
-        Err(e) if built => out.warn(&format!(
+        // On Windows the probe is new, and a failed build is no warning.
+        Err(e) if built && !cfg!(windows) => out.warn(&format!(
             "zan could not build its probe: {e}. The editor gets the answer of Lake"
         )),
         // Another zan built it, or the toolchain has no probe, which gives

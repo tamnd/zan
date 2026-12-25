@@ -25,8 +25,8 @@
 //! zan has a probe source, an epoch, for each range of Lake versions, and a
 //! table of the toolchains that it tested. For a toolchain that is not in
 //! the table, zan tries the epoch of the nearest older toolchain in the
-//! table. If that probe does not compile, or zan cannot run a probe at all,
-//! for example on Windows, zan asks the toolchain's own Lake with
+//! table. If that probe does not compile, or zan cannot build or start a
+//! probe, zan asks the toolchain's own Lake with
 //! `lake translate-config toml` (spec 8.6.6). That answer is partial: it has
 //! no scripts, custom targets, facets or hooks.
 //!
@@ -365,11 +365,6 @@ impl Probe {
 
     /// Choose the probe epoch for a toolchain, or Lake (spec 8.6.6).
     fn plan(&self, toolchain: &Toolchain) -> Plan {
-        if cfg!(windows) {
-            return Plan::Lake(Error::Unsupported {
-                os: std::env::consts::OS,
-            });
-        }
         if let Some(epoch) = for_githash(toolchain.githash()) {
             return Plan::Probe {
                 epoch,
@@ -421,9 +416,18 @@ impl Probe {
         self.check_sandbox(toolchain, req)?;
         let why = match self.plan(toolchain) {
             Plan::Probe { epoch, nearest } => {
-                match self.run_probe(epoch, nearest, toolchain, req, progress) {
-                    Err(e) if probe_cannot_run(&e) => e,
-                    other => return other,
+                match self.ensure(epoch, nearest, toolchain, progress) {
+                    Ok(program) => {
+                        match self.run_probe(epoch, &program, toolchain, req, progress) {
+                            Err(e) if probe_cannot_run(&e) => e,
+                            other => return other,
+                        }
+                    }
+                    // On Windows, another program can hold a file of the
+                    // build, for example a virus scanner. The user can do
+                    // nothing about that, and Lake can still answer.
+                    Err(e) if cfg!(windows) || probe_cannot_run(&e) => e,
+                    Err(e) => return Err(e),
                 }
             }
             Plan::Lake(why) => why,
@@ -494,18 +498,17 @@ impl Probe {
     fn run_probe(
         &self,
         epoch: &Epoch,
-        nearest: bool,
+        program: &Path,
         toolchain: &Toolchain,
         req: &Request,
         progress: &mut dyn FnMut(Step<'_>),
     ) -> Result<Loaded, Error> {
-        let program = self.ensure(epoch, nearest, toolchain, progress)?;
         let config_file = req.config_file();
         let lakefile = read(&config_file)?;
         progress(Step::Read { file: &config_file });
 
         let out = RunFile(self.cache.run_file()?);
-        let mut cmd = Command::new(&program);
+        let mut cmd = Command::new(program);
         cmd.arg("--out")
             .arg(&out.0)
             .arg("--sysroot")
@@ -534,14 +537,22 @@ impl Probe {
         }
 
         let slow = &mut || progress(Step::Slow { file: &config_file });
-        let finished = run::run(cmd, self.limits, slow)
-            .map_err(|s| run::stopped_error(s, &program, &config_file))?;
+        let finished = run::run(cmd, self.limits, slow).map_err(|s| match s {
+            // Windows can refuse to start the program, for example by a
+            // rule for new programs.
+            run::Stopped::Spawn(e) if cfg!(windows) => Error::Start {
+                program: program.to_owned(),
+                status: None,
+                stderr: e.to_string(),
+            },
+            s => run::stopped_error(s, program, &config_file),
+        })?;
         let json = match std::fs::read(&out.0) {
             Ok(json) => json,
             // The probe makes the file before it does anything else.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::Start {
-                    program,
+                    program: program.to_owned(),
                     status: finished.status.code(),
                     stderr: error::tail(&finished.stderr),
                 });
@@ -587,10 +598,7 @@ impl Probe {
 /// then asks Lake. An error in the lakefile is not one of them: Lake would
 /// give the same error.
 fn probe_cannot_run(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Compile { .. } | Error::Start { .. } | Error::Unsupported { .. }
-    )
+    matches!(e, Error::Compile { .. } | Error::Start { .. })
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
