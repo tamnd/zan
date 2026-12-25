@@ -148,11 +148,14 @@ pub struct GlobalArgs {
     #[arg(long, global = true, value_name = "MODE", env = "ZAN_LINK_MODE")]
     pub link_mode: Option<LinkModeArg>,
 
-    /// The number of threads of `zan cache verify`. The default is the number
-    /// of CPUs.
+    /// The number of threads of `zan cache verify`, and for `zan build` about
+    /// the number of Lean processes at the same time.
     ///
-    /// The other commands do not use this option. It does not change the
-    /// number of build jobs of Lake.
+    /// For `zan cache verify` the default is the number of CPUs. `zan build`
+    /// gives N to Lake as `LEAN_NUM_THREADS`, and the programs that Lake
+    /// starts get it too. Without this option, Lake and the engine of zan
+    /// use `LEAN_NUM_THREADS` if it is set, else the number of CPUs. The
+    /// other commands do not use this option.
     #[arg(short, long, global = true, value_name = "N", env = "ZAN_JOBS")]
     pub jobs: Option<NonZeroUsize>,
 

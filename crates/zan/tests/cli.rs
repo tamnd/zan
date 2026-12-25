@@ -265,7 +265,8 @@ fn the_help_says_what_jobs_and_link_mode_do() {
     let words = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
     for part in [
         "The number of threads of `zan cache verify`",
-        "It does not change the number of build jobs of Lake",
+        "for `zan build` about the number of Lean processes at the same time",
+        "`zan build` gives N to Lake as `LEAN_NUM_THREADS`",
         "`hardlink` links them from the store, only on Linux",
         "`copy` replaces each linked build file of the project by its own copy",
     ] {

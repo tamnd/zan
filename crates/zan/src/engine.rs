@@ -237,10 +237,12 @@ fn config(
             library: l,
         });
     }
+    // The `lean` processes get the environment that Lake would give them.
+    let vars = crate::build::build_vars(global);
     let (lake, env) = crate::proxy::lake_env(
         root,
         global.toolchain.as_deref(),
-        crate::build::frozen_vars(global),
+        &crate::build::vars_of(&vars),
         global,
     )
     .map_err(Why::Error)?;
@@ -248,6 +250,7 @@ fn config(
         .ok()
         .filter(|lean| lean.is_file())
         .ok_or_else(|| format!("zan cannot find the lean of {}", lake.display()))?;
+    let jobs = jobs(global.jobs, &env);
     Ok(zan_build::Config {
         profile,
         toolchain: ws.toolchain.clone(),
@@ -257,8 +260,52 @@ fn config(
         lean,
         env,
         cwd: root.to_path_buf(),
-        jobs: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+        jobs,
     })
+}
+
+/// The number of `lean` processes that the engine runs at the same time.
+///
+/// `--jobs` sets it. Else the engine starts no more processes than Lake.
+/// Lake runs each job as a task of the Lean runtime, and the runtime has
+/// `LEAN_NUM_THREADS` workers, or one for each CPU
+/// (`get_lean_num_threads` in `src/runtime/object.cpp`). The runtime reads
+/// the value with `atoi`, and with 0 it runs all tasks one after the
+/// other. A value that is not a number is 0 for `atoi`. With no value, the
+/// engine uses [`std::thread::available_parallelism`]. It obeys CPU quotas
+/// of cgroups, but Lake does not, so in such a container the engine runs
+/// fewer processes than Lake.
+fn jobs(set: Option<std::num::NonZeroUsize>, env: &[(OsString, OsString)]) -> usize {
+    if let Some(n) = set {
+        return n.get();
+    }
+    let threads = env
+        .iter()
+        .find(|(k, _)| k == "LEAN_NUM_THREADS")
+        .and_then(|(_, v)| atoi(&v.to_string_lossy()));
+    match threads {
+        Some(n) => usize::try_from(n).unwrap_or(usize::MAX).max(1),
+        None => std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+    }
+}
+
+/// The number that C's `atoi` reads from `text`, or `None` if it is
+/// negative. Lean puts the result in an `unsigned`, so a negative value
+/// becomes a very large one, and the engine then counts the CPUs.
+fn atoi(text: &str) -> Option<u64> {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let n = digits
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0u64, |n, d| {
+            n.saturating_mul(10).saturating_add(u64::from(d - b'0'))
+        });
+    (!negative || n == 0).then_some(n)
 }
 
 /// Fail if Lake would do more with the plan than build and replay
@@ -523,6 +570,23 @@ pub(crate) fn env_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn threads(value: &str) -> Vec<(OsString, OsString)> {
+        vec![("LEAN_NUM_THREADS".into(), value.into())]
+    }
+
+    #[test]
+    fn the_engine_runs_as_many_jobs_as_lake() {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        assert_eq!(jobs(None, &[]), cpus);
+        assert_eq!(jobs(None, &threads("3")), 3);
+        assert_eq!(jobs(None, &threads(" 12abc")), 12);
+        // Lake then runs one task after the other.
+        assert_eq!(jobs(None, &threads("0")), 1);
+        assert_eq!(jobs(None, &threads("many")), 1);
+        assert_eq!(jobs(None, &threads("-2")), cpus);
+        assert_eq!(jobs(std::num::NonZeroUsize::new(5), &threads("3")), 5);
+    }
 
     #[test]
     fn the_environment_of_lake_adds_and_removes_variables() {
