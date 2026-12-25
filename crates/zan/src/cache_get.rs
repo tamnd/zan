@@ -586,12 +586,12 @@ fn mathlib(
     if let Some(summary) = linked
         .then(|| fresh(&project, toolchain, &plan, options, &cache_dir))
         .flatten()
-        .filter(|_| !options.unpack || crate::widgets::ready(&project))
+        // Offline, zan cannot get the release, so a full get gains nothing.
+        .filter(|_| !options.unpack || global.offline || crate::widgets::ready(&project))
     {
         if let Some(home) = &home {
             projects::note_use(home, record);
         }
-        let used = plan.installed().is_some();
         report(
             out,
             &display,
@@ -599,10 +599,11 @@ fn mathlib(
             options.needed,
             started,
             mirrored,
-            used,
+            plan.installed().is_some(),
         );
         save_record(&project, name, &summary, options);
-        return finish(&project, toolchain, name, store_root, None, out);
+        let widgets = widgets(&project, toolchain, options, global, out);
+        return finish(&project, toolchain, name, store_root, widgets, out);
     }
     let widgets = widgets(&project, toolchain, options, global, out);
     let fork = start_fork(plan, global, toolchain, &display);
