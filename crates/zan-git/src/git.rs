@@ -304,6 +304,21 @@ impl Git {
         cmd
     }
 
+    /// A command for local work that also fetches no missing object of a
+    /// partial clone. git 2.45 and the security fixes of older versions
+    /// know `GIT_NO_LAZY_FETCH`. The other versions fetch, for example when
+    /// zan asks if a commit is there, so git may use no protocol.
+    pub(crate) fn local_no_fetch(&self) -> Command {
+        let mut cmd = self.base();
+        if self.offline {
+            no_network(&mut cmd, None);
+        } else {
+            protocols(&mut cmd, &[]);
+        }
+        cmd.env("GIT_NO_LAZY_FETCH", "1");
+        cmd
+    }
+
     /// Sets the protocols that git may use: https and ssh, and the one of
     /// `from`. In offline mode this is only `file`, if `from` uses it.
     fn protocols(&self, cmd: &mut Command, from: Option<Scheme>) {
@@ -598,6 +613,21 @@ mod tests {
         assert_eq!(env(&cmd, "GIT_TERMINAL_PROMPT").unwrap(), "0");
         assert_eq!(env(&cmd, "GIT_DIR"), None);
         assert!(cmd.get_envs().any(|(k, v)| k == "GIT_DIR" && v.is_none()));
+    }
+
+    #[test]
+    fn a_command_with_no_fetch_allows_no_protocol() {
+        for git in [git(), git().offline(true)] {
+            let cmd = git.local_no_fetch();
+            assert_eq!(env(&cmd, "GIT_ALLOW_PROTOCOL").unwrap(), "none");
+            assert_eq!(env(&cmd, "GIT_NO_LAZY_FETCH").unwrap(), "1");
+            let args = args(&cmd);
+            assert!(!args.iter().any(|a| a.contains("allow=always")), "{args:?}");
+            assert_eq!(
+                args.contains(&"filter.lfs.process=".to_owned()),
+                git.is_offline()
+            );
+        }
     }
 
     #[test]

@@ -384,9 +384,8 @@ impl Repo<'_> {
             return Ok(false);
         }
         let git = &self.store.git;
-        let mut cmd = git.local();
-        cmd.env("GIT_NO_LAZY_FETCH", "1")
-            .arg("--git-dir")
+        let mut cmd = git.local_no_fetch();
+        cmd.arg("--git-dir")
             .arg(&self.path)
             .args(["cat-file", "-e", &format!("{}^{{commit}}", rev.as_str())])
             .stdin(std::process::Stdio::null());
@@ -565,9 +564,8 @@ impl Repo<'_> {
     /// does not have it. This uses no network.
     fn peel(&self, oid: &Rev) -> Result<Option<Rev>, Error> {
         let git = &self.store.git;
-        let mut cmd = git.local();
-        cmd.env("GIT_NO_LAZY_FETCH", "1")
-            .arg("--git-dir")
+        let mut cmd = git.local_no_fetch();
+        cmd.arg("--git-dir")
             .arg(&self.path)
             .args([
                 "rev-parse",
@@ -800,9 +798,8 @@ impl Repo<'_> {
     /// not have, one id on each line.
     fn missing(&self, rev: &Rev) -> Result<Vec<u8>, Error> {
         let git = &self.store.git;
-        let mut list = git.local();
-        list.env("GIT_NO_LAZY_FETCH", "1")
-            .arg("--git-dir")
+        let mut list = git.local_no_fetch();
+        list.arg("--git-dir")
             .arg(&self.path)
             .args(["rev-list", "--objects", "--missing=print", "--no-walk"])
             .arg(rev.as_str());
