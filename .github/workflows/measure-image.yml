@@ -126,18 +126,24 @@ jobs:
 
   proof:
     if: contains(github.event.head_commit.message, '[proof]')
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: |
-          git clone -q --depth 1 -b get-in-place https://github.com/tamnd/zan ~/src
-          cd ~/src; git log -1 --oneline
-          CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build -q --release -p zan
-          ls -la target/release/zan
-      - run: bash .github/measure-image/proof.sh ~/src/target/release/zan "$LEAN"
+      - run: bash .github/measure-image/build.sh
+      - run: bash .github/measure-image/pairs.sh ~/zan-old ~/zan-new "$LEAN"
+      - if: matrix.os == 'ubuntu-latest'
+        run: rm -rf ~/base ~/store; bash .github/measure-image/proof.sh ~/zan-new "$LEAN"
+      - if: matrix.os == 'ubuntu-latest'
+        run: |
+          rm -rf ~/base ~/copy ~/store
+          bash .github/measure-image/short.sh ~/zan-new "$LEAN"
 
   store:
     if: contains(github.event.head_commit.message, '[store]')
