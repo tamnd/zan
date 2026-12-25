@@ -21,6 +21,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan new --mathlib=<commit>` now uses the Lean version of that Mathlib commit. Before, it took the newest stable Lean, so `zan cache get` then stopped with Z0403.
 - On Lean v4.38.0-rc2, `zan plan` no longer says that a static library builds again when nothing changed. This happened when the library has `globs` and modules in folders of different depth.
 - `zan plan` now says when Lake builds shared libraries for a module that loads them, as with `precompileModules`, also when an import of the module may build. Before, such a plan could say that it was exact and leave this work out.
+- `zan build` now works with git 2.39 to 2.44, for example on Ubuntu 24.04 and Debian 12, when a package is not at the commit of `lake-manifest.json`. Before, it could stop with Z0201.
 
 ### Added
 
