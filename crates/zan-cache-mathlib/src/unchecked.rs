@@ -44,6 +44,7 @@ use zan_imports::Name;
 use crate::error::Error;
 use crate::hash::module_path;
 use crate::project::{LIB_DIR, Project};
+use crate::proof::Digest;
 use crate::unpack::Item;
 use crate::verify::{self, Bad, BadKind, IR_DIR};
 
@@ -168,6 +169,9 @@ pub(crate) struct Checked {
     /// The index of a module that did not fail, and a file that its trace
     /// names but that is not there, relative to the package.
     pub(crate) lacking: Vec<(usize, PathBuf)>,
+    /// The index and the digest of each module that did not fail and that
+    /// has one.
+    pub(crate) digests: Vec<(usize, Digest)>,
 }
 
 /// A module whose files failed the check. zan removed them and the `.ltar`
@@ -216,11 +220,14 @@ pub(crate) fn check(root: &Path, items: &[Item], jobs: usize) -> Result<Checked,
     }
     let mut failed = Vec::new();
     let mut lacking = Vec::new();
+    let mut digests = Vec::new();
     for (package, indexes) in packages {
         let dir = root.join(package);
         let modules: Vec<&str> = indexes.iter().map(|&i| items[i].module.as_str()).collect();
-        let report =
-            verify::check(&dir, &modules, jobs).map_err(|e| Error::io("check", &dir, e))?;
+        let (report, found) = verify::check_and_digest(&dir, &modules, jobs)
+            .map_err(|e| Error::io("check", &dir, e))?;
+        let found = indexes.iter().zip(found);
+        digests.extend(found.filter_map(|(&index, digest)| Some((index, digest?))));
         let by_name: HashMap<&str, usize> = indexes
             .iter()
             .map(|&i| (items[i].module.as_str(), i))
@@ -251,8 +258,14 @@ pub(crate) fn check(root: &Path, items: &[Item], jobs: usize) -> Result<Checked,
         }
     }
     failed.sort_by_key(|failed| failed.index);
-    lacking.retain(|(index, _)| !failed.iter().any(|failed| failed.index == *index));
-    Ok(Checked { failed, lacking })
+    let good = |index: usize| !failed.iter().any(|failed| failed.index == index);
+    lacking.retain(|(index, _)| good(*index));
+    digests.retain(|(index, _)| good(*index));
+    Ok(Checked {
+        failed,
+        lacking,
+        digests,
+    })
 }
 
 /// The lines of [`LACKING`] in the project at `root`. Each line is
