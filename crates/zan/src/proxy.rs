@@ -262,30 +262,6 @@ pub(crate) fn lake_in(
     lake_with_vars_in(dir, toolchain, args, &[], global)
 }
 
-/// Run `lake` with `args` in `dir` as [`lake_in`] does, but keep its
-/// output and give it with the exit status. Lake does not run again if it
-/// changes the toolchain.
-pub(crate) fn lake_output_in(
-    dir: &Path,
-    toolchain: Option<&str>,
-    args: &[&str],
-    global: &GlobalArgs,
-) -> Result<std::process::Output, Diagnostic> {
-    let global = GlobalArgs {
-        toolchain: toolchain.map(str::to_owned),
-        directory: Some(dir.to_path_buf()),
-        ..global.clone()
-    };
-    let line = [std::env::args_os().next().unwrap_or_default()];
-    let mut command = prepare("lake", &line, &global)?.command;
-    command
-        .args(args)
-        .envs(global.offline.then_some(("GIT_ALLOW_PROTOCOL", "file")))
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null());
-    command.output().map_err(|e| run_error(&command, e))
-}
-
 /// Run `lake` as [`lake_in`] does, with the environment variables `vars`
 /// added.
 pub(crate) fn lake_with_vars_in(

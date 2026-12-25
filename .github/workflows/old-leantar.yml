@@ -17,7 +17,8 @@ name: old_leantar
 #   (.github/old-leantar/names.py).
 #
 # The job `names` checks the names for each Mathlib tag of v4.25.0-rc2 to
-# v4.29.1, on Linux (.github/old-leantar/names.sh).
+# v4.29.1, on Linux (.github/old-leantar/names.sh). It needs a long time,
+# so it runs only when someone starts the workflow by hand.
 #
 # Mathlib's own `get` runs with the real Lake of the toolchain, as the
 # `lake` proxy of zan would run `zan cache get` in its place. It reads the
@@ -27,6 +28,8 @@ on:
     paths:
       - crates/zan/src/leantar.rs
       - crates/zan/src/cache_get.rs
+      - crates/zan/src/widgets.rs
+      - crates/zan-cache-mathlib/src/download.rs
       - crates/zan-cache-mathlib/src/lib.rs
       - crates/zan-cache-mathlib/src/location.rs
       - crates/zan-cache-mathlib/src/unpack.rs
@@ -125,6 +128,7 @@ jobs:
 
   names:
     name: ubuntu-latest, the .ltar names of each Mathlib tag
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     defaults:

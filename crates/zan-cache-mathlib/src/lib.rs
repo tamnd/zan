@@ -1369,16 +1369,23 @@ impl<'a> Job<'a> {
                 .unwrap_or_else(|| CANONICAL_REPO.to_owned());
             self.cx
                 .settings
-                .locations_for(&repo, &mathlib_dir, || location::head_commit(&mathlib_dir))
+                .locations_for(&repo, &mathlib_dir, self.cx.client.config(), || {
+                    location::head_commit(&mathlib_dir)
+                })
         })
     }
 
     fn downloader<'b>(&'b self, locations: &'b [Location]) -> Downloader<'b> {
+        let late = locations
+            .iter()
+            .position(|l| l.root() == location::AZURE_URL)
+            .unwrap_or(locations.len());
         Downloader {
             client: self.cx.client,
             locations,
             dir: &self.cx.cache_dir,
             staging: self.cx.staging.as_deref(),
+            order: download::Order::new(late),
         }
     }
 

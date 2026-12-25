@@ -54,6 +54,7 @@ mod toolchain;
 mod update;
 mod watch;
 mod why_rebuild;
+mod widgets;
 
 use zan_cli::args::{
     CacheCommand, Command, ElanCommand, GlobalArgs, SelfCommand, ToolCommand, ToolchainCommand,

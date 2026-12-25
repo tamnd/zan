@@ -2,6 +2,7 @@
 
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use zan_fs::AtomicOptions;
 use zan_http::{Client, ErrorKind};
@@ -24,6 +25,62 @@ pub(crate) enum Fetched {
     Missing,
 }
 
+/// The number of first files that decide the order of the locations.
+pub(crate) const PROBE: usize = 20;
+
+/// The order in which zan asks the locations.
+///
+/// The locations from `late` on are the Azure server of old Mathlib
+/// versions, which zan asks last. If none of the first [`PROBE`] files
+/// comes from a location before `late`, zan asks the late locations first
+/// for the other files. So a version that `cache.mathlib.org` does not
+/// have costs about [`PROBE`] `404` replies, not one for each file. A file
+/// that gave an error other than `404` does not count.
+#[derive(Debug, Default)]
+pub(crate) struct Order {
+    late: usize,
+    /// The files that came from a location, or that no location had.
+    probed: AtomicUsize,
+    /// One of them came from a location before `late`.
+    early_hit: AtomicBool,
+}
+
+impl Order {
+    /// The order for locations of which those from `late` on come last.
+    pub(crate) fn new(late: usize) -> Self {
+        Order {
+            late,
+            ..Order::default()
+        }
+    }
+
+    /// Whether zan asks the late locations first now.
+    pub(crate) fn late_first(&self) -> bool {
+        self.late > 0
+            && !self.early_hit.load(Ordering::Relaxed)
+            && self.probed.load(Ordering::Relaxed) >= PROBE
+    }
+
+    /// The indexes of `len` locations, in the order to ask them.
+    fn sequence(&self, len: usize) -> impl Iterator<Item = usize> {
+        let late = self.late.min(len);
+        let (first, second) = if self.late_first() {
+            (late..len, 0..late)
+        } else {
+            (0..len, 0..0)
+        };
+        first.chain(second)
+    }
+
+    /// Note that a file came from the location `index`, or from none.
+    fn note(&self, index: Option<usize>) {
+        if index.is_some_and(|i| i < self.late) {
+            self.early_hit.store(true, Ordering::Relaxed);
+        }
+        self.probed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Downloads files from a list of locations into one directory.
 #[derive(Debug)]
 pub(crate) struct Downloader<'a> {
@@ -31,15 +88,18 @@ pub(crate) struct Downloader<'a> {
     pub(crate) locations: &'a [Location],
     pub(crate) dir: &'a Path,
     pub(crate) staging: Option<&'a Path>,
+    pub(crate) order: Order,
 }
 
 impl Downloader<'_> {
-    /// Download the file `name`. zan tries each location in order. A `404`
-    /// sends zan to the next location.
+    /// Download the file `name`. zan tries each location in the order of
+    /// [`Order`]. A `404` sends zan to the next location. Any other error
+    /// stops zan for this file.
     pub(crate) fn fetch(&self, name: &str) -> Result<Fetched, Error> {
-        for (index, location) in self.locations.iter().enumerate() {
-            match self.fetch_from(&location.file_url(name), name) {
+        for index in self.order.sequence(self.locations.len()) {
+            match self.fetch_from(&self.locations[index].file_url(name), name) {
                 Ok(bytes) => {
+                    self.order.note(Some(index));
                     return Ok(Fetched::Downloaded {
                         bytes,
                         location: index,
@@ -49,6 +109,7 @@ impl Downloader<'_> {
                 Err(e) => return Err(e),
             }
         }
+        self.order.note(None);
         Ok(Fetched::Missing)
     }
 
@@ -125,5 +186,50 @@ fn not_ltar(url: &str, head: &[u8]) -> Error {
     Error::NotLtar {
         url: url.to_owned(),
         start,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sequence(order: &Order, len: usize) -> Vec<usize> {
+        order.sequence(len).collect()
+    }
+
+    #[test]
+    fn the_late_locations_come_first_when_the_first_files_are_not_early() {
+        let order = Order::new(2);
+        assert_eq!(sequence(&order, 3), [0, 1, 2]);
+        for _ in 0..PROBE - 1 {
+            order.note(Some(2));
+        }
+        assert_eq!(sequence(&order, 3), [0, 1, 2]);
+        // A file that no location had counts too.
+        order.note(None);
+        assert!(order.late_first());
+        assert_eq!(sequence(&order, 3), [2, 0, 1]);
+    }
+
+    #[test]
+    fn one_early_file_keeps_the_order() {
+        let order = Order::new(1);
+        order.note(Some(0));
+        for _ in 0..PROBE * 2 {
+            order.note(Some(1));
+        }
+        assert!(!order.late_first());
+        assert_eq!(sequence(&order, 2), [0, 1]);
+    }
+
+    #[test]
+    fn without_late_locations_the_order_stays() {
+        for late in [0, 2] {
+            let order = Order::new(late);
+            for _ in 0..PROBE {
+                order.note(None);
+            }
+            assert_eq!(sequence(&order, 2), [0, 1], "late {late}");
+        }
     }
 }

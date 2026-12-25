@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use common::server::{Reply, Server};
 use zan_cache_mathlib::hash::{content_hash, file_hash, ltar_name, path_hash, root_hash};
-use zan_cache_mathlib::location::{CANONICAL_REPO, Settings};
+use zan_cache_mathlib::location::{AZURE_URL, CANONICAL_REPO, DEFAULT_BASE_URL, Settings};
 use zan_cache_mathlib::{
     Context, Error, Event, Leantar, Options, Project, Shared, Summary, archives, fresh, get, hash,
     roots, tree, trial,
@@ -267,6 +267,17 @@ impl Fixture {
         let (settings, _) =
             Settings::from_lookup(|name| (name == "MATHLIB_CACHE_BASE_URL").then(|| base.clone()))
                 .unwrap();
+        self.run_settings(settings, options, config, leantar, shared)
+    }
+
+    fn run_settings(
+        &self,
+        settings: Settings,
+        options: &Options,
+        config: Config,
+        leantar: Leantar<'_>,
+        shared: Option<Shared<'_>>,
+    ) -> (Result<Summary, Error>, Vec<Event>) {
         let client = Client::new(config).unwrap();
         let cx = Context {
             client: &client,
@@ -394,6 +405,117 @@ fn downloads_and_unpacks_then_uses_the_cache() {
     let (result, _) = fx.run(&server, &forced, config());
     assert_eq!(result.unwrap().unpacked, 3);
     assert!(fx.log().contains("args: -f -x"), "{}", fx.log());
+}
+
+/// The code of `Cache/Requests.lean` in Mathlib v4.27.0 that reads Azure.
+const REQUESTS_AZURE: &str = "initialize URL : String \u{2190} do
+  let url? \u{2190} IO.getEnv \"MATHLIB_CACHE_GET_URL\"
+  let defaultUrl :=
+    if useCloudflareCache then
+      \"https://mathlib4.lean-cache.cloud\"
+    else
+      \"https://lakecache.blob.core.windows.net/mathlib4\"
+  return url?.getD defaultUrl
+";
+
+/// Run `get` with no variable set. Mirrors on `server` stand in for
+/// `cache.mathlib.org` (under `/cmo`) and Azure (under `/azure`).
+fn run_old_mathlib(fx: &Fixture, server: &Server) -> (Result<Summary, Error>, Vec<Event>) {
+    let mut config = config();
+    config
+        .mirrors
+        .add(DEFAULT_BASE_URL, &server.url("/cmo"))
+        .unwrap();
+    config
+        .mirrors
+        .add(AZURE_URL, &server.url("/azure"))
+        .unwrap();
+    let (settings, _) = Settings::from_lookup(|_| None).unwrap();
+    fx.run_settings(
+        settings,
+        &options(),
+        config,
+        Leantar::at(fx.leantar.clone()),
+        None,
+    )
+}
+
+/// A server with the `.ltar` files of `files` on Azure only. The master
+/// container gives `master` for each file.
+fn azure_server(files: &[u64], master: u16) -> Server {
+    let files: Arc<HashMap<String, Vec<u8>>> = Arc::new(
+        files
+            .iter()
+            .map(|h| (format!("/azure/f/{}", ltar_name(*h)), ltar(h & 0xff)))
+            .collect(),
+    );
+    Server::start(move |_, request| match files.get(&request.path) {
+        Some(body) => Reply::ok(body),
+        None if request.path.starts_with("/cmo/") => Reply::status(master),
+        None => Reply::status(404),
+    })
+}
+
+fn paths(server: &Server) -> Vec<String> {
+    server.requests().into_iter().map(|r| r.path).collect()
+}
+
+#[test]
+fn an_old_mathlib_gets_from_azure_after_the_cache_server() {
+    let fx = Fixture::new();
+    write(&fx.mathlib().join("Cache/Requests.lean"), REQUESTS_AZURE);
+    let all: Vec<u64> = fx.hashes().values().copied().collect();
+    let server = azure_server(&all, 404);
+    let (result, _) = run_old_mathlib(&fx, &server);
+    let summary = result.unwrap();
+    assert_eq!((summary.downloaded, summary.missing), (3, 0));
+    let paths = paths(&server);
+    for h in &all {
+        let name = ltar_name(*h);
+        let master = paths
+            .iter()
+            .position(|p| *p == format!("/cmo/mathlib4-master/f/{name}"))
+            .unwrap();
+        let azure = paths
+            .iter()
+            .position(|p| *p == format!("/azure/f/{name}"))
+            .unwrap();
+        assert!(master < azure, "{paths:?}");
+    }
+}
+
+#[test]
+fn a_file_on_neither_server_is_missing() {
+    let fx = Fixture::new();
+    write(&fx.mathlib().join("Cache/Requests.lean"), REQUESTS_AZURE);
+    let server = azure_server(&[], 404);
+    let (result, _) = run_old_mathlib(&fx, &server);
+    let summary = result.unwrap();
+    assert_eq!((summary.downloaded, summary.missing), (0, 3));
+    assert_eq!(paths(&server).len(), 6);
+}
+
+#[test]
+fn an_error_of_the_cache_server_is_not_a_404() {
+    let fx = Fixture::new();
+    write(&fx.mathlib().join("Cache/Requests.lean"), REQUESTS_AZURE);
+    let all: Vec<u64> = fx.hashes().values().copied().collect();
+    let server = azure_server(&all, 503);
+    let (result, _) = run_old_mathlib(&fx, &server);
+    assert!(result.is_err(), "{result:?}");
+    let paths = paths(&server);
+    assert!(paths.iter().all(|p| p.starts_with("/cmo/")), "{paths:?}");
+}
+
+#[test]
+fn a_new_mathlib_does_not_ask_azure() {
+    let fx = Fixture::new();
+    let all: Vec<u64> = fx.hashes().values().copied().collect();
+    let server = azure_server(&all, 404);
+    let (result, _) = run_old_mathlib(&fx, &server);
+    assert_eq!(result.unwrap().missing, 3);
+    let paths = paths(&server);
+    assert!(paths.iter().all(|p| p.starts_with("/cmo/")), "{paths:?}");
 }
 
 #[test]

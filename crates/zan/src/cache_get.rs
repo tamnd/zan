@@ -586,6 +586,7 @@ fn mathlib(
     if let Some(summary) = linked
         .then(|| fresh(&project, toolchain, &plan, options, &cache_dir))
         .flatten()
+        .filter(|_| !options.unpack || crate::widgets::ready(&project))
     {
         if let Some(home) = &home {
             projects::note_use(home, record);
@@ -601,8 +602,18 @@ fn mathlib(
             used,
         );
         save_record(&project, name, &summary, options);
-        return finish(&project, toolchain, name, store_root, global, out);
+        return finish(&project, toolchain, name, store_root, None, out);
     }
+    // As Mathlib does, zan gets the release of ProofWidgets before the
+    // unpack. If that fails, zan still gets the modules, and then gives the
+    // error.
+    let widgets = options
+        .unpack
+        .then(|| {
+            let toolchain = || toolchain.dir().map(|_| global.toolchain.clone());
+            crate::widgets::get(&project, toolchain, global, out).err()
+        })
+        .flatten();
     let fork = start_fork(plan, global, toolchain, &display);
     let leantar = unpacker(toolchain, &fork, name, options, global.offline)
         .inspect_err(|_| display.clear())?;
@@ -649,94 +660,21 @@ fn mathlib(
         fork.used(),
     );
     save_record(&project, name, &summary, options);
-    finish(&project, toolchain, name, store_root, global, out)
+    finish(&project, toolchain, name, store_root, widgets, out)
 }
 
-/// The end of a get that zan did: the probe and the cloud release of
-/// ProofWidgets.
+/// The end of a get that zan did: the probe, then the error of the cloud
+/// release of ProofWidgets, if there was one.
 fn finish(
     project: &Project,
     toolchain: &Toolchain<'_, '_>,
     name: &str,
     store_root: &Path,
-    global: &GlobalArgs,
+    widgets: Option<Diagnostic>,
     out: &Output,
 ) -> Result<Got, Diagnostic> {
     build_probe(project, toolchain, name, store_root, out);
-    proofwidgets(project, toolchain, global, out)?;
-    Ok(Got::Done)
-}
-
-/// The Lake target of the cloud release of ProofWidgets.
-const PROOFWIDGETS_RELEASE: &str = "proofwidgets:release";
-
-/// Get the cloud release of ProofWidgets, as the `get` of Mathlib
-/// v4.25.0-rc2 to v4.29.x does (`getProofWidgets` in its
-/// `Cache/Requests.lean`). The release has the `.js` files of ProofWidgets.
-/// The Mathlib cache does not have them, so without the release Lake wants
-/// to build them with npm. Later Mathlib versions do not do this, and then
-/// zan does nothing.
-///
-/// As Mathlib, zan first asks Lake if the release is up to date
-/// (`lake build --no-build`, which exits with 3 if not), and only then
-/// gets it.
-fn proofwidgets(
-    project: &Project,
-    toolchain: &Toolchain<'_, '_>,
-    global: &GlobalArgs,
-    out: &Output,
-) -> Result<(), Diagnostic> {
-    let mathlib = project.root().join(project.mathlib_dir());
-    if !zan_cache_mathlib::location::requests_has(&mathlib, PROOFWIDGETS_RELEASE) {
-        return Ok(());
-    }
-    toolchain.dir()?;
-    let lake = |args: &[&str]| {
-        crate::proxy::lake_output_in(project.root(), global.toolchain.as_deref(), args, global)
-    };
-    let check = lake(&["build", "--no-build", PROOFWIDGETS_RELEASE])?;
-    match check.status.code() {
-        Some(0) => return Ok(()),
-        Some(3) => {}
-        _ => {
-            return Err(lake_failed(
-                "check the cloud release of ProofWidgets",
-                &check,
-            ));
-        }
-    }
-    if global.offline {
-        out.warn(
-            "zan is offline, so it did not get the cloud release of ProofWidgets, \
-             and Lake will build its .js files with npm",
-        );
-        return Ok(());
-    }
-    out.summary("Getting the cloud release of ProofWidgets");
-    let fetch = lake(&["build", PROOFWIDGETS_RELEASE])?;
-    if fetch.status.success() {
-        Ok(())
-    } else {
-        Err(lake_failed("get the cloud release of ProofWidgets", &fetch))
-    }
-}
-
-/// The error when Lake could not do `what` for [`proofwidgets`], with the
-/// end of its output.
-fn lake_failed(what: &str, output: &std::process::Output) -> Diagnostic {
-    let text = String::from_utf8_lossy(&output.stdout).into_owned()
-        + &String::from_utf8_lossy(&output.stderr);
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let mut diagnostic = Diagnostic::new(
-        Code::ArtifactMissing,
-        format!("Lake could not {what} ({})", output.status),
-    );
-    for line in &lines[lines.len().saturating_sub(20)..] {
-        diagnostic = diagnostic.detail(*line);
-    }
-    diagnostic.hint(format!(
-        "Run `lake build {PROOFWIDGETS_RELEASE}` to see the full output of Lake"
-    ))
+    widgets.map_or(Ok(Got::Done), Err)
 }
 
 /// After the summary of a get, build the probe that `lake setup-file`
