@@ -1217,6 +1217,25 @@ def broken_shared(log):
     return {lib for lib in libs if any(under(m, lib) for m in failed)}
 
 
+def in_cycle(log):
+    """The modules that Lake names in a build cycle. Lake does not build them."""
+    out = set()
+    for part in log.split("error: build cycle detected:\n")[1:]:
+        for line in part.splitlines():
+            if not line.startswith("  "):
+                break
+            found = re.fullmatch(r"  [^/]+/\+([^:]+):\w[\w.]*", line)
+            if found:
+                out.add(found[1])
+    return out
+
+
+def unplanned_roots(plan):
+    """The root modules of executables that zan says it does not plan."""
+    found = (re.match(r"the root module (\S+) of the executable ", part) for part in plan.get("not_planned", ()))
+    return {f[1] for f in found if f}
+
+
 def compare(plan, code, log, graph, no_build):
     """The faults, the count of each pair of verdicts, and the modules that
     are up to date for zan and that a failed build did not reach."""
@@ -1229,11 +1248,14 @@ def compare(plan, code, log, graph, no_build):
     # an import, and that job can stop first.
     stopped |= {job.split(" ", 1)[1].split(":")[0] for job in others(log) if job.startswith("Building ")}
     broken = broken_shared(log)
+    cycle, unplanned = in_cycle(log), unplanned_roots(plan)
     for m in sorted(set(says) | set(did)):
         name, entry = says.get(m, ("no list", {}))
         # The new files of a package can have a module that zan cannot see.
         if name == "no list" and m.split(".")[0].lower() in away:
             name = "new files"
+        elif name == "no list" and m in unplanned:
+            name = "not planned"
         verb = did.get(m)
         lake = ran(verb)
         pairs[f"{name} / {lake}"] += 1
@@ -1252,7 +1274,7 @@ def compare(plan, code, log, graph, no_build):
             # for the module.
             at_import = m not in graph or not did or reach(m, graph) & stopped - {m}
             # Or at the shared library of another library that it imports.
-            at_import = at_import or any(
+            at_import = at_import or m in cycle or any(
                 under(n, lib) and not under(m, lib) for lib in broken for n in reach(m, graph)
             )
             if code == 0 or not (at_import or (verb is None and users and users <= stopped)):
@@ -1695,6 +1717,25 @@ needs = ["Loose:static"]
                                (1, stopped.replace("Ran Multi:shared", "Built Multi:shared"), graph),
                                (1, stopped, alone), (0, stopped, graph)]:
         assert ("OTHER", "Extra.One") in [f[:2] for f in compare(plan, code, log, imports, False)[0]], (code, log)
+
+    # Lake found a build cycle through Multi.Basic, so it built nothing of it.
+    plan["builds"] = [{"module": "Multi.Basic", "reason": "it has no trace"}]
+    graph = {"Multi.Basic": set()}
+    cycle = ("\u2716 [1/2] Running Multi.Top:c.o (with exports)\nerror: build cycle detected:\n  multi/Extra:shared\n"
+             "  multi/+Multi.Basic:presetup\n  multi/+Multi.Basic:c.o.export\n\u2714 [2/2] Ran Multi.Basic\n")
+    assert in_cycle(cycle) == {"Multi.Basic"}
+    assert compare(plan, 1, cycle, graph, False)[0] == []
+    # It stays a difference when the cycle is another one, or when nothing failed.
+    for code, log in [(1, cycle.replace("+Multi.Basic", "+Multi.Leaf")), (0, cycle)]:
+        assert [f[:2] for f in compare(plan, code, log, graph, False)[0]] == [("OTHER", "Multi.Basic")], (code, log)
+
+    # zan says that it does not plan the root module of an executable.
+    plan["builds"] = []
+    plan["not_planned"] = ["the root module Loose of the executable tool: the library Loose of multi has it too"]
+    log = "\u2139 [1/2] Built Loose (204ms)\n"
+    assert compare(plan, 0, log, {}, False)[0] == []
+    # It stays a difference for a module that zan does not name.
+    assert [f[:2] for f in compare(plan, 0, log.replace("Loose", "Own"), {}, False)[0]] == [("OTHER", "Own")]
     print("self-test: all right")
 
 
