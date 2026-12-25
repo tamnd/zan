@@ -270,13 +270,13 @@ impl Require {
             Value::Null => None,
             src => match src.get("type")?.as_str()? {
                 "path" => Some(Source::Path {
-                    dir: s(src, "dir")?,
+                    dir: portable(s(src, "dir")?),
                     copy: src.get("copy")?.as_bool()?,
                 }),
                 "git" => Some(Source::Git {
                     url: s(src, "url")?,
                     rev: opt_s(src, "rev")?,
-                    sub_dir: opt_s(src, "subDir")?,
+                    sub_dir: opt_s(src, "subDir")?.map(portable),
                 }),
                 _ => return None,
             },
@@ -331,6 +331,16 @@ fn canonical(v: &Value, out: &mut String) {
             out.push(']');
         }
         other => out.push_str(&other.to_string()),
+    }
+}
+
+/// The text that Lake writes for a path in `lake-manifest.json` and in its
+/// TOML: with `/` on Windows too, where a path that a lakefile joins has `\`.
+fn portable(path: String) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
     }
 }
 
