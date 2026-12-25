@@ -742,17 +742,45 @@ fn working_elan(root: &Path) -> PathBuf {
     elan
 }
 
+/// The bytes of zan, read once.
+fn bin_bytes() -> &'static Vec<u8> {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| fs::read(BIN).unwrap())
+}
+
+/// True if `a` and `b` are names of one file. A missing file is no match.
+/// On Windows zan makes copies, so there it is always false.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path: &Path| fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        id(a).is_some_and(|a| Some(a) == id(b))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 /// Check that each name in `bin` is a full elan or a full zan, and that
 /// `elan` and `lean` run. Gives the number of names that are zan.
 fn programs_work(root: &Path, bin: &Path) -> usize {
     let size = |path: &Path| fs::metadata(path).unwrap().len();
     let is_zan = |name: &str| size(&proxy(bin, name)) == size(Path::new(BIN));
+    // The copy of zan that the test runs. A hard link to it is whole, so
+    // only another file needs a compare of all its bytes. The binary of
+    // a debug build is large, and the test looks at it many times.
+    let zan = proxy(&root.join("bin"), "zan");
     let mut count = 0;
     for name in ELAN_NAMES {
         let file = proxy(bin, name);
         if is_zan(name) {
             count += 1;
-            assert!(fs::read(&file).unwrap() == fs::read(BIN).unwrap(), "{name}");
+            if !same_file(&file, &zan) {
+                assert!(fs::read(&file).unwrap() == *bin_bytes(), "{name}");
+            }
         }
     }
     let run = |name: &str, args: &[&str]| {
