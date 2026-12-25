@@ -103,11 +103,9 @@ fn latest(d: &mut Doctor<'_>) {
     let config = crate::net::config(d.global);
     // With a mirror for the releases, `zan self update` stops, so zan asks
     // no host. This is a note, not a problem.
-    if let Some(e) = config
-        .as_ref()
-        .ok()
-        .and_then(|config| crate::selfcmd::mirror_error(&config.mirrors, &source))
-    {
+    if let Some(e) = config.as_ref().ok().and_then(|config| {
+        crate::selfcmd::mirror_error(crate::selfcmd::UPDATE, &config.mirrors, &source)
+    }) {
         let mut check = Check::warn(
             "install",
             "latest",

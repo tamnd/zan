@@ -1,7 +1,8 @@
 use std::ffi::OsString;
 
 use zan_cli::args::{
-    BuildArgs, CacheCommand, ColorArg, Command, LinkModeArg, NewArgs, SelfCommand, Template,
+    BuildArgs, CacheCommand, ColorArg, Command, LinkModeArg, NewArgs, PackCommand, PlatformArg,
+    SelfCommand, Template,
 };
 use zan_cli::value::MemLimit;
 use zan_output::{ColorChoice, Mode};
@@ -149,6 +150,43 @@ fn command_paths() {
 }
 
 #[test]
+fn pack_and_its_import() {
+    let line = [
+        "pack",
+        "a.zanpack",
+        "--platform",
+        "windows-x86_64,macos-aarch64",
+        "--platform",
+        "linux-x86_64",
+    ];
+    let command = parse(&line).command;
+    assert_eq!(command.path(), "pack");
+    let Command::Pack(args) = command else {
+        panic!("not `pack`");
+    };
+    assert!(args.command.is_none());
+    assert_eq!(args.file.unwrap().to_str(), Some("a.zanpack"));
+    assert_eq!(
+        args.platform,
+        [
+            PlatformArg::WindowsX8664,
+            PlatformArg::MacosAarch64,
+            PlatformArg::LinuxX8664
+        ]
+    );
+
+    let command = parse(&["pack", "import", "a.zanpack"]).command;
+    assert_eq!(command.path(), "pack import");
+    let Command::Pack(args) = command else {
+        panic!("not `pack`");
+    };
+    let Some(PackCommand::Import { file }) = args.command else {
+        panic!("not `pack import`");
+    };
+    assert_eq!(file.to_str(), Some("a.zanpack"));
+}
+
+#[test]
 fn trailing_arguments_pass_through() {
     match parse(&["env", "lean", "--run", "Main.lean"]).command {
         Command::Env(args) => assert_eq!(args.command, ["lean", "--run", "Main.lean"]),
@@ -207,6 +245,10 @@ fn usage_errors() {
         vec!["zan", "build", "-q", "-v"],
         vec!["zan", "toolchain", "install"],
         vec!["zan", "cache", "get", "--mathlib", "--lake"],
+        vec!["zan", "pack"],
+        vec!["zan", "pack", "import"],
+        vec!["zan", "pack", "a.zanpack", "--platform", "windows"],
+        vec!["zan", "pack", "--platform", "linux-x86_64", "import", "a"],
     ] {
         let err = zan_cli::parse(&args).unwrap_err();
         assert_eq!(err.exit_code(), 2, "{args:?}");

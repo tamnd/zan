@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use zan_errors::{Code, Diagnostic};
 
-use crate::git::{Git, GitVersion, MIN_VERSION};
+use crate::git::{Git, GitVersion};
 use crate::rev::Rev;
 use crate::url::{RemoteUrl, Scheme};
 
@@ -28,12 +28,15 @@ pub enum Error {
         /// The start of the output.
         output: String,
     },
-    /// The git program is older than [`MIN_VERSION`].
+    /// The git program is too old: older than
+    /// [`MIN_VERSION`](crate::MIN_VERSION), or too old for one command.
     GitTooOld {
         /// The program.
         program: PathBuf,
         /// Its version.
         found: GitVersion,
+        /// The oldest version that works.
+        needed: GitVersion,
     },
     /// The URL is not a URL that zan can use.
     BadUrl {
@@ -90,6 +93,16 @@ pub enum Error {
         url: Option<String>,
         /// The exit code.
         status: Option<i32>,
+        /// The end of git's error output.
+        stderr: String,
+    },
+    /// A pack from another person is damaged, or it does not have all
+    /// objects of its commit. See [`Quarantine`](crate::Quarantine).
+    BadPack {
+        /// The commit.
+        rev: String,
+        /// The check that failed, for example `index-pack`.
+        op: &'static str,
         /// The end of git's error output.
         stderr: String,
     },
@@ -213,6 +226,7 @@ impl Error {
             | Error::BadRev { .. }
             | Error::BadPath { .. } => Code::SettingInvalid,
             Error::UrlMismatch { .. } => Code::Invariant,
+            Error::BadPack { .. } => Code::VerifyFailed,
             Error::Git { stderr, .. } => git_code(stderr),
             Error::NotFetched { .. } | Error::NotAFile { .. } => Code::GitNotFound,
             Error::Exists { .. } | Error::Stopped { .. } => Code::Internal,
@@ -259,8 +273,8 @@ impl Error {
             Error::GitMissing { .. } => {
                 diagnostic.hint("Install git, or put the directory of git on PATH")
             }
-            Error::GitTooOld { found, .. } => diagnostic
-                .detail(format!("zan needs git {MIN_VERSION} or newer, and found {found}"))
+            Error::GitTooOld { found, needed, .. } => diagnostic
+                .detail(format!("zan needs git {needed} or newer, and found {found}"))
                 .hint("Install a newer git"),
             Error::ProtocolRefused { scheme, .. } => diagnostic
                 .detail(format!(
@@ -271,7 +285,7 @@ impl Error {
                 "Remove `{}`. zan fetches it again",
                 path.display()
             )),
-            Error::Git { stderr, .. } if !stderr.is_empty() => {
+            Error::Git { stderr, .. } | Error::BadPack { stderr, .. } if !stderr.is_empty() => {
                 for line in stderr.lines() {
                     diagnostic = diagnostic.detail(line.to_owned());
                 }
@@ -341,9 +355,13 @@ impl fmt::Display for Error {
                 "`{} --version` gave `{output}`, which is not a git version",
                 program.display()
             ),
-            Error::GitTooOld { program, found } => write!(
+            Error::GitTooOld {
+                program,
+                found,
+                needed,
+            } => write!(
                 f,
-                "`{}` is git {found}, and zan needs git {MIN_VERSION} or newer",
+                "`{}` is git {found}, and zan needs git {needed} or newer",
                 program.display()
             ),
             Error::BadUrl { url, reason } => write!(f, "`{url}` is not a valid git URL: {reason}"),
@@ -388,6 +406,9 @@ impl fmt::Display for Error {
                     Some(code) => write!(f, " failed with exit code {code}"),
                     None => write!(f, " was stopped by a signal"),
                 }
+            }
+            Error::BadPack { rev, op, .. } => {
+                write!(f, "git {op} did not accept the pack of the commit {rev}")
             }
             Error::NotFetched { url, rev } => {
                 write!(f, "git fetch from {url} did not give the commit {rev}")
@@ -490,6 +511,7 @@ mod tests {
                     minor: 17,
                     patch: 1,
                 },
+                needed: crate::MIN_VERSION,
             },
             Error::ProtocolRefused {
                 url: "http://h/a".into(),

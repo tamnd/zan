@@ -283,7 +283,7 @@ fn archives(
 /// The packages that the Mathlib cache does not build: the root, and each
 /// package that the manifest of Mathlib does not have. With no Mathlib,
 /// that is all of them.
-fn unchecked(ws: &Path, manifest: &Manifest) -> Vec<String> {
+pub(crate) fn unchecked(ws: &Path, manifest: &Manifest) -> Vec<String> {
     let covered: BTreeSet<String> = Project::open(ws)
         .ok()
         .filter(|_| crate::cache_get::depends_on_mathlib(ws))

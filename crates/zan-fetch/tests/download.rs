@@ -277,3 +277,78 @@ fn offline_writes_nothing() {
     assert_eq!(e.code(), Code::OfflineMissing);
     assert!(!dest.exists());
 }
+
+/// [`zan_fetch::download_file`] from `server`.
+fn to_file(server: &Server, dest: &std::path::Path, expected: &Expected) -> Result<(), Error> {
+    let client = client(Config::default());
+    zan_fetch::download_file(
+        &client,
+        &server.url("/a.tar.zst"),
+        dest,
+        expected,
+        &mut |_| {},
+    )
+}
+
+#[test]
+fn a_file_resumes_and_verifies() {
+    let (archive, _) = archive();
+    let file = archive.clone();
+    let server = Server::start(move |i, request| {
+        let reply = Reply::file(&file, Some("\"lean\""), request);
+        if i < 2 { reply.cut(1 << 20) } else { reply }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("a");
+    std::fs::write(&dest, noise(5 << 20, 1)).unwrap();
+    to_file(&server, &dest, &expected(&archive)).unwrap();
+    assert!(std::fs::read(&dest).unwrap() == archive);
+    assert_eq!(server.requests().len(), 3);
+}
+
+/// zan downloads a bad copy one more time, and then keeps nothing.
+#[test]
+fn a_bad_file() {
+    let (archive, _) = archive();
+    let mut bad = archive.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    let html = b"<html><body>Sign in to the proxy</body></html>".to_vec();
+    let short = archive[..last].to_vec();
+    for (body, code) in [
+        (bad, Code::ChecksumMismatch),
+        (short, Code::VerifyFailed),
+        (html, Code::VerifyFailed),
+        (Vec::new(), Code::VerifyFailed),
+    ] {
+        let (good, sent) = (archive.clone(), body.clone());
+        let server = Server::start(move |i, _| Reply::ok(if i == 0 { &sent } else { &good }));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a");
+        to_file(&server, &dest, &expected(&archive)).unwrap();
+        assert!(std::fs::read(&dest).unwrap() == archive);
+        assert_eq!(server.requests().len(), 2);
+
+        let server = Server::start(move |_, _| Reply::ok(&body));
+        let e = to_file(&server, &dest, &expected(&archive)).unwrap_err();
+        assert_eq!(e.code(), code, "{e:?}");
+        assert_eq!(server.requests().len(), 2);
+        assert!(!dest.exists());
+    }
+}
+
+#[test]
+fn a_file_that_is_too_large() {
+    let (archive, _) = archive();
+    let mut more = archive.clone();
+    more.push(0);
+    let server = Server::start(move |_, _| Reply::ok(&more));
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("a");
+    let e = to_file(&server, &dest, &expected(&archive)).unwrap_err();
+    let Error::Http(http) = &e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(http.kind(), &ErrorKind::TooLarge(archive.len() as u64));
+    assert!(!dest.exists());
+}

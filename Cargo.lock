@@ -2022,6 +2022,7 @@ dependencies = [
  "zan-lakefile",
  "zan-manifest",
  "zan-output",
+ "zan-pack",
  "zan-plan",
  "zan-probe",
  "zan-reservoir",
@@ -2220,6 +2221,20 @@ version = "0.0.12"
 dependencies = [
  "serde_json",
  "zan-errors",
+]
+
+[[package]]
+name = "zan-pack"
+version = "0.0.12"
+dependencies = [
+ "blake3",
+ "serde_json",
+ "tempfile",
+ "zan-cache-mathlib",
+ "zan-catalogue",
+ "zan-errors",
+ "zan-fetch",
+ "zan-git",
 ]
 
 [[package]]

@@ -155,6 +155,7 @@ impl Git {
             return Err(Error::GitTooOld {
                 program: git.program.clone(),
                 found: version,
+                needed: MIN_VERSION,
             });
         }
         git.version = version;

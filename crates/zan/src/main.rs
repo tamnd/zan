@@ -18,6 +18,7 @@ mod cache_stage;
 mod checkout;
 mod clock;
 mod deps;
+mod disk;
 mod doctor;
 mod drivers;
 mod elan;
@@ -35,6 +36,7 @@ mod maintain;
 mod mirror;
 mod net;
 mod outdated;
+mod pack;
 mod pinned;
 mod plan;
 mod project;
@@ -158,7 +160,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
 
     let out = Output::new(&cli.global);
     let path = cli.command.path();
-    if !AVAILABLE.contains(&path.as_str()) {
+    if !AVAILABLE.contains(&path.as_str()) && !pack::preview(&path) {
         return not_available(&path, &out);
     }
     if let Some(option) = &cli.unavailable.option {
@@ -219,6 +221,9 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Check(args) => lint::run(lint::Tool::Check, &args, &cli.global, &out),
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         Command::Watch(args) => watch::run(&args, &cli.global, &out),
+        Command::Pack(args) if args.command.is_none() => {
+            out.finish(pack::run(&args, &cli.global, &out))
+        }
         command => not_available(&command.path(), &out),
     }
 }
