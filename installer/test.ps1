@@ -223,8 +223,17 @@ try {
         $port = 18000 + $PID % 1000
         $server = Start-Process -PassThru -NoNewWindow python -ArgumentList @("-m", "http.server", "--bind", "127.0.0.1", "--directory", (Join-Path $work "mirror"), "$port") -RedirectStandardError (Join-Path $work "server.log")
         try {
-            Start-Sleep -Seconds 3
             $env:ZAN_INSTALLER_DOWNLOAD_URL = "http://127.0.0.1:$port"
+            # python can take some seconds to start on a busy runner.
+            for ($i = 0; $i -lt 120; $i++) {
+                if ($server.HasExited) { Fail "the web server stopped: $(Get-Content -LiteralPath (Join-Path $work "server.log") -Raw)" }
+                try {
+                    Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri "$env:ZAN_INSTALLER_DOWNLOAD_URL/v$treeVersion/sha256.sum" | Out-Null
+                    break
+                } catch {
+                    Start-Sleep -Milliseconds 500
+                }
+            }
             $elanBin = Join-Path $elanHome "bin"
             New-Item -ItemType Directory -Force -Path $elanBin | Out-Null
             foreach ($name in @("elan", "lean")) { [IO.File]::WriteAllText((Join-Path $elanBin "$name.exe"), "not zan") }
