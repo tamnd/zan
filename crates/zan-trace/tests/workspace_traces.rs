@@ -208,6 +208,37 @@ fn the_fixture_workspace_is_the_same_as_its_traces() {
     }
 }
 
+/// Lake builds the shared library of a precompiled library before it reads
+/// the trace of a module that imports it, also when that module is up to
+/// date. So zan never says that such a module is up to date, whatever the
+/// shared library is. The copy has no shared library of `Pre` at all, and
+/// other settings of the object files of `Pre` change nothing either.
+#[test]
+fn an_importer_of_a_precompiled_library_is_never_up_to_date() {
+    type Change = fn(&mut Library);
+    let tag = "v4.37.1";
+    let dir = copy(tag);
+    let variants: [(&str, Change); 3] = [
+        ("as built", |_| {}),
+        ("other leancArgs", |l| {
+            l.native.leanc_args = Ok(vec!["-O0".to_owned()]);
+        }),
+        ("precompileLibrary only", |l| l.precompile_imports = false),
+    ];
+    for (what, change) in variants {
+        let mut ws = workspace(dir.path(), tag);
+        let mut libs = ws.packages.iter_mut().flat_map(|p| &mut p.libs);
+        change(libs.find(|l| l.name == Name::parse("Pre")).unwrap());
+        let reports = trace_workspace(&ws);
+        let r = report(&reports, "UsePre");
+        assert!(
+            matches!(r.action, Action::Unknown(Unknown::NativeLibs(_))),
+            "{what}: {:?}",
+            r.action
+        );
+    }
+}
+
 #[test]
 fn a_workspace_with_no_artifacts_builds() {
     let tag = "v4.36.0";
