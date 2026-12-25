@@ -123,7 +123,7 @@ impl S3 {
 /// Artifacts in a Lake cache in a temporary directory.
 struct Cache {
     _tmp: tempfile::TempDir,
-    cache: LakeCache,
+    lake: LakeCache,
     descrs: Vec<ArtifactDescr>,
     files: Vec<Vec<u8>>,
 }
@@ -143,14 +143,14 @@ impl Cache {
         }
         Self {
             _tmp: tmp,
-            cache,
+            lake: cache,
             descrs,
             files,
         }
     }
 
     fn artifacts(&self) -> Artifacts<'_> {
-        Artifacts::Cache(&self.cache)
+        Artifacts::Cache(&self.lake)
     }
 }
 
@@ -366,7 +366,7 @@ fn a_redirect_is_an_error() {
 fn nothing_goes_up_if_an_artifact_is_missing() {
     let client = client();
     let cache = Cache::new(3);
-    fs::remove_file(cache.cache.artifact_path(&cache.descrs[1])).unwrap();
+    zan_fs::remove_file(cache.lake.artifact_path(&cache.descrs[1])).unwrap();
     let s3 = S3::start();
     let e = put(&s3, &cache, &Putter::new(&client, credentials())).unwrap_err();
     assert!(
@@ -380,7 +380,7 @@ fn nothing_goes_up_if_an_artifact_is_missing() {
 fn a_damaged_artifact_stops_the_mappings() {
     let client = client();
     let cache = Cache::new(2);
-    fs::write(cache.cache.artifact_path(&cache.descrs[0]), b"damaged").unwrap();
+    fs::write(cache.lake.artifact_path(&cache.descrs[0]), b"damaged").unwrap();
     let s3 = S3::start();
     let e = put(&s3, &cache, &Putter::new(&client, credentials())).unwrap_err();
     let Error::Uploads { total: 2, failed } = &e else {

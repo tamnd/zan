@@ -2180,6 +2180,7 @@ dependencies = [
  "bytes",
  "reqwest",
  "rustls",
+ "sha2",
  "tokio",
  "webpki-root-certs",
  "zan-errors",

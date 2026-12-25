@@ -501,6 +501,8 @@ mod tests {
         assert!(auth.contains("/20130524/auto/s3/aws4_request"), "{auth}");
         assert!(auth.contains("x-amz-security-token"), "{auth}");
         assert_eq!(canonical_uri(&url), "/a%2Fb/c");
+        // The signature does not sign its own header.
+        headers.remove(AUTHORIZATION);
         let (text, _) = canonical_headers(&url, &headers);
         assert!(text.starts_with("host:b.example:8443\n"), "{text}");
     }
