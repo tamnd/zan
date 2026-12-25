@@ -12,15 +12,10 @@ for n in "$@"; do
   rm -rf ~/names; mkdir ~/names; cd ~/names || exit 1
   try "$zan" new "$n" --mathlib="$lean"
   cd "$n" || continue
+  [ "$n" = demo ] && (cd .lake/packages; grep -nE -A4 'lean_lib|lean_exe' */lakefile.*; ls -d */*.lean */[A-Z]*/)
   lib=$(sed -n '/lean_lib/,/name/s/^name = "\(.*\)"/\1/p' lakefile.toml); echo "lib $lib"
   sed -n '/lean_lib/,$p' lakefile.toml
   try lake build
   printf 'import Mathlib\ntheorem x : (2 : ℝ) + 2 = 4 := by norm_num\n' > "$lib/Basic.lean"
-  try lake build
-  try "$zan" build
-  try "$zan" cache get
-  # The command of the Mathlib documentation.
-  try lake exe cache lookup Mathlib.Init
-  try lake exe cache get Mathlib.Init
   try lake build
 done
