@@ -1,5 +1,5 @@
 zan-catalogue schema 1
-generated-at 1798094508
+generated-at 1798180479
 origin leanprover/lean4 https://releases.lean-lang.org/lean4/{tag}/lean-{version}-{platform}.tar.zst
   release v4.38.0-rc2 4.38.0-rc2 beta 1797624040
     linux 684773806 b812fbdacc61221f732a61f451e5a67a334e271a634272d4fca2f537a2e4f84a
@@ -876,6 +876,12 @@ origin leanprover/lean4 https://releases.lean-lang.org/lean4/{tag}/lean-{version
   release v4.0.0-m2 4.0.0-m2 beta 1614706625
   release v4.0.0-m1 4.0.0-m1 beta 1609771443
 origin leanprover/lean4-nightly https://github.com/leanprover/lean4-nightly/releases/download/{tag}/lean-{version}-{platform}.tar.zst
+  release nightly-2026-12-24 4.39.0-nightly-2026-12-24 nightly 1798093066
+    linux 704265327 c9cd8a997936ad8cc02ba8cb81b8e0482d449ebcf5013328ff7f3e98fc00df09
+    linux_aarch64 687163171 e98415cc93e7a1604544e27f21c732f917f9df9d00b3af99ca04895c20ec2a0d
+    darwin 721955005 67113fb47be17477584c8d5c1e881b2eeb83617ec9b39eaf7015ffd4aa059ab5
+    darwin_aarch64 712077364 977f161e3e4568536f58d39c168f38bc9003ee90c97bf39be9ba954bd7b2a0d2
+    windows 713254075 831ba4940e279694ae99381d3d14336db01f0e3e37c87dcc2a9be754248d807f
   release nightly-2026-12-23 4.39.0-nightly-2026-12-23 nightly 1798004549
     linux 695461249 50932a7813a492dbf113be1140c86bf7cd77a10794879cf482d5a9b7dd14faf0
     linux_aarch64 687868723 fa38af0ecf054d28c55103761476a07b4bb266456dda35960406916ccbd6ce2a
@@ -1464,15 +1470,3 @@ origin leanprover/lean4-nightly https://github.com/leanprover/lean4-nightly/rele
     darwin 567588867 b260b88b6c40c8147bfe21eb929591338e1327bcb520361fa2407e59180077b7
     darwin_aarch64 564886459 232ba027faccfe4b915792f3a0bfebaa1cc70af78163477945ca067b68beec62
     windows 592959192 0dc1f0f50bb46b612ab86e6c357af1124a4cb8a00025ef03902869a80fffc4f1
-  release nightly-2026-08-26 4.35.0-nightly-2026-08-26 nightly 1787695808
-    linux 576641522 c7f27669aad366579cdab0cdfa575385ef6796272efcc002ca0b043c032f8cf9
-    linux_aarch64 583106892 dc81297025ecea266215d8264618e9fc0be85dec87ae91c2ae93c53a1f7c2529
-    darwin 565212555 a80eccdb6cabe4c6c6edb42935c069ffdfe8e10c00bb7d83b2e307f3328d1fef
-    darwin_aarch64 562722744 94ac0e8e762b5a0cf0ecdab207cc414b0862d1f9c8a985cdd00f9b6ab4622bdd
-    windows 590143202 5b3e1a1ffe00ce0bd68440468562739f3360b05375aa353c47c115bcae75e5b2
-  release nightly-2026-08-25 4.35.0-nightly-2026-08-25 nightly 1787639731
-    linux 581264236 c4df64407179fad1380f315314fb5b6871221d9d8a75272648e88db98f8f8388
-    linux_aarch64 582791127 d7506127c2f8d5a53756d90462a7b7bb0fbd0f15cf0be4fc5e5c96dd14112217
-    darwin 565107564 cd2c37f7d2ae8159209f5ee4e2d363bc0c091ba6452e305b1515a1fb16477be9
-    darwin_aarch64 562496135 de07c77b7ff6d872e09048fe3ed8f39b028448f8252e2dcd4c345fe3738c0dce
-    windows 589937090 e64d7ddda7d5e3f518f5564377b000ab9141825d4f64f2833c97408942e1f3e2
