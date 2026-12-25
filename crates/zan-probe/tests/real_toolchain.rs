@@ -450,7 +450,7 @@ package "hello-world" where
   description := "größer"
   srcDir := "src/lean"
   buildDir := ".lake" / "out"
-  moreLinkArgs := #["-L" ++ __dir__.toString]
+  moreLinkArgs := #["-L" ++ (__dir__).toString]
 
 require dep from "sub dir" / "dep"
 
@@ -641,7 +641,7 @@ lean_exe shared where
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert_eq!(targets, ["ffi.o", "libffi.static", "libffi"]);
 
     let bin = tc.join("bin");
     let path = std::env::join_paths(
