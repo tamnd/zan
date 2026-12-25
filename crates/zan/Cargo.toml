@@ -38,6 +38,7 @@ zan-imports.workspace = true
 zan-lakefile.workspace = true
 zan-manifest.workspace = true
 zan-output.workspace = true
+zan-pack.workspace = true
 zan-plan.workspace = true
 zan-probe.workspace = true
 zan-reservoir.workspace = true

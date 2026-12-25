@@ -17,12 +17,14 @@
 //! [`download`] does the same for a URL. It reads the body of the response
 //! through `zan-http`, which retries and resumes, and it downloads the
 //! archive one more time if the first copy fails verification.
+//! [`download_file`] writes the archive to a file, as it is.
 
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
 mod ahead;
 mod error;
 mod extract;
+mod file;
 pub mod rules;
 pub mod tar;
 mod verify;
@@ -30,6 +32,7 @@ mod write;
 
 pub use error::{Error, LimitKind};
 pub use extract::{ExtractOptions, Limits, MIN_MTIME, Summary, extract};
+pub use file::download_file;
 pub use rules::{Reason, Unsafe};
 pub use verify::{
     HashingReader, ParseSha256Error, SNIFF_SIZE, Sha256, WINDOW_LOG_MAX, ZSTD_MAGIC, sniff,

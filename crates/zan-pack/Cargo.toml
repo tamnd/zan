@@ -1,0 +1,27 @@
+[package]
+name = "zan-pack"
+description = "The bundle format of `zan pack`: write a bundle, read an untrusted one, and check each part."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "../INTERNAL.md"
+exclude = ["tests/**"]
+
+[dependencies]
+blake3.workspace = true
+zan-cache-mathlib.workspace = true
+zan-catalogue.workspace = true
+zan-errors.workspace = true
+zan-fetch.workspace = true
+zan-git.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -74,6 +74,10 @@ impl Context {
         reason = "the catalogue of a command will come from the release index too"
     )]
     pub(crate) fn catalogue(&self) -> &'static Catalogue {
+        #[cfg(debug_assertions)]
+        if let Some(catalogue) = crate::pack::test_catalogue() {
+            return catalogue;
+        }
         zan_catalogue::embedded()
     }
 
@@ -395,7 +399,7 @@ fn install_one(
 /// On a terminal it is one line on stderr. In JSON mode it is
 /// `toolchain.download.progress` events on stdout. Both update at most
 /// every 100 ms.
-struct Bar<'a> {
+pub(crate) struct Bar<'a> {
     out: &'a Output,
     name: &'a str,
     size: u64,
@@ -405,7 +409,7 @@ struct Bar<'a> {
 }
 
 impl<'a> Bar<'a> {
-    fn new(out: &'a Output, name: &'a str, size: u64) -> Self {
+    pub(crate) fn new(out: &'a Output, name: &'a str, size: u64) -> Self {
         Self {
             out,
             name,
@@ -416,7 +420,7 @@ impl<'a> Bar<'a> {
         }
     }
 
-    fn event(&mut self, event: zan_toolchain::Event) {
+    pub(crate) fn event(&mut self, event: zan_toolchain::Event) {
         match event {
             zan_toolchain::Event::Waiting { pid } => {
                 let who =
@@ -482,7 +486,7 @@ impl<'a> Bar<'a> {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         if self.drawn {
             let _ = write!(io::stderr().lock(), "\r\x1b[2K");
             self.drawn = false;

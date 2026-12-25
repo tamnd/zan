@@ -56,6 +56,7 @@ mod git;
 mod index;
 mod pack;
 mod peek;
+mod quarantine;
 mod refs;
 mod repo;
 mod rev;
@@ -74,6 +75,7 @@ pub use pack::{
     remove_unused_packs, verify_packs,
 };
 pub use peek::{PEEK_FILTER, Peek};
+pub use quarantine::Quarantine;
 pub use repo::{BUCKET, FILTER, GitStore, NotRemoved, RemoteRef, RemoteRefs, Repo};
 pub use rev::Rev;
 pub use toolchain_file::{SavedFile, TOOLCHAIN_FILES};

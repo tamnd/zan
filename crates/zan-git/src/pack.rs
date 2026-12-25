@@ -50,6 +50,13 @@ pub(crate) struct RevPack {
     name: String,
 }
 
+impl RevPack {
+    /// The pack file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.pack
+    }
+}
+
 /// What [`remove_unused_packs`] removed, or would remove in a dry run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RemovedPacks {

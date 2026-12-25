@@ -611,11 +611,47 @@ pub struct VendorArgs {
 
 /// Arguments of `zan pack`.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub struct PackArgs {
-    /// `import` loads a bundle. With no value, zan writes a bundle.
-    pub action: Option<String>,
-    /// The bundle file.
+    /// Load a bundle, in place of writing one.
+    #[command(subcommand)]
+    pub command: Option<PackCommand>,
+    /// The bundle file to write, for example `course.zanpack`.
+    #[arg(required = true)]
     pub file: Option<PathBuf>,
+    /// The computers that the bundle is for. The default is this computer.
+    #[arg(long, value_enum, value_name = "LIST", value_delimiter = ',')]
+    pub platform: Vec<PlatformArg>,
+}
+
+/// Subcommands of `zan pack`.
+#[derive(Debug, Subcommand)]
+pub enum PackCommand {
+    /// Load a bundle into the store. This uses no network.
+    Import {
+        /// The bundle file.
+        file: PathBuf,
+    },
+}
+
+/// The platforms for `--platform`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PlatformArg {
+    /// Linux on x86-64.
+    #[value(name = "linux-x86_64")]
+    LinuxX8664,
+    /// Linux on ARM64.
+    #[value(name = "linux-aarch64")]
+    LinuxAarch64,
+    /// macOS on Intel.
+    #[value(name = "macos-x86_64")]
+    MacosX8664,
+    /// macOS on Apple silicon.
+    #[value(name = "macos-aarch64")]
+    MacosAarch64,
+    /// Windows on x86-64.
+    #[value(name = "windows-x86_64")]
+    WindowsX8664,
 }
 
 /// Subcommands of `zan export`.
@@ -1065,7 +1101,7 @@ impl Command {
             Self::Why(_) => ("why", None),
             Self::Outdated => ("outdated", None),
             Self::Vendor(_) => ("vendor", None),
-            Self::Pack(_) => ("pack", None),
+            Self::Pack(args) => ("pack", args.command.as_ref().map(|_| "import")),
             Self::Export(ExportCommand::Nix { .. }) => ("export", Some("nix")),
             Self::Publish => ("publish", None),
             Self::Build(_) => ("build", None),

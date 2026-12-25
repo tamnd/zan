@@ -28,7 +28,7 @@
 //!
 //! `zan sync --check` changes nothing and uses no network. See [`check`].
 
-mod check;
+pub(crate) mod check;
 mod hashes;
 
 use std::collections::BTreeSet;
@@ -64,7 +64,9 @@ pub(crate) fn run(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> ExitCod
 }
 
 /// The context of the command in the workspace, and the workspace.
-fn workspace(global: &GlobalArgs) -> Result<(Context, zan_workspace::Found), Diagnostic> {
+pub(crate) fn workspace(
+    global: &GlobalArgs,
+) -> Result<(Context, zan_workspace::Found), Diagnostic> {
     let mut cx = Context::new(global)?;
     let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
         .map_err(|e| e.to_diagnostic())?;
@@ -198,17 +200,19 @@ fn packages_dir(manifest: Option<&Manifest>) -> String {
 
 /// A Git package of the manifest: its name, the directory of its clone,
 /// the URL that Lake clones from, and its pin.
-struct Pin {
-    name: String,
-    dir: String,
-    url: String,
-    rev: String,
+pub(crate) struct Pin {
+    pub(crate) name: String,
+    pub(crate) dir: String,
+    pub(crate) url: String,
+    /// The URL in the manifest. `LAKE_PKG_URL_MAP` can give another `url`.
+    pub(crate) listed: String,
+    pub(crate) rev: String,
 }
 
 /// The Git packages of `manifest`. As Lake does, zan clones from the URL
 /// of `LAKE_PKG_URL_MAP` when the map has the package. Also gives the URLs
 /// that the user wrote, which can be local paths.
-fn pins(manifest: &Manifest) -> Result<(Vec<Pin>, BTreeSet<String>), Diagnostic> {
+pub(crate) fn pins(manifest: &Manifest) -> Result<(Vec<Pin>, BTreeSet<String>), Diagnostic> {
     let url_map = update::url_map()?;
     let dir = packages_dir(Some(manifest));
     let mut user_urls: BTreeSet<String> = url_map.values().cloned().collect();
@@ -226,6 +230,7 @@ fn pins(manifest: &Manifest) -> Result<(Vec<Pin>, BTreeSet<String>), Diagnostic>
         pins.push(Pin {
             dir: zan_resolver::path::join(&dir, &name),
             url: url_map.get(&entry.name).unwrap_or(url).clone(),
+            listed: url.clone(),
             rev: rev.clone(),
             name,
         });

@@ -695,10 +695,42 @@ impl Repo<'_> {
         if self.rev_pack(rev).is_some() || self.store.git.version() < FETCH_STDIN {
             return Ok(false);
         }
+        self.new_pack(rev, from, &lock)?;
+        Ok(true)
+    }
+
+    /// Fetches what the pack of `rev` needs, and makes the pack. The caller
+    /// holds the lock, and the store has the commit.
+    fn new_pack(&self, rev: &Rev, from: &RemoteUrl, lock: &LockFile) -> Result<RevPack, Error> {
         self.fetch_objects(rev, from)?;
         let history = self.history(rev)?;
-        self.build_pack(rev, &history, &lock)?;
-        Ok(true)
+        self.build_pack(rev, &history, lock)
+    }
+
+    /// Puts the pack of `rev` at `dest`, for a bundle. The file is a hard
+    /// link to the pack in the store or a copy of it, so the caller must
+    /// not change it. Fetches and makes what the store does not have, as
+    /// [`Repo::make_pack`] does.
+    ///
+    /// The pack in the store can be damaged. The caller checks the file
+    /// with [`Quarantine`](crate::Quarantine).
+    pub fn export_pack(&self, rev: &Rev, from: &RemoteUrl, dest: &Path) -> Result<(), Error> {
+        let lock = self.lock()?;
+        self.prepare()?;
+        self.fetch_locked(rev, from, &lock)?;
+        let pack = match self.rev_pack(rev) {
+            Some(pack) => pack,
+            None if self.store.git.version() < FETCH_STDIN => {
+                return Err(Error::GitTooOld {
+                    program: self.store.git.program().to_owned(),
+                    found: self.store.git.version(),
+                    needed: FETCH_STDIN,
+                });
+            }
+            None => self.new_pack(rev, from, &lock)?,
+        };
+        zan_fs::link_or_copy(self.store.link_mode(), pack.path(), dest)?;
+        Ok(())
     }
 
     /// Fetches the trees and files of `rev` that the store does not have.
@@ -1420,7 +1452,7 @@ fn remove_dirs_with_prefix(
     Ok(left)
 }
 
-fn write(path: &Path, text: &str) -> Result<(), Error> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<(), Error> {
     fs::write(path, text).map_err(Error::io("write", path))
 }
 
