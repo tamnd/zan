@@ -72,7 +72,8 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
     drop(planned);
     let mut words = vec!["build"];
     words.extend(args.targets.iter().map(String::as_str));
-    let vars = frozen_vars(global);
+    let vars = build_vars(global);
+    let vars = vars_of(&vars);
     let toolchain = global.toolchain.as_deref();
     // Lake can change `lean-toolchain` and stop with exit code 4. Then zan
     // loads and plans all again with the new toolchain and manifest, and
@@ -81,7 +82,7 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
         Some(allow) => check(&args.targets, global, out, allow).map(|_| ()),
         None => Ok(()),
     };
-    let ran = crate::proxy::lake_checked_in(&root, toolchain, &words, vars, global, &mut again);
+    let ran = crate::proxy::lake_checked_in(&root, toolchain, &words, &vars, global, &mut again);
     drop(lock);
     match ran {
         Ok(status) => crate::proxy::exit(status),
@@ -135,6 +136,31 @@ pub(crate) fn frozen_vars(global: &GlobalArgs) -> &'static [(&'static str, &'sta
     } else {
         &[]
     }
+}
+
+/// The environment of the Lake of `zan build`: [`frozen_vars`], and
+/// `LEAN_NUM_THREADS` with `--jobs`.
+///
+/// Lake has no option for the number of jobs. It runs its jobs as tasks of
+/// the Lean runtime, and the runtime has `LEAN_NUM_THREADS` workers, so
+/// Lake runs about that many `lean` processes at the same time. `lean`
+/// itself does not read the variable. Each program that Lake starts gets
+/// it too, for example a build tool or a custom target written in Lean.
+/// Without `--jobs`, zan does not touch the variable.
+pub(crate) fn build_vars(global: &GlobalArgs) -> Vec<(&'static str, String)> {
+    let mut vars: Vec<(&'static str, String)> = frozen_vars(global)
+        .iter()
+        .map(|&(k, v)| (k, v.to_owned()))
+        .collect();
+    if let Some(n) = global.jobs {
+        vars.push(("LEAN_NUM_THREADS", n.to_string()));
+    }
+    vars
+}
+
+/// `vars` as the pairs that [`crate::proxy`] takes.
+pub(crate) fn vars_of(vars: &[(&'static str, String)]) -> Vec<(&'static str, &str)> {
+    vars.iter().map(|(k, v)| (*k, v.as_str())).collect()
 }
 
 /// With `--locked` or `--frozen`, the error if `root` has no

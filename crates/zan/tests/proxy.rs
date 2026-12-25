@@ -518,6 +518,60 @@ fn lake_finds_the_lean_of_its_toolchain_with_no_lean_on_path() {
     assert!(text(&out.stderr).contains(&want), "{}", text(&out.stderr));
 }
 
+/// Lake has no option for the number of jobs. `zan build -j N` gives N to
+/// Lake as `LEAN_NUM_THREADS`, the size of the task pool of Lake. Without
+/// `-j`, zan does not touch the variable.
+#[test]
+fn zan_build_gives_jobs_to_lake_as_lean_num_threads() {
+    let home = Home::new();
+    let project = home.dir("p");
+    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.file("p/lean-toolchain", "v4.37.1\n");
+    home.program(
+        "v4.37.1",
+        "lake",
+        "echo \"lake $* threads=${LEAN_NUM_THREADS-unset}\"\n",
+    );
+    let build = |args: &[&str], env: &[(&str, &str)]| {
+        let mut command = home.command(Path::new(BIN), &project, &[]);
+        command
+            .arg("build")
+            .args(args)
+            .env_remove("LEAN_NUM_THREADS");
+        for (k, v) in env {
+            command.env(k, v);
+        }
+        let out = command.output().unwrap();
+        ok(&out);
+        text(&out.stderr)
+    };
+    for engine in ["", "native"] {
+        let err = build(&["-j", "2"], &[("ZAN_BUILD_ENGINE", engine)]);
+        assert!(err.contains("lake build threads=2"), "{engine}: {err}");
+        assert!(!err.contains("warning"), "{engine}: {err}");
+    }
+    let cases: [(&[&str], &[(&str, &str)], &str); 4] = [
+        (&[], &[], "unset"),
+        (&[], &[("LEAN_NUM_THREADS", "7")], "7"),
+        (&["-j", "2"], &[("LEAN_NUM_THREADS", "7")], "2"),
+        (&[], &[("ZAN_JOBS", "3")], "3"),
+    ];
+    for (args, env, want) in cases {
+        let err = build(args, env);
+        assert!(
+            err.contains(&format!("lake build threads={want}")),
+            "{args:?} {env:?}: {err}"
+        );
+    }
+    // There is no build with no job.
+    let out = home
+        .command(Path::new(BIN), &project, &[])
+        .args(["build", "-j", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+}
+
 // A hook that runs `lean +v4.36.0` gets that toolchain through the `lean`
 // proxy, as with elan. The `lean` of the toolchain of Lake does not know
 // `+`.
