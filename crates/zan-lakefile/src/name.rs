@@ -15,6 +15,20 @@ use crate::error::NameError;
 /// The names that Lake keeps for itself, compared in lower case.
 const RESERVED: [&str; 4] = ["init", "lean", "lake", "main"];
 
+/// The packages of a project with Mathlib, in Mathlib v4.9.0 to v4.37.1.
+/// The library of each package has the same name in another case.
+const MATHLIB_PACKAGES: [&str; 9] = [
+    "mathlib",
+    "batteries",
+    "Qq",
+    "aesop",
+    "proofwidgets",
+    "importGraph",
+    "LeanSearchClient",
+    "plausible",
+    "Cli",
+];
+
 /// The start of an escaped part of a name.
 const BEGIN_ESCAPE: char = '\u{ab}';
 /// The end of an escaped part of a name.
@@ -170,6 +184,36 @@ impl PackageName {
         Ok(PackageName {
             name: Name { parts: strings },
         })
+    }
+
+    /// Check that the name is not the one of a package that a project with
+    /// Mathlib needs. Lean looks for a module by the first part of its
+    /// name, so `Mathlib.Order` would come from the new project. The case
+    /// does not count, because some file systems ignore it.
+    ///
+    /// ```
+    /// use zan_lakefile::PackageName;
+    ///
+    /// assert!(PackageName::parse("Mathlib").unwrap().check_mathlib().is_err());
+    /// assert!(PackageName::parse("my_mathlib").unwrap().check_mathlib().is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The name is the one of Mathlib or of a package that it needs.
+    pub fn check_mathlib(&self) -> Result<(), NameError> {
+        let root = self.root();
+        let first = root.parts().first().map_or("", String::as_str);
+        match MATHLIB_PACKAGES
+            .iter()
+            .find(|package| package.eq_ignore_ascii_case(first))
+        {
+            Some(package) => Err(NameError::Mathlib {
+                name: self.name.plain(),
+                package,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// The name as a Lean name.
@@ -387,6 +431,30 @@ mod tests {
         }
         // Not reserved: Lake compares the whole name.
         assert!(PackageName::parse("lean.x").is_ok());
+    }
+
+    #[test]
+    fn a_project_with_mathlib_cannot_have_the_name_of_its_packages() {
+        let check = |text: &str| PackageName::parse(text).unwrap().check_mathlib();
+        for (text, package) in [
+            ("mathlib", "mathlib"),
+            ("Mathlib", "mathlib"),
+            ("mathlib.extra", "mathlib"),
+            ("import-graph", "importGraph"),
+            ("proof_widgets", "proofwidgets"),
+            ("cli", "Cli"),
+        ] {
+            assert_eq!(
+                check(text),
+                Err(NameError::Mathlib {
+                    name: text.to_owned(),
+                    package
+                })
+            );
+        }
+        for text in ["mathlib4", "mathlib-extra", "extra.mathlib", "client"] {
+            assert_eq!(check(text), Ok(()), "{text}");
+        }
     }
 
     #[test]
