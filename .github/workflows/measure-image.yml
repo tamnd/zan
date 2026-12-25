@@ -138,3 +138,18 @@ jobs:
           CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build -q --release -p zan
           ls -la target/release/zan
       - run: bash .github/measure-image/proof.sh ~/src/target/release/zan "$LEAN"
+
+  store:
+    if: contains(github.event.head_commit.message, '[store]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          git clone -q --depth 1 -b read-only-store https://github.com/tamnd/zan ~/src
+          cd ~/src; git log -1 --oneline
+          CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build -q --release -p zan
+          id="$(docker create "ghcr.io/tamnd/zan:$ZAN")"; docker cp "$id:/usr/local/bin/zan" ~/zan
+      - run: bash .github/measure-image/store.sh ~/zan ~/src/target/release/zan "$LEAN"
