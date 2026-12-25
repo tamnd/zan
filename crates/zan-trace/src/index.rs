@@ -190,6 +190,7 @@ fn package_key(k: &mut Key, pkg: &Package) {
         bin_dir: _,
         cache_read,
         cache_write,
+        copies,
         libs,
         exes,
         extern_libs,
@@ -198,7 +199,7 @@ fn package_key(k: &mut Key, pkg: &Package) {
     k.put("id", id);
     k.put("lib_dir", lib_dir);
     k.put("ir_dir", ir_dir);
-    k.put("cache", &(cache_read, cache_write));
+    k.put("cache", &(cache_read, cache_write, copies));
     k.put("extern_libs", extern_libs);
     k.put("libs", &libs.len());
     for lib in libs {
@@ -901,6 +902,7 @@ mod tests {
             bin_dir: PathBuf::from("/p/bin"),
             cache_read: false,
             cache_write: false,
+            copies: crate::workspace::Copies::Needed,
             libs: vec![lib.clone()],
             exes: vec![Executable {
                 root: zan_imports::Name::parse("Main"),
@@ -945,6 +947,9 @@ mod tests {
             ("ir_dir", |ws| ws.packages[0].ir_dir.push("x")),
             ("cache_read", |ws| ws.packages[0].cache_read = true),
             ("cache_write", |ws| ws.packages[0].cache_write = true),
+            ("copies", |ws| {
+                ws.packages[0].copies = crate::workspace::Copies::All;
+            }),
             ("libs", |ws| ws.packages[0].libs.clear()),
             ("exes", |ws| ws.packages[0].exes.clear()),
             ("exe root", |ws| {

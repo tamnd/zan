@@ -23,6 +23,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan plan` now says when Lake builds shared libraries for a module that loads them, as with `precompileModules`, also when an import of the module may build. Before, such a plan could say that it was exact and leave this work out.
 - `zan build` now works with git 2.39 to 2.44, for example on Ubuntu 24.04 and Debian 12, when a package is not at the commit of `lake-manifest.json`. Before, it could stop with Z0201.
 - `zan sync` and `zan cache get` no longer download the Mathlib cache again when its files are gone from the store but the build files are still in the project. This also works with `--offline`. zan reads each build file first, and gets a module again if one of its files changed or is missing.
+- With Lake's artifact cache on, `zan plan` no longer lists a module as work when only a file that Lake reads from the cache, such as an `.olean`, is missing in the build folder. zan now also reads `restoreAllArtifacts` and `LAKE_RESTORE_ARTIFACTS`.
 
 ### Added
 
