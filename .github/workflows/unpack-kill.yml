@@ -1,9 +1,11 @@
 name: unpack_kill
 
-# Kill `get` of zan-cache-mathlib while the real `leantar` unpacks, and
-# check that the next run gives the same files as a run that nobody
-# stopped. See crates/zan-cache-mathlib/tests/kill.rs. The other tests use
-# fake `leantar` programs, and this one needs the real program.
+# Kill `get` of zan-cache-mathlib while the real `leantar` unpacks, or
+# while zan clones the build files on XFS, and check that the next run
+# gives the same files as a run that nobody stopped. The clone tests of
+# tests/get.rs also run here, on the XFS disk. See
+# crates/zan-cache-mathlib/tests/kill.rs. The other tests use fake
+# `leantar` programs, and this one needs the real program.
 on:
   pull_request:
     paths:
@@ -54,6 +56,22 @@ jobs:
           echo "$LEANTAR_SHA256  leantar.tar.gz" | sha256sum -c -
           tar xzf leantar.tar.gz
           echo "ZAN_TEST_LEANTAR=$RUNNER_TEMP/leantar/$name/leantar" >> "$GITHUB_ENV"
+      - name: Make an XFS disk for the clones
+        run: |
+          command -v mkfs.xfs > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q xfsprogs; }
+          truncate -s 4G "$RUNNER_TEMP/clones.img"
+          mkfs.xfs -q -f "$RUNNER_TEMP/clones.img"
+          sudo mkdir -p /mnt/clones
+          sudo mount -o loop "$RUNNER_TEMP/clones.img" /mnt/clones
+          sudo chown "$(id -u):$(id -g)" /mnt/clones
+          echo "ZAN_TEST_KILL_CLONE_DIR=/mnt/clones" >> "$GITHUB_ENV"
+      - name: The clone tests on XFS
+        run: |
+          cargo test --locked -p zan-cache-mathlib --test get --no-run
+          mkdir -p /mnt/clones/tmp
+          TMPDIR=/mnt/clones/tmp ZAN_TEST_MUST_CLONE=1 \
+            cargo test --locked -p zan-cache-mathlib --test get -- clone get_bang
+          rm -rf /mnt/clones/tmp
       - name: Kill the unpack
         env:
           SEEDS: ${{ inputs.seeds }}

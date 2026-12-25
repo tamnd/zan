@@ -873,8 +873,13 @@ fn gc_keeps_young_mathlib_archives() {
 /// the package `.lake/packages/mathlib`, made `days` days ago. Returns
 /// the path of the `.olean` file of the module.
 fn mathlib_tree(store: &Store, id: &str, days: u64) -> PathBuf {
+    mathlib_tree_in(store, zan_store::MATHLIB_TREES, id, days)
+}
+
+/// [`mathlib_tree`] in the bucket `bucket`, for example the clone trees.
+fn mathlib_tree_in(store: &Store, bucket: &str, id: &str, days: u64) -> PathBuf {
     const PACKAGE: &str = ".lake/packages/mathlib";
-    let dir = store.shared_dir(zan_store::MATHLIB_TREES, id);
+    let dir = store.shared_dir(bucket, id);
     let lock = dir.lock_exclusive(|_| {}).unwrap();
     let build = dir.build(store, &lock).unwrap();
     let lib = build
@@ -942,6 +947,29 @@ fn gc_removes_the_build_trees_that_no_project_links() {
             .is_complete()
     );
     let free = store.shared_dir(zan_store::MATHLIB_TREES, FREE_TREE);
+    assert!(!free.path().exists());
+    assert!(!free.marker_path().exists());
+}
+
+// A project keeps no record of a clone tree, so gc removes a clone tree
+// that no `get` used in the keep period, and keeps a newer one.
+#[test]
+fn gc_removes_the_clone_trees_that_no_get_used() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    mathlib_tree_in(&store, zan_store::MATHLIB_CLONE_TREES, USED_TREE, 0);
+    mathlib_tree_in(&store, zan_store::MATHLIB_CLONE_TREES, FREE_TREE, 90);
+
+    let out = home.run(&["--json", "gc"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["trees"], 1, "{done}");
+    assert_eq!(done["trees_kept_unused"], 1, "{done}");
+    assert!(
+        store
+            .shared_dir(zan_store::MATHLIB_CLONE_TREES, USED_TREE)
+            .is_complete()
+    );
+    let free = store.shared_dir(zan_store::MATHLIB_CLONE_TREES, FREE_TREE);
     assert!(!free.path().exists());
     assert!(!free.marker_path().exists());
 }
@@ -1043,4 +1071,47 @@ fn verify_finds_a_changed_file_in_a_build_tree() {
     let out = home.run(&["--json", "cache", "verify"]);
     let done = events_of(&out).pop().unwrap();
     assert_eq!(done["trees"], 0, "{done}");
+}
+
+// verify checks the trees that projects clone too. A changed file there
+// makes verify remove the marker, so the next `get` makes the tree again.
+#[test]
+#[allow(
+    clippy::permissions_set_readonly_false,
+    reason = "the test damages a file"
+)]
+fn verify_finds_a_changed_file_in_a_clone_tree() {
+    let home = Home::new();
+    let store = Store::open(home.cache()).unwrap();
+    mathlib_tree(&store, USED_TREE, 0);
+    let olean = mathlib_tree_in(&store, zan_store::MATHLIB_CLONE_TREES, FREE_TREE, 0);
+
+    let out = home.run(&["--json", "cache", "verify"]);
+    let done = events_of(&out).pop().unwrap();
+    assert_eq!(done["trees"], 2, "{done}");
+    assert_eq!(done["damaged"], 0, "{done}");
+
+    let mut perms = fs::metadata(&olean).unwrap().permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&olean, perms).unwrap();
+    // The same size: the check before a clone does not see this change,
+    // but verify does.
+    let len = fs::metadata(&olean).unwrap().len();
+    fs::write(&olean, vec![b'x'; usize::try_from(len).unwrap()]).unwrap();
+
+    let out = home.run(&["cache", "verify"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(err.contains("Z0106"), "{err}");
+    assert!(err.contains("Mathlib/Init.olean"), "{err}");
+    assert!(
+        !store
+            .shared_dir(zan_store::MATHLIB_CLONE_TREES, FREE_TREE)
+            .is_complete()
+    );
+    assert!(
+        store
+            .shared_dir(zan_store::MATHLIB_TREES, USED_TREE)
+            .is_complete()
+    );
 }

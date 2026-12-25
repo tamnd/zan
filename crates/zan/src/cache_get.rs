@@ -567,7 +567,7 @@ fn mathlib(
     if global.link_mode == Some(LinkModeArg::Copy) {
         copy_links(project.root(), &display)?;
     }
-    let shared = shared(global, store.as_ref(), name, &display);
+    let shared = shared(global, store.as_ref(), project.root(), name, &display);
     let started = Instant::now();
     let mirrored = has_mirrors(global);
     // The record of the last `get` says if anything changed. If nothing
@@ -582,7 +582,9 @@ fn mathlib(
     let plan = Plan::new(name, store_root, global)?;
     // A project that links a build tree for the first time needs the full
     // `get`.
-    let linked = shared.is_none() || tree::record(project.root()).is_some();
+    // A project with clones needs no record: its files are its own.
+    let linked =
+        shared.as_ref().is_none_or(|shared| shared.clone) || tree::record(project.root()).is_some();
     if let Some(summary) = linked
         .then(|| fresh(&project, toolchain, &plan, options, &cache_dir))
         .flatten()
@@ -888,11 +890,13 @@ fn has_mirrors(global: &GlobalArgs) -> bool {
     global.mirrors().next().is_some()
 }
 
-/// The settings to link the build files from a tree in the store, when
-/// the user asks for hard links with `--link-mode hardlink` or
-/// `ZAN_LINK_MODE=hardlink`. Other link modes, and a toolchain whose Lake
-/// may write into the links (see [`links_safely`]), unpack into the
-/// project.
+/// The settings to clone or link the build files from a tree in the
+/// store. With no link mode, zan clones if the store and the project are
+/// on XFS or btrfs (see [`zan_fs::clones_by_default`]), and unpacks in
+/// all other cases. `--link-mode clone` clones on each file system that
+/// can, and `--link-mode hardlink` links, if the Lake of the toolchain
+/// leaves the links alone (see [`links_safely`]). `--link-mode copy`
+/// unpacks into the project.
 ///
 /// On Windows zan never links. `rmdir /s /q` and other tools cannot delete
 /// a project with links to read-only files, and with writable files each
@@ -900,14 +904,38 @@ fn has_mirrors(global: &GlobalArgs) -> bool {
 fn shared<'s>(
     global: &GlobalArgs,
     store: Option<&'s Store>,
+    project: &Path,
     toolchain: &str,
     display: &Display<'_>,
 ) -> Option<Shared<'s>> {
-    let mode = global.link_mode?;
+    let Some(mode) = global.link_mode else {
+        let store = store?;
+        let clone = !cfg!(windows)
+            && zan_fs::clones_by_default(store.root())
+            && zan_fs::clones_by_default(project);
+        return clone.then(|| Shared {
+            store,
+            toolchain: toolchain.to_owned(),
+            clone: true,
+        });
+    };
     // The user asks for links, so this line does not need `-v`.
     if cfg!(windows) && matches!(mode, LinkModeArg::Hardlink | LinkModeArg::Clone) {
         display.say("zan does not link the Mathlib build files on Windows, so it unpacks them");
         return None;
+    }
+    if mode == LinkModeArg::Clone {
+        let Some(store) = store else {
+            display.note("MATHLIB_CACHE_DIR is set, so the cache is not in the store and zan unpacks into the project");
+            return None;
+        };
+        // A clone is a file of its own, so Lake can write it in place, and
+        // each toolchain can clone.
+        return Some(Shared {
+            store,
+            toolchain: toolchain.to_owned(),
+            clone: true,
+        });
     }
     if mode != LinkModeArg::Hardlink {
         return None;
@@ -929,6 +957,7 @@ fn shared<'s>(
     Some(Shared {
         store,
         toolchain: toolchain.to_owned(),
+        clone: false,
     })
 }
 

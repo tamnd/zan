@@ -85,6 +85,9 @@ pub struct Shared<'a> {
     /// The name of the toolchain. Its `leantar` writes the files, so it is
     /// part of the id of the tree.
     pub toolchain: String,
+    /// Clone the build files from a tree in `mathlib-clone-trees-v1` (see
+    /// [`crate::clones`]) in place of hard links.
+    pub clone: bool,
 }
 
 /// What [`Shared`] gives for one project.
@@ -115,6 +118,57 @@ pub(crate) fn plan(
     shared: &Shared<'_>,
     hashes: &Hashes,
 ) -> Result<Plan, String> {
+    let full = full_modules(project, options, hashes)?;
+    let marker = full.marker(&shared.toolchain, project);
+    let dir = shared.store.shared_dir(
+        zan_store::MATHLIB_TREES,
+        &full.id(&shared.toolchain, project),
+    );
+    probe(shared.store, project)?;
+    Ok(Plan {
+        dir,
+        modules: full.modules,
+        marker,
+    })
+}
+
+/// The modules of a full `get` that a tree in the store can hold.
+#[derive(Debug)]
+pub(crate) struct FullModules {
+    /// Each module with its package directory, relative to the project.
+    pub(crate) modules: Vec<(Name, PathBuf)>,
+    /// The package, the name and the hash of each module, for the id.
+    lines: Vec<(PathBuf, String, u64)>,
+    /// The package directories.
+    packages: BTreeSet<PathBuf>,
+}
+
+impl FullModules {
+    /// The id of the tree, see [`tree_id`].
+    pub(crate) fn id(&self, toolchain: &str, project: &Project) -> String {
+        tree_id(toolchain, project.mathlib_dir(), &self.lines)
+    }
+
+    /// The text of the marker of the tree.
+    pub(crate) fn marker(&self, toolchain: &str, project: &Project) -> String {
+        serde_json::json!({
+            "format": FORMAT,
+            "toolchain": toolchain,
+            "mathlib": project.mathlib_dir().to_string_lossy(),
+            "modules": self.modules.len(),
+            "packages": self.packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+}
+
+/// The modules of `hashes`, if a tree in the store can hold them all, or
+/// why it cannot. The reason is a note for `-v`.
+pub(crate) fn full_modules(
+    project: &Project,
+    options: &Options,
+    hashes: &Hashes,
+) -> Result<FullModules, String> {
     if !options.unpack {
         return Err("zan only downloads the files, so it uses no build tree".to_owned());
     }
@@ -150,21 +204,10 @@ pub(crate) fn plan(
         packages.insert(package.to_path_buf());
         modules.push((module.name.clone(), package.to_path_buf()));
     }
-    let id = tree_id(&shared.toolchain, project.mathlib_dir(), &lines);
-    let marker = serde_json::json!({
-        "format": FORMAT,
-        "toolchain": shared.toolchain,
-        "mathlib": project.mathlib_dir().to_string_lossy(),
-        "modules": modules.len(),
-        "packages": packages.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
-    })
-    .to_string();
-    let dir = shared.store.shared_dir(zan_store::MATHLIB_TREES, &id);
-    probe(shared.store, project)?;
-    Ok(Plan {
-        dir,
+    Ok(FullModules {
         modules,
-        marker,
+        lines,
+        packages,
     })
 }
 
@@ -244,17 +287,22 @@ impl Plan {
 
     /// The first module whose trace is not in the staging tree at `root`.
     pub(crate) fn first_missing(&self, root: &Path) -> Option<&Name> {
-        self.modules
-            .iter()
-            .find(|(name, package)| {
-                !root
-                    .join(package)
-                    .join(LIB_DIR)
-                    .join(module_path(name, "trace"))
-                    .is_file()
-            })
-            .map(|(name, _)| name)
+        first_missing(root, &self.modules)
     }
+}
+
+/// The first module of `modules` whose trace is not in the tree at `root`.
+pub(crate) fn first_missing<'a>(root: &Path, modules: &'a [(Name, PathBuf)]) -> Option<&'a Name> {
+    modules
+        .iter()
+        .find(|(name, package)| {
+            !root
+                .join(package)
+                .join(LIB_DIR)
+                .join(module_path(name, "trace"))
+                .is_file()
+        })
+        .map(|(name, _)| name)
 }
 
 /// Take the lock of the tree: shared to link, exclusive to build.
