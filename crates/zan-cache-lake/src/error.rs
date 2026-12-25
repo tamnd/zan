@@ -95,6 +95,52 @@ pub enum Error {
         /// Each file that failed, with the reason.
         failed: Vec<(PathBuf, Problem)>,
     },
+    /// The cache key would go over plain HTTP to another computer.
+    PlainHttp {
+        /// The URL, without the query.
+        url: String,
+    },
+    /// The service answered with a status that zan does not accept.
+    Upload {
+        /// The URL, without the query.
+        url: String,
+        /// The HTTP status.
+        status: u16,
+        /// The S3 error code from the body, if there is one, without the
+        /// credentials.
+        code: Option<String>,
+        /// The S3 error message from the body, if there is one, without
+        /// the credentials.
+        message: Option<String>,
+    },
+    /// The service answered with a redirect. zan does not send a signed
+    /// request to another URL.
+    Redirect {
+        /// The URL, without the query.
+        url: String,
+        /// The HTTP status.
+        status: u16,
+    },
+    /// The service answered 409 (Conflict) to each attempt, and then it did
+    /// not have the object.
+    Conflict {
+        /// The URL, without the query.
+        url: String,
+    },
+    /// Some artifacts are missing or cannot be read. zan uploaded nothing.
+    Unreadable {
+        /// The number of artifacts to upload.
+        total: usize,
+        /// Each file that failed, with the reason.
+        failed: Vec<(PathBuf, Problem)>,
+    },
+    /// Some artifacts did not upload, so zan did not upload the mappings.
+    Uploads {
+        /// The number of artifacts to upload.
+        total: usize,
+        /// Each artifact that failed, with its error.
+        failed: Vec<(ArtifactDescr, Error)>,
+    },
 }
 
 impl Error {
@@ -117,16 +163,26 @@ impl Error {
             Error::Store(e) => e.code(),
             Error::Fs(e) => Code::of_io(e.io()),
             Error::Io { source, .. } => Code::of_io(source),
-            Error::Config { .. } | Error::UnknownService { .. } | Error::UnsafeName { .. } => {
-                Code::SettingInvalid
-            }
+            Error::Config { .. }
+            | Error::UnknownService { .. }
+            | Error::UnsafeName { .. }
+            | Error::PlainHttp { .. } => Code::SettingInvalid,
+            Error::Upload { status, .. } => match status {
+                401 | 403 => Code::AuthRequired,
+                429 => Code::RateLimited,
+                _ => Code::RequestFailed,
+            },
+            Error::Redirect { .. } | Error::Conflict { .. } => Code::RequestFailed,
+            Error::Uploads { failed, .. } => failed
+                .first()
+                .map_or(Code::RequestFailed, |(_, e)| e.code()),
             Error::BadData { .. } | Error::Mismatch { .. } => Code::VerifyFailed,
             Error::Collision { .. } => Code::Invariant,
             Error::Downloads { failed, .. } => failed
                 .first()
                 .map_or(Code::RequestFailed, |(_, e)| e.code()),
             Error::BadFile { problem, .. } => problem.code(),
-            Error::Staging { failed, .. } => failed
+            Error::Staging { failed, .. } | Error::Unreadable { failed, .. } => failed
                 .iter()
                 .map(|(_, problem)| problem.code())
                 .min_by_key(|code| match code {
@@ -196,6 +252,62 @@ impl Error {
             }
             Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
             Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
+            _ => self.upload_details(diagnostic),
+        }
+    }
+
+    /// The details and hints of the upload errors.
+    fn upload_details(&self, mut diagnostic: Diagnostic) -> Diagnostic {
+        match self {
+            Error::PlainHttp { .. } => diagnostic
+                .detail("zan sends the cache key and the session token only over HTTPS, or over plain HTTP to this computer")
+                .hint("Use an https:// URL for the service"),
+            Error::Upload {
+                status,
+                code,
+                message,
+                ..
+            } => {
+                if let Some(code) = code {
+                    diagnostic = diagnostic.cause(format!("S3 error code: {code}"));
+                }
+                if let Some(message) = message {
+                    diagnostic = diagnostic.cause(format!("S3 error message: {message}"));
+                }
+                match status {
+                    401 | 403 => diagnostic.hint("Check LAKE_CACHE_KEY and LAKE_CACHE_SESSION_TOKEN"),
+                    _ => diagnostic,
+                }
+            }
+            Error::Redirect { .. } => diagnostic
+                .detail("zan does not send a signed request to another URL")
+                .hint("Use the URL that the service redirects to"),
+            Error::Conflict { .. } => diagnostic
+                .detail("another upload to the same name was in progress, and the object is not there")
+                .hint("Run the command again"),
+            Error::Unreadable { failed, .. } => {
+                for (path, problem) in failed.iter().take(10) {
+                    diagnostic = diagnostic.cause(format!("`{}`: {problem}", path.display()));
+                }
+                if failed.len() > 10 {
+                    diagnostic = diagnostic.cause(format!("and {} more", failed.len() - 10));
+                }
+                diagnostic.hint("Build the project again, or stage the artifacts again")
+            }
+            Error::Uploads { failed, .. } => {
+                for (descr, error) in failed.iter().take(10) {
+                    diagnostic = diagnostic.cause(format!("{descr}: {error}"));
+                }
+                if failed.len() > 10 {
+                    diagnostic = diagnostic.cause(format!("and {} more", failed.len() - 10));
+                }
+                // The S3 error of the first failure, which often is the
+                // error of each.
+                if let Some((_, first @ Error::Upload { .. })) = failed.first() {
+                    diagnostic = first.upload_details(diagnostic);
+                }
+                diagnostic.hint("Run the command again. zan uploads the mappings only after all artifacts")
+            }
             _ => diagnostic,
         }
     }
@@ -247,6 +359,29 @@ impl fmt::Display for Error {
                 "failed to copy {} of {total} artifacts {} the staging directory",
                 failed.len(),
                 if *to_staging { "to" } else { "from" }
+            ),
+            Error::PlainHttp { url } => write!(
+                f,
+                "zan does not send the cache key to {url}, because it is not an HTTPS URL"
+            ),
+            Error::Upload { url, status, .. } => write!(f, "{url} returned HTTP {status}"),
+            Error::Redirect { url, status } => write!(
+                f,
+                "{url} answered with a redirect (HTTP {status}), and zan does not follow it"
+            ),
+            Error::Conflict { url } => write!(
+                f,
+                "{url} answered 409 (Conflict) to each attempt, and the object is not there"
+            ),
+            Error::Unreadable { total, failed } => write!(
+                f,
+                "{} of {total} artifacts are missing or cannot be read, so zan uploaded nothing",
+                failed.len()
+            ),
+            Error::Uploads { total, failed } => write!(
+                f,
+                "failed to upload {} of {total} artifacts, so zan did not upload the mappings",
+                failed.len()
             ),
         }
     }

@@ -21,6 +21,9 @@
 //! [`stage`] and [`Unstager`] move build outputs between the Lake cache and
 //! a staging directory, as `lake cache stage` and `lake cache unstage` do.
 //!
+//! [`Putter`] uploads build outputs to an S3 service, as `lake cache put`
+//! and `lake cache put-staged` do.
+//!
 //! [`config`] finds the services as Lake finds them: from the Lake system
 //! configuration, from the packages, and from the old environment
 //! variables.
@@ -38,6 +41,7 @@ mod get;
 mod layout;
 mod map;
 mod profile;
+mod put;
 mod service;
 mod stage;
 
@@ -47,6 +51,9 @@ pub use get::{Downloaded, Fetched, Getter, RevisionQuery};
 pub use layout::LakeCache;
 pub use map::{CacheMap, Loaded};
 pub use profile::{ContentHash, LakeCacheProfile};
+pub use put::{
+    ARTIFACT_CONTENT_TYPE, Artifacts, MAPPINGS_CONTENT_TYPE, MappingsOutcome, Put, Putter,
+};
 pub use service::{Endpoints, Scope, Service, host_platform, toolchain_dir};
 pub use stage::{
     OutputsOrigin, Problem, STAGING_OUTPUTS_FILE, Staged, StagingDir, Unstaged, Unstager,

@@ -124,6 +124,59 @@ fn cache_stage_and_unstage() {
 }
 
 #[test]
+fn cache_put_and_put_staged() {
+    let Command::Cache(CacheCommand::Put(put)) = parse(&[
+        "cache",
+        "put",
+        "m.jsonl",
+        "--package",
+        "p",
+        "--service",
+        "s",
+        "--repo",
+        "o/r",
+        "--platform",
+        "x86_64-unknown-linux-gnu",
+        "--toolchain",
+        "leanprover/lean4:v4.38.0",
+        "--max-transfers",
+        "4",
+    ])
+    .command
+    else {
+        panic!("not `cache put`");
+    };
+    assert_eq!(put.mappings, std::path::Path::new("m.jsonl"));
+    assert_eq!(put.package.as_deref(), Some("p"));
+    assert_eq!(put.upload.service.as_deref(), Some("s"));
+    assert_eq!(put.upload.repo.as_deref(), Some("o/r"));
+    assert_eq!(put.upload.max_transfers, 4);
+    assert!(!put.upload.force_overwrite && put.rev.is_none());
+
+    let cli = parse(&[
+        "cache",
+        "put-staged",
+        "dir",
+        "--rev",
+        "abc",
+        "--scope",
+        "x",
+        "--force-overwrite",
+    ]);
+    assert_eq!(cli.command.path(), "cache put-staged");
+    let Command::Cache(CacheCommand::PutStaged(staged)) = cli.command else {
+        panic!("not `cache put-staged`");
+    };
+    assert_eq!(staged.dir, std::path::Path::new("dir"));
+    assert_eq!(staged.rev.as_deref(), Some("abc"));
+    assert_eq!(staged.upload.scope.as_deref(), Some("x"));
+    assert_eq!(staged.upload.max_transfers, 16);
+    assert!(staged.upload.force_overwrite);
+    assert!(zan_cli::parse(["zan", "cache", "put", "m", "--scope", "a", "--repo", "o/r"]).is_err());
+    assert!(zan_cli::parse(["zan", "cache", "put-staged", "d", "--package", "p"]).is_err());
+}
+
+#[test]
 fn command_paths() {
     assert_eq!(
         parse(&["cache", "get", "--mathlib"]).command.path(),

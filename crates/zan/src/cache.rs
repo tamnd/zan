@@ -26,6 +26,12 @@ pub(crate) struct Package {
     scope: String,
     rev: String,
     pub(crate) cache: PackageCache,
+    /// The directory of the package.
+    pub(crate) dir: PathBuf,
+    /// Whether `cache` comes from the `lakefile.toml` that Lake uses. It
+    /// is false if there is no such file, or if a `lakefile.lean` is there
+    /// too, because Lake then uses the `lakefile.lean`.
+    pub(crate) from_toml: bool,
 }
 
 /// `zan cache get --lake`.
@@ -330,18 +336,24 @@ pub(crate) fn read_packages(root: &Path, items: &[String]) -> Result<Vec<Package
         } else {
             dir.join(format!("{config}.toml"))
         };
-        let cache = match std::fs::read_to_string(&toml) {
-            Ok(text) if toml.extension().is_some_and(|e| e == "toml") => {
+        // Lake uses the `.lean` file when both files are there.
+        let lean_too =
+            Path::new(config).extension().is_none() && dir.join(format!("{config}.lean")).is_file();
+        let (cache, from_toml) = match std::fs::read_to_string(&toml) {
+            Ok(text) if toml.extension().is_some_and(|e| e == "toml") => (
                 PackageCache::parse(&toml.display().to_string(), &text)
-                    .map_err(|e| e.to_diagnostic())?
-            }
-            _ => PackageCache::default(),
+                    .map_err(|e| e.to_diagnostic())?,
+                !lean_too,
+            ),
+            _ => (PackageCache::default(), false),
         };
         out.push(Package {
             name,
             scope: entry.scope.clone(),
             rev: rev.clone(),
             cache,
+            dir,
+            from_toml,
         });
     }
     Ok(out)

@@ -14,6 +14,7 @@ mod active;
 mod build;
 mod cache;
 mod cache_get;
+mod cache_put;
 mod cache_stage;
 mod checkout;
 mod clock;
@@ -80,6 +81,8 @@ const AVAILABLE: &[&str] = &[
     "cache verify",
     "cache dir",
     "cache size",
+    "cache put",
+    "cache put-staged",
     "cache stage",
     "cache unstage",
     "gc",
@@ -236,6 +239,8 @@ fn cache_command(command: CacheCommand, global: &GlobalArgs, out: &Output) -> Ex
         CacheCommand::Verify => out.finish(maintain::verify(global, out)),
         CacheCommand::Stage(args) => out.finish(cache_stage::stage(&args, global, out)),
         CacheCommand::Unstage(args) => out.finish(cache_stage::unstage(&args, global, out)),
+        CacheCommand::Put(args) => out.finish(cache_put::put(&args, global, out)),
+        CacheCommand::PutStaged(args) => out.finish(cache_put::put_staged(&args, global, out)),
         command => not_available(&Command::Cache(command).path(), out),
     }
 }
