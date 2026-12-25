@@ -52,7 +52,11 @@ The script compares the plan with each run of Lake, module by module:
   fails. For `lake build --no-build` this is not a difference only if a job of
   the needed target failed in the same log, and the real build then builds the
   module and reaches its executable. A plain "Ran" stays a difference.
-- `run.py --self-test` checks these two rules on short logs, also the cases
+- With `precompileModules`, a module waits for the shared library of each
+  other library that it imports. If a module of that library fails, Lake
+  never starts the importer. This is not a difference only if the job of the
+  shared library ended with "Ran" and a module of it failed in the same log.
+- `run.py --self-test` checks these rules on short logs, also the cases
   where the difference must stay.
 
 The script runs on Linux, macOS and Windows. On Windows the clones have CRLF
@@ -1199,6 +1203,20 @@ def moved(plan):
     }
 
 
+def under(module, lib):
+    """Whether the module has the name of the library or a name under it."""
+    return module == lib or module.startswith(f"{lib}.")
+
+
+def broken_shared(log):
+    """The libraries whose shared library Lake did not link, because one of
+    their own modules failed."""
+    found = [f for f in map(JOB.match, log.splitlines()) if f]
+    failed = [f[2] for f in found if f[0].startswith("\u2716") and ":" not in f[2]]
+    libs = {f[2].removesuffix(":shared") for f in found if f[1] in STOPPED and f[2].endswith(":shared")}
+    return {lib for lib in libs if any(under(m, lib) for m in failed)}
+
+
 def compare(plan, code, log, graph, no_build):
     """The faults, the count of each pair of verdicts, and the modules that
     are up to date for zan and that a failed build did not reach."""
@@ -1210,6 +1228,7 @@ def compare(plan, code, log, graph, no_build):
     # With `precompileModules`, a module also waits for the shared library of
     # an import, and that job can stop first.
     stopped |= {job.split(" ", 1)[1].split(":")[0] for job in others(log) if job.startswith("Building ")}
+    broken = broken_shared(log)
     for m in sorted(set(says) | set(did)):
         name, entry = says.get(m, ("no list", {}))
         # The new files of a package can have a module that zan cannot see.
@@ -1232,6 +1251,10 @@ def compare(plan, code, log, graph, no_build):
             # cycle through `needs`, stopped each importer before it asked
             # for the module.
             at_import = m not in graph or not did or reach(m, graph) & stopped - {m}
+            # Or at the shared library of another library that it imports.
+            at_import = at_import or any(
+                under(n, lib) and not under(m, lib) for lib in broken for n in reach(m, graph)
+            )
             if code == 0 or not (at_import or (verb is None and users and users <= stopped)):
                 fault = "OTHER"
         elif name == "restores":
@@ -1654,6 +1677,24 @@ needs = ["Loose:static"]
         assert excuse([fault], need_stops(toml, stopped), real) == ([fault], []), real
     plain = (*fault[:3], "zan: builds (its trace differs), Lake: Replayed")
     assert excuse([plain], need_stops(toml, stopped), build) == ([plain], [])
+
+    # A module of Multi failed, so Lake linked no shared library of Multi and
+    # did not start Extra.One, which imports another module of Multi.
+    plan = {name: [] for name in LISTS} | {"unknown": [], "exact": True}
+    plan["builds"] = [{"module": m, "reason": "its trace differs"} for m in ("Extra.One", "Multi.Basic", "Multi.Warn")]
+    graph = {"Extra.One": {"Multi.Basic"}, "Multi.Basic": set(), "Multi.Warn": set()}
+    stopped = ("\u2139 [1/5] Built Multi.Basic (178ms)\n\u2716 [2/5] Building Multi.Warn (96ms)\n"
+               "\u2714 [3/5] Ran Multi:shared\n\u2714 [4/5] Ran Extra.One\n")
+    assert broken_shared(stopped) == {"Multi"}
+    assert compare(plan, 1, stopped, graph, False)[0] == []
+    # It stays a difference when no module of Multi failed, when Lake linked
+    # the library, when Extra.One imports nothing of Multi, or when Lake says
+    # that nothing failed.
+    alone = graph | {"Extra.One": set()}
+    for code, log, imports in [(1, stopped.replace("\u2716", "\u2714").replace("Building", "Built"), graph),
+                               (1, stopped.replace("Ran Multi:shared", "Built Multi:shared"), graph),
+                               (1, stopped, alone), (0, stopped, graph)]:
+        assert ("OTHER", "Extra.One") in [f[:2] for f in compare(plan, code, log, imports, False)[0]], (code, log)
     print("self-test: all right")
 
 
