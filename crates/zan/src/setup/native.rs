@@ -1,6 +1,7 @@
 //! zan's own answer to `lake setup-file`, with no run of Lake (issue #3).
 //!
-//! This path is off by default. [`MODE`] selects it:
+//! This path is on by default only for the toolchain tags in
+//! [`ENABLED_TAGS`]. [`MODE`] changes this:
 //!
 //! - `off`: zan does not compute an answer.
 //! - `check`: zan computes its answer, then runs Lake as before, gives the
@@ -24,6 +25,8 @@
 //!
 //! - a toolchain whose rules were not compared with its Lake
 //!   ([`setup::CHECKED_TAGS`] and [`Epoch::for_tag`]);
+//! - with no [`MODE`], a toolchain whose probe is not built yet: zan does
+//!   not compile it while the editor waits;
 //! - a variable of Lake or Lean in the environment that zan does not know
 //!   (as `LAKE_INVALID_CONFIG`), a toolchain variable that names another
 //!   toolchain, and a configuration file of Lake (`~/.lake/config.toml`);
@@ -95,7 +98,10 @@ pub(crate) const MODE: &str = "ZAN_SETUP_FILE_NATIVE";
 /// count of same answers alone is not enough. The decline rate of each
 /// project goes into the report too: a tag where zan mostly declines gains
 /// the users nothing.
-const ENABLED_TAGS: &[&str] = &[];
+///
+/// v4.37.1 is the toolchain of a new project. The sweep of the replay
+/// (`--sweep`) gave its evidence on the commit that put it here.
+const ENABLED_TAGS: &[&str] = &["v4.37.1"];
 
 /// The directory in `.lake/zan` where `check` keeps both answers when they
 /// differ.
@@ -339,6 +345,11 @@ pub(crate) fn answer(
     let (probe, lean) = prober.project().map_err(|e| decline("probe", &e.message))?;
     split.mark("probe");
     let plan_setup = plan_setup(given, lean, lake.cwd.clone(), mode)?;
+    // With no mode, the editor waits for this answer, so zan does not
+    // compile the probe here, as the build gate of `lake build` does not.
+    if mode == Mode::Default && !probe.is_built(lean) {
+        return Err(decline("probe", "not built"));
+    }
     let mut reader = zan_plan::Reader::new(probe, lean);
     let ws =
         zan_workspace::Workspace::load(&found, &mut reader).map_err(|e| decline("workspace", e))?;
@@ -1234,7 +1245,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_mode_is_off_by_default() {
+    fn the_mode_is_on_by_default_for_the_enabled_tags() {
         assert_eq!(Mode::of(None), Mode::Default);
         assert_eq!(Mode::of(Some(OsStr::new(""))), Mode::Default);
         assert_eq!(Mode::of(Some(OsStr::new("on"))), Mode::On);
@@ -1243,9 +1254,45 @@ mod tests {
         assert!(!Mode::Check.answers());
         assert!(!Mode::Off.answers());
         assert!(Mode::On.answers());
-        // No tag passed the replay yet.
-        assert_eq!(ENABLED_TAGS, &[] as &[&str]);
-        assert!(!Mode::Default.answers());
+        assert_eq!(ENABLED_TAGS, &["v4.37.1"]);
+        assert!(Mode::Default.answers());
+    }
+
+    #[test]
+    fn with_no_mode_the_other_tags_decline() {
+        let dir = tempfile::tempdir().unwrap();
+        let given = BTreeMap::from([(
+            OsString::from("LAKE_CACHE_DIR"),
+            dir.path().join("cache").into_os_string(),
+        )]);
+        // The tag of the plan, or why zan declines.
+        let tag_of = |tag: &str, mode: Mode| {
+            let lean = zan_probe::Toolchain::with_githash(dir.path(), "0".repeat(40))
+                .with_release(zan_version::LeanRelease::parse(tag));
+            plan_setup(&given, &lean, dir.path().to_path_buf(), mode).map(|s| s.tag)
+        };
+        assert_eq!(tag_of("v4.37.1", Mode::Default).unwrap(), "v4.37.1");
+        let others: Vec<&str> = setup::CHECKED_TAGS
+            .iter()
+            .copied()
+            .filter(|tag| !ENABLED_TAGS.contains(tag))
+            .collect();
+        assert!(others.contains(&"v4.37.0"), "{others:?}");
+        for tag in others {
+            assert_eq!(
+                tag_of(tag, Mode::Default).unwrap_err(),
+                format!("toolchain: not on for {tag}")
+            );
+            assert_eq!(tag_of(tag, Mode::On).unwrap(), tag);
+            assert_eq!(tag_of(tag, Mode::Check).unwrap(), tag);
+        }
+        // A tag that zan did not compare with its Lake declines in each mode.
+        for mode in [Mode::Default, Mode::On, Mode::Check] {
+            assert_eq!(
+                tag_of("v4.31.0", mode).unwrap_err(),
+                "toolchain: v4.31.0 was not compared with its Lake"
+            );
+        }
     }
 
     #[test]
