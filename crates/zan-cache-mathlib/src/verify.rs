@@ -4,7 +4,8 @@
 //! of its `.trace` file, for example
 //! `"o": ["47b9a79f0c14f079.olean", ...]`. The hash is Lake's
 //! `Hash.ofByteArray` of the bytes of the file (see
-//! [`zan_hash::Hash::of_bytes`]). A `.ltar` file holds the trace and the
+//! [`zan_hash::Hash::of_bytes`], and [`file_hash`] for the older form of
+//! Lake v4.28 and before). A `.ltar` file holds the trace and the
 //! build files, so after an unpack zan can hash each file and compare. A
 //! file that was damaged in the cache, on the way or by the unpack shows
 //! here. The header of the `.ltar` file only has the hash of the inputs, so
@@ -211,13 +212,7 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
         for place in &places {
             match std::fs::read(root.join(place)) {
                 Ok(bytes) => {
-                    // Lake hashes some text files, such as C files, after
-                    // it changes each CRLF to LF.
-                    let mut got = Hash::of_bytes(&bytes).0;
-                    if got != want && bytes.contains(&b'\r') {
-                        got = Hash::of_text(&bytes).0;
-                    }
-                    hashed = Some((place.clone(), got));
+                    hashed = Some((place.clone(), file_hash(&bytes, want)));
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -253,6 +248,27 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
         }
     }
     Ok(Outcome::Checked(found))
+}
+
+/// The hash of the build file `bytes` for a trace that wants `want`.
+///
+/// Lake v4.29.0 and later use `Hash.ofByteArray` of
+/// [`zan_hash::Hash::of_bytes`]. Up to v4.28, `Hash.ofByteArray` was
+/// the plain Lean `hash` of the bytes, with no mix with `Hash.nil`, so
+/// the traces of these toolchains have that value. zan accepts both
+/// forms: a file that has one form by chance and the other in its trace
+/// has a probability of 2^-64. Lake also hashes some text files, such as
+/// C files, after it changes each CRLF to LF.
+fn file_hash(bytes: &[u8], want: u64) -> u64 {
+    let plain = zan_hash::bytes_hash(bytes);
+    if plain == want {
+        return plain;
+    }
+    let got = Hash::of_hashable(plain).0;
+    if got != want && bytes.contains(&b'\r') {
+        return Hash::of_text(bytes).0;
+    }
+    got
 }
 
 /// The outputs of a trace, `None` if it has no names of outputs, or why
@@ -427,6 +443,40 @@ mod tests {
         fs::remove_file(root.join(IR_DIR).join("A/B.c.hash")).unwrap();
         let report = check(root, &["A.B"], 1).unwrap();
         assert!(report.bad.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn the_plain_hash_of_lake_before_v4_29_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        module(root, &[("olean", b"o"), ("c", b"int main;")]);
+        // Lake v4.28 wrote the plain `hash` of the bytes into the trace and
+        // into the `.hash` file, with no mix with `Hash.nil`.
+        let plain = zan_hash::bytes_hash(b"int main;");
+        let mixed = Hash::of_bytes(b"int main;");
+        assert_ne!(plain, mixed.0);
+        let trace = root.join(LIB_DIR).join("A/B.trace");
+        let text = fs::read_to_string(&trace).unwrap();
+        let text = text.replace(&mixed.to_string(), &Hash(plain).to_string());
+        fs::write(&trace, text).unwrap();
+        fs::write(
+            root.join(IR_DIR).join("A/B.c.hash"),
+            Hash(plain).to_string(),
+        )
+        .unwrap();
+        let report = check(root, &["A.B"], 1).unwrap();
+        assert!(report.bad.is_empty(), "{report:?}");
+        // A file with other bytes still differs.
+        fs::write(root.join(IR_DIR).join("A/B.c"), b"int other;").unwrap();
+        let report = check(root, &["A.B"], 1).unwrap();
+        assert_eq!(report.bad.len(), 1, "{report:?}");
+        assert_eq!(
+            report.bad[0].kind,
+            BadKind::Differs {
+                want: plain,
+                got: Hash::of_bytes(b"int other;").0,
+            }
+        );
     }
 
     #[test]

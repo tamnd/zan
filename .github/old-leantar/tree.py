@@ -42,6 +42,15 @@ def sha256(path):
     return h.hexdigest()
 
 
+def digest(path):
+    if path.endswith(".hash"):
+        with open(path, "rb") as f:
+            text = f.read()
+        if 0 < len(text) <= 16 and all(c in b"0123456789abcdef" for c in text):
+            return f"number:{int(text, 16):016x}"
+    return sha256(path)
+
+
 def new_files(root, snap_file):
     with open(snap_file, encoding="utf-8") as f:
         snap = set(f.read().split("\n"))
@@ -54,8 +63,8 @@ def load(list_file):
     rows = {}
     with open(list_file, encoding="utf-8") as f:
         for line in f:
-            rel, mode, size, digest = line.rstrip("\n").rsplit(" ", 3)
-            rows[rel] = (mode, size, digest)
+            rel, mode, size, value = line.rstrip("\n").rsplit(" ", 3)
+            rows[rel] = (mode, size, value)
     return rows
 
 
@@ -102,7 +111,7 @@ def main():
         rows = []
         for rel, path in new_files(sys.argv[2], sys.argv[3]):
             st = os.lstat(path)
-            rows.append(f"{rel} {stat.S_IMODE(st.st_mode):o} {st.st_size} {sha256(path)}")
+            rows.append(f"{rel} {stat.S_IMODE(st.st_mode):o} {st.st_size} {digest(path)}")
         with open(sys.argv[4], "w", encoding="utf-8") as out:
             out.write("".join(r + "\n" for r in sorted(rows)))
         print(f"{len(rows)} files")

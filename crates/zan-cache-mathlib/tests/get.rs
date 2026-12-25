@@ -419,12 +419,12 @@ const REQUESTS_AZURE: &str = "initialize URL : String \u{2190} do
 ";
 
 /// Run `get` with no variable set. Mirrors on `server` stand in for
-/// `cache.mathlib.org` (under `/cmo`) and Azure (under `/azure`).
+/// `cache.mathlib.org` (under `/mathlib-org`) and Azure (under `/azure`).
 fn run_old_mathlib(fx: &Fixture, server: &Server) -> (Result<Summary, Error>, Vec<Event>) {
     let mut config = config();
     config
         .mirrors
-        .add(DEFAULT_BASE_URL, &server.url("/cmo"))
+        .add(DEFAULT_BASE_URL, &server.url("/mathlib-org"))
         .unwrap();
     config
         .mirrors
@@ -451,7 +451,7 @@ fn azure_server(files: &[u64], master: u16) -> Server {
     );
     Server::start(move |_, request| match files.get(&request.path) {
         Some(body) => Reply::ok(body),
-        None if request.path.starts_with("/cmo/") => Reply::status(master),
+        None if request.path.starts_with("/mathlib-org/") => Reply::status(master),
         None => Reply::status(404),
     })
 }
@@ -474,7 +474,7 @@ fn an_old_mathlib_gets_from_azure_after_the_cache_server() {
         let name = ltar_name(*h);
         let master = paths
             .iter()
-            .position(|p| *p == format!("/cmo/mathlib4-master/f/{name}"))
+            .position(|p| *p == format!("/mathlib-org/mathlib4-master/f/{name}"))
             .unwrap();
         let azure = paths
             .iter()
@@ -504,7 +504,10 @@ fn an_error_of_the_cache_server_is_not_a_404() {
     let (result, _) = run_old_mathlib(&fx, &server);
     assert!(result.is_err(), "{result:?}");
     let paths = paths(&server);
-    assert!(paths.iter().all(|p| p.starts_with("/cmo/")), "{paths:?}");
+    assert!(
+        paths.iter().all(|p| p.starts_with("/mathlib-org/")),
+        "{paths:?}"
+    );
 }
 
 #[test]
@@ -515,7 +518,10 @@ fn a_new_mathlib_does_not_ask_azure() {
     let (result, _) = run_old_mathlib(&fx, &server);
     assert_eq!(result.unwrap().missing, 3);
     let paths = paths(&server);
-    assert!(paths.iter().all(|p| p.starts_with("/cmo/")), "{paths:?}");
+    assert!(
+        paths.iter().all(|p| p.starts_with("/mathlib-org/")),
+        "{paths:?}"
+    );
 }
 
 #[test]

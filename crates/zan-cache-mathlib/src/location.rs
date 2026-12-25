@@ -673,7 +673,7 @@ initialize URL : String \u{2190} do
         let mut network = zan_http::Config::default();
         network
             .mirrors
-            .add(DEFAULT_BASE_URL, "https://mirror.example/cmo")
+            .add(DEFAULT_BASE_URL, "https://mirror.example/mathlib-org")
             .unwrap();
         assert!(!may_ask_azure(&network));
         assert_eq!(

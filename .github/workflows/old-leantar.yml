@@ -7,8 +7,9 @@ name: old_leantar
 # downloads. For one Mathlib release of each Lean version, on Linux, macOS
 # and Windows, the job checks that:
 #
-# - both give the same build files with the same bytes
-#   (.github/old-leantar/tree.py, which shows the modes that differ);
+# - both give the same build files with the same bytes, and the same
+#   number in each `.hash` file (.github/old-leantar/tree.py, which shows
+#   the modes that differ);
 # - Lake finds the build files of zan up to date (`lake build --no-build`),
 #   and its `get` after zan changes no byte;
 # - a `zan cache get` after Lake unpacks nothing
@@ -37,6 +38,7 @@ on:
       - crates/zan-cache-mathlib/src/lib.rs
       - crates/zan-cache-mathlib/src/location.rs
       - crates/zan-cache-mathlib/src/unpack.rs
+      - crates/zan-cache-mathlib/src/verify.rs
       - .github/old-leantar/**
       - .github/workflows/old-leantar.yml
   workflow_dispatch:
