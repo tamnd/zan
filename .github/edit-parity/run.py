@@ -45,6 +45,15 @@ The script compares the plan with each run of Lake, module by module:
 - When a build fails, Lake can stop before it asks for a module that zan
   says is up to date, such as in a build cycle through `needs`. Then Lake has
   no decision to compare. The script counts these modules apart.
+- Lake labels a file that it restores from its artifact cache "Replayed". The
+  script counts it as a restore only if the log of that job names exactly the
+  file that the plan names.
+- A module of a target with `needs` ends with "Ran" when a needed target
+  fails. For `lake build --no-build` this is not a difference only if a job of
+  the needed target failed in the same log, and the real build then builds the
+  module and reaches its executable. A plain "Ran" stays a difference.
+- `run.py --self-test` checks these two rules on short logs, also the cases
+  where the difference must stay.
 
 The script runs on Linux, macOS and Windows. On Windows the clones have CRLF
 if the Git of the system says so, as for a user.
@@ -75,7 +84,12 @@ JOB = re.compile(r"\S \[\d+/\d+\] (?:\(Optional\) )?(\S+) (\S+)(.*)")
 START = re.compile(r"\A(?:\s+|--[^\n]*\n|/-(?!-|!).*?-/)*", re.DOTALL)
 BUILT = ("Built", "Building")
 FRESH = ("Replayed", "Replaying")
-RESTORED = ("Unpacked", "Unpacking", "Reused", "Reusing")
+# A job that Lake labels "Replayed" and that restored its file from the
+# artifact cache (`buildArtifactUnlessUpToDate` in Lake's
+# `Build/Common.lean`: `replayCachedIfUpToDate`, then `restoreArtifact`).
+# `file_jobs` gives this verb only if the log of the job names its own file.
+REPLAYED_RESTORED = "Replayed, restored"
+RESTORED = ("Unpacked", "Unpacking", "Reused", "Reusing", REPLAYED_RESTORED)
 # The job ended before Lake looked at the module, because an import failed.
 STOPPED = ("Ran", "Running")
 NO_BUILD = "needs to be rebuilt"
@@ -1072,14 +1086,25 @@ def others(log):
     )
 
 
-def file_jobs(log, idle=()):
+def file_jobs(log, idle=(), paths=None):
     """What Lake did with each object file, static library and executable: the
     target as `zan plan` names it, and the verb of the job line. A file in
-    `idle` that Lake "reused" is a file that it did not change."""
+    `idle` that Lake "reused" is a file that it did not change.
+
+    `paths` has the file of each target, as the plan names it. A "Replayed"
+    job whose own log says "restored artifact from cache to: FILE", with
+    exactly that file, restored the file (`REPLAYED_RESTORED`)."""
     out = {}
+    fresh = None  # the target of the last job line, if Lake replayed it
     for line in log.splitlines():
         found = JOB.match(line)
-        if found and (name := re.fullmatch(r"(\S+:(?:c\.o|static)) [(](with|without) exports[)].*", found[2] + found[3])):
+        if not found:
+            file = (paths or {}).get(fresh)
+            if file and line == f"trace: restored artifact from cache to: {file}":
+                out[fresh] = REPLAYED_RESTORED
+            continue
+        fresh = None
+        if (name := re.fullmatch(r"(\S+:(?:c\.o|static)) [(](with|without) exports[)].*", found[2] + found[3])):
             facet = {"c.o": ("c.o.export", "c.o.noexport"), "static": ("static.export", "static")}[name[1].rsplit(":", 1)[1]]
             target = f"{name[1].rsplit(':', 1)[0]}:{facet[name[2] == 'without']}"
             out[target] = found[1]
@@ -1090,6 +1115,8 @@ def file_jobs(log, idle=()):
             continue
         if found[1] == "Reused" and target in idle:
             out[target] = "Replayed"
+        elif found[1] in FRESH:
+            fresh = target
     return out
 
 
@@ -1128,6 +1155,13 @@ def stamps(plan, cache):
 def files(plan):
     """Each object file, static library and executable of the plan."""
     return {f["target"]: (f["action"], f.get("reason") or "") for f in plan["objects"] + plan["links"]}
+
+
+def paths(plan):
+    """The file of each object file, static library and executable of the plan."""
+    if plan is None:
+        return {}
+    return {f["target"]: f["file"] for f in plan["objects"] + plan["links"] if f.get("file")}
 
 
 LISTS = ("builds", "restores", "may_build", "mismatch", "unknown", "up_to_date")
@@ -1225,7 +1259,7 @@ def compare_files(plan, code, log, still):
     """As `compare`, for the object files, static libraries and executables.
 
     A build that fails can stop before a file that zan says Lake makes."""
-    says, did = files(plan), file_jobs(log, still)
+    says, did = files(plan), file_jobs(log, still, paths(plan))
     faults, pairs = [], collections.Counter()
     for t in sorted(set(says) | set(did)):
         name, why = says.get(t, ("no list", ""))
@@ -1272,7 +1306,7 @@ def project(plan, code, log, still):
     "nothing" if everything is up to date, or else why zan cannot tell.
     Lake, from `lake build --no-build`: "nothing", "work", "other work" if
     only another target is out of date, such as a shared library, or "fails"."""
-    verbs = {ran(v) for v in [*jobs(log).values(), *file_jobs(log, still).values()]}
+    verbs = {ran(v) for v in [*jobs(log).values(), *file_jobs(log, still, paths(plan)).values()]}
     if code == 0:
         lake = "work" if "restores" in verbs else "nothing"
     elif NO_BUILD in log:
@@ -1294,6 +1328,81 @@ def project(plan, code, log, still):
     if plan["not_planned"]:
         return f"cannot tell: every module is up to date, but zan does not plan {', '.join(plan['not_planned'])}", lake
     return "nothing", lake
+
+
+def lib_has(lib, module):
+    """Whether the `lean_lib` table `lib` of a lakefile.toml has the module:
+    a root, a module under a root, or a module of a glob
+    (`LeanLib.isLocalModule`). A glob that is not a string has no module here."""
+    if any(module == r or module.startswith(f"{r}.") for r in lib.get("roots", [lib.get("name")])):
+        return True
+    for glob in lib.get("globs", []):
+        if not isinstance(glob, str):
+            continue
+        if glob.endswith(".+") and module.startswith(glob[:-1]):
+            return True
+        if glob.endswith(".*") and (module == glob[:-2] or module.startswith(glob[:-1])):
+            return True
+        if module == glob:
+            return True
+    return False
+
+
+def need_stops(lakefile, log):
+    """The module jobs of `log` that a failed target of `needs` stopped: each
+    as (module, executable), with the executable whose root it is, or None.
+
+    Lake waits for the targets that a library or an executable needs before it
+    reads the trace of one of its modules (`Module.recFetchSetup` awaits
+    `lib.extraDep`, and `LeanLib.recBuildExtraDepTargets` in Lake's
+    `Build/Library.lean` adds `needs` to it). If one fails, the module job ends
+    with "Ran". A needed target of the root lakefile.toml failed if `log` has a
+    line with ✖ for it or for a module of its library. Other targets and other
+    packages never count."""
+    try:
+        import tomllib
+        config = tomllib.loads(lakefile)
+    except (ImportError, ValueError):
+        return set()
+    libs = {lib.get("name"): lib for lib in config.get("lean_lib", [])}
+    failed = {found[2] for found in map(JOB.match, log.splitlines()) if found and found[0].startswith("✖")}
+
+    def broke(spec):
+        if not isinstance(spec, str) or "/" in spec:
+            return False
+        if spec.startswith("+"):
+            return any(job.split(":")[0] == spec[1:].split(":")[0] for job in failed)
+        lib = libs.get(spec.split(":")[0])
+        return lib is not None and any(
+            job.split(":")[0] == lib["name"] or lib_has(lib, job.split(":")[0]) for job in failed
+        )
+
+    out = set()
+    for m, verb in jobs(log).items():
+        if verb not in STOPPED:
+            continue
+        for exe in config.get("lean_exe", []):
+            if m == exe.get("root", exe.get("name")) and any(map(broke, exe.get("needs", []))):
+                out.add((m, exe.get("name")))
+        if any(lib_has(lib, m) and any(map(broke, lib.get("needs", []))) for lib in libs.values()):
+            out.add((m, None))
+    return out
+
+
+def excuse(faults, stops, build):
+    """The faults of `lake build --no-build` without those of a module that a
+    failed need stopped (see `need_stops`), and these modules. The real build
+    `build` must then build the module, and reach the job of its executable.
+    Only "builds / not reached" faults go: a plain "Ran" stays a difference."""
+    built, made = jobs(build), file_jobs(build)
+    sure = {m for m, exe in stops if built.get(m) in BUILT and (exe is None or f"{exe}:exe" in made)}
+    keep, gone = [], []
+    for f in faults:
+        if f[:2] == ("no-build", "OTHER") and f[2] in sure and f[3].startswith("zan: builds") and f[3].endswith("Lake: Ran"):
+            gone.append(f[2])
+        else:
+            keep.append(f)
+    return keep, gone
 
 
 def reach(m, graph):
@@ -1435,12 +1544,15 @@ def script(world, seed, only=None, logs=None):
     before = stamps(plan, world.live / "lake-cache")
     code, out["no-build"] = world.lake(cache, "build", "--no-build", "-v", *targets)
     check("no-build", plan, code, out["no-build"], True, graph, before)
+    lakefile = world.project / "lakefile.toml"
+    stops = need_stops(read(lakefile) if lakefile.is_file() else "", out["no-build"])
     delete_dir(world.live)
     move(saved, world.live)
     before = stamps(plan, world.live / "lake-cache")
     code, out["build"] = world.lake(cache, "build", "-v", *targets)
     result["status"] = code
     check("build", plan, code, out["build"], False, graph, before)
+    result["faults"], result["need_stops"] = excuse(result["faults"], stops, out["build"])
     if plan is None and code == 0:
         result["no_plan_but_builds"] = True
     # The state after the build.
@@ -1499,7 +1611,56 @@ def show(result):
         print(f"    and {len(result['faults']) - 12} more")
 
 
+def self_test():
+    """Check the rules that read Lake's labels, on short logs: each rule takes
+    its case and leaves the opposite case a difference."""
+    lib = "/p/.lake/build/lib/libmulti_Extra.a"
+    job = "\u2139 [47/47] Replayed Extra:static (without exports)"
+    restored = f"trace: restored artifact from cache to: {lib}"
+    plan = {"objects": [], "links": [{"target": "Extra:static", "file": lib, "action": "restores"}],
+            "not_planned": [], "unknown": []}
+    # A replayed job whose log names its own file restored it.
+    assert file_jobs(f"{job}\n{restored}\n", (), paths(plan)) == {"Extra:static": REPLAYED_RESTORED}
+    assert compare_files(plan, 0, f"{job}\n{restored}\n", set())[0] == []
+    # Another file, a line of the next job or no file in the plan: Lake replayed.
+    other = restored.replace("Extra", "Multi")
+    nxt = "\u2139 [48/48] Replayed Multi:static (without exports)"
+    for log, where in [(f"{job}\n{other}\n", paths(plan)), (f"{job}\n{nxt}\n{restored}\n", paths(plan)),
+                       (f"{job}\n{restored}\n", {})]:
+        assert file_jobs(log, (), where)["Extra:static"] == "Replayed", log
+    assert [f[0] for f in compare_files(plan, 0, f"{job}\n{other}\n", set())[0]] == ["OTHER"]
+
+    toml = """
+[[lean_lib]]
+name = "Loose"
+
+[[lean_exe]]
+name = "app"
+root = "App"
+needs = ["Loose:static"]
+"""
+    stopped = ("\u2716 [35/55] Building Loose:c.o (with exports)\n"
+               "\u2714 [36/55] Ran Loose:static (without exports)\n\u2714 [37/55] Ran App\n")
+    build = "\u2139 [48/55] Built App (139ms)\n\u2139 [55/55] Replayed app:exe\n"
+    fault = ("no-build", "OTHER", "App", "zan: builds (its trace differs), Lake: Ran")
+    assert need_stops(toml, stopped) == {("App", "app")}
+    assert excuse([fault], need_stops(toml, stopped), build) == ([], ["App"])
+    # No failed need, no need, or a real build that does not build the
+    # module or reach the executable: the fault stays.
+    other_fail = stopped.replace("Loose:c.o", "Multi.Leaf:c.o")
+    assert need_stops(toml, other_fail) == set()
+    assert need_stops(toml.replace('needs = ["Loose:static"]', ""), stopped) == set()
+    for real in [build.replace("Built App", "Replayed App"), build.replace("app:exe", "tool:exe")]:
+        assert excuse([fault], need_stops(toml, stopped), real) == ([fault], []), real
+    plain = (*fault[:3], "zan: builds (its trace differs), Lake: Replayed")
+    assert excuse([plain], need_stops(toml, stopped), build) == ([plain], [])
+    print("self-test: all right")
+
+
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("corpus", choices=("multi", "native", "exe", "batteries"))
     parser.add_argument("--first", type=int, required=True)

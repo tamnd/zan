@@ -143,6 +143,7 @@ jobs:
           [ "$RUNNER_OS" != Windows ] || { exe=zan.exe python=python; }
           chmod +x "$RUNNER_TEMP/bin/$exe"
           mkdir -p "$RUNNER_TEMP/out"
+          "$python" -I -X utf8 .github/edit-parity/run.py --self-test
           # A fixed path, so that a seed gives the same paths in each shard.
           "$python" -I -X utf8 .github/edit-parity/run.py "$CORPUS" --first "$FIRST" --count "$COUNT" \
             --zan "$RUNNER_TEMP/bin/$exe" --work "$RUNNER_TEMP/edits" --out "$RUNNER_TEMP/out" \
