@@ -91,7 +91,7 @@ impl Out {
         }
     }
 
-    pub(crate) fn header(&mut self, v: &Result<Header, Unknown>) {
+    pub(crate) fn header(&mut self, v: Result<&Header, &Unknown>) {
         match v {
             Ok(h) => {
                 self.u8(0);
@@ -484,8 +484,8 @@ mod tests {
         out.name(&name);
         let header = zan_imports::parse("module\npublic import A.B\nmeta import C\n")
             .unwrap_or_else(|e| panic!("{e}"));
-        out.header(&Ok(header.clone()));
-        out.header(&Err(Unknown::PlatformTarget));
+        out.header(Ok(&header));
+        out.header(Err(&Unknown::PlatformTarget));
         let class = Class::Recorded(Some(Difference {
             path: vec!["deps".to_owned()],
             ours: "1".to_owned(),

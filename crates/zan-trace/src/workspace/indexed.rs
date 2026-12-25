@@ -194,6 +194,8 @@ impl<'c> Session<'c> {
         }
         let mut likely = vec![false; nodes.len()];
         let Some(old) = self.old.as_mut() else {
+            // All of Mathlib has about 7 new facts for each module.
+            self.new.reserve(nodes.len() * 8);
             return likely;
         };
         let mut ids = Vec::new();
@@ -509,8 +511,8 @@ fn import_digest(node: &Node, public: &[Option<u128>]) -> Option<u128> {
 fn header_bytes(node: &Node) -> Vec<u8> {
     let mut out = Out::default();
     match &node.header_error {
-        Some(why) => out.header(&Err(why.clone())),
-        None => out.header(&Ok(node.header.clone())),
+        Some(why) => out.header(Err(why)),
+        None => out.header(Ok(&node.header)),
     }
     out.0
 }

@@ -2339,6 +2339,8 @@ dependencies = [
 name = "zan-trace"
 version = "0.0.12"
 dependencies = [
+ "foldhash",
+ "hashbrown",
  "libc",
  "serde_json",
  "sha2",
