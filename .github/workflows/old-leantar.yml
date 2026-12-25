@@ -13,6 +13,9 @@ name: old_leantar
 #   and its `get` after zan changes no byte;
 # - a `zan cache get` after Lake unpacks nothing
 #   (.github/old-leantar/check.py);
+# - a `zan cache get` repairs the modules of ProofWidgets when the cloud
+#   release is not there, also after a get that stopped after it removed
+#   them;
 # - Mathlib's own program wants the same .ltar names as zan
 #   (.github/old-leantar/names.py).
 #
@@ -132,6 +135,41 @@ jobs:
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/check.py" fresh "$RUNNER_TEMP/zan-again.json"
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/lake-zan.txt"
           python3 -I "$GITHUB_WORKSPACE/.github/old-leantar/tree.py" cmp "$RUNNER_TEMP/lake.txt" "$RUNNER_TEMP/lake-zan.txt"
+      - name: zan cache get repairs the modules of ProofWidgets
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/m"
+          tools=$GITHUB_WORKSPACE/.github/old-leantar
+          pw=.lake/packages/proofwidgets/.lake
+          drop_release() {
+            rm -rf "$pw/build/js" "$pw"/*.tar.gz "$pw"/*.tar.gz.trace .lake/zan/proofwidgets-release.json
+          }
+          same() {
+            python3 -I "$tools/tree.py" list . "$RUNNER_TEMP/s0.txt" "$RUNNER_TEMP/$1.txt"
+            python3 -I "$tools/tree.py" cmp "$RUNNER_TEMP/lake.txt" "$RUNNER_TEMP/$1.txt"
+            "$LAKE" build --no-build Mathlib
+          }
+          # As zan 0.0.12 left a project: all the modules, but no cloud
+          # release of ProofWidgets and no mark of zan. zan gets the
+          # release, removes lib and ir of ProofWidgets, and unpacks them.
+          drop_release
+          zan --json cache get > "$RUNNER_TEMP/zan-pw.json" || { cat "$RUNNER_TEMP/zan-pw.json"; exit 1; }
+          python3 -I "$tools/check.py" unpack "$RUNNER_TEMP/zan-pw.json"
+          same pw
+          [ "$RUNNER_OS" != Windows ] || exit 0
+          # The same, but the get stops (SIGINT) after zan removed lib.
+          # The next get must repair the project.
+          drop_release
+          zan cache get > "$RUNNER_TEMP/zan-int.log" 2>&1 &
+          pid=$!
+          while kill -0 "$pid" 2>/dev/null && [ -d "$pw/build/lib" ]; do sleep 0.05; done
+          if [ -d "$pw/build/lib" ]; then echo "::warning::the get ended before lib was removed"; fi
+          kill -INT "$pid" 2>/dev/null || echo "the get ended before the signal"
+          rc=0; wait "$pid" || rc=$?
+          echo "the stopped get exited with $rc"
+          zan --json cache get > "$RUNNER_TEMP/zan-int.json" || { cat "$RUNNER_TEMP/zan-int.json"; exit 1; }
+          python3 -I "$tools/check.py" any "$RUNNER_TEMP/zan-int.json"
+          same int
 
   names:
     name: ubuntu-latest, the .ltar names of each Mathlib tag

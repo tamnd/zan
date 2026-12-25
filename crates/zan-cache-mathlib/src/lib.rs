@@ -441,6 +441,21 @@ pub fn fresh(
     })
 }
 
+/// Remove the record of the last [`get`] in the project `root`, so that
+/// the next `get` reads every trace again and does not trust [`fresh`].
+/// A caller that removes build files of the project does this first.
+///
+/// # Errors
+///
+/// The error of the removal. A record that is not there is no error.
+pub fn forget(root: &Path) -> Result<(), Error> {
+    let file = root.join(state::FILE);
+    match zan_fs::remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::io("remove", &file, e)),
+        _ => Ok(()),
+    }
+}
+
 /// A `get` with these options writes a record when it ends with every
 /// file in place.
 fn keeps_record(options: &Options) -> bool {

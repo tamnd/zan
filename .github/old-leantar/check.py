@@ -1,10 +1,11 @@
 """Check the `cache.got` event of a `zan --json cache get` run.
 
-Usage: check.py unpack FILE | check.py fresh FILE
+Usage: check.py unpack FILE | check.py fresh FILE | check.py any FILE
 
 unpack: the run unpacked at least one file with the fork of tamnd/leantar
         and had no failure of `leantar`.
 fresh:  the run unpacked no file and found the files up to date.
+any:    the run had no failure of `leantar` and no missing file.
 """
 
 import json
@@ -44,7 +45,7 @@ def main() -> int:
             bad.append(f"{event.get('unpacked')} files were unpacked, not 0")
         if not event.get("up_to_date"):
             bad.append("no file is up to date")
-    else:
+    elif mode != "any":
         bad.append(f"unknown mode {mode!r}")
     for why in bad:
         print(f"{path}: {why}", file=sys.stderr)

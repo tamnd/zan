@@ -14,7 +14,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Fixed
 
 - With `ZAN_BUILD_GATE=1`, the check before `lake build` never builds the helper program of zan. Before, this could add a few seconds after Lake updated a dependency. Now zan prints a warning and lets Lake run.
-- `zan cache get` for Mathlib now works with Lean v4.25.0-rc2 to v4.29.x. These versions come without `leantar`, so zan downloads a pinned one and checks its SHA-256. Before, it stopped with Z0206.
+- `zan cache get` for Mathlib with Lean v4.25.0-rc2, v4.27.0, v4.28.0 and v4.29.1 now gets the files from the server that Mathlib's own `get` uses, and the cloud release of ProofWidgets. These toolchains have no `leantar`, so zan downloads a pinned one and checks its SHA-256. Before, zan stopped with Z0206.
 - With `ZAN_TRACE_INDEX=1`, zan no longer drops its index when somebody makes a hard link to the zan binary or changes its mode. The plan was right before too, but slower.
 - `zan new` and `zan init` with Mathlib now refuse the name of Mathlib or of a package that it needs, such as `mathlib` or `aesop`. Before, `zan new mathlib --mathlib` made a project that could not build.
 - When you cannot write in the store, for example because it belongs to another user, the hint now says so. Before, it said that another zan process was running. `zan sync`, `zan cache get` and `zan plan` now also work there when they have nothing to write.
