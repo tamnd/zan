@@ -237,6 +237,7 @@ impl Error {
                     ),
                 })
                 .hint("If you trust this lakefile, set LAKE_INADVISABLY_NO_SANDBOX=1"),
+            Error::Lock(zan_fs::LockError::Io(_)) => diagnostic.store_hint(),
             Error::Fs(e) => diagnostic.in_use_hint(e.path(), e.io()),
             Error::Io { path, source, .. } => diagnostic.in_use_hint(path, source),
             _ => diagnostic,

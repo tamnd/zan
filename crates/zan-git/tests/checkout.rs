@@ -917,3 +917,33 @@ fn a_stopped_git_runs_nothing() {
     let err = repo.make_pack(&fx.revs[2], &remote).unwrap_err();
     assert!(matches!(err, Error::Stopped { .. }), "{err:?}");
 }
+
+/// A checkout from the store of another user cannot take the lock. The
+/// error must name that cause, and no other zan process.
+#[cfg(unix)]
+#[test]
+fn a_store_that_the_user_cannot_write_gives_the_true_cause() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let remote = fx.remote();
+    let repo = repos.open(&remote).unwrap();
+    repo.fetch(&fx.revs[1], &remote).unwrap();
+    let lock = repo.path().with_extension("lock");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&lock).is_ok() {
+        // Root can write each file.
+        return;
+    }
+
+    let error = repo
+        .checkout(&fx.revs[1], &fx.path("pkgs/dep"), &fx.url, &remote)
+        .unwrap_err()
+        .to_diagnostic();
+    assert_eq!(error.code(), zan_errors::Code::PermissionDenied);
+    assert!(error.causes().iter().any(|c| c.contains("denied")));
+    assert_eq!(error.hints().len(), 1, "{error:?}");
+    assert!(error.hints()[0].contains("ZAN_CACHE_DIR"), "{error:?}");
+}

@@ -559,3 +559,27 @@ fn a_writable_object_with_the_right_content_stays() {
     assert!(!store.put_bytes(b"data", false).unwrap().added);
     assert!(is_read_only(&path));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_new_store_needs_a_directory_that_the_user_can_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    if fs::write(root.join("probe"), b"").is_ok() {
+        // Root can write in each directory.
+        return;
+    }
+    for path in [root.clone(), root.join("zan")] {
+        let error = Store::open(&path).unwrap_err();
+        assert!(matches!(error, Error::NoStore { .. }), "{error:?}");
+        let error = error.to_diagnostic();
+        assert_eq!(error.code(), Code::PermissionDenied);
+        assert!(error.message().contains(path.to_str().unwrap()));
+        assert!(error.hints()[0].contains("ZAN_CACHE_DIR"), "{error:?}");
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+}

@@ -168,6 +168,16 @@ impl Error {
         move |source| Error::Io { op, path, source }
     }
 
+    /// The error for a lock in the store. If the user cannot write there,
+    /// the hint says so.
+    pub fn store_lock(e: zan_fs::LockError) -> Self {
+        if e.is_not_writable() {
+            Error::Store(e.into())
+        } else {
+            Error::Lock(e)
+        }
+    }
+
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self {

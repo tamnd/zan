@@ -120,7 +120,7 @@ pub fn install_until(
     let lock = toolchains.join(format!("{dir}.lock"));
     let _lock = LockOptions::exclusive()
         .lock_until(&lock, stop, |pid| on_event(Event::Waiting { pid }))
-        .map_err(|e| stopped(e.into()))?;
+        .map_err(|e| stopped(Error::store_lock(e)))?;
     if fs::symlink_metadata(&dest).is_ok() {
         return repair(store, client, target, dest, stop, on_event).map_err(stopped);
     }
