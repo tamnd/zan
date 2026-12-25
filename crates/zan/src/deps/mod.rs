@@ -31,7 +31,7 @@ use zan_manifest::{Manifest, PackageEntry};
 use zan_resolver::select::{Choice, Rule, ToolchainMatch, Wanted, select};
 use zan_resolver::{ConfigLang, Require, Source, Step};
 use zan_version::lake::ToolchainVer;
-use zan_workspace::{DEFAULT_PACKAGES_DIR, PackageConfig, ReadError, config_of_toml, lake_name};
+use zan_workspace::{DEFAULT_PACKAGES_DIR, PackageConfig, config_of_toml, lake_name};
 
 use crate::Output;
 use crate::active::Found as Active;
@@ -1157,12 +1157,7 @@ fn names_of<'n>(names: impl Iterator<Item = &'n str>) -> String {
 
 /// The release of Lake in the toolchain.
 fn lake_version(toolchain: &str) -> Result<LakeVersion, Diagnostic> {
-    LakeVersion::of_toolchain(toolchain).ok_or_else(|| {
-        ReadError::OldLake {
-            toolchain: toolchain.to_owned(),
-        }
-        .to_diagnostic()
-    })
+    Ok(zan_workspace::lake_version(Some(toolchain))?)
 }
 
 /// Parse and check `lakefile.toml` from the bytes of `snapshot`.

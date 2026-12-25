@@ -10,20 +10,10 @@
 //! keeps it in `tools-v1/leantar/<tag>/<target>/` in the store. Later gets
 //! use that file.
 //!
-//! zan uses the fork for the toolchains in [`TOOLCHAINS`]. For each of
-//! them, a bench unpacked the Mathlib cache of that release with both
-//! programs and got the same files.
-//!
-//! The toolchains of Lean v4.25.0-rc2 to v4.29.x have no `leantar`.
-//! Mathlib's own `get` downloads leantar 0.1.16 or 0.1.17 of leangz for
-//! them. zan uses the fork in their place, on each system that the release
-//! has a program for (see [`needs_fork`]): for these caches the fork
-//! writes the same bytes as those programs. Older releases have caches in
-//! an older format, for which the fork writes other trace files, so zan
-//! does not unpack them.
-//!
-//! For all other toolchains zan uses the `leantar` of the toolchain, and
-//! so it does when:
+//! zan uses the fork only for the toolchains in [`TOOLCHAINS`]. For each
+//! of them, a bench unpacked the Mathlib cache of that release with both
+//! programs and got the same files. For all other toolchains zan uses the
+//! `leantar` of the toolchain, and so it does when:
 //! - `ZAN_LEANTAR=toolchain` is set, or zan is offline;
 //! - the release has no program for this computer;
 //! - the download fails or takes more than [`WAIT`];
@@ -31,10 +21,6 @@
 //!   it and gives a warning);
 //! - the program does not run, or prints another version;
 //! - the computer does not run Linux.
-//!
-//! A toolchain of [`needs_fork`] has no `leantar` to fall back to, so there
-//! the `get` waits up to [`WAIT_NEEDED`] for the download and fails when it
-//! does not get the fork.
 //!
 //! When the fork does not start or fails on a batch, the `leantar` of the
 //! toolchain unpacks that batch again with `-f`, and the rest of the
@@ -116,41 +102,6 @@ const TOOLCHAINS: [&str; 3] = [
 /// `leantar`. After it, the `get` uses the `leantar` of the toolchain.
 const WAIT: Duration = Duration::from_secs(10);
 
-/// The longest time that a `get` waits for the download for a toolchain
-/// with no `leantar` (see [`needs_fork`]).
-const WAIT_NEEDED: Duration = Duration::from_secs(120);
-
-/// The first and the last Lean release with no `leantar` in the toolchain
-/// for which zan unpacks the Mathlib cache with the fork. The Mathlib cache
-/// of these releases is in the format `LTR3`, from leantar 0.1.16-pre4,
-/// 0.1.16 and 0.1.17. For each release that
-/// `.github/workflows/old-leantar.yml` checks, the fork gives the same
-/// bytes as these programs.
-pub(crate) const FIRST_NEEDED: &str = "v4.25.0-rc2";
-const LAST_NEEDED_MINOR: u16 = 29;
-
-/// The toolchain has no `leantar`, and the fork unpacks its Mathlib cache
-/// with the same result as the `leantar` that Mathlib's own `get`
-/// downloads: a release from [`FIRST_NEEDED`] to v4.29.x. Nightly and
-/// other toolchains are not in it.
-pub(crate) fn needs_fork(toolchain: &str) -> bool {
-    use zan_version::{LeanRelease, Pre};
-    let Some(tag) = toolchain.strip_prefix("leanprover/lean4:") else {
-        return false;
-    };
-    let LeanRelease::Version {
-        major: 4,
-        minor,
-        patch,
-        pre,
-    } = LeanRelease::parse(tag)
-    else {
-        return false;
-    };
-    let first = (25, 0, Pre::Rc(2));
-    (first..=(LAST_NEEDED_MINOR, u16::MAX, Pre::Release)).contains(&(minor, patch, pre))
-}
-
 /// The connect and read timeouts of the download.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -166,40 +117,11 @@ const SETTING: &str = "ZAN_LEANTAR";
 /// The setting that replaces [`BASE_URL`].
 const URL_SETTING: &str = "ZAN_LEANTAR_URL";
 
-/// The error of a `get` for a toolchain of [`needs_fork`] that did not get
-/// the fork. `failure` says why, if the download failed.
-pub(crate) fn not_got(toolchain: &str, failure: Option<&Failure>, offline: bool) -> Diagnostic {
-    let off = turned_off(std::env::var(SETTING).ok().as_deref()).unwrap_or(false);
-    let why = match failure {
-        Some(failure) => failure.to_string(),
-        None if off => format!("{SETTING}=toolchain is set"),
-        None if offline => format!("zan is offline, and leantar {TAG} is not in the store"),
-        None => format!(
-            "leantar {TAG} is not in the store, and zan cannot download it for this computer"
-        ),
-    };
-    Diagnostic::new(
-        Code::ArtifactMissing,
-        format!(
-            "the toolchain `{toolchain}` has no `leantar`, and zan could not get leantar {TAG}"
-        ),
-    )
-    .cause(why)
-    .hint(format!(
-        "zan unpacks the Mathlib cache of Lean {FIRST_NEEDED} to v4.29.x with leantar {TAG}, \
-         which it downloads one time. Run the command again when zan can download it"
-    ))
-}
-
 /// The targets that zan tries, in order, for this computer.
 /// `glibc_loader` tells if the glibc loader of the architecture exists.
-/// Only Linux has targets, except when `needed` (see [`needs_fork`]):
-/// then macOS and Windows have the targets of the release.
-fn targets(os: &str, arch: &str, glibc_loader: bool, needed: bool) -> Vec<&'static str> {
+/// Only Linux has targets, although [`PINS`] has all of the release.
+fn targets(os: &str, arch: &str, glibc_loader: bool) -> Vec<&'static str> {
     match (os, arch) {
-        ("macos", "aarch64") if needed => vec!["aarch64-apple-darwin"],
-        ("macos", "x86_64") if needed => vec!["x86_64-apple-darwin"],
-        ("windows", "x86_64") if needed => vec!["x86_64-pc-windows-msvc"],
         ("linux", "x86_64") if glibc_loader => {
             vec!["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
         }
@@ -213,14 +135,14 @@ fn targets(os: &str, arch: &str, glibc_loader: bool, needed: bool) -> Vec<&'stat
 }
 
 /// The targets of this computer.
-fn local_targets(needed: bool) -> Vec<&'static str> {
+fn local_targets() -> Vec<&'static str> {
     let arch = std::env::consts::ARCH;
     let loader = match arch {
         "x86_64" => "/lib64/ld-linux-x86-64.so.2",
         _ => "/lib/ld-linux-aarch64.so.1",
     };
     let glibc_loader = std::env::consts::OS == "linux" && Path::new(loader).exists();
-    targets(std::env::consts::OS, arch, glibc_loader, needed)
+    targets(std::env::consts::OS, arch, glibc_loader)
 }
 
 /// The pinned SHA-256 of the archive of `target`.
@@ -278,8 +200,6 @@ pub(crate) enum Plan {
         tmp: PathBuf,
         targets: Vec<&'static str>,
         base: String,
-        /// The toolchain has no `leantar` (see [`needs_fork`]).
-        needed: bool,
     },
 }
 
@@ -293,11 +213,10 @@ impl Plan {
         global: &GlobalArgs,
     ) -> Result<Plan, Diagnostic> {
         let off = turned_off(std::env::var(SETTING).ok().as_deref())?;
-        let needed = needs_fork(toolchain);
-        if off || !(needed || TOOLCHAINS.contains(&toolchain)) {
+        if off || !TOOLCHAINS.contains(&toolchain) {
             return Ok(Plan::Toolchain);
         }
-        let targets = local_targets(needed);
+        let targets = local_targets();
         let dir = store_root.join(DIR).join(TAG);
         if let Some(path) = installed(&dir, &targets) {
             return Ok(Plan::Installed(path));
@@ -317,7 +236,6 @@ impl Plan {
             tmp: store.tmp().to_path_buf(),
             targets,
             base: base.trim_end_matches('/').to_owned(),
-            needed,
         })
     }
 
@@ -341,27 +259,20 @@ impl Plan {
                 tmp,
                 targets,
                 base,
-                needed,
             } => match crate::net::config(global) {
                 Err(_) => State::Toolchain,
                 Ok(mut config) => {
-                    // With no `leantar` to fall back to, the `get` takes the
-                    // usual timeouts of zan.
-                    if !needed {
-                        config.connect_timeout = config.connect_timeout.min(TIMEOUT);
-                        config.read_timeout = config.read_timeout.min(TIMEOUT);
-                        config.stall_window = config.stall_window.min(TIMEOUT);
-                        config.attempts = 2;
-                    }
-                    let wait = if needed { WAIT_NEEDED } else { WAIT };
+                    config.connect_timeout = config.connect_timeout.min(TIMEOUT);
+                    config.read_timeout = config.read_timeout.min(TIMEOUT);
+                    config.stall_window = config.stall_window.min(TIMEOUT);
+                    config.attempts = 2;
                     let (sender, receiver) = mpsc::channel();
                     thread::spawn(move || {
                         let _ = sender.send(fetch(config, &base, &dir, &tmp, &targets, &pin));
                     });
                     State::Fetching {
                         receiver: Mutex::new(receiver),
-                        deadline: Instant::now() + wait,
-                        wait,
+                        deadline: Instant::now() + WAIT,
                         result: OnceLock::new(),
                     }
                 }
@@ -395,9 +306,8 @@ pub(crate) enum Failure {
     },
     /// The program does not run, or zan could not put it in the store.
     Install(String),
-    /// The download took more than this time: [`WAIT`] or
-    /// [`WAIT_NEEDED`].
-    Slow(Duration),
+    /// The download took more than [`WAIT`].
+    Slow,
 }
 
 impl fmt::Display for Failure {
@@ -409,10 +319,10 @@ impl fmt::Display for Failure {
                 "the archive from {url} has the SHA-256 {got}, not {want}. zan did not keep it"
             ),
             Failure::Install(why) => write!(f, "zan could not install leantar {TAG}: {why}"),
-            Failure::Slow(wait) => write!(
+            Failure::Slow => write!(
                 f,
                 "the download of leantar {TAG} took more than {} s",
-                wait.as_secs()
+                WAIT.as_secs()
             ),
         }
     }
@@ -431,8 +341,6 @@ enum State {
     Fetching {
         receiver: Mutex<Receiver<Result<PathBuf, Failure>>>,
         deadline: Instant,
-        /// The time from the start to `deadline`.
-        wait: Duration,
         result: OnceLock<Result<PathBuf, Failure>>,
     },
 }
@@ -497,7 +405,6 @@ impl Fork {
             State::Fetching {
                 receiver,
                 deadline,
-                wait,
                 result,
             } => result
                 .get_or_init(|| {
@@ -508,7 +415,7 @@ impl Fork {
                         .recv_timeout(left)
                     {
                         Ok(done) => done,
-                        Err(RecvTimeoutError::Timeout) => Err(Failure::Slow(*wait)),
+                        Err(RecvTimeoutError::Timeout) => Err(Failure::Slow),
                         Err(RecvTimeoutError::Disconnected) => {
                             Err(Failure::Install("the download stopped".to_owned()))
                         }
@@ -677,103 +584,27 @@ mod tests {
 
     #[test]
     fn linux_takes_glibc_first_when_the_loader_is_there() {
-        for needed in [false, true] {
-            assert_eq!(
-                targets("linux", "x86_64", true, needed),
-                ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
-            );
-            assert_eq!(
-                targets("linux", "x86_64", false, needed),
-                ["x86_64-unknown-linux-musl"]
-            );
-            assert_eq!(
-                targets("linux", "aarch64", true, needed),
-                ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"]
-            );
-            assert_eq!(targets("freebsd", "x86_64", false, needed), [] as [&str; 0]);
-            assert_eq!(
-                targets("windows", "aarch64", false, needed),
-                [] as [&str; 0]
-            );
-        }
-        assert_eq!(targets("macos", "aarch64", false, false), [] as [&str; 0]);
-        assert_eq!(targets("windows", "x86_64", false, false), [] as [&str; 0]);
-    }
-
-    #[test]
-    fn a_toolchain_with_no_leantar_takes_the_fork_on_each_system() {
         assert_eq!(
-            targets("macos", "aarch64", false, true),
-            ["aarch64-apple-darwin"]
+            targets("linux", "x86_64", true),
+            ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
         );
         assert_eq!(
-            targets("macos", "x86_64", false, true),
-            ["x86_64-apple-darwin"]
+            targets("linux", "x86_64", false),
+            ["x86_64-unknown-linux-musl"]
         );
         assert_eq!(
-            targets("windows", "x86_64", false, true),
-            ["x86_64-pc-windows-msvc"]
+            targets("linux", "aarch64", true),
+            ["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"]
         );
-    }
-
-    #[test]
-    fn only_v4_25_0_rc2_to_v4_29_needs_the_fork() {
-        for tag in [
-            "v4.25.0-rc2",
-            "v4.25.0",
-            "v4.26.0-rc1",
-            "v4.27.0",
-            "v4.28.0-rc1",
-            "v4.29.0-rc8",
-            "v4.29.1",
-            "v4.29.12",
-        ] {
-            assert!(needs_fork(&format!("leanprover/lean4:{tag}")), "{tag}");
-        }
-        for name in [
-            "leanprover/lean4:v4.24.0",
-            "leanprover/lean4:v4.25.0-rc1",
-            "leanprover/lean4:v4.30.0-rc1",
-            "leanprover/lean4:v4.36.0",
-            "leanprover/lean4:nightly-2026-01-15",
-            "leanprover/lean4:v5.27.0",
-            "v4.27.0",
-            "someone/lean4:v4.27.0",
-        ] {
-            assert!(!needs_fork(name), "{name}");
-        }
-        assert_eq!(FIRST_NEEDED, "v4.25.0-rc2");
-    }
-
-    #[test]
-    fn the_error_says_why_and_which_releases() {
-        let e = not_got(
-            "leanprover/lean4:v4.29.1",
-            Some(&Failure::Slow(WAIT_NEEDED)),
-            false,
-        );
-        assert_eq!(e.code(), Code::ArtifactMissing);
-        assert!(
-            e.message()
-                .contains("`leanprover/lean4:v4.29.1` has no `leantar`"),
-            "{}",
-            e.message()
-        );
-        let text = format!("{:?} {:?}", e.causes(), e.hints());
-        assert!(text.contains("took more than 120 s"), "{text}");
-        assert!(text.contains("v4.25.0-rc2 to v4.29.x"), "{text}");
+        assert_eq!(targets("macos", "aarch64", false), [] as [&str; 0]);
+        assert_eq!(targets("windows", "x86_64", false), [] as [&str; 0]);
+        assert_eq!(targets("freebsd", "x86_64", false), [] as [&str; 0]);
     }
 
     #[test]
     fn each_target_has_a_pin() {
-        for (os, arch, loader) in [
-            ("linux", "x86_64", true),
-            ("linux", "aarch64", true),
-            ("macos", "aarch64", false),
-            ("macos", "x86_64", false),
-            ("windows", "x86_64", false),
-        ] {
-            for target in targets(os, arch, loader, true) {
+        for (os, arch, loader) in [("linux", "x86_64", true), ("linux", "aarch64", true)] {
+            for target in targets(os, arch, loader) {
                 assert!(pin(target).is_some(), "{target}");
             }
         }

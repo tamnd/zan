@@ -38,6 +38,7 @@ pub(crate) fn get(
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
     let toolchain = found.name.to_string();
+    zan_workspace::lake_version(Some(&toolchain))?;
 
     let lookup = |name: &str| std::env::var(name).ok();
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })

@@ -10,11 +10,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - On Lean v4.37.1, the `lake` proxy now answers `lake setup-file` itself by default when it can, with no run of Lake. In the other cases, Lake runs as before. To turn this off, set `ZAN_SETUP_FILE_NATIVE=off`.
 - `zan cache get`, `lake exe cache get` and `zan new --mathlib` now build zan's probe at their end on Lean v4.37.1, or with `ZAN_SETUP_FILE_NATIVE=on`. This runs once for each toolchain. zan does not do it in CI or with `-q` or `--json`, and never while the editor waits.
 - With `ZAN_TRACE_INDEX=1`, the first `zan plan` of a project is faster: for all of Mathlib it takes 200 to 240 ms more than a plan with no index, in place of 390 to 410 ms (GitHub runner).
+- The commands of zan that read a project now need Lean v4.30.0 or later. For an older project, `zan build`, `zan test`, `zan lint`, `zan update` and `zan cache get` only run Lake, and the others stop with Z0518. You can still install each Lean release and run it through zan.
 
 ### Fixed
 
 - With `ZAN_BUILD_GATE=1`, the check before `lake build` never builds the helper program of zan. Before, this could add a few seconds after Lake updated a dependency. Now zan prints a warning and lets Lake run.
-- `zan cache get` for Mathlib now works with Lean v4.25.0-rc2 to v4.29.x. These versions come without `leantar`, so zan downloads a pinned one and checks its SHA-256. Before, it stopped with Z0206.
 - With `ZAN_TRACE_INDEX=1`, zan no longer drops its index when somebody makes a hard link to the zan binary or changes its mode. The plan was right before too, but slower.
 - `zan new` and `zan init` with Mathlib now refuse the name of a library that comes with Mathlib, such as `mathlib`, `aesop`, `cache` or `archive`. Before, `zan new mathlib --mathlib` made a project that could not build.
 - When you cannot write in the store, for example because it belongs to another user, the hint now says so. Before, it said that another zan process was running. `zan sync`, `zan cache get` and `zan plan` now also work there when they have nothing to write.

@@ -172,6 +172,7 @@ pub(crate) fn load_with(
         .map_err(|e| e.to_diagnostic())?;
     let settings = zan_toolchain::Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let active = crate::active::find(&cx, global.toolchain.as_deref(), &settings)?;
+    zan_workspace::lake_version(Some(&active.name.to_string()))?;
     let local = matches!(active.name, zan_version::ToolchainName::Local(_));
     if active.location.is_none() && !local {
         return Err(Diagnostic::new(

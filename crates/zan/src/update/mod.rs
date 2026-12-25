@@ -476,7 +476,9 @@ pub(crate) fn update_in(
         Rounds::Done => Ok(hooks),
         Rounds::Unknown { toolchain } if job.solves() => Err(Error::NoRules { toolchain }.into()),
         Rounds::Unknown { toolchain } => {
-            if job.plain() {
+            // zan does not read a project whose Lean is too old. Lake
+            // checks the names there.
+            if job.plain() && zan_workspace::lake_version(Some(&toolchain)).is_ok() {
                 session.check_names_for_lake(job, &toolchain)?;
             }
             if job.dry_run {

@@ -53,6 +53,7 @@ pub(super) fn run(
     let mut missing = Vec::new();
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let toolchain = active::find(&cx, global.toolchain.as_deref(), &settings)?;
+    zan_workspace::lake_version(Some(&toolchain.name.to_string()))?;
     let toolchain_dir = toolchain.location.map(|(dir, _)| dir);
     if toolchain_dir.is_none() && !args.no_toolchain {
         missing.push(
