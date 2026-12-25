@@ -695,15 +695,20 @@ fn use_lock(cx: &MathlibContext<'_>, out: &Output) -> Result<Option<LockFile>, D
     }
     // If zan cannot make the directory, the lock gives the error.
     let _ = fs::create_dir_all(&cx.cache_dir);
-    let lock = LockOptions::shared()
-        .lock(&cx.cache_dir.join(USE_LOCK), |pid| {
+    archives_lock(&cx.cache_dir, out).map(Some)
+}
+
+/// The shared lock on the `.ltar` files in the directory `dir` of the
+/// store, which keeps `zan gc` from them.
+pub(crate) fn archives_lock(dir: &Path, out: &Output) -> Result<LockFile, Diagnostic> {
+    LockOptions::shared()
+        .lock(&dir.join(USE_LOCK), |pid| {
             out.summary(&format!(
                 "Waiting for {} to finish with the Mathlib archives",
                 who(pid)
             ));
         })
-        .map_err(|e| zan_toolchain::Error::store_lock(e).to_diagnostic())?;
-    Ok(Some(lock))
+        .map_err(|e| zan_toolchain::Error::store_lock(e).to_diagnostic())
 }
 
 /// The summary of a get, or what [`mathlib`] gives in its place: Mathlib's

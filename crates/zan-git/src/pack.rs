@@ -603,7 +603,7 @@ fn links(_meta: &fs::Metadata) -> u64 {
 
 /// Syncs a new file to the disk and makes it read-only, so that no
 /// process writes to a pack that projects share through hard links.
-fn sync_read_only(path: &Path) -> Result<(), Error> {
+pub(crate) fn sync_read_only(path: &Path) -> Result<(), Error> {
     // git makes its packs read-only, and a sync on Windows needs write
     // access. The file is new and only this process uses it.
     let mut perms = fs::metadata(path)
@@ -636,7 +636,7 @@ fn sync_read_only(path: &Path) -> Result<(), Error> {
 ///
 /// An index of version 2 ends with the checksum of its pack and then its
 /// own checksum.
-fn pack_name(pack: &Path, idx: &Path, hash_len: usize) -> io::Result<Option<String>> {
+pub(crate) fn pack_name(pack: &Path, idx: &Path, hash_len: usize) -> io::Result<Option<String>> {
     let (Some(pack_end), Some(idx_end)) = (
         read_ends(pack, 4, 12 + hash_len, hash_len)?,
         read_ends(

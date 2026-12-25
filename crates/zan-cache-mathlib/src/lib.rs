@@ -39,6 +39,7 @@ mod pack;
 mod parallel;
 mod stamp;
 mod state;
+mod trial;
 mod unchecked;
 mod unpack;
 
@@ -68,6 +69,7 @@ pub use download::MAX_FILE_SIZE;
 pub use error::{Error, Mismatch};
 pub use project::Project;
 pub use tree::Shared;
+pub use trial::trial;
 pub use unpack::{MAGICS, is_ltar, ltar_dep_hash, trace_dep_hash};
 
 use crate::download::{Downloader, Fetched};

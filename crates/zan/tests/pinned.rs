@@ -39,6 +39,8 @@ const KEEPS: &[&str] = &[
     "why",
     "why-rebuild",
     "outdated",
+    "pack",
+    "pack import",
     "plan",
     "self update",
     "self install",

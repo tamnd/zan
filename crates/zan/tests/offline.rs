@@ -710,6 +710,19 @@ const CASES: &[Case] = &[
         &["tool", "run", "repl"],
         Missing(&["repl v4.37.1 for leanprover/lean4:v4.37.1 is not built yet"]),
     ),
+    case(
+        "pack",
+        "empty",
+        &["pack", "../bundle.zanpack"],
+        Fails("--offline does not allow it"),
+    ),
+    // An import of a good bundle has its test in `pack.rs`.
+    case(
+        "pack import",
+        "empty",
+        &["pack", "import", "no.zanpack"],
+        Fails("cannot open"),
+    ),
     case("gc", "empty", &["gc"], Works),
     case("cache clean", "empty", &["cache", "clean"], Works),
 ];

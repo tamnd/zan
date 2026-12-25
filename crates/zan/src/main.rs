@@ -37,6 +37,7 @@ mod mirror;
 mod net;
 mod outdated;
 mod pack;
+mod pack_import;
 mod pinned;
 mod plan;
 mod project;
@@ -102,6 +103,8 @@ const AVAILABLE: &[&str] = &[
     "watch",
     "lock",
     "sync",
+    "pack",
+    "pack import",
     "self update",
     "self install",
     "self uninstall",
@@ -162,7 +165,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
 
     let out = Output::new(&cli.global);
     let path = cli.command.path();
-    if !AVAILABLE.contains(&path.as_str()) && !pack::preview(&path) {
+    if !AVAILABLE.contains(&path.as_str()) {
         return not_available(&path, &out);
     }
     if let Some(option) = &cli.unavailable.option {
@@ -224,9 +227,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         Command::Watch(args) => watch::run(&args, &cli.global, &out),
         Command::Tool(ToolCommand::Run { tool, args }) => tool::run(&tool, &args, &cli.global),
-        Command::Pack(args) if args.command.is_none() => {
-            out.finish(pack::run(&args, &cli.global, &out))
-        }
+        Command::Pack(args) => out.finish(pack::run(&args, &cli.global, &out)),
         command => not_available(&command.path(), &out),
     }
 }

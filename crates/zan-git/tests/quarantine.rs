@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use common::Fixture;
+use sha1::{Digest as _, Sha1};
 use zan_errors::Code;
 use zan_git::{Error, GitStore, GitVersion, Quarantine, Rev};
 
@@ -67,6 +68,63 @@ fn pack(fx: &Fixture, repo: &Path, list: &[String], args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
+/// `data` as a zlib stream with no compression.
+fn zlib(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut chunks = data.chunks(0xffff).peekable();
+    while let Some(chunk) = chunks.next() {
+        let len = u16::try_from(chunk.len()).unwrap();
+        out.push(u8::from(chunks.peek().is_none()));
+        out.extend(len.to_le_bytes());
+        out.extend((!len).to_le_bytes());
+        out.extend(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in data {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend((b << 16 | a).to_be_bytes());
+    out
+}
+
+/// A size as git writes it: 7 bits in each byte. The first byte has room
+/// for `first` bits only, after the bits in `start`.
+fn size(start: u8, first: u32, mut n: usize) -> Vec<u8> {
+    let mut out = vec![start | u8::try_from(n & ((1 << first) - 1)).unwrap()];
+    n >>= first;
+    while n > 0 {
+        *out.last_mut().unwrap() |= 0x80;
+        out.push(u8::try_from(n & 0x7f).unwrap());
+        n >>= 7;
+    }
+    out
+}
+
+/// `pack` with two more objects: a file of 64 KiB, and a delta that has
+/// this file `copies` times. The delta needs one byte for each copy.
+fn with_delta(pack: &[u8], copies: usize) -> Vec<u8> {
+    const LEN: usize = 0x10000;
+    let base = vec![b'x'; LEN];
+    let id = Sha1::digest([format!("blob {LEN}\0").as_bytes(), &base].concat());
+    let mut delta = size(0, 7, LEN);
+    delta.extend(size(0, 7, LEN * copies));
+    delta.resize(delta.len() + copies, 0x80);
+
+    let mut out = pack[..pack.len() - 20].to_vec();
+    let count = u32::from_be_bytes(out[8..12].try_into().unwrap()) + 2;
+    out[8..12].copy_from_slice(&count.to_be_bytes());
+    let (blob, ref_delta) = (3 << 4, 7 << 4);
+    out.extend(size(blob, 4, LEN));
+    out.extend(zlib(&base));
+    out.extend(size(ref_delta, 4, delta.len()));
+    out.extend(id);
+    out.extend(zlib(&delta));
+    let sum = Sha1::digest(&out);
+    out.extend(sum);
+    out
+}
+
 /// Whether git has `version`.
 fn git_has(fx: &Fixture, minor: u32) -> bool {
     let version = GitVersion {
@@ -124,6 +182,113 @@ fn a_damaged_pack() {
     }
     let more = [&good[..], b"more"].concat();
     assert_eq!(check(&fx, c2, &more), Err("index-pack"));
+}
+
+/// A small pack whose last object is much larger than the pack. git
+/// stops before it takes memory for a file over the limit.
+#[test]
+fn a_delta_bomb() {
+    let fx = Fixture::new();
+    let up = fx.path("up");
+    let c2 = &fx.revs[2];
+    let good = pack(&fx, &up, &objects(&fx, &up, c2.as_str()), &[]);
+    let mib = |n: usize| with_delta(&good, n * 16);
+    let small = mib(64);
+    assert!(small.len() < 100_000, "{}", small.len());
+    check(&fx, c2, &small).unwrap();
+    for n in [600, 1 << 14] {
+        let bomb = mib(n);
+        assert!(bomb.len() < 400_000, "{}", bomb.len());
+        assert_eq!(check(&fx, c2, &bomb), Err("index-pack"), "{n} MiB");
+    }
+    // A pack that claims more objects than it has.
+    let mut many = good.clone();
+    many[8..12].fill(0xff);
+    assert_eq!(check(&fx, c2, &many), Err("index-pack"));
+}
+
+/// Puts a pack from another person into the store, and makes a checkout
+/// with no network.
+#[test]
+fn an_import() {
+    let fx = Fixture::new();
+    let up = fx.path("up");
+    let [c1, c2] = [&fx.revs[1], &fx.revs[2]];
+    let good = pack(&fx, &up, &objects(&fx, &up, c2.as_str()), &[]);
+    let remote = fx.remote();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git().offline(true));
+    let repo = repos.open(&remote).unwrap();
+    fx.go_offline();
+    let import = |rev: &Rev, bytes: &[u8]| {
+        let dir = tempfile::tempdir_in(store.tmp()).unwrap();
+        let quarantine = Quarantine::new(repos.git(), &dir.path().join("q"), rev).unwrap();
+        fs::write(quarantine.pack(), bytes).unwrap();
+        repo.import_pack(&quarantine)
+    };
+
+    // A pack that is not good does not make the repository.
+    let e = import(c2, &good[..good.len() - 1]).unwrap_err();
+    assert!(matches!(e, Error::BadPack { .. }), "{e:?}");
+    import(&up_tree(&fx), &good).unwrap_err();
+    assert!(!repo.path().exists());
+    assert!(!repo.has_all(c2));
+
+    import(c2, &good).unwrap();
+    assert!(repo.has(c2) && repo.has_all(c2));
+    assert!(!repo.has(c1));
+    fx.git(repo.path(), &["fsck", "--connectivity-only"]);
+    let packs = repo.path().join("objects/pack");
+    let files = |end: &str| -> Vec<PathBuf> {
+        fs::read_dir(&packs)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == end))
+            .collect()
+    };
+    for end in ["pack", "idx", "promisor"] {
+        assert_eq!(files(end).len(), 1, "{end}");
+        assert!(
+            fs::metadata(&files(end)[0])
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+    }
+
+    // zan was killed before the index, or before the ref. The next import
+    // ends the work.
+    let ref_file = repo.path().join(format!("refs/zan/{c2}"));
+    zan_store::remove_tree(&files("idx")[0]).unwrap();
+    assert!(!repo.has_all(c2));
+    import(c2, &good).unwrap();
+    assert!(repo.has_all(c2));
+    fs::write(&ref_file, "").unwrap();
+    assert!(!repo.has_all(c2));
+    import(c2, &good).unwrap();
+    assert!(repo.has_all(c2));
+    assert_eq!(files("pack").len(), 1);
+
+    // A second pack comes next to the first one.
+    let list = objects(&fx, &up, c1.as_str());
+    import(c1, &pack(&fx, &up, &list, &[])).unwrap();
+    assert_eq!(files("pack").len(), 2);
+    if git_has(&fx, 29) {
+        for (rev, dir) in [(c2, "p/two"), (c1, "p/one")] {
+            fx.checkout(&repos, rev, &fx.path(dir));
+            assert_eq!(fx.git(&fx.path(dir), &["status", "--porcelain"]), "");
+            assert_eq!(
+                fx.git(&fx.path(dir), &["rev-parse", "HEAD"]).trim(),
+                rev.as_str()
+            );
+        }
+    }
+}
+
+/// The id of a tree in the upstream repository.
+fn up_tree(fx: &Fixture) -> Rev {
+    let id = fx.git(&fx.path("up"), &["rev-parse", "HEAD^{tree}"]);
+    id.trim().parse().unwrap()
 }
 
 /// `git index-pack` accepts each of these packs. zan has to see that an

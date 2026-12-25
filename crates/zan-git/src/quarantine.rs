@@ -2,11 +2,26 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use crate::error::Error;
 use crate::git::Git;
 use crate::repo::write;
 use crate::rev::Rev;
+
+/// The largest file that git holds in memory, and that it makes from a
+/// delta. This is the default of git, so no honest pack has a delta of a
+/// larger file, and git reads a larger file in small parts.
+const BIG_FILE: &str = "512m";
+
+/// The most memory that git takes in one piece: a little more than
+/// [`BIG_FILE`]. git stops at a pack that wants more.
+const MAX_ALLOC: &str = "513m";
+
+/// The most time for each git command. The pack of Mathlib needs a few
+/// seconds.
+const TIME_LIMIT: Duration = Duration::from_mins(10);
 
 /// A new repository that holds one pack only, to check the pack before it
 /// goes into the store.
@@ -28,9 +43,14 @@ use crate::rev::Rev;
 ///   that some object in the pack names;
 /// - the pack can have more objects, for example of tags. git never uses
 ///   them for the commit.
+///
+/// A small pack can give much work: a delta of a few bytes can make a
+/// large file. So git holds at most two files of 512 MiB and its cache of
+/// 96 MiB in memory, with one thread, and zan kills a git that runs longer
+/// than 10 minutes. git writes no file from the pack here, only the index.
 #[derive(Debug)]
 pub struct Quarantine<'a> {
-    git: &'a Git,
+    git: Git,
     dir: PathBuf,
     rev: &'a Rev,
 }
@@ -38,7 +58,7 @@ pub struct Quarantine<'a> {
 impl<'a> Quarantine<'a> {
     /// Makes the repository in the new directory `dir`. The caller removes
     /// it.
-    pub fn new(git: &'a Git, dir: &Path, rev: &'a Rev) -> Result<Self, Error> {
+    pub fn new(git: &Git, dir: &Path, rev: &'a Rev) -> Result<Self, Error> {
         fs::create_dir(dir).map_err(Error::io("create directory", dir))?;
         for sub in ["objects/info", "objects/pack", "refs"] {
             let path = dir.join(sub);
@@ -53,10 +73,15 @@ impl<'a> Quarantine<'a> {
         };
         write(&dir.join("config"), format)?;
         Ok(Self {
-            git,
+            git: git.clone().with_time_limit(TIME_LIMIT),
             dir: dir.to_owned(),
             rev,
         })
+    }
+
+    /// The commit.
+    pub(crate) fn rev(&self) -> &Rev {
+        self.rev
     }
 
     /// Where the pack has to be.
@@ -74,10 +99,8 @@ impl<'a> Quarantine<'a> {
         let idx = pack.with_extension("idx");
         // Reads each object, and checks the form of each one. Names such as
         // `.git` in a tree are an error here.
-        let mut cmd = self.git.local();
-        cmd.arg("--git-dir")
-            .arg(&self.dir)
-            .args(["index-pack", "--fsck-objects", "-o"])
+        let mut cmd = self.command();
+        cmd.args(["index-pack", "--threads=1", "--fsck-objects", "-o"])
             .args([&idx, &pack]);
         self.run(cmd, "index-pack")?;
         let kind = self.query("cat-file", &["cat-file", "-t", rev])?;
@@ -88,8 +111,13 @@ impl<'a> Quarantine<'a> {
                 stderr: format!("{rev} is not a commit"),
             });
         }
-        // Reads each tree of the commit and looks up each file.
-        self.query("rev-list", &["rev-list", "--objects", "--no-walk", rev])?;
+        // Reads each tree of the commit and looks up each file. git does
+        // the same after a fetch. It prints nothing, because the paths of
+        // many directories in each other are long.
+        self.query(
+            "rev-list",
+            &["rev-list", "--quiet", "--objects", "--no-walk", rev],
+        )?;
         // Reads each commit of the history.
         self.query("rev-list", &["rev-list", "--count", rev])?;
         Ok(idx)
@@ -102,8 +130,7 @@ impl<'a> Quarantine<'a> {
     /// index.
     pub fn lfs_pointers(&self) -> Result<Vec<String>, Error> {
         let rev = self.rev.as_str();
-        let mut cmd = self.git.local();
-        cmd.arg("--git-dir").arg(&self.dir);
+        let mut cmd = self.command();
         cmd.args(["grep", "--no-color", "-z", "-l", "-E", "--all-match"]);
         for line in [
             "^version https://git-lfs\\.github\\.com/spec/v1$",
@@ -130,14 +157,27 @@ impl<'a> Quarantine<'a> {
             .collect())
     }
 
+    /// A git command in the repository, with the limits. The settings of
+    /// the user cannot change them.
+    fn command(&self) -> Command {
+        let mut cmd = self.git.local();
+        cmd.env("GIT_ALLOC_LIMIT", MAX_ALLOC)
+            .arg("-c")
+            .arg(format!("core.bigFileThreshold={BIG_FILE}"))
+            .args(["-c", "core.deltaBaseCacheLimit=96m"])
+            .arg("--git-dir")
+            .arg(&self.dir);
+        cmd
+    }
+
     /// Runs git in the repository and gives its output.
     fn query(&self, op: &'static str, args: &[&str]) -> Result<Vec<u8>, Error> {
-        let mut cmd = self.git.local();
-        cmd.arg("--git-dir").arg(&self.dir).args(args);
+        let mut cmd = self.command();
+        cmd.args(args);
         self.run(cmd, op)
     }
 
-    fn run(&self, cmd: std::process::Command, op: &'static str) -> Result<Vec<u8>, Error> {
+    fn run(&self, cmd: Command, op: &'static str) -> Result<Vec<u8>, Error> {
         match self.git.run(cmd, op, None) {
             Ok(out) => Ok(out.stdout),
             Err(Error::Git { op, stderr, .. }) => Err(Error::BadPack {

@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zan_fs::LockFile;
 
@@ -96,6 +96,8 @@ pub struct Git {
     env: Vec<(OsString, OsString)>,
     /// Set for [`Git::unattended`]: git stops when this is `true`.
     stop: Option<Arc<AtomicBool>>,
+    /// Set for [`Git::with_time_limit`].
+    time_limit: Option<Duration>,
     offline: bool,
     mirrors: Option<Mirrors>,
 }
@@ -132,6 +134,7 @@ impl Git {
             version: MIN_VERSION,
             env,
             stop: None,
+            time_limit: None,
             offline: false,
             mirrors: None,
         };
@@ -171,6 +174,15 @@ impl Git {
     #[must_use]
     pub fn unattended(mut self, stop: Arc<AtomicBool>) -> Self {
         self.stop = Some(stop);
+        self
+    }
+
+    /// This git for data that another person made. zan kills a git process
+    /// that runs longer than `limit`, and the command gives
+    /// [`Error::TimeLimit`].
+    #[must_use]
+    pub(crate) fn with_time_limit(mut self, limit: Duration) -> Self {
+        self.time_limit = Some(limit);
         self
     }
 
@@ -363,12 +375,13 @@ impl Git {
         stdin: Stdio,
     ) -> Result<Output, Error> {
         cmd.stdin(stdin);
-        let output = match &self.stop {
-            Some(stop) => self.output_until(cmd, op, stop)?,
-            None => cmd.output().map_err(|source| Error::GitMissing {
+        let output = if self.stop.is_some() || self.time_limit.is_some() {
+            self.output_until(cmd, op)?
+        } else {
+            cmd.output().map_err(|source| Error::GitMissing {
                 program: self.program.clone(),
                 source,
-            })?,
+            })?
         };
         if output.status.success() {
             return Ok(output);
@@ -389,22 +402,22 @@ impl Git {
 
 impl Git {
     /// Runs `cmd` and gives its output, or kills it when `stop` becomes
-    /// `true`. Threads read the output, so that git does not wait for a
+    /// `true` or the time limit is over. Threads read the output, so that git does not wait for a
     /// full pipe. zan does not wait for them after a kill: a child of git,
     /// such as `git-remote-https`, can hold the pipes open for a moment.
-    fn output_until(
-        &self,
-        mut cmd: Command,
-        op: &'static str,
-        stop: &AtomicBool,
-    ) -> Result<Output, Error> {
-        if stop.load(Ordering::Relaxed) {
+    fn output_until(&self, mut cmd: Command, op: &'static str) -> Result<Output, Error> {
+        let stopped = || {
+            let stop = self.stop.as_ref();
+            stop.is_some_and(|stop| stop.load(Ordering::Relaxed))
+        };
+        if stopped() {
             return Err(Error::Stopped { op });
         }
         let missing = |source| Error::GitMissing {
             program: self.program.clone(),
             source,
         };
+        let start = Instant::now();
         let mut child = cmd
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -417,10 +430,16 @@ impl Git {
             if let Some(status) = child.try_wait().map_err(missing)? {
                 break status;
             }
-            if stop.load(Ordering::Relaxed) {
+            let late = self.time_limit.filter(|limit| start.elapsed() > *limit);
+            if late.is_some() || stopped() {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(Error::Stopped { op });
+                return Err(
+                    late.map_or(Error::Stopped { op }, |limit| Error::TimeLimit {
+                        op,
+                        limit,
+                    }),
+                );
             }
             thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_millis(20));
@@ -548,6 +567,7 @@ mod tests {
             version: MIN_VERSION,
             env: Vec::new(),
             stop: None,
+            time_limit: None,
             offline: false,
             mirrors: None,
         }
@@ -610,6 +630,22 @@ mod tests {
         let cmd = git.remote(&RemoteUrl::parse("/a", Origin::User).unwrap());
         assert_eq!(env(&cmd, "GIT_ALLOW_PROTOCOL").unwrap(), "file");
         assert!(args(&cmd).contains(&"protocol.https.allow=never".to_owned()));
+    }
+
+    #[test]
+    fn a_git_that_takes_too_long() {
+        let limit = Duration::from_millis(50);
+        let git = Git::find("git").unwrap().with_time_limit(limit);
+        // The pipe has no end, so this git waits.
+        let mut cmd = git.local();
+        cmd.args(["hash-object", "--stdin"]);
+        let e = git
+            .run_with_stdin(cmd, "hash-object", None, Stdio::piped())
+            .unwrap_err();
+        let Error::TimeLimit { op, limit: found } = e else {
+            panic!("{e:?}");
+        };
+        assert_eq!((op, found), ("hash-object", limit));
     }
 
     #[test]

@@ -15,23 +15,23 @@
 //!
 //! zan checks each part before it goes into the bundle, as the import does:
 //! a pack with `Quarantine`, and an archive with the SHA-256 of the
-//! catalogue. zan downloads the archives again, because the store has only
-//! the unpacked files.
-//!
-//! The command is not in the list of commands yet, because there is no
-//! import. Only the tests run it (see [`preview`]).
+//! catalogue. The receiver has no network to replace a damaged build file,
+//! so zan also unpacks each `.ltar` file once, into the staging directory
+//! (see `zan_cache_mathlib::trial`). zan downloads the archives again,
+//! because the store has only the unpacked files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufWriter, Read as _};
+use std::io::{self, BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
-use zan_cache_mathlib::{Project, hash, is_ltar, roots};
+use zan_cache_mathlib::{Project, hash, is_ltar, roots, trial};
 use zan_catalogue::Platform;
-use zan_cli::args::{GlobalArgs, PackArgs, PlatformArg};
+use zan_cli::args::{GlobalArgs, PackArgs, PackCommand, PlatformArg};
 use zan_errors::{Code, Diagnostic};
 use zan_fetch::{Expected, Sha256, download_file};
-use zan_fs::{AtomicOptions, LockFile, LockOptions};
+use zan_fs::{AtomicOptions, LockFile};
 use zan_git::{Quarantine, RemoteUrl, Rev, Scheme};
 use zan_output::{Event, format};
 use zan_pack::{
@@ -44,17 +44,20 @@ use zan_toolchain::{Settings, Target};
 
 use crate::Output;
 use crate::active;
-use crate::cache_get::{USE_LOCK, cache_dir, depends_on_mathlib, leantar_in, user_cache_dir, who};
+use crate::cache_get::{archives_lock, cache_dir, depends_on_mathlib, leantar_in, user_cache_dir};
 use crate::disk;
 use crate::sync::{self, Pin};
 use crate::toolchain::{Bar, Context, open_store};
 use crate::update::{self, LazyGit};
 
-/// Whether zan runs the command `path` although it is not available yet.
-/// This is only for the tests: a release build has no such switch.
-pub(crate) fn preview(path: &str) -> bool {
-    cfg!(debug_assertions) && path == "pack" && std::env::var_os("ZAN_TEST_PACK").is_some()
-}
+/// The free space that the check of the build files needs, for each byte of
+/// the `.ltar` files. The files of Mathlib unpack to about 17 times their
+/// size.
+const TRIAL_SPACE: u64 = 20;
+
+/// The most free space that this check needs: it removes each batch of
+/// files before it takes the next one.
+const MAX_TRIAL_SPACE: u64 = 4 << 30;
 
 /// The catalogue in the file `ZAN_TEST_CATALOGUE`. A test cannot make an
 /// archive with the SHA-256 of a real release, so it needs its own
@@ -71,8 +74,11 @@ pub(crate) fn test_catalogue() -> Option<&'static zan_catalogue::Catalogue> {
         .as_ref()
 }
 
-/// `zan pack <file>`.
+/// `zan pack <file>` and `zan pack import <file>`.
 pub(crate) fn run(args: &PackArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
+    if let Some(PackCommand::Import { file }) = &args.command {
+        return crate::pack_import::run(file, global, out);
+    }
     let Some(file) = &args.file else {
         return Err(Diagnostic::new(
             Code::Internal,
@@ -99,10 +105,15 @@ pub(crate) fn run(args: &PackArgs, global: &GlobalArgs, out: &Output) -> Result<
     let staging = store.staging("pack").map_err(|e| e.to_diagnostic())?;
     let git = LazyGit::for_command(&store, global)?;
     let commits = packs(ws, &project, &git, &staging, out)?;
-    let mathlib = if depends_on_mathlib(ws) {
-        Some(Mathlib::read(ws, &cx.dirs.cache, out)?)
-    } else {
-        None
+    let mathlib = match &project.leantar {
+        Some(leantar) => Some(Mathlib::read(
+            ws,
+            &cx.dirs.cache,
+            leantar,
+            staging.path(),
+            out,
+        )?),
+        None => None,
     };
     let client = crate::net::client(global)?;
     let binaries = binaries(&cx, &client, &platforms, out)?;
@@ -119,7 +130,8 @@ pub(crate) fn run(args: &PackArgs, global: &GlobalArgs, out: &Output) -> Result<
         out,
     };
     let (index, size) = parts.write(index, &output)?;
-    report(&output, &index, size, &project.not_in_bundle, out);
+    let check_ms = mathlib.as_ref().map(|m| m.check_ms);
+    report(&output, &index, size, &project.not_in_bundle, check_ms, out);
     Ok(())
 }
 
@@ -173,6 +185,8 @@ struct Input {
     user_urls: BTreeSet<String>,
     /// The packages whose build files are not in the bundle.
     not_in_bundle: Vec<String>,
+    /// The `leantar` of the toolchain, if the project depends on Mathlib.
+    leantar: Option<PathBuf>,
 }
 
 impl Input {
@@ -197,12 +211,12 @@ impl Input {
                 })?;
             targets.push((platform, target));
         }
-        if depends_on_mathlib(ws) {
-            check_leantar(
-                &name,
-                toolchain.location.as_ref().map(|(dir, _)| dir.as_path()),
-            )?;
-        }
+        let leantar = if depends_on_mathlib(ws) {
+            let dir = toolchain.location.as_ref().map(|(dir, _)| dir.as_path());
+            Some(find_leantar(&name, dir)?)
+        } else {
+            None
+        };
         let (file, differences) = crate::lock::differences(global, out)?;
         if let Some(first) = differences.first() {
             return Err(Diagnostic::new(
@@ -225,6 +239,7 @@ impl Input {
             pins,
             user_urls,
             not_in_bundle,
+            leantar,
         })
     }
 }
@@ -232,7 +247,7 @@ impl Input {
 /// The import unpacks the build files of Mathlib with the `leantar` of the
 /// toolchain, because it cannot download one. The Lean releases before
 /// v4.30.0 have none.
-fn check_leantar(name: &str, dir: Option<&Path>) -> Result<(), Diagnostic> {
+fn find_leantar(name: &str, dir: Option<&Path>) -> Result<PathBuf, Diagnostic> {
     let Some(dir) = dir else {
         return Err(Diagnostic::new(
             Code::ArtifactMissing,
@@ -240,8 +255,9 @@ fn check_leantar(name: &str, dir: Option<&Path>) -> Result<(), Diagnostic> {
         )
         .hint("Run `zan sync`, then run the same command again"));
     };
-    if leantar_in(dir).is_file() {
-        return Ok(());
+    let leantar = leantar_in(dir);
+    if leantar.is_file() {
+        return Ok(leantar);
     }
     Err(Diagnostic::new(
         Code::ArtifactMissing,
@@ -374,7 +390,7 @@ fn pack(
     Ok((pack, size))
 }
 
-fn read_error(path: &Path, e: &std::io::Error) -> Diagnostic {
+fn read_error(path: &Path, e: &io::Error) -> Diagnostic {
     Diagnostic::new(Code::of_io(e), format!("cannot read `{}`", path.display()))
         .cause(e.to_string())
 }
@@ -384,35 +400,37 @@ struct Mathlib {
     dir: PathBuf,
     /// The size of each file, by the hash in its name.
     files: BTreeMap<u64, u64>,
+    /// The time of the check, in milliseconds.
+    check_ms: u64,
     /// Keeps `zan gc` from the files.
     _lock: Option<LockFile>,
 }
 
 impl Mathlib {
-    /// Find the file of each module that the sources need.
-    fn read(ws: &Path, store_root: &Path, out: &Output) -> Result<Self, Diagnostic> {
+    /// Find the file of each module that the sources need, and check it with
+    /// an unpack into `staging`.
+    fn read(
+        ws: &Path,
+        store_root: &Path,
+        leantar: &Path,
+        staging: &Path,
+        out: &Output,
+    ) -> Result<Self, Diagnostic> {
         let dir = cache_dir(store_root);
         // As in a get, only the directory of the store has the lock.
         let lock = if user_cache_dir().is_none() && dir.is_dir() {
-            let lock = LockOptions::shared()
-                .lock(&dir.join(USE_LOCK), |pid| {
-                    out.summary(&format!(
-                        "Waiting for {} to finish with the Mathlib archives",
-                        who(pid)
-                    ));
-                })
-                .map_err(|e| zan_toolchain::Error::Lock(e).to_diagnostic())?;
-            Some(lock)
+            Some(archives_lock(&dir, out)?)
         } else {
             None
         };
-        let hashes = Project::open(ws)
+        let (project, hashes) = Project::open(ws)
             .and_then(|project| {
                 project.check()?;
                 let roots = roots::resolve(&project, &[])?;
                 let threads =
                     std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-                hash::hash_modules(&project, &roots, threads)
+                let hashes = hash::hash_modules(&project, &roots, threads)?;
+                Ok((project, hashes))
             })
             .map_err(|e| e.to_diagnostic())?;
         let wanted: BTreeSet<u64> = hashes.modules.iter().map(|m| m.hash).collect();
@@ -432,11 +450,62 @@ impl Mathlib {
             )
             .hint("Run `zan cache get --force`, then run the same command again"));
         }
+        let size: u64 = files.values().sum();
+        let space = size.saturating_mul(TRIAL_SPACE).min(MAX_TRIAL_SPACE);
+        disk::check(staging, space, "the check of the build files")?;
+        let count = Count::new(hashes.modules.len(), out);
+        let start = out.elapsed_ms();
+        let result = trial(&project, &hashes.modules, &dir, leantar, staging, &|n| {
+            count.add(n);
+        });
+        count.clear();
+        result.map_err(|e| e.to_diagnostic())?;
         Ok(Self {
             dir,
             files,
+            check_ms: out.elapsed_ms().saturating_sub(start),
             _lock: lock,
         })
+    }
+}
+
+/// The number of build files that the trial has unpacked, on a terminal.
+struct Count<'a> {
+    done: Mutex<usize>,
+    total: usize,
+    out: &'a Output,
+}
+
+impl<'a> Count<'a> {
+    fn new(total: usize, out: &'a Output) -> Self {
+        out.summary(&format!(
+            "Checking {} of Mathlib",
+            format::count(total as u64, "build file", "build files")
+        ));
+        Self {
+            done: Mutex::new(0),
+            total,
+            out,
+        }
+    }
+
+    fn add(&self, n: usize) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        *done += n;
+        if self.out.progress {
+            let _ = write!(
+                io::stderr().lock(),
+                "\r\x1b[2KChecked {} / {} files",
+                format::thousands(*done as u64),
+                format::thousands(self.total as u64)
+            );
+        }
+    }
+
+    fn clear(&self) {
+        if self.out.progress {
+            let _ = write!(io::stderr().lock(), "\r\x1b[2K");
+        }
     }
 }
 
@@ -618,7 +687,7 @@ impl Parts<'_> {
 
 /// Add the next part from the file `path`. The index comes from the same
 /// data as the files, so there is always a path.
-fn add_file<W: std::io::Write + std::io::Seek>(
+fn add_file<W: io::Write + io::Seek>(
     writer: &mut Writer<W>,
     path: Option<&Path>,
 ) -> Result<(), Diagnostic> {
@@ -628,7 +697,14 @@ fn add_file<W: std::io::Write + std::io::Seek>(
 }
 
 /// Tell what is in the bundle, its id, and what the id means.
-fn report(output: &Path, index: &Index, size: u64, not_in_bundle: &[String], out: &Output) {
+fn report(
+    output: &Path,
+    index: &Index,
+    size: u64,
+    not_in_bundle: &[String],
+    check_ms: Option<u64>,
+    out: &Output,
+) {
     let platforms: Vec<String> = index
         .archives()
         .iter()
@@ -642,7 +718,8 @@ fn report(output: &Path, index: &Index, size: u64, not_in_bundle: &[String], out
             .field("id", id.as_str())
             .field("toolchain", index.toolchain())
             .field("platforms", platforms.clone())
-            .field("not_in_bundle", not_in_bundle.to_vec()),
+            .field("not_in_bundle", not_in_bundle.to_vec())
+            .field("mathlib_check_ms", check_ms),
     );
     out.summary(&format!(
         "Packed {} for {} into {} ({})",
@@ -652,6 +729,13 @@ fn report(output: &Path, index: &Index, size: u64, not_in_bundle: &[String], out
         format::bytes(size)
     ));
     out.summary(&format!("Bundle id: {id}"));
+    if let (Some(name), Some(archive)) = (output.file_name(), index.archives().first()) {
+        out.summary(&format!(
+            "A computer with no zan can take it out of the file: `tar -xf {} {}`",
+            name.to_string_lossy(),
+            zan_path(archive.platform)
+        ));
+    }
     out.note("the build files in the bundle are only as trustworthy as this computer and you. Give the bundle id to the other person in another way than the bundle");
     if !not_in_bundle.is_empty() {
         out.note(&format!(

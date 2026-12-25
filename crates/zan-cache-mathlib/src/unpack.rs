@@ -18,7 +18,7 @@ use crate::error::Error;
 
 /// The most files that one `leantar` process gets. When many files wait,
 /// this spreads them over the processes.
-const MAX_BATCH: usize = 256;
+pub(crate) const MAX_BATCH: usize = 256;
 
 /// The magic bytes at the start of each version of the `.ltar` format.
 pub const MAGICS: [&[u8; 4]; 4] = [b"LTAR", b"LTR2", b"LTR3", b"LTR4"];

@@ -344,32 +344,39 @@ fn install_one(
         bar.event(event);
     });
     bar.clear();
-    match outcome.map_err(|e| e.to_diagnostic())? {
+    let outcome = outcome.map_err(|e| e.to_diagnostic())?;
+    Ok(show_outcome(outcome, &canonical, out))
+}
+
+/// Tell what an install of the toolchain `name` did, and give its
+/// directory.
+pub(crate) fn show_outcome(outcome: Outcome, name: &str, out: &Output) -> PathBuf {
+    match outcome {
         Outcome::Present(path) => {
-            show_present(&canonical, &path, out);
-            Ok(path)
+            show_present(name, &path, out);
+            path
         }
         Outcome::Repaired { path, files } => {
             out.event(
                 &Event::new("toolchain.repaired", out.elapsed_ms())
-                    .field("name", canonical.as_str())
+                    .field("name", name)
                     .field("path", path.display().to_string())
                     .field("files", files.len() as u64),
             );
             out.summary(&format!(
-                "Put back {} of {canonical}",
+                "Put back {} of {name}",
                 format::count(
                     files.len() as u64,
                     "changed source file",
                     "changed source files"
                 )
             ));
-            Ok(path)
+            path
         }
         Outcome::Installed(done) => {
             out.event(
                 &Event::new("toolchain.installed", out.elapsed_ms())
-                    .field("name", canonical.as_str())
+                    .field("name", name)
                     .field("path", done.path.display().to_string())
                     .field("bytes", done.receipt.bytes)
                     .field("shared_bytes", done.shared_bytes)
@@ -385,11 +392,11 @@ fn install_one(
                 String::new()
             };
             out.summary(&format!(
-                "Installed {canonical} in {} ({}{shared})",
+                "Installed {name} in {} ({}{shared})",
                 format::duration(done.elapsed),
                 format::bytes(done.receipt.bytes)
             ));
-            Ok(done.path)
+            done.path
         }
     }
 }

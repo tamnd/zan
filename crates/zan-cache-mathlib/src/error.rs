@@ -120,6 +120,15 @@ pub enum Error {
         /// the trace says 47b9a79f0c14f079`.
         why: String,
     },
+    /// A `.ltar` file in the cache is damaged (see [`crate::trial`]).
+    BadArchive {
+        /// The module, for example `Mathlib.Algebra.Group.Defs`.
+        module: String,
+        /// The `.ltar` file in the cache.
+        path: PathBuf,
+        /// What is wrong, for example `its header has no hash`.
+        why: String,
+    },
     /// `leantar` cannot unpack a `.ltar` file, and zan is offline, so it
     /// keeps the file and does not download it again.
     Unreadable {
@@ -193,9 +202,10 @@ impl Error {
             Error::Store(e) => e.code(),
             Error::ProjectLock(zan_fs::LockError::Io(e)) => Code::of_io(e.io()),
             Error::ProjectLock(_) => Code::LockTimeout,
-            Error::NotLtar { .. } | Error::Damaged { .. } | Error::Unreadable { .. } => {
-                Code::VerifyFailed
-            }
+            Error::NotLtar { .. }
+            | Error::Damaged { .. }
+            | Error::BadArchive { .. }
+            | Error::Unreadable { .. } => Code::VerifyFailed,
             Error::NoLeantar(_) | Error::NoToolchain => Code::ArtifactMissing,
             Error::Leantar { .. } | Error::CacheKey { .. } => Code::ToolOutput,
             Error::Io { source, .. } => Code::of_io(source),
@@ -266,6 +276,9 @@ impl Error {
             Error::Damaged { why, .. } => diagnostic.cause(why.clone()).hint(
                 "zan removed the files. Run the command again later, or build the module with `lake build`",
             ),
+            Error::BadArchive { why, .. } => diagnostic
+                .cause(why.clone())
+                .hint("Run `zan cache get --force`, then run the same command again"),
             Error::Unreadable { .. } => diagnostic.hint(
                 "zan is offline, so it kept the file. Run `zan cache get` when you are online, and zan downloads the file again",
             ),
@@ -355,6 +368,11 @@ impl fmt::Display for Error {
             Error::Damaged { module, path, .. } => write!(
                 f,
                 "the file `{}` of `{module}` does not match its trace, also after a new download",
+                path.display()
+            ),
+            Error::BadArchive { module, path, .. } => write!(
+                f,
+                "the file `{}` with the build files of `{module}` is damaged",
                 path.display()
             ),
             Error::Unreadable { module, path } => write!(

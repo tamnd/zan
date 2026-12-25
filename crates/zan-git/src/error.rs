@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use zan_errors::{Code, Diagnostic};
 
@@ -121,6 +122,14 @@ pub enum Error {
         /// What zan did, for example `fetch`.
         op: &'static str,
     },
+    /// A git command for data that another person made did not end in time,
+    /// so zan killed it. See [`Quarantine`](crate::Quarantine).
+    TimeLimit {
+        /// What zan did, for example `index-pack`.
+        op: &'static str,
+        /// The limit.
+        limit: Duration,
+    },
     /// Offline mode is on, and the store does not have the data.
     Offline {
         /// The URL with no password.
@@ -226,7 +235,7 @@ impl Error {
             | Error::BadRev { .. }
             | Error::BadPath { .. } => Code::SettingInvalid,
             Error::UrlMismatch { .. } => Code::Invariant,
-            Error::BadPack { .. } => Code::VerifyFailed,
+            Error::BadPack { .. } | Error::TimeLimit { .. } => Code::VerifyFailed,
             Error::Git { stderr, .. } => git_code(stderr),
             Error::NotFetched { .. } | Error::NotAFile { .. } => Code::GitNotFound,
             Error::Exists { .. } | Error::Stopped { .. } => Code::Internal,
@@ -414,6 +423,11 @@ impl fmt::Display for Error {
                 write!(f, "git fetch from {url} did not give the commit {rev}")
             }
             Error::Stopped { op } => write!(f, "zan stopped git {op}"),
+            Error::TimeLimit { op, limit } => write!(
+                f,
+                "zan stopped git {op}, because it did not end in {} minutes",
+                limit.as_secs().div_ceil(60)
+            ),
             Error::Offline { url, missing } => {
                 match missing {
                     NotInStore::Refs => write!(f, "zan has no saved refs of {url}"),

@@ -82,6 +82,8 @@ fn unavailable(words: &[&str], paths: &[(String, bool)]) -> Option<String> {
     match command(words, paths) {
         // Only an option or a `{placeholder}` comes after `zan`.
         None => words.first().map(|word| (*word).to_owned()),
+        // `zan pack` runs, and so does `zan pack import`.
+        Some((path, true)) if AVAILABLE.contains(&path.as_str()) => None,
         Some((_, true)) if words.len() > 1 => Some(words[..2].join(" ")),
         Some((path, false)) if !AVAILABLE.contains(&path.as_str()) => Some(path.clone()),
         Some(_) => None,
@@ -93,7 +95,9 @@ fn the_list_has_only_real_commands() {
     let paths = paths();
     for name in AVAILABLE {
         assert!(
-            paths.iter().any(|(path, group)| path == name && !group),
+            paths
+                .iter()
+                .any(|(path, group)| path == name && (!group || *name == "pack")),
             "`{name}` is not a command of zan"
         );
     }
