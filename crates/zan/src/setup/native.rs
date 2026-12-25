@@ -99,9 +99,10 @@ pub(crate) const MODE: &str = "ZAN_SETUP_FILE_NATIVE";
 /// project goes into the report too: a tag where zan mostly declines gains
 /// the users nothing.
 ///
-/// v4.37.1 is the toolchain of a new project. The sweep of the replay
-/// (`--sweep`) gave its evidence on the commit that put it here.
-const ENABLED_TAGS: &[&str] = &["v4.37.1"];
+/// v4.37.1 is the toolchain of a new project. v4.36.0 is the release
+/// before it. For each tag, the sweep of the replay (`--sweep`) gave its
+/// evidence on the commit that put it here.
+const ENABLED_TAGS: &[&str] = &["v4.37.1", "v4.36.0"];
 
 /// The directory in `.lake/zan` where `check` keeps both answers when they
 /// differ.
@@ -1254,7 +1255,7 @@ mod tests {
         assert!(!Mode::Check.answers());
         assert!(!Mode::Off.answers());
         assert!(Mode::On.answers());
-        assert_eq!(ENABLED_TAGS, &["v4.37.1"]);
+        assert_eq!(ENABLED_TAGS, &["v4.37.1", "v4.36.0"]);
         assert!(Mode::Default.answers());
     }
 
@@ -1271,7 +1272,9 @@ mod tests {
                 .with_release(zan_version::LeanRelease::parse(tag));
             plan_setup(&given, &lean, dir.path().to_path_buf(), mode).map(|s| s.tag)
         };
-        assert_eq!(tag_of("v4.37.1", Mode::Default).unwrap(), "v4.37.1");
+        for tag in ENABLED_TAGS {
+            assert_eq!(tag_of(tag, Mode::Default).unwrap(), *tag);
+        }
         let others: Vec<&str> = setup::CHECKED_TAGS
             .iter()
             .copied()
@@ -1302,7 +1305,7 @@ mod tests {
         assert!(!Mode::On.answers_for("v4.30.0"));
         assert!(!Mode::Off.answers_for("v4.37.1"));
         assert!(!Mode::Check.answers_for("v4.37.1"));
-        for tag in ["v4.30.0", "v4.36.0", "v4.37.1"] {
+        for tag in ["v4.30.0", "v4.36.0", "v4.37.0", "v4.37.1"] {
             assert_eq!(Mode::Default.answers_for(tag), ENABLED_TAGS.contains(&tag));
         }
     }
