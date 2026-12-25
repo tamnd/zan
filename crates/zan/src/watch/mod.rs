@@ -25,7 +25,7 @@
 //! of the first build. zan then stops that build once and starts it again.
 //! From then on the manifest stays the same.
 
-mod child;
+pub(crate) mod child;
 mod files;
 mod source;
 

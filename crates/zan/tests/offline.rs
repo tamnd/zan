@@ -704,6 +704,12 @@ const CASES: &[Case] = &[
     ),
     case("elan restore", "empty", &["elan", "restore"], Works),
     case("help", "empty", &["help"], Works),
+    case(
+        "tool run",
+        "empty",
+        &["tool", "run", "repl"],
+        Missing(&["repl v4.37.1 for leanprover/lean4:v4.37.1 is not built yet"]),
+    ),
     case("gc", "empty", &["gc"], Works),
     case("cache clean", "empty", &["cache", "clean"], Works),
 ];

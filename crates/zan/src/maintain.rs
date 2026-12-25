@@ -27,7 +27,7 @@ use zan_toolchain::{
 
 use crate::gc_data::IndexFiles;
 use crate::toolchain::Context;
-use crate::{Output, gc_data};
+use crate::{Output, gc_data, tool};
 
 /// The buckets that `zan cache prune --ci` clears, because zan can download
 /// or make their data again.
@@ -623,7 +623,9 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
             .prune(&lock, &options)
             .map_err(|e| e.to_diagnostic())?;
         let freed = freed_bytes(&trees, &pruned, &own);
-        let data = ProjectData::collect(&store, &lock, &cx, &recorded, keep, now, true)?;
+        let mut data = ProjectData::collect(&store, &lock, &cx, &recorded, keep, now, true)?;
+        let installed = installed_names(&cx.dirs, &options.released)?;
+        data.tools = tool::sweep(&store, &lock, &installed, (keep, now), true)?;
         report_plan(
             &cx,
             out,
@@ -654,24 +656,11 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
         .map(|(own, done)| if done.is_some() { *own } else { 0 })
         .collect();
     let freed = freed_bytes(&trees, &pruned, &own);
-    let data = ProjectData::collect(&store, &lock, &cx, &recorded, keep, now, false)?;
+    let mut data = ProjectData::collect(&store, &lock, &cx, &recorded, keep, now, false)?;
+    let installed = installed_names(&cx.dirs, &[])?;
+    data.tools = tool::sweep(&store, &lock, &installed, (keep, now), false)?;
 
-    let mut removed = 0;
-    for ((candidate, done), bytes) in plan.removals().zip(&released).zip(&freed.each) {
-        out.event(
-            &toolchain_event(&cx, out, candidate, keep_days, Some(*bytes))
-                .field("action", if done.is_some() { "removed" } else { "busy" }),
-        );
-        if done.is_some() {
-            removed += 1;
-            out.summary(&format!("Removed {}", candidate.name));
-        } else {
-            out.summary(&format!(
-                "Kept {}, because another zan process uses it",
-                candidate.name
-            ));
-        }
-    }
+    let removed = report_removed(&cx, out, &plan, &released, &freed.each, keep_days);
     let bytes = pruned.bytes() + released.iter().flatten().sum::<u64>() + data.bytes();
     out.event(
         &data.fields(
@@ -688,6 +677,36 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
     Ok(())
 }
 
+/// Report each toolchain that `zan gc` wanted to remove, and count those that
+/// it removed. `released` has `None` for a toolchain in use, and `freed` has
+/// the bytes, both in the order of [`Plan::removals`].
+fn report_removed(
+    cx: &Context,
+    out: &Output,
+    plan: &Plan,
+    released: &[Option<u64>],
+    freed: &[u64],
+    keep_days: u32,
+) -> u64 {
+    let mut removed = 0;
+    for ((candidate, done), bytes) in plan.removals().zip(released).zip(freed) {
+        out.event(
+            &toolchain_event(cx, out, candidate, keep_days, Some(*bytes))
+                .field("action", if done.is_some() { "removed" } else { "busy" }),
+        );
+        if done.is_some() {
+            removed += 1;
+            out.summary(&format!("Removed {}", candidate.name));
+        } else {
+            out.summary(&format!(
+                "Kept {}, because another zan process uses it",
+                candidate.name
+            ));
+        }
+    }
+    removed
+}
+
 /// Decide which toolchains `zan gc` removes.
 fn make_plan(
     cx: &Context,
@@ -697,6 +716,20 @@ fn make_plan(
     let read_file = |origin: &str| cx.channel_file(origin);
     zan_toolchain::plan(&cx.dirs, settings, cx.channels(&read_file), request)
         .map_err(|e| e.to_diagnostic())
+}
+
+/// The names of the installed toolchains, also those of elan, without the
+/// ones in the directories `released`.
+fn installed_names(
+    dirs: &zan_toolchain::Dirs,
+    released: &[PathBuf],
+) -> Result<HashSet<String>, Diagnostic> {
+    Ok(zan_toolchain::installed(dirs)
+        .map_err(|e| e.to_diagnostic())?
+        .into_iter()
+        .filter(|t| !released.contains(&t.path))
+        .map(|t| t.name)
+        .collect())
 }
 
 /// Read the record of projects, and fold the journal into it if this is
@@ -730,6 +763,8 @@ struct ProjectData {
     /// The saved `lean-toolchain` files of commits that gc removed, or
     /// would remove.
     toolchain_files: gc_data::SweptFiles,
+    /// The built tools of `zan tool run` that gc removed, or would remove.
+    tools: zan_store::SharedSweep,
     /// The size of the Lake cache, which gc keeps.
     lake: gc_data::LakeCache,
     /// The projects in the record.
@@ -772,6 +807,8 @@ impl ProjectData {
                 now,
                 dry_run,
             )?,
+            // The caller sets it, with the toolchains that stay.
+            tools: zan_store::SharedSweep::default(),
             lake: gc_data::lake_cache(store, keep, now),
             recorded: recorded.len() as u64,
             missing: recorded.iter().filter(|p| !p.present()).count() as u64,
@@ -779,8 +816,8 @@ impl ProjectData {
     }
 
     /// The bytes of the archives, the trees, the packs, the store trees of
-    /// the packs, the hash lists and the saved toolchain files that gc
-    /// removed, or would remove.
+    /// the packs, the hash lists, the saved toolchain files and the tools
+    /// that gc removed, or would remove.
     fn bytes(&self) -> u64 {
         self.archives.bytes
             + self.trees.bytes
@@ -788,6 +825,7 @@ impl ProjectData {
             + self.packs.tree_bytes
             + self.hash_lists.bytes
             + self.toolchain_files.bytes
+            + self.tools.bytes
     }
 
     /// Add the fields of the data to an event.
@@ -811,6 +849,11 @@ impl ProjectData {
             .field("hash_list_bytes", self.hash_lists.bytes)
             .field("toolchain_files", self.toolchain_files.removed)
             .field("toolchain_file_bytes", self.toolchain_files.bytes)
+            .field("tools", self.tools.removed)
+            .field("tool_bytes", self.tools.bytes)
+            .field("tools_kept_unused", self.tools.unused)
+            .field("tools_kept_unused_bytes", self.tools.unused_bytes)
+            .field("tools_busy", self.tools.busy)
             .field("lake_bytes", self.lake.bytes)
             .field("lake_old_bytes", self.lake.old_bytes)
             .field("projects", self.recorded)
@@ -858,6 +901,13 @@ impl ProjectData {
                 "saved lean-toolchain files",
             ));
         }
+        if self.tools.removed > 0 {
+            parts.push(format::count(
+                self.tools.removed,
+                "built tool",
+                "built tools",
+            ));
+        }
         parts
     }
 
@@ -890,6 +940,20 @@ impl ProjectData {
                 "{would} {} ({}) that no project links, because a `get` used them in the last {}. `zan gc --keep-days 0` removes them.",
                 format::count(self.trees.unused, "Mathlib build tree", "Mathlib build trees"),
                 format::bytes(self.trees.unused_bytes),
+                format::count(u64::from(keep_days), "day", "days"),
+            ));
+        }
+        if self.tools.busy > 0 {
+            lines.push(format!(
+                "{would} {}, because a process uses them.",
+                format::count(self.tools.busy, "built tool", "built tools"),
+            ));
+        }
+        if self.tools.unused > 0 {
+            lines.push(format!(
+                "{would} {} ({}) that `zan tool run` used in the last {}. `zan gc --keep-days 0` removes them.",
+                format::count(self.tools.unused, "built tool", "built tools"),
+                format::bytes(self.tools.unused_bytes),
                 format::count(u64::from(keep_days), "day", "days"),
             ));
         }

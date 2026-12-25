@@ -4,6 +4,7 @@
 //! website and the shell completions. Keep the text in plain English: short
 //! sentences, one idea in each sentence, and the active voice.
 
+use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -981,13 +982,26 @@ pub struct GcArgs {
 /// Subcommands of `zan tool`.
 #[derive(Debug, Subcommand)]
 pub enum ToolCommand {
-    /// Run a tool for the active toolchain.
+    /// Run a tool for the active toolchain. `zanx TOOL ARGS` does the same.
+    ///
+    /// zan builds the tool from source the first time, one time for each
+    /// toolchain, and keeps it in the cache. The first run needs the
+    /// network and can take some minutes. The tool then gets stdin, stdout
+    /// and stderr with no change, and its exit code is the exit code of
+    /// zan.
+    ///
+    /// In a project, the tool gets the toolchain of the project and the
+    /// environment of `lake env`, so it can import the modules that are
+    /// built. zan does not build the project. Outside a project, the tool
+    /// gets the default toolchain and can import only Lean itself.
     Run {
-        /// The tool, for example `repl` or `owner/repo@rev`.
+        /// The tool: `repl` (the REPL of leanprover-community). zan takes
+        /// the version of the tool with the name of the toolchain. Use
+        /// `repl@v4.36.0` for another version: a tag, or a full commit.
         tool: String,
         /// The arguments for the tool.
         #[arg(last = true)]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
     /// Install a tool for the active toolchain.
     Install {

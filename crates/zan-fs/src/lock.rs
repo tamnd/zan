@@ -304,6 +304,28 @@ impl LockFile {
         }
     }
 
+    /// Let the program that replaces this process (`exec`) keep the lock.
+    /// This value must live until then. The system frees the lock when the
+    /// program stops, and also each child that the program leaves behind.
+    #[cfg(unix)]
+    pub fn keep_over_exec(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+
+        let fd = self.file.as_raw_fd();
+        #[allow(unsafe_code, reason = "std has no way to change this flag")]
+        // SAFETY: `fd` is open while `self` lives, and `F_GETFD` and
+        // `F_SETFD` only read and write the flags of this descriptor.
+        let done = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            flags != -1 && libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != -1
+        };
+        if done {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     fn write_holder(&mut self) -> io::Result<()> {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;

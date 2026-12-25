@@ -42,9 +42,10 @@ use crate::id::{ObjectId, TreeId};
 use crate::share::{DataKey, Groups, Sharing, sharing};
 use crate::store::Store;
 use crate::tree::Node;
+use crate::work::{Claim, claim};
 use crate::{
     INDEX, LAKE, LAKE_PROXY, MATHLIB, MATHLIB_TREES, OBJECTS, PRUNE_LOCK, SHARED_MARKER_EXT, TMP,
-    TOOLCHAINS, TREES,
+    TOOL_RUNS, TOOLCHAINS, TOOLS, TREES,
 };
 
 /// The buckets of the current layout: each directory that zan can make at
@@ -63,7 +64,7 @@ pub const BUCKETS: [&str; 14] = [
     "sources-v1",
     TMP,
     TOOLCHAINS,
-    "tools-v1",
+    TOOLS,
     TREES,
 ];
 
@@ -169,8 +170,10 @@ pub struct Pruned {
     pub removed: HashMap<(ObjectId, bool), u64>,
     /// The entries of `tmp/` that another process still had open on
     /// Windows, for example the part file of a download that failed a
-    /// moment ago. zan could not read or remove them. Prune keeps them, and
-    /// they are not in `tmp`. The next prune tries again.
+    /// moment ago. zan could not read or remove them. Also the work
+    /// directories (see [`crate::WorkDir`]) that a process still uses.
+    /// Prune keeps them, and they are not in `tmp`. The next prune tries
+    /// again.
     pub busy: Vec<PathBuf>,
 }
 
@@ -193,9 +196,10 @@ pub struct Cleaned {
     /// The disk bytes that the removal freed. A file with a hard link
     /// outside the store, for example in a project, frees nothing.
     pub bytes: u64,
-    /// The entries that another process holds a lock on, and the entries
-    /// of `tmp/` that another process still had open on Windows. Clean
-    /// keeps them.
+    /// The entries that another process holds a lock on, with the work
+    /// directories (see [`crate::WorkDir`]) in `tmp/`, and the entries of
+    /// `tmp/` that another process still had open on Windows. Clean keeps
+    /// them.
     pub busy: Vec<PathBuf>,
 }
 
@@ -455,7 +459,8 @@ impl Store {
         Ok(kept)
     }
 
-    /// Remove the old entries of `tmp/` that are not trash.
+    /// Remove the old entries of `tmp/` that are not trash, and each work
+    /// directory whose process stopped.
     fn prune_tmp(&self, options: &PruneOptions, pruned: &mut Pruned) -> Result<(), Error> {
         let tmp_cutoff = options
             .now
@@ -468,8 +473,13 @@ impl Store {
             let Some(meta) = tmp_stat(&path, &mut pruned.busy)? else {
                 continue;
             };
-            if touched(&meta) > tmp_cutoff {
-                continue;
+            match claim(&path, &name, options.dry_run)? {
+                Claim::Held => {
+                    pruned.busy.push(path);
+                    continue;
+                }
+                Claim::None if touched(&meta) > tmp_cutoff => continue,
+                Claim::None | Claim::Free => {}
             }
             let bytes = tree_bytes(&path)?;
             if !options.dry_run && !remove_tmp(&path, &mut pruned.busy)? {
@@ -558,12 +568,14 @@ impl Store {
     /// `<name>.ok` of a shared directory has the same lock. Each removed
     /// entry first moves into `tmp/` with one rename, so readers see the
     /// entry or nothing. In `tmp/`, entries that are newer than the grace
-    /// period stay, because a running download can own them.
-    pub fn clean(&self, lock: &StoreLock) -> Result<Cleaned, Error> {
+    /// period stay, because a running download can own them. A work
+    /// directory (see [`crate::WorkDir`]) stays only while its process
+    /// runs.
+    pub fn clean(&self, _lock: &StoreLock) -> Result<Cleaned, Error> {
         let mut cleaned = Cleaned::default();
         for (path, name) in dirs(self.root())? {
             if name != TMP {
-                self.clear_dir(lock, &path, &mut cleaned)?;
+                self.clear_dir(&path, &mut cleaned)?;
             }
         }
         let cutoff = SystemTime::now()
@@ -573,7 +585,15 @@ impl Store {
             let Some(meta) = tmp_stat(&path, &mut cleaned.busy)? else {
                 continue;
             };
-            if name.starts_with(TRASH) || touched(&meta) <= cutoff {
+            let remove = match claim(&path, &name, false)? {
+                Claim::Held => {
+                    cleaned.busy.push(path.clone());
+                    false
+                }
+                Claim::Free => true,
+                Claim::None => name.starts_with(TRASH) || touched(&meta) <= cutoff,
+            };
+            if remove {
                 let bytes = tree_bytes(&path)?;
                 if remove_tmp(&path, &mut cleaned.busy)? {
                     cleaned.bytes += bytes;
@@ -586,17 +606,24 @@ impl Store {
 
     /// Remove all entries of one bucket, with the lock rule of
     /// [`Store::clean`]. A bucket that does not exist has nothing to remove.
-    pub fn clear_bucket(&self, lock: &StoreLock, bucket: &str) -> Result<Cleaned, Error> {
+    pub fn clear_bucket(&self, _lock: &StoreLock, bucket: &str) -> Result<Cleaned, Error> {
         let mut cleaned = Cleaned::default();
-        self.clear_dir(lock, &self.root().join(bucket), &mut cleaned)?;
+        self.clear_dir(&self.root().join(bucket), &mut cleaned)?;
         Ok(cleaned)
     }
 
-    fn clear_dir(&self, _lock: &StoreLock, dir: &Path, cleaned: &mut Cleaned) -> Result<(), Error> {
+    fn clear_dir(&self, dir: &Path, cleaned: &mut Cleaned) -> Result<(), Error> {
         let list = entries(dir)?;
         let names: HashSet<&str> = list.iter().map(|(_, n)| n.as_str()).collect();
         for (path, name) in &list {
             if Path::new(name).extension().is_some_and(|e| e == "lock") {
+                continue;
+            }
+            // Each directory in it is a bucket with locks of its own.
+            if *path == self.root().join(TOOL_RUNS) {
+                for (bucket, _) in dirs(path)? {
+                    self.clear_dir(&bucket, cleaned)?;
+                }
                 continue;
             }
             // The marker of a shared directory has the lock of the directory.

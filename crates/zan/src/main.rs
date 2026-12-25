@@ -48,13 +48,14 @@ mod serve;
 #[cfg(unix)]
 mod setup;
 mod sync;
+mod tool;
 mod toolchain;
 mod update;
 mod watch;
 mod why_rebuild;
 
 use zan_cli::args::{
-    CacheCommand, Command, ElanCommand, GlobalArgs, SelfCommand, ToolchainCommand,
+    CacheCommand, Command, ElanCommand, GlobalArgs, SelfCommand, ToolCommand, ToolchainCommand,
 };
 use zan_cli::{OverrideError, Personality};
 use zan_errors::{Diagnostic, Exit};
@@ -105,6 +106,7 @@ const AVAILABLE: &[&str] = &[
     "self install",
     "self uninstall",
     "elan restore",
+    "tool run",
     "doctor",
     "generate-shell-completion",
     "help",
@@ -221,6 +223,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Check(args) => lint::run(lint::Tool::Check, &args, &cli.global, &out),
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         Command::Watch(args) => watch::run(&args, &cli.global, &out),
+        Command::Tool(ToolCommand::Run { tool, args }) => tool::run(&tool, &args, &cli.global),
         Command::Pack(args) if args.command.is_none() => {
             out.finish(pack::run(&args, &cli.global, &out))
         }

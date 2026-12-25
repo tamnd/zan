@@ -546,7 +546,11 @@ pub(crate) fn note_project(cx: &Context, dir: &Path, toolchain: &str) {
 
 /// Make the command for `program`, with its environment. `args` is the
 /// command line of the proxy: the proxy looks at it, but does not add it.
-fn prepare(program: &str, args: &[OsString], global: &GlobalArgs) -> Result<Prepared, Diagnostic> {
+pub(crate) fn prepare(
+    program: &str,
+    args: &[OsString],
+    global: &GlobalArgs,
+) -> Result<Prepared, Diagnostic> {
     let argv0 = args.first().map_or(OsStr::new(""), OsString::as_os_str);
     let cx = Context::new(global)?;
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;

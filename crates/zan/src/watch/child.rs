@@ -1,5 +1,5 @@
-//! The run of Lake for `zan watch`, and the way to stop it with all the
-//! processes that it started.
+//! The run of Lake for `zan watch` and `zan tool run`, and the way to stop
+//! it with all the processes that it started.
 //!
 //! On Unix, Lake runs in a new process group, and zan sends each signal to
 //! the whole group, so the `lean` processes of Lake stop too. Ctrl-C in
@@ -20,7 +20,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 const GRACE: Duration = Duration::from_secs(5);
 
 /// Whether zan got Ctrl-C or a signal to end.
-pub(super) fn stopped() -> bool {
+pub(crate) fn stopped() -> bool {
     STOP.load(Ordering::Relaxed)
 }
 
@@ -28,7 +28,7 @@ pub(super) fn stopped() -> bool {
 /// [`stopped`], and zan then stops Lake and exits. A signal that was
 /// ignored when zan started, as with `nohup`, stays ignored.
 #[cfg(unix)]
-pub(super) fn catch_stop() {
+pub(crate) fn catch_stop() {
     let catch = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
@@ -54,7 +54,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 /// Catch Ctrl-C, Ctrl-Break and the close of the console: they set the
 /// flag of [`stopped`].
 #[cfg(windows)]
-pub(super) fn catch_stop() {
+pub(crate) fn catch_stop() {
     #[allow(unsafe_code, reason = "the console API of Windows has no safe wrapper")]
     // SAFETY: the handler only stores to an atomic. Windows calls it on
     // its own thread.
@@ -77,11 +77,11 @@ extern "system" fn on_console(kind: u32) -> windows_sys::core::BOOL {
 
 /// Other systems: Ctrl-C stops zan, and Lake can go on.
 #[cfg(not(any(unix, windows)))]
-pub(super) fn catch_stop() {}
+pub(crate) fn catch_stop() {}
 
 /// A running Lake.
 #[derive(Debug)]
-pub(super) struct Build {
+pub(crate) struct Build {
     child: Child,
     #[cfg(windows)]
     job: Option<Job>,
@@ -89,7 +89,7 @@ pub(super) struct Build {
 
 impl Build {
     /// Start `command` in a new process group (Unix) or a job (Windows).
-    pub(super) fn start(mut command: Command) -> io::Result<Self> {
+    pub(crate) fn start(mut command: Command) -> io::Result<Self> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
@@ -117,7 +117,7 @@ impl Build {
 
     /// Whether Lake has exited. On Unix, zan does not collect the exit
     /// yet, so the process group stays for [`Build::finish`].
-    pub(super) fn exited(&mut self) -> bool {
+    pub(crate) fn exited(&mut self) -> bool {
         #[cfg(unix)]
         {
             self.exited_unix()
@@ -158,7 +158,7 @@ impl Build {
 
     /// After Lake exited: end the processes that it left, and give its
     /// exit status.
-    pub(super) fn finish(mut self) -> io::Result<ExitStatus> {
+    pub(crate) fn finish(mut self) -> io::Result<ExitStatus> {
         self.kill_all();
         self.child.wait()
     }
@@ -166,7 +166,7 @@ impl Build {
     /// Stop Lake and all the processes that it started, and give its exit
     /// status. On Unix, the group first gets `SIGTERM`. If Lake does not
     /// exit in 5 s, or other processes stay, they get `SIGKILL`.
-    pub(super) fn stop(mut self) -> io::Result<ExitStatus> {
+    pub(crate) fn stop(mut self) -> io::Result<ExitStatus> {
         #[cfg(unix)]
         {
             self.signal(libc::SIGTERM);

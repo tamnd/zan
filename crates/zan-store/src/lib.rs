@@ -55,6 +55,7 @@ mod shared_dir;
 mod store;
 mod tree;
 mod usage;
+mod work;
 
 pub use adopt::Adopted;
 pub use checkout::Checkout;
@@ -68,6 +69,7 @@ pub use shared_dir::{SHARED_LOCK_EXT, SHARED_MARKER_EXT, SharedBuild, SharedDir,
 pub use store::{OBJECT_MTIME, Object, Staging, Store};
 pub use tree::{Entry, Node, Reason, Tree, TreeError};
 pub use usage::{BucketUsage, DirUsage, StoreUsage, Usage, disk_usage, store_usage};
+pub use work::WorkDir;
 
 /// The layout version of the top level of the store, in the `VERSION` file.
 pub const VERSION: u32 = 1;
@@ -98,6 +100,13 @@ pub const LAKE: &str = "lake-v1";
 /// The directory of the answers of the `lake` proxy, for example the
 /// output of `lake --version` for each toolchain.
 pub const LAKE_PROXY: &str = "lake-proxy-v1";
+
+/// The directory of the tools that zan downloads or builds.
+pub const TOOLS: &str = "tools-v1";
+
+/// The tools that `zan tool run` built. It has one bucket of shared
+/// directories (see [`SharedDir`]) for each toolchain.
+pub const TOOL_RUNS: &str = "tools-v1/run";
 
 /// The directory of small indexes and cached answers, for example the
 /// answers of the Reservoir API in `index-v1/reservoir/` and the Mathlib
