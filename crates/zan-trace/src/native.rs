@@ -15,7 +15,9 @@
 //! 1. The static library of a library has the object files of the modules
 //!    of its globs and of the modules that they import from the same
 //!    library, an import before its importer. Lake compares the libraries by
-//!    name. From v4.38, Lake first sorts the modules of the globs by name.
+//!    name. From v4.38, Lake first sorts the modules of the globs with
+//!    `Name.lt`, so `A.C` comes before `A.B.D`. Before, they have the order
+//!    of the directory entries.
 //! 2. An object file comes from the `.c` file of its module. Its trace has
 //!    the hash of the `.c` file, the toolchain (two times), the arguments of
 //!    `leanc`, and the platform. The trace of the module does not enter: a
@@ -71,13 +73,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use zan_hash::{Hash, str_hash};
-use zan_imports::{Header, Name, Part};
+use zan_imports::{Header, Name};
 
 use crate::ahead;
 use crate::epoch::Epoch;
 use crate::fetch::{self, Action, Item, Restore, Saved};
 use crate::file::parse_hash;
 use crate::module::{Toolchain, Unknown};
+use crate::name;
 use crate::probe;
 use crate::tree::BuildTrace;
 use crate::workspace::{
@@ -920,7 +923,7 @@ impl Context<'_> {
             glob.modules(&lib.src_dir, &mut roots);
         }
         if self.epoch == Some(Epoch::V4_38) {
-            roots.sort_by(name_cmp);
+            roots.sort_by(name::cmp);
         }
         for root in &roots {
             if find(ws, root) != [(p, l)] {
@@ -1077,13 +1080,4 @@ fn differs(ours: &BuildTrace, old: &BuildTrace) -> String {
     } else {
         format!("`{}` was `{}`", ours.caption, old.caption)
     }
-}
-
-/// `Name.cmp`: the parts from the root, a number before a string.
-fn name_cmp(a: &Name, b: &Name) -> std::cmp::Ordering {
-    let key = |part: &Part| match part {
-        Part::Num(n) => (0, n.len(), n.clone()),
-        Part::Str(s) => (1, 0, s.clone()),
-    };
-    a.parts().iter().map(key).cmp(b.parts().iter().map(key))
 }
