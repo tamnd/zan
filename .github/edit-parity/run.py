@@ -80,6 +80,8 @@ RESTORED = ("Unpacked", "Unpacking", "Reused", "Reusing")
 STOPPED = ("Ran", "Running")
 NO_BUILD = "needs to be rebuilt"
 WINDOWS = os.name == "nt"
+# An argument of the linker that works. The clang of Lean for macOS has no libm.
+LINK_ARG = "-L/usr/lib" if sys.platform == "darwin" else "-lm"
 
 
 def run(cmd, cwd, env=None, check=True, timeout=1800):
@@ -271,7 +273,7 @@ roots = ["App.Own"]
 name = "app"
 root = "App"
 supportInterpreter = true
-moreLinkArgs = ["-lm"]
+moreLinkArgs = ["@LINK_ARG@"]
 """
 
 
@@ -360,8 +362,11 @@ class World:
         print(out[-1500:])
         if code != 0:
             sys.exit("the first build failed")
-        self.plan(None, targets, index=True)
-        if not (self.project / ".lake/zan-trace-index").exists():
+        plan, out = self.plan(None, targets, index=True)
+        if plan is None:
+            sys.exit(f"zan has no plan after the first build:\n{out[-4000:]}")
+        # zan has the trace index only on Unix.
+        if os.name == "posix" and not (self.project / ".lake/zan-trace-index").exists():
             sys.exit("zan plan made no trace index")
         delete_dir(self.base)
         copy(self.live, self.base)
@@ -410,7 +415,7 @@ class World:
             for file, text in EXE.items():
                 put(self.project / file, text)
             path = self.project / "lakefile.toml"
-            put(path, ensure_newline(read(path)) + EXE_TOML)
+            put(path, ensure_newline(read(path)) + EXE_TOML.replace("@LINK_ARG@", LINK_ARG))
         put(self.project / "lean-toolchain", f"leanprover/lean4:{self.args.lean}\n")
         code, out = self.lake(None, "update")
         if code != 0:
@@ -688,7 +693,7 @@ class Editor:
                 ("moreLeancArgs", r.choice(['["-O1"]', '["-DZAN=1"]', '["-O2", "-g"]', "[]"])),
                 ("buildType", r.choice(['"debug"', '"minSizeRel"', '"relWithDebInfo"', '"release"'])),
                 ("weakLeancArgs", '["-DZAN_WEAK"]'),
-                ("moreLinkArgs", '["-lm"]'),
+                ("moreLinkArgs", f'["{LINK_ARG}"]'),
             ]
         if x < 0.5 or not libs:
             key, value = r.choice(both + top)
@@ -716,7 +721,7 @@ class Editor:
         exe = r.choice(["tool", "app"])
         key, value = r.choice([
             ("supportInterpreter", r.choice(["true", "false"])),
-            ("moreLinkArgs", r.choice(['["-lm"]', '["-L."]', "[]"])),
+            ("moreLinkArgs", r.choice([f'["{LINK_ARG}"]', '["-L."]', "[]"])),
             ("weakLinkArgs", '["-L./weak"]'),
             ("moreLeancArgs", r.choice(['["-O1"]', '["-DZAN=1"]', "[]"])),
             ("buildType", r.choice(['"debug"', '"minSizeRel"', '"release"'])),
@@ -1403,7 +1408,8 @@ def script(world, seed, only=None, logs=None):
                 result["faults"].append((name, kind, "-", f"the project: zan: {says[0]}, Lake: {says[1]}"))
 
     def index(name, plan, text):
-        """The plan with the trace index must be the same."""
+        """The plan with the trace index must be the same. On Windows zan has
+        no index, so this only makes the plan a second time."""
         other, out[f"{name}-index"] = world.plan(cache, targets, index=True)
         same = other == plan if plan is not None else other is None and cannot(None, text) == cannot(None, out[f"{name}-index"])
         if not same:
