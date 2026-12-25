@@ -18,7 +18,8 @@ name: old_leantar
 #
 # The job `names` checks the names for each Mathlib tag of v4.25.0-rc2 to
 # v4.29.1, on Linux (.github/old-leantar/names.sh). It needs a long time,
-# so it runs only when someone starts the workflow by hand.
+# so it runs only when someone starts the workflow by hand. With the input
+# `names-only`, only that job runs.
 #
 # Mathlib's own `get` runs with the real Lake of the toolchain, as the
 # `lake` proxy of zan would run `zan cache get` in its place. It reads the
@@ -36,6 +37,11 @@ on:
       - .github/old-leantar/**
       - .github/workflows/old-leantar.yml
   workflow_dispatch:
+    inputs:
+      names-only:
+        description: Run only the job `names`
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -52,6 +58,7 @@ env:
 jobs:
   compare:
     name: ${{ matrix.os }}, Mathlib ${{ matrix.mathlib }}
+    if: ${{ !inputs.names-only }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
