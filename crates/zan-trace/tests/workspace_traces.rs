@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 use zan_imports::Name;
 use zan_trace::{
-    Action, Class, ExeLink, Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue,
-    Package, Report, Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace,
+    Action, Class, Copies, ExeLink, Executable, Glob, KnownDep, LeanOptions, Library, Native,
+    OptionValue, Package, Report, Restore, Shown, Target, Toolchain, TraceFile, Unknown, Workspace,
     trace_workspace,
 };
 
@@ -74,6 +74,7 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
         bin_dir: dir.to_path_buf(),
         cache_read: false,
         cache_write: false,
+        copies: Copies::Needed,
         libs,
         exes: Vec::new(),
         extern_libs: false,
@@ -1035,6 +1036,48 @@ fn a_module_only_in_the_lake_cache_restores() {
         action_of(&reports, "Pmod.A"),
         &Action::MayBuild(vec![Name::parse("Dep")])
     );
+}
+
+/// With the cache on, Lake takes an artifact that is not in the build
+/// directory from the cache, and copies only the `.ilean` file, or each
+/// file with `restoreAllArtifacts`.
+#[test]
+fn a_file_that_lake_takes_from_its_cache_is_no_work() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let trace = dir.path().join("dep").join("Dep.trace");
+    let cache = dir.path().join("lake-cache");
+    let arts = cache.join("artifacts");
+    std::fs::create_dir_all(&arts).unwrap();
+    let mut files = Vec::new();
+    for (path, hash) in artifacts(&trace) {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let ext = name.split_once('.').unwrap().1.to_owned();
+        std::fs::copy(&path, arts.join(format!("{hash}.{ext}"))).unwrap();
+        files.push((ext, path));
+    }
+    let mut ws = workspace(dir.path(), tag);
+    ws.lake_cache = cache;
+    (ws.packages[0].cache_read, ws.packages[0].cache_write) = (true, true);
+    assert_eq!(action_of(&trace_workspace(&ws), "Dep"), &Action::UpToDate);
+    let restores = Action::Restores(Restore::Cache(trace, Shown::Replayed));
+    assert!(files.iter().any(|(ext, _)| ext == "ilean") && files.len() > 2);
+    for (ext, path) in &files {
+        let kept = std::fs::read(path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for copies in [Copies::Needed, Copies::All] {
+            ws.packages[0].copies = copies;
+            let reports = trace_workspace(&ws);
+            let expected = if copies == Copies::All || ext == "ilean" {
+                &restores
+            } else {
+                &Action::UpToDate
+            };
+            assert_eq!(action_of(&reports, "Dep"), expected, "{ext} {copies:?}");
+            assert_eq!(action_of(&reports, "Pmod.A"), &Action::UpToDate, "{ext}");
+        }
+        std::fs::write(path, kept).unwrap();
+    }
 }
 
 /// The `widget` directory of a ProofWidgets package with a replayed

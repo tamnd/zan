@@ -80,7 +80,10 @@
 //!    (`Workspace.enableArtifactCache?`): the package option
 //!    `enableArtifactCache`, else `LAKE_ARTIFACT_CACHE`, else the option of
 //!    the root. Lake reads the cache if the value is not `false`, and
-//!    writes to it (and looks there first) only if it is `true`.
+//!    writes to it (and looks there first) only if it is `true`. In the
+//!    same way, `restoreAllArtifacts` and `LAKE_RESTORE_ARTIFACTS` say
+//!    whether Lake copies each artifact to the build directory
+//!    (`Package.restoreAllArtifacts`).
 //! 6. `Config/Env.lean` and `Config/Workspace.lean` (`computeLakeCache`):
 //!    the cache is in `LAKE_CACHE_DIR`; an empty value means
 //!    `.lake/cache` in the root. The plan uses the value that the `lake`
