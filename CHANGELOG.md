@@ -20,6 +20,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - When you cannot write in the store, for example because it belongs to another user, the hint now says so. Before, it said that another zan process was running. `zan sync`, `zan cache get` and `zan plan` now also work there when they have nothing to write.
 - `zan new --mathlib=<commit>` now uses the Lean version of that Mathlib commit. Before, it took the newest stable Lean, so `zan cache get` then stopped with Z0403.
 - On Lean v4.38.0-rc2, `zan plan` no longer says that a static library builds again when nothing changed. This happened when the library has `globs` and modules in folders of different depth.
+- `zan plan` now says when Lake builds shared libraries for a module that loads them, as with `precompileModules`, also when an import of the module may build. Before, such a plan could say that it was exact and leave this work out.
 
 ### Added
 
