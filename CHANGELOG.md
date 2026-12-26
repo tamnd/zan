@@ -8,8 +8,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - `zan plan` now remembers what it read. With no change, a plan of all of Mathlib takes about 0.06 seconds, before it took 0.8 to 1.0. The first plan takes up to 0.3 seconds longer. `ZAN_TRACE_INDEX=0` turns this off.
 - With `ZAN_NO_SYNC=1`, as setup-zan sets it on GitHub runners, `zan toolchain install` is faster: 7.2 s in place of 10.5 s on `ubuntu-latest`. zan now downloads, unpacks and writes the files at the same time. A normal install, which makes sure that each file is on the disk, takes about as long as before.
-- On Lean v4.37.1, the `lake` proxy now answers `lake setup-file` itself by default when it can, with no run of Lake. In the other cases, Lake runs as before. To turn this off, set `ZAN_SETUP_FILE_NATIVE=off`.
-- `zan cache get`, `lake exe cache get` and `zan new --mathlib` now build zan's probe at their end on Lean v4.37.1, or with `ZAN_SETUP_FILE_NATIVE=on`. This runs once for each toolchain. zan does not do it in CI or with `-q` or `--json`, and never while the editor waits.
+- On Lean v4.36.0 and v4.37.1, the `lake` proxy now answers `lake setup-file` itself by default when it can, with no run of Lake. In the other cases, Lake runs as before. To turn this off, set `ZAN_SETUP_FILE_NATIVE=off`.
+- `zan cache get`, `lake exe cache get` and `zan new --mathlib` now build zan's probe at their end on Lean v4.36.0 and v4.37.1, or with `ZAN_SETUP_FILE_NATIVE=on`. This runs once for each toolchain. zan does not do it in CI or with `-q` or `--json`, and never while the editor waits.
 - The commands of zan that read a project now need Lean v4.30.0 or later. For an older project, `zan build`, `zan test`, `zan lint`, `zan update` and `zan cache get` only run Lake, and the others stop with Z0518. You can still install each Lean release and run it through zan.
 
 ### Fixed
