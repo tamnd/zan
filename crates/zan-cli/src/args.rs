@@ -300,7 +300,20 @@ pub enum Command {
     /// With `--offline`, zan and the git of Lake use no network, but a
     /// script in a lakefile can still use it.
     Build(BuildArgs),
+    // More facts about the trace index, which the help leaves out: up to 8
+    // kept answers lie beside it (`.lake/zan-trace-index-answer-*`). For
+    // all of Mathlib the index is about 14.9 MB. With them, a plan computes
+    // only the modules whose files changed. `lake clean` deletes only
+    // `.lake/build` and keeps them, and that is safe. With `--frozen` or a
+    // project that zan cannot write, zan reads the index but writes none.
+    // FUSE file systems also get no index.
     /// Show what a build would do, and do not do it.
+    ///
+    /// zan keeps a trace index in `.lake/zan-trace-index` of the root
+    /// package, and its kept answers beside it. You may delete these files,
+    /// or all of `.lake`, at any time. On Windows and on network file
+    /// systems, zan uses no index. `--no-index` or `ZAN_TRACE_INDEX=0`
+    /// turns it off.
     Plan(TargetsArgs),
     /// Tell which input of a module is different from the last build.
     WhyRebuild(WhyRebuildArgs),
@@ -763,7 +776,7 @@ pub struct TargetsArgs {
     /// Do not use the trace index in `.lake/zan-trace-index`. Compute the
     /// trace of each module from its files.
     ///
-    /// The index is used only when `ZAN_TRACE_INDEX=1`.
+    /// `ZAN_TRACE_INDEX=0` does the same.
     #[arg(long)]
     pub no_index: bool,
 }

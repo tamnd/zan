@@ -3,7 +3,7 @@
 //!
 //! [`Lakefile::parse`] reads a `lakefile.toml` with the rules of a Lake
 //! release. It gives the same configuration, the same defaults and the same
-//! errors as `loadTomlConfig` of that release, from Lean v4.8.0. The rules
+//! errors as `loadTomlConfig` of that release, from Lean v4.30.0. The rules
 //! changed in some releases, so the caller gives the release, which
 //! [`LakeVersion::of_toolchain`] gets from `lean-toolchain`.
 //!

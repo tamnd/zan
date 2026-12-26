@@ -1,4 +1,4 @@
-//! `Name.hash` and `Name.quickCmp` of Lean.
+//! `Name.hash`, `Name.quickCmp` and `Name.cmp` of Lean.
 //!
 //! Lake keeps the options of a module in a `NameMap`, which is
 //! `Std.TreeMap Name α Name.quickCmp` in every tag from v4.32.0 to
@@ -39,15 +39,38 @@ fn quick_cmp_aux(a: &[Part], b: &[Part]) -> Ordering {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Less,
         (Some(_), None) => Ordering::Greater,
-        (Some((x, a)), Some((y, b))) => {
-            let here = match (x, y) {
-                (Part::Num(x), Part::Num(y)) => cmp_digits(x, y),
-                (Part::Num(_), Part::Str(_)) => Ordering::Less,
-                (Part::Str(_), Part::Num(_)) => Ordering::Greater,
-                (Part::Str(x), Part::Str(y)) => x.cmp(y),
-            };
-            here.then_with(|| quick_cmp_aux(a, b))
-        }
+        (Some((x, a)), Some((y, b))) => cmp_part(x, y).then_with(|| quick_cmp_aux(a, b)),
+    }
+}
+
+/// Lean's `Name.cmp`, which `Name.lt` uses.
+///
+/// It goes to the front of the names first, so a name with fewer parts
+/// comes before a name with more parts: `A.C` is before `A.B.D`. Of names
+/// with as many parts, the first part that differs decides. But a number
+/// against a string decides at once, on the way to the front.
+pub(crate) fn cmp(a: &Name, b: &Name) -> Ordering {
+    cmp_parts(a.parts(), b.parts())
+}
+
+fn cmp_parts(a: &[Part], b: &[Part]) -> Ordering {
+    match (a.split_last(), b.split_last()) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some((x @ Part::Num(_), _)), Some((y @ Part::Str(_), _)))
+        | (Some((x @ Part::Str(_), _)), Some((y @ Part::Num(_), _))) => cmp_part(x, y),
+        (Some((x, a)), Some((y, b))) => cmp_parts(a, b).then_with(|| cmp_part(x, y)),
+    }
+}
+
+/// Compare one part of two names.
+fn cmp_part(a: &Part, b: &Part) -> Ordering {
+    match (a, b) {
+        (Part::Num(a), Part::Num(b)) => cmp_digits(a, b),
+        (Part::Num(_), Part::Str(_)) => Ordering::Less,
+        (Part::Str(_), Part::Num(_)) => Ordering::Greater,
+        (Part::Str(a), Part::Str(b)) => a.cmp(b),
     }
 }
 
@@ -101,5 +124,26 @@ mod tests {
             quick_cmp_aux(Name::parse("a").parts(), Name::parse("x.a").parts()),
             Ordering::Less
         );
+    }
+
+    /// The order is the one that Lean v4.38.0-rc2 gives with
+    /// `Array.qsort (·.lt ·)`.
+    #[test]
+    fn a_name_with_fewer_parts_comes_first() {
+        let sorted = [
+            num("Z", "2"),
+            num("A.B", "9"),
+            num("A.B", "10"),
+            Name::parse("Z"),
+            Name::parse("Extra.One"),
+            Name::parse("Extra.Two"),
+            Name::parse("Extra.Sub.Three"),
+            Name::parse("Extra.Two.A"),
+        ];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(cmp(a, b), i.cmp(&j), "{a} and {b}");
+            }
+        }
     }
 }

@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use crate::config;
@@ -249,9 +249,14 @@ impl Git {
     /// does not have it. git asks no remote. Only one blob is in memory at
     /// a time.
     ///
+    /// In a partial clone, `git cat-file` of git 2.39 to 2.44 stops at the
+    /// first missing blob. So git runs in an empty git directory with no
+    /// remote, and reads the objects of `git_dir`.
+    ///
     /// # Errors
     ///
-    /// git cannot start, it fails, or its output is not as expected.
+    /// git cannot start, it fails, it cannot read a blob that is there, or
+    /// its output is not as expected.
     pub fn read_blobs(
         &self,
         git_dir: &Path,
@@ -261,7 +266,10 @@ impl Git {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut cmd = self.git_dir_command(git_dir, &["cat-file", "--batch"]);
+        let objects = self.objects_dir(git_dir)?;
+        let empty = EmptyGitDir::new(ids[0].len() == 64)?;
+        let mut cmd = self.git_dir_command(&empty.0, &["cat-file", "--batch"]);
+        cmd.env("GIT_OBJECT_DIRECTORY", objects);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -279,12 +287,16 @@ impl Git {
         }
         // A thread writes the ids while this one reads, so that no pipe
         // fills up.
+        let mut missing = false;
         let read = std::thread::scope(|scope| {
             scope.spawn(move || {
                 // If git stops early, the read below gives the error.
                 let _ = stdin.write_all(input.as_bytes());
             });
-            let read = read_batch(&mut BufReader::new(stdout), ids.len(), &mut each);
+            let read = read_batch(&mut BufReader::new(stdout), ids.len(), &mut |i, blob| {
+                missing |= blob.is_none();
+                each(i, blob);
+            });
             if read.is_err() {
                 // git can wait for a reader, and the writer for git.
                 let _ = child.kill();
@@ -297,7 +309,14 @@ impl Git {
                 program: self.program().to_path_buf(),
                 source,
             })?;
-        if !output.status.success() {
+        // For a damaged blob, git writes an error, says "missing" and exits
+        // with 0.
+        let damaged = missing
+            && output
+                .stderr
+                .split(|&b| b == b'\n')
+                .any(|line| line.starts_with(b"error: "));
+        if damaged || !output.status.success() {
             return Err(failed("cat-file", &output));
         }
         read
@@ -364,12 +383,27 @@ impl Git {
         Ok(true)
     }
 
+    /// The full path of the objects of the repository at `git_dir`. It can
+    /// be in another directory, if `git_dir` is a `.git` file.
+    fn objects_dir(&self, git_dir: &Path) -> Result<PathBuf, Error> {
+        let mut dir = git_dir.join("objects");
+        if !dir.is_dir() {
+            let output = self.in_git_dir(git_dir, &["rev-parse", "--git-path", "objects"])?;
+            if !output.status.success() {
+                return Err(failed("rev-parse", &output));
+            }
+            dir = path_of(output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout));
+        }
+        // With a directory that git cannot read, each object is "missing".
+        fs::read_dir(&dir).map_err(Error::io("read", &dir))?;
+        std::path::absolute(&dir).map_err(Error::io("read", &dir))
+    }
+
     /// A local git command in the repository with its git directory at
     /// `git_dir`. git fetches no missing object.
     fn git_dir_command(&self, git_dir: &Path, args: &[&str]) -> Command {
-        let mut cmd = self.local();
-        cmd.env("GIT_NO_LAZY_FETCH", "1")
-            .args(["-c", "core.fsmonitor=false", "--git-dir"])
+        let mut cmd = self.local_no_fetch();
+        cmd.args(["-c", "core.fsmonitor=false", "--git-dir"])
             .arg(git_dir)
             .args(args);
         cmd
@@ -410,12 +444,11 @@ impl Git {
         index: Option<&Path>,
         args: &[&str],
     ) -> Result<Output, Error> {
-        let mut cmd = self.local();
+        let mut cmd = self.local_no_fetch();
         if let Some(index) = index {
             cmd.env("GIT_INDEX_FILE", index);
         }
-        cmd.env("GIT_NO_LAZY_FETCH", "1")
-            .args(["-c", "core.fsmonitor=false", "-C"])
+        cmd.args(["-c", "core.fsmonitor=false", "-C"])
             .arg(dir)
             .args(args)
             .stdin(Stdio::null());
@@ -485,6 +518,54 @@ pub(crate) fn failed(op: &'static str, output: &Output) -> Error {
         url: None,
         status: output.status.code(),
         stderr: clean_stderr(&output.stderr, None),
+    }
+}
+
+/// The path that git writes as `bytes`.
+#[cfg(unix)]
+fn path_of(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+/// The path that git writes as `bytes`.
+#[cfg(not(unix))]
+fn path_of(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
+}
+
+/// A git directory with no objects, no refs and no remote, in the temporary
+/// directory. The drop removes it.
+struct EmptyGitDir(PathBuf);
+
+impl EmptyGitDir {
+    /// With `sha256`, the object ids are SHA-256 and not SHA-1.
+    fn new(sha256: bool) -> Result<Self, Error> {
+        let path = std::env::temp_dir().join(format!("zan-git-dir-{}", crate::repo::unique()));
+        fs::create_dir(&path).map_err(Error::io("create directory", &path))?;
+        let dir = Self(path);
+        for name in ["objects", "refs"] {
+            let path = dir.0.join(name);
+            fs::create_dir(&path).map_err(Error::io("create directory", &path))?;
+        }
+        let write = |name: &str, text: &str| {
+            let path = dir.0.join(name);
+            fs::write(&path, text).map_err(Error::io("write", &path))
+        };
+        write("HEAD", "ref: refs/heads/main\n")?;
+        if sha256 {
+            write(
+                "config",
+                "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n",
+            )?;
+        }
+        Ok(dir)
+    }
+}
+
+impl Drop for EmptyGitDir {
+    fn drop(&mut self) {
+        zan_fs::clean_dir(&self.0);
     }
 }
 

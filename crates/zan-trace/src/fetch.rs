@@ -33,7 +33,12 @@
 //!    artifact that is not in the cache. zan does not use the network, so
 //!    this is unknown.
 //! 6. A package that can write to the cache (`enableArtifactCache = true`)
-//!    looks in the cache first (rule 3), then checks rule 1.
+//!    looks in the cache first (rule 3), then checks rule 1. If the cache
+//!    has the artifacts, Lake uses them from there. Of the files that are
+//!    not in the build directory, it copies there only the `.ilean` file
+//!    (`Module.restoreNeededArtifacts`), or each file if the package has
+//!    `restoreAllArtifacts = true`. So a module with a missing `.olean`
+//!    file can be up to date.
 //!
 //! # The hashes that the importers get
 //!
@@ -72,7 +77,7 @@ use crate::file::{TraceFile, parse_hash, read_hash_file};
 use crate::import::ModuleArtifacts;
 use crate::module::Unknown;
 use crate::probe;
-use crate::workspace::{Package, module_path};
+use crate::workspace::{Copies, Package, module_path};
 
 /// What `lake build` does with a module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +252,7 @@ pub(crate) fn fetch(
     if m.pkg.cache_write
         && let Some(found) = lookup(m, cache, input_hash, saved)?
     {
-        return Ok(found.into_fetched(hash_ok && missing(m).is_none(), replays(saved, input_hash)));
+        return Ok(found.into_fetched(hash_ok && !copies(m), replays(saved, input_hash)));
     }
     let why = if hash_ok {
         match missing(m) {
@@ -328,6 +333,16 @@ impl Item<'_> {
 /// The first artifact of `Module.checkArtifactsExist` that is not there.
 fn missing(m: &Item<'_>) -> Option<PathBuf> {
     m.required().into_iter().find(|f| !probe::exists(f))
+}
+
+/// Whether Lake copies a file from its artifact cache to the build
+/// directory for a module with its artifacts in the cache, if the package
+/// writes to the cache.
+fn copies(m: &Item<'_>) -> bool {
+    match m.pkg.copies {
+        Copies::Needed => !probe::exists(&m.lib("ilean")),
+        Copies::All => missing(m).is_some(),
+    }
 }
 
 /// Why the module is not up to date whatever its input hash is: an

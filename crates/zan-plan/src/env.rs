@@ -18,6 +18,8 @@ pub struct LakeEnv {
     pub cache_dir: OsString,
     /// `LAKE_ARTIFACT_CACHE`, if Lake can read it as a Boolean.
     pub artifact_cache: Option<bool>,
+    /// `LAKE_RESTORE_ARTIFACTS`, if Lake can read it as a Boolean.
+    pub restore_artifacts: Option<bool>,
     /// `LAKE_NO_CACHE`: Lake downloads no build of a dependency.
     pub no_cache: bool,
     /// Whether `ELAN_TOOLCHAIN` is set and not empty. Lake looks for a
@@ -41,6 +43,7 @@ impl LakeEnv {
         Some(LakeEnv {
             cache_dir: get("LAKE_CACHE_DIR")?,
             artifact_cache: flag("LAKE_ARTIFACT_CACHE"),
+            restore_artifacts: flag("LAKE_RESTORE_ARTIFACTS"),
             no_cache: flag("LAKE_NO_CACHE").unwrap_or(false),
             elan_toolchain: get("ELAN_TOOLCHAIN").is_some_and(|v| !v.is_empty()),
             deployment_target: get("MACOSX_DEPLOYMENT_TARGET")
@@ -111,12 +114,14 @@ mod tests {
         let e = env(&[
             ("LAKE_CACHE_DIR", "/c"),
             ("LAKE_ARTIFACT_CACHE", "off"),
+            ("LAKE_RESTORE_ARTIFACTS", "yes"),
             ("LAKE_NO_CACHE", "maybe"),
             ("ELAN_TOOLCHAIN", "v4.36.0"),
         ])
         .unwrap_or_else(|| panic!("no env"));
         assert_eq!(e.lake_cache(root), Path::new("/c"));
         assert_eq!(e.artifact_cache, Some(false));
+        assert_eq!(e.restore_artifacts, Some(true));
         assert!(!e.no_cache);
         assert!(e.elan_toolchain);
         assert_eq!(e.deployment_target, None);

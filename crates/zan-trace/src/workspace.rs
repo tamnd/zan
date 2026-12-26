@@ -232,6 +232,9 @@ pub struct Package {
     /// `Package.isArtifactCacheWritable`: Lake saves the artifacts in its
     /// artifact cache, and looks there first.
     pub cache_write: bool,
+    /// The files that Lake copies from its artifact cache to the build
+    /// directory, with [`Package::cache_write`].
+    pub copies: Copies,
     /// The libraries, in the order of the configuration.
     pub libs: Vec<Library>,
     /// The executables, in the order of the configuration.
@@ -620,6 +623,16 @@ pub fn cache_may_have_outputs(lake_cache: &Path, package: &str) -> bool {
         Ok(mut entries) => entries.next().is_some(),
         Err(e) => e.kind() != ErrorKind::NotFound,
     }
+}
+
+/// The files of a module with its artifacts in Lake's artifact cache that
+/// Lake copies to the build directory (`Package.restoreAllArtifacts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Copies {
+    /// Only the `.ilean` file. Lake uses the others from the cache.
+    Needed,
+    /// Each file: `restoreAllArtifacts = true`.
+    All,
 }
 
 /// A module of the workspace.

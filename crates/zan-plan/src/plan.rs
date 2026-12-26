@@ -426,6 +426,7 @@ fn plan_by(
     let mut plan = sort(loaded, &reports);
     let needed = package_rest(loaded, &reports);
     rest.add(&needed.rest);
+    native_rest(&loaded.workspace, &reports, &mut rest);
     let unknown = link(loaded, &reports, &mut rest, &mut plan);
     plan.half_planned = needed.half_planned(&unknown);
     plan.not_planned = rest.not_planned;
@@ -564,6 +565,61 @@ fn package_rest(loaded: &Loaded, reports: &[Report]) -> Needed {
         }
     }
     out
+}
+
+/// The shared libraries that Lake loads into a module that it builds, may
+/// build or restores, and that zan does not plan: one line in `rest` for
+/// each. Lake builds them before it reads the trace of the module
+/// (`Module.recFetchSetup` and `Module.fetchImportLibs` in
+/// `src/lake/Lake/Build/Module.lean`), also with `--no-build`.
+///
+/// When zan can compute the trace of such a module, the module is unknown
+/// (see [`zan_trace::Unknown::NativeLibs`]). An import that may build stops
+/// zan before that, so without these lines the plan would leave out the
+/// object files of the shared libraries with no word.
+fn native_rest(ws: &zan_trace::Workspace, reports: &[Report], rest: &mut Rest) {
+    let mut all = ws
+        .packages
+        .iter()
+        .flat_map(|p| p.libs.iter().chain(p.exes.iter().map(|e| &e.lib)));
+    if !all.any(|l| l.precompile_imports || l.should_precompile || l.native_libs.is_some()) {
+        return;
+    }
+    let lib_of = |r: &Report| {
+        let pkg = ws
+            .packages
+            .iter()
+            .find(|p| r.package.as_ref() == Some(&p.name))?;
+        let name = r.library.as_ref()?;
+        let mut libs = pkg.libs.iter().chain(pkg.exes.iter().map(|e| &e.lib));
+        Some((pkg, libs.find(|l| &l.name == name)?))
+    };
+    let mut precompiled: Vec<(&zan_trace::Package, &zan_trace::Library)> = Vec::new();
+    for (pkg, lib) in reports.iter().filter_map(lib_of) {
+        if lib.should_precompile && !precompiled.iter().any(|(_, l)| std::ptr::eq(*l, lib)) {
+            precompiled.push((pkg, lib));
+        }
+    }
+    let runs = |r: &&Report| !matches!(r.action, Action::UpToDate | Action::Unknown(_));
+    for (pkg, lib) in reports.iter().filter(runs).filter_map(lib_of) {
+        if lib.precompile_imports {
+            rest.line(format!(
+                "the shared libraries that the modules of {} of {} load, as {} precompiles its imports",
+                lib.name, pkg.name, lib.name
+            ));
+        }
+        if let Some(what) = &lib.native_libs {
+            rest.line(format!("{what} of {} of {}", lib.name, pkg.name));
+        }
+        // A module of another library loads a precompiled import with
+        // its whole library.
+        for (p, l) in precompiled.iter().filter(|(_, l)| !std::ptr::eq(*l, lib)) {
+            rest.line(format!(
+                "the shared library of {} of {}, which is precompiled, if a module of another library imports it",
+                l.name, p.name
+            ));
+        }
+    }
 }
 
 /// Put each module in its list.
@@ -927,6 +983,62 @@ mod tests {
         let needed = package_rest(&loaded, &reports[1..]);
         assert_eq!(needed.rest, Rest::default());
         assert_eq!(needed.half_planned(&[]), Vec::<Name>::new());
+    }
+
+    /// Lake builds the shared libraries that a module loads before it reads
+    /// the trace of the module, also with `--no-build`. So a module that may
+    /// build, builds or restores gets a line in `not_planned` for them. An
+    /// unknown module or one that is up to date gets none.
+    #[test]
+    fn the_shared_libraries_that_a_module_loads_are_not_planned() {
+        let mut loaded = crate::config::loaded(&[(
+            "app",
+            r#""lean_libs": [{"name": "Loose", "precompileModules": true},
+                {"name": "Pre", "precompileLibrary": true},
+                {"name": "Dyn", "dynlibs": ["d"]}, {"name": "App"}]"#,
+        )]);
+        let with = |module: &str, library: &str, action: Action| Report {
+            action,
+            ..builds(module, "app", library)
+        };
+        let lines = |loaded: &Loaded, reports: &[Report]| {
+            let mut rest = Rest::default();
+            native_rest(&loaded.workspace, reports, &mut rest);
+            rest.not_planned
+        };
+        let may = || Action::MayBuild(vec![Name::parse("Dep.Tool")]);
+        let loose = "the shared libraries that the modules of Loose of app load, \
+                     as Loose precompiles its imports";
+        let pre = "the shared library of Pre of app, which is precompiled, \
+                   if a module of another library imports it";
+        let native = || Action::Unknown(zan_trace::Unknown::NativeLibs(String::new()));
+        assert_eq!(lines(&loaded, &[with("Loose.A", "Loose", may())]), [loose]);
+        assert_eq!(
+            lines(&loaded, &[with("Loose.A", "Loose", native())]),
+            Vec::<String>::new()
+        );
+        let reports = [
+            with("Pre.A", "Pre", Action::UpToDate),
+            with("App", "App", may()),
+        ];
+        assert_eq!(lines(&loaded, &reports), [pre]);
+        assert_eq!(lines(&loaded, &reports[..1]), Vec::<String>::new());
+        let reports = [with("Pre.A", "Pre", may())];
+        assert_eq!(lines(&loaded, &reports), Vec::<String>::new());
+        let reports = [with("Dyn.A", "Dyn", Action::Builds(String::new()))];
+        assert_eq!(
+            lines(&loaded, &reports),
+            ["the dynlibs and plugins d of Dyn of app"]
+        );
+
+        // The plan of the library `Loose` is then not exact.
+        let reports = vec![with("Loose.A", "Loose", may())];
+        let trace = |_: &zan_trace::Workspace| reports;
+        let plan = plan_by(&mut loaded, &["Loose".to_owned()], trace)
+            .unwrap()
+            .0;
+        assert_eq!(plan.not_planned, [loose]);
+        assert!(!plan.is_exact());
     }
 
     /// The plan of the library `A`, which needs the static library of `B`,

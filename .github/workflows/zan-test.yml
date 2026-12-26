@@ -1,10 +1,10 @@
 name: zan_test
 
 # With no `drivers` in `zan.toml`, `zan test` must be `lake test`: the same exit
-# code, stdout and stderr. The job runs both with real toolchains, from Lean
-# v4.8.0 to the newest release candidate, for each kind of test driver. It also
-# runs several drivers from `zan.toml`, and compares `zan lint` and `zan check`
-# with `lake lint` and `lake check`. See .github/zan-test/run.py.
+# code, stdout and stderr. The job runs both with real toolchains, for each kind
+# of test driver. It also runs several drivers from `zan.toml`, and compares
+# `zan lint` and `zan check` with `lake lint` and `lake check`. See
+# .github/zan-test/run.py.
 on:
   pull_request:
     paths:
@@ -36,16 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            elan: elan-x86_64-unknown-linux-gnu.tar.gz
-            sha256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
-          - os: macos-latest
-            elan: elan-aarch64-apple-darwin.tar.gz
-            sha256: 168e74a381e01c4d6d322f04dc72ab08fec416cbfb3aaa7805f209231f61acf6
-          - os: windows-latest
-            elan: elan-x86_64-pc-windows-msvc.zip
-            sha256: 299606d5465efeb44be5601366c4867e668ca0bad96cf3d4e25654f8e271853c
+        os: [ubuntu-latest, macos-latest, windows-latest]
     defaults:
       run:
         shell: bash
@@ -57,25 +48,6 @@ jobs:
         with:
           save-if: false
       - run: cargo build --release --locked -p zan
-      # zan has no SHA-256 for these two releases, so it does not install them.
-      - name: Install Lean v4.8.0 and v4.9.0 with elan
-        env:
-          ELAN: ${{ matrix.elan }}
-          SHA256: ${{ matrix.sha256 }}
-        run: |
-          mkdir "$RUNNER_TEMP/elan" && cd "$RUNNER_TEMP/elan"
-          curl -fsSL --retry 5 -O "https://github.com/leanprover/elan/releases/download/v4.5.0/$ELAN"
-          sum=$(python -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$ELAN")
-          [ "$sum" = "$SHA256" ]
-          case "$ELAN" in
-            # The bash of a Windows runner has no `unzip`.
-            *.zip) python -I -m zipfile -e "$ELAN" . ;;
-            *) tar -xzf "$ELAN" ;;
-          esac
-          ./elan-init -y --no-modify-path --default-toolchain none
-          for version in v4.8.0 v4.9.0; do
-            "$HOME/.elan/bin/elan" toolchain install "leanprover/lean4:$version"
-          done
       # `lake check` needs bubblewrap, and Ubuntu lets no program make a
       # sandbox without root by default.
       - name: Give lake check its sandbox

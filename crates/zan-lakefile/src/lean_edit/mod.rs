@@ -419,8 +419,7 @@ fn requires(text: &str, tokens: &[Token]) -> Vec<Found> {
 }
 
 /// The name and the revision of one `require`, from the tokens after the
-/// keyword. The syntax is `depSpec` of `Lake/DSL/Syntax.lean` (v4.37.0)
-/// and `Lake/DSL/Require.lean` (v4.9.0).
+/// keyword. The syntax is `depSpec` of `Lake/DSL/Syntax.lean` (v4.37.0).
 fn read_require(text: &str, cmd: &[Token]) -> (Option<LeanName>, Rev) {
     let tok = |i: usize| cmd.get(i);
     let sym = |i: usize, s: &str| {
@@ -520,8 +519,7 @@ fn read_require(text: &str, cmd: &[Token]) -> (Option<LeanName>, Rev) {
 /// adds it (spec 08.2.5).
 ///
 /// The rules are those of [`Lakefile::add_require`](crate::Lakefile::add_require):
-/// a Reservoir package needs Lake v4.10.0 or later, and `copy` needs
-/// v4.35.0 or later. From v4.10.0 the name is a string, as in Lake's
+/// `copy` needs Lake v4.35.0 or later. The name is a string, as in Lake's
 /// documentation.
 ///
 /// ```
@@ -541,7 +539,7 @@ pub fn lean_require_line(new: &NewRequire, lake: LakeVersion) -> Result<String, 
     let want = wanted(lake, new, None)?;
     let mut line = String::from("require ");
     let name = match want.name.parts() {
-        [NamePart::Str(s)] if lake.at_least(10) => quote(s),
+        [NamePart::Str(s)] => quote(s),
         _ => want.name.to_string(),
     };
     match &new.source {

@@ -23,7 +23,7 @@ use zan_manifest::{DEFAULT_MANIFEST_FILE, PackageEntry};
 use zan_resolver::origin::{Known, Origin, origins};
 use zan_resolver::{ConfigLang, InputVer, RequireSource, UpdateEpoch};
 use zan_version::lake::ToolchainVer;
-use zan_workspace::{DEFAULT_PACKAGES_DIR, Found, ReadError, config_of_toml, lake_name};
+use zan_workspace::{DEFAULT_PACKAGES_DIR, Found, config_of_toml, lake_name};
 
 use crate::screen::clean;
 use crate::toolchain::Context;
@@ -259,28 +259,15 @@ impl Graph {
     pub(crate) fn read(found: &Found) -> Result<Graph, Diagnostic> {
         let ws = found.dir.as_path();
         let toolchain = read_toolchain(ws);
-        let lake = toolchain
-            .as_deref()
-            .map_or(Some(LakeVersion::NEWEST), LakeVersion::of_toolchain);
+        let lake = zan_workspace::lake_version(toolchain.as_deref())?;
         let epoch = toolchain
             .as_deref()
             .and_then(|t| UpdateEpoch::of_toolchain(&ToolchainVer::parse(t)));
         let config_file = found.config_file();
         let config = match found.lang {
-            ConfigLang::Toml => {
-                let Some(lake) = lake else {
-                    return Err(ReadError::OldLake {
-                        toolchain: toolchain.unwrap_or_default(),
-                    }
-                    .to_diagnostic());
-                };
-                Some(toml_config(ws, config_file, lake)?)
-            }
+            ConfigLang::Toml => Some(toml_config(ws, config_file, lake)?),
             ConfigLang::Lean => None,
         };
-        // A Lake before v4.8 reads no `lakefile.toml`. zan reads them as
-        // the oldest Lake that does.
-        let lake = lake.unwrap_or(LakeVersion::OLDEST);
         let manifest_file = config
             .as_ref()
             .and_then(|c| c.manifest_file.clone())

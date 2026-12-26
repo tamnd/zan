@@ -15,7 +15,7 @@ use std::time::Duration;
 use zan_hash::Hash;
 use zan_imports::Name;
 use zan_trace::{
-    Action, Epoch, ExeInputs, ExeLink, Executable, Glob, IndexConfig, Input, InputValue,
+    Action, Copies, Epoch, ExeInputs, ExeLink, Executable, Glob, IndexConfig, Input, InputValue,
     LeanOptions, Library, Link, Make, Native, NativeReports, OptionValue, Package, Report,
     StaticLib, Target, Toolchain, TraceFile, Workspace, exe_trace, trace_native, trace_workspace,
     trace_workspace_with,
@@ -119,6 +119,7 @@ fn package(root: &Path, name: &str, libs: Vec<Library>) -> Package {
         bin_dir: build.join("bin"),
         cache_read: false,
         cache_write: false,
+        copies: Copies::Needed,
         libs,
         exes: Vec::new(),
         extern_libs: false,

@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 use zan_imports::Name;
 use zan_probe::{Probe, ProbeOutput, Request};
 use zan_trace::{
-    ExeLink, Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue, Package,
-    Toolchain, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, Workspace, is_checked_for_facets,
+    Copies, ExeLink, Executable, Glob, KnownDep, LeanOptions, Library, Native, OptionValue,
+    Package, Toolchain, UNKNOWN_WIDGET_LAKEFILE, WIDGET_TARGET, Workspace, is_checked_for_facets,
     is_known_widget_lakefile, lakefile_digest,
 };
 use zan_workspace::{ConfigAt, ConfigReader, PackageConfig, PackageState, ReadError};
@@ -269,6 +269,10 @@ pub fn load<S: BuildHasher>(
         .env
         .artifact_cache
         .or_else(|| option_flag(root.package(), "enableArtifactCache"));
+    let ws_restore = setup
+        .env
+        .restore_artifacts
+        .or_else(|| option_flag(root.package(), "restoreAllArtifacts"));
     let platform_target = setup.platform.clone().or_else(|| {
         root.json()
             .get("probe")
@@ -280,7 +284,7 @@ pub fn load<S: BuildHasher>(
         .as_ref()
         .map_or(cfg!(windows), |t| t.contains("windows"));
     let read = |dir: &Path, name: &Name, output: &ProbeOutput| {
-        let mut read = package(dir, name, output, ws_cache)?;
+        let mut read = package(dir, name, output, (ws_cache, ws_restore))?;
         natives(&mut read.package, output, windows);
         Ok::<_, Error>(read)
     };
@@ -529,12 +533,13 @@ pub(crate) fn spec_name(text: &str) -> Name {
 
 /// A package from the output of the probe, and what the plan does not
 /// plan for it. `base` is the name that the workspace gives the package
-/// (`Package.baseName`). `ws_cache` is `Workspace.enableArtifactCache?`.
+/// (`Package.baseName`). `ws` are `Workspace.enableArtifactCache?` and
+/// `Workspace.restoreAllArtifacts?`.
 fn package(
     dir: &Path,
     base: &Name,
     output: &ProbeOutput,
-    ws_cache: Option<bool>,
+    ws: (Option<bool>, Option<bool>),
 ) -> Result<Read, Error> {
     let config = output.package();
     let orig = config
@@ -616,9 +621,7 @@ fn package(
             }
         }
     }
-    // `Package.isArtifactCacheReadable` and `isArtifactCacheWritable` in
-    // `src/lake/Lake/Config/Monad.lean`.
-    let cache = option_flag(config, "enableArtifactCache").or(ws_cache);
+    let (cache, copies) = artifact_cache(config, ws);
     let package = Package {
         name: base.clone(),
         id,
@@ -628,6 +631,7 @@ fn package(
         bin_dir,
         cache_read: cache.unwrap_or(true),
         cache_write: cache.unwrap_or(false),
+        copies,
         libs,
         exes,
         extern_libs,
@@ -638,6 +642,23 @@ fn package(
         hidden: (!hidden.is_empty()).then(|| hidden.join("; ")),
         facets,
     })
+}
+
+/// Whether the package uses Lake's artifact cache, if the configuration
+/// says it, and the files that Lake copies from it:
+/// `Package.isArtifactCacheReadable`, `isArtifactCacheWritable` and
+/// `restoreAllArtifacts` in `src/lake/Lake/Config/Monad.lean`.
+fn artifact_cache(
+    config: &Map<String, Value>,
+    (ws_cache, ws_restore): (Option<bool>, Option<bool>),
+) -> (Option<bool>, Copies) {
+    let all = option_flag(config, "restoreAllArtifacts").or(ws_restore);
+    let copies = match all {
+        Some(true) => Copies::All,
+        Some(false) | None => Copies::Needed,
+    };
+    let cache = option_flag(config, "enableArtifactCache").or(ws_cache);
+    (cache, copies)
 }
 
 /// Why a facet that `translate-config` does not show may change the
@@ -1116,7 +1137,8 @@ pub(crate) fn loaded_in(root: &Path, packages: &[(&str, &str)]) -> Loaded {
             .unwrap_or_else(|e| panic!("{e}"));
         let dir = root.join(name);
         let base = Name::from_strs([*name]);
-        let mut read = package(&dir, &base, &output, None).unwrap_or_else(|e| panic!("{e}"));
+        let mut read =
+            package(&dir, &base, &output, (None, None)).unwrap_or_else(|e| panic!("{e}"));
         natives(&mut read.package, &output, false);
         all.push(read.package);
         replaced = replaced.or_else(|| facets::replaced(&base, &output, "v4.37.1"));
@@ -1284,6 +1306,36 @@ mod tests {
             .collect();
         assert_eq!(hidden, [None, None, None, Some(precompile), Some(facet)]);
         assert_eq!(loaded.hidden(&Name::from_strs(["other"])), None);
+    }
+
+    /// `Package.restoreAllArtifacts`: the option of the package, then the
+    /// one of the workspace, then `false`.
+    #[test]
+    fn the_package_says_first_which_files_lake_copies() {
+        for (own, workspace, copies) in [
+            (None, None, Copies::Needed),
+            (None, Some(true), Copies::All),
+            (Some(false), Some(true), Copies::Needed),
+            (Some(true), Some(false), Copies::All),
+        ] {
+            let mut json = serde_json::json!({
+                "schema": "zan-probe/1",
+                "probe": {"epoch": 1, "lean_githash": "0"},
+                "package": {"name": "p"},
+                "requires": [], "lean_libs": [], "lean_exes": [], "input_files": [],
+                "input_dirs": [], "custom_targets": [], "facets": [], "scripts": [],
+                "cache_services": [], "default_targets": [], "post_update_hooks": 0,
+            });
+            if let Some(own) = own {
+                json["package"]["restoreAllArtifacts"] = own.into();
+            }
+            let output = ProbeOutput::parse(json.to_string().as_bytes(), 1, "0")
+                .unwrap_or_else(|e| panic!("{e}"));
+            let base = Name::from_strs(["p"]);
+            let read = package(Path::new("/w"), &base, &output, (None, workspace))
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(read.package.copies, copies, "{own:?} {workspace:?}");
+        }
     }
 
     #[test]
@@ -1627,6 +1679,7 @@ mod tests {
         let env = |no_cache: bool, elan: bool| LakeEnv {
             cache_dir: OsString::new(),
             artifact_cache: None,
+            restore_artifacts: None,
             no_cache,
             elan_toolchain: elan,
             deployment_target: None,

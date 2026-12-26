@@ -6,19 +6,24 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Changed
 
+- `zan plan` now remembers what it read. With no change, a plan of all of Mathlib takes about 0.06 seconds, before it took 0.8 to 1.0. The first plan takes up to 0.3 seconds longer. `ZAN_TRACE_INDEX=0` turns this off.
 - With `ZAN_NO_SYNC=1`, as setup-zan sets it on GitHub runners, `zan toolchain install` is faster: 7.2 s in place of 10.5 s on `ubuntu-latest`. zan now downloads, unpacks and writes the files at the same time. A normal install, which makes sure that each file is on the disk, takes about as long as before.
 - On Lean v4.36.0 and v4.37.1, the `lake` proxy now answers `lake setup-file` itself by default when it can, with no run of Lake. In the other cases, Lake runs as before. To turn this off, set `ZAN_SETUP_FILE_NATIVE=off`.
 - `zan cache get`, `lake exe cache get` and `zan new --mathlib` now build zan's probe at their end on Lean v4.36.0 and v4.37.1, or with `ZAN_SETUP_FILE_NATIVE=on`. This runs once for each toolchain. zan does not do it in CI or with `-q` or `--json`, and never while the editor waits.
-- With `ZAN_TRACE_INDEX=1`, the first `zan plan` of a project is faster: for all of Mathlib it takes 200 to 240 ms more than a plan with no index, in place of 390 to 410 ms (GitHub runner).
+- The commands of zan that read a project now need Lean v4.30.0 or later. For an older project, `zan build`, `zan test`, `zan lint`, `zan update` and `zan cache get` only run Lake, and the others stop with Z0518. You can still install each Lean release and run it through zan.
 
 ### Fixed
 
 - With `ZAN_BUILD_GATE=1`, the check before `lake build` never builds the helper program of zan. Before, this could add a few seconds after Lake updated a dependency. Now zan prints a warning and lets Lake run.
-- `zan cache get` for Mathlib now works with Lean v4.25.0-rc2 to v4.29.x. These versions come without `leantar`, so zan downloads a pinned one and checks its SHA-256. Before, it stopped with Z0206.
 - With `ZAN_TRACE_INDEX=1`, zan no longer drops its index when somebody makes a hard link to the zan binary or changes its mode. The plan was right before too, but slower.
-- `zan new` and `zan init` with Mathlib now refuse the name of Mathlib or of a package that it needs, such as `mathlib` or `aesop`. Before, `zan new mathlib --mathlib` made a project that could not build.
+- `zan new` and `zan init` with Mathlib now refuse the name of a library that comes with Mathlib, such as `mathlib`, `aesop`, `cache` or `archive`. Before, `zan new mathlib --mathlib` made a project that could not build.
 - When you cannot write in the store, for example because it belongs to another user, the hint now says so. Before, it said that another zan process was running. `zan sync`, `zan cache get` and `zan plan` now also work there when they have nothing to write.
 - `zan new --mathlib=<commit>` now uses the Lean version of that Mathlib commit. Before, it took the newest stable Lean, so `zan cache get` then stopped with Z0403.
+- On Lean v4.38.0-rc2, `zan plan` no longer says that a static library builds again when nothing changed. This happened when the library has `globs` and modules in folders of different depth.
+- `zan plan` now says when Lake builds shared libraries for a module that loads them, as with `precompileModules`, also when an import of the module may build. Before, such a plan could say that it was exact and leave this work out.
+- `zan build` now works with git 2.39 to 2.44, for example on Ubuntu 24.04 and Debian 12, when a package is not at the commit of `lake-manifest.json`. Before, it could stop with Z0201.
+- `zan sync` and `zan cache get` no longer download the Mathlib cache again when its files are gone from the store but the build files are still in the project. This also works with `--offline`. zan reads each build file first, and gets a module again if one of its files changed or is missing.
+- With Lake's artifact cache on, `zan plan` no longer lists a module as work when only a file that Lake reads from the cache, such as an `.olean`, is missing in the build folder. zan now also reads `restoreAllArtifacts` and `LAKE_RESTORE_ARTIFACTS`.
 
 ### Added
 

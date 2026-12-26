@@ -263,6 +263,9 @@ codes! {
     /// zan cannot read its record of projects in `$ZAN_HOME`, so `zan gc`
     /// removes nothing.
     ProjectsUnreadable = ("0517", Error, "zan cannot read its record of projects"),
+    /// zan does not work on a project with a Lean release this old. The
+    /// proxies such as `lake` still run it.
+    LeanTooOld = ("0518", Error, "The Lean release is too old for this command"),
 
     /// `setup-file`: imports need a build, and the editor asked for no builds.
     SetupNeedsBuild = ("0601", Error, "The imports need a build, and the editor asked for no builds"),

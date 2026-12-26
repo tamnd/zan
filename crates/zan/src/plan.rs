@@ -103,11 +103,10 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
     error.map_or(Ok(()), Err)
 }
 
-/// If the plan uses the trace index: `ZAN_TRACE_INDEX=1` and no
-/// `--no-index`. The index is off by default until the differential tests
-/// have run on each system.
+/// If the plan uses the trace index: always, but with `--no-index` or
+/// `ZAN_TRACE_INDEX=0`.
 fn index_on(args: &TargetsArgs) -> bool {
-    !args.no_index && std::env::var_os("ZAN_TRACE_INDEX").is_some_and(|v| v == "1")
+    !args.no_index && std::env::var_os("ZAN_TRACE_INDEX").is_none_or(|v| v != "0")
 }
 
 /// With `--verbose`: what the index did, and why it was not read or not
@@ -172,6 +171,7 @@ pub(crate) fn load_with(
         .map_err(|e| e.to_diagnostic())?;
     let settings = zan_toolchain::Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let active = crate::active::find(&cx, global.toolchain.as_deref(), &settings)?;
+    zan_workspace::lake_version(Some(&active.name.to_string()))?;
     let local = matches!(active.name, zan_version::ToolchainName::Local(_));
     if active.location.is_none() && !local {
         return Err(Diagnostic::new(

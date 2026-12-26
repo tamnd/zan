@@ -2,8 +2,7 @@
 //! them, their defaults and their decoders.
 //!
 //! The sources are `Lake/Config/*Config.lean` and `Lake/Load/Toml.lean`
-//! of each Lean release from v4.8.0 (Apache-2.0). `since` is the first
-//! minor version of Lean 4 with the field and `until` the first without it.
+//! of each Lean release from v4.30.0 (Apache-2.0).
 
 use crate::decode::{Ctx, R};
 use crate::lean_name::{LeanName, NamePart};
@@ -40,193 +39,153 @@ pub(crate) enum Ty {
     ExeName,
     /// The `path` of an input file or directory.
     InputPath,
-    /// A name, anonymous by default.
-    Name,
 }
 
 /// A field of a configuration.
 #[derive(Debug)]
 pub(crate) struct Field {
     pub(crate) name: &'static str,
-    /// Other keys for the field, from Lake v4.19.0.
-    pub(crate) aliases: &'static [&'static str],
+    /// Other keys for the field.
+    aliases: &'static [&'static str],
     pub(crate) ty: Ty,
+    /// The first minor version of Lean 4 with the field, or 0 for a field
+    /// of each release that zan knows.
     pub(crate) since: u32,
-    pub(crate) until: u32,
 }
 
-const fn f(name: &'static str, ty: Ty, since: u32) -> Field {
+const fn f(name: &'static str, ty: Ty) -> Field {
     Field {
         name,
         aliases: &[],
         ty,
-        since,
-        until: u32::MAX,
+        since: 0,
     }
 }
 
-const fn alias(name: &'static str, aliases: &'static [&'static str], ty: Ty, since: u32) -> Field {
-    Field {
-        name,
-        aliases,
-        ty,
-        since,
-        until: u32::MAX,
-    }
-}
-
-const fn until(name: &'static str, ty: Ty, since: u32, until: u32) -> Field {
-    Field {
-        name,
-        aliases: &[],
-        ty,
-        since,
-        until,
-    }
-}
-
-/// `LeanConfig`, in the order of the decoder before v4.19.0.
+/// `LeanConfig`.
 pub(crate) const LEAN: &[Field] = &[
-    f("buildType", Ty::BuildType, 8),
-    f("backend", Ty::Backend, 8),
-    f("platformIndependent", Ty::OptBool, 8),
-    f("leanOptions", Ty::Options, 8),
-    f("moreServerOptions", Ty::Options, 8),
-    f("moreLeanArgs", Ty::Strs(&[]), 8),
-    f("weakLeanArgs", Ty::Strs(&[]), 8),
-    f("moreLeancArgs", Ty::Strs(&[]), 8),
-    f("weakLeancArgs", Ty::Strs(&[]), 8),
-    f("moreLinkArgs", Ty::Strs(&[]), 8),
-    f("weakLinkArgs", Ty::Strs(&[]), 8),
-    f("moreLinkObjs", Ty::Keys, 19),
-    f("moreLinkLibs", Ty::Keys, 19),
-    f("dynlibs", Ty::Keys, 19),
-    f("plugins", Ty::Keys, 19),
-    f("requiresModuleSystem", Ty::Bool(false), 33),
-    f("allowNonModules", Ty::Bool(false), 33),
-    f("precompileImports", Ty::Bool(false), 35),
+    f("buildType", Ty::BuildType),
+    f("backend", Ty::Backend),
+    f("platformIndependent", Ty::OptBool),
+    f("leanOptions", Ty::Options),
+    f("moreServerOptions", Ty::Options),
+    f("moreLeanArgs", Ty::Strs(&[])),
+    f("weakLeanArgs", Ty::Strs(&[])),
+    f("moreLeancArgs", Ty::Strs(&[])),
+    f("weakLeancArgs", Ty::Strs(&[])),
+    f("moreLinkArgs", Ty::Strs(&[])),
+    f("weakLinkArgs", Ty::Strs(&[])),
+    f("moreLinkObjs", Ty::Keys),
+    f("moreLinkLibs", Ty::Keys),
+    f("dynlibs", Ty::Keys),
+    f("plugins", Ty::Keys),
+    f("requiresModuleSystem", Ty::Bool(false)).since(33),
+    f("allowNonModules", Ty::Bool(false)).since(33),
+    f("precompileImports", Ty::Bool(false)).since(35),
 ];
 
 /// `PackageConfig` without `LeanConfig` and `WorkspaceConfig`.
 pub(crate) const PACKAGE: &[Field] = &[
-    f("precompileModules", Ty::Bool(false), 8),
-    alias(
-        "moreGlobalServerArgs",
-        &["moreServerArgs"],
-        Ty::Strs(&[]),
-        8,
-    ),
-    f("srcDir", Ty::Str("."), 8),
-    f("buildDir", Ty::Str(".lake/build"), 8),
-    f("leanLibDir", Ty::Str("lib/lean"), 8),
-    f("nativeLibDir", Ty::Str("lib"), 8),
-    f("binDir", Ty::Str("bin"), 8),
-    f("irDir", Ty::Str("ir"), 8),
-    alias("releaseRepo", &["releaseRepo?"], Ty::OptStr, 8),
-    alias("buildArchive", &["buildArchive?"], Ty::OptStr, 8),
-    f("preferReleaseBuild", Ty::Bool(false), 8),
-    alias("testDriver", &["testRunner"], Ty::Str(""), 9),
-    f("testDriverArgs", Ty::Strs(&[]), 9),
-    f("lintDriver", Ty::Str(""), 9),
-    f("lintDriverArgs", Ty::Strs(&[]), 9),
-    f("version", Ty::Version, 12),
-    f("versionTags", Ty::VersionTags, 12),
-    f("description", Ty::Str(""), 12),
-    f("keywords", Ty::Strs(&[]), 12),
-    f("homepage", Ty::Str(""), 12),
-    f("license", Ty::Str(""), 12),
-    f("licenseFiles", Ty::Strs(&["LICENSE"]), 12),
-    f("readmeFile", Ty::Str("README.md"), 12),
-    f("reservoir", Ty::Bool(true), 12),
-    until("manifestFile", Ty::OptStr, 19, 30),
-    f("extraDepTargets", Ty::Names, 19),
-    f("bootstrap", Ty::Bool(false), 20),
-    alias(
-        "enableArtifactCache",
-        &["enableArtifactCache?"],
-        Ty::OptBool,
-        22,
-    ),
-    f("libPrefixOnWindows", Ty::Bool(false), 23),
-    until("restoreAllArtifacts", Ty::Bool(false), 25, 30),
-    alias(
-        "restoreAllArtifacts",
-        &["restoreAllArtifacts?"],
-        Ty::OptBool,
-        30,
-    ),
-    f("allowImportAll", Ty::Bool(false), 25),
-    f("fixedToolchain", Ty::Bool(false), 30),
-    alias("builtinLint", &["builtinLint?"], Ty::OptBool, 31),
-    f("checks", Ty::Names, 35),
-    alias(
-        "downloadCacheService",
-        &["downloadCacheService?"],
-        Ty::OptStr,
-        37,
-    ),
+    f("precompileModules", Ty::Bool(false)),
+    f("moreGlobalServerArgs", Ty::Strs(&[])).alias(&["moreServerArgs"]),
+    f("srcDir", Ty::Str(".")),
+    f("buildDir", Ty::Str(".lake/build")),
+    f("leanLibDir", Ty::Str("lib/lean")),
+    f("nativeLibDir", Ty::Str("lib")),
+    f("binDir", Ty::Str("bin")),
+    f("irDir", Ty::Str("ir")),
+    f("releaseRepo", Ty::OptStr).alias(&["releaseRepo?"]),
+    f("buildArchive", Ty::OptStr).alias(&["buildArchive?"]),
+    f("preferReleaseBuild", Ty::Bool(false)),
+    f("testDriver", Ty::Str("")).alias(&["testRunner"]),
+    f("testDriverArgs", Ty::Strs(&[])),
+    f("lintDriver", Ty::Str("")),
+    f("lintDriverArgs", Ty::Strs(&[])),
+    f("version", Ty::Version),
+    f("versionTags", Ty::VersionTags),
+    f("description", Ty::Str("")),
+    f("keywords", Ty::Strs(&[])),
+    f("homepage", Ty::Str("")),
+    f("license", Ty::Str("")),
+    f("licenseFiles", Ty::Strs(&["LICENSE"])),
+    f("readmeFile", Ty::Str("README.md")),
+    f("reservoir", Ty::Bool(true)),
+    f("extraDepTargets", Ty::Names),
+    f("bootstrap", Ty::Bool(false)),
+    f("enableArtifactCache", Ty::OptBool).alias(&["enableArtifactCache?"]),
+    f("libPrefixOnWindows", Ty::Bool(false)),
+    f("restoreAllArtifacts", Ty::OptBool).alias(&["restoreAllArtifacts?"]),
+    f("allowImportAll", Ty::Bool(false)),
+    f("fixedToolchain", Ty::Bool(false)),
+    f("builtinLint", Ty::OptBool)
+        .alias(&["builtinLint?"])
+        .since(31),
+    f("checks", Ty::Names).since(35),
+    f("downloadCacheService", Ty::OptStr)
+        .alias(&["downloadCacheService?"])
+        .since(37),
 ];
 
-/// `testRunner` of Lake v4.8.0: a name in the root table, which Lake reads
-/// after `defaultTargets`.
-pub(crate) const OLD_TEST_RUNNER: &[Field] = &[until("testRunner", Ty::Name, 8, 9)];
-
 /// `WorkspaceConfig`.
-pub(crate) const WORKSPACE: &[Field] = &[f("packagesDir", Ty::Str(".lake/packages"), 8)];
+pub(crate) const WORKSPACE: &[Field] = &[f("packagesDir", Ty::Str(".lake/packages"))];
 
 /// `LeanLibConfig` without `LeanConfig`.
 pub(crate) const LEAN_LIB: &[Field] = &[
-    f("srcDir", Ty::Str("."), 8),
-    f("roots", Ty::Roots, 8),
-    f("globs", Ty::Globs, 8),
-    f("libName", Ty::LibName, 8),
-    f("precompileModules", Ty::Bool(false), 8),
-    f("defaultFacets", Ty::Facets, 8),
-    f("needs", Ty::Keys, 19),
-    f("extraDepTargets", Ty::Names, 19),
-    f("libPrefixOnWindows", Ty::Bool(false), 23),
-    f("allowImportAll", Ty::Bool(false), 25),
-    f("precompileLibrary", Ty::Bool(false), 35),
+    f("srcDir", Ty::Str(".")),
+    f("roots", Ty::Roots),
+    f("globs", Ty::Globs),
+    f("libName", Ty::LibName),
+    f("precompileModules", Ty::Bool(false)),
+    f("defaultFacets", Ty::Facets),
+    f("needs", Ty::Keys),
+    f("extraDepTargets", Ty::Names),
+    f("libPrefixOnWindows", Ty::Bool(false)),
+    f("allowImportAll", Ty::Bool(false)),
+    f("precompileLibrary", Ty::Bool(false)).since(35),
 ];
 
 /// `LeanExeConfig` without `LeanConfig`.
 pub(crate) const LEAN_EXE: &[Field] = &[
-    f("srcDir", Ty::Str("."), 8),
-    f("root", Ty::ExeRoot, 8),
-    f("exeName", Ty::ExeName, 8),
-    f("supportInterpreter", Ty::Bool(false), 8),
-    f("needs", Ty::Keys, 19),
-    f("extraDepTargets", Ty::Names, 19),
+    f("srcDir", Ty::Str(".")),
+    f("root", Ty::ExeRoot),
+    f("exeName", Ty::ExeName),
+    f("supportInterpreter", Ty::Bool(false)),
+    f("needs", Ty::Keys),
+    f("extraDepTargets", Ty::Names),
 ];
 
 /// `InputFileConfig`.
-pub(crate) const INPUT_FILE: &[Field] =
-    &[f("path", Ty::InputPath, 19), f("text", Ty::Bool(false), 19)];
+pub(crate) const INPUT_FILE: &[Field] = &[f("path", Ty::InputPath), f("text", Ty::Bool(false))];
 
 /// `CacheServiceReservoirConfig` (Lake v4.37.0 and later).
-pub(crate) const CACHE_RESERVOIR: &[Field] = &[f("apiEndpoint", Ty::Str(""), 37)];
+pub(crate) const CACHE_RESERVOIR: &[Field] = &[f("apiEndpoint", Ty::Str("")).since(37)];
 
 /// `CacheServiceS3Config` (Lake v4.37.0 and later).
 pub(crate) const CACHE_S3: &[Field] = &[
-    f("artifactEndpoint", Ty::Str(""), 37),
-    f("revisionEndpoint", Ty::Str(""), 37),
-    f("hasPackageScopes", Ty::Bool(true), 37),
+    f("artifactEndpoint", Ty::Str("")).since(37),
+    f("revisionEndpoint", Ty::Str("")).since(37),
+    f("hasPackageScopes", Ty::Bool(true)).since(37),
 ];
 
 /// `InputDirConfig`.
 pub(crate) const INPUT_DIR: &[Field] = &[
-    f("path", Ty::InputPath, 19),
-    f("text", Ty::Bool(false), 19),
-    f("filter", Ty::PathPat, 19),
+    f("path", Ty::InputPath),
+    f("text", Ty::Bool(false)),
+    f("filter", Ty::PathPat),
 ];
 
 impl Field {
-    fn active(&self, cx: &Ctx) -> bool {
-        cx.at_least(self.since) && (self.until == u32::MAX || !cx.at_least(self.until))
+    const fn alias(self, aliases: &'static [&'static str]) -> Field {
+        Field { aliases, ..self }
     }
 
-    fn accepts(&self, key: &str, cx: &Ctx) -> bool {
-        self.name == key || (cx.generic() && self.aliases.contains(&key))
+    const fn since(self, since: u32) -> Field {
+        Field { since, ..self }
+    }
+
+    /// True if `key` is a key of the field.
+    pub(crate) fn accepts(&self, key: &str) -> bool {
+        self.name == key || self.aliases.contains(&key)
     }
 }
 
@@ -235,15 +194,13 @@ pub(crate) fn active<'a>(cx: &Ctx, groups: &[&'a [Field]]) -> Vec<&'a Field> {
     groups
         .iter()
         .flat_map(|g| g.iter())
-        .filter(|f| f.active(cx))
+        .filter(|f| cx.at_least(f.since))
         .collect()
 }
 
 /// True if a key of a table is a field of `fields`.
-pub(crate) fn known(cx: &Ctx, fields: &[&Field], key: &str) -> bool {
-    fields
-        .iter()
-        .any(|f| f.accepts(key, cx) || (f.name == "testDriver" && key == "testRunner"))
+pub(crate) fn known(fields: &[&Field], key: &str) -> bool {
+    fields.iter().any(|f| f.accepts(key))
 }
 
 /// Decode the fields of a configuration table. `target` is the name of the
@@ -256,64 +213,21 @@ pub(crate) fn decode_fields(
 ) -> Fields {
     let mut out = Fields::default();
     for field in fields {
-        out.set(field.name, default(cx, field.ty, target));
+        out.set(field.name, default(field.ty, target));
     }
-    if cx.generic() {
-        // `decodeTomlConfig`: the keys in the order of the file.
-        for (key, v) in &t.items {
-            let Some(field) = fields.iter().find(|f| f.accepts(key, cx)) else {
-                continue;
-            };
-            if let Ok(value) = decode_value(cx, field.ty, v) {
-                if matches!(field.ty, Ty::Roots) && !t.contains("globs") {
-                    out.set("globs", globs_of(&value));
-                }
-                out.set(field.name, value);
+    // `decodeTomlConfig`: the keys in the order of the file.
+    for (key, v) in &t.items {
+        let Some(field) = fields.iter().find(|f| f.accepts(key)) else {
+            continue;
+        };
+        if let Ok(value) = decode_value(cx, field.ty, v) {
+            if matches!(field.ty, Ty::Roots) && !t.contains("globs") {
+                out.set("globs", globs_of(&value));
             }
-        }
-    } else {
-        // The decoders before v4.19.0: the fields in a fixed order.
-        for field in fields {
-            if field.name == "testDriver" {
-                old_test_driver(cx, t, &mut out);
-                continue;
-            }
-            let Some(v) = t.get(field.name) else {
-                if matches!(field.ty, Ty::Globs)
-                    && let Some(roots) = out.get("roots")
-                {
-                    let globs = globs_of(roots);
-                    out.set("globs", globs);
-                }
-                continue;
-            };
-            if let Ok(value) = decode_value(cx, field.ty, v) {
-                out.set(field.name, value);
-            } else if matches!(field.ty, Ty::Globs)
-                && let Some(roots) = out.get("roots")
-            {
-                let globs = globs_of(roots);
-                out.set("globs", globs);
-            }
+            out.set(field.name, value);
         }
     }
     out
-}
-
-/// `testDriver` before v4.19.0: `testRunner` if `testDriver` is empty.
-fn old_test_driver(cx: &mut Ctx, t: &Table, out: &mut Fields) {
-    let read = |cx: &mut Ctx, key: &str| match t.get(key) {
-        Some(v) => cx.string(v).unwrap_or_default(),
-        None => String::new(),
-    };
-    let runner = read(cx, "testRunner");
-    let driver = read(cx, "testDriver");
-    let value = if !runner.is_empty() && driver.is_empty() {
-        runner
-    } else {
-        driver
-    };
-    out.set("testDriver", FieldValue::String(value));
 }
 
 fn globs_of(roots: &FieldValue) -> FieldValue {
@@ -326,7 +240,7 @@ fn globs_of(roots: &FieldValue) -> FieldValue {
 }
 
 /// The default of a field.
-fn default(cx: &Ctx, ty: Ty, target: &LeanName) -> FieldValue {
+fn default(ty: Ty, target: &LeanName) -> FieldValue {
     match ty {
         Ty::Bool(b) => FieldValue::Bool(b),
         Ty::OptBool => FieldValue::OptBool(None),
@@ -343,24 +257,11 @@ fn default(cx: &Ctx, ty: Ty, target: &LeanName) -> FieldValue {
         Ty::Options => FieldValue::Options(Vec::new()),
         Ty::Roots => FieldValue::Names(vec![target.clone()]),
         Ty::Globs => FieldValue::Globs(vec![Glob::One(target.clone())]),
-        Ty::LibName => FieldValue::String(if cx.at_least(30) {
-            String::new()
-        } else if cx.at_least(26) {
-            target.mangle(false)
-        } else if cx.at_least(19) {
-            target.mangle(true)
-        } else {
-            target.plain()
-        }),
-        Ty::Facets => FieldValue::Names(vec![if cx.generic() {
-            LeanName::parse("lean_lib.leanArts")
-        } else {
-            LeanName::simple("leanArts")
-        }]),
+        Ty::LibName => FieldValue::String(String::new()),
+        Ty::Facets => FieldValue::Names(vec![LeanName::parse("lean_lib.leanArts")]),
         Ty::ExeRoot => FieldValue::Name(target.clone()),
         Ty::ExeName => FieldValue::String(target.with_sep("-")),
         Ty::InputPath => FieldValue::String(target.plain()),
-        Ty::Name => FieldValue::Name(LeanName::default()),
     }
 }
 
@@ -373,7 +274,7 @@ fn decode_value(cx: &mut Ctx, ty: Ty, v: &Node) -> R<FieldValue> {
         Ty::OptStr => FieldValue::OptString(Some(cx.string(v)?)),
         Ty::Strs(_) => FieldValue::Strings(cx.strings(v)?),
         Ty::Names | Ty::Roots => FieldValue::Names(cx.names(v)?),
-        Ty::Name | Ty::ExeRoot => FieldValue::Name(cx.name(v)?),
+        Ty::ExeRoot => FieldValue::Name(cx.name(v)?),
         Ty::BuildType => FieldValue::String(one_of(
             cx,
             v,
@@ -393,11 +294,7 @@ fn decode_value(cx: &mut Ctx, ty: Ty, v: &Node) -> R<FieldValue> {
                 Err(e) => return cx.fail(v.pos, e),
             }
         }
-        Ty::VersionTags => FieldValue::Pattern(if cx.generic() {
-            pattern(cx, v, PatKind::Str, true)?
-        } else {
-            old_str_pat(cx, v)?
-        }),
+        Ty::VersionTags => FieldValue::Pattern(pattern(cx, v, PatKind::Str, true)?),
         Ty::PathPat => FieldValue::Pattern(pattern(cx, v, PatKind::Path, false)?),
         Ty::Options => FieldValue::Options(lean_options(cx, v)?),
         Ty::Keys => FieldValue::Strings(cx.array_of(v, |cx, v| {
@@ -414,11 +311,7 @@ fn decode_value(cx: &mut Ctx, ty: Ty, v: &Node) -> R<FieldValue> {
         Ty::Facets => {
             let names = cx.names(v)?;
             let kind = LeanName::simple("lean_lib");
-            FieldValue::Names(if cx.generic() {
-                names.iter().map(|n| kind.join(n)).collect()
-            } else {
-                names
-            })
+            FieldValue::Names(names.iter().map(|n| kind.join(n)).collect())
         }
     })
 }
@@ -440,14 +333,8 @@ fn lean_options(cx: &mut Ctx, v: &Node) -> R<Vec<LeanOption>> {
         Value::Table(t) => {
             let mut out = Vec::new();
             let mut failed = false;
-            let start = cx.errs.len();
             for (k, v) in &t.items {
                 options_aux(cx, v, &LeanName::simple(k), &mut out, &mut failed);
-            }
-            if !cx.generic() {
-                // Before v4.19.0 `mergeErrors` puts the errors of a later
-                // value first. Each value gives one error or none.
-                cx.errs[start..].reverse();
             }
             if failed { Err(()) } else { Ok(out) }
         }
@@ -455,7 +342,7 @@ fn lean_options(cx: &mut Ctx, v: &Node) -> R<Vec<LeanOption>> {
     }
 }
 
-/// `decodeLeanOptionsAux`. From v4.19.0 to v4.36 the first error stops it.
+/// `decodeLeanOptionsAux`. Before v4.37 the first error stops it.
 fn options_aux(
     cx: &mut Ctx,
     v: &Node,
@@ -524,8 +411,7 @@ enum PatKind {
     Path,
 }
 
-/// `Pattern.decodeToml` of Lake v4.19.0 and later. Only `versionTags` has
-/// presets.
+/// `Pattern.decodeToml`. Only `versionTags` has presets.
 fn pattern(cx: &mut Ctx, v: &Node, kind: PatKind, presets: bool) -> R<Pattern> {
     match &v.value {
         Value::String(s) if s == "*" => Ok(Pattern::Star),
@@ -587,27 +473,6 @@ fn descr_coe(cx: &mut Ctx, v: &Node, kind: PatKind) -> R<Pattern> {
             cx.fail(v.pos, "expected file path pattern")
         }
         (PatKind::Path, _) => cx.fail(v.pos, "expected file path pattern"),
-    }
-}
-
-/// `StrPat.decodeToml` of Lake v4.12.0 to v4.18.0.
-fn old_str_pat(cx: &mut Ctx, v: &Node) -> R<Pattern> {
-    match &v.value {
-        Value::Array(vs) => Ok(Pattern::Mem(cx.array(vs, Ctx::string)?)),
-        Value::Table(t) => {
-            if let Some(s) = cx.decode_opt(t, "startsWith", Ctx::string)? {
-                return Ok(Pattern::StartsWith(s));
-            }
-            if let Some(name) = cx.decode_opt(t, "preset", Ctx::name)? {
-                let text = name.to_string();
-                if text == "verLike" || text == "default" {
-                    return Ok(Pattern::Preset(text));
-                }
-                return cx.fail(v.pos, format!("unknown preset '{name}'"));
-            }
-            cx.fail(v.pos, "expected 'startsWith' or 'preset'")
-        }
-        _ => cx.fail(v.pos, "expected array or table"),
     }
 }
 

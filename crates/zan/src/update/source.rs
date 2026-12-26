@@ -16,7 +16,7 @@ use zan_errors::{Code, Diagnostic};
 use zan_git::{Git, GitStore, Origin, RemoteUrl, Repo, Rev, Scheme};
 use zan_http::Mirrors;
 use zan_imports::Name;
-use zan_lakefile::{LakeVersion, Lakefile};
+use zan_lakefile::Lakefile;
 use zan_output::format;
 use zan_probe::{Probe, Request, Toolchain};
 use zan_reservoir::{Package, Reservoir, Version};
@@ -216,9 +216,6 @@ pub(crate) struct RealSource<'s, 'a, 'p> {
     git: &'s mut LazyGit<'a>,
     reservoir: &'s Reservoir<'a>,
     prober: &'s mut Prober<'p>,
-    /// The rules of the Lake that runs, for `lakefile.toml`. `None` for a
-    /// Lake that does not read `lakefile.toml`.
-    lake: Option<LakeVersion>,
     /// The name of the toolchain of the Lake that runs.
     toolchain_name: String,
     /// The URLs that the user wrote: in the lakefile and the manifest of
@@ -265,7 +262,6 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
             git,
             reservoir,
             prober,
-            lake: LakeVersion::of_toolchain(toolchain_name),
             toolchain_name: toolchain_name.to_owned(),
             user_urls,
             refs: HashMap::new(),
@@ -330,11 +326,8 @@ impl<'s, 'a, 'p> RealSource<'s, 'a, 'p> {
 
     /// The configuration of a `lakefile.toml` with this text.
     fn toml_requires(&self, file: &str, text: &[u8]) -> Result<Vec<Require>, SourceError> {
-        let Some(lake) = self.lake else {
-            return Err(read_error(&ReadError::OldLake {
-                toolchain: self.toolchain_name.clone(),
-            }));
-        };
+        let lake =
+            zan_workspace::lake_version(Some(&self.toolchain_name)).map_err(|e| read_error(&e))?;
         let text = String::from_utf8_lossy(text);
         let lakefile =
             Lakefile::parse(file, &text, lake).map_err(|e| read_error(&ReadError::Lakefile(e)))?;

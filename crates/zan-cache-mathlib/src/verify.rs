@@ -23,6 +23,8 @@ use zan_trace::Artifact;
 use crate::hash::module_path;
 use crate::parallel;
 use crate::project::LIB_DIR;
+use crate::proof::Digest;
+use crate::unpack;
 
 /// The directory of the C files of a package, relative to the package.
 pub const IR_DIR: &str = ".lake/build/ir";
@@ -85,6 +87,18 @@ pub enum BadKind {
 /// directory that zan may not read. A missing or wrong file goes into
 /// [`Report::bad`].
 pub fn check(root: &Path, modules: &[&str], jobs: usize) -> io::Result<Report> {
+    check_and_digest(root, modules, jobs).map(|(report, _)| report)
+}
+
+/// [`check`], and the [`Digest`] of each module, in the order of
+/// `modules`. `None` for a module whose trace zan cannot read, or whose
+/// trace has no hash or no names of outputs. A digest does not say that the
+/// files are right: only the report says it.
+pub(crate) fn check_and_digest(
+    root: &Path,
+    modules: &[&str],
+    jobs: usize,
+) -> io::Result<(Report, Vec<Option<Digest>>)> {
     let traces: Vec<(String, PathBuf)> = modules
         .iter()
         .map(|module| {
@@ -124,7 +138,7 @@ pub fn check_tree(root: &Path, jobs: usize) -> io::Result<Report> {
             (module, trace)
         })
         .collect();
-    check_traces(root, &traces, jobs)
+    check_traces(root, &traces, jobs).map(|(report, _)| report)
 }
 
 /// Add the path of each `.trace` file in `dir`, relative to the top
@@ -143,29 +157,41 @@ fn find_traces(dir: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> io::Result<()>
     Ok(())
 }
 
+/// What [`outputs`] reads.
+type Outputs = (Option<u64>, Vec<(String, Artifact)>);
+
 /// The result of one module.
 enum Outcome {
-    Checked(Vec<Bad>),
+    Checked(Vec<Bad>, Option<Digest>),
     Unchecked,
 }
 
 /// Check each module, given with the path of its trace relative to the
 /// `lib/lean` directory.
-fn check_traces(root: &Path, traces: &[(String, PathBuf)], jobs: usize) -> io::Result<Report> {
+fn check_traces(
+    root: &Path,
+    traces: &[(String, PathBuf)],
+    jobs: usize,
+) -> io::Result<(Report, Vec<Option<Digest>>)> {
     let results = parallel::map(traces, jobs, |(module, trace)| {
         check_module(root, module, trace)
     });
     let mut report = Report::default();
+    let mut digests = Vec::with_capacity(traces.len());
     for ((module, _), result) in traces.iter().zip(results) {
         match result? {
-            Outcome::Checked(bad) => {
+            Outcome::Checked(bad, digest) => {
                 report.checked += 1;
                 report.bad.extend(bad);
+                digests.push(digest);
             }
-            Outcome::Unchecked => report.unchecked.push(module.clone()),
+            Outcome::Unchecked => {
+                report.unchecked.push(module.clone());
+                digests.push(None);
+            }
         }
     }
-    Ok(report)
+    Ok((report, digests))
 }
 
 fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> {
@@ -180,14 +206,17 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let kind = BadKind::Trace("the trace is missing".to_owned());
-            return Ok(Outcome::Checked(vec![bad(trace_path, kind)]));
+            return Ok(Outcome::Checked(vec![bad(trace_path, kind)], None));
         }
         Err(e) => return Err(with_path(&e, &root.join(&trace_path))),
     };
-    let outputs = match outputs(&text) {
-        Ok(Some(outputs)) => outputs,
+    let (dep_hash, outputs) = match outputs(&text) {
+        Ok(Some(found)) => found,
         Ok(None) => return Ok(Outcome::Unchecked),
-        Err(why) => return Ok(Outcome::Checked(vec![bad(trace_path, BadKind::Trace(why))])),
+        Err(why) => {
+            let bad = bad(trace_path, BadKind::Trace(why));
+            return Ok(Outcome::Checked(vec![bad], None));
+        }
     };
     let Some(stem) = trace
         .file_name()
@@ -195,11 +224,12 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
         .and_then(|name| name.strip_suffix(".trace"))
     else {
         let kind = BadKind::Trace("the trace has no `.trace` name".to_owned());
-        return Ok(Outcome::Checked(vec![bad(trace_path, kind)]));
+        return Ok(Outcome::Checked(vec![bad(trace_path, kind)], None));
     };
     let dir = trace.parent().unwrap_or(Path::new(""));
     let mut found = Vec::new();
-    for output in outputs {
+    let mut present = Vec::new();
+    for (key, output) in outputs {
         let want = output.hash.0;
         let name = dir.join(format!("{stem}.{}", output.ext));
         // Lake puts C files in `ir` and the other files in `lib/lean`.
@@ -228,6 +258,7 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
             found.push(bad(places[0].clone(), BadKind::Missing));
             continue;
         };
+        present.push((key, output));
         if got != want {
             let kind = BadKind::Differs { want, got };
             found.push(bad(path.clone(), kind));
@@ -252,35 +283,32 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
             Err(e) => return Err(with_path(&e, &root.join(&hash_path))),
         }
     }
-    Ok(Outcome::Checked(found))
+    let digest = dep_hash.map(|dep_hash| Digest::new(dep_hash, &present));
+    Ok(Outcome::Checked(found, digest))
 }
 
-/// The outputs of a trace, `None` if it has no names of outputs, or why
-/// zan cannot read it.
+/// The `depHash` and the outputs of a trace, each output with its key.
+/// `None` if the trace has no names of outputs, or why zan cannot read it.
 ///
-/// zan reads only `outputs`, with [`zan_trace::output_artifacts`]. The
-/// other fields do not matter for this check. Lake v4.24.0 and older write
-/// numbers with no extension, which zan cannot check.
-fn outputs(text: &[u8]) -> Result<Option<Vec<Artifact>>, String> {
+/// zan reads the outputs with [`zan_trace::output_artifacts`]. The
+/// other fields do not matter for this check.
+fn outputs(text: &[u8]) -> Result<Option<Outputs>, String> {
     let json: serde_json::Value =
         serde_json::from_slice(text).map_err(|e| format!("the trace is not JSON: {e}"))?;
     let Some(outputs) = json.get("outputs") else {
         return Ok(None);
     };
     let found = zan_trace::output_artifacts(outputs)?;
-    Ok(found.map(|found| found.into_iter().map(|(_, artifact)| artifact).collect()))
+    Ok(found.map(|found| (unpack::dep_hash(&json), found)))
 }
 
 /// The value that Lake reads from a `.hash` file, or `None` if Lake cannot
 /// read it.
 ///
-/// A Lake that writes the hashes of the outputs into the trace (v4.25.0 and
-/// later) reads only 16 lowercase hex digits, with nothing before or after
-/// them ([`zan_trace::read_hash_file`]). Older versions read a decimal
-/// number, but their traces have no hashes that zan can check. Some `.hash`
-/// files in the Mathlib cache have 15 decimal digits, for example
-/// `862738888366786` for the hash `0862738888366786`. Lake does not read
-/// them, so they are not wrong.
+/// Lake reads only 16 lowercase hex digits, with nothing before or after
+/// them ([`zan_trace::read_hash_file`]). Some `.hash` files in the Mathlib
+/// cache have 15 decimal digits, for example `862738888366786` for the hash
+/// `0862738888366786`. Lake does not read them, so they are not wrong.
 fn hash_file(text: &[u8]) -> Option<u64> {
     zan_trace::read_hash_file(text).map(|hash| hash.0)
 }

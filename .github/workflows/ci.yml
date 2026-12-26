@@ -157,6 +157,25 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --locked --no-fail-fast --target x86_64-unknown-linux-musl
+      # git changed what it does with a missing file of a partial clone, and
+      # the runners have a new git. The static test program runs in images
+      # with older ones: 2.20 is the oldest that zan supports, 2.40.1 does
+      # not know `GIT_NO_LAZY_FETCH`, and 2.43 stops at a missing file.
+      - name: Test with older versions of git
+        run: |
+          bin="$(cargo test --workspace --locked --no-run --target x86_64-unknown-linux-musl --message-format=json |
+            jq -r 'select(.executable != null and .target.name == "files" and (.manifest_path | endswith("/zan-git/Cargo.toml"))).executable')"
+          [ -x "${bin}" ]
+          with_git() {
+            docker run --rm --entrypoint sh -v "${bin}:/files:ro" "alpine/git:$1" -ec '
+              git --version
+              [ "$(git --version)" = "git version $1" ]
+              /files
+            ' sh "$2"
+          }
+          with_git 1.0.7 2.20.1
+          with_git 2.40.1 2.40.1
+          with_git 2.43.0 2.43.0
 
   size:
     name: Binary size

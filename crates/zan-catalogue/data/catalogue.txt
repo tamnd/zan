@@ -1,5 +1,5 @@
 zan-catalogue schema 1
-generated-at 1798180479
+generated-at 1798266742
 origin leanprover/lean4 https://releases.lean-lang.org/lean4/{tag}/lean-{version}-{platform}.tar.zst
   release v4.38.0-rc2 4.38.0-rc2 beta 1797624040
     linux 684773806 b812fbdacc61221f732a61f451e5a67a334e271a634272d4fca2f537a2e4f84a
@@ -876,6 +876,11 @@ origin leanprover/lean4 https://releases.lean-lang.org/lean4/{tag}/lean-{version
   release v4.0.0-m2 4.0.0-m2 beta 1614706625
   release v4.0.0-m1 4.0.0-m1 beta 1609771443
 origin leanprover/lean4-nightly https://github.com/leanprover/lean4-nightly/releases/download/{tag}/lean-{version}-{platform}.tar.zst
+  release nightly-2026-12-25 4.39.0-nightly-2026-12-25 nightly 1798177936
+    linux 704369753 59bfc911d390d5e9bb81798b74318740d878dc6fde5651b3b66954cd06a42217
+    linux_aarch64 686955032 cc937e09666754017c5eed626ba396f0f37c1a0c4b5b846aadf9f11d2de1da18
+    darwin_aarch64 711990950 3b6f5a53bdaa2e2b065690bb5e18519d5dc90ae70c425a7016b16c1003d9e0f6
+    windows 713120053 c75e4a0e524705a15110bd01e67eeedc41dcec6628ac5819c84169fc18b99a96
   release nightly-2026-12-24 4.39.0-nightly-2026-12-24 nightly 1798093066
     linux 704265327 c9cd8a997936ad8cc02ba8cb81b8e0482d449ebcf5013328ff7f3e98fc00df09
     linux_aarch64 687163171 e98415cc93e7a1604544e27f21c732f917f9df9d00b3af99ca04895c20ec2a0d

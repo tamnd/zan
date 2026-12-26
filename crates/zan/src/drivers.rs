@@ -58,8 +58,6 @@ pub(crate) struct Package {
     scripts: Option<Vec<Name>>,
     /// zan read the lakefile.
     read: bool,
-    /// Lake's `translate-config` read the lakefile, not the probe.
-    partial: bool,
 }
 
 /// The settings of a package for `lake lint`.
@@ -184,7 +182,6 @@ impl Package {
             libs: output.map_or_else(Vec::new, |o| names(o.lean_libs())),
             scripts,
             read: output.is_some(),
-            partial: output.is_some_and(ProbeOutput::is_partial),
         }
     }
 
@@ -223,17 +220,6 @@ fn word(name: &Name) -> String {
     }
 }
 
-/// The name of a script for the command line of Lake. Before v4.12.0,
-/// `lake script run` finds `run-all` only as `«run-all»`. On Windows, that
-/// does not work, see [`word`].
-fn script_word(name: &Name) -> String {
-    if cfg!(windows) {
-        word(name)
-    } else {
-        name.to_string()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Script,
@@ -248,7 +234,7 @@ struct Driver {
     package: usize,
     name: Name,
     kind: Kind,
-    /// `PACKAGE/NAME`, as [`word`] and [`script_word`] write them.
+    /// `PACKAGE/NAME`, as [`word`] writes them.
     spec: String,
     /// The name for messages: `NAME`, or `PACKAGE/NAME` for a dependency.
     label: String,
@@ -374,15 +360,7 @@ fn find(packages: &[Package], text: &str, list: Option<&[String]>) -> Result<Dri
     Ok(Driver {
         package: at,
         kind,
-        spec: format!(
-            "{}/{}",
-            word(&package.name),
-            if kind == Kind::Script {
-                script_word(&name)
-            } else {
-                word(&name)
-            }
-        ),
+        spec: format!("{}/{}", word(&package.name), word(&name)),
         label: if at == 0 {
             short
         } else {
@@ -653,9 +631,7 @@ impl<'a> Test<'a> {
         let mut scripts = None;
         let mut drivers: Vec<Driver> = Vec::new();
         let own = &packages[0].test_driver;
-        if own.is_empty() {
-            self.no_hidden_driver(&packages[0])?;
-        } else {
+        if !own.is_empty() {
             let mut driver = self.resolve(packages, "the lakefile", own, &mut scripts)?;
             driver.own = true;
             drivers.push(driver);
@@ -712,22 +688,6 @@ impl<'a> Test<'a> {
             .lines()
             .map(|line| line.trim().to_owned())
             .collect())
-    }
-
-    /// The error if Lake has a test driver that zan does not see. Lake
-    /// v4.8.0 has `@[test_runner]`, and its `translate-config` leaves the
-    /// name out. zan must not run only the other drivers.
-    fn no_hidden_driver(&self, root: &Package) -> Result<(), Diagnostic> {
-        if !root.partial || !self.ask(&["check-test"])?.status.success() {
-            return Ok(());
-        }
-        Err(Diagnostic::new(
-            Code::UnknownTarget,
-            "Lake has a test driver for this project, but zan cannot tell its name",
-        )
-        .hint(format!(
-            "Use Lean v4.9.0 or later, or remove `{TABLE}.{KEY}` from zan.toml so that `zan test` runs only the driver of Lake"
-        )))
     }
 
     /// The drivers of `all` that the command line names, each one time, or
@@ -804,7 +764,6 @@ mod tests {
             libs: names(libs),
             scripts: scripts.map(names),
             read: true,
-            partial: scripts.is_none(),
         }
     }
 
@@ -834,24 +793,19 @@ mod tests {
             (
                 "«my-dep»/«run-all»",
                 "my-dep/run-all",
-                "script run my-dep/«run-all» -x",
+                "script run my-dep/run-all -x",
             ),
             ("demo/Demo.Tests", "Demo.Tests", "build @demo/Demo.Tests -x"),
             ("my-dep/probe", "my-dep/probe", "exe @my-dep/probe -x"),
             (
                 "my-dep/run-all",
                 "my-dep/run-all",
-                "script run my-dep/«run-all» -x",
+                "script run my-dep/run-all -x",
             ),
         ] {
             let mut driver = find(&packages, text, Some(&list)).unwrap();
             assert_eq!(driver.label, label);
             let target = driver.target().unwrap_or_default();
-            let words = if cfg!(windows) {
-                words.replace("«run-all»", "run-all")
-            } else {
-                words.to_owned()
-            };
             assert_eq!(driver.words(&target, &args).join(" "), words);
             driver.own = true;
             assert_eq!(driver.words(&target, &args).join(" "), "test -- -x");

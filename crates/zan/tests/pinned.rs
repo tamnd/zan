@@ -233,7 +233,7 @@ impl Home {
         };
         let file = |rel: &str, text: &str| self.write(&format!("{name}/{rel}"), text);
         file("lean-toolchain", &format!("{V38}\n"));
-        let tools = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "tools", "manifestFile": "lake-manifest.json", "inherited": false, "dir": "../tools", "configFile": "lakefile.toml"}], "name": "app", "lakeDir": ".lake"}"#;
+        let tools = r#"{"version": "1.2.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "tools", "manifestFile": "lake-manifest.json", "inherited": false, "dir": "../tools", "configFile": "lakefile.toml"}], "name": "app", "lakeDir": ".lake"}"#;
         if start != Start::NoManifest {
             file("lake-manifest.json", tools);
         }

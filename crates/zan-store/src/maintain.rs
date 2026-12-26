@@ -473,14 +473,15 @@ impl Store {
             let Some(meta) = tmp_stat(&path, &mut pruned.busy)? else {
                 continue;
             };
-            match claim(&path, &name, options.dry_run)? {
+            let path = match claim(&path, &name, options.dry_run)? {
                 Claim::Held => {
                     pruned.busy.push(path);
                     continue;
                 }
                 Claim::None if touched(&meta) > tmp_cutoff => continue,
-                Claim::None | Claim::Free => {}
-            }
+                Claim::None => path,
+                Claim::Free(now) => now,
+            };
             let bytes = tree_bytes(&path)?;
             if !options.dry_run && !remove_tmp(&path, &mut pruned.busy)? {
                 continue;
@@ -585,20 +586,19 @@ impl Store {
             let Some(meta) = tmp_stat(&path, &mut cleaned.busy)? else {
                 continue;
             };
-            let remove = match claim(&path, &name, false)? {
+            let path = match claim(&path, &name, false)? {
                 Claim::Held => {
-                    cleaned.busy.push(path.clone());
-                    false
+                    cleaned.busy.push(path);
+                    continue;
                 }
-                Claim::Free => true,
-                Claim::None => name.starts_with(TRASH) || touched(&meta) <= cutoff,
+                Claim::Free(path) => path,
+                Claim::None if name.starts_with(TRASH) || touched(&meta) <= cutoff => path,
+                Claim::None => continue,
             };
-            if remove {
-                let bytes = tree_bytes(&path)?;
-                if remove_tmp(&path, &mut cleaned.busy)? {
-                    cleaned.bytes += bytes;
-                    cleaned.entries += 1;
-                }
+            let bytes = tree_bytes(&path)?;
+            if remove_tmp(&path, &mut cleaned.busy)? {
+                cleaned.bytes += bytes;
+                cleaned.entries += 1;
             }
         }
         Ok(cleaned)

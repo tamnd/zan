@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use common::Fixture;
 use zan_git::{Change, Files, GitStore};
@@ -201,14 +202,30 @@ fn reads_the_blobs_of_two_commits() {
         .unwrap();
 }
 
+/// A name with characters that a path list or a shell reads in another way.
+const ODD: &str = if cfg!(windows) {
+    "a package \u{fc}"
+} else {
+    "a package: \u{fc}"
+};
+
+/// git 2.39 to 2.44 stops at a missing file, and some versions do not know
+/// `GIT_NO_LAZY_FETCH`. CI runs this test with such versions.
 #[test]
 fn reads_no_missing_file_of_a_partial_clone() {
-    let fx = Fixture::new();
+    let mut fx = Fixture::new();
+    // The remote of the clone writes each request to a file.
+    let asked = fx.path("asked");
+    let ssh = format!(
+        "echo asked >> '{}'; false",
+        asked.to_string_lossy().replace('\\', "/")
+    );
+    fx.env.push(("GIT_SSH_COMMAND".into(), ssh.into()));
+    fx.env.push(("GIT_SSH_VARIANT".into(), "ssh".into()));
     let git = fx.zan_git();
-    let dir = fx.path("work/pkg");
+    let dir = fx.path("work").join(ODD);
     let path = dir.to_string_lossy().into_owned();
-    // A partial clone with the commits and the trees. The checkout of c0
-    // fetches the files of c0 only.
+    // A partial clone with the commits and the trees, and one file of c0.
     fx.git(
         fx.root.path(),
         &[
@@ -220,20 +237,113 @@ fn reads_no_missing_file_of_a_partial_clone() {
             &path,
         ],
     );
-    fx.git(&dir, &["checkout", "-q", "--detach", fx.revs[0].as_str()]);
+    let file = fx.path("Dep.lean");
+    fs::write(&file, "def dep : Nat := 1\n").unwrap();
+    fx.git(&dir, &["hash-object", "-w", &file.to_string_lossy()]);
+    let url = "ssh://example.invalid/dep";
+    fx.git(&dir, &["remote", "set-url", "origin", url]);
     let git_dir = dir.join(".git");
     let changed = git
         .changed_paths(&git_dir, &fx.revs[0], &fx.revs[2])
         .unwrap();
     let dep = changed.iter().find(|p| p.path == "Dep.lean").unwrap();
-    let ids = [dep.old.as_deref().unwrap(), dep.new.as_deref().unwrap()];
-    let read = || {
-        let mut got = Vec::new();
-        git.read_blobs(&git_dir, &ids, |i, bytes| got.push((i, bytes.is_some())))
+    let (old, new) = (dep.old.as_deref().unwrap(), dep.new.as_deref().unwrap());
+    // The files after a missing one still have their answers.
+    let ids = [old, new, new, old];
+    let mut got = Vec::new();
+    git.read_blobs(&git_dir, &ids, |i, bytes| got.push((i, bytes.is_some())))
+        .unwrap();
+    assert_eq!(got, [(0, true), (1, false), (2, false), (3, true)]);
+    // The clone does not have this commit.
+    let other = "0123456789012345678901234567890123456789".parse().unwrap();
+    assert!(!git.has_commit_at(&git_dir, &other).unwrap());
+    assert!(!asked.exists(), "zan asked the remote");
+    // git itself asks the remote for the same file.
+    assert!(
+        !fx.git_output(&dir, &["cat-file", "-e", new])
+            .status
+            .success()
+    );
+    assert!(asked.exists());
+}
+
+/// The objects can be in another repository, and the ids can be SHA-256.
+#[test]
+fn reads_the_blobs_of_other_kinds_of_clones() {
+    let fx = Fixture::new();
+    let git = fx.zan_git();
+    let up = fx.path("up");
+    let read = |git_dir: &Path, id: &str| {
+        let mut got = None;
+        git.read_blobs(git_dir, &[id], |_, bytes| got = bytes)
             .unwrap();
         got
     };
-    // git fetches no file on a read, so the second read is the same.
-    assert_eq!(read(), [(0, true), (1, false)]);
-    assert_eq!(read(), [(0, true), (1, false)]);
+    let blob = |dir: &Path| {
+        fx.git(dir, &["rev-parse", "HEAD:Dep.lean"])
+            .trim()
+            .to_owned()
+    };
+    let expected = Some(b"def dep : Nat := 3\n".to_vec());
+
+    // The objects of a shared clone are in `up`.
+    let path = |name: &str| fx.path(name).join(ODD);
+    let shared = path("shared");
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    fx.git(
+        fx.root.path(),
+        &["clone", "-q", "--shared", "up", &text(&shared)],
+    );
+    assert_eq!(read(&shared.join(".git"), &blob(&up)), expected);
+
+    // `.git` of a work tree is a file.
+    let tree = path("tree");
+    fx.git(
+        &shared,
+        &["worktree", "add", "-q", "--detach", &text(&tree)],
+    );
+    assert!(tree.join(".git").is_file());
+    assert_eq!(read(&tree.join(".git"), &blob(&up)), expected);
+
+    // git 2.29 is the first with SHA-256.
+    let new = path("sha256");
+    fs::create_dir_all(&new).unwrap();
+    let init = ["init", "-q", "--object-format=sha256"];
+    if fx.git_output(&new, &init).status.success() {
+        fs::write(new.join("Dep.lean"), "def dep : Nat := 3\n").unwrap();
+        fx.git(&new, &["add", "Dep.lean"]);
+        fx.git(&new, &["commit", "-qm", "c0"]);
+        assert_eq!(read(&new.join(".git"), &blob(&new)), expected);
+    }
+}
+
+/// A blob that is there but damaged, and a repository with no objects, are
+/// errors and not missing blobs.
+#[test]
+fn a_damaged_blob_is_not_a_missing_blob() {
+    let fx = Fixture::new();
+    let git = fx.zan_git();
+    let git_dir = fx.path("up/.git");
+    let blob = |rev: &str| {
+        let id = fx.git(&fx.path("up"), &["rev-parse", &format!("{rev}:Dep.lean")]);
+        id.trim().to_owned()
+    };
+    let (one, two) = (blob(fx.revs[0].as_str()), blob(fx.revs[1].as_str()));
+    let ids = [one.as_str(), two.as_str()];
+    git.read_blobs(&git_dir, &ids, |_, bytes| assert!(bytes.is_some()))
+        .unwrap();
+
+    let object = git_dir.join("objects").join(&one[..2]).join(&one[2..]);
+    // git makes the file read-only.
+    fs::remove_file(&object).unwrap();
+    fs::write(&object, "no object").unwrap();
+    let error = git.read_blobs(&git_dir, &ids, |_, _| {}).unwrap_err();
+    assert!(
+        matches!(&error, zan_git::Error::Git { op: "cat-file", stderr, .. } if stderr.contains(&one)),
+        "{error:?}"
+    );
+
+    let nothing = fx.path("nothing");
+    git.read_blobs(&nothing, &ids, |_, _| panic!("no blob"))
+        .unwrap_err();
 }

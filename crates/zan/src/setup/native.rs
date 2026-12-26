@@ -1437,6 +1437,7 @@ mod tests {
             bin_dir: PathBuf::from(format!("/w/{name}/.lake/build/bin")),
             cache_read: true,
             cache_write: false,
+            copies: zan_trace::Copies::Needed,
             libs,
             exes: Vec::new(),
             extern_libs: false,

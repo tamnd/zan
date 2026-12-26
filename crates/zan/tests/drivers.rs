@@ -26,7 +26,6 @@ fi
 echo "$*" >> 'ROOT/log'
 case "$*" in
   "script list") exec cat 'ROOT/scripts' ;;
-  check-test) exec test -f 'ROOT/hidden' ;;
 esac
 [ -z "$GIT_ALLOW_PROTOCOL" ] || echo "git: $GIT_ALLOW_PROTOCOL"
 echo "out: $*"
@@ -525,25 +524,6 @@ fn lake_tells_the_scripts() {
             "exe @demo/smoke x",
             "script run demo/bye x"
         ]
-    );
-}
-
-// `@[test_runner]` of Lean v4.8.0 is not in the output of Lake's
-// `translate-config`. zan does not leave that driver out silently.
-#[test]
-fn a_driver_that_zan_does_not_see() {
-    let ws = Ws::with_drivers("lakefile.lean", "", "[\"smoke\"]");
-    let run = ws.zan(&["test"]);
-    assert_eq!(run.code, Some(0), "{run:?}");
-    assert_eq!(run.lake, ["check-test", "exe @demo/smoke"]);
-    ws.write("hidden", "");
-    let run = ws.zan(&["test"]);
-    assert_eq!(run.code, Some(1), "{run:?}");
-    assert_eq!(run.lake, ["check-test"]);
-    assert!(
-        run.stderr
-            .contains("Lake has a test driver for this project, but zan cannot tell its name"),
-        "{run:?}"
     );
 }
 

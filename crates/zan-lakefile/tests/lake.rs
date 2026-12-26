@@ -1,10 +1,10 @@
 //! Compare the decoder with real Lake.
 //!
 //! Each directory in `tests/lake` has a `lakefile.toml` and what
-//! `lake translate-config toml out.toml` of Lean v4.9.0, v4.16.0, v4.24.0
-//! and v4.37.0 did with it, run in a directory with only that file:
-//! `lake-v4.N.0.toml` is the file that Lake wrote, and `lake-v4.N.0.error`
-//! is what Lake wrote to the terminal when it did not load the file.
+//! `lake translate-config toml out.toml` of Lean v4.30.0 and v4.37.0 did
+//! with it, run in a directory with only that file: `lake-v4.N.0.toml` is
+//! the file that Lake wrote, and `lake-v4.N.0.error` is what Lake wrote to
+//! the terminal when it did not load the file.
 //!
 //! Lake writes what it read. So when zan reads the same values from the
 //! original file and from the file of Lake, zan read the original as Lake
@@ -71,7 +71,7 @@ fn decode_as_lake_does() {
     let mut failures = Vec::new();
     let mut checked = 0;
     for dir in &dirs {
-        for minor in [9, 16, 24, 37] {
+        for minor in [30, 37] {
             checked += 1;
             if let Err(e) = check(dir, minor) {
                 let name = dir.file_name().unwrap().to_string_lossy();
@@ -79,6 +79,6 @@ fn decode_as_lake_does() {
             }
         }
     }
-    assert_eq!(checked, 4 * 17);
+    assert_eq!(checked, 2 * 17);
     assert_eq!(failures, Vec::<String>::new());
 }

@@ -45,6 +45,23 @@ The script compares the plan with each run of Lake, module by module:
 - When a build fails, Lake can stop before it asks for a module that zan
   says is up to date, such as in a build cycle through `needs`. Then Lake has
   no decision to compare. The script counts these modules apart.
+- Lake labels a file that it restores from its artifact cache "Replayed". The
+  script counts it as a restore only if the log of that job names exactly the
+  file that the plan names.
+- After Lake took a module from its artifact cache with no trace, it labels
+  the module "Reused" in each later run, also when there is nothing to do. The
+  script counts "Reused" as work only if a build file of the module is new,
+  gone or changed after the run.
+- A module of a target with `needs` ends with "Ran" when a needed target
+  fails. For `lake build --no-build` this is not a difference only if a job of
+  the needed target failed in the same log, and the real build then builds the
+  module and reaches its executable. A plain "Ran" stays a difference.
+- With `precompileModules`, a module waits for the shared library of each
+  other library that it imports. If a module of that library fails, Lake
+  never starts the importer. This is not a difference only if the job of the
+  shared library ended with "Ran" and a module of it failed in the same log.
+- `run.py --self-test` checks these rules on short logs, also the cases
+  where the difference must stay.
 
 The script runs on Linux, macOS and Windows. On Windows the clones have CRLF
 if the Git of the system says so, as for a user.
@@ -75,7 +92,12 @@ JOB = re.compile(r"\S \[\d+/\d+\] (?:\(Optional\) )?(\S+) (\S+)(.*)")
 START = re.compile(r"\A(?:\s+|--[^\n]*\n|/-(?!-|!).*?-/)*", re.DOTALL)
 BUILT = ("Built", "Building")
 FRESH = ("Replayed", "Replaying")
-RESTORED = ("Unpacked", "Unpacking", "Reused", "Reusing")
+# A job that Lake labels "Replayed" and that restored its file from the
+# artifact cache (`buildArtifactUnlessUpToDate` in Lake's
+# `Build/Common.lean`: `replayCachedIfUpToDate`, then `restoreArtifact`).
+# `file_jobs` gives this verb only if the log of the job names its own file.
+REPLAYED_RESTORED = "Replayed, restored"
+RESTORED = ("Unpacked", "Unpacking", "Reused", "Reusing", REPLAYED_RESTORED)
 # The job ended before Lake looked at the module, because an import failed.
 STOPPED = ("Ran", "Running")
 NO_BUILD = "needs to be rebuilt"
@@ -323,8 +345,7 @@ class World:
         """The plan, or the error text. With `index`, zan reads and writes
         the trace index of the project."""
         env = self.env(cache)
-        if index:
-            env["ZAN_TRACE_INDEX"] = "1"
+        env["ZAN_TRACE_INDEX"] = "1" if index else "0"
         code, out = run([self.zan, "--json", "plan", *targets], self.project, env, check=False)
         for line in out.splitlines():
             try:
@@ -832,7 +853,10 @@ class Editor:
         elif kind == 2:
             change(path, data[: len(data) // 2])
         elif kind == 3:
-            change(path, r.choice(self.build_files(ext)).read_bytes())
+            other = r.choice(self.build_files(ext))
+            if imports_itself(self.graph(), built_module(path), built_module(other)):
+                raise Skip
+            change(path, other.read_bytes())
         else:
             change(path, data)
         what = ["deleted", "deleted", "truncated", "replaced by another", "written again"][kind]
@@ -1021,6 +1045,22 @@ def importers(graph):
     return out
 
 
+def built_module(path):
+    """The module of a file in a `build/lib/lean` directory, or None."""
+    parts = path.parts
+    for i in range(len(parts) - 3, 0, -1):
+        if parts[i - 1 : i + 2] == ("build", "lib", "lean"):
+            return ".".join([*parts[i + 2 : -1], path.name.split(".")[0]])
+    return None
+
+
+def imports_itself(graph, module, other):
+    """Is `module` in an import cycle if its `.olean` has the bytes of the one
+    of `other`? Lean then reads the imports with no end, until the machine has
+    no more memory. This is so with every build tool, so it shows nothing."""
+    return other != module and other in importers(graph).get(module, ())
+
+
 def set_top(text, key, value):
     """A key of the package: before the first table of the file."""
     if "\r\n" in text:
@@ -1072,14 +1112,25 @@ def others(log):
     )
 
 
-def file_jobs(log, idle=()):
+def file_jobs(log, idle=(), paths=None):
     """What Lake did with each object file, static library and executable: the
     target as `zan plan` names it, and the verb of the job line. A file in
-    `idle` that Lake "reused" is a file that it did not change."""
+    `idle` that Lake "reused" is a file that it did not change.
+
+    `paths` has the file of each target, as the plan names it. A "Replayed"
+    job whose own log says "restored artifact from cache to: FILE", with
+    exactly that file, restored the file (`REPLAYED_RESTORED`)."""
     out = {}
+    fresh = None  # the target of the last job line, if Lake replayed it
     for line in log.splitlines():
         found = JOB.match(line)
-        if found and (name := re.fullmatch(r"(\S+:(?:c\.o|static)) [(](with|without) exports[)].*", found[2] + found[3])):
+        if not found:
+            file = (paths or {}).get(fresh)
+            if file and line == f"trace: restored artifact from cache to: {file}":
+                out[fresh] = REPLAYED_RESTORED
+            continue
+        fresh = None
+        if (name := re.fullmatch(r"(\S+:(?:c\.o|static)) [(](with|without) exports[)].*", found[2] + found[3])):
             facet = {"c.o": ("c.o.export", "c.o.noexport"), "static": ("static.export", "static")}[name[1].rsplit(":", 1)[1]]
             target = f"{name[1].rsplit(':', 1)[0]}:{facet[name[2] == 'without']}"
             out[target] = found[1]
@@ -1090,7 +1141,50 @@ def file_jobs(log, idle=()):
             continue
         if found[1] == "Reused" and target in idle:
             out[target] = "Replayed"
+        elif found[1] in FRESH:
+            fresh = target
     return out
+
+
+def restored_modules(log):
+    """The modules that Lake replayed and for which it also put a file back
+    from the artifact cache, such as an `.ilean`. The label is "Replayed", and
+    only the log of the job names the file."""
+    out, fresh = set(), None
+    for line in log.splitlines():
+        if found := JOB.match(line):
+            fresh = found[2] if found[1] in FRESH and ":" not in found[2] else None
+        elif fresh and line.startswith("trace: restored artifact from cache to: "):
+            file = line.replace("\\", "/").rsplit("/lib/lean/", 1)[-1]
+            if re.fullmatch(rf"{re.escape(fresh.replace('.', '/'))}\.[a-z.]+", file):
+                out.add(fresh)
+    return out
+
+
+def changed_modules(before, after):
+    """The modules with a build file that is new, gone or not the same in the
+    two results of `fingerprint`."""
+    out = set()
+    for file in before.keys() | after.keys():
+        if before.get(file) != after.get(file):
+            found = re.search(r"/build/(?:lib/lean|ir)/(.+)", file.replace("\\", "/"))
+            if found:
+                folder, _, name = found[1].rpartition("/")
+                out.add(f"{folder}/{name.split('.')[0]}".strip("/").replace("/", "."))
+    return out
+
+
+def reused_again(log, changed):
+    """The log, with "Replayed" for each module that Lake labels "Reused" but
+    whose files are all as before. Lake prints "Reused" in each later run for
+    a module that it once took from the cache with no trace, and does nothing
+    then: the trace that it wrote has no log to replay."""
+    lines = log.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        found = JOB.match(line)
+        if found and found[1] == "Reused" and ":" not in found[2] and found[2] not in changed:
+            lines[i] = line.replace("Reused", "Replayed", 1)
+    return "".join(lines)
 
 
 def idle(before, after):
@@ -1130,6 +1224,13 @@ def files(plan):
     return {f["target"]: (f["action"], f.get("reason") or "") for f in plan["objects"] + plan["links"]}
 
 
+def paths(plan):
+    """The file of each object file, static library and executable of the plan."""
+    if plan is None:
+        return {}
+    return {f["target"]: f["file"] for f in plan["objects"] + plan["links"] if f.get("file")}
+
+
 LISTS = ("builds", "restores", "may_build", "mismatch", "unknown", "up_to_date")
 
 
@@ -1165,6 +1266,39 @@ def moved(plan):
     }
 
 
+def under(module, lib):
+    """Whether the module has the name of the library or a name under it."""
+    return module == lib or module.startswith(f"{lib}.")
+
+
+def broken_shared(log):
+    """The libraries whose shared library Lake did not link, because one of
+    their own modules failed."""
+    found = [f for f in map(JOB.match, log.splitlines()) if f]
+    failed = [f[2] for f in found if f[0].startswith("\u2716") and ":" not in f[2]]
+    libs = {f[2].removesuffix(":shared") for f in found if f[1] in STOPPED and f[2].endswith(":shared")}
+    return {lib for lib in libs if any(under(m, lib) for m in failed)}
+
+
+def in_cycle(log):
+    """The modules that Lake names in a build cycle. Lake does not build them."""
+    out = set()
+    for part in log.split("error: build cycle detected:\n")[1:]:
+        for line in part.splitlines():
+            if not line.startswith("  "):
+                break
+            found = re.fullmatch(r"  [^/]+/\+([^:]+):\w[\w.]*", line)
+            if found:
+                out.add(found[1])
+    return out
+
+
+def unplanned_roots(plan):
+    """The root modules of executables that zan says it does not plan."""
+    found = (re.match(r"the root module (\S+) of the executable ", part) for part in plan.get("not_planned", ()))
+    return {f[1] for f in found if f}
+
+
 def compare(plan, code, log, graph, no_build):
     """The faults, the count of each pair of verdicts, and the modules that
     are up to date for zan and that a failed build did not reach."""
@@ -1176,13 +1310,18 @@ def compare(plan, code, log, graph, no_build):
     # With `precompileModules`, a module also waits for the shared library of
     # an import, and that job can stop first.
     stopped |= {job.split(" ", 1)[1].split(":")[0] for job in others(log) if job.startswith("Building ")}
+    broken = broken_shared(log)
+    cycle, unplanned = in_cycle(log), unplanned_roots(plan)
+    restored = restored_modules(log)
     for m in sorted(set(says) | set(did)):
         name, entry = says.get(m, ("no list", {}))
         # The new files of a package can have a module that zan cannot see.
         if name == "no list" and m.split(".")[0].lower() in away:
             name = "new files"
+        elif name == "no list" and m in unplanned:
+            name = "not planned"
         verb = did.get(m)
-        lake = ran(verb)
+        lake = "restores" if m in restored else ran(verb)
         pairs[f"{name} / {lake}"] += 1
         why = entry.get("reason", "")
         users = {u for u in says if m in graph.get(u, ())}
@@ -1198,6 +1337,10 @@ def compare(plan, code, log, graph, no_build):
             # cycle through `needs`, stopped each importer before it asked
             # for the module.
             at_import = m not in graph or not did or reach(m, graph) & stopped - {m}
+            # Or at the shared library of another library that it imports.
+            at_import = at_import or m in cycle or any(
+                under(n, lib) and not under(m, lib) for lib in broken for n in reach(m, graph)
+            )
             if code == 0 or not (at_import or (verb is None and users and users <= stopped)):
                 fault = "OTHER"
         elif name == "restores":
@@ -1225,7 +1368,7 @@ def compare_files(plan, code, log, still):
     """As `compare`, for the object files, static libraries and executables.
 
     A build that fails can stop before a file that zan says Lake makes."""
-    says, did = files(plan), file_jobs(log, still)
+    says, did = files(plan), file_jobs(log, still, paths(plan))
     faults, pairs = [], collections.Counter()
     for t in sorted(set(says) | set(did)):
         name, why = says.get(t, ("no list", ""))
@@ -1272,7 +1415,9 @@ def project(plan, code, log, still):
     "nothing" if everything is up to date, or else why zan cannot tell.
     Lake, from `lake build --no-build`: "nothing", "work", "other work" if
     only another target is out of date, such as a shared library, or "fails"."""
-    verbs = {ran(v) for v in [*jobs(log).values(), *file_jobs(log, still).values()]}
+    verbs = {ran(v) for v in [*jobs(log).values(), *file_jobs(log, still, paths(plan)).values()]}
+    if restored_modules(log):
+        verbs.add("restores")
     if code == 0:
         lake = "work" if "restores" in verbs else "nothing"
     elif NO_BUILD in log:
@@ -1294,6 +1439,81 @@ def project(plan, code, log, still):
     if plan["not_planned"]:
         return f"cannot tell: every module is up to date, but zan does not plan {', '.join(plan['not_planned'])}", lake
     return "nothing", lake
+
+
+def lib_has(lib, module):
+    """Whether the `lean_lib` table `lib` of a lakefile.toml has the module:
+    a root, a module under a root, or a module of a glob
+    (`LeanLib.isLocalModule`). A glob that is not a string has no module here."""
+    if any(module == r or module.startswith(f"{r}.") for r in lib.get("roots", [lib.get("name")])):
+        return True
+    for glob in lib.get("globs", []):
+        if not isinstance(glob, str):
+            continue
+        if glob.endswith(".+") and module.startswith(glob[:-1]):
+            return True
+        if glob.endswith(".*") and (module == glob[:-2] or module.startswith(glob[:-1])):
+            return True
+        if module == glob:
+            return True
+    return False
+
+
+def need_stops(lakefile, log):
+    """The module jobs of `log` that a failed target of `needs` stopped: each
+    as (module, executable), with the executable whose root it is, or None.
+
+    Lake waits for the targets that a library or an executable needs before it
+    reads the trace of one of its modules (`Module.recFetchSetup` awaits
+    `lib.extraDep`, and `LeanLib.recBuildExtraDepTargets` in Lake's
+    `Build/Library.lean` adds `needs` to it). If one fails, the module job ends
+    with "Ran". A needed target of the root lakefile.toml failed if `log` has a
+    line with ✖ for it or for a module of its library. Other targets and other
+    packages never count."""
+    try:
+        import tomllib
+        config = tomllib.loads(lakefile)
+    except (ImportError, ValueError):
+        return set()
+    libs = {lib.get("name"): lib for lib in config.get("lean_lib", [])}
+    failed = {found[2] for found in map(JOB.match, log.splitlines()) if found and found[0].startswith("✖")}
+
+    def broke(spec):
+        if not isinstance(spec, str) or "/" in spec:
+            return False
+        if spec.startswith("+"):
+            return any(job.split(":")[0] == spec[1:].split(":")[0] for job in failed)
+        lib = libs.get(spec.split(":")[0])
+        return lib is not None and any(
+            job.split(":")[0] == lib["name"] or lib_has(lib, job.split(":")[0]) for job in failed
+        )
+
+    out = set()
+    for m, verb in jobs(log).items():
+        if verb not in STOPPED:
+            continue
+        for exe in config.get("lean_exe", []):
+            if m == exe.get("root", exe.get("name")) and any(map(broke, exe.get("needs", []))):
+                out.add((m, exe.get("name")))
+        if any(lib_has(lib, m) and any(map(broke, lib.get("needs", []))) for lib in libs.values()):
+            out.add((m, None))
+    return out
+
+
+def excuse(faults, stops, build):
+    """The faults of `lake build --no-build` without those of a module that a
+    failed need stopped (see `need_stops`), and these modules. The real build
+    `build` must then build the module, and reach the job of its executable.
+    Only "builds / not reached" faults go: a plain "Ran" stays a difference."""
+    built, made = jobs(build), file_jobs(build)
+    sure = {m for m, exe in stops if built.get(m) in BUILT and (exe is None or f"{exe}:exe" in made)}
+    keep, gone = [], []
+    for f in faults:
+        if f[:2] == ("no-build", "OTHER") and f[2] in sure and f[3].startswith("zan: builds") and f[3].endswith("Lake: Ran"):
+            gone.append(f[2])
+        else:
+            keep.append(f)
+    return keep, gone
 
 
 def reach(m, graph):
@@ -1380,8 +1600,9 @@ def script(world, seed, only=None, logs=None):
     unsure = collections.Counter()
     out = {}
 
-    def check(name, plan, code, log, no_build, graph, before):
+    def check(name, plan, code, log, no_build, graph, before, was):
         now = stamps(plan, world.live / "lake-cache")
+        log = reused_again(log, changed_modules(was, fingerprint(world.project)))
         still = idle(before, now)
         result["others"][name] = others(log)
         reused = {t for t, verb in file_jobs(log).items() if verb == "Reused"}
@@ -1433,22 +1654,28 @@ def script(world, seed, only=None, logs=None):
     delete_dir(saved)
     copy(world.live, saved)
     before = stamps(plan, world.live / "lake-cache")
+    was = fingerprint(world.project)
     code, out["no-build"] = world.lake(cache, "build", "--no-build", "-v", *targets)
-    check("no-build", plan, code, out["no-build"], True, graph, before)
+    check("no-build", plan, code, out["no-build"], True, graph, before, was)
+    lakefile = world.project / "lakefile.toml"
+    stops = need_stops(read(lakefile) if lakefile.is_file() else "", out["no-build"])
     delete_dir(world.live)
     move(saved, world.live)
     before = stamps(plan, world.live / "lake-cache")
+    was = fingerprint(world.project)
     code, out["build"] = world.lake(cache, "build", "-v", *targets)
     result["status"] = code
-    check("build", plan, code, out["build"], False, graph, before)
+    check("build", plan, code, out["build"], False, graph, before, was)
+    result["faults"], result["need_stops"] = excuse(result["faults"], stops, out["build"])
     if plan is None and code == 0:
         result["no_plan_but_builds"] = True
     # The state after the build.
     plan2, out["plan-after"] = world.plan(cache, targets)
     index("plan-after", plan2, out["plan-after"])
     before = stamps(plan2, world.live / "lake-cache")
+    was = fingerprint(world.project)
     code2, out["no-build-after"] = world.lake(cache, "build", "--no-build", "-v", *targets)
-    check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before)
+    check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before, was)
     if plan2 is None and code2 == 0:
         result["no_plan_after"] = cannot(plan2, out["plan-after"]).most_common(1)[0][0]
     result["pairs"], result["cannot"] = dict(pairs), dict(unsure)
@@ -1499,7 +1726,139 @@ def show(result):
         print(f"    and {len(result['faults']) - 12} more")
 
 
+def self_test():
+    """Check the rules that read Lake's labels, on short logs: each rule takes
+    its case and leaves the opposite case a difference."""
+    lib = "/p/.lake/build/lib/libmulti_Extra.a"
+    job = "\u2139 [47/47] Replayed Extra:static (without exports)"
+    restored = f"trace: restored artifact from cache to: {lib}"
+    plan = {"objects": [], "links": [{"target": "Extra:static", "file": lib, "action": "restores"}],
+            "not_planned": [], "unknown": []}
+    # A replayed job whose log names its own file restored it.
+    assert file_jobs(f"{job}\n{restored}\n", (), paths(plan)) == {"Extra:static": REPLAYED_RESTORED}
+    assert compare_files(plan, 0, f"{job}\n{restored}\n", set())[0] == []
+    # Another file, a line of the next job or no file in the plan: Lake replayed.
+    other = restored.replace("Extra", "Multi")
+    nxt = "\u2139 [48/48] Replayed Multi:static (without exports)"
+    for log, where in [(f"{job}\n{other}\n", paths(plan)), (f"{job}\n{nxt}\n{restored}\n", paths(plan)),
+                       (f"{job}\n{restored}\n", {})]:
+        assert file_jobs(log, (), where)["Extra:static"] == "Replayed", log
+    assert [f[0] for f in compare_files(plan, 0, f"{job}\n{other}\n", set())[0]] == ["OTHER"]
+
+    # "Reused" is work only if a file of the module changed.
+    old = {"/p/.lake/build/lib/lean/Multi/Crlf.trace": (1, 1), "/p/.lake/build/ir/Multi.c": (1, 1), "/p/Loose.lean": (1, 1)}
+    assert changed_modules(old, old) == set()
+    assert changed_modules(old, {**old, "/p/.lake/build/lib/lean/Multi/Crlf.trace": (1, 2), "/p/Loose.lean": (2, 2)}) == {"Multi.Crlf"}
+    assert changed_modules(old, {**old, "/p/.lake/build/lib/lean/Multi/Crlf.ilean.hash": (1, 1)}) == {"Multi.Crlf"}
+    assert changed_modules(old, {f: v for f, v in old.items() if not f.endswith(".c")}) == {"Multi"}
+    log = "\u2714 [5/7] Reused Multi.Crlf\n\u2714 [6/7] Reused Multi.Leaf:c.o\n\u2714 [7/7] Ran Multi.Crlf:irArts\n"
+    plan = {"exact": True, "up_to_date": ["Multi.Crlf"], "objects": [], "links": [], "not_planned": [], "unknown": [],
+            "builds": [], "restores": [], "may_build": [], "mismatch": []}
+    again = reused_again(log, set())
+    assert again == log.replace("Reused Multi.Crlf", "Replayed Multi.Crlf")
+    assert reused_again(log, {"Multi.Crlf"}) == log
+    assert compare(plan, 0, again, {}, True)[0] == []
+    assert [f[:2] for f in compare(plan, 0, log, {}, True)[0]] == [("OTHER", "Multi.Crlf")]
+    # zan says that Lake restores the module, but Lake changes nothing.
+    says = {"up_to_date": [], "restores": [{"module": "Multi.Crlf", "reason": "Lake restores it", "job": "Reused"}]}
+    assert compare(plan | says, 0, log, {}, True)[0] == []
+    assert [f[:2] for f in compare(plan | says, 0, again, {}, True)[0]] == [("OTHER", "Multi.Crlf")]
+
+    # The `.olean` of `List` in the place of the one of `Basic` makes a cycle.
+    lib_dir = pathlib.PurePosixPath("/p/.lake/build/lib/lean")
+    assert built_module(lib_dir / "Multi/List.olean") == "Multi.List"
+    assert built_module(lib_dir / "Multi.olean.private") == "Multi"
+    assert built_module(pathlib.PurePosixPath("/p/.lake/build/ir/Multi/List.c")) is None
+    graph = {"Multi": {"Multi.List"}, "Multi.List": {"Multi.Basic"}, "Multi.Basic": set(), "Multi.Leaf": set()}
+    assert imports_itself(graph, "Multi.Basic", "Multi.List")
+    assert imports_itself(graph, "Multi.Basic", "Multi")
+    assert not imports_itself(graph, "Multi.List", "Multi.Basic")
+    assert not imports_itself(graph, "Multi.Basic", "Multi.Leaf")
+    assert not imports_itself(graph, "Multi.Basic", "Multi.Basic")
+    assert not imports_itself(graph, None, None)
+
+    toml = """
+[[lean_lib]]
+name = "Loose"
+
+[[lean_exe]]
+name = "app"
+root = "App"
+needs = ["Loose:static"]
+"""
+    stopped = ("\u2716 [35/55] Building Loose:c.o (with exports)\n"
+               "\u2714 [36/55] Ran Loose:static (without exports)\n\u2714 [37/55] Ran App\n")
+    build = "\u2139 [48/55] Built App (139ms)\n\u2139 [55/55] Replayed app:exe\n"
+    fault = ("no-build", "OTHER", "App", "zan: builds (its trace differs), Lake: Ran")
+    assert need_stops(toml, stopped) == {("App", "app")}
+    assert excuse([fault], need_stops(toml, stopped), build) == ([], ["App"])
+    # No failed need, no need, or a real build that does not build the
+    # module or reach the executable: the fault stays.
+    other_fail = stopped.replace("Loose:c.o", "Multi.Leaf:c.o")
+    assert need_stops(toml, other_fail) == set()
+    assert need_stops(toml.replace('needs = ["Loose:static"]', ""), stopped) == set()
+    for real in [build.replace("Built App", "Replayed App"), build.replace("app:exe", "tool:exe")]:
+        assert excuse([fault], need_stops(toml, stopped), real) == ([fault], []), real
+    plain = (*fault[:3], "zan: builds (its trace differs), Lake: Replayed")
+    assert excuse([plain], need_stops(toml, stopped), build) == ([plain], [])
+
+    # A module of Multi failed, so Lake linked no shared library of Multi and
+    # did not start Extra.One, which imports another module of Multi.
+    plan = {name: [] for name in LISTS} | {"unknown": [], "exact": True}
+    plan["builds"] = [{"module": m, "reason": "its trace differs"} for m in ("Extra.One", "Multi.Basic", "Multi.Warn")]
+    graph = {"Extra.One": {"Multi.Basic"}, "Multi.Basic": set(), "Multi.Warn": set()}
+    stopped = ("\u2139 [1/5] Built Multi.Basic (178ms)\n\u2716 [2/5] Building Multi.Warn (96ms)\n"
+               "\u2714 [3/5] Ran Multi:shared\n\u2714 [4/5] Ran Extra.One\n")
+    assert broken_shared(stopped) == {"Multi"}
+    assert compare(plan, 1, stopped, graph, False)[0] == []
+    # It stays a difference when no module of Multi failed, when Lake linked
+    # the library, when Extra.One imports nothing of Multi, or when Lake says
+    # that nothing failed.
+    alone = graph | {"Extra.One": set()}
+    for code, log, imports in [(1, stopped.replace("\u2716", "\u2714").replace("Building", "Built"), graph),
+                               (1, stopped.replace("Ran Multi:shared", "Built Multi:shared"), graph),
+                               (1, stopped, alone), (0, stopped, graph)]:
+        assert ("OTHER", "Extra.One") in [f[:2] for f in compare(plan, code, log, imports, False)[0]], (code, log)
+
+    # Lake found a build cycle through Multi.Basic, so it built nothing of it.
+    plan["builds"] = [{"module": "Multi.Basic", "reason": "it has no trace"}]
+    graph = {"Multi.Basic": set()}
+    cycle = ("\u2716 [1/2] Running Multi.Top:c.o (with exports)\nerror: build cycle detected:\n  multi/Extra:shared\n"
+             "  multi/+Multi.Basic:presetup\n  multi/+Multi.Basic:c.o.export\n\u2714 [2/2] Ran Multi.Basic\n")
+    assert in_cycle(cycle) == {"Multi.Basic"}
+    assert compare(plan, 1, cycle, graph, False)[0] == []
+    # It stays a difference when the cycle is another one, or when nothing failed.
+    for code, log in [(1, cycle.replace("+Multi.Basic", "+Multi.Leaf")), (0, cycle)]:
+        assert [f[:2] for f in compare(plan, code, log, graph, False)[0]] == [("OTHER", "Multi.Basic")], (code, log)
+
+    # zan says that it does not plan the root module of an executable.
+    plan["builds"] = []
+    plan["not_planned"] = ["the root module Loose of the executable tool: the library Loose of multi has it too"]
+    log = "\u2139 [1/2] Built Loose (204ms)\n"
+    assert compare(plan, 0, log, {}, False)[0] == []
+    # It stays a difference for a module that zan does not name.
+    assert [f[:2] for f in compare(plan, 0, log.replace("Loose", "Own"), {}, False)[0]] == [("OTHER", "Own")]
+
+    # Lake replayed Loose and put its `.ilean` back from the artifact cache.
+    plan = {name: [] for name in LISTS} | {"exact": True, "not_planned": [], "objects": [], "links": []}
+    log = ("\u2139 [1/2] Replayed Loose\n"
+           "trace: restored artifact from cache to: /p/.lake/build/lib/lean/Loose.ilean\n\u2714 [2/2] Ran Loose:irArts\n")
+    says = {"restores": [{"module": "Loose", "reason": "Lake restores it", "job": "Replayed"}]}
+    assert compare(plan | says, 0, log, {}, True)[0] == []
+    assert project(plan | says, 0, log, set()) == ("work", "work")
+    # It is a difference if zan says up to date, and Lake did nothing if the
+    # line names another file or is not there.
+    assert [f[:2] for f in compare(plan | {"up_to_date": ["Loose"]}, 0, log, {}, True)[0]] == [("OTHER", "Loose")]
+    assert project(plan, 0, log, set()) == ("nothing", "work")
+    for text in (log.replace("lean/Loose", "lean/Own/Loose"), log.replace("trace: restored", "trace: read")):
+        assert project(plan | says, 0, text, set()) == ("work", "nothing"), text
+    print("self-test: all right")
+
+
 def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return 0
     parser = argparse.ArgumentParser()
     parser.add_argument("corpus", choices=("multi", "native", "exe", "batteries"))
     parser.add_argument("--first", type=int, required=True)

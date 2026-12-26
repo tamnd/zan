@@ -1,4 +1,0 @@
-error: lakefile.toml:2:42: expected string, boolean, or nonnegative integer
-error: lakefile.toml:2:22: missing required key: value
-error: lakefile.toml:2:15: expected array of size 2
-error: lakefile.toml:3:20: expected array or table

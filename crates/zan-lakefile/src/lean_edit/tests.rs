@@ -353,7 +353,7 @@ fn require_lines_have_the_shape_of_the_lake_release() {
             r#"require "leanprover-community" / "batteries" @ "^1.2""#,
         ),
         (
-            line("batteries", reservoir(Pin::None), 16),
+            line("batteries", reservoir(Pin::None), 30),
             r#"require "leanprover-community" / "batteries""#,
         ),
         (
@@ -361,18 +361,10 @@ fn require_lines_have_the_shape_of_the_lake_release() {
             r#"require "b" from git "https://github.com/a/b" @ "v1" / "sub""#,
         ),
         (
-            line("b", git(Some("v1"), None), 9),
-            r#"require b from git "https://github.com/a/b" @ "v1""#,
-        ),
-        (
-            line("Foo.b", git(None, None), 9),
+            line("Foo.b", git(None, None), 30),
             r#"require Foo.b from git "https://github.com/a/b""#,
         ),
-        (
-            line("Foo.b", git(None, None), 16),
-            r#"require Foo.b from git "https://github.com/a/b""#,
-        ),
-        (line("b", path(false), 9), r#"require b from "../b""#),
+        (line("b", path(false), 30), r#"require "b" from "../b""#),
         (
             line("doc-gen4", path(true), 35),
             r#"require "doc-gen4" from copy "../b""#,
@@ -382,9 +374,7 @@ fn require_lines_have_the_shape_of_the_lake_release() {
         assert_eq!(got.unwrap(), want);
     }
     for err in [
-        line("batteries", reservoir(Pin::Rev("v1".to_owned())), 9),
         line("b", path(true), 34),
-        line("doc-gen4", git(None, None), 9),
         line("b", reservoir(Pin::Version("1.2".to_owned())), 37),
     ] {
         assert!(matches!(err, Err(EditError::Unsupported { .. })), "{err:?}");

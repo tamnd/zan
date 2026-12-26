@@ -1,5 +1,0 @@
-error: lakefile.toml:2:9: expected string
-error: lakefile.toml:3:12: expected one of 'debug', 'relWithDebInfo', 'minSizeRel', 'release'
-error: lakefile.toml:5:19: expected string, boolean, or nonnegative integer
-error: lakefile.toml:6:24: expected string
-error: lakefile.toml:6:21: expected string

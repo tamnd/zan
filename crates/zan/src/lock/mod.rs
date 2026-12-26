@@ -788,6 +788,7 @@ fn root_config(
     }
     let settings = zan_toolchain::Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let active = crate::active::find(cx, global.toolchain.as_deref(), &settings)?;
+    zan_workspace::lake_version(Some(&active.name.to_string()))?;
     if active.location.is_none() && !matches!(active.name, zan_version::ToolchainName::Local(_)) {
         return Err(Diagnostic::new(
             Code::LakefileEval,
@@ -899,6 +900,7 @@ fn inspect(global: &GlobalArgs, out: &Output) -> Result<Inspection, Diagnostic> 
     let ws = found.dir.as_path();
     let url_map = update::url_map()?;
     let toolchain = read_toolchain(ws);
+    let lake = zan_workspace::lake_version(toolchain.as_deref())?;
     let config = root_config(&cx, global, &found, toolchain.as_deref(), out)?;
     let file = manifest_file(&config);
     let manifest = read_manifest(ws, &file)?.map(|(_, m)| m);
@@ -908,10 +910,6 @@ fn inspect(global: &GlobalArgs, out: &Output) -> Result<Inspection, Diagnostic> 
             .as_deref()
             .unwrap_or(DEFAULT_PACKAGES_DIR),
     );
-    let lake = toolchain
-        .as_deref()
-        .and_then(LakeVersion::of_toolchain)
-        .unwrap_or(LakeVersion::NEWEST);
     let copies = toolchain
         .as_deref()
         .and_then(|t| UpdateEpoch::of_toolchain(&ToolchainVer::parse(t)))
@@ -1174,18 +1172,17 @@ fn normalize(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
         .map_err(|e| e.to_diagnostic())?;
     let ws = found.dir.as_path();
+    let toolchain = read_toolchain(ws);
+    zan_workspace::lake_version(toolchain.as_deref())?;
     // Only a `lakefile.toml` can name another manifest without the probe.
     let file = match found.lang {
-        ConfigLang::Toml => {
-            let toolchain = read_toolchain(ws);
-            manifest_file(&root_config(
-                &cx,
-                global,
-                &found,
-                toolchain.as_deref(),
-                out,
-            )?)
-        }
+        ConfigLang::Toml => manifest_file(&root_config(
+            &cx,
+            global,
+            &found,
+            toolchain.as_deref(),
+            out,
+        )?),
         ConfigLang::Lean => DEFAULT_MANIFEST_FILE.to_owned(),
     };
     let _lock = update::lock_workspace(ws, out)?;
@@ -1600,9 +1597,20 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_toolchain_in_an_old_version_is_not_dropped() {
-        let text = "{\"version\": \"1.1.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"app\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n";
+    fn a_copy_in_an_old_version_is_not_dropped() {
+        let text = r#"{"version": "1.2.0", "packages": [{"type": "path", "name": "dep", "dir": "dep", "inherited": false, "copy": true}]}"#;
         let e = normalized("lake-manifest.json", text.as_bytes()).unwrap_err();
-        assert!(e.message().contains("fixedToolchain"), "{}", e.message());
+        assert!(e.message().contains("copy"), "{}", e.message());
+    }
+
+    #[test]
+    fn a_version_before_lean_4_30_is_not_written() {
+        let text = r#"{"version": "1.1.0", "packages": []}"#;
+        let e = normalized("lake-manifest.json", text.as_bytes()).unwrap_err();
+        assert!(
+            e.message().contains("zan does not write the version 1.1.0"),
+            "{}",
+            e.message()
+        );
     }
 }

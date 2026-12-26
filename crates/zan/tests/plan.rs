@@ -93,10 +93,30 @@ impl Ws {
 
     /// The command of `zan_with`, to run with another stdout.
     fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
-        let home = self.root.join("home");
         let mut command = Command::new(BIN);
+        command.args(args);
+        self.setup(&mut command, env);
         command
-            .args(args)
+    }
+
+    /// The command of `zan_with` in a shell in which no file can grow, as
+    /// on a full disk: each write to a file fails with EFBIG. Pipes, such
+    /// as stdout, still work.
+    fn command_on_a_full_disk(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\"", BIN])
+            .args(args);
+        self.setup(&mut command, env);
+        command
+    }
+
+    /// The folder and the environment of each run of zan. The trace
+    /// index is on by default; the tests turn it off, and on where they
+    /// test it.
+    fn setup(&self, command: &mut Command, env: &[(&str, &str)]) {
+        let home = self.root.join("home");
+        command
             .current_dir(self.project())
             .env_remove("ZAN_JSON")
             .env_remove("ZAN_COLOR")
@@ -114,9 +134,8 @@ impl Ws {
             .env("ZAN_CACHE_DIR", home.join("cache"))
             .env("ZAN_CONFIG_DIR", home.join("config"))
             .env("ELAN_HOME", home.join("elan"))
-            .env_remove("ZAN_TRACE_INDEX")
+            .env("ZAN_TRACE_INDEX", "0")
             .envs(env.iter().copied());
-        command
     }
 
     /// Run `zan plan Demo`: it must exit with 0. The result is stdout.
@@ -308,6 +327,175 @@ fn the_trace_index_is_written_after_the_plan() {
     let text = stderr(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{text}");
+    assert!(text.contains("1 modules reused"), "{text}");
+}
+
+/// The project of [`Ws::new`] with complete probe outputs, after the
+/// settle time of 4 s, so that the trace index keeps its files. The second
+/// value is its plan with no index.
+fn settled_ws() -> (Ws, String) {
+    let ws = Ws::new();
+    ws.write_tree(&serde_json::json!([toolchain_input()]));
+    ws.plan(false);
+    ws.complete_probe_outputs();
+    let want = ws.plan(false);
+    std::thread::sleep(std::time::Duration::from_millis(4500));
+    (ws, want)
+}
+
+/// The stdout and the stderr of a run, as text.
+fn texts(out: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The trace index is on with no setting. `ZAN_TRACE_INDEX=0` and
+/// `--no-index` turn it off: zan then reads and writes no index.
+#[test]
+fn the_trace_index_is_on_by_default() {
+    let (ws, want) = settled_ws();
+    let path = ws.project().join(".lake/zan-trace-index");
+    let off = |args: &[&str], env: &[(&str, &str)]| {
+        let (stdout, text) = texts(&ws.zan_with(args, env));
+        assert_eq!(stdout, want, "{args:?} {env:?}: {text}");
+        assert!(text.contains("with no trace index"), "{args:?}: {text}");
+        assert!(!text.contains("trace index: "), "{args:?}: {text}");
+        assert!(!path.exists(), "{args:?} {env:?}: {text}");
+    };
+    off(&["-v", "plan", "Demo"], &[("ZAN_TRACE_INDEX", "0")]);
+    off(
+        &["-v", "plan", "--no-index", "Demo"],
+        &[("ZAN_TRACE_INDEX", "1")],
+    );
+    let mut command = ws.command(&["-v", "plan", "Demo"], &[]);
+    let out = command.env_remove("ZAN_TRACE_INDEX").output().unwrap();
+    let (stdout, text) = texts(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(stdout, want, "{text}");
+    assert!(text.contains("1 stored, written"), "{text}");
+    assert!(path.is_file(), "{text}");
+}
+
+/// `lake clean` deletes `.lake/build` of each package (`Package.clean` in
+/// Lake) and keeps the trace index. The plan after it is the plan with no
+/// index.
+#[test]
+fn a_plan_after_lake_clean_is_right() {
+    let (ws, want) = settled_ws();
+    let on = [("ZAN_TRACE_INDEX", "1")];
+    let (_, text) = texts(&ws.zan_with(&["-v", "plan", "Demo"], &on));
+    assert!(text.contains("1 stored, written"), "{text}");
+    zan_fs::remove_dir_all(ws.project().join(".lake/build")).unwrap();
+    assert!(ws.project().join(".lake/zan-trace-index").is_file());
+    let none = ws.zan_with(&["plan", "Demo"], &[]);
+    assert_ne!(texts(&none).0, want, "lake clean changes the plan");
+    for run in ["first", "again"] {
+        let with = ws.zan_with(&["-v", "plan", "Demo"], &on);
+        let (stdout, text) = texts(&with);
+        assert_eq!(with.status.code(), none.status.code(), "{run}: {text}");
+        assert_eq!(stdout, texts(&none).0, "{run}: {text}");
+    }
+}
+
+/// A damaged, cut, foreign or empty index, and a folder in which zan
+/// cannot replace it, change neither the plan nor the exit code. zan
+/// writes a good index in place of a bad one.
+#[test]
+fn a_bad_index_changes_neither_the_plan_nor_the_exit_code() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (ws, want) = settled_ws();
+    let lake = ws.project().join(".lake");
+    let path = lake.join("zan-trace-index");
+    let check = |what: &str| {
+        let out = ws.zan_with(&["-v", "plan", "Demo"], &[("ZAN_TRACE_INDEX", "1")]);
+        let (stdout, text) = texts(&out);
+        assert_eq!(out.status.code(), Some(0), "{what}: {text}");
+        assert_eq!(stdout, want, "{what}: {text}");
+        text
+    };
+    check("first run");
+    let good = fs::read(&path).unwrap();
+    let answer = fs::read_dir(&lake)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().contains("zan-trace-index-answer-"))
+        .unwrap();
+    let mut damaged = good.clone();
+    damaged[good.len() / 2] ^= 0xff;
+    let cases = [
+        ("damaged", damaged),
+        ("cut", good[..good.len() / 2].to_vec()),
+        ("foreign", fs::read(answer).unwrap()),
+        ("empty", Vec::new()),
+    ];
+    for (what, bytes) in cases {
+        drop_answers(&ws);
+        fs::write(&path, bytes).unwrap();
+        let text = check(what);
+        assert!(text.contains("1 stored, written"), "{what}: {text}");
+        drop_answers(&ws);
+        let text = check(&format!("{what}, again"));
+        assert!(text.contains("1 modules reused"), "{what}, again: {text}");
+    }
+    drop_answers(&ws);
+    let mode = fs::metadata(&lake).unwrap().permissions();
+    fs::set_permissions(&lake, fs::Permissions::from_mode(0o555)).unwrap();
+    check("a folder that zan cannot write");
+    fs::set_permissions(&lake, mode).unwrap();
+    check("after the read-only folder");
+}
+
+/// A full disk: the writes of the index and the answer fail. The plan and
+/// the exit code stay, and no index is left.
+#[test]
+fn a_full_disk_changes_neither_the_plan_nor_the_exit_code() {
+    let (ws, want) = settled_ws();
+    let mut command =
+        ws.command_on_a_full_disk(&["-v", "plan", "Demo"], &[("ZAN_TRACE_INDEX", "1")]);
+    let out = command.output().unwrap();
+    let (stdout, text) = texts(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(stdout, want, "{text}");
+    assert!(text.contains("the trace index is not written"), "{text}");
+    assert!(
+        !ws.project().join(".lake/zan-trace-index").exists(),
+        "{text}"
+    );
+}
+
+/// Two plans at the same time each give the plan and exit with 0, and the
+/// index after them is whole.
+#[test]
+fn two_plans_at_once_give_the_plan() {
+    let (ws, want) = settled_ws();
+    let on = [("ZAN_TRACE_INDEX", "1")];
+    let path = ws.project().join(".lake/zan-trace-index");
+    for round in 0..3 {
+        if path.exists() {
+            zan_fs::remove_file(&path).unwrap();
+        }
+        drop_answers(&ws);
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                ws.command(&["plan", "Demo"], &on)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for run in runs {
+            let out = run.wait_with_output().unwrap();
+            let (stdout, text) = texts(&out);
+            assert_eq!(out.status.code(), Some(0), "round {round}: {text}");
+            assert_eq!(stdout, want, "round {round}: {text}");
+        }
+    }
+    drop_answers(&ws);
+    let (stdout, text) = texts(&ws.zan_with(&["-v", "plan", "Demo"], &on));
+    assert_eq!(stdout, want, "{text}");
     assert!(text.contains("1 modules reused"), "{text}");
 }
 

@@ -922,7 +922,7 @@ fn a_bundle_with_the_build_files_of_mathlib() {
     fs::write(store.join(&ltars[1]), "<html>").unwrap();
     world.fails(&[], &["does not have 2 of the 4 build files", hint]);
 
-    // A toolchain of an old Lean has no `leantar`.
+    // The toolchain has no `leantar`.
     fs::remove_file(world.toolchain().join("bin/leantar")).unwrap();
     world.fails(&[], &["has no `leantar`"]);
 }

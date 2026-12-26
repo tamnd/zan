@@ -50,7 +50,7 @@ mod root;
 
 pub use config::{
     ConfigAt, ConfigReader, Lakefiles, PackageConfig, ProbeReader, ReadError, config_of,
-    config_of_toml, lake_name,
+    config_of_toml, lake_name, lake_version,
 };
 pub use error::Error;
 pub use load::{Edge, Node, Package, PackageState, Workspace};
