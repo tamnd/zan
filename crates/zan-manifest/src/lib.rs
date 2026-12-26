@@ -7,7 +7,7 @@
 //! from `5` to `1.3.0`.
 //!
 //! [`Manifest::to_text`] gives the bytes that Lake writes, in one of the
-//! formats of [`Format`], from `7` to `1.3.0`. Lake drops the fields that
+//! formats of [`Format`]. Lake drops the fields that
 //! it does not know when it writes; [`unknown_fields`] lists them.
 //!
 //! This crate does no I/O.

@@ -1,6 +1,8 @@
 name = "new"
 moreGlobalServerArgs = ["-x"]
 "enableArtifactCache?" = true
+allowImportAll = true
+fixedToolchain = true
 
 [[require]]
 name = "c"

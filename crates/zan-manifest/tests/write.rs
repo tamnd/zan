@@ -116,29 +116,17 @@ fn reads_what_it_writes() {
     }
 }
 
-/// Each older format leaves out the fields that came later.
+/// The older format leaves out the field that came later.
 #[test]
-fn older_formats() {
+fn only_the_last_format_has_copy() {
     let bytes = fs::read(fixtures().join("write/options.json")).unwrap();
     let manifest = zan_manifest::parse(&bytes).unwrap();
-    let v7 = manifest.to_text(Format::V7);
-    assert!(v7.starts_with("{\"version\": 7,\n"), "{v7}");
-    for (format, has, lacks) in [
-        (Format::V7, "", "\"scope\""),
-        (Format::V1_0, "\"1.0.0\"", "\"scope\""),
-        (Format::V1_1, "\"scope\"", "\"fixedToolchain\""),
-        (Format::V1_2, "\"fixedToolchain\"", "\"copy\""),
-        (Format::V1_3, "\"copy\"", "\"version\": 7"),
-    ] {
-        let text = manifest.to_text(format);
-        assert!(text.contains(has), "{format:?}: {text}");
-        assert!(!text.contains(lacks), "{format:?}: {text}");
-        assert!(text.ends_with("}\n") && !text.contains('\r'), "{format:?}");
-    }
+    assert!(!manifest.to_text(Format::V1_2).contains("\"copy\""));
+    assert!(manifest.to_text(Format::V1_3).contains("\"copy\""));
 }
 
 /// Manifests that Lake wrote keep their bytes when zan writes them in the
-/// format of their own version.
+/// format of their own version. zan only reads the versions before 1.2.0.
 #[test]
 fn corpus_round_trip() {
     let mut count = 0;
@@ -149,7 +137,10 @@ fn corpus_round_trip() {
         }
         let bytes = fs::read(&path).unwrap();
         let manifest = zan_manifest::parse(&bytes).unwrap();
-        let format = Format::of(&manifest.version).unwrap();
+        let Some(format) = Format::of(&manifest.version) else {
+            assert!(manifest.version < Version::new(1, 2, 0));
+            continue;
+        };
         assert_eq!(
             manifest.to_text(format),
             String::from_utf8(bytes).unwrap(),
@@ -158,5 +149,5 @@ fn corpus_round_trip() {
         );
         count += 1;
     }
-    assert!(count >= 5, "{count}");
+    assert!(count >= 4, "{count}");
 }

@@ -20,8 +20,7 @@ pub struct Config {
     /// The `[[require]]` entries, in the order of the file.
     pub requires: Vec<Require>,
     /// The targets, in the order of the file for each kind. The kinds
-    /// come in the order of [`TargetKind`]. Before Lake v4.19.0, Lake keeps
-    /// the first of two libraries, or two executables, with the same name.
+    /// come in the order of [`TargetKind`].
     pub targets: Vec<Target>,
     /// `defaultTargets`.
     pub default_targets: Vec<LeanName>,
@@ -169,7 +168,7 @@ pub enum Pattern {
 pub struct Require {
     /// The name of the package.
     pub name: LeanName,
-    /// The Reservoir scope (Lake v4.10.0 and later).
+    /// The Reservoir scope.
     pub scope: String,
     /// The version.
     pub version: RequireVersion,
@@ -184,7 +183,7 @@ pub struct Require {
 pub enum RequireVersion {
     /// No version.
     None,
-    /// The text that Lake v4.10.0 to v4.31.0 keep: `version`, or else
+    /// The text that Lake before v4.32.0 keeps: `version`, or else
     /// `git#` and `rev` if the entry has no source.
     Text(String),
     /// The parsed constraint of Lake v4.32.0 and later: `version`, or else
@@ -231,9 +230,9 @@ pub enum TargetKind {
     LeanLib,
     /// `[[lean_exe]]`.
     LeanExe,
-    /// `[[input_file]]` (Lake v4.19.0 and later).
+    /// `[[input_file]]`.
     InputFile,
-    /// `[[input_dir]]` (Lake v4.19.0 and later).
+    /// `[[input_dir]]`.
     InputDir,
 }
 

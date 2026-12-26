@@ -44,8 +44,7 @@ pub struct NewRequire {
 /// Where a required package comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewSource {
-    /// A package on Reservoir: `scope`, and `rev` or `version`. Lake reads
-    /// this from v4.10.0.
+    /// A package on Reservoir: `scope`, and `rev` or `version`.
     Reservoir {
         /// The owner on Reservoir, such as `leanprover-community`.
         scope: String,
@@ -318,15 +317,6 @@ fn wanted_keys(source: &NewSource, keep_source: bool) -> Vec<(&'static str, Opti
     keys
 }
 
-/// The name of a package as Lake reads it from `name`.
-fn lake_name(lake: LakeVersion, text: &str) -> Option<LeanName> {
-    if lake.at_least(10) {
-        Some(LeanName::legal_or_simple(text))
-    } else {
-        Some(LeanName::parse(text)).filter(|n| !n.is_anonymous())
-    }
-}
-
 /// The `Require` that Lake must read after the edit. `base` is the entry
 /// before the edit, if there is one: it keeps its name, its options and,
 /// for a source that is not Reservoir, its scope.
@@ -339,11 +329,7 @@ pub(crate) fn wanted(
         name: new.name.clone(),
         reason,
     };
-    let name = match base {
-        Some(r) => r.name.clone(),
-        None => lake_name(lake, &new.name)
-            .ok_or_else(|| unsupported("Lake before v4.10.0 needs a Lean name".to_owned()))?,
-    };
+    let name = base.map_or_else(|| LeanName::legal_or_simple(&new.name), |r| r.name.clone());
     let v32 = lake.at_least(32);
     let none = if v32 {
         RequireVersion::Input(InputVer::None)
@@ -353,12 +339,6 @@ pub(crate) fn wanted(
     let base_scope = base.map_or_else(String::new, |r| r.scope.clone());
     let (scope, version, source) = match &new.source {
         NewSource::Reservoir { scope, pin } => {
-            if !lake.at_least(10) {
-                return Err(unsupported(
-                    "Lake before v4.10.0 cannot get a package from Reservoir; give a git URL"
-                        .to_owned(),
-                ));
-            }
             let version = match pin {
                 Pin::None => none,
                 Pin::Rev(r) if v32 => RequireVersion::Input(InputVer::Git(r.clone())),
@@ -408,13 +388,9 @@ pub(crate) fn wanted(
 
 /// True if the keys of the source can stay as they are: the source is
 /// the same, but for a revision that the outer `rev` gives.
-fn keep_source(lake: LakeVersion, entry: &Entry, now: &Require, want: &Require) -> bool {
+fn keep_source(entry: &Entry, now: &Require, want: &Require) -> bool {
     let has = |key: &str| entry.leaves.iter().any(|l| l.key == key);
-    let git_string = entry
-        .leaves
-        .iter()
-        .any(|l| l.key == "git" && !l.dotted && matches!(l.lit, Some(Lit::Str(_))));
-    let rev_outside = has("git") && !has("source") && (lake.at_least(10) || git_string);
+    let rev_outside = has("git") && !has("source");
     match (&now.source, &want.source) {
         (
             Some(Source::Git { url, sub_dir, .. }),
@@ -724,7 +700,7 @@ impl Lakefile {
     /// # Errors
     ///
     /// [`EditError::Unsupported`] if the Lake release cannot read the
-    /// entry, such as a Reservoir package before Lake v4.10.0. Other
+    /// entry, such as `copy` before Lake v4.35.0. Other
     /// variants of [`EditError`] if zan cannot make the edit.
     pub fn add_require(&self, new: &NewRequire) -> Result<Edited, EditError> {
         match self.find_require(&new.name) {
@@ -749,7 +725,7 @@ impl Lakefile {
         self.edit(
             |doc| {
                 let entry = &entries(doc)[index];
-                let keep = keep_source(self.lake, entry, now, &want);
+                let keep = keep_source(entry, now, &want);
                 let (changes, report) = plan(doc, entry, &wanted_keys(&new.source, keep));
                 if changes.is_empty() {
                     return Ok((Vec::new(), Change::Unchanged));
@@ -879,11 +855,10 @@ impl Lakefile {
 
     /// The index of the only entry with the name.
     fn find_require(&self, name: &str) -> Result<usize, EditError> {
-        let found: Vec<usize> = lake_name(self.lake, name).map_or_else(Vec::new, |n| {
-            (0..self.config.requires.len())
-                .filter(|&i| self.config.requires[i].name == n)
-                .collect()
-        });
+        let want = LeanName::legal_or_simple(name);
+        let found: Vec<usize> = (0..self.config.requires.len())
+            .filter(|&i| self.config.requires[i].name == want)
+            .collect();
         match found.as_slice() {
             [] => Err(EditError::NotFound {
                 name: name.to_owned(),

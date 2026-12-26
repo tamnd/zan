@@ -1,7 +1,0 @@
-error: lakefile.toml:2:9: expected string
-error: lakefile.toml:4:10: invalid version core: incorrect number of components: got 1, expected 3
-error: lakefile.toml:7:14: expected array or table
-error: lakefile.toml:3:12: expected one of 'debug', 'relWithDebInfo', 'minSizeRel', 'release'
-error: lakefile.toml:5:19: expected string, boolean, or nonnegative integer
-error: lakefile.toml:6:24: expected string
-error: lakefile.toml:6:21: expected string

@@ -3,7 +3,8 @@
 Each file is a `lake-manifest.json` from a package of the Reservoir index,
 as it is in the repository at the commit below. The test `corpus_round_trip`
 in `tests/write.rs` reads each file and writes it in the format of its own
-`version`, and the bytes must not change.
+`version`, and the bytes must not change. zan does not write the versions
+before 1.2.0, so the test only reads those files.
 
 | File | Version | Repository | Commit |
 |---|---|---|---|

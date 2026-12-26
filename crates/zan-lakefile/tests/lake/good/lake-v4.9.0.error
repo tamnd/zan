@@ -1,2 +1,0 @@
-error: lakefile.toml:8:26: expected name
-error: lakefile.toml:10:0: missing required key: source

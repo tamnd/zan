@@ -51,7 +51,7 @@ fn entry(name: &str, rev: &str, input_rev: &str, inherited: bool) -> String {
 /// A manifest in the format of Lake.
 fn manifest(entries: &[String]) -> String {
     format!(
-        "{{\"version\": \"1.1.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{}],\n \"name\": \"app\",\n \"lakeDir\": \".lake\"}}\n",
+        "{{\"version\": \"1.2.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\":\n [{}],\n \"name\": \"app\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}}\n",
         entries.join(",\n  ")
     )
 }

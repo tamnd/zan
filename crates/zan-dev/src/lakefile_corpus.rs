@@ -95,7 +95,11 @@ fn lake_of(text: &str) -> Result<LakeVersion> {
     let minor: u32 = text
         .parse()
         .map_err(|_| format!("--lake needs a minor version such as 37, not `{text}`"))?;
-    Ok(LakeVersion::new(minor))
+    let lake = LakeVersion::new(minor);
+    if lake < LakeVersion::OLDEST {
+        return Err(format!("zan knows no Lake before {}", LakeVersion::OLDEST).into());
+    }
+    Ok(lake)
 }
 
 /// The paths of the files named `file` under a directory, relative to it,
@@ -187,7 +191,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             *summary.toml_edit.entry(why).or_default() += 1;
         }
         let Some(lake) = lake_for(&options, rel) else {
-            summary.add(rel, Some(("toolchain before v4.8.0", String::new())));
+            summary.add(rel, Some(("toolchain before v4.30.0", String::new())));
             continue;
         };
         let cause = match Lakefile::parse(LAKEFILE, &text, lake) {
@@ -281,8 +285,7 @@ fn against_lake(options: &Options, expect: &Path, files: &[String]) -> Result<()
 /// Read the file that Lake wrote and compare what zan reads from it with
 /// what zan read from the original file.
 fn same_config(zan: &Config, lake_text: &str, lake: LakeVersion) -> Option<(&'static str, String)> {
-    let lake_text = without_keywords(lake_text, lake);
-    let from_lake = match Lakefile::parse(LAKEFILE, &lake_text, lake) {
+    let from_lake = match Lakefile::parse(LAKEFILE, lake_text, lake) {
         Ok(file) => file,
         Err(e @ LakefileError::Syntax { .. }) => {
             return Some((
@@ -300,33 +303,11 @@ fn same_config(zan: &Config, lake_text: &str, lake: LakeVersion) -> Option<(&'st
     if let Some(key) = from_lake.unknown_keys().first() {
         return Some(("Lake writes a key that zan does not know", key.to_string()));
     }
-    config_difference(zan, from_lake.config(), keywords_lost(lake))
-        .map(|d| ("zan reads other values than Lake", d))
+    config_difference(zan, from_lake.config()).map(|d| ("zan reads other values than Lake", d))
 }
 
-/// True if `lake translate-config` writes `description` under the key
-/// `keywords`, so that both values are lost. Lake v4.12.0 to v4.18.0 do
-/// this.
-fn keywords_lost(lake: LakeVersion) -> bool {
-    matches!(lake.minor(), Some(12..=18))
-}
-
-/// The text that Lake wrote, with no `keywords` at the top level if Lake
-/// wrote the description there.
-fn without_keywords(lake_text: &str, lake: LakeVersion) -> String {
-    if !keywords_lost(lake) {
-        return lake_text.to_owned();
-    }
-    let Ok(mut doc) = lake_text.parse::<toml_edit::DocumentMut>() else {
-        return lake_text.to_owned();
-    };
-    doc.remove("keywords");
-    doc.to_string()
-}
-
-/// The first part of two configurations that is not the same. With
-/// `skip_keywords`, `description` and `keywords` are not compared.
-fn config_difference(a: &Config, b: &Config, skip_keywords: bool) -> Option<String> {
+/// The first part of two configurations that is not the same.
+fn config_difference(a: &Config, b: &Config) -> Option<String> {
     fn diff<T: Debug + PartialEq>(what: &str, a: &T, b: &T) -> Option<String> {
         (a != b).then(|| format!("{what}: zan {a:?}, Lake {b:?}"))
     }
@@ -334,9 +315,6 @@ fn config_difference(a: &Config, b: &Config, skip_keywords: bool) -> Option<Stri
         return Some(d);
     }
     for ((name, x), (_, y)) in a.package.iter().zip(b.package.iter()) {
-        if skip_keywords && (name == "description" || name == "keywords") {
-            continue;
-        }
         if let Some(d) = diff(name, x, y) {
             return Some(d);
         }
@@ -457,8 +435,8 @@ mod tests {
         fs::write(root.join("a/lakefile.lean"), "").unwrap();
         assert_eq!(lakefiles(root, LAKEFILE).unwrap(), ["a/b/lakefile.toml"]);
         let options =
-            parse_options(&["x".to_owned(), "--lake".to_owned(), "24".to_owned()]).unwrap();
-        assert_eq!(options.lake, Some(LakeVersion::new(24)));
+            parse_options(&["x".to_owned(), "--lake".to_owned(), "34".to_owned()]).unwrap();
+        assert_eq!(options.lake, Some(LakeVersion::new(34)));
         assert!(parse_options(&[]).is_err());
     }
 
