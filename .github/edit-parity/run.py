@@ -850,7 +850,10 @@ class Editor:
         elif kind == 2:
             change(path, data[: len(data) // 2])
         elif kind == 3:
-            change(path, r.choice(self.build_files(ext)).read_bytes())
+            other = r.choice(self.build_files(ext))
+            if imports_itself(self.graph(), built_module(path), built_module(other)):
+                raise Skip
+            change(path, other.read_bytes())
         else:
             change(path, data)
         what = ["deleted", "deleted", "truncated", "replaced by another", "written again"][kind]
@@ -1037,6 +1040,22 @@ def importers(graph):
                     todo.append(n)
         out[m] = seen
     return out
+
+
+def built_module(path):
+    """The module of a file in a `build/lib/lean` directory, or None."""
+    parts = path.parts
+    for i in range(len(parts) - 3, 0, -1):
+        if parts[i - 1 : i + 2] == ("build", "lib", "lean"):
+            return ".".join([*parts[i + 2 : -1], path.name.split(".")[0]])
+    return None
+
+
+def imports_itself(graph, module, other):
+    """Is `module` in an import cycle if its `.olean` has the bytes of the one
+    of `other`? Lean then reads the imports with no end, until the machine has
+    no more memory. This is so with every build tool, so it shows nothing."""
+    return other != module and other in importers(graph).get(module, ())
 
 
 def set_top(text, key, value):
@@ -1692,6 +1711,19 @@ def self_test():
                        (f"{job}\n{restored}\n", {})]:
         assert file_jobs(log, (), where)["Extra:static"] == "Replayed", log
     assert [f[0] for f in compare_files(plan, 0, f"{job}\n{other}\n", set())[0]] == ["OTHER"]
+
+    # The `.olean` of `List` in the place of the one of `Basic` makes a cycle.
+    lib_dir = pathlib.PurePosixPath("/p/.lake/build/lib/lean")
+    assert built_module(lib_dir / "Multi/List.olean") == "Multi.List"
+    assert built_module(lib_dir / "Multi.olean.private") == "Multi"
+    assert built_module(pathlib.PurePosixPath("/p/.lake/build/ir/Multi/List.c")) is None
+    graph = {"Multi": {"Multi.List"}, "Multi.List": {"Multi.Basic"}, "Multi.Basic": set(), "Multi.Leaf": set()}
+    assert imports_itself(graph, "Multi.Basic", "Multi.List")
+    assert imports_itself(graph, "Multi.Basic", "Multi")
+    assert not imports_itself(graph, "Multi.List", "Multi.Basic")
+    assert not imports_itself(graph, "Multi.Basic", "Multi.Leaf")
+    assert not imports_itself(graph, "Multi.Basic", "Multi.Basic")
+    assert not imports_itself(graph, None, None)
 
     toml = """
 [[lean_lib]]
