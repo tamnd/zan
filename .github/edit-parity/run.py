@@ -1124,6 +1124,21 @@ def file_jobs(log, idle=(), paths=None):
     return out
 
 
+def restored_modules(log):
+    """The modules that Lake replayed and for which it also put a file back
+    from the artifact cache, such as an `.ilean`. The label is "Replayed", and
+    only the log of the job names the file."""
+    out, fresh = set(), None
+    for line in log.splitlines():
+        if found := JOB.match(line):
+            fresh = found[2] if found[1] in FRESH and ":" not in found[2] else None
+        elif fresh and line.startswith("trace: restored artifact from cache to: "):
+            file = line.replace("\\", "/").rsplit("/lib/lean/", 1)[-1]
+            if re.fullmatch(rf"{re.escape(fresh.replace('.', '/'))}\.[a-z.]+", file):
+                out.add(fresh)
+    return out
+
+
 def idle(before, after):
     """The files that did not change between the two results of `stamps`. Lake prints "Reused" each time for a file
     that it once took from the cache, also when it changes nothing: the trace
@@ -1249,6 +1264,7 @@ def compare(plan, code, log, graph, no_build):
     stopped |= {job.split(" ", 1)[1].split(":")[0] for job in others(log) if job.startswith("Building ")}
     broken = broken_shared(log)
     cycle, unplanned = in_cycle(log), unplanned_roots(plan)
+    restored = restored_modules(log)
     for m in sorted(set(says) | set(did)):
         name, entry = says.get(m, ("no list", {}))
         # The new files of a package can have a module that zan cannot see.
@@ -1257,7 +1273,7 @@ def compare(plan, code, log, graph, no_build):
         elif name == "no list" and m in unplanned:
             name = "not planned"
         verb = did.get(m)
-        lake = ran(verb)
+        lake = "restores" if m in restored else ran(verb)
         pairs[f"{name} / {lake}"] += 1
         why = entry.get("reason", "")
         users = {u for u in says if m in graph.get(u, ())}
@@ -1352,6 +1368,8 @@ def project(plan, code, log, still):
     Lake, from `lake build --no-build`: "nothing", "work", "other work" if
     only another target is out of date, such as a shared library, or "fails"."""
     verbs = {ran(v) for v in [*jobs(log).values(), *file_jobs(log, still, paths(plan)).values()]}
+    if restored_modules(log):
+        verbs.add("restores")
     if code == 0:
         lake = "work" if "restores" in verbs else "nothing"
     elif NO_BUILD in log:
@@ -1736,6 +1754,20 @@ needs = ["Loose:static"]
     assert compare(plan, 0, log, {}, False)[0] == []
     # It stays a difference for a module that zan does not name.
     assert [f[:2] for f in compare(plan, 0, log.replace("Loose", "Own"), {}, False)[0]] == [("OTHER", "Own")]
+
+    # Lake replayed Loose and put its `.ilean` back from the artifact cache.
+    plan = {name: [] for name in LISTS} | {"exact": True, "not_planned": [], "objects": [], "links": []}
+    log = ("\u2139 [1/2] Replayed Loose\n"
+           "trace: restored artifact from cache to: /p/.lake/build/lib/lean/Loose.ilean\n\u2714 [2/2] Ran Loose:irArts\n")
+    says = {"restores": [{"module": "Loose", "reason": "Lake restores it", "job": "Replayed"}]}
+    assert compare(plan | says, 0, log, {}, True)[0] == []
+    assert project(plan | says, 0, log, set()) == ("work", "work")
+    # It is a difference if zan says up to date, and Lake did nothing if the
+    # line names another file or is not there.
+    assert [f[:2] for f in compare(plan | {"up_to_date": ["Loose"]}, 0, log, {}, True)[0]] == [("OTHER", "Loose")]
+    assert project(plan, 0, log, set()) == ("nothing", "work")
+    for text in (log.replace("lean/Loose", "lean/Own/Loose"), log.replace("trace: restored", "trace: read")):
+        assert project(plan | says, 0, text, set()) == ("work", "nothing"), text
     print("self-test: all right")
 
 
