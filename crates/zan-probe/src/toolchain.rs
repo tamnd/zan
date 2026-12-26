@@ -29,9 +29,8 @@ impl Toolchain {
     ///
     /// zan reads the Git commit and the Lean version from the header of
     /// `lib/lean/Init.olean`. This does not start `lean`, so it is fast
-    /// enough for each cache lookup. From v4.4.0 to v4.13.0, the header has
-    /// no Lean version. If the header has no commit where zan looks, as the
-    /// one before v4.4.0, zan asks `lean --githash`.
+    /// enough for each cache lookup. If the header has no commit where zan
+    /// looks, zan asks `lean --githash`.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, Error> {
         let dir = dir.into();
         let path = dir.join("lib").join("lean").join("Init.olean");
@@ -39,14 +38,12 @@ impl Toolchain {
         File::open(&path)
             .and_then(|mut f| f.read_exact(&mut header))
             .map_err(Error::io("read", &path))?;
-        let (githash, release) = match Header::of(&header) {
-            Some(Header::V1) => (commit(&header[6..48]), None),
-            Some(Header::V2) => match commit(&header[40..80]) {
-                Some(githash) => (Some(githash), release_of(&header)),
-                None => (ask_lean(&dir), None),
-            },
-            Some(Header::Unknown) => (ask_lean(&dir), None),
-            None => (None, None),
+        let (githash, release) = if !header.starts_with(OLEAN_MAGIC) {
+            (None, None)
+        } else if let Some(githash) = commit(&header[40..80]) {
+            (Some(githash), release_of(&header))
+        } else {
+            (ask_lean(&dir), None)
         };
         let githash = githash.ok_or_else(|| Error::Toolchain {
             dir: dir.clone(),
@@ -119,32 +116,6 @@ impl Toolchain {
     }
 }
 
-/// The form of an `.olean` header. Byte 5 is its number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Header {
-    /// From v4.4.0 to v4.13.0: the commit at bytes 6 to 48.
-    V1,
-    /// From v4.14.0-rc1: the Lean version at bytes 7 to 40, then the commit
-    /// to byte 80. The number is 2 to v4.36, 4 in v4.37.0 and 5 in
-    /// v4.38.0-rc2, and the places of the version and the commit stay the
-    /// same. zan also reads a larger number in this form, and asks `lean` if
-    /// it finds no commit there.
-    V2,
-    /// The form before v4.4.0, which has no commit.
-    Unknown,
-}
-
-impl Header {
-    /// The form of `header`, or `None` if it is not one of an `.olean`.
-    fn of(header: &[u8; OLEAN_HEADER]) -> Option<Self> {
-        (&header[..5] == OLEAN_MAGIC).then_some(match header[5] {
-            0 => Self::Unknown,
-            1 => Self::V1,
-            _ => Self::V2,
-        })
-    }
-}
-
 /// The Git commit in `text`: 40 hex digits, then only NUL bytes.
 fn commit(text: &[u8]) -> Option<String> {
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
@@ -165,8 +136,8 @@ fn ask_lean(dir: &Path) -> Option<String> {
     commit(output.stdout.trim_ascii())
 }
 
-/// The Lean version in a [`Header::V2`]: text at bytes 7 to 40, for
-/// example `4.38.0-rc2`.
+/// The Lean version in a header: text at bytes 7 to 40, for example
+/// `4.38.0-rc2`.
 fn release_of(header: &[u8; OLEAN_HEADER]) -> Option<LeanRelease> {
     let text = &header[7..40];
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
@@ -219,17 +190,6 @@ mod tests {
         h
     }
 
-    /// The start of an `Init.olean` of v4.4.0 to v4.13.0: the magic, the
-    /// number 1, the commit in 42 bytes, the base address, then data.
-    fn old_header(githash: &str) -> [u8; OLEAN_HEADER] {
-        let mut h = [0xa5; OLEAN_HEADER];
-        h[..5].copy_from_slice(OLEAN_MAGIC);
-        h[5] = 1;
-        h[6..48].fill(0);
-        h[6..6 + githash.len()].copy_from_slice(githash.as_bytes());
-        h
-    }
-
     /// A toolchain directory whose `Init.olean` starts with `header`.
     fn toolchain(header: &[u8]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -243,20 +203,11 @@ mod tests {
     fn a_bad_header_has_no_commit() {
         let mut h = header("f0762daa887268d43a6198ba4c4eed7f8e3ad59b");
         h[0] = b'x';
-        for h in [h, header("abc"), header(&"g".repeat(40)), old_header("abc")] {
+        for h in [h, header("abc"), header(&"g".repeat(40))] {
             let dir = toolchain(&h);
             let error = Toolchain::open(dir.path()).unwrap_err().to_string();
             assert!(error.contains("no Lean commit in its header"), "{error}");
         }
-    }
-
-    #[test]
-    fn opens_a_toolchain_with_the_old_header() {
-        let v4_9_0 = "8f9843a4a5fe1b0c2f24c74097f296e2818771ee";
-        let dir = toolchain(&old_header(v4_9_0));
-        let t = Toolchain::open(dir.path()).unwrap();
-        assert_eq!(t.githash(), v4_9_0);
-        assert_eq!(t.release(), None);
     }
 
     #[cfg(unix)]
@@ -286,7 +237,7 @@ mod tests {
     /// have the numbers 2, 4 and 5, with the same places. The number 9 is
     /// for a later Lean that keeps them.
     #[test]
-    fn reads_each_number_of_the_new_header() {
+    fn reads_each_number_of_the_header() {
         for (number, version, githash) in [
             (2, "4.36.0", "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"),
             (4, "4.37.0", "8ace68f13a4e75a6379035dc8cb6366221ca8c1d"),

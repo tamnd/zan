@@ -65,7 +65,7 @@ use crate::Output;
 pub(super) const MATHLIB: &str = "mathlib";
 
 /// The variable that stops the hook of Mathlib before it gets the build
-/// cache. The first tag of Mathlib with the hook, v4.3.0-rc2, knows it.
+/// cache.
 pub(crate) const NO_CACHE: (&str, &str) = ("MATHLIB_NO_CACHE_ON_UPDATE", "1");
 
 /// The packages of a new manifest that have `post_update` hooks.

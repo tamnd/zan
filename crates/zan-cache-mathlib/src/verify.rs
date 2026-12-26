@@ -291,8 +291,7 @@ fn check_module(root: &Path, module: &str, trace: &Path) -> io::Result<Outcome> 
 /// `None` if the trace has no names of outputs, or why zan cannot read it.
 ///
 /// zan reads the outputs with [`zan_trace::output_artifacts`]. The
-/// other fields do not matter for this check. Lake v4.24.0 and older write
-/// numbers with no extension, which zan cannot check.
+/// other fields do not matter for this check.
 fn outputs(text: &[u8]) -> Result<Option<Outputs>, String> {
     let json: serde_json::Value =
         serde_json::from_slice(text).map_err(|e| format!("the trace is not JSON: {e}"))?;
@@ -306,13 +305,10 @@ fn outputs(text: &[u8]) -> Result<Option<Outputs>, String> {
 /// The value that Lake reads from a `.hash` file, or `None` if Lake cannot
 /// read it.
 ///
-/// A Lake that writes the hashes of the outputs into the trace (v4.25.0 and
-/// later) reads only 16 lowercase hex digits, with nothing before or after
-/// them ([`zan_trace::read_hash_file`]). Older versions read a decimal
-/// number, but their traces have no hashes that zan can check. Some `.hash`
-/// files in the Mathlib cache have 15 decimal digits, for example
-/// `862738888366786` for the hash `0862738888366786`. Lake does not read
-/// them, so they are not wrong.
+/// Lake reads only 16 lowercase hex digits, with nothing before or after
+/// them ([`zan_trace::read_hash_file`]). Some `.hash` files in the Mathlib
+/// cache have 15 decimal digits, for example `862738888366786` for the hash
+/// `0862738888366786`. Lake does not read them, so they are not wrong.
 fn hash_file(text: &[u8]) -> Option<u64> {
     zan_trace::read_hash_file(text).map(|hash| hash.0)
 }

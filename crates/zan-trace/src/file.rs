@@ -309,9 +309,8 @@ fn parse_decimal(s: &str) -> Option<Hash> {
 ///
 /// `outputs` is an object. Each value is a name such as
 /// `"47b9a79f0c14f079.olean"`, a list of names, or a value that is not a
-/// file, such as `"m": true`. Lake v4.24.0 and older wrote numbers with no
-/// extension, which name no file. An `outputs` that is not an object names
-/// no file. A string that is not a hash and an extension is an error.
+/// file, such as `"m": true`. An `outputs` that is not an object names no
+/// file. A string that is not a hash and an extension is an error.
 pub fn output_artifacts(outputs: &Value) -> Result<Option<Vec<(String, Artifact)>>, String> {
     let Value::Object(outputs) = outputs else {
         return Ok(None);

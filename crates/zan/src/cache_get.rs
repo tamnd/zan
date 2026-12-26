@@ -906,7 +906,7 @@ fn shared<'s>(
     }
     if !links_safely(toolchain) {
         display.note(&format!(
-            "zan links Mathlib build trees only for leanprover/lean4 v4.29.0-rc1 or later, so it unpacks {toolchain} into the project"
+            "zan links Mathlib build trees only for the releases of leanprover/lean4, so it unpacks {toolchain} into the project"
         ));
         return None;
     }

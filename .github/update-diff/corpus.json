@@ -11,13 +11,6 @@
     }
   },
   {
-    "name": "Paper-Proof/paperproof",
-    "url": "https://github.com/Paper-Proof/paperproof",
-    "rev": "86dd2b804aec63768b6f2359f570c912abfdbf06",
-    "toolchain": "leanprover/lean4:v4.29.0-rc8",
-    "config": "lakefile.lean"
-  },
-  {
     "name": "verse-lab/veil",
     "url": "https://github.com/verse-lab/veil",
     "rev": "d618dab314bf67d96f78e1ef226e9b2eb45f9080",
@@ -113,13 +106,6 @@
     }
   },
   {
-    "name": "konne88/functorio",
-    "url": "https://github.com/konne88/functorio",
-    "rev": "d4d09d0c7ee9d76eedf852b322022a979ec7063f",
-    "toolchain": "leanprover/lean4:v4.20.1",
-    "config": "lakefile.toml"
-  },
-  {
     "name": "leanprover/comparator",
     "url": "https://github.com/leanprover/comparator",
     "rev": "865edc14486c3388e9225daa971da8e157488c3e",
@@ -180,17 +166,6 @@
       "revs": {
         "mathlib": "641fbd329d4ffb62bef83c51f54088469056bd36"
       }
-    }
-  },
-  {
-    "name": "lecopivo/SciLean",
-    "url": "https://github.com/lecopivo/SciLean",
-    "rev": "587126a7fa3ae36eedf92b4e997bbd9046f99397",
-    "toolchain": "leanprover/lean4:v4.28.0-rc1",
-    "config": "lakefile.lean",
-    "older": {
-      "rev": "6398120c66718d8d992fd454d6bc03b8054ced53",
-      "toolchain": "leanprover/lean4:v4.20.1"
     }
   },
   {
@@ -265,18 +240,6 @@
     }
   },
   {
-    "name": "ulfjack/ryu",
-    "url": "https://github.com/ulfjack/ryu",
-    "rev": "4c0618b0e44f7ef027ebae05d2cc7812048f7c8f",
-    "toolchain": "leanprover/lean4:v4.27.0-rc1",
-    "config": "lakefile.toml",
-    "older": {
-      "revs": {
-        "mathlib": "ec195f6866c5ad252ae73db27bb94c4289eaf17d"
-      }
-    }
-  },
-  {
     "name": "ImperialCollegeLondon/FLT",
     "url": "https://github.com/ImperialCollegeLondon/FLT",
     "rev": "86225c8a025d5407116db2fa120845c56600b885",
@@ -319,17 +282,6 @@
     "older": {
       "rev": "61e5f3805be00ad08835cc6643c3a64081ed8f02",
       "toolchain": "leanprover/lean4:v4.31.0"
-    }
-  },
-  {
-    "name": "teorth/equational_theories",
-    "url": "https://github.com/teorth/equational_theories",
-    "rev": "c680a76783d26778c910823416cc40a48df7518d",
-    "toolchain": "leanprover/lean4:v4.29.1",
-    "config": "lakefile.toml",
-    "older": {
-      "rev": "4de9edc31039067b55003794b06a34c483e143bf",
-      "toolchain": "leanprover/lean4:v4.20.1"
     }
   },
   {

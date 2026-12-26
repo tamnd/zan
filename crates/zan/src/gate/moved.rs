@@ -1,7 +1,7 @@
 //! The gate when the clone of a package is not at the commit of the
 //! manifest (spec 10.2, the stale manifest).
 //!
-//! In each Lake from v4.9.0 to v4.38.0-rc2, a load with a manifest checks
+//! In each Lake from v4.30.0 to v4.38.0-rc2, a load with a manifest checks
 //! out the commit of the manifest in each clone whose `HEAD` is another
 //! commit. If the clone does not have the commit, Lake fetches it first.
 //! `.lake/package-overrides.json` and `--packages` can give another
@@ -40,13 +40,13 @@
 //! custom target such as the widget JavaScript of ProofWidgets through
 //! `buildAction`, which stops with `--no-build` before it runs. It still
 //! does what a load does: it clones, fetches and checks out the packages,
-//! runs `git clean -xf` in a clone that it checks out (from v4.29.0), and
-//! elaborates a changed `lakefile.lean` into `.lake/lakefile.olean`. In
-//! the build, it writes `.hash` files, a `.trace.nobuild` file next to the
-//! trace of each target that needs a build, takes modules from its
-//! artifact cache or from an `.ltar` archive, and can download the build
-//! of a package that has no build directory. A custom target that runs a
-//! program outside of `buildAction` runs also with `--no-build`.
+//! runs `git clean -xf` in a clone that it checks out, and elaborates a
+//! changed `lakefile.lean` into `.lake/lakefile.olean`. In the build, it
+//! writes `.hash` files, a `.trace.nobuild` file next to the trace of each
+//! target that needs a build, takes modules from its artifact cache or
+//! from an `.ltar` archive, and can download the build of a package that
+//! has no build directory. A custom target that runs a program outside of
+//! `buildAction` runs also with `--no-build`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
