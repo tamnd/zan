@@ -341,8 +341,7 @@ class World:
         """The plan, or the error text. With `index`, zan reads and writes
         the trace index of the project."""
         env = self.env(cache)
-        if index:
-            env["ZAN_TRACE_INDEX"] = "1"
+        env["ZAN_TRACE_INDEX"] = "1" if index else "0"
         code, out = run([self.zan, "--json", "plan", *targets], self.project, env, check=False)
         for line in out.splitlines():
             try:

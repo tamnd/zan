@@ -64,14 +64,16 @@ name: trace_diff
 # the plan with the trace index (`ZAN_TRACE_INDEX=1`) is the plan with
 # `--no-index`, after changes. It writes the times of a no-op plan with and
 # with no index, of a first run and of a cold run, for a target of about
-# 3,900 modules and for all of Mathlib. Then it times a no-op `lake build`
-# and `lake build Mathlib` through the proxy with ZAN_BUILD_GATE=1 against
-# the Lake of the toolchain, warm and cold, with no index, and the first
-# run after an edit of the root lakefile.lean. The root imports
-# Mathlib.Order.Basic. Before it times a build, the step checks that the
-# gate stops an edit of a Mathlib module of the build. A warm time over the
-# limits of the gate (0.3 s for the small root, 1.5 s for all of Mathlib)
-# gives a warning.
+# 3,900 modules and for all of Mathlib, and for a small project of 11
+# modules with no packages (each run may cost at most 2 ms), and a no-op
+# plan of all of Mathlib with the last release of zan. Then it times a
+# no-op `lake build` and `lake build Mathlib` through the proxy with
+# ZAN_BUILD_GATE=1 against the Lake of the toolchain, warm and cold, with
+# no index, and the first run after an edit of the root lakefile.lean. The
+# root imports Mathlib.Order.Basic. Before it times a build, the step
+# checks that the gate stops an edit of a Mathlib module of the build. A
+# warm time over the limits of the gate (0.3 s for the small root, 1.5 s
+# for all of Mathlib) gives a warning.
 #
 # The `gate-os` job checks the build gate on Windows and macOS with a
 # project that imports Mathlib.Order.Basic: an edited dependency and a
@@ -1497,6 +1499,124 @@ jobs:
           [ ! -e "$index" ] || fail "frozen: zan plan wrote the index"
           ! compgen -G "$index-answer-*" > /dev/null || fail "frozen: zan plan kept an answer"
           exit "$status"
+      # The cost of the index for a small project: 11 modules in a chain,
+      # with no packages. In each case (first run, no change, one edit), a
+      # run with the index may take at most 2 ms more than a run with no
+      # index (p50); more gives a warning. 20 runs of each, in turns.
+      - name: Time the trace index on a small project
+        if: ${{ !cancelled() }}
+        run: |
+          dir="$RUNNER_TEMP/tinyproj"
+          mkdir -p "$dir/Tiny"
+          cp "$PROJECT/lean-toolchain" "$dir/"
+          cd "$dir"
+          printf 'name = "tiny"\ndefaultTargets = ["Tiny"]\n\n[[lean_lib]]\nname = "Tiny"\n' > lakefile.toml
+          echo "def m1 := 1" > Tiny/M1.lean
+          for i in $(seq 2 10); do
+            printf 'import Tiny.M%s\n\ndef m%s := %s\n' $((i - 1)) "$i" "$i" > "Tiny/M$i.lean"
+          done
+          echo "import Tiny.M10" > Tiny.lean
+          index=.lake/zan-trace-index
+          # one FILE ARG...: add the time of one `zan plan ARG...` in
+          # microseconds to FILE.
+          one() {
+            local file=$1 start
+            shift
+            start=$(date +%s%N)
+            zan plan "$@" > /dev/null 2>&1 || { echo "::error::zan plan $* failed"; exit 1; }
+            echo $(( ($(date +%s%N) - start) / 1000 )) >> "$file"
+          }
+          # pct FILE P: the P percentile of FILE, in ms.
+          pct() {
+            sort -n "$1" | awk -v p="$2" '{ a[NR] = $1 } END {
+              i = int(NR * p); if (i < NR * p) i++
+              printf "%.1f", a[i] / 1000
+            }'
+          }
+          cell() { echo "p50 $(pct "$1" 0.5) / $(pct "$2" 0.5) ms, p95 $(pct "$1" 0.95) / $(pct "$2" 0.95) ms"; }
+          zan plan --no-index > /dev/null
+          for _ in $(seq 20); do
+            rm -f "$index" "$index"-answer-*
+            one first-index.txt
+            one first-none.txt --no-index
+          done
+          sleep 5
+          zan plan > /dev/null
+          for _ in $(seq 20); do
+            one noop-index.txt
+            one noop-none.txt --no-index
+          done
+          for i in $(seq 20); do
+            sleep 5
+            zan plan > /dev/null
+            printf '\n-- zan: edit %s\n' "$i" >> Tiny/M5.lean
+            one edit-index.txt
+            one edit-none.txt --no-index
+          done
+          zan -v plan 2>&1 > /dev/null | grep 'trace index' || true
+          {
+            echo "### The trace index on a small project (11 modules)"
+            echo
+            echo "Index / no index, 20 runs of each."
+            echo
+            echo "| first run | no change | one edit |"
+            echo "| --- | --- | --- |"
+            echo "| $(cell first-index.txt first-none.txt) | $(cell noop-index.txt noop-none.txt) | $(cell edit-index.txt edit-none.txt) |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          for case in first noop edit; do
+            a=$(pct "$case-index.txt" 0.5) b=$(pct "$case-none.txt" 0.5)
+            awk -v a="$a" -v b="$b" 'BEGIN { exit !(a - b > 2) }' \
+              && echo "::warning::small project, $case: the index takes $a ms, more than 2 ms over $b ms"
+          done
+          exit 0
+      # A no-op plan of all of Mathlib with the last release of zan, which
+      # has no index by default, against this build with and with no
+      # index. The changelog compares with the release.
+      - name: Time the last release
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}/indexproj
+        run: |
+          rel="$RUNNER_TEMP/release"
+          mkdir -p "$rel"
+          name=zan-x86_64-unknown-linux-gnu
+          url=https://github.com/tamnd/zan/releases/latest/download
+          curl -sSfL --retry 3 -o "$rel/$name.tar.gz" "$url/$name.tar.gz"
+          curl -sSfL --retry 3 -o "$rel/$name.tar.gz.sha256" "$url/$name.tar.gz.sha256"
+          (cd "$rel" && sha256sum -c "$name.tar.gz.sha256")
+          tar xzf "$rel/$name.tar.gz" -C "$rel"
+          old="$rel/$name/zan"
+          "$old" --version
+          # one FILE CMD...: add the time of CMD in microseconds to FILE.
+          one() {
+            local file=$1 start
+            shift
+            start=$(date +%s%N)
+            "$@" > /dev/null 2>&1 || { echo "::error::$* failed"; exit 1; }
+            echo $(( ($(date +%s%N) - start) / 1000 )) >> "$file"
+          }
+          pct() {
+            sort -n "$1" | awk -v p="$2" '{ a[NR] = $1 } END {
+              i = int(NR * p); if (i < NR * p) i++
+              printf "%.1f", a[i] / 1000
+            }'
+          }
+          sleep 5
+          zan plan Mathlib > /dev/null
+          for _ in $(seq 20); do
+            one release.txt env -u ZAN_TRACE_INDEX "$old" plan Mathlib
+            one none.txt zan plan --no-index Mathlib
+            one index.txt zan plan Mathlib
+          done
+          {
+            echo "### A no-op plan of all of Mathlib: the last release and this build"
+            echo
+            echo "| $("$old" --version) | this build, no index | this build, index |"
+            echo "| --- | --- | --- |"
+            for f in release none index; do
+              printf '| p50 %s ms, p95 %s ms ' "$(pct "$f.txt" 0.5)" "$(pct "$f.txt" 0.95)"
+            done
+            echo "|"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       # The time that the build gate adds to `lake build` through the
       # proxy, against the Lake of the toolchain with no proxy, with no
       # trace index. The runs take turns. Warm: the files are in the page
