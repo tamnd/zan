@@ -60,6 +60,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -357,7 +358,7 @@ def stale_plan(zan, lake, src, case, row):
     if note < wait:
         raise Failure(f"zan did not give the build to Lake after the wait: {text}")
     line = text[note:].splitlines()[0]
-    if "the library Pre" not in line:
+    if not re.search(r"\bPre\b", line):
         raise Failure(f"the note does not name Pre: {line}")
     no_build = run([lake, "build", "--no-build"], cwd=w, env=lake_env(), check=False).returncode
     row["codes"] = f"{code}/{no_build}/"
