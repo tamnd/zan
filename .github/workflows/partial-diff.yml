@@ -2,7 +2,7 @@ name: partial_diff
 
 # Compare the plan from the lakefile probe with the plan from Lake's
 # `translate-config`, which zan uses when it cannot run the probe, on the
-# 33 projects of .github/update-diff/corpus.json at their fixed commits.
+# 28 projects of .github/update-diff/corpus.json at their fixed commits.
 # Each project has one job, which runs .github/update-diff/partial.py. For
 # each module, the answer of the two plans must be the same, or the plan
 # from `translate-config` must say unknown. The last job runs

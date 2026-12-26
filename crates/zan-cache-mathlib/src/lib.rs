@@ -1854,8 +1854,7 @@ fn unpacked(
         (Some(a), Some(b)) if a == b => a,
         _ => return Unpacked::No,
     };
-    // A trace of Lake v4.24.0 or older names no file, and then zan has
-    // nothing to look for.
+    // A trace can name no file, and then zan has nothing to look for.
     let Some(Ok(Some(outputs))) = json.get("outputs").map(zan_trace::output_artifacts) else {
         return Unpacked::Yes(None);
     };

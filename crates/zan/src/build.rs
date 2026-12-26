@@ -14,7 +14,7 @@
 //! itself when it can, and Lake does not run (see the `engine` module).
 //!
 //! With a manifest, `lake build` writes neither `lake-manifest.json` nor
-//! `lean-toolchain` (Lake v4.9.0 to v4.38.0-rc2: a package that the
+//! `lean-toolchain` (Lake v4.30.0 to v4.38.0-rc2: a package that the
 //! manifest does not have is an error). With no manifest, Lake writes one
 //! and can change `lean-toolchain`, so `--locked` and `--frozen` stop zan
 //! before Lake starts. With `--offline` or `--frozen`, the git of Lake can

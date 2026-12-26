@@ -1,7 +1,7 @@
 name: update_diff
 
 # Compare `zan update` with the real `lake update`, and the lakefile probe
-# with Lake, on the 33 projects of .github/update-diff/corpus.json at their
+# with Lake, on the 28 projects of .github/update-diff/corpus.json at their
 # fixed commits. No job builds a project. Each project has one job, which
 # runs .github/update-diff/run.py and probe.py. The last job runs sum.py on
 # the results of all jobs. The rules for the documented differences are in
