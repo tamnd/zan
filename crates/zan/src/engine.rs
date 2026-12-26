@@ -265,7 +265,11 @@ fn config(
 /// modules.
 fn check_plan(plan: &zan_plan::Plan) -> Result<(), String> {
     if let Some(why) = plan.why_not_exact() {
-        return Err(format!("the plan is not exact: {why}"));
+        // The count of the parts is the last thing in `why`.
+        return Err(match plan.not_planned.first() {
+            Some(part) => format!("the plan is not exact: {why}, such as {part}"),
+            None => format!("the plan is not exact: {why}"),
+        });
     }
     let parts = [
         (
@@ -574,5 +578,18 @@ mod tests {
         });
         let why = check_plan(&plan).unwrap_err();
         assert_eq!(why, "1 modules come from an archive or a cache");
+    }
+
+    #[test]
+    fn the_note_names_a_part_that_zan_does_not_plan() {
+        let plan = zan_plan::Plan {
+            not_planned: vec!["the shared library of Pre of w".to_owned(), "b".to_owned()],
+            ..zan_plan::Plan::default()
+        };
+        assert_eq!(
+            check_plan(&plan).unwrap_err(),
+            "the plan is not exact: zan does not plan 2 parts of the targets, \
+             such as the shared library of Pre of w"
+        );
     }
 }
