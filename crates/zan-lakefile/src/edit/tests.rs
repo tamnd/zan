@@ -159,18 +159,15 @@ fn the_inline_form_stays_inline() {
 }
 
 #[test]
-fn old_lake_gets_a_git_source() {
+fn each_release_gets_a_git_source() {
     let text = "name = \"a\"\n";
     let new = git("b", "https://x/b", Some("v1"));
-    for minor in [9, 16, 24, 37] {
+    for minor in [30, 34, 37] {
         assert_eq!(
             add(text, minor, &new),
             "name = \"a\"\n\n[[require]]\nname = \"b\"\nrev = \"v1\"\ngit = \"https://x/b\"\n"
         );
     }
-    let e = parse(text, 9).add_require(&batteries()).unwrap_err();
-    assert!(matches!(e, EditError::Unsupported { .. }), "{e}");
-    assert_eq!(e.code(), Code::LakefileEdit);
 }
 
 #[test]
@@ -188,12 +185,13 @@ fn a_path_can_be_copied_from_v4_35() {
     );
     let e = parse("name = \"a\"\n", 34).add_require(&new).unwrap_err();
     assert!(e.to_string().contains("v4.35.0"), "{e}");
+    assert_eq!(e.code(), Code::LakefileEdit);
 }
 
 #[test]
 fn a_version_range_must_be_one_that_lake_reads() {
     let new = reservoir("b", Pin::Version("^1.2".to_owned()));
-    for minor in [16, 37] {
+    for minor in [30, 37] {
         assert_eq!(
             add("name = \"a\"\n", minor, &new),
             "name = \"a\"\n\n[[require]]\nname = \"b\"\nscope = \"leanprover-community\"\nversion = \"^1.2\"\n"
@@ -202,7 +200,7 @@ fn a_version_range_must_be_one_that_lake_reads() {
     let bare = reservoir("b", Pin::Version("1.2.0".to_owned()));
     let e = parse("name = \"a\"\n", 37).add_require(&bare).unwrap_err();
     assert!(e.to_string().contains("bare versions"), "{e}");
-    assert!(parse("name = \"a\"\n", 24).add_require(&bare).is_ok());
+    assert!(parse("name = \"a\"\n", 31).add_require(&bare).is_ok());
 }
 
 #[test]
@@ -243,13 +241,7 @@ fn a_version_replaces_a_rev() {
 fn a_git_table_gets_the_rev_that_lake_reads() {
     let text =
         "name = \"a\"\n\n[[require]]\nname = \"b\"\ngit = {url = \"https://x/b\", rev = \"v1\"}\n";
-    // Lake v4.9.0 reads the rev in the table, so the table becomes a URL.
-    let old = parse(text, 9).set_require_rev("b", "v2").unwrap();
-    assert_eq!(
-        old.file.to_string(),
-        "name = \"a\"\n\n[[require]]\nname = \"b\"\nrev = \"v2\"\ngit = \"https://x/b\"\n"
-    );
-    // Later releases read only the outer rev.
+    // Lake reads only the outer rev, so the rev in the table stays.
     let new = parse(text, 37).set_require_rev("b", "v2").unwrap();
     assert_eq!(
         new.file.to_string(),
@@ -411,7 +403,7 @@ fn add_then_remove_gives_the_same_bytes() {
         },
     ];
     for text in texts {
-        for minor in [9, 16, 24, 37] {
+        for minor in [30, 34, 37] {
             for new in &news {
                 add(text, minor, new);
             }

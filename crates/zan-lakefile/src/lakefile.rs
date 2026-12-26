@@ -2,8 +2,7 @@
 //!
 //! Lake decodes the parts of the file in this order: the package name,
 //! the package fields, the targets, `defaultTargets`, `[[cache_service]]`
-//! (v4.37.0 and later) and `[[require]]`. Before v4.19.0 the libraries and
-//! the executables are separate arrays with their own decoders.
+//! (v4.37.0 and later) and `[[require]]`.
 
 use std::fmt;
 
@@ -12,11 +11,11 @@ use toml_edit::Document;
 use crate::decode::{Ctx, R};
 use crate::error::{DecodeError, LakefileError};
 use crate::field::{
-    self, CACHE_RESERVOIR, CACHE_S3, INPUT_DIR, INPUT_FILE, LEAN, LEAN_EXE, LEAN_LIB,
-    OLD_TEST_RUNNER, PACKAGE, WORKSPACE,
+    self, CACHE_RESERVOIR, CACHE_S3, INPUT_DIR, INPUT_FILE, LEAN, LEAN_EXE, LEAN_LIB, PACKAGE,
+    WORKSPACE,
 };
 use crate::lake::LakeVersion;
-use crate::lean_name::{LeanName, NamePart};
+use crate::lean_name::LeanName;
 use crate::model::{
     CacheKind, CacheService, Config, FieldValue, Require, RequireVersion, Source, Target,
     TargetKind,
@@ -147,19 +146,12 @@ fn load(cx: &mut Ctx, root: &Table) -> Config {
         default_targets: Vec::new(),
         cache_services: Vec::new(),
     };
-    config.targets = if cx.generic() {
-        targets(cx, root, &config.name)
-    } else {
-        old_targets(cx, root)
-    };
-    config.default_targets = default_targets(cx, root);
-    if !cx.at_least(9) {
-        let fields = field::active(cx, &[OLD_TEST_RUNNER]);
-        let runner = field::decode_fields(cx, root, &fields, &config.name);
-        for (name, value) in runner.iter() {
-            config.package.set(name, value.clone());
-        }
-    }
+    config.targets = targets(cx, root, &config.name);
+    config.default_targets = cx
+        .try_or(root, "defaultTargets", Vec::new(), Ctx::strings)
+        .iter()
+        .map(|s| LeanName::legal_or_simple(s))
+        .collect();
     if cx.at_least(37) {
         config.cache_services = cx.try_or(root, "cache_service", Vec::new(), cache_services);
     }
@@ -172,33 +164,9 @@ fn load(cx: &mut Ctx, root: &Table) -> Config {
     config
 }
 
-fn default_targets(cx: &mut Ctx, root: &Table) -> Vec<LeanName> {
-    if cx.at_least(13) {
-        cx.try_or(root, "defaultTargets", Vec::new(), Ctx::strings)
-            .iter()
-            .map(|s| LeanName::legal_or_simple(s))
-            .collect()
-    } else {
-        cx.try_or(root, "defaultTargets", Vec::new(), Ctx::names)
-    }
-}
-
-/// The name that the messages about targets give the package.
-fn pretty_name(cx: &Ctx, name: &LeanName) -> String {
-    if cx.at_least(30) {
-        name.plain()
-    } else if cx.at_least(27) {
-        // The key name of the root package: the name and its index, 0.
-        name.join(&LeanName::from_parts(vec![NamePart::Num("0".to_owned())]))
-            .to_string()
-    } else {
-        name.to_string()
-    }
-}
-
-/// `decodeTargetDecls` of Lake v4.19.0 and later.
+/// `decodeTargetDecls`.
 fn targets(cx: &mut Ctx, root: &Table, pkg: &LeanName) -> Vec<Target> {
-    let pretty = pretty_name(cx, pkg);
+    let pretty = pkg.plain();
     let mut out: Vec<Target> = Vec::new();
     let mut exe_roots: Vec<(LeanName, LeanName)> = Vec::new();
     for kind in TargetKind::ALL {
@@ -228,7 +196,6 @@ fn targets(cx: &mut Ctx, root: &Table, pkg: &LeanName) -> Vec<Target> {
             let fields = field::active(cx, target_groups(kind));
             let fields = field::decode_fields(cx, t, &fields, &name);
             if kind == TargetKind::LeanExe
-                && cx.at_least(30)
                 && let Some(FieldValue::Name(root)) = fields.get("root")
             {
                 if let Some((_, orig)) = exe_roots.iter().find(|(r, _)| r == root) {
@@ -246,47 +213,9 @@ fn targets(cx: &mut Ctx, root: &Table, pkg: &LeanName) -> Vec<Target> {
     out
 }
 
-/// The `lean_lib` and `lean_exe` arrays of Lake before v4.19.0. Lake keeps
-/// the first target of a name in each kind.
-fn old_targets(cx: &mut Ctx, root: &Table) -> Vec<Target> {
-    let mut out = Vec::new();
-    for kind in [TargetKind::LeanLib, TargetKind::LeanExe] {
-        let targets = cx.try_or(root, kind.key(), Vec::new(), |cx, v| {
-            cx.array_of(v, |cx, v| {
-                let t = cx.table(v)?;
-                old_target(cx, t, v.pos, kind)
-            })
-        });
-        let start = out.len();
-        for target in targets {
-            if !out[start..].iter().any(|t: &Target| t.name == target.name) {
-                out.push(target);
-            }
-        }
-    }
-    out
-}
-
-fn old_target(cx: &mut Ctx, t: &Table, pos: usize, kind: TargetKind) -> R<Target> {
-    cx.ensure(|cx| {
-        let name = if kind == TargetKind::LeanLib {
-            cx.try_decode(t, "name", pos, Ctx::name)
-        } else {
-            cx.try_decode(t, "name", pos, Ctx::legal_name)
-        }
-        .unwrap_or_default();
-        let fields = field::active(cx, target_groups(kind));
-        let fields = field::decode_fields(cx, t, &fields, &name);
-        Target { kind, name, fields }
-    })
-}
-
 /// `Dependency.decodeToml`.
 fn dependency(cx: &mut Ctx, t: &Table, pos: usize) -> R<Require> {
     cx.ensure(|cx| {
-        if !cx.at_least(10) {
-            return old_dependency(cx, t, pos);
-        }
         let name = cx
             .try_decode(t, "name", pos, Ctx::string)
             .map_or_else(LeanName::default, |s| LeanName::legal_or_simple(&s));
@@ -318,57 +247,22 @@ fn dependency(cx: &mut Ctx, t: &Table, pos: usize) -> R<Require> {
     })
 }
 
-/// `Dependency.decodeToml` of Lake v4.8.0 and v4.9.0. The name is a name,
-/// the `rev` of a `git` table is in the table, and `source` is required
-/// when there is no `path` and no `git`.
-fn old_dependency(cx: &mut Ctx, t: &Table, pos: usize) -> Require {
-    let name = cx.try_decode(t, "name", pos, Ctx::name).unwrap_or_default();
-    let source = if let Some(dir) = cx.try_opt(t, "path", Ctx::string) {
-        Some(Source::Path { dir, copy: false })
-    } else if let Some(g) = t.get("git") {
-        git(cx, t, g, None)
-    } else {
-        cx.try_decode(t, "source", pos, |cx, v| {
-            let st = cx.table(v)?;
-            dependency_src(cx, st, v.pos)
-        })
-    };
-    let options = cx.try_or(t, "options", Vec::new(), Ctx::string_map);
-    Require {
-        name,
-        scope: String::new(),
-        version: RequireVersion::None,
-        source,
-        options,
-    }
-}
-
-/// The `git` key of a `[[require]]`. `rev` is the outer `rev` from Lake
-/// v4.10.0, and `None` before, when the `rev` of a table is in the table.
+/// The `git` key of a `[[require]]`. `rev` is the `rev` of the
+/// `[[require]]`. Lake ignores one in the table of `git`.
 fn git(cx: &mut Ctx, t: &Table, g: &Node, rev: Option<&str>) -> Option<Source> {
-    let old = !cx.at_least(10);
     match &g.value {
         Value::String(url) => Some(Source::Git {
             url: url.clone(),
-            rev: if old {
-                cx.try_opt(t, "rev", Ctx::string)
-            } else {
-                rev.map(str::to_owned)
-            },
+            rev: rev.map(str::to_owned),
             sub_dir: cx.try_opt(t, "subDir", Ctx::string),
         }),
         Value::Table(inner) => {
             let url = cx
                 .try_decode(inner, "url", g.pos, Ctx::string)
                 .unwrap_or_default();
-            let rev = if old {
-                cx.try_opt(inner, "rev", Ctx::string)
-            } else {
-                rev.map(str::to_owned)
-            };
             Some(Source::Git {
                 url,
-                rev,
+                rev: rev.map(str::to_owned),
                 sub_dir: cx.try_opt(inner, "subDir", Ctx::string),
             })
         }
@@ -379,7 +273,7 @@ fn git(cx: &mut Ctx, t: &Table, g: &Node, rev: Option<&str>) -> Option<Source> {
     }
 }
 
-/// The source of a `[[require]]` in Lake v4.10.0 to v4.31.0.
+/// The source of a `[[require]]` in Lake before v4.32.0.
 fn old_source(cx: &mut Ctx, t: &Table, rev: Option<&str>) -> Option<Source> {
     if let Some(dir) = cx.try_opt(t, "path", Ctx::string) {
         Some(Source::Path { dir, copy: false })
@@ -567,23 +461,5 @@ mod tests {
             panic!("{e:?}");
         };
         assert_eq!((line, column), (2, 4));
-    }
-
-    #[test]
-    fn defaults_change_with_the_release() {
-        let text = "name = \"a\"\n[[lean_lib]]\nname = \"A\"\n";
-        let new = Lakefile::parse("lakefile.toml", text, LakeVersion::new(37)).unwrap();
-        let old = Lakefile::parse("lakefile.toml", text, LakeVersion::new(16)).unwrap();
-        let facets = |f: &Lakefile| f.config().targets[0].fields.get("defaultFacets").cloned();
-        assert_eq!(
-            facets(&new),
-            Some(FieldValue::Names(vec![LeanName::parse(
-                "lean_lib.leanArts"
-            )]))
-        );
-        assert_eq!(
-            facets(&old),
-            Some(FieldValue::Names(vec![LeanName::parse("leanArts")]))
-        );
     }
 }

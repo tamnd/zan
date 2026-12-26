@@ -76,14 +76,10 @@ fn parse_options(args: &[String]) -> Result<Options> {
     })
 }
 
-/// The format of `--as`: `7` or a version such as `1.1.0`.
+/// The format of `--as`: a version such as `1.2.0`.
 fn format_of(text: &str) -> Result<Format> {
-    let version = if text == "7" {
-        Version::new(0, 7, 0)
-    } else {
-        Version::parse(text)?
-    };
-    Format::of(&version).ok_or_else(|| format!("zan does not write version {text}").into())
+    Format::of(&Version::parse(text)?)
+        .ok_or_else(|| format!("zan does not write version {text}").into())
 }
 
 /// The result for one manifest.
@@ -318,7 +314,7 @@ fn against_toolchain(manifest: &Manifest, toolchain: Option<&str>) -> &'static s
         Some(file) if file == lake => "the version that this Lake writes",
         Some(file) if file < lake => "older than the version that this Lake writes",
         Some(_) => "newer than the version that this Lake writes",
-        None => "older than version 7",
+        None => "a version that zan does not write",
     }
 }
 
@@ -388,7 +384,7 @@ fn against_lake(dir: &Path, expect: &Path, format: Format, files: &[String]) -> 
 mod tests {
     use super::*;
 
-    const LAKE: &str = r#"{"version": "1.1.0",
+    const LAKE: &str = r#"{"version": "1.2.0",
  "packagesDir": ".lake/packages",
  "packages":
  [{"url": "https://github.com/leanprover-community/batteries",
@@ -402,7 +398,8 @@ mod tests {
    "inherited": false,
    "configFile": "lakefile.toml"}],
  "name": "demo",
- "lakeDir": ".lake"}
+ "lakeDir": ".lake",
+ "fixedToolchain": false}
 "#;
 
     fn cause_of(text: &str) -> (String, String) {
@@ -437,7 +434,7 @@ mod tests {
             "field dropped + name spelled another way"
         );
         assert_eq!(
-            cause_of(&LAKE.replace("\"1.1.0\"", "\"1.1.0-x\"")).0,
+            cause_of(&LAKE.replace("\"1.2.0\"", "\"1.2.0-x\"")).0,
             "version spelled another way"
         );
         assert_eq!(
@@ -455,16 +452,12 @@ mod tests {
         let manifest = zan_manifest::parse(LAKE.as_bytes()).unwrap();
         let of = |toolchain| against_toolchain(&manifest, toolchain);
         assert_eq!(
-            of(Some("leanprover/lean4:v4.20.0\n")),
+            of(Some("leanprover/lean4:v4.34.0\n")),
             "the version that this Lake writes"
         );
         assert_eq!(
             of(Some("leanprover/lean4:v4.36.0")),
             "older than the version that this Lake writes"
-        );
-        assert_eq!(
-            of(Some("leanprover/lean4:v4.9.0")),
-            "newer than the version that this Lake writes"
         );
         assert_eq!(of(None), "toolchain not in the table, or no lean-toolchain");
     }
@@ -472,8 +465,8 @@ mod tests {
     #[test]
     fn options() {
         let args = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
-        let options = parse_options(&args(&["corpus", "--as", "7"])).unwrap();
-        assert_eq!(options.format, Some(Format::V7));
+        let options = parse_options(&args(&["corpus", "--as", "1.2.0"])).unwrap();
+        assert_eq!(options.format, Some(Format::V1_2));
         assert!(parse_options(&args(&["corpus", "--as", "1.4.0"])).is_err());
         assert!(parse_options(&args(&["corpus", "--expect", "lake"])).is_err());
         assert!(parse_options(&args(&[])).is_err());
@@ -487,7 +480,7 @@ mod tests {
         fs::create_dir_all(root.join("c")).unwrap();
         fs::write(root.join("a/b").join(MANIFEST), LAKE).unwrap();
         fs::write(root.join("c").join(MANIFEST), LAKE).unwrap();
-        fs::write(root.join("c/lean-toolchain"), "v4.20.0").unwrap();
+        fs::write(root.join("c/lean-toolchain"), "v4.34.0").unwrap();
         assert_eq!(
             manifests(root).unwrap(),
             ["a/b/lake-manifest.json", "c/lake-manifest.json"]

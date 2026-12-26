@@ -4,12 +4,10 @@
 //! the [`Ctx`]. Lake collects the errors of all fields and fails the load
 //! if there is one or more.
 //!
-//! Lake v4.19.0 changed how errors combine. Before, each step started with
-//! no errors and `ensureDecode` failed only on errors of its own. From
-//! v4.19.0 the errors are one list for the whole file, so `ensureDecode`
-//! fails if the file has an error anywhere before. From v4.19.0 to
-//! v4.36 an array stops at the first element that fails. From v4.37.0
-//! all elements are decoded again, in order.
+//! The errors are one list for the whole file, so `ensureDecode` fails if
+//! the file has an error anywhere before. Before v4.37.0 an array stops at
+//! the first element that fails. From v4.37.0 all elements are decoded, in
+//! order.
 
 use std::fmt::Write as _;
 
@@ -47,15 +45,10 @@ impl Ctx {
         self.lake.at_least(minor)
     }
 
-    /// True for the generic decoders of Lake v4.19.0 and later.
-    pub(crate) fn generic(&self) -> bool {
-        self.at_least(19)
-    }
-
     /// True if `mergeErrors` does not run the second step after the first
-    /// fails, so arrays and maps stop at the first error (v4.19 to v4.36).
+    /// fails, so arrays and maps stop at the first error (before v4.37).
     pub(crate) fn stops(&self) -> bool {
-        self.generic() && !self.at_least(37)
+        !self.at_least(37)
     }
 
     pub(crate) fn log(&mut self, pos: usize, msg: impl Into<String>) {
@@ -70,17 +63,15 @@ impl Ctx {
         Err(())
     }
 
-    /// `ensureDecode`: run a step that does not fail and fail if there are
-    /// errors.
+    /// `ensureDecode`: run a step that does not fail and fail if the file
+    /// has errors.
     pub(crate) fn ensure<T>(&mut self, f: impl FnOnce(&mut Ctx) -> T) -> R<T> {
-        let start = self.errs.len();
         let value = f(self);
-        let failed = if self.generic() {
-            !self.errs.is_empty()
+        if self.errs.is_empty() {
+            Ok(value)
         } else {
-            self.errs.len() > start
-        };
-        if failed { Err(()) } else { Ok(value) }
+            Err(())
+        }
     }
 
     /// `decodeKeyval`: run a step and put `key {k}: ` before its errors.
@@ -157,11 +148,9 @@ impl Ctx {
         }
     }
 
-    /// `decodeArray`: decode each element. From Lake v4.19.0 to v4.36 the
-    /// first element that fails stops the array. From v4.37.0 all
-    /// elements are decoded in order, and the array fails if the file has
-    /// an error. Before v4.19.0, all elements are decoded and the errors
-    /// of a later element come first.
+    /// `decodeArray`: decode each element. Before Lake v4.37.0 the first
+    /// element that fails stops the array. From v4.37.0 all elements are
+    /// decoded in order, and the array fails if the file has an error.
     pub(crate) fn array<T>(
         &mut self,
         vs: &[Node],
@@ -174,36 +163,18 @@ impl Ctx {
             }
             return Ok(out);
         }
-        if self.generic() {
-            let mut failed = false;
-            for v in vs {
-                match f(self, v) {
-                    Ok(x) => out.push(x),
-                    Err(()) => failed = true,
-                }
-            }
-            return if failed || !self.errs.is_empty() {
-                Err(())
-            } else {
-                Ok(out)
-            };
-        }
-        let start = self.errs.len();
-        let mut groups = Vec::new();
         let mut failed = false;
         for v in vs {
-            let before = self.errs.len();
             match f(self, v) {
                 Ok(x) => out.push(x),
                 Err(()) => failed = true,
             }
-            groups.push(self.errs.split_off(before));
         }
-        self.errs.truncate(start);
-        for group in groups.into_iter().rev() {
-            self.errs.extend(group);
+        if failed || !self.errs.is_empty() {
+            Err(())
+        } else {
+            Ok(out)
         }
-        if failed { Err(()) } else { Ok(out) }
     }
 
     /// `Value.decodeArray`: an array of values.
@@ -267,11 +238,6 @@ impl Ctx {
         }
     }
 
-    /// A string read with `stringToLegalOrSimpleName`.
-    pub(crate) fn legal_name(&mut self, v: &Node) -> R<LeanName> {
-        Ok(LeanName::legal_or_simple(&self.string(v)?))
-    }
-
     pub(crate) fn strings(&mut self, v: &Node) -> R<Vec<String>> {
         self.array_of(v, Ctx::string)
     }
@@ -288,7 +254,7 @@ impl Ctx {
             for (k, v) in &t.items {
                 out.push((k.clone(), self.string(v)?));
             }
-        } else if self.generic() {
+        } else {
             let mut failed = false;
             for (k, v) in &t.items {
                 match self.string(v) {
@@ -299,10 +265,6 @@ impl Ctx {
             if failed {
                 return Err(());
             }
-        } else {
-            let vs: Vec<Node> = t.items.iter().map(|(_, v)| v.clone()).collect();
-            let values = self.array(&vs, Ctx::string)?;
-            out = t.items.iter().map(|(k, _)| k.clone()).zip(values).collect();
         }
         out.sort();
         out.dedup_by(|a, b| a.0 == b.0);
@@ -372,18 +334,15 @@ mod tests {
     }
 
     #[test]
-    fn arrays_stop_at_the_first_error_from_lake_4_19_to_4_36() {
+    fn arrays_stop_at_the_first_error_before_lake_4_37() {
         let vs = vec![
             node(Value::Integer(1)),
             node(Value::Boolean(true)),
             node(Value::String("a".to_owned())),
         ];
-        let mut new = Ctx::new(LakeVersion::new(19));
-        assert!(new.array(&vs, Ctx::string).is_err());
-        assert_eq!(new.errs.len(), 1);
-        let mut old = Ctx::new(LakeVersion::new(18));
+        let mut old = Ctx::new(LakeVersion::new(36));
         assert!(old.array(&vs, Ctx::string).is_err());
-        assert_eq!(old.errs.len(), 2);
+        assert_eq!(old.errs.len(), 1);
         let mut newest = Ctx::new(LakeVersion::new(37));
         assert!(newest.array(&vs, Ctx::string).is_err());
         assert_eq!(newest.errs.len(), 2);

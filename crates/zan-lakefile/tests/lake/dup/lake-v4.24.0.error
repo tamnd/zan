@@ -1,1 +1,0 @@
-error: lakefile.toml:6:0: «my-pkg»: target 'A' was already defined as a 'lean_lib', but then redefined as a 'lean_exe'

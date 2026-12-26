@@ -10,7 +10,7 @@ use std::fmt;
 use zan_errors::{Code, Diagnostic};
 
 use crate::decode::Ctx;
-use crate::field::{self, CACHE_RESERVOIR, CACHE_S3, Field, OLD_TEST_RUNNER};
+use crate::field::{self, CACHE_RESERVOIR, CACHE_S3, Field};
 use crate::lakefile::{PACKAGE_GROUPS, target_groups};
 use crate::model::TargetKind;
 use crate::toml::{self, Table, Value};
@@ -90,30 +90,31 @@ impl fmt::Display for UnknownKey {
     }
 }
 
-/// Keys that are not fields, and the minor version that added them.
+/// Keys that are not fields, and the minor version that added them, or 0
+/// for a key of each release that zan knows.
 const ROOT: &[(&str, u32)] = &[
-    ("name", 8),
-    ("defaultTargets", 8),
-    ("require", 8),
-    ("lean_lib", 8),
-    ("lean_exe", 8),
-    ("input_file", 19),
-    ("input_dir", 19),
+    ("name", 0),
+    ("defaultTargets", 0),
+    ("require", 0),
+    ("lean_lib", 0),
+    ("lean_exe", 0),
+    ("input_file", 0),
+    ("input_dir", 0),
     ("cache_service", 37),
 ];
 
-const TARGET: &[(&str, u32)] = &[("name", 8)];
+const TARGET: &[(&str, u32)] = &[("name", 0)];
 
 const REQUIRE: &[(&str, u32)] = &[
-    ("name", 8),
-    ("path", 8),
-    ("git", 8),
-    ("rev", 8),
-    ("subDir", 8),
-    ("source", 8),
-    ("options", 8),
-    ("scope", 10),
-    ("version", 10),
+    ("name", 0),
+    ("path", 0),
+    ("git", 0),
+    ("rev", 0),
+    ("subDir", 0),
+    ("source", 0),
+    ("options", 0),
+    ("scope", 0),
+    ("version", 0),
     ("copy", 35),
 ];
 
@@ -122,13 +123,8 @@ const CACHE: &[(&str, u32)] = &[("name", 37), ("type", 37), ("kind", 37)];
 /// The keys of the file that the Lake release of `cx` does not read.
 pub(crate) fn find(cx: &Ctx, root: &Table, text: &str) -> Vec<UnknownKey> {
     let mut out = Vec::new();
-    let mut groups: Vec<&[Field]> = PACKAGE_GROUPS.to_vec();
-    groups.push(OLD_TEST_RUNNER);
-    check(cx, "", root, ROOT, &groups, text, &mut out);
+    check(cx, "", root, ROOT, PACKAGE_GROUPS, text, &mut out);
     for kind in TargetKind::ALL {
-        if kind != TargetKind::LeanLib && kind != TargetKind::LeanExe && !cx.generic() {
-            continue;
-        }
         for t in tables(root, kind.key()) {
             check(
                 cx,
@@ -183,7 +179,7 @@ fn check(
         .collect();
     names.extend(active.iter().map(|f| f.name));
     for ((key, _), &pos) in t.items.iter().zip(&t.key_pos) {
-        if names.contains(&key.as_str()) || field::known(cx, &active, key) {
+        if names.contains(&key.as_str()) || field::known(&active, key) {
             continue;
         }
         let since = extra
@@ -194,8 +190,8 @@ fn check(
                 groups
                     .iter()
                     .flat_map(|g| g.iter())
-                    .filter(|f| f.name == key || f.aliases.contains(&key.as_str()))
-                    .map(|f| f.since.max(if f.name == key { 0 } else { 19 })),
+                    .filter(|f| f.accepts(key))
+                    .map(|f| f.since),
             )
             .filter(|since| !cx.at_least(*since))
             .min();

@@ -1,6 +1,0 @@
-name = "nosource"
-
-[[require]]
-name = "d"
-scope = "s"
-version = "1.0.0"

@@ -1,11 +1,10 @@
 //! Lean names as Lake keeps them for packages, targets and options.
 //!
-//! The rules are those of `Name.toString`, `Name.toStringWithSep`,
-//! `Name.mangle` (`Lean/Compiler/NameMangling.lean`, the rules before and
-//! after Lean v4.26.0) and `stringToLegalOrSimpleName`
-//! (`Lake/Util/Name.lean`) in Lean v4.36.0 (Apache-2.0).
+//! The rules are those of `Name.toString`, `Name.toStringWithSep` and
+//! `stringToLegalOrSimpleName` (`Lake/Util/Name.lean`) in Lean v4.36.0
+//! (Apache-2.0).
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use crate::name::{Part, escape_part, split_name};
 
@@ -128,43 +127,6 @@ impl LeanName {
         out
     }
 
-    /// `Name.mangle n ""` of Lean, with the rules of Lean before v4.26.0 if
-    /// `old` is true and the rules of v4.26.0 and later if not.
-    pub(crate) fn mangle(&self, old: bool) -> String {
-        let mut out = String::new();
-        for (i, part) in self.parts.iter().enumerate() {
-            match part {
-                NamePart::Str(s) => {
-                    let m = mangle_str(s);
-                    if i == 0 {
-                        if !old && needs_marker(&m) {
-                            out.push_str("00");
-                        }
-                    } else {
-                        let after_underscore = matches!(
-                            &self.parts[i - 1],
-                            NamePart::Str(prev) if prev.ends_with('_')
-                        );
-                        if !old && (after_underscore || needs_marker(&m)) {
-                            out.push_str("_00");
-                        } else {
-                            out.push('_');
-                        }
-                    }
-                    out.push_str(&m);
-                }
-                NamePart::Num(n) => {
-                    if i > 0 || old {
-                        out.push('_');
-                    }
-                    out.push_str(n);
-                    out.push('_');
-                }
-            }
-        }
-        out
-    }
-
     /// True if `Name.toString` escapes the parts of this name.
     fn escapes(&self) -> bool {
         let last = match self.parts.last() {
@@ -207,45 +169,6 @@ impl fmt::Display for LeanName {
     }
 }
 
-/// `String.mangle` of Lean.
-fn mangle_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        let v = u32::from(c);
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        } else if c == '_' {
-            out.push_str("__");
-        } else if v < 0x100 {
-            let _ = write!(out, "_x{v:02x}");
-        } else if v < 0x10000 {
-            let _ = write!(out, "_u{v:04x}");
-        } else {
-            let _ = write!(out, "_U{v:08x}");
-        }
-    }
-    out
-}
-
-/// `checkDisambiguation` of Lean v4.26.0 and later: true if a mangled part
-/// could be read back as an escape, so it needs the `00` marker.
-fn needs_marker(m: &str) -> bool {
-    let rest = m.trim_start_matches('_');
-    let hex = |n: usize, s: &str| {
-        s.len() >= n
-            && s.bytes()
-                .take(n)
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    match rest.as_bytes().first() {
-        None => true,
-        Some(b'x') => hex(2, &rest[1..]),
-        Some(b'u') => hex(4, &rest[1..]),
-        Some(b'U') => hex(8, &rest[1..]),
-        Some(b) => b.is_ascii_digit(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,22 +184,5 @@ mod tests {
         assert_eq!(LeanName::legal_or_simple("").to_string(), "«»");
         assert_eq!(LeanName::parse("x.007").to_string(), "x.7");
         assert!(LeanName::parse("a-b").is_anonymous());
-    }
-
-    #[test]
-    fn mangle_before_and_after_lean_4_26() {
-        let m = |text: &str, old: bool| LeanName::legal_or_simple(text).mangle(old);
-        assert_eq!(m("Foo.Bar", true), "Foo_Bar");
-        assert_eq!(m("Foo.Bar", false), "Foo_Bar");
-        assert_eq!(m("my_lib", true), "my__lib");
-        assert_eq!(m("a-b", true), "a_x2db");
-        assert_eq!(m("λ", true), "_u03bb");
-        assert_eq!(m("λ", false), "00_u03bb");
-        assert_eq!(m("a_.b", false), "a___00b");
-        assert_eq!(m("a.x12", false), "a_00x12");
-        assert_eq!(m("a.x1g", false), "a_x1g");
-        assert_eq!(m("1", true), "_1_");
-        assert_eq!(m("1", false), "1_");
-        assert_eq!(m("a.1", false), "a_1_");
     }
 }

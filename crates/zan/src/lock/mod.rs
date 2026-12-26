@@ -1597,9 +1597,20 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_toolchain_in_an_old_version_is_not_dropped() {
-        let text = "{\"version\": \"1.1.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"app\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": true}\n";
+    fn a_copy_in_an_old_version_is_not_dropped() {
+        let text = r#"{"version": "1.2.0", "packages": [{"type": "path", "name": "dep", "dir": "dep", "inherited": false, "copy": true}]}"#;
         let e = normalized("lake-manifest.json", text.as_bytes()).unwrap_err();
-        assert!(e.message().contains("fixedToolchain"), "{}", e.message());
+        assert!(e.message().contains("copy"), "{}", e.message());
+    }
+
+    #[test]
+    fn a_version_before_lean_4_30_is_not_written() {
+        let text = r#"{"version": "1.1.0", "packages": []}"#;
+        let e = normalized("lake-manifest.json", text.as_bytes()).unwrap_err();
+        assert!(
+            e.message().contains("zan does not write the version 1.1.0"),
+            "{}",
+            e.message()
+        );
     }
 }
