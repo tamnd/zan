@@ -48,6 +48,10 @@ The script compares the plan with each run of Lake, module by module:
 - Lake labels a file that it restores from its artifact cache "Replayed". The
   script counts it as a restore only if the log of that job names exactly the
   file that the plan names.
+- After Lake took a module from its artifact cache with no trace, it labels
+  the module "Reused" in each later run, also when there is nothing to do. The
+  script counts "Reused" as work only if a build file of the module is new,
+  gone or changed after the run.
 - A module of a target with `needs` ends with "Ran" when a needed target
   fails. For `lake build --no-build` this is not a difference only if a job of
   the needed target failed in the same log, and the real build then builds the
@@ -1157,6 +1161,32 @@ def restored_modules(log):
     return out
 
 
+def changed_modules(before, after):
+    """The modules with a build file that is new, gone or not the same in the
+    two results of `fingerprint`."""
+    out = set()
+    for file in before.keys() | after.keys():
+        if before.get(file) != after.get(file):
+            found = re.search(r"/build/(?:lib/lean|ir)/(.+)", file.replace("\\", "/"))
+            if found:
+                folder, _, name = found[1].rpartition("/")
+                out.add(f"{folder}/{name.split('.')[0]}".strip("/").replace("/", "."))
+    return out
+
+
+def reused_again(log, changed):
+    """The log, with "Replayed" for each module that Lake labels "Reused" but
+    whose files are all as before. Lake prints "Reused" in each later run for
+    a module that it once took from the cache with no trace, and does nothing
+    then: the trace that it wrote has no log to replay."""
+    lines = log.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        found = JOB.match(line)
+        if found and found[1] == "Reused" and ":" not in found[2] and found[2] not in changed:
+            lines[i] = line.replace("Reused", "Replayed", 1)
+    return "".join(lines)
+
+
 def idle(before, after):
     """The files that did not change between the two results of `stamps`. Lake prints "Reused" each time for a file
     that it once took from the cache, also when it changes nothing: the trace
@@ -1570,8 +1600,9 @@ def script(world, seed, only=None, logs=None):
     unsure = collections.Counter()
     out = {}
 
-    def check(name, plan, code, log, no_build, graph, before):
+    def check(name, plan, code, log, no_build, graph, before, was):
         now = stamps(plan, world.live / "lake-cache")
+        log = reused_again(log, changed_modules(was, fingerprint(world.project)))
         still = idle(before, now)
         result["others"][name] = others(log)
         reused = {t for t, verb in file_jobs(log).items() if verb == "Reused"}
@@ -1623,16 +1654,18 @@ def script(world, seed, only=None, logs=None):
     delete_dir(saved)
     copy(world.live, saved)
     before = stamps(plan, world.live / "lake-cache")
+    was = fingerprint(world.project)
     code, out["no-build"] = world.lake(cache, "build", "--no-build", "-v", *targets)
-    check("no-build", plan, code, out["no-build"], True, graph, before)
+    check("no-build", plan, code, out["no-build"], True, graph, before, was)
     lakefile = world.project / "lakefile.toml"
     stops = need_stops(read(lakefile) if lakefile.is_file() else "", out["no-build"])
     delete_dir(world.live)
     move(saved, world.live)
     before = stamps(plan, world.live / "lake-cache")
+    was = fingerprint(world.project)
     code, out["build"] = world.lake(cache, "build", "-v", *targets)
     result["status"] = code
-    check("build", plan, code, out["build"], False, graph, before)
+    check("build", plan, code, out["build"], False, graph, before, was)
     result["faults"], result["need_stops"] = excuse(result["faults"], stops, out["build"])
     if plan is None and code == 0:
         result["no_plan_but_builds"] = True
@@ -1640,8 +1673,9 @@ def script(world, seed, only=None, logs=None):
     plan2, out["plan-after"] = world.plan(cache, targets)
     index("plan-after", plan2, out["plan-after"])
     before = stamps(plan2, world.live / "lake-cache")
+    was = fingerprint(world.project)
     code2, out["no-build-after"] = world.lake(cache, "build", "--no-build", "-v", *targets)
-    check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before)
+    check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before, was)
     if plan2 is None and code2 == 0:
         result["no_plan_after"] = cannot(plan2, out["plan-after"]).most_common(1)[0][0]
     result["pairs"], result["cannot"] = dict(pairs), dict(unsure)
@@ -1710,6 +1744,25 @@ def self_test():
                        (f"{job}\n{restored}\n", {})]:
         assert file_jobs(log, (), where)["Extra:static"] == "Replayed", log
     assert [f[0] for f in compare_files(plan, 0, f"{job}\n{other}\n", set())[0]] == ["OTHER"]
+
+    # "Reused" is work only if a file of the module changed.
+    old = {"/p/.lake/build/lib/lean/Multi/Crlf.trace": (1, 1), "/p/.lake/build/ir/Multi.c": (1, 1), "/p/Loose.lean": (1, 1)}
+    assert changed_modules(old, old) == set()
+    assert changed_modules(old, {**old, "/p/.lake/build/lib/lean/Multi/Crlf.trace": (1, 2), "/p/Loose.lean": (2, 2)}) == {"Multi.Crlf"}
+    assert changed_modules(old, {**old, "/p/.lake/build/lib/lean/Multi/Crlf.ilean.hash": (1, 1)}) == {"Multi.Crlf"}
+    assert changed_modules(old, {f: v for f, v in old.items() if not f.endswith(".c")}) == {"Multi"}
+    log = "\u2714 [5/7] Reused Multi.Crlf\n\u2714 [6/7] Reused Multi.Leaf:c.o\n\u2714 [7/7] Ran Multi.Crlf:irArts\n"
+    plan = {"exact": True, "up_to_date": ["Multi.Crlf"], "objects": [], "links": [], "not_planned": [], "unknown": [],
+            "builds": [], "restores": [], "may_build": [], "mismatch": []}
+    again = reused_again(log, set())
+    assert again == log.replace("Reused Multi.Crlf", "Replayed Multi.Crlf")
+    assert reused_again(log, {"Multi.Crlf"}) == log
+    assert compare(plan, 0, again, {}, True)[0] == []
+    assert [f[:2] for f in compare(plan, 0, log, {}, True)[0]] == [("OTHER", "Multi.Crlf")]
+    # zan says that Lake restores the module, but Lake changes nothing.
+    says = {"up_to_date": [], "restores": [{"module": "Multi.Crlf", "reason": "Lake restores it", "job": "Reused"}]}
+    assert compare(plan | says, 0, log, {}, True)[0] == []
+    assert [f[:2] for f in compare(plan | says, 0, again, {}, True)[0]] == [("OTHER", "Multi.Crlf")]
 
     # The `.olean` of `List` in the place of the one of `Basic` makes a cycle.
     lib_dir = pathlib.PurePosixPath("/p/.lake/build/lib/lean")
