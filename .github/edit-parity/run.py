@@ -75,7 +75,10 @@ The script compares the plan with each run of Lake, module by module:
   shared library ended with "Ran" and a module of it failed in the same log.
   A module that nothing imports can be in the plan only for the shared library
   of its library. If the importer that asks for that library is in a build
-  cycle, the log has no line for the module or the shared library.
+  cycle, or fails at the import of a module of the cycle, the log has no line
+  for the module or the shared library.
+- If zan says that it does not plan the root module of an executable, the
+  modules that this root imports can be missing from the plan too.
 - `run.py --self-test` checks these rules on short logs, also the cases
   where the difference must stay.
 
@@ -1365,21 +1368,37 @@ def in_cycle(log):
     return out
 
 
+def stopped_by_cycle(log):
+    """The modules in a build cycle, and the modules that failed at the import
+    of one of them. Lake does not build these either."""
+    out, bad, job = in_cycle(log), collections.defaultdict(set), None
+    for line in log.splitlines():
+        if found := JOB.match(line):
+            job = found[2] if found[0].startswith("\u2716") else None
+        elif job and (found := re.fullmatch(r"error: .*: bad import '([^']+)'", line)):
+            bad[job].add(found[1])
+    while more := {m for m, imports in bad.items() if m not in out and imports & out}:
+        out |= more
+    return out
+
+
 def cycle_stops_library(module, log, graph):
     """Whether only a build cycle keeps Lake from a module that no module
     imports. With `precompileModules`, Lake builds each module of a library
     for its shared library, and a module that imports one of the library asks
-    for it. If that importer is in a cycle, Lake never starts the job of the
-    shared library, and the log has no line for it."""
+    for it. If that importer is in a cycle, or fails at the import of a module
+    of one, Lake never starts the job of the shared library, and the log has
+    no line for it."""
     lib = module.split(".")[0]
     found = [f for f in map(JOB.match, log.splitlines()) if f]
     if any(f[2].rsplit("/", 1)[-1] == f"{lib}:shared" for f in found):
         return False
-    return any(under(n, lib) for m in in_cycle(log) if not under(m, lib) for n in reach(m, graph))
+    return any(under(n, lib) for m in stopped_by_cycle(log) if not under(m, lib) for n in reach(m, graph))
 
 
 def unplanned_roots(plan):
-    """The root modules of executables that zan says it does not plan."""
+    """The root modules of executables that zan says it does not plan. The
+    plan does not have the modules that only such a root imports."""
     found = (re.match(r"the root module (\S+) of the executable ", part) for part in plan.get("not_planned", ()))
     return {f[1] for f in found if f}
 
@@ -1397,6 +1416,7 @@ def compare(plan, code, log, graph, no_build):
     stopped |= {job.split(" ", 1)[1].split(":")[0] for job in others(log) if job.startswith("Building ")}
     broken = broken_shared(log)
     cycle, unplanned = in_cycle(log), unplanned_roots(plan)
+    unplanned = unplanned.union(*(reach(m, graph) for m in unplanned))
     restored = restored_modules(log)
     for m in sorted(set(says) | set(did)):
         name, entry = says.get(m, ("no list", {}))
@@ -2077,6 +2097,20 @@ needs = ["Loose:static"]
                                (1, cycle, alone), (1, cycle.replace("build cycle", "bad import"), graph), (0, cycle, graph)]:
         assert ("OTHER", "DepB") in [f[:2] for f in compare(plan, code, log, imports, False)[0]], (code, log)
 
+    # The importer can also be outside of the cycle, and fail at an import of
+    # it, directly or through another module.
+    graph = {"DepB": {"DepB.Core"}, "DepB.Core": set(), "Multi.Sum": {"Multi.Top"}, "Multi.Top": {"Multi.Sum"},
+             "Extra.One": {"Multi.Sum"}, "Extra.Two": {"Extra.One", "DepB.Core"}}
+    plan["unknown"] += [{"module": m, "reason": "a build cycle", "kind": "cycle"} for m in ("Extra.One", "Extra.Two")]
+    after = (f"{cycle}\u2716 [3/3] Running Extra.One\nerror: Extra/One.lean: bad import 'Multi.Sum'\n"
+             "\u2716 [3/3] Running Extra.Two\nerror: Extra/Two.lean: bad import 'Extra.One'\n")
+    assert compare(plan, 1, after, graph, False)[0] == []
+    # It stays a difference when the importer fails at another import, when it
+    # does not fail, or when there is no cycle.
+    for log in (after.replace("bad import 'Multi.Sum'", "bad import 'Multi.Leaf'"), after.replace("bad import", "bad header"),
+                cycle, after.replace("build cycle", "bad import")):
+        assert ("OTHER", "DepB") in [f[:2] for f in compare(plan, 1, log, graph, False)[0]], log
+
     # zan says that it does not plan the root module of an executable.
     plan["builds"], plan["up_to_date"], plan["unknown"] = [], [], []
     plan["not_planned"] = ["the root module Loose of the executable tool: the library Loose of multi has it too"]
@@ -2084,6 +2118,16 @@ needs = ["Loose:static"]
     assert compare(plan, 0, log, {}, False)[0] == []
     # It stays a difference for a module that zan does not name.
     assert [f[:2] for f in compare(plan, 0, log.replace("Loose", "Own"), {}, False)[0]] == [("OTHER", "Own")]
+    # The same for a module that this root imports, also through another one.
+    graph = {"Loose": {"Multi.List"}, "Multi.List": {"Multi.Basic"}, "Multi.Basic": set(), "Own": {"Multi.Basic"}}
+    log = ("\u2139 [1/4] Replayed Multi.Basic\n\u2139 [2/4] Built Multi.List (175ms)\n"
+           "\u2139 [3/4] Built Loose (204ms)\n")
+    assert compare(plan, 0, log, graph, False)[0] == []
+    # It stays a difference for a module that the root does not import, and if
+    # zan says of the module that it is up to date.
+    assert [f[:2] for f in compare(plan, 0, f"{log}\u2139 [4/4] Built Own (90ms)\n", graph, False)[0]] == [("OTHER", "Own")]
+    says = {"up_to_date": ["Multi.List"]}
+    assert [f[:2] for f in compare(plan | says, 0, log, graph, False)[0]] == [("MISSED", "Multi.List")]
 
     # Lake replayed Loose and put its `.ilean` back from the artifact cache.
     plan = {name: [] for name in LISTS} | {"exact": True, "not_planned": [], "objects": [], "links": []}
