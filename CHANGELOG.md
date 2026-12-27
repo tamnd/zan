@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Fixed
+
+- `zan build` shows a warning again that Lake gives in each build and that 0.2.0 left out. It is about a file with no `module` at its start that imports Mathlib or another package made for the module system, on Lean v4.33.0 and later. On Lean v4.37 a project with such files also gets the fast "Up to date" now.
+
 ## 0.2.0 - 2026-12-27
 
 zan now manages the packages of a project. `zan add`, `zan remove`, `zan update`, `zan upgrade` and `zan sync` came step by step in the releases before this one, and they are ready for daily use. This release also makes builds and the editor faster.

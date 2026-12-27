@@ -364,6 +364,7 @@ mod tests {
             class: Class::SameTree,
             action,
             shows_log: false,
+            warnings: Vec::new(),
         };
         let reports = [
             report("A", Action::Mismatch("x".to_owned())),

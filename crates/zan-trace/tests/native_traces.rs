@@ -80,6 +80,8 @@ fn lib(root: &Path, name: &str, lib_name: &str, globs: &[&str], leanc_args: &[&s
         unknown: None,
         checkout: None,
         hidden: None,
+        requires_module_system: false,
+        allow_non_modules: false,
         native: Native {
             leanc_args: Ok(args(leanc_args)),
             objects: Ok(vec![true]),
@@ -113,6 +115,7 @@ fn package(root: &Path, name: &str, libs: Vec<Library>) -> Package {
     Package {
         name: Name::parse(name),
         id: Some(name.to_owned()),
+        dir: root.to_path_buf(),
         lib_dir: build.join("lib/lean"),
         ir_dir: build.join("ir"),
         native_dir: build.join("lib"),

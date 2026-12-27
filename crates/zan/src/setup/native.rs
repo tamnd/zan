@@ -1445,6 +1445,8 @@ mod tests {
             unknown: None,
             checkout: None,
             hidden: None,
+            requires_module_system: false,
+            allow_non_modules: false,
             native: zan_trace::Native::of_name(name),
         }
     }
@@ -1453,6 +1455,7 @@ mod tests {
         Package {
             name: Name::parse(name),
             id: Some(name.to_owned()),
+            dir: PathBuf::from(format!("/w/{name}")),
             lib_dir: PathBuf::from(format!("/w/{name}/.lake/build/lib/lean")),
             ir_dir: PathBuf::from(format!("/w/{name}/.lake/build/ir")),
             native_dir: PathBuf::from(format!("/w/{name}/.lake/build/lib")),

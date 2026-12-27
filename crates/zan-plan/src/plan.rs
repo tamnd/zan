@@ -972,6 +972,7 @@ mod tests {
             class: Class::SameDepHash,
             action: Action::Builds("a reason".to_owned()),
             shows_log: false,
+            warnings: Vec::new(),
         }
     }
 

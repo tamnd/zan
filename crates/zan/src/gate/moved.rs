@@ -1084,6 +1084,7 @@ mod tests {
             }),
             action: Action::Builds("the trace differs".to_owned()),
             shows_log: false,
+            warnings: Vec::new(),
         }];
         let found = [(
             &mover,
@@ -1097,12 +1098,8 @@ mod tests {
         let (stops, why) = judge(&found, (&reports, &paths), (&reached, true), None);
         assert!(stops.is_empty());
         assert!(why.is_some());
-        let (stops, _) = judge(
-            &found,
-            (&reports, &paths),
-            (&reached, true),
-            Some(&mover.rev),
-        );
+        let rev = Some(mover.rev.as_str());
+        let (stops, _) = judge(&found, (&reports, &paths), (&reached, true), rev);
         assert!(stops.is_empty());
         // `zan cache get` ran for an older commit, and then `lake update`
         // moved the checkout and `lake exe cache get` got other build

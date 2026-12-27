@@ -60,6 +60,8 @@ fn lib(dir: &Path, name: &str) -> Library {
         unknown: None,
         checkout: None,
         hidden: None,
+        requires_module_system: false,
+        allow_non_modules: false,
         native: Native::of_name(name),
     }
 }
@@ -68,6 +70,7 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
     Package {
         name: Name::parse(name),
         id: Some(name.to_owned()),
+        dir: dir.to_path_buf(),
         lib_dir: dir.to_path_buf(),
         ir_dir: dir.to_path_buf(),
         native_dir: dir.to_path_buf(),
@@ -207,6 +210,49 @@ fn the_fixture_workspace_is_the_same_as_its_traces() {
             }
         }
     }
+}
+
+/// Lake warns about a file with no `module` that imports a module of a
+/// library with `requiresModuleSystem`, once for each import.
+#[test]
+fn a_file_with_no_module_header_has_the_warnings_of_lake() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let mut ws = workspace(dir.path(), tag);
+    let warnings = |ws: &Workspace, module: &str| {
+        let reports = trace_workspace(ws);
+        report(&reports, module).warnings.clone()
+    };
+    assert!(trace_workspace(&ws).iter().all(|r| r.warnings.is_empty()));
+
+    ws.packages[0].libs[0].requires_module_system = true;
+    ws.packages[1].libs[0].requires_module_system = true;
+    let source = dir.path().join("pmod").join("Pmod").join("D.lean");
+    std::fs::write(source, "import Dep\nimport Pmod.A\n").unwrap();
+    let file = |name: &str| Path::new("Pmod").join(name).display().to_string();
+    let missing = |name: &str| {
+        let file = file(name);
+        format!("{file}: missing `module` header as required by the `requiresModuleSystem` option")
+    };
+    let from_dep = format!(
+        "{}: imports `Dep` from package `dep`, which is designed for use with the module system; consider adding `module` to the start of this file",
+        file("D.lean")
+    );
+    assert_eq!(warnings(&ws, "Pmod.D"), [from_dep, missing("D.lean")]);
+    assert_eq!(
+        warnings(&ws, "Pmod.E"),
+        [missing("E.lean"), missing("E.lean")]
+    );
+    // These two files have a `module` header, and this one has no import
+    // of a library with the setting.
+    for module in ["Pmod.A", "Pmod.C", "Lg"] {
+        assert!(warnings(&ws, module).is_empty(), "{module}");
+    }
+
+    ws.packages[1].libs[0].allow_non_modules = true;
+    assert!(warnings(&ws, "Pmod.D").is_empty(), "`Dep` allows it");
+    // Another library of the package does not have the setting.
+    assert_eq!(warnings(&ws, "Plat").len(), 1);
 }
 
 /// Lake builds the shared library of a precompiled library before it reads

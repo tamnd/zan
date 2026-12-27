@@ -137,6 +137,30 @@ impl TraceFile {
         is_shown(&self.log)
     }
 
+    /// The messages of the saved log that `lake build` shows when the
+    /// target is up to date, each one once, if all of them are warnings
+    /// about the module system. `None` if there is another message.
+    ///
+    /// Lake v4.37 saves the warnings about the indirect imports of a module
+    /// in the trace of the module. One warning can be there many times.
+    pub(crate) fn module_warnings(&self) -> Option<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for entry in self.log.as_array().into_iter().flatten() {
+            if is_hidden(entry) {
+                continue;
+            }
+            let text = entry.get("message").and_then(Value::as_str)?;
+            let level = entry.get("level").and_then(Value::as_str);
+            if level != Some("warning") || !is_module_warning(text) {
+                return None;
+            }
+            if !out.iter().any(|w| w == text) {
+                out.push(text.to_owned());
+            }
+        }
+        Some(out)
+    }
+
     /// The trace that Lake writes after a build.
     pub fn new(dep_hash: Hash, inputs: Vec<Input>, outputs: Option<Value>, log: Value) -> Self {
         TraceFile {
@@ -271,8 +295,19 @@ fn from_object(obj: &Map<String, Value>) -> Result<TraceFile, String> {
 /// `lake build` shows the levels from `info` on, and a `trace` entry, such
 /// as the command line, only with `--verbose`.
 fn is_shown(log: &Value) -> bool {
-    let hidden = |e: &Value| e.get("level").and_then(Value::as_str) == Some("trace");
-    log.as_array().is_some_and(|log| !log.iter().all(hidden))
+    log.as_array().is_some_and(|log| !log.iter().all(is_hidden))
+}
+
+fn is_hidden(entry: &Value) -> bool {
+    entry.get("level").and_then(Value::as_str) == Some("trace")
+}
+
+/// Whether a warning can be one of `fetchImportInfo` in
+/// `src/lake/Lake/Build/Module.lean`, about a file with no `module` in its
+/// header.
+fn is_module_warning(text: &str) -> bool {
+    text.contains("designed for use with the module system")
+        || text.ends_with("required by the `requiresModuleSystem` option")
 }
 
 /// Check a log as Lake's `FromJson Log` does: an array of objects, each
@@ -447,6 +482,34 @@ mod tests {
         assert_eq!(read_hash_file(b"862738888366786"), None);
         assert_eq!(read_hash_file(b"\xff\xff00000000000006"), None);
         assert_eq!(write_hash_file(Hash::NIL), "00000000000006bb");
+    }
+
+    #[test]
+    fn a_log_with_only_warnings_about_the_module_system() {
+        let warnings = |log: Value| {
+            TraceFile::new(Hash::NIL, Vec::new(), None, log)
+                .module_warnings()
+                .map(|w| w.join("|"))
+        };
+        let entry = |level: &str, message: &str| json!({"level": level, "message": message});
+        let a = "A.lean: imports `Dep` from package `dep`, which is designed for use with the module system; consider adding `module` to the start of this file";
+        let b = "B.lean: missing `module` header as required by the `requiresModuleSystem` option";
+        assert_eq!(warnings(json!([])).as_deref(), Some(""));
+        assert_eq!(
+            warnings(json!([entry("trace", ".> lean")])).as_deref(),
+            Some("")
+        );
+        let both = json!([
+            entry("warning", a),
+            entry("warning", b),
+            entry("trace", ".> lean"),
+            entry("warning", a)
+        ]);
+        assert_eq!(warnings(both), Some(format!("{a}|{b}")));
+        // Another message, or the text of the warning with another level.
+        let other = json!([entry("warning", a), entry("warning", "A.lean:1:1: unused")]);
+        assert_eq!(warnings(other), None);
+        assert_eq!(warnings(json!([entry("info", a)])), None);
     }
 
     #[test]
