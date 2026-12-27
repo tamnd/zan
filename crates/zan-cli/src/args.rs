@@ -163,7 +163,12 @@ pub struct GlobalArgs {
     #[arg(short, long, global = true, value_name = "N", env = "ZAN_JOBS")]
     pub jobs: Option<NonZeroUsize>,
 
-    /// The memory limit for build jobs and pools, for example `16GiB` or `80%`.
+    /// The memory that the Lean processes of a build can use, for example `16GiB` or `80%`.
+    ///
+    /// Only the build engine of zan (`ZAN_BUILD_ENGINE=native`) has this
+    /// limit. It starts another process only when there is memory for it. A
+    /// percentage is of the memory that is free. The default is `80%`. Lake
+    /// has no such limit: use `--jobs`.
     #[arg(long, global = true, value_name = "SIZE", env = "ZAN_MEM")]
     pub mem: Option<MemLimit>,
 

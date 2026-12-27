@@ -57,8 +57,14 @@ impl Children {
     }
 
     /// Run `command` to its end and keep its output. `None` if
-    /// [`Children::stop`] ended the process, or if it came first.
-    pub(crate) fn run(&self, command: &mut Command) -> io::Result<Option<Output>> {
+    /// [`Children::stop`] ended the process, or if it came first. `on_id`
+    /// gets the ID of the process when it starts, and `None` when it is
+    /// about to end.
+    pub(crate) fn run(
+        &self,
+        command: &mut Command,
+        on_id: &dyn Fn(Option<u32>),
+    ) -> io::Result<Option<Output>> {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -72,7 +78,9 @@ impl Children {
             state.running.push(child.id());
             child
         };
+        on_id(Some(child.id()));
         let output = read(&mut child);
+        on_id(None);
         // A process that closed its output is about to end, so `stop` does
         // not need it any more.
         let stopping = {
@@ -223,8 +231,11 @@ mod tests {
     #[test]
     fn the_output_of_both_pipes_is_kept() {
         let children = Children::default();
+        let ids = Mutex::new(Vec::new());
         let output = children
-            .run(&mut sh("echo out; echo err >&2; exit 3"))
+            .run(&mut sh("echo out; echo err >&2; exit 3"), &|id| {
+                ids.lock().unwrap().push(id);
+            })
             .unwrap()
             .unwrap();
         assert_eq!(output.status.code(), Some(3));
@@ -236,20 +247,22 @@ mod tests {
         let memory = usage.peak_memory.unwrap();
         assert!((100_000..1_000_000_000).contains(&memory), "{memory}");
         assert_eq!(children.lock().running, [0_u32; 0]);
+        let ids = ids.into_inner().unwrap();
+        assert!(matches!(ids[..], [Some(_), None]), "{ids:?}");
     }
 
     #[test]
     fn a_stop_ends_the_running_process_and_lets_no_other_start() {
         let children = Children::default();
         std::thread::scope(|scope| {
-            let run = scope.spawn(|| children.run(&mut sh("exec sleep 600")));
+            let run = scope.spawn(|| children.run(&mut sh("exec sleep 600"), &|_| ()));
             while children.lock().running.is_empty() {
                 std::thread::yield_now();
             }
             children.stop();
             assert!(run.join().unwrap().unwrap().is_none());
         });
-        assert!(children.run(&mut sh("exit 0")).unwrap().is_none());
+        assert!(children.run(&mut sh("exit 0"), &|_| ()).unwrap().is_none());
     }
 
     #[test]
@@ -260,7 +273,7 @@ mod tests {
         // A signal that a shell ignores stays ignored after `exec`.
         let script = format!("trap '' TERM; : > '{}'; exec sleep 600", ready.display());
         std::thread::scope(|scope| {
-            let run = scope.spawn(|| children.run(&mut sh(&script)));
+            let run = scope.spawn(|| children.run(&mut sh(&script), &|_| ()));
             while !ready.exists() {
                 std::thread::yield_now();
             }

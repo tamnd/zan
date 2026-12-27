@@ -12,7 +12,7 @@ use zan_hash::Hash;
 use zan_imports::{Name, Part};
 use zan_trace::{Glob, LeanOptions, Toolchain};
 
-use crate::Profile;
+use crate::{Limit, Profile};
 
 /// A `lean_lib` of a package.
 #[derive(Debug, Clone)]
@@ -121,6 +121,12 @@ pub struct Config {
     pub cwd: PathBuf,
     /// The number of `lean` processes that run at the same time.
     pub jobs: usize,
+    /// The memory that these processes can use at the same time.
+    pub memory: Limit,
+    /// The file with the time and the memory of each module in the last
+    /// builds. The engine reads it, and writes it after a build. `None`
+    /// means no file.
+    pub history: Option<PathBuf>,
     /// Stop at the first module that fails. The engine then also stops the
     /// `lean` processes that run at this time.
     pub fail_fast: bool,

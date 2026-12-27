@@ -20,6 +20,7 @@ use std::process::Command;
 
 use serde_json::{Map, Value};
 
+use crate::admission::Permit;
 use crate::children::{Children, Usage};
 
 /// The level of a log entry (`LogLevel`).
@@ -295,6 +296,9 @@ pub fn changed_text(source: &str) -> String {
 pub(crate) struct Run {
     /// The exit code. A signal gives 128 and its number.
     pub(crate) code: i32,
+    /// `SIGKILL` ended the process, and the engine did not send it. This
+    /// is what the system does when it has no memory left.
+    pub(crate) killed: bool,
     /// What `lean` used.
     pub(crate) usage: Usage,
     /// The standard output.
@@ -307,6 +311,7 @@ pub(crate) struct Run {
 /// `None` if the build stopped before `lean` ended by itself.
 pub(crate) fn run(
     children: &Children,
+    permit: &Permit<'_>,
     lean: &Path,
     args: &[String],
     env: &[(OsString, OsString)],
@@ -318,9 +323,10 @@ pub(crate) fn run(
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cwd);
-    let output = children.run(&mut command)?;
+    let output = children.run(&mut command, &|pid| permit.set(pid))?;
     Ok(output.map(|output| Run {
         code: exit_code(output.status),
+        killed: was_killed(output.status),
         usage: output.usage,
         stdout: output.stdout,
         stderr: output.stderr,
@@ -354,6 +360,17 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+#[cfg(unix)]
+fn was_killed(status: std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(rustix::process::Signal::KILL.as_raw())
+}
+
+#[cfg(not(unix))]
+fn was_killed(_status: std::process::ExitStatus) -> bool {
+    false
 }
 
 #[cfg(not(unix))]

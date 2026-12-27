@@ -26,10 +26,11 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use zan_cli::args::{BuildArgs, GlobalArgs};
-use zan_errors::Diagnostic;
+use zan_cli::value::MemLimit;
+use zan_errors::{Code, Diagnostic};
 use zan_fs::{LockFile, LockOptions};
 use zan_imports::Name;
 
@@ -118,17 +119,28 @@ pub(crate) fn build(
         Err(e) => return Err(e.to_diagnostic()),
     };
     let printer = Printer::new(global.verbose > 0);
+    let killed = Mutex::new(Vec::new());
     let on_event = |event: &zan_build::Event<'_>| {
         if let Some(recorder) = recorder {
             recorder.event(event);
         }
         printer.event(event);
+        if let Some(why) = event.killed {
+            let (module, peak) = (event.module.to_string(), event.time.usage.peak_memory);
+            killed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(killed_error(&module, peak, why, config.fail_fast));
+        }
     };
     match zan_build::build(&config, &on_event) {
         zan_build::Outcome::Done { summary, warnings } => {
             drop(lock);
             for warning in &warnings {
                 out.warn(warning);
+            }
+            for error in &*killed.lock().unwrap_or_else(PoisonError::into_inner) {
+                out.warn_diagnostic(error);
             }
             Ok(Ran::Done(printer.finish(&summary)))
         }
@@ -283,8 +295,48 @@ fn config(
         env,
         cwd: root.to_path_buf(),
         jobs,
+        memory: memory(global.mem),
+        history: Some(root.join(".lake").join("zan").join("history")),
         fail_fast: args.fail_fast,
     })
+}
+
+/// The memory that the engine can use: `--mem`, else 80% of the memory that
+/// is free.
+fn memory(set: Option<MemLimit>) -> zan_build::Limit {
+    match set {
+        Some(MemLimit::Bytes(bytes)) => zan_build::Limit::Bytes(bytes),
+        Some(MemLimit::Percent(percent)) => zan_build::Limit::Percent(percent),
+        None => zan_build::Limit::Percent(80),
+    }
+}
+
+/// The error for a module whose `lean` the system killed.
+fn killed_error(
+    module: &str,
+    peak: Option<u64>,
+    killed: zan_build::Killed,
+    fail_fast: bool,
+) -> Diagnostic {
+    use zan_output::format::bytes;
+    let mut diagnostic = Diagnostic::new(
+        Code::ProcessKilled,
+        format!("the system killed the `lean` that built {module}"),
+    )
+    .detail("A system does this most often when it has no memory left");
+    if let Some(peak) = peak {
+        diagnostic = diagnostic.detail(format!("`lean` used {} of memory", bytes(peak)));
+    }
+    if let Some(limit) = killed.limit {
+        diagnostic = diagnostic.detail(format!("The limit for the build was {}", bytes(limit)));
+    }
+    if fail_fast {
+        // Without `--fail-fast` zan tried it alone too.
+        return diagnostic.hint("Run fewer processes at a time, for example with `--jobs 2`");
+    }
+    diagnostic
+        .detail("zan then ran it again with no other `lean`, and the system killed it again")
+        .hint("Close other programs, or build on a computer with more memory")
 }
 
 /// The number of `lean` processes that the engine runs at the same time.
@@ -583,7 +635,7 @@ impl Printer {
             zan_build::Kind::Failed => {
                 self.failed
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .unwrap_or_else(PoisonError::into_inner)
                     .push(event.module.to_string());
                 format!("✖ Building {}", event.module)
             }
@@ -611,10 +663,7 @@ impl Printer {
             );
             return ExitCode::SUCCESS;
         }
-        let failed = self
-            .failed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = writeln!(err, "Some required targets logged failures:");
         for module in failed.iter() {
             let _ = writeln!(err, "- {module}");
@@ -672,6 +721,35 @@ mod tests {
         assert_eq!(jobs(None, &threads("many")), 1);
         assert_eq!(jobs(None, &threads("-2")), cpus);
         assert_eq!(jobs(std::num::NonZeroUsize::new(5), &threads("3")), 5);
+    }
+
+    #[test]
+    fn the_error_of_a_killed_lean_names_the_memory() {
+        let killed = zan_build::Killed {
+            limit: Some(3 << 30),
+        };
+        let error = killed_error("A.B", Some(5 << 29), killed, false);
+        assert_eq!(error.code(), Code::ProcessKilled);
+        assert!(error.message().contains("A.B"));
+        let text = format!("{error:?}");
+        for part in ["2.5 GiB", "3 GiB", "again"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        let text = format!("{:?}", killed_error("A.B", None, killed, true));
+        assert!(
+            text.contains("--jobs 2") && !text.contains("again"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_build_uses_most_of_the_free_memory() {
+        assert_eq!(memory(None), zan_build::Limit::Percent(80));
+        assert_eq!(
+            memory(Some(MemLimit::Percent(50))),
+            zan_build::Limit::Percent(50)
+        );
+        assert_eq!(memory(Some(MemLimit::Bytes(7))), zan_build::Limit::Bytes(7));
     }
 
     #[test]

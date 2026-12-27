@@ -26,6 +26,7 @@ const HAS_EFFECT: &[&str] = &[
     "cache_dir",
     "link_mode",
     "jobs",
+    "mem",
     "mirror",
     "native_tls",
     "cert",

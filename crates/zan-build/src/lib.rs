@@ -30,18 +30,26 @@
 //! }
 //! ```
 //!
+//! The engine starts a `lean` process only when the memory of the running
+//! ones and the estimate for the new one are inside [`Config::memory`].
+//! The estimate comes from the last builds ([`Config::history`]), or from
+//! the size of the files that the module imports.
+//!
 //! This crate does not print, does not read environment variables and does
 //! not exit. The caller takes the build lock ([`lock`]) and gives the
 //! environment of Lake in [`Config::env`].
 
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
+mod admission;
 mod children;
 mod config;
 mod engine;
 mod error;
+mod history;
 pub mod lean;
 pub mod lock;
+mod memory;
 mod outputs;
 mod profile;
 mod setup;
@@ -49,7 +57,8 @@ mod warnings;
 
 pub use children::Usage;
 pub use config::{Config, Library, Package, Target};
-pub use engine::{Event, Kind, Outcome, Summary, Timing, build};
+pub use engine::{Event, Killed, Kind, Outcome, Summary, Timing, build};
 pub use error::Error;
 pub use lean::{Level, LogEntry};
+pub use memory::Limit;
 pub use profile::Profile;

@@ -473,7 +473,7 @@ fn gc_does_not_run_with_an_option_that_is_not_available() {
         );
     }
     // An environment variable is only a warning, so gc runs.
-    let out = home.run_env(&["gc"], &[("ZAN_MEM", "8GiB")]);
+    let out = home.run_env(&["gc"], &[("ZAN_REFRESH", "1")]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!old.exists());
 }

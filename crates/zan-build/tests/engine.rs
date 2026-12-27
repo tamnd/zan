@@ -2,7 +2,8 @@
 //! the `.olean`. It fails on a source that has `FAIL`, and writes a byte
 //! that is not UTF-8 for a source that has `BYTES`. A source with `SLOW`
 //! makes the file `slow` and does not end. A source with `WAIT` waits for
-//! this file first.
+//! this file first. A source with `KILL` kills the script: the first time,
+//! or with `ALWAYS` each time.
 
 #![cfg(unix)]
 
@@ -30,6 +31,12 @@ text=$(while IFS= read -r l; do printf '%s\n' "$l"; done < "$src")
 case "$text" in
   *WAIT*)
     while [ ! -e slow ]; do sleep 0.05; done;;
+  *KILL*)
+    if [ ! -e killed ] || [ "$text" != "${text#*ALWAYS}" ]; then
+      : > killed
+      printf 'half' > "$o"
+      kill -9 $$
+    fi;;
   *SLOW*)
     printf 'half' > "$o"
     : > slow
@@ -132,6 +139,8 @@ impl Work {
             env: vec![(OsString::from("ZAN_TEST_VAR"), OsString::from("x"))],
             cwd: PathBuf::from(&self.root),
             jobs,
+            memory: zan_build::Limit::Percent(80),
+            history: None,
             fail_fast: false,
         }
     }
@@ -458,6 +467,77 @@ fn an_import_from_a_library_for_lake_only_gives_the_build_to_lake() {
     );
     assert_eq!(events, []);
     assert!(!work.exists(".lake/build/lib/lean/App.trace"));
+}
+
+const CROWD: [(&str, &str); 5] = [
+    ("App/A.lean", "def a := 1\n"),
+    ("App/B.lean", "def b := 1\n"),
+    ("App/C.lean", "def c := 1\n"),
+    ("App/D.lean", "def d := 1\n"),
+    (
+        "App.lean",
+        "import App.A\nimport App.B\nimport App.C\nimport App.D\n",
+    ),
+];
+
+#[test]
+fn a_small_limit_runs_one_lean_at_a_time() {
+    let work = Work::new(&CROWD);
+    let mut config = work.config(&["App"], 4);
+    config.memory = zan_build::Limit::Bytes(1);
+    let seen = Mutex::new(Vec::new());
+    let on_event = |e: &Event<'_>| seen.lock().unwrap().push(e.time);
+    let outcome = zan_build::build(&config, &on_event);
+    assert_eq!(outcome, done(0, 5, 0, 0));
+    let mut times = seen.into_inner().unwrap();
+    times.sort_by_key(|time| time.start);
+    for pair in times.windows(2) {
+        // The end of the job is after the end of `lean`, so compare the
+        // starts, with the time that `lean` ran at least.
+        let ran = pair[1].start - pair[0].start;
+        let cpu = pair[0].usage.user.unwrap() + pair[0].usage.system.unwrap();
+        assert!(ran >= cpu, "{pair:?}");
+    }
+}
+
+#[test]
+fn a_killed_lean_runs_one_more_time() {
+    let mut files = CROWD.to_vec();
+    files[1].1 = "KILL\n";
+    let work = Work::new(&files);
+    let mut config = work.config(&["App"], 4);
+    let history = Path::new(&work.root).join("zan/history");
+    config.history = Some(history.clone());
+    let (outcome, events) = run(&config);
+    assert_eq!(outcome, done(0, 5, 0, 0), "{events:?}");
+    assert_eq!(work.read(".lake/build/lib/lean/App/B.olean"), b"KILL\n");
+    let text = std::fs::read_to_string(history).unwrap();
+    assert!(text.starts_with("zan build history 1\n"), "{text}");
+    assert_eq!(text.lines().count(), 6, "{text}");
+}
+
+#[test]
+fn a_lean_that_is_killed_two_times_fails() {
+    for fail_fast in [false, true] {
+        let work = Work::new(&[("App.lean", "KILL ALWAYS\n")]);
+        let mut config = work.config(&["App"], 1);
+        config.fail_fast = fail_fast;
+        let seen = Mutex::new(Vec::new());
+        let on_event = |e: &Event<'_>| {
+            let last = e.log.last().map(ToString::to_string);
+            seen.lock()
+                .unwrap()
+                .push((e.kind, e.killed.is_some(), last));
+        };
+        let outcome = zan_build::build(&config, &on_event);
+        assert_eq!(outcome, done(0, 0, 1, 0));
+        let text = "error: Lean exited with code 137".to_owned();
+        assert_eq!(
+            seen.into_inner().unwrap(),
+            [(Kind::Failed, true, Some(text))]
+        );
+        assert!(!work.exists(".lake/build/lib/lean/App.olean"));
+    }
 }
 
 #[test]

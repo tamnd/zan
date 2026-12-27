@@ -131,9 +131,8 @@ fn completions() {
 
 /// A command line with each option that has no effect, and the name of the
 /// option in the error.
-const NO_EFFECT: [(&[&str], &str); 10] = [
+const NO_EFFECT: [(&[&str], &str); 9] = [
     (&["--refresh"], "--refresh"),
-    (&["--mem", "8GiB"], "--mem"),
     (&["--no-revocation-check"], "--no-revocation-check"),
     (&["--preview"], "--preview"),
     (&["--preview-features", "a,b"], "--preview-features"),
@@ -145,9 +144,8 @@ const NO_EFFECT: [(&[&str], &str); 10] = [
 ];
 
 /// The environment variables of the options in [`NO_EFFECT`].
-const NO_EFFECT_ENV: [&str; 6] = [
+const NO_EFFECT_ENV: [&str; 5] = [
     "ZAN_REFRESH",
-    "ZAN_MEM",
     "ZAN_TLS_NO_REVOCATION",
     "ZAN_PREVIEW",
     "ZAN_CONFIG_FILE",
@@ -176,7 +174,7 @@ fn options_with_no_effect_are_usage_errors() {
             assert!(err.starts_with(&start), "{args:?}: {err}");
         }
     }
-    let out = zan_in(home.path(), &["--json", "--mem", "8GiB", "cache", "dir"]);
+    let out = zan_in(home.path(), &["--json", "--refresh", "cache", "dir"]);
     assert_eq!(out.status.code(), Some(2));
     let line = text(&out.stdout);
     assert!(line.contains(r#""type":"error""#), "{line}");
@@ -209,10 +207,10 @@ fn environment_variables_with_no_effect_are_one_warning() {
     }
     // A flag that is off asks for nothing.
     assert_eq!(run(&dir, &[("ZAN_PREVIEW", "0")]).1, "");
-    let two = [("ZAN_MEM", "8GiB"), ("ZAN_REFRESH", "1")];
+    let two = [("ZAN_CONFIG_FILE", "a"), ("ZAN_REFRESH", "1")];
     assert_eq!(
         run(&dir, &two).1,
-        format!("warning: `ZAN_REFRESH`, `ZAN_MEM` have no effect in zan {version}\n")
+        format!("warning: `ZAN_REFRESH`, `ZAN_CONFIG_FILE` have no effect in zan {version}\n")
     );
     assert_eq!(run(&["-qq", "cache", "dir"], &two).1, "");
     // The help and the scripts have no warning.
