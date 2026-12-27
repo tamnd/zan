@@ -1083,6 +1083,7 @@ mod tests {
                 disk: "2".to_owned(),
             }),
             action: Action::Builds("the trace differs".to_owned()),
+            shows_log: false,
         }];
         let found = [(
             &mover,

@@ -131,6 +131,12 @@ fn inputs_to_json(inputs: &[Input]) -> Value {
 }
 
 impl TraceFile {
+    /// Whether `lake build` shows messages of the saved log when the
+    /// target is up to date.
+    pub fn shows_log(&self) -> bool {
+        is_shown(&self.log)
+    }
+
     /// The trace that Lake writes after a build.
     pub fn new(dep_hash: Hash, inputs: Vec<Input>, outputs: Option<Value>, log: Value) -> Self {
         TraceFile {
@@ -259,6 +265,14 @@ fn from_object(obj: &Map<String, Value>) -> Result<TraceFile, String> {
             format!("unknown trace format: {e}")
         }
     })
+}
+
+/// Whether Lake shows an entry of the log when it replays the build:
+/// `lake build` shows the levels from `info` on, and a `trace` entry, such
+/// as the command line, only with `--verbose`.
+fn is_shown(log: &Value) -> bool {
+    let hidden = |e: &Value| e.get("level").and_then(Value::as_str) == Some("trace");
+    log.as_array().is_some_and(|log| !log.iter().all(hidden))
 }
 
 /// Check a log as Lake's `FromJson Log` does: an array of objects, each

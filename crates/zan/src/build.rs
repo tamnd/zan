@@ -10,6 +10,10 @@
 //! not at the commit of the manifest and zan cannot tell what Lake does,
 //! zan first runs `lake build --no-build TARGETS` and plans again.
 //!
+//! If the plan says that all is up to date and Lake has nothing to show,
+//! zan says so and Lake does not run (see the `noop` module). With
+//! `--verbose`, Lake always runs.
+//!
 //! With `ZAN_BUILD_ENGINE=native`, zan builds the modules of the plan
 //! itself when it can, and Lake does not run (see the `engine` module).
 //!
@@ -47,6 +51,14 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
         Ok(gated) => gated,
         Err(diagnostic) => return out.finish(Err(diagnostic)),
     };
+    if !crate::engine::is_on()
+        && global.verbose == 0
+        && planned
+            .as_deref()
+            .is_some_and(|planned| crate::noop::answer(planned, out))
+    {
+        return ExitCode::SUCCESS;
+    }
     // With the engine on, Lake holds the build lock shared until it stops.
     let mut lock = None;
     let mut held = None;

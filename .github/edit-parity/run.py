@@ -39,6 +39,11 @@ The script compares the plan with each run of Lake, module by module:
 - NO STOP: Lake builds a module of `mathlib` or `batteries`, and the gate did
   not stop and did not say that it cannot tell.
 - OTHER: another difference, such as a module that is not in the plan.
+- NOT IDLE: `zan build` says "Up to date" and starts no Lake, but the real
+  `lake build` then does something, shows a message, fails or changes a file
+  other than a `.hash` file.
+  The script runs `zan build` after the build, and before it if the plan says
+  that all is up to date.
 - INDEX: the plan with the trace index (ZAN_TRACE_INDEX=1) is not the plan
   without it. The index comes from the base project and from each `lake
   build` in the script, so it is older than the edits after them.
@@ -370,6 +375,10 @@ class World:
         env = self.env(cache)
         env["ZAN_BUILD_GATE"] = "1"
         return run([self.proxy, *args], self.project, env, check=False)
+
+    def build(self, cache, *targets):
+        """Run `zan build`, without `-v`."""
+        return run([self.zan, "build", *targets], self.project, self.env(cache), check=False)
 
     def plan(self, cache, targets, index=False):
         """The plan, or the error text. With `index`, zan reads and writes
@@ -1623,6 +1632,8 @@ def fingerprint(project):
     for top, dirs, files in os.walk(project):
         dirs[:] = [d for d in dirs if d not in (".git", "zan")]
         for f in files:
+            if f.startswith("zan-trace-index"):
+                continue
             st = os.lstat(os.path.join(top, f))
             out[os.path.join(top, f)] = (st.st_size, st.st_mtime_ns)
     return out
@@ -1637,6 +1648,53 @@ def gate_says(log):
     if any(re.search(r"build gate|cannot (tell|check|plan)|does not (know|check|plan)", line) for line in lines):
         return "unsure"
     return "runs"
+
+
+def is_idle(plan):
+    """Whether the plan says that everything is up to date."""
+    if plan is None or plan["not_planned"]:
+        return False
+    made = [said for said, _ in lists(plan).values()] + [said for said, _ in files(plan).values()]
+    return bool(made) and all(said == "up_to_date" for said in made)
+
+
+def shown(log):
+    """What `lake build` shows, without its last line. zan does not look for
+    local changes in the clone of a package. That warning has a second line
+    with the directory of the clone."""
+    log = re.sub(r"(?m)^.*: repository has local changes:\n +.*\n", "", log)
+    return [line for line in log.splitlines()
+            if line.strip() and not re.match(r"Build completed successfully", line)]
+
+
+def changed(before, after):
+    """The files that `lake build` changed, without two kinds of files that
+    zan leaves to the next run of Lake: a `.hash` file that is damaged or
+    gone, and Lake's compiled copy of a lakefile in `.lake/config`, which
+    Lake makes again after each edit of the lakefile. Lake writes both also
+    when it has nothing to build."""
+    return sorted(f for f in before.keys() | after.keys()
+                  if before.get(f) != after.get(f) and not f.endswith(".hash")
+                  and "/.lake/config/" not in f.replace("\\", "/"))
+
+
+def answers(world, cache, targets):
+    """Run `zan build`. If it says that all is up to date with no run of Lake,
+    the real Lake must have nothing to do and nothing to show. Return who
+    answered, the fault or `None`, and the logs."""
+    before = fingerprint(world.project)
+    code, said = world.build(cache, *targets)
+    if not re.search(r"^Up to date \(", said, re.MULTILINE):
+        return "Lake", None, said
+    fault = None
+    if code != 0 or fingerprint(world.project) != before:
+        fault = f"zan build answers with exit code {code}, or changed a file"
+    code, log = world.lake(cache, "build", *targets)
+    if code != 0 or shown(log):
+        fault = f"zan build says up to date, and lake build exits with {code}: {' / '.join(shown(log)[:3])}"
+    elif files := changed(before, fingerprint(world.project)):
+        fault = f"zan build says up to date, and lake build changes {' '.join(files[:3])}"
+    return "zan", fault, f"{said}\n==== lake build\n{log}"
 
 
 def judge(said, built, code):
@@ -1690,7 +1748,7 @@ def script(world, seed, only=None, logs=None):
             edits.append((i, *edit))
     result = {"corpus": world.args.corpus, "seed": seed, "targets": targets, "cache": cache,
               "toolchain": world.tag(), "edits": edits, "faults": [], "pairs": {}, "cannot": {},
-              "unreached": {}, "project": {}, "others": {}, "files": {}, "reused": {}, "gate": None, "cache_get": got}
+              "unreached": {}, "project": {}, "others": {}, "files": {}, "reused": {}, "gate": None, "cache_get": got, "idle": {}}
     pairs = collections.Counter()
     unsure = collections.Counter()
     out = {}
@@ -1748,6 +1806,18 @@ def script(world, seed, only=None, logs=None):
     saved = world.top / "saved"
     delete_dir(saved)
     copy(world.live, saved)
+
+    def again(name):
+        """`zan build` when there may be nothing to do."""
+        who, fault, out[name] = answers(world, cache, targets)
+        result["idle"][name] = who
+        if fault:
+            result["faults"].append((name, "NOT IDLE", "-", fault))
+
+    if is_idle(plan):
+        again("idle")
+        delete_dir(world.live)
+        copy(saved, world.live)
     before = stamps(plan, world.live / "lake-cache")
     was = fingerprint(world.project)
     code, out["no-build"] = world.lake(cache, "build", "--no-build", "-v", *targets)
@@ -1793,6 +1863,9 @@ def script(world, seed, only=None, logs=None):
     check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before, was)
     stops, broken = (need_stops(needs, out[name], graph) for name in ("no-build", "build"))
     result["faults"], result["need_stops"] = excuse(result["faults"], stops, out["build"], broken)
+    again("idle-after")
+    if is_idle(plan2) and result["idle"]["idle-after"] == "Lake":
+        result["idle"]["idle-after"] = "Lake, and the plan has no work"
     if plan2 is None and code2 == 0:
         result["no_plan_after"] = cannot(plan2, out["plan-after"]).most_common(1)[0][0]
     result["pairs"], result["cannot"] = dict(pairs), dict(unsure)

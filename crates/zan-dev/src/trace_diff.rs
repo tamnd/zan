@@ -341,6 +341,7 @@ mod tests {
             trace: None,
             class: Class::SameTree,
             action,
+            shows_log: false,
         };
         let reports = [
             report("A", Action::Mismatch("x".to_owned())),

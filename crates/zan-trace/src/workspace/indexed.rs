@@ -526,6 +526,7 @@ fn encode_done(name: &Name, d: &Done) -> Option<(Vec<u8>, usize)> {
         export,
         native,
         note,
+        shows_log,
     } = d;
     let mut out = Out::default();
     let hashes = |out: &mut Out, hashes: &[Hash; 9], recorded: bool| {
@@ -560,6 +561,7 @@ fn encode_done(name: &Name, d: &Done) -> Option<(Vec<u8>, usize)> {
     }
     let public = out.0.len();
     out.class(class);
+    out.bool(*shows_log);
     out.action(action).then_some((out.0, public))
 }
 
@@ -581,6 +583,7 @@ fn decode_done(bytes: &[u8]) -> Option<Done> {
         _ => return None,
     };
     let class = r.class()?;
+    let shows_log = r.bool()?;
     let action = r.action()?;
     r.is_done().then_some(Done {
         class,
@@ -588,6 +591,7 @@ fn decode_done(bytes: &[u8]) -> Option<Done> {
         export,
         native,
         note,
+        shows_log,
     })
 }
 
@@ -628,6 +632,7 @@ mod tests {
             export: Export::Ready(Box::new(info)),
             native: true,
             note: Some("n".to_owned()),
+            shows_log: true,
         };
         let (bytes, public) = encode_done(&name, &done).unwrap_or_else(|| panic!("no bytes"));
         let back = decode_done(&bytes).unwrap_or_else(|| panic!("not read"));
@@ -635,6 +640,7 @@ mod tests {
         assert_eq!(format!("{:?}", back.class), format!("{:?}", done.class));
         assert_eq!(format!("{:?}", back.action), format!("{:?}", done.action));
         assert_eq!((back.native, back.note.as_deref()), (true, Some("n")));
+        assert!(back.shows_log);
         let (again, public_again) = encode_done(&name, &back).unwrap_or_else(|| panic!("no bytes"));
         assert_eq!((again, public_again), (bytes.clone(), public));
         let unknown = Done::unknown(Unknown::Cycle("A".to_owned()), false);

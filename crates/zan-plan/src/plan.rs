@@ -103,6 +103,18 @@ impl Plan {
             && self.unknown_objects() == 0
     }
 
+    /// Whether Lake has nothing to do for the targets: the plan is exact,
+    /// and all its modules and files are up to date. For a plan with no
+    /// modules this is false.
+    pub fn is_up_to_date(&self) -> bool {
+        let mut files = self.objects.iter().chain(&self.links);
+        self.is_exact()
+            && self.half_planned.is_empty()
+            && !self.is_empty()
+            && self.len() == self.up_to_date.len()
+            && files.all(|f| f.make == Make::UpToDate)
+    }
+
     fn unknown_objects(&self) -> usize {
         let unknown = |o: &&File| matches!(o.make, Make::Unknown(_));
         self.objects.iter().filter(unknown).count()
@@ -959,6 +971,7 @@ mod tests {
             trace: None,
             class: Class::SameDepHash,
             action: Action::Builds("a reason".to_owned()),
+            shows_log: false,
         }
     }
 

@@ -78,7 +78,7 @@ use zan_imports::{Header, Name};
 use crate::ahead;
 use crate::epoch::Epoch;
 use crate::fetch::{self, Action, Item, Restore, Saved};
-use crate::file::parse_hash;
+use crate::file::{TraceFile, parse_hash};
 use crate::module::{Toolchain, Unknown};
 use crate::name;
 use crate::probe;
@@ -1055,6 +1055,16 @@ impl Output<'_> {
         let file = self.saved.file().filter(|f| !f.inputs.is_empty())?;
         BuildTrace::from_inputs("", &file.inputs)
     }
+}
+
+/// Whether `lake build` shows messages of the last build of `file` again
+/// when the file is up to date: an object file, a static library or an
+/// executable. If zan cannot read the trace of the file, it says yes.
+pub fn made_with_messages(file: &Path) -> bool {
+    Output::read(0, file, false)
+        .ok()
+        .and_then(|out| out.saved.file().map(TraceFile::shows_log))
+        .unwrap_or(true)
 }
 
 /// A package and a library of it.
