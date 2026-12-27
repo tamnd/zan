@@ -92,7 +92,7 @@ impl Recorder {
         }
         let time = &event.time;
         self.add(Job {
-            name: event.module.to_string(),
+            name: format!("{}{}", event.module, event.facet),
             failed: event.kind == Kind::Failed,
             by: By::Zan,
             wait: Some(time.start.duration_since(time.ready)),

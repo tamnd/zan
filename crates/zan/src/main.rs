@@ -24,6 +24,7 @@ mod doctor;
 mod drivers;
 mod elan;
 mod engine;
+mod executables;
 mod explain;
 mod gate;
 mod gc_data;

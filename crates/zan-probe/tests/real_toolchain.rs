@@ -327,6 +327,7 @@ fn the_settings_of_the_object_files_are_in_the_output() {
             "facets_export": ["module.o.export"],
             "interpreter": false,
             "link_args": ["-L."],
+            "weak_link_args": [],
         },
         {
             "name": "other",
@@ -340,6 +341,7 @@ fn the_settings_of_the_object_files_are_in_the_output() {
             "facets_export": ["module.o.export"],
             "interpreter": true,
             "link_args": ["-L.", "-Lexe"],
+            "weak_link_args": ["-Lweak"],
         },
     ]);
     assert_eq!(loaded.output.json()["exe_natives"], expected);

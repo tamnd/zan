@@ -164,6 +164,12 @@ impl Loaded {
         let raw = self.targets.get(package)?.libs.get(library)?;
         Some(&raw.weak_lean_args)
     }
+
+    /// The same for an executable, an index into [`Package::exes`].
+    pub fn exe_weak_lean_args(&self, package: usize, exe: usize) -> Option<&[String]> {
+        let raw = self.targets.get(package)?.exes.get(exe)?;
+        Some(&raw.weak_lean_args)
+    }
 }
 
 /// The targets of a package that `lake build` can name.
@@ -835,6 +841,9 @@ fn natives(pkg: &mut Package, output: &ProbeOutput, windows: bool) {
             if config.contains_key("link_args") {
                 exe.link.args = Ok(list(config, "link_args"));
             }
+            if config.contains_key("weak_link_args") {
+                exe.link.weak_args = Ok(list(config, "weak_link_args"));
+            }
         }
     }
 }
@@ -1022,8 +1031,10 @@ fn executable(
         || name.to_string_unescaped().replace('.', "-"),
         str::to_owned,
     );
+    let unknown = || Err("the probe output has no settings of the link".to_owned());
     let link = ExeLink {
-        args: Err("the probe output has no settings of the link".to_owned()),
+        args: unknown(),
+        weak_args: unknown(),
         ..ExeLink::of_file(file_name)
     };
     let root = text(exe, "root").map_or(name, Name::parse);
@@ -1638,7 +1649,8 @@ mod tests {
                     "backend": "default", "link_objs": {objs}, "link_libs": 0,
                     "leanc_args": ["-O3"], "facets": ["module.o"],
                     "facets_export": ["module.o.export"],
-                    "interpreter": true, "link_args": ["-L."]}}]"#
+                    "interpreter": true, "link_args": ["-L."],
+                    "weak_link_args": ["-Lweak"]}}]"#
             );
             let loaded = loaded(&[("app", &fields)]);
             loaded.workspace.packages[0].exes[0].clone()
@@ -1648,6 +1660,7 @@ mod tests {
             file_name: "own.exe".to_owned(),
             interpreter: true,
             args: Ok(vec!["-L.".to_owned()]),
+            weak_args: Ok(vec!["-Lweak".to_owned()]),
             other: None,
         };
         assert_eq!(exe.link, want);

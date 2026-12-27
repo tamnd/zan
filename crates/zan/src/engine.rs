@@ -1,14 +1,16 @@
 //! `zan build --engine native`: zan builds the modules itself
-//! with the `zan-build` crate, in place of `lake build`.
+//! with the `zan-build` crate, in place of `lake build`. It also compiles
+//! and links the executables (see [`crate::executables`]).
 //!
 //! zan uses the engine only when the plan of the build gate says exactly
-//! what Lake does, and Lake would only build and replay modules of
-//! `lean_lib` targets. Some examples that go to Lake: a module that Lake
+//! what Lake does, and Lake would only build and replay modules and
+//! executables. Some examples that go to Lake: a module that Lake
 //! restores from an archive or from its artifact cache, a package that
 //! writes to the artifact cache or has outputs in it, a library with
 //! `extraDepTargets`, `needs`, `precompileModules` or native libraries,
-//! an executable, a lakefile that zan cannot read in full, and a toolchain
-//! that the engine does not know. zan then writes why on stderr and runs
+//! a static library, an executable whose root module is also in a library,
+//! a lakefile that zan cannot read in full, and a toolchain that the engine
+//! does not know. zan then writes why on stderr and runs
 //! `lake build` as usual. When the engine stops in the middle of a build,
 //! Lake finds the modules that the engine built up to date.
 //!
@@ -40,6 +42,7 @@ use zan_imports::Name;
 
 use crate::Output;
 use crate::gate::Planned;
+use crate::plan::Project;
 use crate::timings::Recorder;
 
 /// The variable that does the same as `--engine`.
@@ -158,13 +161,13 @@ impl From<String> for Why {
 /// time of each module.
 pub(crate) fn build(
     root: &Path,
-    planned: Option<&Planned>,
+    planned: Option<&mut Planned>,
     (args, held): (&BuildArgs, Option<LockFile>),
     recorder: Option<&Recorder>,
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Ran, Diagnostic> {
-    let config = match planned {
+    let config = match planned.as_deref() {
         Some(planned) => config(root, planned, args, global),
         None => Err(Why::Lake("zan has no plan of the build".to_owned())),
     };
@@ -204,15 +207,37 @@ pub(crate) fn build(
         }
         printer.event(event);
         if let Some(why) = event.killed {
-            let (module, peak) = (event.module.to_string(), event.time.usage.peak_memory);
+            let program = if event.facet.is_empty() {
+                "lean"
+            } else {
+                "clang"
+            };
+            let what = (program, target(event));
+            let peak = event.time.usage.peak_memory;
             killed
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(killed_error(&module, peak, why, config.fail_fast));
+                .push(killed_error(&what, peak, why, config.fail_fast));
         }
     };
     match zan_build::build(&config, &on_event) {
         zan_build::Outcome::Done { summary, warnings } => {
+            let linked = match planned {
+                Some(planned)
+                    if !planned.plan.links.is_empty()
+                        && (summary.is_success() || !config.fail_fast) =>
+                {
+                    let (what, cx) = ((args, summary.is_success()), (global, out));
+                    match crate::executables::build(planned, &config, what, cx, &on_event) {
+                        Ok(linked) => Some(linked),
+                        Err(why) => {
+                            drop(lock);
+                            return to_lake(root, &why, out);
+                        }
+                    }
+                }
+                _ => None,
+            };
             drop(lock);
             for warning in &warnings {
                 out.warn(warning);
@@ -220,7 +245,7 @@ pub(crate) fn build(
             for error in &*killed.lock().unwrap_or_else(PoisonError::into_inner) {
                 out.warn_diagnostic(error);
             }
-            Ok(Ran::Done(printer.finish(&summary)))
+            Ok(Ran::Done(printer.finish(&summary, linked.as_ref())))
         }
         zan_build::Outcome::Fallback(why) => {
             drop(lock);
@@ -300,24 +325,8 @@ fn config(
     }
     check_root(root)?;
     let mut packages = Vec::with_capacity(ws.packages.len());
-    for (p, package) in ws.packages.iter().enumerate() {
-        let joined = if p == 0 {
-            project.ws.dir.clone()
-        } else {
-            let entry = project
-                .ws
-                .packages
-                .get(p - 1)
-                .ok_or_else(|| format!("zan cannot find the directory of {}", package.name))?;
-            project.ws.dir.join(&entry.rel_dir)
-        };
-        let dir = lake_dir(&joined)?;
-        packages.push(engine_package(
-            p,
-            package,
-            (&joined, &dir),
-            &project.loaded,
-        )?);
+    for (p, (joined, dir)) in package_dirs(project)?.iter().enumerate() {
+        packages.push(engine_package(p, (joined, dir), &project.loaded)?);
     }
     // A module that may build is fine: the engine computes its trace when
     // its imports are done, as Lake does.
@@ -330,16 +339,19 @@ fn config(
     // The engine gives the build to Lake when it meets a module of a
     // library that Lake must build, also one that is not in the plan.
     for (p, package) in packages.iter_mut().enumerate() {
-        for (l, lib) in package.libs.iter_mut().enumerate() {
-            match check_library(ws, &project.loaded, profile.epoch, p, l) {
+        let own = &ws.packages[p];
+        let every = own.libs.iter().chain(own.exes.iter().map(|exe| &exe.lib));
+        for (lib, own) in package.libs.iter_mut().zip(every) {
+            match check_library(ws, &project.loaded, profile.epoch, p, own) {
                 Ok(job) => lib.extra_dep = job,
                 Err(why) => lib.lake_only = Some(why),
             }
         }
     }
+    let roots = roots(plan, ws);
     let mut chosen = Vec::new();
     for module in modules {
-        let (p, l) = find(&packages, module)?;
+        let (p, l) = find(&packages, &roots, module)?;
         if let Some(why) = &packages[p].libs[l].lake_only {
             return Err(why.clone().into());
         }
@@ -358,6 +370,7 @@ fn config(
         global,
     )
     .map_err(Why::Error)?;
+    crate::executables::check(plan, ws, &env)?;
     let lean = zan_build::lean::lean_of_lake(&lake)
         .ok()
         .filter(|lean| lean.is_file())
@@ -389,9 +402,14 @@ fn memory(set: Option<MemLimit>) -> zan_build::Limit {
     }
 }
 
-/// The error for a module whose `lean` the system killed.
+/// The name of a module or a file, as Lake writes it in its log.
+fn target(event: &zan_build::Event<'_>) -> String {
+    format!("{}{}", event.module, event.facet)
+}
+
+/// The error for a target whose program the system killed.
 fn killed_error(
-    module: &str,
+    (program, target): &(&str, String),
     peak: Option<u64>,
     killed: zan_build::Killed,
     fail_fast: bool,
@@ -399,11 +417,11 @@ fn killed_error(
     use zan_output::format::bytes;
     let mut diagnostic = Diagnostic::new(
         Code::ProcessKilled,
-        format!("the system killed the `lean` that built {module}"),
+        format!("the system killed the `{program}` that built {target}"),
     )
     .detail("A system does this most often when it has no memory left");
     if let Some(peak) = peak {
-        diagnostic = diagnostic.detail(format!("`lean` used {} of memory", bytes(peak)));
+        diagnostic = diagnostic.detail(format!("`{program}` used {} of memory", bytes(peak)));
     }
     if let Some(limit) = killed.limit {
         diagnostic = diagnostic.detail(format!("The limit for the build was {}", bytes(limit)));
@@ -413,7 +431,7 @@ fn killed_error(
         return diagnostic.hint("Run fewer processes at a time, for example with `--jobs 2`");
     }
     diagnostic
-        .detail("zan then ran it again with no other `lean`, and the system killed it again")
+        .detail("zan then ran it again with nothing else, and the system killed it again")
         .hint("Close other programs, or build on a computer with more memory")
 }
 
@@ -461,9 +479,9 @@ fn atoi(text: &str) -> Option<u64> {
     (!negative || n == 0).then_some(n)
 }
 
-/// Fail if Lake would do more with the plan than build and replay
-/// modules.
-fn check_plan(plan: &zan_plan::Plan) -> Result<(), String> {
+/// Fail if Lake would do more with the plan than build and replay modules
+/// and executables. [`crate::executables::check`] looks at the executables.
+pub(crate) fn check_plan(plan: &zan_plan::Plan) -> Result<(), String> {
     if let Some(why) = plan.why_not_exact() {
         // The count of the parts is the last thing in `why`.
         return Err(match plan.not_planned.first() {
@@ -476,11 +494,6 @@ fn check_plan(plan: &zan_plan::Plan) -> Result<(), String> {
             plan.restores.len(),
             "modules come from an archive or a cache",
         ),
-        (plan.objects.len(), "object files are in the targets"),
-        (
-            plan.links.len(),
-            "libraries or executables are in the targets",
-        ),
         (plan.half_planned.len(), "packages are only half planned"),
     ];
     for (n, what) in parts {
@@ -489,6 +502,28 @@ fn check_plan(plan: &zan_plan::Plan) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The directory of each package of the workspace, as zan joins it and as
+/// Lake writes it (see [`lake_dir`]).
+pub(crate) fn package_dirs(project: &Project) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let root = &project.ws.dir;
+    let mut dirs = Vec::new();
+    for (p, package) in project.loaded.workspace.packages.iter().enumerate() {
+        let joined = if p == 0 {
+            root.clone()
+        } else {
+            let entry = project
+                .ws
+                .packages
+                .get(p - 1)
+                .ok_or_else(|| format!("zan cannot find the directory of {}", package.name))?;
+            root.join(&entry.rel_dir)
+        };
+        let dir = lake_dir(&joined)?;
+        dirs.push((joined, dir));
+    }
+    Ok(dirs)
 }
 
 /// The directory of a package as Lake writes it: `joined` with no `.` and
@@ -518,7 +553,7 @@ fn lake_dir(joined: &Path) -> Result<PathBuf, String> {
 /// `path` under `dir` in place of `joined`. zan joins the directories of
 /// a package with the directory as the manifest gives it, and Lake with
 /// the directory with no `..` part.
-fn moved(path: &Path, (joined, dir): (&Path, &Path)) -> PathBuf {
+pub(crate) fn moved(path: &Path, (joined, dir): (&Path, &Path)) -> PathBuf {
     match path.strip_prefix(joined) {
         Ok(rest) if rest.as_os_str().is_empty() => dir.to_path_buf(),
         Ok(rest) => dir.join(rest),
@@ -527,27 +562,34 @@ fn moved(path: &Path, (joined, dir): (&Path, &Path)) -> PathBuf {
 }
 
 /// The package of the engine for the package `p` of the workspace. zan
-/// found the package at `joined`, and Lake writes `dir` for it.
+/// found the package at `joined`, and Lake writes `dir` for it. After the
+/// libraries, the package has one more library for each executable: Lake
+/// builds the root module of an executable with the settings of the
+/// executable. It has no roots, because no module can import it.
 fn engine_package(
     p: usize,
-    package: &zan_trace::Package,
     (joined, dir): (&Path, &Path),
     loaded: &zan_plan::Loaded,
 ) -> Result<zan_build::Package, String> {
+    let package = &loaded.workspace.packages[p];
     let at = |path: &Path| text(&moved(path, (joined, dir)));
-    let libs = package
-        .libs
-        .iter()
-        .enumerate()
-        .map(|(l, lib)| {
-            let weak = loaded
-                .weak_lean_args(p, l)
-                .ok_or_else(|| format!("zan has no weakLeanArgs for {}", lib.name))?;
+    let of_libs = package.libs.iter().enumerate().map(|(l, lib)| {
+        let names = (lib.roots.clone(), lib.globs.clone());
+        (lib, names, loaded.weak_lean_args(p, l))
+    });
+    let of_exes = package.exes.iter().enumerate().map(|(e, exe)| {
+        let names = (Vec::new(), Vec::new());
+        (&exe.lib, names, loaded.exe_weak_lean_args(p, e))
+    });
+    let libs = of_libs
+        .chain(of_exes)
+        .map(|(lib, (roots, globs), weak)| {
+            let weak = weak.ok_or_else(|| format!("zan has no weakLeanArgs for {}", lib.name))?;
             Ok(zan_build::Library {
                 name: lib.name.clone(),
                 src_dir: at(&lib.src_dir)?,
-                roots: lib.roots.clone(),
-                globs: lib.globs.clone(),
+                roots,
+                globs,
                 options: lib.options.clone(),
                 lean_args: lib.lean_args.clone(),
                 weak_lean_args: weak.to_vec(),
@@ -571,41 +613,68 @@ fn engine_package(
 
 /// The path as text. The engine writes paths in JSON, so it takes only
 /// UTF-8 paths.
-fn text(path: &Path) -> Result<String, String> {
+pub(crate) fn text(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| format!("the path {} is not UTF-8", path.display()))
 }
 
+/// The root module of each executable of the plan, with the indices of the
+/// package and of its library in [`engine_package`].
+fn roots<'a>(
+    plan: &zan_plan::Plan,
+    ws: &'a zan_trace::Workspace,
+) -> Vec<(&'a Name, (usize, usize))> {
+    let links = plan.links.iter().filter_map(|file| match file.link {
+        Some(zan_trace::Link::Exe(p, e)) => Some((p, e)),
+        _ => None,
+    });
+    links
+        .map(|(p, e)| {
+            let package = &ws.packages[p];
+            (&package.exes[e].root, (p, package.libs.len() + e))
+        })
+        .collect()
+}
+
 /// The package and the library of `module`, as the engine finds the
-/// imports: exactly one library must have it.
-fn find(packages: &[zan_build::Package], module: &Name) -> Result<(usize, usize), String> {
-    let mut found = None;
+/// imports: exactly one library or executable must have it. `roots` comes
+/// from [`roots`].
+fn find(
+    packages: &[zan_build::Package],
+    roots: &[(&Name, (usize, usize))],
+    module: &Name,
+) -> Result<(usize, usize), String> {
+    let mut of_roots = roots.iter().filter(|(root, _)| *root == module);
+    let mut found = of_roots.next().map(|&(_, at)| at);
+    if of_roots.next().is_some() {
+        return Err(format!("more than one executable has {module}"));
+    }
     for (p, package) in packages.iter().enumerate() {
         for (l, lib) in package.libs.iter().enumerate() {
             if lib.is_buildable(module) {
                 if found.is_some() {
-                    return Err(format!("more than one library has {module}"));
+                    return Err(format!("more than one target has {module}"));
                 }
                 found = Some((p, l));
             }
         }
     }
-    found.ok_or_else(|| format!("no lean_lib has {module}"))
+    found.ok_or_else(|| format!("no target has {module}"))
 }
 
-/// Fail if Lake does more for a module of the library `l` of the package
-/// `p` than the engine does. Else give the hash of the job of the known
-/// custom target that the library needs, if it needs one.
+/// Fail if Lake does more for a module of the library `lib` of the package
+/// `p` than the engine does. `lib` can also be the one of an executable.
+/// Else give the hash of the job of the known custom target that the
+/// library needs, if it needs one.
 fn check_library(
     ws: &zan_trace::Workspace,
     loaded: &zan_plan::Loaded,
     epoch: zan_trace::Epoch,
     p: usize,
-    l: usize,
+    lib: &zan_trace::Library,
 ) -> Result<Option<zan_hash::Hash>, String> {
     let package = &ws.packages[p];
-    let lib = &package.libs[l];
     if let Some(why) = loaded.hidden(&package.name) {
         return Err(why.to_owned());
     }
@@ -688,7 +757,7 @@ fn known_job(
 struct Printer {
     /// Show the entries at the level `trace`, as `lake build -v` does.
     verbose: bool,
-    /// The modules that failed, in the order that they failed.
+    /// The modules and the files that failed, in the order that they failed.
     failed: Mutex<Vec<String>>,
 }
 
@@ -706,16 +775,18 @@ impl Printer {
             .iter()
             .filter(|e| self.verbose || e.level != zan_build::Level::Trace)
             .collect();
+        let name = target(event);
         let line = match event.kind {
-            zan_build::Kind::Built => format!("✔ Built {}", event.module),
+            zan_build::Kind::Built => format!("✔ Built {name}"),
             zan_build::Kind::Replayed if shown.is_empty() => return,
-            zan_build::Kind::Replayed => format!("⚠ Replayed {}", event.module),
+            zan_build::Kind::Replayed => format!("⚠ Replayed {name}"),
             zan_build::Kind::Failed => {
+                let line = format!("✖ Building {name}");
                 self.failed
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(event.module.to_string());
-                format!("✖ Building {}", event.module)
+                    .push(name);
+                line
             }
         };
         let mut err = io::stderr().lock();
@@ -725,19 +796,34 @@ impl Printer {
         }
     }
 
-    /// Write the end of the build. `true` if no module failed.
-    fn finish(&self, summary: &zan_build::Summary) -> bool {
-        let modules = |n: usize| {
+    /// Write the end of the build. `linked` has the counts for the
+    /// executables, if there are some. `true` if nothing failed.
+    fn finish(
+        &self,
+        summary: &zan_build::Summary,
+        linked: Option<&zan_build::NativeSummary>,
+    ) -> bool {
+        let count = |n: usize, one: &str, more: &str| {
             let n = u64::try_from(n).unwrap_or(u64::MAX);
-            zan_output::format::count(n, "module", "modules")
+            zan_output::format::count(n, one, more)
         };
+        let modules = |n| count(n, "module", "modules");
+        let executables = |n| count(n, "executable", "executables");
         let mut err = io::stderr().lock();
-        if summary.is_success() {
+        if summary.is_success() && linked.is_none_or(zan_build::NativeSummary::is_success) {
             let _ = writeln!(
                 err,
                 "Build completed successfully: zan built {} modules and {} were up to date.",
                 summary.built, summary.replayed
             );
+            if let Some(linked) = linked.filter(|linked| linked.compiled + linked.linked > 0) {
+                let _ = writeln!(
+                    err,
+                    "It compiled {} and linked {}.",
+                    count(linked.compiled, "C file", "C files"),
+                    executables(linked.linked)
+                );
+            }
             return true;
         }
         let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -757,6 +843,17 @@ impl Printer {
                 "zan did not build {}, because an import failed.",
                 modules(summary.blocked)
             );
+        }
+        if let Some(linked) = linked {
+            if linked.stopped {
+                let _ = writeln!(err, "zan stopped at the first failure.");
+            } else if linked.blocked > 0 {
+                let _ = writeln!(
+                    err,
+                    "zan did not link {}, because a part of it failed.",
+                    executables(linked.blocked)
+                );
+            }
         }
         let _ = writeln!(err, "error: build failed");
         false
@@ -832,14 +929,17 @@ mod tests {
         let killed = zan_build::Killed {
             limit: Some(3 << 30),
         };
-        let error = killed_error("A.B", Some(5 << 29), killed, false);
+        let error = killed_error(&("lean", "A.B".to_owned()), Some(5 << 29), killed, false);
         assert_eq!(error.code(), Code::ProcessKilled);
         assert!(error.message().contains("A.B"));
         let text = format!("{error:?}");
         for part in ["2.5 GiB", "3 GiB", "again"] {
             assert!(text.contains(part), "{part}: {text}");
         }
-        let text = format!("{:?}", killed_error("A.B", None, killed, true));
+        let text = format!(
+            "{:?}",
+            killed_error(&("clang", "A.B:c.o".to_owned()), None, killed, true)
+        );
         assert!(
             text.contains("--jobs 2") && !text.contains("again"),
             "{text}"

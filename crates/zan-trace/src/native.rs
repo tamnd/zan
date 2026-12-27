@@ -124,6 +124,9 @@ pub struct ExeLink {
     pub interpreter: bool,
     /// `moreLinkArgs` of the package, then those of the executable.
     pub args: Result<Vec<String>, String>,
+    /// `weakLinkArgs` of the package, then those of the executable: Lake
+    /// gives them to the linker too, but they do not enter the trace.
+    pub weak_args: Result<Vec<String>, String>,
     /// Why zan does not know what else Lake links, such as an `extern_lib`
     /// target.
     pub other: Option<String>,
@@ -136,6 +139,7 @@ impl ExeLink {
             file_name: file_name.into(),
             interpreter: false,
             args: Ok(Vec::new()),
+            weak_args: Ok(Vec::new()),
             other: None,
         }
     }
@@ -264,6 +268,9 @@ pub struct LinkReport {
     pub file: PathBuf,
     /// What Lake does.
     pub make: Make,
+    /// The object files that Lake links, as indices in
+    /// [`NativeReports::objects`]. Empty if zan does not know them.
+    pub objects: Vec<usize>,
 }
 
 /// The object files, the static libraries and the executables.
@@ -552,6 +559,7 @@ impl Context<'_> {
             }
             Link::Exe(_, e) => pkg.bin_dir.join(&pkg.exes[e].link.file_name),
         };
+        let objects = parts.map_or_else(|_| Vec::new(), |parts| parts.objects.clone());
         let make = parts
             .map_err(Clone::clone)
             .and_then(|parts| match wanted {
@@ -559,7 +567,12 @@ impl Context<'_> {
                 Link::Exe(p, e) => self.exe_make((p, e), parts, &file),
             })
             .unwrap_or_else(Make::Unknown);
-        LinkReport { wanted, file, make }
+        LinkReport {
+            wanted,
+            file,
+            make,
+            objects,
+        }
     }
 
     fn windows(&self) -> bool {

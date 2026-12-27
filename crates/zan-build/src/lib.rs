@@ -15,8 +15,9 @@
 //! a build of a dependency (Reservoir or a GitHub release), because the
 //! engine uses no network.
 //!
-//! The engine builds only the modules of `lean_lib` targets, for the Lake
-//! tags of [`Profile::tags`]. For each module it writes the files that
+//! [`build`] builds the modules, for the Lake tags of [`Profile::tags`], and
+//! [`build_native`] then compiles and links the executables. For each module
+//! the engine writes the files that
 //! `Module.buildLean` writes: the `.olean` and the other artifacts (from
 //! `lean`), the setup file, the `.hash` files and the `.trace` file. A Lake
 //! that runs after the engine finds these modules up to date.
@@ -50,6 +51,7 @@ mod history;
 pub mod lean;
 pub mod lock;
 mod memory;
+mod native;
 mod outputs;
 mod profile;
 mod setup;
@@ -61,4 +63,5 @@ pub use engine::{Event, Killed, Kind, Outcome, Summary, Timing, build};
 pub use error::Error;
 pub use lean::{Level, LogEntry};
 pub use memory::Limit;
+pub use native::{Compiler, ExecutableFile, NativeConfig, NativeSummary, ObjectFile, build_native};
 pub use profile::Profile;
