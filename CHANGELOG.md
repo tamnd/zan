@@ -4,13 +4,17 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
-### Fixed
+## 0.3.0 - 2026-12-28
 
-- `zan build` shows a warning again that Lake gives in each build and that 0.2.0 left out. It is about a file with no `module` at its start that imports Mathlib or another package made for the module system, on Lean v4.33.0 and later. On Lean v4.37 a project with such files also gets the fast "Up to date" now.
+zan now tells you what a build will do before it starts, and stops a build that would compile Mathlib by accident. `zan plan`, `zan why-rebuild` and the checks in `zan build` and `lake build` came step by step in the releases before this one, and they are ready for daily use. We compared zan with Lake in 12,480 scripts of random edits, and zan was never wrong about whether there was anything to build. When it cannot tell, it says so, and Lake decides.
 
 ### Changed
 
 - The editor now gets its answer from zan, and not from Lake, on Lean v4.35.0, v4.37.0 and v4.38.0-rc2 too. Until now this was so on v4.36.0 and v4.37.1 only. When zan is not sure, Lake answers as before.
+
+### Fixed
+
+- `zan build` shows a warning again that Lake gives in each build and that 0.2.0 left out. It is about a file with no `module` at its start that imports Mathlib or another package made for the module system, on Lean v4.33.0 and later. On Lean v4.37 a project with such files also gets the fast "Up to date" now.
 
 ## 0.2.0 - 2026-12-27
 
