@@ -101,7 +101,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             opts.platform.clone(),
             lake,
         )?;
-        let (plan, reports) = zan_plan::plan_with_reports(&mut loaded, &[])?;
+        let (plan, reports) = zan_plan::plan_with_reports(&mut loaded, &[], None)?;
         Ok((loaded, plan, reports))
     };
     let (_, probe_plan, probe_reports) = read(false, "probe")?;

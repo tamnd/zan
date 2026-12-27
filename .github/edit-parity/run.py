@@ -1560,16 +1560,21 @@ def need_stops(lakefile, log):
     return out
 
 
-def excuse(faults, stops, build):
-    """The faults of `lake build --no-build` without those of a module that a
-    failed need stopped (see `need_stops`), and these modules. The real build
-    `build` must then build the module, and reach the job of its executable.
-    Only "builds / not reached" faults go: a plain "Ran" stays a difference."""
+def excuse(faults, stops, build, broken=()):
+    """The faults without those of a module that a failed need stopped (see
+    `need_stops`), and these modules. `stops` are the ones in the log of
+    `lake build --no-build`: the real build `build` must then build the
+    module, and reach the job of its executable. `broken` are the ones in the
+    log of the real build, where the needed target does not compile: no run
+    of Lake then gets to the module. Only "builds / not reached" faults go: a
+    plain "Ran" stays a difference."""
     built, made = jobs(build), file_jobs(build)
     sure = {m for m, exe in stops if built.get(m) in BUILT and (exe is None or f"{exe}:exe" in made)}
+    never = {m for m, _ in broken}
     keep, gone = [], []
     for f in faults:
-        if f[:2] == ("no-build", "OTHER") and f[2] in sure and f[3].startswith("zan: builds") and f[3].endswith("Lake: Ran"):
+        stopped = f[2] in never or f[0] == "no-build" and f[2] in sure
+        if f[1] == "OTHER" and stopped and f[3].startswith("zan: builds") and f[3].endswith("Lake: Ran"):
             gone.append(f[2])
         else:
             keep.append(f)
@@ -1745,7 +1750,7 @@ def script(world, seed, only=None, logs=None):
     code, out["no-build"] = world.lake(cache, "build", "--no-build", "-v", *targets)
     check("no-build", plan, code, out["no-build"], True, graph, before, was)
     lakefile = world.project / "lakefile.toml"
-    stops = need_stops(read(lakefile) if lakefile.is_file() else "", out["no-build"])
+    needs = read(lakefile) if lakefile.is_file() else ""
     delete_dir(world.live)
     move(saved, world.live)
     before = stamps(plan, world.live / "lake-cache")
@@ -1774,7 +1779,6 @@ def script(world, seed, only=None, logs=None):
         fault, result["gate"] = judge(said, built, code)
         result["faults"] += [fault] if fault else []
     check("build", plan, code, out["build"], False, graph, before, was)
-    result["faults"], result["need_stops"] = excuse(result["faults"], stops, out["build"])
     if plan is None and code == 0:
         result["no_plan_but_builds"] = True
     # The state after the build.
@@ -1784,6 +1788,8 @@ def script(world, seed, only=None, logs=None):
     was = fingerprint(world.project)
     code2, out["no-build-after"] = world.lake(cache, "build", "--no-build", "-v", *targets)
     check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before, was)
+    stops, broken = (need_stops(needs, out[name]) for name in ("no-build", "build"))
+    result["faults"], result["need_stops"] = excuse(result["faults"], stops, out["build"], broken)
     if plan2 is None and code2 == 0:
         result["no_plan_after"] = cannot(plan2, out["plan-after"]).most_common(1)[0][0]
     result["pairs"], result["cannot"] = dict(pairs), dict(unsure)
@@ -1918,6 +1924,12 @@ needs = ["Loose:static"]
         assert excuse([fault], need_stops(toml, stopped), real) == ([fault], []), real
     plain = (*fault[:3], "zan: builds (its trace differs), Lake: Replayed")
     assert excuse([plain], need_stops(toml, stopped), build) == ([plain], [])
+    # The needed library does not compile, so the real build stops there too.
+    after = ("after", *fault[1:])
+    both = need_stops(toml, stopped)
+    assert excuse([fault, after], both, stopped, both) == ([], ["App", "App"])
+    assert excuse([fault, after, plain], both, stopped, set()) == ([fault, after, plain], [])
+    assert excuse([plain], both, stopped, both) == ([plain], [])
 
     # A module of Multi failed, so Lake linked no shared library of Multi and
     # did not start Extra.One, which imports another module of Multi.

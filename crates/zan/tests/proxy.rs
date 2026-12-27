@@ -975,7 +975,7 @@ fn lake_runs_again_when_it_changes_the_toolchain() {
     assert_eq!(text(&out.stdout), "old \nnew\n");
 }
 
-// With `ZAN_BUILD_GATE=1`, the gate checks the second run of Lake after
+// The build gate checks the second run of Lake after
 // Lake changed the toolchain, as it checked the first. With `-v`, each
 // check says why it does not check this build.
 #[test]
@@ -997,7 +997,7 @@ fn the_build_gate_checks_lake_again_with_the_new_toolchain() {
     let out = home
         .command(&lake, &project, &[bin])
         .args(["build", "-v", "-K", "x=1"])
-        .env("ZAN_BUILD_GATE", "1")
+        .env_remove("ZAN_BUILD_GATE")
         .output()
         .unwrap();
     assert_eq!(ok(&out), "old\nnew\n");
@@ -2975,7 +2975,7 @@ fn the_build_gate_runs_the_probe_only_when_it_is_built() {
         let mut command = home.command(&lake, &project, &[bin]);
         command
             .arg("build")
-            .env("ZAN_BUILD_GATE", "1")
+            .env_remove("ZAN_BUILD_GATE")
             .env("EXIT", "3");
         if verbose {
             command.arg("-v");
@@ -3100,7 +3100,7 @@ fi
         let out = home
             .command(&lake, &project, &[bin])
             .arg("build")
-            .env("ZAN_BUILD_GATE", "1")
+            .env_remove("ZAN_BUILD_GATE")
             .env("FAKE_LAKE_LOG", &log)
             .output()
             .unwrap();
@@ -3148,7 +3148,7 @@ env | grep -v '^ZAN_BUILD_GATE=' | sort
 exit "${EXIT:-0}"
 "#;
 
-// Case 13 of the build gate: with `ZAN_BUILD_GATE=1`, the proxy runs Lake
+// Case 13 of the build gate: with no `ZAN_BUILD_GATE`, the proxy runs Lake
 // with no check for each flag, target and state that the gate does not
 // know. Lake then gets the same arguments and environment, and zan exits
 // with the same code, as with no gate.
@@ -3184,9 +3184,9 @@ fn the_build_gate_lets_lake_run_when_it_cannot_check() {
         let mut command = home.command(&lake, &project, &[bin]);
         command.args(line.split_whitespace()).env("EXIT", "3");
         if gate {
-            command.env("ZAN_BUILD_GATE", "1");
-        } else {
             command.env_remove("ZAN_BUILD_GATE");
+        } else {
+            command.env("ZAN_BUILD_GATE", "0");
         }
         command.output().unwrap()
     };

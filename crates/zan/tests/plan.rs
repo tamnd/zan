@@ -343,6 +343,18 @@ fn settled_ws() -> (Ws, String) {
     (ws, want)
 }
 
+/// The check of `zan build` before Lake runs uses the trace index, as
+/// `zan plan` does. `ZAN_TRACE_INDEX=0` turns it off.
+#[test]
+fn the_check_of_a_build_uses_the_trace_index() {
+    let (ws, _) = settled_ws();
+    let index = ws.project().join(".lake/zan-trace-index");
+    ws.zan_with(&["build", "Demo"], &[("ZAN_TRACE_INDEX", "0")]);
+    assert!(!index.exists());
+    let out = ws.zan_with(&["build", "Demo"], &[("ZAN_TRACE_INDEX", "1")]);
+    assert!(index.is_file(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// The stdout and the stderr of a run, as text.
 fn texts(out: &Output) -> (String, String) {
     (
@@ -1410,7 +1422,7 @@ impl Ws {
             .env("ZAN_CACHE_DIR", home.join("cache"))
             .env("ZAN_CONFIG_DIR", home.join("config"))
             .env("ELAN_HOME", home.join("elan"))
-            .env("ZAN_BUILD_GATE", "1")
+            .env_remove("ZAN_BUILD_GATE")
             .output()
             .unwrap()
     }

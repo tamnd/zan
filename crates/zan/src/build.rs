@@ -199,7 +199,7 @@ pub(crate) fn check_project(
         _ => Vec::new(),
     };
     let mut exact = true;
-    let (mut plan, mut reports) = match zan_plan::plan_with_reports(&mut project.loaded, targets) {
+    let (mut plan, mut reports) = match project.plan(targets, global) {
         Ok(planned) => planned,
         Err(e) => {
             cannot_plan(out, &e.to_string());

@@ -27,6 +27,9 @@
 set -euo pipefail
 corpus=$1 dir=$2
 : "${LEAN:?}" "${BATTERIES:?}" "${SECOND:?}"
+# The replay needs what Lake makes of the project, also when Lake must compile
+# a module that is not in the Mathlib cache.
+export ZAN_BUILD_GATE=0
 
 put() { # file, then the text on stdin
   mkdir -p "$(dirname "$1")"

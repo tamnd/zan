@@ -656,7 +656,7 @@ jobs:
             env "${env_vars[@]}" zan build "$@" > "$out/$name-zan.out" 2> "$out/$name-zan.err" || got=$?
             [ "$got" = "$code" ] || fail "$name: zan build exited with $got, not $code: $(tail -20 "$out/$name-zan.err")"
             got=0
-            env "${env_vars[@]}" ZAN_BUILD_GATE=1 lake build "$@" > "$out/$name-lake.out" 2> "$out/$name-lake.err" || got=$?
+            env "${env_vars[@]}" lake build "$@" > "$out/$name-lake.out" 2> "$out/$name-lake.err" || got=$?
             [ "$got" = "$code" ] || fail "$name: lake build exited with $got, not $code: $(tail -20 "$out/$name-lake.err")"
           }
           # has CASE TEXT: both errors of CASE have TEXT.
@@ -704,7 +704,7 @@ jobs:
           both root-edit 0 -- Planproj.Basic
           lacks root-edit "Z0201"
           cp "$out/Basic.lean" Planproj/Basic.lean
-          lake build Planproj.Basic > /dev/null 2>&1 || fail "root-edit: lake build failed"
+          ZAN_BUILD_GATE=0 lake build Planproj.Basic > /dev/null 2>&1 || fail "root-edit: lake build failed"
 
           # An edited dependency: the gate stops, and Lake does not start.
           src=.lake/packages/mathlib/Mathlib/Order/Notation.lean
@@ -741,8 +741,8 @@ jobs:
           ZAN_BUILD_GATE=1 lake build Planproj.Basic Planproj:shared > /dev/null 2> "$out/not-planned.err" || got=$?
           [ "$got" = 1 ] || fail "not-planned: lake build exited with $got, not 1"
           grep -qF Z0201 "$out/not-planned.err" || fail "not-planned: lake build did not stop: $(tail -20 "$out/not-planned.err")"
-          # The gate is off in the proxy with no ZAN_BUILD_GATE.
-          lake build --no-build Planproj.Basic > /dev/null 2> "$out/no-gate.err" || true
+          # ZAN_BUILD_GATE=0 turns the gate of the proxy off.
+          ZAN_BUILD_GATE=0 lake build --no-build Planproj.Basic > /dev/null 2> "$out/no-gate.err" || true
           ! grep -qF Z0201 "$out/no-gate.err" || fail "no-gate: the gate stopped"
           cp "$out/Notation.lean" "$src"
           both edit-back 0 -- Planproj.Basic
@@ -892,7 +892,7 @@ jobs:
           export LAKE_ARTIFACT_CACHE=true
           real cache-fill Mathlib.Order.Notation
           [ "$got" = 0 ] || fail "restores: Lake builds a module before the cache has it"
-          lake build Mathlib.Order.Notation > "$out/cache-fill.log" 2>&1 \
+          ZAN_BUILD_GATE=0 lake build Mathlib.Order.Notation > "$out/cache-fill.log" 2>&1 \
             || fail "restores: lake build failed: $(tail -20 "$out/cache-fill.log")"
           rm -f "$lib/$z".* "$ir/$z".*
           real restores Mathlib.Order.Notation
@@ -1085,7 +1085,7 @@ jobs:
           commit fits-new
           git -C "$m" checkout -q --detach "$rev"
           touch "$out/fits-new.mark"
-          lake build Planproj.Basic > "$out/fits-new-build.log" 2>&1 \
+          ZAN_BUILD_GATE=0 lake build Planproj.Basic > "$out/fits-new-build.log" 2>&1 \
             || fail "fits-new: lake build failed: $(tail -20 "$out/fits-new-build.log")"
           moved moved-fits-new 0
           quiet moved-fits-new
@@ -1640,9 +1640,9 @@ jobs:
           # shellcheck disable=SC2329
           plain() { "$real" build "$@"; }
           # shellcheck disable=SC2329
-          proxy() { lake build "$@"; }
+          proxy() { ZAN_BUILD_GATE=0 lake build "$@"; }
           # shellcheck disable=SC2329
-          gated() { ZAN_BUILD_GATE=1 lake build "$@"; }
+          gated() { lake build "$@"; }
           # The small root imports a part of Mathlib, as a project does.
           printf 'import Mathlib.Order.Basic\n\ndef hello := "world"\n' > Indexproj/Basic.lean
           notation=.lake/packages/mathlib/Mathlib/Order/Notation.lean
@@ -1692,7 +1692,7 @@ jobs:
           {
             echo "### The time of the build gate"
             echo
-            echo "No trace index. Medians of 10 warm runs, in turns. Before each build is timed, the gate stops an edit of Mathlib.Order.Notation in the same state, so it plans the modules of the build."
+            echo "With the trace index. Medians of 10 warm runs, in turns. Before each build is timed, the gate stops an edit of Mathlib.Order.Notation in the same state, so it plans the modules of the build."
             echo
             echo "Cold: 7 runs of each side, in turns, with an empty page cache before each run. The runner is a virtual machine, so the disk below it can keep its own cache. The cells give the median, the minimum and the maximum. If the spread of a side is larger than the difference of the medians, the table says \"no conclusion\"."
             echo

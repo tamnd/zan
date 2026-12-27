@@ -31,9 +31,11 @@
 //! module of the package after the checkout. zan cannot tell in the other
 //! cases with a difference: a changed lakefile, a new `.lean` file, a file
 //! that is not a `.lean` file, or build files that can be for the new
-//! commit. Then the gate lets the real Lake check out the commits with
-//! `lake build --no-build`, which compiles nothing, and checks the new
-//! plan (see `gate::again`).
+//! commit. It also cannot tell if the clone has changes of its own: git
+//! keeps them in the checkout, or refuses the checkout, and then Lake
+//! compiles nothing. In these cases the gate lets the real Lake check out
+//! the commits with `lake build --no-build`, which compiles nothing, and
+//! checks the new plan (see `gate::again`).
 //!
 //! What `lake build --no-build` writes (Lake v4.36.0): Lake runs each
 //! compile step of a module, a C file, a library, an executable and a
@@ -196,6 +198,8 @@ impl Ignore {
 /// What zan found in one moved package of the cache set.
 #[derive(Debug, Default)]
 struct Found {
+    /// The clone has changes of its own.
+    own: bool,
     /// The modules of the build whose file changes, with their reports.
     changed: Vec<usize>,
     /// The lakefile changes.
@@ -346,6 +350,10 @@ fn judge<'a>(
     let mut stops: Stops<'a> = Vec::new();
     let mut why: Option<(&'a Mover, String)> = None;
     for (m, f) in found {
+        if f.own {
+            why.get_or_insert((*m, "the clone has changes of its own".to_owned()));
+            continue;
+        }
         let ours = got.is_some() && is_mathlib(&m.name) && m.head.as_deref() == got;
         let mut sure = Vec::new();
         for &i in &f.changed {
@@ -570,11 +578,10 @@ fn compare(
         .ok_or("zan cannot read the commit of the clone")?;
     let rev =
         Rev::parse(&m.rev).map_err(|_| "the manifest has no commit hash for it".to_owned())?;
-    match git.git.clone_changed(&m.clone) {
-        Ok(false) => {}
-        Ok(true) => return Err("the clone has changes of its own".to_owned()),
-        Err(e) => return Err(format!("zan cannot read the clone: {e}")),
-    }
+    let own = git
+        .git
+        .clone_changed(&m.clone)
+        .map_err(|e| format!("zan cannot read the clone: {e}"))?;
     let place = objects(m, &head, &rev, git, project, global, out)?;
     let changed = git
         .git
@@ -607,7 +614,10 @@ fn compare(
         format!("{}lake-manifest.json", m.sub_dir),
         format!("{}lean-toolchain", m.sub_dir),
     ];
-    let mut found = Found::default();
+    let mut found = Found {
+        own,
+        ..Found::default()
+    };
     // The modules whose file changes: compare the two blobs of each, with
     // one git process for all of them.
     let mut pairs: Vec<(usize, String, String)> = Vec::new();
@@ -1162,6 +1172,33 @@ mod tests {
         assert!(stops.is_empty());
         assert!(why.is_some());
         let _ = zan_fs::remove_dir_all(&dir);
+    }
+
+    // git can refuse the checkout in a clone with changes of its own, and
+    // then Lake compiles nothing, so zan cannot tell, whatever changes.
+    #[test]
+    fn a_clone_with_its_own_changes() {
+        let mover = Mover {
+            name: Name::from_strs(["mathlib"]),
+            clone: PathBuf::from(".lake/packages/mathlib"),
+            rel_clone: ".lake/packages/mathlib".to_owned(),
+            head: None,
+            rev: "89abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            url: "https://example.com/m".to_owned(),
+            sub_dir: String::new(),
+        };
+        let found = [(
+            &mover,
+            Found {
+                own: true,
+                changed: vec![0],
+                ..Found::default()
+            },
+        )];
+        let reached = HashSet::from([0]);
+        let (stops, why) = judge(&found, (&[], &[]), (&reached, true), None);
+        assert!(stops.is_empty());
+        assert!(why.is_some_and(|(_, why)| why.contains("changes of its own")));
     }
 
     #[test]
