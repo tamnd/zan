@@ -9,13 +9,12 @@
 //! match never stops the build.
 //!
 //! `zan build` always has the gate. The `lake` proxy has it only for
-//! `lake build`, and on Windows only with `ZAN_BUILD_GATE=1`, because zan
-//! has no probe there and can check few builds. The proxy reads the
-//! lakefiles as `zan build` does, but it runs the probe only if the probe
-//! is built, and a part that zan does not plan only makes the check less
-//! sure (see `sort`). When Lake changes the toolchain and runs again,
-//! the gate checks the second run with the new toolchain. Lake runs as it
-//! runs with no gate in these cases, which the gate does not check:
+//! `lake build`. The proxy reads the lakefiles as `zan build` does, but it
+//! runs the probe only if the probe is built, and a part that zan does not
+//! plan only makes the check less sure (see `sort`). When Lake changes the
+//! toolchain and runs again, the gate checks the second run with the new
+//! toolchain. Lake runs as it runs with no gate in these cases, which the
+//! gate does not check:
 //!
 //! - the flags `-K`, `-f` and `--file`, `--`, and flags that the gate does
 //!   not know (see `KNOWN_FLAGS` and `KNOWN_WITH_VALUE`),
@@ -61,7 +60,7 @@ mod moved;
 pub(crate) use moved::{Git2, Moved, Mover, OVERRIDES, by_hand, decide as moved, movers};
 
 /// The variable that turns off the gate of `zan build` and of the `lake`
-/// proxy with `0`, and turns on the gate of the proxy on Windows with `1`.
+/// proxy with `0`.
 const GATE_VAR: &str = "ZAN_BUILD_GATE";
 
 /// The key of `zan.toml` with the packages that Lake can compile.
@@ -70,11 +69,6 @@ const ALLOW_KEY: &str = "allow-build";
 /// Whether `ZAN_BUILD_GATE=0` turns the build gate off.
 pub(crate) fn is_off() -> bool {
     std::env::var(GATE_VAR).is_ok_and(|v| v.trim() == "0")
-}
-
-/// Whether the gate checks `lake build` of the proxy.
-fn proxy_is_on() -> bool {
-    !is_off() && (cfg!(unix) || std::env::var(GATE_VAR).is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The variable that lets Lake compile cached packages.
@@ -1003,7 +997,7 @@ enum Proxy {
 /// gate is off or cannot check the command, Lake runs as it runs with no
 /// gate.
 pub(crate) fn lake(args: &[OsString], cwd: &Path, global: &GlobalArgs) -> Result<(), Diagnostic> {
-    if !proxy_is_on() {
+    if is_off() {
         return Ok(());
     }
     let Some(words) = args
