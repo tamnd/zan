@@ -41,7 +41,7 @@ pub(crate) const FILE: &str = ".lake/zan/mathlib-unpacked-v1";
 
 /// The lines of [`FILE`]: for each module, the hash in the name of its
 /// `.ltar` file and the digest.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Record(HashMap<String, (u64, String)>);
 
 /// What [`Record::prove`] found for the modules whose `.ltar` file is not
@@ -77,8 +77,13 @@ impl Record {
 
     /// The digest of `module`, if the line is for this hash of the module.
     fn digest(&self, module: &Module) -> Option<&str> {
-        let (hash, digest) = self.0.get(&module.name.to_string())?;
-        (*hash == module.hash).then_some(digest.as_str())
+        self.line(&module.name.to_string(), module.hash)
+    }
+
+    /// The digest of the module `name`, if the line is for `hash`.
+    pub(crate) fn line(&self, name: &str, hash: u64) -> Option<&str> {
+        let (have, digest) = self.0.get(name)?;
+        (*have == hash).then_some(digest.as_str())
     }
 
     /// The number of `modules` that have a line.
@@ -180,7 +185,7 @@ pub(crate) struct Digest {
     /// The `depHash` of the trace.
     pub(crate) dep_hash: u64,
     /// The text for the line of the module.
-    text: String,
+    pub(crate) text: String,
 }
 
 impl Digest {

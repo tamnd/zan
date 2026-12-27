@@ -97,6 +97,96 @@ pub fn clone_group(_path: &Path) -> Option<CloneGroup> {
     None
 }
 
+/// Clone the directory `src` with all its entries to the new path `dst`
+/// with one `clonefile` call. This is for APFS on macOS. The entries keep
+/// their modes and times, and they belong to the caller. `dst` must not
+/// exist. Other systems give [`std::io::ErrorKind::Unsupported`].
+///
+/// The call ends only when the whole tree is cloned, also after a kill
+/// signal. If the process stops in another way, `dst` can be half made, so
+/// clone to a temporary name and rename it into place.
+#[cfg(target_os = "macos")]
+pub fn clone_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    /// `CLONE_NOFOLLOW` and `CLONE_NOOWNERCOPY` of `<sys/clonefile.h>`,
+    /// which libc does not have.
+    const NOFOLLOW: u32 = 0x0001;
+    const NOOWNERCOPY: u32 = 0x0002;
+    let to_c = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+    };
+    let (src, dst) = (to_c(src)?, to_c(dst)?);
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for clonefile")]
+    // SAFETY: `src` and `dst` are valid C strings that live for the call.
+    let done = unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), NOFOLLOW | NOOWNERCOPY) };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Clone a directory with one call. This system cannot do that.
+#[cfg(not(target_os = "macos"))]
+pub fn clone_dir(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// The file belongs to the user that runs this process. On Windows and
+/// other systems with no owner in [`std::fs::Metadata`], each file does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn is_mine(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for geteuid")]
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    meta.uid() == euid
+}
+
+/// Each file belongs to the user on this system.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn is_mine(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
+/// The `f_type` of XFS in `statfs`.
+#[cfg(target_os = "linux")]
+const XFS_MAGIC: u32 = 0x5846_5342;
+
+/// The `f_type` of btrfs in `statfs`.
+#[cfg(target_os = "linux")]
+const BTRFS_MAGIC: u32 = 0x9123_683E;
+
+/// The directory at `path` is on XFS or btrfs. On these file systems a
+/// clone of a Mathlib build tree is faster than an unpack, so zan clones
+/// by default. On APFS an unpack is faster, and other file systems cannot
+/// clone. The result is `false` if zan cannot read the file system, and
+/// always `false` on systems other than Linux.
+#[cfg(target_os = "linux")]
+pub fn clones_by_default(path: &Path) -> bool {
+    let Ok(st) = rustix::fs::statfs(path) else {
+        return false;
+    };
+    // `f_type` is signed or unsigned, 32 or 64 bits, by the target. The
+    // magic numbers fit in 32 bits.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::unnecessary_cast,
+        reason = "the type of f_type differs by target"
+    )]
+    let kind = st.f_type as u32;
+    kind == XFS_MAGIC || kind == BTRFS_MAGIC
+}
+
+/// zan clones by default only on XFS and btrfs, on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn clones_by_default(_path: &Path) -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 fn read_u32(buf: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(buf.get(at..at + 4)?.try_into().ok()?))
@@ -118,6 +208,12 @@ mod tests {
         std::fs::write(&path, vec![7u8; 100_000]).unwrap();
         assert_eq!(clone_group(&path), None);
         assert_eq!(clone_group(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn a_missing_directory_does_not_clone_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!clones_by_default(&dir.path().join("missing")));
     }
 
     #[test]

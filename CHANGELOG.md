@@ -11,6 +11,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - On Lean v4.36.0 and v4.37.1, the `lake` proxy now answers `lake setup-file` itself by default when it can, with no run of Lake. In the other cases, Lake runs as before. To turn this off, set `ZAN_SETUP_FILE_NATIVE=off`.
 - `zan cache get`, `lake exe cache get` and `zan new --mathlib` now build zan's probe at their end on Lean v4.36.0 and v4.37.1, or with `ZAN_SETUP_FILE_NATIVE=on`. This runs once for each toolchain. zan does not do it in CI or with `-q` or `--json`, and never while the editor waits.
 - The commands of zan that read a project now need Lean v4.30.0 or later. For an older project, `zan build`, `zan test`, `zan lint`, `zan update` and `zan cache get` only run Lake, and the others stop with Z0518. You can still install each Lean release and run it through zan.
+- On Linux, when the store and the project are on XFS or btrfs, `zan cache get` for Mathlib now clones the build files from a tree in the store. The second project with the same Mathlib then takes about 60 % of the time, later projects take about an eighth, and none of them takes much new disk space. Use `--link-mode copy` or `ZAN_LINK_MODE=copy` to unpack as before.
 
 ### Fixed
 
