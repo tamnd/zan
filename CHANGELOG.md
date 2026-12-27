@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Added
+
+- `zan build -j N` runs about N Lean processes at the same time. Lake has no option for this, so zan gives it N as `LEAN_NUM_THREADS`. Without `-j`, nothing changes.
+
 ## 0.3.0 - 2026-12-28
 
 zan now tells you what a build will do before it starts, and stops a build that would compile Mathlib by accident. `zan plan`, `zan why-rebuild` and the checks in `zan build` and `lake build` came step by step in the releases before this one, and they are ready for daily use. We compared zan with Lake in 12,480 scripts of random edits, and zan was never wrong about whether there was anything to build. When it cannot tell, it says so, and Lake decides.

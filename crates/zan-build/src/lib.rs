@@ -7,6 +7,9 @@
 //! gives the build to Lake before the engine starts when a library needs
 //! more than its modules, such as `extraDepTargets`, `precompileModules`
 //! or native libraries, because the engine does not see these.
+//! The first build after a clone also goes to Lake when Lake can download
+//! a build of a dependency (Reservoir or a GitHub release), because the
+//! engine uses no network.
 //!
 //! The engine builds only the modules of `lean_lib` targets, for the Lake
 //! tags of [`Profile::tags`]. For each module it writes the files that
