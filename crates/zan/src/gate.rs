@@ -346,6 +346,8 @@ fn lasting_hint_in(diagnostic: Diagnostic, files: &[PathBuf], packages: &[String
 pub(crate) enum Command<'a> {
     /// `zan build` with these targets.
     Zan(&'a [String]),
+    /// `zan run` with these words after its options.
+    Run(&'a [String]),
     /// `zan test` with these words after its options.
     Test(&'a [String]),
     /// `zan lint` with these arguments for Lake.
@@ -357,16 +359,31 @@ pub(crate) enum Command<'a> {
 }
 
 impl Command<'_> {
+    /// The name of the command, for a message.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Command::Zan(_) => "zan build",
+            Command::Run(_) => "zan run",
+            Command::Test(_) => "zan test",
+            Command::Lint(_) => "zan lint",
+            Command::Check(_) => "zan check",
+            Command::Lake(_) => "lake",
+        }
+    }
+
     /// The command again, with the build of `packages` allowed.
     fn allowed(&self, packages: &str) -> String {
-        let (mut line, words) = match self {
-            Command::Zan(targets) => (format!("zan build --allow-build={packages}"), *targets),
-            Command::Test(words) => (format!("zan test --allow-build={packages}"), *words),
-            Command::Lint(words) => (format!("zan lint --allow-build={packages}"), *words),
-            Command::Check(words) => (format!("zan check --allow-build={packages}"), *words),
-            Command::Lake(args) => (format!("{ALLOW_VAR}={packages} lake"), *args),
+        let mut line = match self {
+            Command::Lake(_) => format!("{ALLOW_VAR}={packages} lake"),
+            _ => format!("{} --allow-build={packages}", self.name()),
         };
-        for word in words {
+        let (Command::Zan(words)
+        | Command::Run(words)
+        | Command::Test(words)
+        | Command::Lint(words)
+        | Command::Check(words)
+        | Command::Lake(words)) = self;
+        for word in *words {
             line.push(' ');
             line.push_str(&quote(word));
         }
@@ -1822,6 +1839,11 @@ mod tests {
         assert_eq!(
             Command::Test(&test).allowed("mathlib"),
             "zan test --allow-build=mathlib smoke -- --fast"
+        );
+        let run = words("serve --port 80");
+        assert_eq!(
+            Command::Run(&run).allowed("mathlib"),
+            "zan run --allow-build=mathlib serve --port 80"
         );
         let lint = words("-- --fast");
         assert_eq!(

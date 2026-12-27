@@ -61,15 +61,8 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     let Some(proxy) = proxy.filter(|_| can_serve(&lake.cwd, &given)) else {
         return lake_serve(lake, args);
     };
-    let file = lake.cwd.join(".lake/zan").join(lake::ENV_RECORD);
-    let recorded = lake::read_record(&file, &lake::key(&lake, &given))
-        .and_then(|record| lake::replay_env(record["serve"].as_array()?, &given));
-    let env = match recorded {
-        Some(env) => env,
-        None => match record(&lake, &given, &file)? {
-            Some(env) => env,
-            None => return lake_serve(lake, args),
-        },
+    let Some(env) = environment(&lake, &given, true)? else {
+        return lake_serve(lake, args);
     };
     let Some(lean) = env
         .get(OsStr::new("LEAN"))
@@ -89,6 +82,24 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
         .envs(env)
         .env("LAKE", proxy);
     Ok(Ran::Done(exec(command)?))
+}
+
+/// The environment that `lake env` gives a program in the workspace of
+/// `lake`, from the record or from Lake. `given` is the environment of
+/// Lake. `None` if Lake cannot load the workspace. With `messages`, the
+/// messages of Lake go to stderr.
+pub(crate) fn environment(
+    lake: &Prepared,
+    given: &BTreeMap<OsString, OsString>,
+    messages: bool,
+) -> Result<Option<BTreeMap<OsString, OsString>>, Diagnostic> {
+    let file = lake.cwd.join(".lake/zan").join(lake::ENV_RECORD);
+    let recorded = lake::read_record(&file, &lake::key(lake, given))
+        .and_then(|record| lake::replay_env(record["serve"].as_array()?, given));
+    match recorded {
+        Some(env) => Ok(Some(env)),
+        None => record(lake, given, &file, messages),
+    }
 }
 
 /// `true` if zan can start the server as Lake does for the workspace in
@@ -119,11 +130,12 @@ fn can_serve(cwd: &Path, given: &BTreeMap<OsString, OsString>) -> bool {
 
 /// Run `lake env` with the recorder, and give the environment that Lake
 /// makes. Record it if Lake wrote nothing. `None` if Lake failed or did
-/// something that zan does not expect.
+/// something that zan does not expect. See [`environment`].
 fn record(
     lake: &Prepared,
     given: &BTreeMap<OsString, OsString>,
     file: &Path,
+    messages: bool,
 ) -> Result<Option<BTreeMap<OsString, OsString>>, Diagnostic> {
     let (Ok(recorder), Some(Ok(()))) = (
         std::env::current_exe(),
@@ -145,6 +157,7 @@ fn record(
         .arg(recorder)
         .arg(lake::RECORD)
         .arg(&dump)
+        .current_dir(&lake.cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -162,7 +175,7 @@ fn record(
         if let Some(entries) = lake::changes(given, &env) {
             lake::store(file, &lake::key(lake, given), "serve", entries);
         }
-    } else {
+    } else if messages {
         // The warnings from the load of the workspace, as `lake serve`
         // writes them before it starts the server.
         let _ = io::stderr().lock().write_all(&output.stderr);

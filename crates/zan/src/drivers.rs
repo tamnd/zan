@@ -34,7 +34,6 @@ use zan_workspace::{PackageState, Workspace};
 use crate::Output;
 use crate::gate::{Allow, Command};
 use crate::plan::Project;
-use crate::toolchain::Context;
 
 /// The table and the key of the drivers in the `zan.toml` of the project.
 const TABLE: &str = "test";
@@ -47,7 +46,7 @@ const CONTROL_C: i32 = -1_073_741_510;
 /// What can be a driver in a package.
 #[derive(Debug)]
 pub(crate) struct Package {
-    name: Name,
+    pub(crate) name: Name,
     /// The test driver of Lake, or an empty text.
     test_driver: String,
     lint: Lint,
@@ -55,7 +54,7 @@ pub(crate) struct Package {
     libs: Vec<Name>,
     /// The scripts, or `None` if zan does not know them: the output of
     /// Lake's `translate-config` leaves them out.
-    scripts: Option<Vec<Name>>,
+    pub(crate) scripts: Option<Vec<Name>>,
     /// zan read the lakefile.
     read: bool,
 }
@@ -199,7 +198,7 @@ impl Package {
 
 /// The name in a text, as Lake reads one on its command line: a name with
 /// dots if the text is one, else one part with all the text.
-fn name_of(text: &str) -> Name {
+pub(crate) fn name_of(text: &str) -> Name {
     let name = Name::parse(text);
     if name.is_anonymous() {
         Name::from_strs([text])
@@ -211,7 +210,7 @@ fn name_of(text: &str) -> Name {
 /// `name` for the command line of Lake, which reads it as [`name_of`]
 /// does. It has escapes only if it needs them, as `«a.b»` does: on Windows,
 /// Lean cannot read a `«` in an argument.
-fn word(name: &Name) -> String {
+pub(crate) fn word(name: &Name) -> String {
     let text = name.to_string_unescaped();
     if name_of(&text) == *name {
         text
@@ -542,19 +541,10 @@ impl<'a> Test<'a> {
         .map(|_| ())
     }
 
-    /// Install the toolchain if it is missing, as each `lake` of zan does.
-    /// zan needs it to find the drivers.
-    fn install(&self) -> Result<(), Diagnostic> {
-        let cx = Context::new(self.global)?;
-        let settings = zan_toolchain::Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
-        let found = crate::active::find(&cx, self.global.toolchain.as_deref(), &settings)?;
-        crate::proxy::toolchain_dir(&cx, self.global, &found).map(|_| ())
-    }
-
     /// Run the drivers that the command line names, or all: the driver of
     /// Lake, then `listed`, the ones of the settings in `file`.
     fn run_selected(&self, file: &Path, listed: &[String]) -> Result<ExitCode, Diagnostic> {
-        self.install()?;
+        crate::proxy::install_active(self.global)?;
         let project = crate::plan::load(self.global, "the tests")?;
         let all = self.configured(&project.drivers, file, listed)?;
         let drivers = self.chosen(&project.drivers, &all, file)?;

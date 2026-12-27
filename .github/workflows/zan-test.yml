@@ -3,14 +3,15 @@ name: zan_test
 # With no `drivers` in `zan.toml`, `zan test` must be `lake test`: the same exit
 # code, stdout and stderr. The job runs both with real toolchains, for each kind
 # of test driver. It also runs several drivers from `zan.toml`, and compares
-# `zan lint` and `zan check` with `lake lint` and `lake check`. See
-# .github/zan-test/run.py.
+# `zan lint`, `zan check` and `zan run` with `lake lint`, `lake check` and
+# `lake exe`. See .github/zan-test/run.py.
 on:
   pull_request:
     paths:
       - crates/zan-probe/src/toolchain.rs
       - crates/zan/src/drivers.rs
       - crates/zan/src/lint.rs
+      - crates/zan/src/run.rs
       - .github/zan-test/**
       - .github/workflows/zan-test.yml
   workflow_dispatch:

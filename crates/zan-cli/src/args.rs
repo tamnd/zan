@@ -336,7 +336,11 @@ pub enum Command {
     /// zan watches the files under the project root. It does not watch a
     /// package by path outside the root, or a directory behind a link.
     Watch(WatchArgs),
-    /// Build and run an executable.
+    /// Build an executable of the project and run it.
+    ///
+    /// The program runs in the current directory, with the environment of
+    /// the project. All after its name goes to the program, so the options
+    /// of zan come before the name.
     #[command(visible_alias = "exe")]
     Run(RunArgs),
     /// Check the build of the test driver, then run `lake test`.
@@ -752,7 +756,7 @@ pub enum EngineArg {
     Native,
 }
 
-/// The options of `zan build` for the engine.
+/// The options of `zan build` and `zan run` for the engine.
 #[derive(Debug, Clone, Copy, Args)]
 pub struct EngineArgs {
     /// What builds the modules. The default is `lake`. `native` is a
@@ -838,12 +842,45 @@ pub struct WatchArgs {
 
 /// Arguments of `zan run`.
 #[derive(Debug, Args)]
+#[command(
+    override_usage = "zan run [OPTIONS] [NAME] [ARGS]...\n       zan run [OPTIONS] -- [ARGS]..."
+)]
 pub struct RunArgs {
-    /// The executable target.
-    pub exe: String,
+    /// The executable, then its arguments. With no name, zan runs the only
+    /// executable of the project. `PACKAGE/NAME` is one of a dependency.
+    #[arg(value_name = "NAME", trailing_var_arg = true)]
+    words: Vec<OsString>,
+    /// The executable of the command line.
+    #[arg(skip)]
+    pub name: Option<String>,
     /// The arguments for the executable.
-    #[arg(last = true)]
-    pub args: Vec<String>,
+    #[arg(skip)]
+    pub args: Vec<OsString>,
+    /// Let Lake compile these dependencies that should come from the cache.
+    /// With no value, all of them. This is the same as for `zan build`.
+    #[arg(long, value_name = "PKG", num_args = 0.., value_delimiter = ',', require_equals = true)]
+    pub allow_build: Option<Vec<String>>,
+    #[command(flatten)]
+    pub engine: EngineArgs,
+}
+
+impl RunArgs {
+    /// Split the words into the name and the arguments. `line` is the
+    /// command line, which ends with the words.
+    ///
+    /// clap takes away a `--` before the first word. Then there is no name.
+    /// One `--` directly after the name is not for the executable.
+    pub(crate) fn split(&mut self, line: &[OsString]) {
+        let mut words = std::mem::take(&mut self.words);
+        let before = line.len().checked_sub(words.len() + 1);
+        if !words.is_empty() && before.is_none_or(|at| line[at] != "--") {
+            self.name = Some(words.remove(0).to_string_lossy().into_owned());
+            if words.first().is_some_and(|word| word == "--") {
+                words.remove(0);
+            }
+        }
+        self.args = words;
+    }
 }
 
 /// Arguments that go to another program with no change.

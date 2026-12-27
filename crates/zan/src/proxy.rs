@@ -901,6 +901,15 @@ pub(crate) fn run_error(command: &Command, source: io::Error) -> Diagnostic {
     .to_diagnostic()
 }
 
+/// Install the active toolchain if it is missing, as each `lake` of zan
+/// does. A command that reads the lakefiles before it runs Lake needs it.
+pub(crate) fn install_active(global: &GlobalArgs) -> Result<(), Diagnostic> {
+    let cx = Context::new(global)?;
+    let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
+    let found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
+    toolchain_dir(&cx, global, &found).map(|_| ())
+}
+
 /// Replace this process with the command. This returns only if the
 /// command cannot start.
 #[cfg(unix)]

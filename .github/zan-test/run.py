@@ -29,6 +29,11 @@ because `zan check` uses only what zan saved before. On Linux, the linters of
 Lake and `lake check` must succeed. In other cases Lake can fail, and the table
 then gives the last line that it wrote. `check` runs only one time.
 
+Part 4 runs programs with `lake exe` and `zan run`. The exit code and stdout
+must be the same: the program prints its arguments, its directory, its stdin
+and the environment that Lake gives it. When nothing is left to build, stderr
+must be the same too.
+
 The exit status is 0 only if all is right.
 """
 
@@ -146,6 +151,15 @@ LINT_CASES = [
     ("check with a name", LINTED, ["check", "Demo"], 1, None),
 ]
 
+PROGRAM = """def main (args : List String) : IO UInt32 := do
+  IO.println s!"ran {args} in {← IO.currentDir}"
+  for name in ["LAKE", "LAKE_HOME", "LEAN", "LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT"] do
+    IO.println s!"{name}: {(← IO.getEnv name).getD "none"}"
+  IO.println s!"stdin: {← (← IO.getStdin).getLine}"
+  IO.eprintln "wrote to stderr"
+  return if args.contains "fail" then 7 else 0
+"""
+PROGRAMS = toml("", EXE + REQUIRE) | DEP | {"Smoke.lean": PROGRAM, "sub/file": ""}
 CANNOT_PLAN = b"warning: zan cannot plan the build, so it does not check it: "
 NO_MANIFEST = b"there is no lake-manifest.json"
 SEVERAL = {
@@ -192,7 +206,7 @@ def main():
             for case in LINT_CASES:
                 rows.append((version, case[0], *same_as_lake(zan, work, version, case, whole=True)))
                 show(rows[-1])
-            for function in (no_manifest, needs_manifest, wrong_name, several):
+            for function in (no_manifest, needs_manifest, wrong_name, several, programs):
                 name = function.__doc__
                 rows.append((version, name, function(zan, work, version), ""))
                 show(rows[-1])
@@ -323,6 +337,53 @@ def wrong_name(zan, work, version):
     return faults
 
 
+def programs(zan, work, version):
+    """programs of zan run"""
+    # The words after `lake exe`, then those after `zan run`.
+    lines = [
+        (["smoke-two", "a", "b c"], ["smoke-two", "a", "b c"]),
+        (["smoke-two", "a", "b c"], ["smoke-two", "a", "b c"]),
+        (["smoke-two", "fail"], ["--", "fail"]),
+        (["smoke-two", "--json", "--", "-v"], ["smoke-two", "--json", "--", "-v"]),
+        (["smoke-two", "--", "-v"], ["demo/smoke-two", "--", "--", "-v"]),
+        (["dep/probe", "a"], ["dep/probe", "a"]),
+        (["dep/probe", "a"], ["probe", "a"]),
+    ]
+    project = fresh(zan, work, version, PROGRAMS)
+    lake = lake_of(zan, project)
+    first = [run([lake, "exe", *words], project, b"hello\n") for words, _ in lines]
+    project = fresh(zan, work, version, PROGRAMS)
+    second = [run([zan, "run", *words], project, b"hello\n") for _, words in lines]
+    faults = []
+    built = set()
+    for (words, _), a, b in zip(lines, first, second):
+        same = (a.returncode, a.stdout) == (b.returncode, b.stdout)
+        # Lake says what it builds, and `lake build` also says that it is done.
+        if words[0] in built:
+            lines = b.stderr.splitlines(keepends=True)
+            rest = [line for line in lines if not line.startswith(b"Build completed ")]
+            same = same and a.stderr == b"".join(rest)
+        built.add(words[0])
+        if not same or not text(a.stdout).startswith("ran "):
+            faults.append(
+                f"{b.args[1:]}: exit code {b.returncode}, not {a.returncode}\n"
+                f"--- lake\n{text(a.stdout)}\n{text(a.stderr)}\n"
+                f"--- zan\n{text(b.stdout)}\n{text(b.stderr)}"
+            )
+    # The program runs where the user is, also with the project one level up.
+    done = run([zan, "run", "smoke-two"], project / "sub", b"")
+    if done.returncode != 0 or f"ran [] in {project / 'sub'}" not in text(done.stdout):
+        faults.append(f"in a subdirectory: {text(done.stdout)}\n{text(done.stderr)}")
+    done = run([zan, "run", "smoke-to"], project)
+    if done.returncode != 1 or "Did you mean `smoke-two`?" not in text(done.stderr):
+        faults.append(f"a wrong name: {text(done.stderr)}")
+    (project / "Smoke.lean").write_text("example : 1 = 2 := rfl\n", encoding="utf-8")
+    done = run([zan, "run", "smoke-two"], project)
+    if done.returncode != 1 or done.stdout:
+        faults.append(f"a program with an error: {done.returncode}\n{text(done.stdout)}")
+    return faults
+
+
 def expect(faults, done, code, ran):
     """Check the exit code, and the drivers that ran, in order."""
     if b"cannot plan" in done.stderr:
@@ -336,8 +397,8 @@ def expect(faults, done, code, ran):
         )
 
 
-def run(args, cwd):
-    return subprocess.run([str(arg) for arg in args], cwd=cwd, capture_output=True)
+def run(args, cwd, stdin=None):
+    return subprocess.run([str(arg) for arg in args], cwd=cwd, capture_output=True, input=stdin)
 
 
 def text(data):
