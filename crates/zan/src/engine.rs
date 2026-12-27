@@ -116,8 +116,11 @@ pub(crate) fn build(
     };
     let printer = Printer::new(global.verbose > 0);
     match zan_build::build(&config, &|event| printer.event(event)) {
-        zan_build::Outcome::Done(summary) => {
+        zan_build::Outcome::Done { summary, warnings } => {
             drop(lock);
+            for warning in &warnings {
+                out.warn(warning);
+            }
             Ok(Ran::Done(printer.finish(&summary)))
         }
         zan_build::Outcome::Fallback(why) => {
@@ -222,7 +225,10 @@ fn config(
     // library that Lake must build, also one that is not in the plan.
     for (p, package) in packages.iter_mut().enumerate() {
         for (l, lib) in package.libs.iter_mut().enumerate() {
-            lib.lake_only = check_library(ws, &project.loaded, p, l).err();
+            match check_library(ws, &project.loaded, profile.epoch, p, l) {
+                Ok(job) => lib.extra_dep = job,
+                Err(why) => lib.lake_only = Some(why),
+            }
         }
     }
     let mut chosen = Vec::new();
@@ -400,6 +406,9 @@ fn engine_package(
                 weak_lean_args: weak.to_vec(),
                 platform_independent: lib.platform_independent,
                 lake_only: None,
+                extra_dep: None,
+                requires_module_system: lib.requires_module_system,
+                allow_non_modules: lib.allow_non_modules,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -439,16 +448,17 @@ fn find(packages: &[zan_build::Package], module: &Name) -> Result<(usize, usize)
 }
 
 /// Fail if Lake does more for a module of the library `l` of the package
-/// `p` than the engine does.
+/// `p` than the engine does. Else give the hash of the job of the known
+/// custom target that the library needs, if it needs one.
 fn check_library(
     ws: &zan_trace::Workspace,
     loaded: &zan_plan::Loaded,
+    epoch: zan_trace::Epoch,
     p: usize,
     l: usize,
-) -> Result<(), String> {
+) -> Result<Option<zan_hash::Hash>, String> {
     let package = &ws.packages[p];
     let lib = &package.libs[l];
-    let name = &lib.name;
     if let Some(why) = loaded.hidden(&package.name) {
         return Err(why.to_owned());
     }
@@ -471,11 +481,20 @@ fn check_library(
             package.name
         ));
     }
+    library_job(lib, epoch, package.cache_write)
+}
+
+/// Fail if a module of `lib` needs more than its imports, such as a
+/// custom target that zan does not know. Else give the hash of the job of
+/// the known custom target that the library needs, if it needs one.
+fn library_job(
+    lib: &zan_trace::Library,
+    epoch: zan_trace::Epoch,
+    cache_write: bool,
+) -> Result<Option<zan_hash::Hash>, String> {
+    let name = &lib.name;
     let reasons = [
         lib.custom_deps.as_ref().map(|d| format!("needs {d}")),
-        lib.known_dep
-            .as_ref()
-            .map(|_| "needs a custom target".to_owned()),
         (!lib.needs.is_empty()).then(|| "needs other targets".to_owned()),
         lib.native_libs.as_ref().map(|n| format!("loads {n}")),
         (lib.precompile_imports || lib.should_precompile).then(|| "is precompiled".to_owned()),
@@ -483,9 +502,38 @@ fn check_library(
         lib.hidden.clone(),
         lib.checkout.clone(),
     ];
-    match reasons.into_iter().flatten().next() {
-        Some(why) => Err(format!("the library {name}: {why}")),
-        None => Ok(()),
+    if let Some(why) = reasons.into_iter().flatten().next() {
+        return Err(format!("the library {name}: {why}"));
+    }
+    lib.known_dep
+        .as_ref()
+        .map(|dep| known_job(dep, epoch, cache_write))
+        .transpose()
+        .map_err(|why| format!("the library {name}: {why}"))
+}
+
+/// The hash of the job of a known custom target, such as `widgetJsAll` of
+/// ProofWidgets, if Lake only checks the job and runs no command for it.
+///
+/// `Module.recFetchPreSetup` in `src/lake/Lake/Build/Module.lean` waits
+/// for the `extraDep` job of the library before each module, also before
+/// a module that is up to date. So when Lake must run npm, the whole
+/// build goes to Lake.
+fn known_job(
+    dep: &zan_trace::KnownDep,
+    epoch: zan_trace::Epoch,
+    cache_write: bool,
+) -> Result<zan_hash::Hash, String> {
+    let job = dep.job(Some(epoch), cache_write).map_err(|why| {
+        format!(
+            "needs {}, and zan does not know its job: {why}",
+            dep.target()
+        )
+    })?;
+    if job.up_to_date {
+        Ok(job.hash)
+    } else {
+        Err(dep.not_planned())
     }
 }
 
@@ -642,6 +690,140 @@ mod tests {
         });
         let why = check_plan(&plan).unwrap_err();
         assert_eq!(why, "1 modules come from an archive or a cache");
+    }
+
+    /// The job of `widgetJsAll` for the files of [`widget_package`], from
+    /// the tests of `zan-trace`.
+    const JOB: zan_hash::Hash = zan_hash::Hash(0x141f_310d_0743_806d);
+
+    /// The `depHash` of `widget/js/lake.trace` that matches [`JOB`].
+    const LAKE_TRACE: zan_hash::Hash = zan_hash::Hash(0x3be3_a45a_3080_e1ea);
+
+    fn write(root: &Path, rel: &str, bytes: &[u8]) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn trace(hash: zan_hash::Hash) -> Vec<u8> {
+        zan_trace::TraceFile::new(hash, Vec::new(), None, serde_json::json!([]))
+            .write()
+            .into_bytes()
+    }
+
+    /// A ProofWidgets package whose `widgetJsAll` is up to date.
+    fn widget_package() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (rel, bytes) in [
+            ("widget/src/index.ts", &b"export * from './sub/b'\n"[..]),
+            ("widget/src/sub/b.tsx", b"export const b = 2\n"),
+            ("widget/src/a.js", b"let a = 1\n"),
+            ("widget/rollup.config.js", b"export default {}\n"),
+            ("widget/tsconfig.json", b"{}\n"),
+            ("widget/package.json", b"{\"name\": \"w\"}\n"),
+            ("widget/package-lock.json", b"{\"lockfileVersion\": 3}\n"),
+        ] {
+            write(root, rel, bytes);
+        }
+        let lock = zan_hash::Hash(0x402a_1a5d_7ea1_1a7f);
+        write(root, "widget/package-lock.json.trace", &trace(lock));
+        write(root, "widget/js/lake.trace", &trace(LAKE_TRACE));
+        dir
+    }
+
+    /// A library that needs only `widgetJsAll` of the package in `dir`.
+    fn widget_library(dir: &Path) -> zan_trace::Library {
+        zan_trace::Library {
+            name: Name::parse("ProofWidgets"),
+            src_dir: dir.to_path_buf(),
+            roots: Vec::new(),
+            globs: Vec::new(),
+            options: zan_trace::LeanOptions::default(),
+            lean_args: Vec::new(),
+            platform_independent: None,
+            precompile_imports: false,
+            should_precompile: false,
+            native_libs: None,
+            custom_deps: None,
+            known_dep: Some(zan_trace::KnownDep::WidgetJsAll(dir.to_path_buf())),
+            needs: Vec::new(),
+            unknown: None,
+            hidden: None,
+            checkout: None,
+            native: zan_trace::Native::of_name("ProofWidgets"),
+            requires_module_system: false,
+            allow_non_modules: false,
+        }
+    }
+
+    fn job_of(lib: &zan_trace::Library) -> Result<Option<zan_hash::Hash>, String> {
+        library_job(lib, zan_trace::Epoch::V4_37, false)
+    }
+
+    #[test]
+    fn an_up_to_date_widget_job_enters_the_engine() {
+        let dir = widget_package();
+        let mut lib = widget_library(dir.path());
+        for epoch in [zan_trace::Epoch::V4_36, zan_trace::Epoch::V4_37] {
+            assert_eq!(library_job(&lib, epoch, false), Ok(Some(JOB)));
+        }
+        lib.known_dep = None;
+        assert_eq!(job_of(&lib), Ok(None));
+    }
+
+    #[test]
+    fn a_widget_job_that_runs_npm_goes_to_lake() {
+        let npm = "the library ProofWidgets: widgetJsAll: Lake runs npm \
+                   (widget/js/lake.trace does not match)";
+        // The trace of another input.
+        let dir = widget_package();
+        let lib = widget_library(dir.path());
+        write(dir.path(), "widget/js/lake.trace", &trace(JOB));
+        assert_eq!(job_of(&lib).unwrap_err(), npm);
+        // No trace.
+        std::fs::remove_file(dir.path().join("widget/js/lake.trace")).unwrap();
+        assert_eq!(job_of(&lib).unwrap_err(), npm);
+        // A changed widget source.
+        let dir = widget_package();
+        let lib = widget_library(dir.path());
+        write(dir.path(), "widget/src/a.js", b"let a = 3\n");
+        assert_eq!(job_of(&lib).unwrap_err(), npm);
+    }
+
+    #[test]
+    fn an_unknown_widget_job_goes_to_lake() {
+        // Lake runs `npm install`.
+        let dir = widget_package();
+        let lib = widget_library(dir.path());
+        write(dir.path(), "widget/package.json", b"{\"name\": \"v\"}\n");
+        let why = job_of(&lib).unwrap_err();
+        assert!(
+            why.starts_with(
+                "the library ProofWidgets: needs widgetJsAll, and zan does not know its job: "
+            ),
+            "{why}"
+        );
+        assert!(why.contains("npm install"), "{why}");
+        // The package writes to the artifact cache.
+        let dir = widget_package();
+        let lib = widget_library(dir.path());
+        assert!(library_job(&lib, zan_trace::Epoch::V4_37, true).is_err());
+        // A ProofWidgets commit with a lakefile that zan does not know:
+        // the plan keeps the target as a custom target.
+        let mut lib = widget_library(dir.path());
+        lib.known_dep = None;
+        lib.custom_deps = Some(format!(
+            "widgetJsAll; {}",
+            zan_trace::UNKNOWN_WIDGET_LAKEFILE
+        ));
+        assert_eq!(
+            job_of(&lib).unwrap_err(),
+            format!(
+                "the library ProofWidgets: needs widgetJsAll; {}",
+                zan_trace::UNKNOWN_WIDGET_LAKEFILE
+            )
+        );
     }
 
     #[test]

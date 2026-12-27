@@ -35,14 +35,16 @@ use serde_json::Value;
 use zan_imports::{Header, Name};
 use zan_trace::setup::{Found, ModuleOutputs, Outputs};
 use zan_trace::{
-    ExportInfo, ExtraDep, Form, ImportInfo, ModuleArtifacts, ModuleInput, Outcome as Trace,
-    ResolvedImport, SCHEMA_VERSION, TraceFile, module_trace, postpones_compile,
+    BuildTrace, ExportInfo, ExtraDep, Form, ImportInfo, ModuleArtifacts, ModuleInput,
+    Outcome as Trace, ResolvedImport, SCHEMA_VERSION, TraceFile, import_warning, module_trace,
+    postpones_compile,
 };
 
 use crate::config::module_path;
 use crate::lean::{self, Files, Level, LogEntry};
 use crate::outputs::{self, Paths};
 use crate::setup::setup_file;
+use crate::warnings::Warnings;
 use crate::{Config, Package};
 
 /// What happened to a module.
@@ -64,7 +66,8 @@ pub struct Event<'a> {
     /// What happened to it.
     pub kind: Kind,
     /// Its log. For a module that was built, the first entry is the command
-    /// line at the level `trace`.
+    /// line at the level `trace`. The warnings of [`Outcome::Done`] are not
+    /// in it.
     pub log: &'a [LogEntry],
 }
 
@@ -92,7 +95,13 @@ impl Summary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The engine did the build. Some modules can have failed.
-    Done(Summary),
+    Done {
+        /// The counts.
+        summary: Summary,
+        /// The warnings about the module system that Lake shows in each
+        /// build, also for modules that are up to date.
+        warnings: Vec<String>,
+    },
     /// The engine stopped. Lake must do the build. The text says why.
     Fallback(String),
 }
@@ -136,6 +145,7 @@ struct Ctx<'a> {
     lean_path: String,
     env: Vec<(OsString, OsString)>,
     exports: Vec<OnceLock<ExportInfo>>,
+    warnings: Warnings,
 }
 
 /// The state of the jobs.
@@ -229,7 +239,12 @@ impl<'a> Ctx<'a> {
                 importers[j].push(i);
             }
         }
-        check_acyclic(&deps, &importers)?;
+        let order = import_order(&deps, &importers)?;
+        let own = nodes.iter().map(|n| own_warnings(config, &nodes, n));
+        let imports = nodes
+            .iter()
+            .map(|n| n.imports.iter().flatten().copied().collect());
+        let warnings = Warnings::new(own.collect(), imports.collect(), &order);
         let found = nodes
             .iter()
             .map(|node| {
@@ -266,6 +281,7 @@ impl<'a> Ctx<'a> {
             lean_path,
             env,
             exports,
+            warnings,
         })
     }
 
@@ -289,7 +305,10 @@ impl<'a> Ctx<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match state.stop {
             Some(reason) => Outcome::Fallback(reason),
-            None => Outcome::Done(state.summary),
+            None => Outcome::Done {
+                summary: state.summary,
+                warnings: self.warnings.all().map(|w| w.message.clone()).collect(),
+            },
         }
     }
 
@@ -399,7 +418,10 @@ impl<'a> Ctx<'a> {
             package: &package.name,
             package_id: package.id.as_deref(),
             library: &lib.name,
-            extra_dep: ExtraDep::Plain,
+            // Lake registers the target, so its job is one leaf.
+            extra_dep: lib.extra_dep.map_or(ExtraDep::Plain, |job| {
+                ExtraDep::Computed(BuildTrace::of_hash(job, "<nil>"))
+            }),
             options: &lib.options,
             lean_args: &lib.lean_args,
             platform_independent: lib.platform_independent,
@@ -429,7 +451,7 @@ impl<'a> Ctx<'a> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("cannot read {}: {e}", paths.trace)),
         }
-        self.compile(node, &info, &trace)
+        self.compile(i, &info, &trace)
     }
 
     /// An up-to-date module: the log of the trace, and the hashes of the
@@ -439,8 +461,10 @@ impl<'a> Ctx<'a> {
         if let Some(missing) = needed.iter().find(|f| !Path::new(f).exists()) {
             return Err(format!("{missing} is missing, and Lake would restore it"));
         }
-        let log = LogEntry::read_log(&file.log)
+        let mut log = LogEntry::read_log(&file.log)
             .ok_or_else(|| format!("the log of {} is not valid", node.paths.trace))?;
+        // The caller shows these at the end of the build.
+        log.retain(|entry| !self.warnings.has(entry));
         let (export, _) = self.artifacts(node, info)?;
         Ok(Done::Ok {
             export: Box::new(export),
@@ -474,10 +498,16 @@ impl<'a> Ctx<'a> {
     /// `Module.buildLean` inside `buildAction`.
     fn compile(
         &self,
-        node: &Node,
+        i: usize,
         info: &ImportInfo,
         trace: &zan_trace::BuildTrace,
     ) -> Result<Done, String> {
+        let node = &self.nodes[i];
+        let saved = if self.config.profile.saves_import_warnings() {
+            self.warnings.saved(i)?
+        } else {
+            Vec::new()
+        };
         let paths = &node.paths;
         let package = self.package(node);
         let lib = &package.libs[node.library];
@@ -546,7 +576,7 @@ impl<'a> Ctx<'a> {
             }
         }
         let (export, outputs) = self.artifacts(node, info)?;
-        let entries = log.iter().map(LogEntry::to_json).collect();
+        let entries = saved.iter().chain(&log).map(LogEntry::to_json).collect();
         let file = TraceFile::new(
             trace.hash,
             trace.to_inputs(),
@@ -670,13 +700,35 @@ fn graph(config: &Config) -> Result<Vec<Node>, String> {
     Ok(nodes)
 }
 
-/// Fail on a cycle of imports. Lake reports it with its own text.
-fn check_acyclic(deps: &[usize], importers: &[Vec<usize>]) -> Result<(), String> {
+/// The warnings that Lake gives in each build about the imports of a file
+/// with no `module` in its header.
+fn own_warnings(config: &Config, nodes: &[Node], node: &Node) -> Vec<LogEntry> {
+    let library = |n: &Node| &config.packages[n.package].libs[n.library];
+    if node.header.is_module || library(node).allow_non_modules {
+        return Vec::new();
+    }
+    let imports = node.header.imports.iter().zip(&node.imports);
+    imports
+        .filter_map(|(import, at)| {
+            let from = &nodes[(*at)?];
+            let package =
+                (from.package != node.package).then(|| &config.packages[from.package].name);
+            library(from).requires_module_system.then(|| {
+                let text = import_warning(&node.rel_source, &import.module, package);
+                LogEntry::new(Level::Warning, text)
+            })
+        })
+        .collect()
+}
+
+/// The modules in an order in which the imports of a module come before the
+/// module. Fail on a cycle of imports. Lake reports it with its own text.
+fn import_order(deps: &[usize], importers: &[Vec<usize>]) -> Result<Vec<usize>, String> {
     let mut waiting = deps.to_vec();
     let mut ready: Vec<usize> = (0..deps.len()).filter(|&i| deps[i] == 0).collect();
-    let mut done = 0;
+    let mut order = Vec::with_capacity(deps.len());
     while let Some(i) = ready.pop() {
-        done += 1;
+        order.push(i);
         for &j in &importers[i] {
             waiting[j] -= 1;
             if waiting[j] == 0 {
@@ -684,8 +736,8 @@ fn check_acyclic(deps: &[usize], importers: &[Vec<usize>]) -> Result<(), String>
             }
         }
     }
-    if done == deps.len() {
-        Ok(())
+    if order.len() == deps.len() {
+        Ok(order)
     } else {
         Err("the imports have a cycle".into())
     }
@@ -715,7 +767,8 @@ mod tests {
 
     #[test]
     fn a_cycle_is_found() {
-        assert!(check_acyclic(&[0, 1], &[vec![1], vec![]]).is_ok());
-        assert!(check_acyclic(&[1, 1], &[vec![1], vec![0]]).is_err());
+        let order = import_order(&[1, 0], &[vec![], vec![0]]);
+        assert_eq!(order, Ok(vec![1, 0]));
+        assert!(import_order(&[1, 1], &[vec![1], vec![0]]).is_err());
     }
 }

@@ -9,6 +9,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan build -j N` runs about N Lean processes at the same time. Lake has no option for this, so zan gives it N as `LEAN_NUM_THREADS`. Without `-j`, nothing changes.
 - New commands `zan cache put` and `zan cache put-staged`: upload build outputs to an S3 cache service, as `lake cache put` does. zan sends the key only over HTTPS and never shows it. A list of outputs that the service already has stays, unless you give `--force-overwrite`.
 - `zanx OWNER/REPO` and `zanx OWNER/REPO@VERSION` build and run a Lean tool from GitHub, and `--exe NAME` chooses one of its executables. The build runs code of that repository, so zan first shows the commit and asks you, one time for each commit. `--yes` answers the question in a script.
+- Preview: the build engine of zan (`ZAN_BUILD_ENGINE=native`) now also builds projects that use Mathlib. If the widget code of ProofWidgets must be built again, zan still gives the build to Lake.
 
 ## 0.3.0 - 2026-12-28
 

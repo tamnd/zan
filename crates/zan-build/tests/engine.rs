@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 use zan_build::{Config, Event, Kind, Library, Outcome, Package, Profile, Summary, Target};
 use zan_imports::Name;
-use zan_trace::{Glob, LeanOptions, Toolchain, TraceFile};
+use zan_trace::{BuildTrace, Glob, LeanOptions, Toolchain, TraceFile};
 
 const FAKE_LEAN: &str = r#"#!/bin/sh
 src=; o=; i=; c=
@@ -90,6 +90,9 @@ impl Work {
             weak_lean_args: vec!["-DmaxRecDepth=2".into()],
             platform_independent: None,
             lake_only: None,
+            extra_dep: None,
+            requires_module_system: false,
+            allow_non_modules: false,
         };
         let package = Package {
             name: Name::parse("app"),
@@ -146,12 +149,15 @@ fn run(config: &Config) -> (Outcome, Vec<(String, Kind, Vec<String>)>) {
 }
 
 fn done(replayed: usize, built: usize, failed: usize, blocked: usize) -> Outcome {
-    Outcome::Done(Summary {
-        replayed,
-        built,
-        failed,
-        blocked,
-    })
+    Outcome::Done {
+        summary: Summary {
+            replayed,
+            built,
+            failed,
+            blocked,
+        },
+        warnings: Vec::new(),
+    }
 }
 
 const CHAIN: [(&str, &str); 3] = [
@@ -205,6 +211,36 @@ fn a_second_build_replays_and_a_change_builds_again() {
     work.write("App/A.lean", "def a := 3\n");
     let (outcome, _) = run(&config);
     assert_eq!(outcome, done(0, 3, 0, 0));
+}
+
+// `LeanLib.recBuildExtraDepTargets` in `Build/Library.lean`: the trace
+// of the library starts with `nil`, then mixes the job of the package and
+// the job of each target. From v4.37, Lake registers the job of the
+// library, so the module trace keeps only its hash.
+#[test]
+fn the_job_of_a_custom_target_enters_the_trace_of_each_module() {
+    let work = Work::new(&CHAIN);
+    let mut config = work.config(&["App"], 2);
+    let job = zan_hash::Hash(0x141f_310d_0743_806d);
+    config.packages[0].libs[0].extra_dep = Some(job);
+    assert_eq!(run(&config).0, done(0, 3, 0, 0));
+    let trace = TraceFile::parse(&work.read(".lake/build/lib/lean/App/A.trace")).unwrap();
+    let extra = zan_trace::recorded_extra_dep(config.profile.epoch, &trace).unwrap();
+    let want = BuildTrace::nil("app/App:extraDep")
+        .mix(BuildTrace::nil("@app:extraDep"))
+        .mix(BuildTrace::of_hash(job, "<nil>"));
+    assert_eq!(extra.caption, "app/App:extraDep");
+    assert_eq!(extra.hash, want.hash);
+    assert!(extra.inputs.is_empty(), "{extra:?}");
+    assert_eq!(run(&config).0, done(3, 0, 0, 0));
+
+    // Another job: each module of the library builds again.
+    config.packages[0].libs[0].extra_dep = Some(zan_hash::Hash(1));
+    assert_eq!(run(&config).0, done(0, 3, 0, 0));
+    assert_eq!(run(&config).0, done(3, 0, 0, 0));
+    // The library needs no custom target any more.
+    config.packages[0].libs[0].extra_dep = None;
+    assert_eq!(run(&config).0, done(0, 3, 0, 0));
 }
 
 #[test]
@@ -302,6 +338,51 @@ fn cases_that_the_engine_does_not_model_go_to_lake() {
     let mut config = work.config(&["App"], 1);
     config.packages[0].dir.push('/');
     assert!(matches!(run(&config).0, Outcome::Fallback(_)));
+}
+
+#[test]
+fn a_file_with_no_module_header_has_the_warnings_of_lake() {
+    let work = Work::new(&[
+        ("App/A.lean", "import Pre\ndef a := 1\n"),
+        ("App/B.lean", "import App.A\n"),
+        ("App.lean", "import App.B\n"),
+        ("Pre.lean", "def p := 1\n"),
+    ]);
+    let mut config = work.config(&["App"], 1);
+    let mut pre = config.packages[0].libs[0].clone();
+    pre.name = Name::parse("Pre");
+    pre.roots = vec![Name::parse("Pre")];
+    pre.globs = vec![Glob::One(Name::parse("Pre"))];
+    pre.requires_module_system = true;
+    config.packages[0].libs.push(pre);
+    let warning =
+        "App/A.lean: missing `module` header as required by the `requiresModuleSystem` option";
+    let result = |replayed, built| {
+        let mut outcome = done(replayed, built, 0, 0);
+        if let Outcome::Done { warnings, .. } = &mut outcome {
+            warnings.push(warning.to_owned());
+        }
+        outcome
+    };
+    let count = |module: &str| {
+        let trace = work.read(&format!(".lake/build/lib/lean/{module}.trace"));
+        String::from_utf8(trace).unwrap().matches(warning).count()
+    };
+    let (outcome, events) = run(&config);
+    assert_eq!(outcome, result(0, 4));
+    // Lake v4.37 puts the warnings of an indirect import in the trace, two
+    // times. The caller gets each warning one time.
+    assert_eq!([count("App/A"), count("App/B"), count("App")], [0, 0, 2]);
+    let shown = |log: &[String]| log.iter().any(|line| line.contains(warning));
+    assert!(!events.iter().any(|e| shown(&e.2)), "{events:?}");
+    let (outcome, events) = run(&config);
+    assert_eq!(outcome, result(4, 0));
+    assert!(!events.iter().any(|e| shown(&e.2)), "{events:?}");
+
+    config.profile = Profile::for_tag("v4.36.0").unwrap();
+    work.write("App.lean", "import App.B\n\n");
+    run(&config);
+    assert_eq!(count("App"), 0);
 }
 
 #[test]

@@ -44,6 +44,7 @@ use crate::native::{ExeLink, Native};
 use crate::options::LeanOptions;
 use crate::probe::{self, Fact, Kept, Seen};
 use crate::tree::BuildTrace;
+use crate::warning::import_warning;
 use indexed::Session;
 
 /// A module glob of a library (`Glob`).
@@ -606,7 +607,8 @@ fn warnings(ws: &Workspace, nodes: &[Node], node: &Node) -> Vec<String> {
         return Vec::new();
     }
     let source = Path::new(&node.source_path);
-    let file = source.strip_prefix(&pkg.dir).unwrap_or(source).display();
+    let file = source.strip_prefix(&pkg.dir).unwrap_or(source);
+    let file = file.display().to_string();
     node.header
         .imports
         .iter()
@@ -617,17 +619,8 @@ fn warnings(ws: &Workspace, nodes: &[Node], node: &Node) -> Vec<String> {
             if !from.library(m).requires_module_system {
                 return None;
             }
-            Some(if q == p {
-                format!(
-                    "{file}: missing `module` header as required by the `requiresModuleSystem` option"
-                )
-            } else {
-                format!(
-                    "{file}: imports `{}` from package `{}`, which is designed for use with the module system; consider adding `module` to the start of this file",
-                    import.module,
-                    from.name.to_string_unescaped()
-                )
-            })
+            let package = (q != p).then_some(&from.name);
+            Some(import_warning(&file, &import.module, package))
         })
         .collect()
 }

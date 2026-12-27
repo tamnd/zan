@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use zan_hash::Hash;
 use zan_imports::{Name, Part};
 use zan_trace::{Glob, LeanOptions, Toolchain};
 
@@ -42,6 +43,19 @@ pub struct Library {
     /// needs a module of the library, also if a source changed after the
     /// caller made its plan.
     pub lake_only: Option<String>,
+    /// The hash of the job of the one custom target that the library needs
+    /// (`needs` or `extraDepTargets`), if the caller computed it and Lake
+    /// runs no command for it. The `extraDep` input of each module of the
+    /// library then has the job as one leaf, as in Lake. With `None`, the
+    /// library needs no custom target.
+    pub extra_dep: Option<Hash>,
+    /// `requiresModuleSystem` of the library or of the package: Lake warns
+    /// about a file that imports the library and has no `module` in its
+    /// header.
+    pub requires_module_system: bool,
+    /// `allowNonModules` of the library: Lake gives its files no such
+    /// warning.
+    pub allow_non_modules: bool,
 }
 
 impl Library {
@@ -160,6 +174,9 @@ mod tests {
             weak_lean_args: Vec::new(),
             platform_independent: None,
             lake_only: None,
+            extra_dep: None,
+            requires_module_system: false,
+            allow_non_modules: false,
         }
     }
 
