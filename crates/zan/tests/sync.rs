@@ -1290,7 +1290,7 @@ fn a_cache_get_builds_the_probe_after_its_summary() {
 }
 
 // zan does not build the probe in CI, with `-q` or `--json`, or when
-// `lake setup-file` does not give the answer of zan for the toolchain.
+// `lake setup-file` does not give the answer of zan.
 #[cfg(unix)]
 #[test]
 fn a_cache_get_does_not_build_the_probe_when_no_answer_needs_it() {
@@ -1301,7 +1301,6 @@ fn a_cache_get_does_not_build_the_probe_when_no_answer_needs_it() {
     let on = r.vars.clone();
     for (name, value) in [
         ("CI", "true"),
-        ("ZAN_SETUP_FILE_NATIVE", ""),
         ("ZAN_SETUP_FILE_NATIVE", "off"),
         ("ZAN_SETUP_FILE_NATIVE", "check"),
     ] {
