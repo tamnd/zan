@@ -1799,7 +1799,7 @@ jobs:
   # The build gate on Windows and macOS: the proxy path, a changed
   # dependency, and a clone that is not at the commit of the manifest
   # (also with CRLF line ends), each for `zan build` and for `lake build`
-  # through the proxy with ZAN_BUILD_GATE=1.
+  # through the proxy.
   #
   # On a pull request only Windows runs: macOS uses the Unix code of the
   # Linux jobs, and its runners are the slowest queue. macOS runs on
@@ -1851,14 +1851,14 @@ jobs:
           status=0
           fail() { echo "::error::$1"; status=1; }
           skip="build gate of zan does not check"
-          # both CASE CODE: `zan build` and `lake build` with the gate exit
-          # with CODE, and the gate of the proxy checks the build.
+          # both CASE CODE: `zan build` and `lake build` exit with CODE, and
+          # the gate of the proxy checks the build by default.
           both() {
             local name=$1 code=$2 got=0
             zan build Planproj.Basic > "$out/$name-zan.out" 2> "$out/$name-zan.err" || got=$?
             [ "$got" = "$code" ] || fail "$name: zan build exited with $got, not $code: $(tail -20 "$out/$name-zan.err")"
             got=0
-            ZAN_BUILD_GATE=1 lake build -v Planproj.Basic > "$out/$name-lake.out" 2> "$out/$name-lake.err" || got=$?
+            lake build -v Planproj.Basic > "$out/$name-lake.out" 2> "$out/$name-lake.err" || got=$?
             [ "$got" = "$code" ] || fail "$name: lake build exited with $got, not $code: $(tail -20 "$out/$name-lake.err")"
             ! grep -F "$skip" "$out/$name-lake.err" || fail "$name: the gate of the proxy does not check the build"
           }
@@ -1879,7 +1879,7 @@ jobs:
           # anything. It exits with 0 when all is up to date.
           real() {
             local got=0
-            lake build --no-build Planproj.Basic > "$out/$1-real.out" 2>&1 || got=$?
+            ZAN_BUILD_GATE=0 lake build --no-build Planproj.Basic > "$out/$1-real.out" 2>&1 || got=$?
             echo "$1: lake build --no-build exits with $got"
             return "$got"
           }
@@ -1937,7 +1937,7 @@ jobs:
           moved() {
             local name=$1 code=$2 got=0
             back
-            lake build --no-build Planproj.Basic > "$out/$name-real.out" 2>&1 || got=$?
+            ZAN_BUILD_GATE=0 lake build --no-build Planproj.Basic > "$out/$name-real.out" 2>&1 || got=$?
             echo "$name: lake build --no-build exits with $got"
             [ "$(git -C "$m" rev-parse HEAD)" = "$rev" ] || fail "$name: Lake did not check out $rev"
             case $code,$got in

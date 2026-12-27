@@ -8,6 +8,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - When there is nothing to build, `zan build` now says so itself and does not start Lake. If the last build left warnings, or zan is not sure, it runs Lake as before. With `-v`, Lake always runs.
 - On Windows, `zan plan` and `zan build` now remember what they saw in the last run, as on Linux and macOS. The second run in a large project is much faster.
+- On Windows, `lake build` run through zan now also stops with Z0201 before it compiles modules that should come from the Mathlib cache. Linux and macOS have had this since 0.0.13. `ZAN_BUILD_GATE=0` turns it off.
 
 ### Fixed
 
