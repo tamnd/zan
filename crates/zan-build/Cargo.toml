@@ -20,6 +20,7 @@ zan-imports.workspace = true
 zan-trace.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+libc.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]

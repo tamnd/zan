@@ -730,7 +730,8 @@ pub struct BuildArgs {
     /// v4.35.0 or later.
     #[arg(long)]
     pub fail_fast: bool,
-    /// Write a report of the time that each module took.
+    /// Write a report of the time that each module took to
+    /// `.lake/zan/timings.html`, and the data to `timings.json` next to it.
     #[arg(long)]
     pub timings: bool,
 }

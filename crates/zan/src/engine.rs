@@ -35,6 +35,7 @@ use zan_imports::Name;
 
 use crate::Output;
 use crate::gate::Planned;
+use crate::timings::Recorder;
 
 /// The variable that turns the engine on.
 pub(crate) const VAR: &str = "ZAN_BUILD_ENGINE";
@@ -74,11 +75,13 @@ impl From<String> for Why {
 
 /// Do the build `args` of the workspace at `root` with the engine, from the
 /// plan that the gate checked. With no plan, Lake does the build. `held`
-/// is the lock from a call that gave [`Ran::Again`].
+/// is the lock from a call that gave [`Ran::Again`]. `recorder` gets the
+/// time of each module.
 pub(crate) fn build(
     root: &Path,
     planned: Option<&Planned>,
     (args, held): (&BuildArgs, Option<LockFile>),
+    recorder: Option<&Recorder>,
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Ran, Diagnostic> {
@@ -115,7 +118,13 @@ pub(crate) fn build(
         Err(e) => return Err(e.to_diagnostic()),
     };
     let printer = Printer::new(global.verbose > 0);
-    match zan_build::build(&config, &|event| printer.event(event)) {
+    let on_event = |event: &zan_build::Event<'_>| {
+        if let Some(recorder) = recorder {
+            recorder.event(event);
+        }
+        printer.event(event);
+    };
+    match zan_build::build(&config, &on_event) {
         zan_build::Outcome::Done { summary, warnings } => {
             drop(lock);
             for warning in &warnings {

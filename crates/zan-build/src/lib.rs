@@ -47,8 +47,9 @@ mod profile;
 mod setup;
 mod warnings;
 
+pub use children::Usage;
 pub use config::{Config, Library, Package, Target};
-pub use engine::{Event, Kind, Outcome, Summary, build};
+pub use engine::{Event, Kind, Outcome, Summary, Timing, build};
 pub use error::Error;
 pub use lean::{Level, LogEntry};
 pub use profile::Profile;

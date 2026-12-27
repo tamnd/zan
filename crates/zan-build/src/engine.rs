@@ -31,7 +31,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde_json::Value;
 use zan_imports::{Header, Name};
@@ -42,7 +42,7 @@ use zan_trace::{
     postpones_compile,
 };
 
-use crate::children::Children;
+use crate::children::{Children, Usage};
 use crate::config::module_path;
 use crate::lean::{self, Files, Level, LogEntry};
 use crate::outputs::{self, Paths};
@@ -72,6 +72,21 @@ pub struct Event<'a> {
     /// line at the level `trace`. The warnings of [`Outcome::Done`] are not
     /// in it.
     pub log: &'a [LogEntry],
+    /// When the module was built.
+    pub time: Timing,
+}
+
+/// When the engine had a module, and what its `lean` used.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// All the imports were done.
+    pub ready: Instant,
+    /// The job of the module started.
+    pub start: Instant,
+    /// The job ended.
+    pub end: Instant,
+    /// What `lean` used. Without a run of `lean`, all is `None`.
+    pub usage: Usage,
 }
 
 /// The counts of a build.
@@ -151,6 +166,8 @@ struct Ctx<'a> {
     lean_path: String,
     env: Vec<(OsString, OsString)>,
     exports: Vec<OnceLock<ExportInfo>>,
+    /// What the `lean` of each node used.
+    usage: Vec<OnceLock<Usage>>,
     warnings: Warnings,
     children: Children,
 }
@@ -158,7 +175,8 @@ struct Ctx<'a> {
 /// The state of the jobs.
 #[derive(Debug, Default)]
 struct State {
-    ready: VecDeque<usize>,
+    /// The nodes that can start, and since when.
+    ready: VecDeque<(usize, Instant)>,
     waiting: Vec<usize>,
     blocked: Vec<bool>,
     finished: usize,
@@ -283,6 +301,7 @@ impl<'a> Ctx<'a> {
             .collect();
         env.push(("LEAN_PATH".into(), lean_path.clone().into()));
         let exports = nodes.iter().map(|_| OnceLock::new()).collect();
+        let usage = nodes.iter().map(|_| OnceLock::new()).collect();
         Ok(Ctx {
             config,
             nodes,
@@ -293,6 +312,7 @@ impl<'a> Ctx<'a> {
             lean_path,
             env,
             exports,
+            usage,
             warnings,
             children: Children::default(),
         })
@@ -300,8 +320,12 @@ impl<'a> Ctx<'a> {
 
     fn run(&self, on_event: &(dyn Fn(&Event<'_>) + Sync)) -> Outcome {
         let n = self.nodes.len();
+        let now = Instant::now();
         let state = State {
-            ready: (0..n).filter(|&i| self.deps[i] == 0).collect(),
+            ready: (0..n)
+                .filter(|&i| self.deps[i] == 0)
+                .map(|i| (i, now))
+                .collect(),
             waiting: self.deps.clone(),
             blocked: vec![false; n],
             ..State::default()
@@ -340,21 +364,28 @@ impl<'a> Ctx<'a> {
         // that `thread::scope` returns and gives the panic to the caller.
         let _guard = StopOnPanic { state, wake };
         loop {
-            let i = {
+            let (i, ready) = {
                 let mut s = lock();
                 loop {
                     if s.stop.is_some() || s.halted || s.finished == n {
                         return;
                     }
-                    if let Some(i) = s.ready.pop_front() {
-                        break i;
+                    if let Some(next) = s.ready.pop_front() {
+                        break next;
                     }
                     s = wake
                         .wait(s)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             };
+            let start = Instant::now();
             let result = self.job(i);
+            let time = Timing {
+                ready,
+                start,
+                end: Instant::now(),
+                usage: self.usage[i].get().copied().unwrap_or_default(),
+            };
             let mut s = lock();
             let node = &self.nodes[i];
             match result {
@@ -367,6 +398,7 @@ impl<'a> Ctx<'a> {
                         module: &node.name,
                         kind,
                         log: &log,
+                        time,
                     });
                     // Each node has one job, so the cell is empty here.
                     let _ = self.exports[i].set(*export);
@@ -379,7 +411,7 @@ impl<'a> Ctx<'a> {
                     for &j in &self.importers[i] {
                         s.waiting[j] -= 1;
                         if s.waiting[j] == 0 && !s.blocked[j] {
-                            s.ready.push_back(j);
+                            s.ready.push_back((j, time.end));
                         }
                     }
                 }
@@ -388,6 +420,7 @@ impl<'a> Ctx<'a> {
                         module: &node.name,
                         kind: Kind::Failed,
                         log: &log,
+                        time,
                     });
                     s.summary.failed += 1;
                     s.finished += 1;
@@ -521,6 +554,17 @@ impl<'a> Ctx<'a> {
         Ok((export, zan_trace::module_outputs(is_module, &hashes)))
     }
 
+    /// Run `lean` with `args` for the node `i`, and keep what it used.
+    fn run_lean(&self, i: usize, args: &[String]) -> std::io::Result<Option<lean::Run>> {
+        let config = self.config;
+        let run = lean::run(&self.children, &config.lean, args, &self.env, &config.cwd)?;
+        if let Some(run) = &run {
+            // `lean` runs one time for a node, so the cell is empty here.
+            let _ = self.usage[i].set(run.usage);
+        }
+        Ok(run)
+    }
+
     /// `Module.buildLean` inside `buildAction`.
     fn compile(
         &self,
@@ -568,14 +612,7 @@ impl<'a> Ctx<'a> {
         let args = lean::args(&lib.weak_lean_args, &lib.lean_args, &files);
         let line = lean::command_line(&self.lean_path, self.lean, &args);
         let mut log = vec![LogEntry::new(Level::Trace, line)];
-        let run = lean::run(
-            &self.children,
-            &self.config.lean,
-            &args,
-            &self.env,
-            &self.config.cwd,
-        );
-        match run {
+        match self.run_lean(i, &args) {
             Err(e) => {
                 let text = lean::spawn_text(&self.config.lean, &e);
                 log.push(LogEntry::new(Level::Error, text));

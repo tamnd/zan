@@ -11,6 +11,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zanx OWNER/REPO` and `zanx OWNER/REPO@VERSION` build and run a Lean tool from GitHub, and `--exe NAME` chooses one of its executables. The build runs code of that repository, so zan first shows the commit and asks you, one time for each commit. `--yes` answers the question in a script.
 - Preview: the build engine of zan (`ZAN_BUILD_ENGINE=native`) now also builds projects that use Mathlib. If the widget code of ProofWidgets must be built again, zan still gives the build to Lake.
 - `zan build --fail-fast` stops at the first module that fails. `--keep-going` builds all that does not need the failed module, which is also the default. With Lake, `--fail-fast` needs Lean v4.35.0 or later.
+- `zan build --timings` writes a report of the build to `.lake/zan/timings.html`. It shows when each module was built, how long it took, why it was built, and the longest chain of imports. The same data is in `timings.json`.
 
 ## 0.3.0 - 2026-12-28
 
