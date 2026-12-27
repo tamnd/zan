@@ -44,6 +44,7 @@ mod pinned;
 mod plan;
 mod project;
 mod proxy;
+mod run;
 mod screen;
 mod selfcmd;
 #[cfg(unix)]
@@ -101,6 +102,7 @@ const AVAILABLE: &[&str] = &[
     "outdated",
     "plan",
     "build",
+    "run",
     "test",
     "lint",
     "check",
@@ -226,6 +228,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Sync(args) => sync::run(&args, &cli.global, &out),
         Command::Plan(args) => plan::run(&args, &cli.global, &out),
         Command::Build(args) => build::run(&args, &cli.global, &out),
+        Command::Run(args) => run::run(&args, &cli.global, &out),
         Command::Test(args) => drivers::run_test(&args, &cli.global, &out),
         Command::Lint(args) => lint::run(lint::Tool::Lint, &args, &cli.global, &out),
         Command::Check(args) => lint::run(lint::Tool::Check, &args, &cli.global, &out),

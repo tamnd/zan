@@ -760,12 +760,12 @@ fn nearest<'t>(tags: &[&'t str], wanted: &str, toolchain: &str) -> Vec<&'t str> 
 }
 
 /// Changes to the environment. `None` removes the variable.
-type Changes = BTreeMap<OsString, Option<OsString>>;
+pub(crate) type Changes = BTreeMap<OsString, Option<OsString>>;
 
-/// The environment for the tool. In a project it is the one of `lake env`.
+/// The environment for a program. In a project it is the one of `lake env`.
 /// Outside one, it is the one of a program of the toolchain, with
 /// `LEAN_SYSROOT`.
-fn environment(root: Option<&Path>, global: &GlobalArgs) -> Result<Changes, Diagnostic> {
+pub(crate) fn environment(root: Option<&Path>, global: &GlobalArgs) -> Result<Changes, Diagnostic> {
     let changes = |command: &Command| -> Changes {
         command
             .get_envs()

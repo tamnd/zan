@@ -54,8 +54,10 @@ where
     let line: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let matches = cmd.try_get_matches_from_mut(&line)?;
     let mut cli = Cli::from_arg_matches(&matches).map_err(|err| err.format(&mut cmd))?;
-    if let Command::Lint(args) | Command::Check(args) = &mut cli.command {
-        args.keep_escape(&line);
+    match &mut cli.command {
+        Command::Lint(args) | Command::Check(args) => args.keep_escape(&line),
+        Command::Run(args) => args.split(&line),
+        _ => {}
     }
     cli.unavailable = Unavailable {
         option: unavailable::option(&cmd, &matches),

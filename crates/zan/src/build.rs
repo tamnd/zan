@@ -47,23 +47,34 @@ use crate::timings::Recorder;
 
 /// `zan build TARGETS`.
 pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
-    let native = match crate::engine::is_on(args) {
-        Ok(native) => native,
-        Err(diagnostic) => return out.finish(Err(diagnostic)),
-    };
+    build(args, &Command::Zan(&args.targets), None, global, out)
+        .unwrap_or_else(|diagnostic| out.finish(Err(diagnostic)))
+}
+
+/// Do the build `args` for `command`, a command of zan. `project` is the
+/// project if the caller has loaded it. If the build fails, the exit code
+/// is not the one of success.
+pub(crate) fn build(
+    args: &BuildArgs,
+    command: &Command,
+    project: Option<Project>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<ExitCode, Diagnostic> {
+    let native = crate::engine::is_on(args)?;
     let recorder = args.timings.then(Recorder::new);
-    let (mut root, mut allow, mut planned) = match gated(args, global, out) {
-        Ok(gated) => gated,
-        Err(diagnostic) => return out.finish(Err(diagnostic)),
-    };
+    let cx = (global, out);
+    let (mut root, mut allow, mut planned) = gated(args, command, project, cx)?;
+    // `zan run` only shows the output of the program.
+    let summary = !matches!(command, Command::Run(_));
     if !native
         && global.verbose == 0
         && planned
             .as_deref()
-            .is_some_and(|planned| crate::noop::answer(planned, out))
+            .is_some_and(|planned| crate::noop::answer(planned, summary, out))
     {
         report(recorder, &root, planned.as_deref(), out);
-        return ExitCode::SUCCESS;
+        return Ok(ExitCode::SUCCESS);
     }
     // With the engine on, Lake holds the build lock shared until it stops.
     let mut lock = None;
@@ -72,53 +83,45 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
         loop {
             let what = (args, held.take());
             let plan = planned.as_deref();
-            match crate::engine::build(&root, plan, what, recorder.as_ref(), global, out) {
-                Ok(Ran::Done(true)) if args.engine.verify_with_lake => {
+            match crate::engine::build(&root, plan, what, recorder.as_ref(), global, out)? {
+                Ran::Done(true) if args.engine.verify_with_lake => {
                     report(recorder, &root, plan, out);
-                    return out.finish(crate::engine::verify(&root, args, global, out));
+                    crate::engine::verify(&root, args, global, out)?;
+                    return Ok(ExitCode::SUCCESS);
                 }
-                Ok(Ran::Done(success)) => {
+                Ran::Done(success) => {
                     report(recorder, &root, plan, out);
-                    return if success {
+                    let exit = if success {
                         Exit::Success
                     } else {
                         Exit::Failure
-                    }
-                    .into();
+                    };
+                    return Ok(exit.into());
                 }
-                Ok(Ran::Lake(kept)) => {
+                Ran::Lake(kept) => {
                     lock = kept;
                     break;
                 }
                 // Another build ran while zan waited. Plan again with the lock.
-                Ok(Ran::Again(kept)) => {
+                Ran::Again(kept) => {
                     held = Some(kept);
-                    (root, allow, planned) = match gated(args, global, out) {
-                        Ok(gated) => gated,
-                        Err(diagnostic) => return out.finish(Err(diagnostic)),
-                    };
+                    (root, allow, planned) = gated(args, command, None, cx)?;
                 }
-                Err(diagnostic) => return out.finish(Err(diagnostic)),
             }
         }
     }
     let planned = planned.as_deref();
-    let ran = lake(
-        args,
-        &root,
-        (allow.as_ref(), planned),
-        recorder.as_ref(),
-        global,
-        out,
-    );
+    let gated = (allow.as_ref(), planned);
+    let ran = lake(args, command, &root, gated, recorder.as_ref(), cx);
     drop(lock);
-    match ran {
-        Ok(status) => {
-            report(recorder, &root, planned, out);
-            crate::proxy::exit(status)
-        }
-        Err(diagnostic) => out.finish(Err(diagnostic)),
+    let status = ran?;
+    report(recorder, &root, planned, out);
+    if status.success() {
+        // On Windows, `exit` stops zan, and `zan run` still has to run the
+        // program.
+        return Ok(ExitCode::SUCCESS);
     }
+    Ok(crate::proxy::exit(status))
 }
 
 /// Write the report of `--timings`, see [`Recorder::finish`].
@@ -128,14 +131,15 @@ fn report(recorder: Option<Recorder>, root: &Path, planned: Option<&Planned>, ou
     }
 }
 
-/// Run `lake build` in `root`. `allow` and `planned` come from [`gated`].
+/// Run `lake build` in `root` for `command`. `allow` and `planned` come
+/// from [`gated`].
 fn lake(
     args: &BuildArgs,
+    command: &Command,
     root: &Path,
     (allow, planned): (Option<&Allow>, Option<&Planned>),
     recorder: Option<&Recorder>,
-    global: &GlobalArgs,
-    out: &Output,
+    (global, out): (&GlobalArgs, &Output),
 ) -> Result<ExitStatus, Diagnostic> {
     if global.mem.is_some() {
         out.note(
@@ -159,7 +163,7 @@ fn lake(
     // loads and plans all again with the new toolchain and manifest, and
     // checks that plan before the second run.
     let mut again = || match allow {
-        Some(allow) => check(&args.targets, global, out, allow).map(|_| ()),
+        Some(allow) => check(&args.targets, command, None, (global, out), allow).map(|_| ()),
         None => Ok(()),
     };
     match recorder {
@@ -203,15 +207,20 @@ type Gated = (PathBuf, Option<Allow>, Option<Box<Planned>>);
 /// The directory where Lake runs, after the checks before the build, the
 /// packages that Lake can compile, and the plan that the gate checked.
 /// With `ZAN_BUILD_GATE=0`, zan does not check the plan, and there are no
-/// packages and no plan.
-fn gated(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> Result<Gated, Diagnostic> {
+/// packages and no plan. `command` and `project` are those of [`build`].
+fn gated(
+    args: &BuildArgs,
+    command: &Command,
+    project: Option<Project>,
+    (global, out): (&GlobalArgs, &Output),
+) -> Result<Gated, Diagnostic> {
     let root = root(global)?;
-    hold(&root, global, "`zan build`")?;
+    hold(&root, global, &format!("`{}`", command.name()))?;
     if crate::gate::is_off() {
         return Ok((root, None, None));
     }
     let allow = Allow::load(args.allow_build.as_deref(), &root)?;
-    let (root, planned) = check(&args.targets, global, out, &allow)?;
+    let (root, planned) = check(&args.targets, command, project, (global, out), &allow)?;
     Ok((root, Some(allow), planned))
 }
 
@@ -230,7 +239,7 @@ pub(crate) fn checked(
         return Ok((root.to_path_buf(), None));
     }
     let allow = Allow::load(allow_build, root)?;
-    let (root, _) = check(targets, global, out, &allow)?;
+    let (root, _) = check(targets, &Command::Zan(targets), None, (global, out), &allow)?;
     Ok((root, Some(allow)))
 }
 
@@ -285,22 +294,18 @@ pub(crate) fn hold(root: &Path, global: &GlobalArgs, command: &str) -> Result<()
         .hint(hold.run_without(command)))
 }
 
-/// Plan the build of `targets` and check it. Give the directory where
-/// Lake runs and the plan, or the error of the gate.
+/// Plan the build of `targets` and check it. Load the project if there is
+/// no `project`. Give the directory where Lake runs and the plan, or the
+/// error of the gate.
 fn check(
     targets: &[String],
-    global: &GlobalArgs,
-    out: &Output,
+    command: &Command,
+    project: Option<Project>,
+    (global, out): (&GlobalArgs, &Output),
     allow: &Allow,
 ) -> Result<(PathBuf, Option<Box<Planned>>), Diagnostic> {
-    match crate::plan::load(global, "the build") {
-        Ok(project) => check_project(
-            project,
-            targets,
-            &Command::Zan(targets),
-            (global, out),
-            allow,
-        ),
+    match project.map_or_else(|| crate::plan::load(global, "the build"), Ok) {
+        Ok(project) => check_project(project, targets, command, (global, out), allow),
         Err(d) => {
             cannot_plan(out, d.message());
             Ok((root(global)?, None))

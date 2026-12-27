@@ -245,10 +245,44 @@ fn trailing_arguments_pass_through() {
         Command::Env(args) => assert_eq!(args.command, ["lean", "--run", "Main.lean"]),
         other => panic!("{other:?}"),
     }
-    match parse(&["run", "main", "--", "--flag"]).command {
-        Command::Run(args) => assert_eq!(args.args, ["--flag"]),
+}
+
+#[test]
+fn the_name_and_the_arguments_of_a_program() {
+    let run = |line: &[&str]| match parse(line).command {
+        Command::Run(args) => {
+            let words = args.args.iter().map(|a| a.to_str().unwrap().to_owned());
+            (args.name.clone(), words.collect::<Vec<_>>())
+        }
         other => panic!("{other:?}"),
-    }
+    };
+    let named = |words: &[&str]| {
+        let words = words.iter().map(|w| (*w).to_owned()).collect();
+        (Some("main".to_owned()), words)
+    };
+    assert_eq!(run(&["run"]), (None, vec![]));
+    assert_eq!(run(&["run", "--"]), (None, vec![]));
+    assert_eq!(run(&["run", "--", "main"]), (None, vec!["main".to_owned()]));
+    assert_eq!(run(&["exe", "main"]), named(&[]));
+    // Options of zan are only before the name.
+    assert_eq!(
+        run(&["run", "--offline", "main", "--json", "-v", "a"]),
+        named(&["--json", "-v", "a"])
+    );
+    assert!(parse(&["run", "--offline", "main"]).global.offline);
+    assert!(!parse(&["run", "main", "--offline"]).global.offline);
+    // Only the first `--` after the name is not for the program.
+    assert_eq!(run(&["run", "main", "--", "--flag"]), named(&["--flag"]));
+    assert_eq!(run(&["run", "main", "--", "--"]), named(&["--"]));
+    assert_eq!(
+        run(&["run", "main", "a", "--", "b"]),
+        named(&["a", "--", "b"])
+    );
+    let Command::Run(args) = parse(&["run", "--allow-build=x,y", "main"]).command else {
+        panic!("not `run`");
+    };
+    assert_eq!(args.allow_build.unwrap(), ["x", "y"]);
+    assert!(zan_cli::parse(["zan", "run", "--no-such-option", "main"]).is_err());
 }
 
 // Lake gets all from the first word that is not an option of zan, also a

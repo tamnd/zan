@@ -31,15 +31,18 @@ use zan_workspace::{Node, Workspace};
 use crate::Output;
 use crate::gate::{OVERRIDES, Planned, movers};
 
-/// Say that the targets of the plan are up to date, with the warnings that
-/// Lake shows in each build, if Lake has nothing to do. Otherwise give
-/// `false`, and Lake must run.
-pub(crate) fn answer(planned: &Planned, out: &Output) -> bool {
+/// Show the warnings that Lake shows in each build, and with `summary` say
+/// that the targets of the plan are up to date, if Lake has nothing to do.
+/// Otherwise give `false`, and Lake must run.
+pub(crate) fn answer(planned: &Planned, summary: bool, out: &Output) -> bool {
     if !is_quiet(planned) || !lake_only_loads(&planned.project.ws) {
         return false;
     }
     for warning in planned.reports.iter().flat_map(|r| &r.warnings) {
         out.warn(warning);
+    }
+    if !summary {
+        return true;
     }
     let modules = u64::try_from(planned.plan.up_to_date.len()).unwrap_or(u64::MAX);
     out.summary(&format!(

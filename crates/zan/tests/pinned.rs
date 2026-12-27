@@ -145,6 +145,12 @@ const ROWS: &[Row] = &[
         changes: false,
         ..row("test", &["test"], Start::NoManifest)
     },
+    // `zan run` builds the executable as `zan build` does. An option after
+    // the name goes to the program, so the test has no name.
+    Row {
+        changes: false,
+        ..row("run", &["run"], Start::NoManifest)
+    },
     Row {
         changes: false,
         ..row("lint", &["lint"], Start::NoManifest)
