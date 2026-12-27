@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Changed
+
+- When there is nothing to build, `zan build` now says so itself and does not start Lake. If the last build left warnings, or zan is not sure, it runs Lake as before. With `-v`, Lake always runs.
+
 ## 0.1.0 - 2026-12-27
 
 This is the first release for daily use. You can install zan in place of elan, or next to it, and keep your projects as they are. zan installs the Lean versions, runs `lean` and `lake` for you, and gets the Mathlib build files. Its own commands work from Lean v4.30.0 on, and older projects still run through Lake.

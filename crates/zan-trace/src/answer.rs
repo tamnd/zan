@@ -206,6 +206,7 @@ fn put_reports(out: &mut Out, reports: &[Report]) -> Option<()> {
             trace,
             class,
             action,
+            shows_log,
         } = r;
         out.name(module);
         for name in [package, library] {
@@ -225,6 +226,7 @@ fn put_reports(out: &mut Out, reports: &[Report]) -> Option<()> {
             }
         }
         out.class(class);
+        out.bool(*shows_log);
         out.action(action).then_some(())?;
     }
     Some(())
@@ -253,6 +255,7 @@ fn read_reports(r: &mut In<'_>) -> Option<Vec<Report>> {
             library,
             trace,
             class: r.class()?,
+            shows_log: r.bool()?,
             action: r.action()?,
         });
     }
@@ -452,6 +455,7 @@ mod tests {
             trace: Some(dir.path().join("A").join("B.trace")),
             class: Class::NoTrace,
             action: Action::Builds("no trace".to_owned()),
+            shows_log: true,
         }];
         let place = Place {
             path: dir.path().join("index-answer-0123456789abcdef"),

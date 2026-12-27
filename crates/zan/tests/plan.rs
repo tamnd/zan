@@ -1472,3 +1472,99 @@ fn the_gate_does_not_stop_for_a_module_that_zan_cannot_know() {
         "build Demo\nbuild Demo\n"
     );
 }
+
+impl Ws {
+    /// Make `Demo` up to date for Lake, with `log` as the log of its last
+    /// build: its files are there, and its trace has the hash that zan
+    /// computes for it. The project gets a manifest with no packages.
+    fn up_to_date(&self, log: &Value) {
+        let trace = |hash: &str| {
+            let trace = serde_json::json!({
+                "schemaVersion": "2025-09-10",
+                "depHash": hash,
+                "inputs": [],
+                "outputs": null,
+                "log": log,
+                "synthetic": false
+            });
+            self.write(TRACE, &trace.to_string());
+        };
+        self.write(
+            "demo/lake-manifest.json",
+            r#"{"version": "1.2.0", "packagesDir": ".lake/packages", "packages": [], "name": "demo", "lakeDir": ".lake"}"#,
+        );
+        for file in ["lib/lean/Demo.olean", "lib/lean/Demo.ilean", "ir/Demo.c"] {
+            self.write(&format!("demo/.lake/build/{file}"), file);
+        }
+        let _ = fs::remove_file(self.root.join(LTAR));
+        trace("0000000000000001");
+        self.plan(false);
+        self.complete_probe_outputs();
+        let data = self.why_rebuild("Demo");
+        let hash = data["cause"]["current"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{data}"));
+        trace(hash);
+        let text = self.plan(false);
+        assert!(text.contains("1  up to date"), "{text}");
+    }
+}
+
+/// With nothing to do for Lake, `zan build` says so and starts no Lake.
+/// A saved warning, a missing manifest, a manifest that does not agree with
+/// the lakefile, `--verbose` and `ZAN_BUILD_GATE=0` make Lake run.
+#[test]
+fn a_build_with_nothing_to_do_does_not_run_lake() {
+    let ws = Ws::new();
+    let entry = |level: &str| serde_json::json!([{"level": level, "message": "m"}]);
+    ws.up_to_date(&entry("trace"));
+    let log = ws.root.join("build.log");
+    let lake = format!(
+        "#!/bin/sh\nif [ \"$1\" = build ]; then echo ran > '{}'; exit 0; fi\nfor out; do :; done\ncp '{}' \"$out\"\n",
+        log.display(),
+        ws.root.join("config.toml").display()
+    );
+    let toolchain = "home/cache/toolchains-v1/leanprover--lean4---v4.36.0";
+    common::write_program(&ws.root.join(toolchain).join("bin/lake"), &lake);
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let _ = fs::remove_file(&log);
+        let out = ws.zan_with(args, env);
+        let (stdout, text) = texts(&out);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {text}");
+        assert_eq!(stdout, "", "{args:?}: {text}");
+        (log.exists(), text)
+    };
+
+    for args in [&["build", "Demo"][..], &["build", "+Demo"]] {
+        let (ran, text) = run(args, &[]);
+        assert!(!ran, "{args:?}: {text}");
+        assert!(text.starts_with("Up to date (1 module) in "), "{text}");
+    }
+    let (ran, text) = run(&["-q", "build", "Demo"], &[]);
+    assert!(!ran && text.is_empty(), "{text}");
+    assert!(run(&["-v", "build", "Demo"], &[]).0);
+    // zan does not plan one facet of a module.
+    assert!(run(&["build", "+Demo:olean"], &[]).0);
+    assert!(run(&["build", "Demo"], &[("ZAN_BUILD_GATE", "0")]).0);
+
+    let manifest = ws.project().join("lake-manifest.json");
+    let text = fs::read(&manifest).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    assert!(run(&["build", "Demo"], &[]).0, "with no manifest");
+    fs::write(&manifest, text).unwrap();
+    assert!(!run(&["build", "Demo"], &[]).0, "with the manifest again");
+
+    let source = ws.project().join("Demo.lean");
+    fs::write(&source, "def hello := 2\n").unwrap();
+    assert!(run(&["build", "Demo"], &[]).0, "after an edit");
+    fs::write(&source, "def hello := 1\n").unwrap();
+    assert!(!run(&["build", "Demo"], &[]).0, "with the old text again");
+
+    for level in ["info", "warning", "error"] {
+        ws.up_to_date(&entry(level));
+        assert!(
+            run(&["build", "Demo"], &[]).0,
+            "with a saved message: {level}"
+        );
+    }
+}

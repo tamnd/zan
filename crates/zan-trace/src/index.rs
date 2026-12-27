@@ -55,8 +55,9 @@ const MAGIC: [u8; 8] = *b"ZANTIDX\0";
 
 /// The version of the format. A change of the bytes or of the meaning of
 /// an entry must change it. Format 2 adds the tag 18 of
-/// [`crate::Unknown::Hidden`], which format 1 does not have.
-const FORMAT: u32 = 2;
+/// [`crate::Unknown::Hidden`], which format 1 does not have. Format 3 adds
+/// [`crate::Report::shows_log`].
+const FORMAT: u32 = 3;
 
 /// The largest index that zan reads.
 const MAX_SIZE: u64 = 256 << 20;
@@ -1249,8 +1250,9 @@ mod tests {
         for byte in Sha256::digest(&bytes) {
             write!(sum, "{byte:02x}").unwrap_or_else(|e| panic!("{e}"));
         }
-        // The SHA-256 of the file from the builder before the hash table.
-        let want = "f12a25293e7c6d285c101ed399f97df6af38a275846557f9a2eed61804ca12d1";
+        // The SHA-256 of the file in format 3. The builder with no hash
+        // table wrote the same bytes, but for the number of the format.
+        let want = "584a6ef4b0f3cd13fccea75a7fd34ab43daa1d3c77c6a490cb98d6ff03eb2c8c";
         assert_eq!(sum, want, "{} bytes", bytes.len());
     }
 }

@@ -363,6 +363,9 @@ pub struct Report {
     pub class: Class,
     /// What `lake build` does with the module.
     pub action: Action,
+    /// Whether the trace on the disk has messages that `lake build` shows
+    /// again when the module is up to date.
+    pub shows_log: bool,
 }
 
 /// Compute the trace of each module of the libraries of the workspace and
@@ -544,12 +547,12 @@ fn reports(ws: &Workspace, nodes: &[Node], done: Vec<Option<Done>>) -> Vec<Repor
         .iter()
         .zip(done)
         .map(|(node, d)| {
-            let (class, action) = d.map_or_else(
+            let (class, action, shows_log) = d.map_or_else(
                 || {
                     let why = Unknown::Cycle(node.name.to_string());
-                    (Class::Unknown(why.clone()), Action::Unknown(why))
+                    (Class::Unknown(why.clone()), Action::Unknown(why), false)
                 },
-                |d| (d.class, d.action),
+                |d| (d.class, d.action, d.shows_log),
             );
             let owner = node
                 .owner
@@ -561,6 +564,7 @@ fn reports(ws: &Workspace, nodes: &[Node], done: Vec<Option<Done>>) -> Vec<Repor
                 trace: owner.map(|(_, p, _)| module_path(&p.lib_dir, &node.name, Some("trace"))),
                 class,
                 action,
+                shows_log,
             };
             (owner.map_or(usize::MAX, |(p, _, _)| p), report)
         })
@@ -669,6 +673,8 @@ struct Done {
     /// Why the hashes that the importers get are not the `outputs` of the
     /// trace, if they are not.
     note: Option<String>,
+    /// See [`Report::shows_log`].
+    shows_log: bool,
 }
 
 /// The export information of a module, as its importers see it before
@@ -1260,6 +1266,7 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
         export,
         native,
         note: fetched.note,
+        shows_log: saved.file().is_some_and(TraceFile::shows_log),
     }
 }
 
@@ -1508,6 +1515,7 @@ impl Done {
             export,
             native,
             note: None,
+            shows_log: false,
         }
     }
 }

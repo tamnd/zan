@@ -127,6 +127,14 @@ def gate(results):
         table("The build gate with `lake build`", "The gate, and what the real Lake does with the dependencies", cases)
 
 
+def idle(results):
+    """`zan build` with nothing to do: who answers."""
+    names = {"idle": "Before the build, if the plan has no work", "idle-after": "After the build"}
+    cases = collections.Counter(f"{names[k]}: {who}" for r in results for k, who in r.get("idle", {}).items())
+    if cases:
+        table("`zan build` again: who answers", "When, and who", cases)
+
+
 def decisions(results):
     """The tables for some of the scripts."""
     missed = [r for r in results if any(f[1] == "MISSED" for f in r["faults"])]
@@ -167,6 +175,7 @@ def main():
             if key.startswith("build: may_build / "):
                 may[key.split(" / ")[1]] += n
     gate(results)
+    idle(results)
     print(f"""
 "Lake did not reach it": the build stopped before the module, so Lake made no decision.
 In {sum(bool(r["unreached"]) for r in results)} scripts zan says that such a module is up to date.
