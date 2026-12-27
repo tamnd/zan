@@ -7,6 +7,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Added
 
 - `zan build -j N` runs about N Lean processes at the same time. Lake has no option for this, so zan gives it N as `LEAN_NUM_THREADS`. Without `-j`, nothing changes.
+- New commands `zan cache put` and `zan cache put-staged`: upload build outputs to an S3 cache service, as `lake cache put` does. zan sends the key only over HTTPS and never shows it. A list of outputs that the service already has stays, unless you give `--force-overwrite`.
 
 ## 0.3.0 - 2026-12-28
 

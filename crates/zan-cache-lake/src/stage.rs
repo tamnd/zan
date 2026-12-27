@@ -296,7 +296,7 @@ impl StagingDir {
     }
 
     /// Read a file of the directory.
-    fn read(&self, path: &Path, limit: u64) -> Result<Vec<u8>, Problem> {
+    pub(crate) fn read(&self, path: &Path, limit: u64) -> Result<Vec<u8>, Problem> {
         let meta = match zan_fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Problem::Missing),
@@ -464,7 +464,7 @@ impl<'a> Unstager<'a> {
 }
 
 /// Read a file that must be a regular file of at most `limit` bytes.
-fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, Problem> {
+pub(crate) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, Problem> {
     let meta = match fs::metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Problem::Missing),
@@ -483,7 +483,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, Problem> {
 }
 
 /// Check the Lake hash of the bytes of an artifact.
-fn check(descr: &ArtifactDescr, bytes: Vec<u8>) -> Result<Vec<u8>, Problem> {
+pub(crate) fn check(descr: &ArtifactDescr, bytes: Vec<u8>) -> Result<Vec<u8>, Problem> {
     let actual = Hash::of_bytes(&bytes);
     if actual == descr.hash {
         Ok(bytes)

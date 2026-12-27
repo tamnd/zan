@@ -27,25 +27,29 @@
 mod body;
 mod config;
 mod error;
+mod exchange;
 mod mirror;
 mod retry;
+pub mod sigv4;
 mod tls;
 
 pub use body::{Body, Progress};
+pub use bytes::Bytes;
 pub use config::Config;
 pub use error::{Error, ErrorKind, redact_url};
+pub use exchange::{ERROR_BODY_LIMIT, Exchange, Reply};
 pub use mirror::{Mirrored, Mirrors};
-pub use reqwest::header;
+pub use reqwest::{Method, header};
+pub use sigv4::{Credentials, CredentialsError};
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use bytes::Bytes;
+use reqwest::Url;
 use reqwest::header::{
     AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, PROXY_AUTHORIZATION,
 };
-use reqwest::{Method, Url};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::redact;
@@ -201,13 +205,20 @@ impl Client {
             url,
             mirror_of,
         };
+        self.admit(target, follow, self.config.allow_http)
+    }
+
+    /// Refuse a request in offline mode, and a plain HTTP request to
+    /// another computer unless `allow_http` is set. Make the client for
+    /// the request if it does not exist yet.
+    fn admit(&self, target: Target, follow: bool, allow_http: bool) -> Result<Target, Error> {
         if self.config.offline {
             return Err(target.error(ErrorKind::Offline));
         }
         let loopback = url_is_loopback(&target.url);
         match target.url.scheme() {
             "https" => {}
-            "http" if self.config.allow_http || loopback => {}
+            "http" if allow_http || loopback => {}
             _ => return Err(target.error(ErrorKind::Insecure)),
         }
         if let Some(slot) = self.slot(loopback, follow)
