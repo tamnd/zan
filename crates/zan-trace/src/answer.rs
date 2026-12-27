@@ -228,6 +228,7 @@ fn put_reports(out: &mut Out, reports: &[Report]) -> Option<()> {
             class,
             action,
             shows_log,
+            warnings,
         } = r;
         out.name(module);
         for name in [package, library] {
@@ -248,6 +249,10 @@ fn put_reports(out: &mut Out, reports: &[Report]) -> Option<()> {
         }
         out.class(class);
         out.bool(*shows_log);
+        out.len(warnings.len());
+        for w in warnings {
+            out.str(w);
+        }
         out.action(action).then_some(())?;
     }
     Some(())
@@ -277,6 +282,10 @@ fn read_reports(r: &mut In<'_>) -> Option<Vec<Report>> {
             trace,
             class: r.class()?,
             shows_log: r.bool()?,
+            warnings: {
+                let n = r.len()?;
+                (0..n).map(|_| r.string()).collect::<Option<_>>()?
+            },
             action: r.action()?,
         });
     }
@@ -512,6 +521,7 @@ mod tests {
             class: Class::NoTrace,
             action: Action::Builds("no trace".to_owned()),
             shows_log: true,
+            warnings: vec!["w".to_owned(), "x `y`".to_owned()],
         }];
         let place = Place {
             path: dir.path().join("index-answer-0123456789abcdef"),

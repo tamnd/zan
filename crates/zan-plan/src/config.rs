@@ -625,6 +625,7 @@ fn package(
     let package = Package {
         name: base.clone(),
         id,
+        dir: dir.to_path_buf(),
         lib_dir,
         ir_dir,
         native_dir,
@@ -990,6 +991,9 @@ fn library(
         needs: Vec::new(),
         unknown: (!unknown.is_empty()).then(|| unknown.join("; ")),
         hidden: (!hidden.is_empty()).then(|| hidden.join("; ")),
+        requires_module_system: flag(pkg, "requiresModuleSystem")
+            || flag(lib, "requiresModuleSystem"),
+        allow_non_modules: flag(pkg, "allowNonModules") || flag(lib, "allowNonModules"),
         checkout: None,
         native: unknown_native(&name),
         name,

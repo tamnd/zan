@@ -1541,6 +1541,88 @@ fn a_package_that_nothing_imports_does_not_make_lake_run() {
     assert!(log.exists());
 }
 
+/// Lake warns in each build about a file with no `module` that imports a
+/// package with `requiresModuleSystem`. No trace has the warning, so
+/// `zan build` shows it when it runs no Lake.
+#[test]
+fn a_build_with_no_lake_shows_the_warnings_about_the_module_system() {
+    let ws = Ws::new();
+    let log = ws.root.join("build.log");
+    let lake = format!(
+        "#!/bin/sh\nif [ \"$1\" = build ]; then echo ran > '{}'; exit 0; fi\nfor out; do :; done\ncp \"$2\" \"$out\"\n",
+        log.display()
+    );
+    let toolchain = "home/cache/toolchains-v1/leanprover--lean4---v4.36.0";
+    common::write_program(&ws.root.join(toolchain).join("bin/lake"), &lake);
+    let require = "\n[[require]]\nname = \"dep\"\npath = \"dep\"\n";
+    let lakefile = format!("{LAKEFILE}{require}");
+    ws.write("demo/lakefile.toml", &lakefile);
+    ws.write("demo/Demo.lean", "import Dep\ndef hello := 1\n");
+    let dep = "name = \"dep\"\n\n[[lean_lib]]\nname = \"Dep\"\nrequiresModuleSystem = true\n";
+    ws.write("demo/dep/lakefile.toml", dep);
+    ws.write("demo/dep/Dep.lean", "def one := 1\n");
+    ws.write("demo/lake-manifest.json", &manifest(&path_entry("dep")));
+    let _ = fs::remove_file(ws.root.join(LTAR));
+    let modules = [("Dep", "demo/dep"), ("Demo", "demo")];
+    let trace = |(module, dir): (&str, &str), hash: &str, log: &[&str]| {
+        let build = format!("{dir}/.lake/build");
+        let entry = |text| serde_json::json!({"level": "warning", "message": text});
+        for file in ["lib/lean/@.olean", "lib/lean/@.ilean", "ir/@.c"] {
+            ws.write(&format!("{build}/{}", file.replace('@', module)), file);
+        }
+        let trace = serde_json::json!({
+            "schemaVersion": "2025-09-10",
+            "depHash": hash,
+            "inputs": [],
+            "outputs": null,
+            "log": log.iter().map(entry).collect::<Vec<_>>(),
+            "synthetic": false
+        });
+        let file = format!("{build}/lib/lean/{module}.trace");
+        ws.write(&file, &trace.to_string());
+    };
+    let settle = |log: &[&str]| {
+        for module in modules {
+            trace(module, "0000000000000001", &[]);
+            let data = ws.why_rebuild(module.0);
+            let hash = data["cause"]["current"].as_str().unwrap();
+            trace(module, hash, log);
+        }
+    };
+    for module in modules {
+        trace(module, "0000000000000001", &[]);
+    }
+    ws.plan(false);
+    ws.complete_outputs(2);
+    settle(&[]);
+
+    let warning = "Demo.lean: imports `Dep` from package `dep`, which is designed for use with the module system; consider adding `module` to the start of this file";
+    // The second build has the answer of the trace index.
+    for _ in 0..2 {
+        let (_, text) = texts(&ws.zan(&["build", "Demo"]));
+        let rest = text.strip_prefix(&format!("warning: {warning}\n"));
+        let rest = rest.unwrap_or_else(|| panic!("{text}"));
+        assert!(rest.starts_with("Up to date (2 modules) in "), "{text}");
+    }
+    let (_, text) = texts(&ws.zan(&["-q", "build", "Demo"]));
+    assert_eq!(text, format!("warning: {warning}\n"));
+    let (stdout, _) = texts(&ws.zan(&["--json", "build", "Demo"]));
+    assert!(
+        stdout.contains("\"warning\"") && stdout.contains(warning),
+        "{stdout}"
+    );
+    // Lake v4.37 also saves such a warning in the trace of an importer.
+    settle(&[warning, warning]);
+    let (_, text) = texts(&ws.zan(&["build", "Demo"]));
+    let rest = text.strip_prefix(&format!("warning: {warning}\n"));
+    assert!(rest.is_some_and(|r| r.starts_with("Up to date")), "{text}");
+    assert!(!log.exists());
+    // Only Lake can show a warning that no file has now.
+    settle(&[&warning.replace("Demo.lean", "Old.lean")]);
+    ws.zan(&["build", "Demo"]);
+    assert!(log.exists());
+}
+
 /// With nothing to do for Lake, `zan build` says so and starts no Lake.
 /// A saved warning, a missing manifest, a manifest that does not agree with
 /// the lakefile, `--verbose` and `ZAN_BUILD_GATE=0` make Lake run.

@@ -75,6 +75,8 @@ fn lib(dir: &Path, name: &str) -> Library {
         unknown: None,
         checkout: None,
         hidden: None,
+        requires_module_system: false,
+        allow_non_modules: false,
         native: Native::of_name(name),
     }
 }
@@ -83,6 +85,7 @@ fn package(dir: &Path, name: &str, libs: Vec<Library>) -> Package {
     Package {
         name: Name::parse(name),
         id: Some(name.to_owned()),
+        dir: dir.to_path_buf(),
         lib_dir: dir.to_path_buf(),
         ir_dir: dir.to_path_buf(),
         native_dir: dir.to_path_buf(),

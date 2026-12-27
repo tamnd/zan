@@ -56,8 +56,9 @@ const MAGIC: [u8; 8] = *b"ZANTIDX\0";
 /// The version of the format. A change of the bytes or of the meaning of
 /// an entry must change it. Format 2 adds the tag 18 of
 /// [`crate::Unknown::Hidden`], which format 1 does not have. Format 3 adds
-/// [`crate::Report::shows_log`].
-const FORMAT: u32 = 3;
+/// [`crate::Report::shows_log`]. Format 4 adds
+/// [`crate::Report::warnings`], and the warnings in the log of a trace.
+const FORMAT: u32 = 4;
 
 /// The largest index that zan reads.
 const MAX_SIZE: u64 = 256 << 20;
@@ -185,6 +186,7 @@ fn package_key(k: &mut Key, pkg: &Package) {
     let Package {
         name,
         id,
+        dir,
         lib_dir,
         ir_dir,
         native_dir: _,
@@ -198,6 +200,7 @@ fn package_key(k: &mut Key, pkg: &Package) {
     } = pkg;
     k.put("package", name);
     k.put("id", id);
+    k.put("dir", dir);
     k.put("lib_dir", lib_dir);
     k.put("ir_dir", ir_dir);
     k.put("cache", &(cache_read, cache_write, copies));
@@ -231,6 +234,8 @@ fn library_key(k: &mut Key, lib: &Library) {
         needs,
         unknown,
         hidden,
+        requires_module_system,
+        allow_non_modules,
         checkout,
         native: _,
     } = lib;
@@ -248,6 +253,10 @@ fn library_key(k: &mut Key, lib: &Library) {
     k.put("needs", needs);
     k.put("unknown", unknown);
     k.put("hidden", hidden);
+    k.put(
+        "module_system",
+        &(requires_module_system, allow_non_modules),
+    );
     k.put("checkout", checkout);
 }
 
@@ -892,11 +901,14 @@ mod tests {
             unknown: None,
             checkout: None,
             hidden: None,
+            requires_module_system: false,
+            allow_non_modules: false,
             native: crate::Native::of_name("L"),
         };
         let pkg = Package {
             name: zan_imports::Name::parse("p"),
             id: None,
+            dir: PathBuf::from("/p"),
             lib_dir: PathBuf::from("/p/lib"),
             ir_dir: PathBuf::from("/p/ir"),
             native_dir: PathBuf::from("/p/native"),
@@ -928,10 +940,10 @@ mod tests {
 
     type Change = fn(&mut Workspace);
 
-    #[test]
-    fn each_setting_changes_the_key() {
+    /// One change of each setting that a result depends on.
+    fn changes() -> Vec<(&'static str, Change)> {
         use crate::workspace::{Glob, Target};
-        let changes: Vec<(&str, Change)> = vec![
+        vec![
             ("packages", |ws| ws.packages.push(ws.packages[0].clone())),
             ("tag", |ws| ws.tag = "v4.37.0".to_owned()),
             ("version_core", |ws| ws.toolchain.version_core.push('1')),
@@ -944,6 +956,7 @@ mod tests {
                 ws.packages[0].name = zan_imports::Name::parse("q");
             }),
             ("id", |ws| ws.packages[0].id = Some("p".to_owned())),
+            ("dir", |ws| ws.packages[0].dir.push("x")),
             ("lib_dir", |ws| ws.packages[0].lib_dir.push("x")),
             ("ir_dir", |ws| ws.packages[0].ir_dir.push("x")),
             ("cache_read", |ws| ws.packages[0].cache_read = true),
@@ -1007,10 +1020,21 @@ mod tests {
             ("unknown", |ws| {
                 ws.packages[0].libs[0].unknown = Some("u".to_owned());
             }),
+            ("requires_module_system", |ws| {
+                ws.packages[0].libs[0].requires_module_system = true;
+            }),
+            ("allow_non_modules", |ws| {
+                ws.packages[0].libs[0].allow_non_modules = true;
+            }),
             ("checkout", |ws| {
                 ws.packages[0].libs[0].checkout = Some("c".to_owned());
             }),
-        ];
+        ]
+    }
+
+    #[test]
+    fn each_setting_changes_the_key() {
+        use crate::workspace::Target;
         let base = key(&sample(), "salt");
         assert_eq!(key(&sample(), "salt"), base);
         assert_ne!(key(&sample(), "other salt"), base);
@@ -1026,7 +1050,7 @@ mod tests {
         ws = sample();
         ws.targets = Some(vec![Target::Library(0, 0)]);
         assert_eq!(key(&ws, "salt"), base);
-        for (what, change) in changes {
+        for (what, change) in changes() {
             let mut ws = sample();
             change(&mut ws);
             assert_ne!(key(&ws, "salt"), base, "{what}");
@@ -1250,9 +1274,9 @@ mod tests {
         for byte in Sha256::digest(&bytes) {
             write!(sum, "{byte:02x}").unwrap_or_else(|e| panic!("{e}"));
         }
-        // The SHA-256 of the file in format 3. The builder with no hash
+        // The SHA-256 of the file in format 4. The builder with no hash
         // table wrote the same bytes, but for the number of the format.
-        let want = "584a6ef4b0f3cd13fccea75a7fd34ab43daa1d3c77c6a490cb98d6ff03eb2c8c";
+        let want = "8649c27cf1e0e9ef5007e583f68364fe052bb311da79712a3608ffd2f100f3b6";
         assert_eq!(sum, want, "{} bytes", bytes.len());
     }
 }

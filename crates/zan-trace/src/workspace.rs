@@ -127,6 +127,12 @@ pub struct Library {
     /// zan cannot read. Then zan does not know if Lake builds a module, also
     /// when the module has no trace.
     pub hidden: Option<String>,
+    /// `LeanLib.requiresModuleSystem`: Lake warns about a file with no
+    /// `module` in its header that imports a module of the library.
+    pub requires_module_system: bool,
+    /// `LeanLib.allowNonModules`: Lake does not give that warning for the
+    /// files of the library.
+    pub allow_non_modules: bool,
     /// What Lake does with the files of the package before it builds, such
     /// as the checkout of another commit. The files on the disk are then
     /// not the files that Lake builds, so zan knows no trace of the
@@ -139,8 +145,8 @@ pub struct Library {
 impl Library {
     /// Whether Lake builds a module the same in this library and in
     /// `other`: the same source directory and the same settings. The name,
-    /// the roots, the globs and the settings of the object files do not
-    /// enter the build of a module.
+    /// the roots, the globs, the settings of the object files and the
+    /// settings of a warning do not enter the build of a module.
     pub fn builds_like(&self, other: &Library) -> bool {
         let Library {
             name: _,
@@ -158,6 +164,8 @@ impl Library {
             needs,
             unknown,
             hidden,
+            requires_module_system: _,
+            allow_non_modules: _,
             checkout,
             native: _,
         } = self;
@@ -214,6 +222,8 @@ pub struct Package {
     pub name: Name,
     /// `Package.id?`.
     pub id: Option<String>,
+    /// The package directory.
+    pub dir: PathBuf,
     /// The directory of the `.olean` and `.trace` files: the package
     /// directory, then `buildDir`, then `leanLibDir`.
     pub lib_dir: PathBuf,
@@ -364,8 +374,13 @@ pub struct Report {
     /// What `lake build` does with the module.
     pub action: Action,
     /// Whether the trace on the disk has messages that `lake build` shows
-    /// again when the module is up to date.
+    /// again when the module is up to date, and that are not in the
+    /// `warnings` of a report.
     pub shows_log: bool,
+    /// The warnings that `lake build` shows for the module each time, also
+    /// when the module is up to date. Lake computes them again in each
+    /// build.
+    pub warnings: Vec<String>,
 }
 
 /// Compute the trace of each module of the libraries of the workspace and
@@ -537,16 +552,24 @@ fn run(ws: &Workspace, mut session: Option<&mut Session<'_>>) -> (Vec<Report>, D
 /// The reports of the modules, in the order of the packages, then of the
 /// names.
 fn reports(ws: &Workspace, nodes: &[Node], done: Vec<Option<Done>>) -> Vec<Report> {
+    let warnings: Vec<Vec<String>> = nodes.iter().map(|n| warnings(ws, nodes, n)).collect();
+    // Lake can save the warning about an import in the trace of a module.
+    // A warning that no file has now comes only from the trace.
+    let known: HashSet<String> = warnings.iter().flatten().cloned().collect();
+    let shows = |saved: Option<Vec<String>>| {
+        saved.is_none_or(|log| log.iter().any(|text| !known.contains(text)))
+    };
     let mut reports: Vec<(usize, Report)> = nodes
         .iter()
         .zip(done)
-        .map(|(node, d)| {
+        .zip(warnings)
+        .map(|((node, d), warnings)| {
             let (class, action, shows_log) = d.map_or_else(
                 || {
                     let why = Unknown::Cycle(node.name.to_string());
                     (Class::Unknown(why.clone()), Action::Unknown(why), false)
                 },
-                |d| (d.class, d.action, d.shows_log),
+                |d| (d.class, d.action, shows(d.saved_log)),
             );
             let owner = node
                 .owner
@@ -559,6 +582,7 @@ fn reports(ws: &Workspace, nodes: &[Node], done: Vec<Option<Done>>) -> Vec<Repor
                 class,
                 action,
                 shows_log,
+                warnings,
             };
             (owner.map_or(usize::MAX, |(p, _, _)| p), report)
         })
@@ -568,6 +592,44 @@ fn reports(ws: &Workspace, nodes: &[Node], done: Vec<Option<Done>>) -> Vec<Repor
             .then_with(|| x.module.to_string().cmp(&y.module.to_string()))
     });
     reports.into_iter().map(|(_, r)| r).collect()
+}
+
+/// What Lake says in each build about a file with no `module` in its
+/// header, for each import from a library that requires the module system
+/// (`fetchImportInfo` in `src/lake/Lake/Build/Module.lean`).
+fn warnings(ws: &Workspace, nodes: &[Node], node: &Node) -> Vec<String> {
+    let Some((p, l)) = node.owner.filter(|_| !node.header.is_module) else {
+        return Vec::new();
+    };
+    let pkg = &ws.packages[p];
+    if pkg.library(l).allow_non_modules {
+        return Vec::new();
+    }
+    let source = Path::new(&node.source_path);
+    let file = source.strip_prefix(&pkg.dir).unwrap_or(source).display();
+    node.header
+        .imports
+        .iter()
+        .zip(&node.imports)
+        .filter_map(|(import, id)| {
+            let (q, m) = nodes[(*id)?].owner?;
+            let from = &ws.packages[q];
+            if !from.library(m).requires_module_system {
+                return None;
+            }
+            Some(if q == p {
+                format!(
+                    "{file}: missing `module` header as required by the `requiresModuleSystem` option"
+                )
+            } else {
+                format!(
+                    "{file}: imports `{}` from package `{}`, which is designed for use with the module system; consider adding `module` to the start of this file",
+                    import.module,
+                    from.name.to_string_unescaped()
+                )
+            })
+        })
+        .collect()
 }
 
 /// What all modules share.
@@ -667,8 +729,10 @@ struct Done {
     /// Why the hashes that the importers get are not the `outputs` of the
     /// trace, if they are not.
     note: Option<String>,
-    /// See [`Report::shows_log`].
-    shows_log: bool,
+    /// The messages of the trace on the disk that Lake shows again when the
+    /// module is up to date. `None` if one of them is not a warning about
+    /// the module system.
+    saved_log: Option<Vec<String>>,
 }
 
 /// The export information of a module, as its importers see it before
@@ -1260,7 +1324,9 @@ fn evaluate(cx: &Context<'_>, id: usize, done: &[Option<Done>]) -> Done {
         export,
         native,
         note: fetched.note,
-        shows_log: saved.file().is_some_and(TraceFile::shows_log),
+        saved_log: saved
+            .file()
+            .map_or_else(|| Some(Vec::new()), TraceFile::module_warnings),
     }
 }
 
@@ -1509,7 +1575,7 @@ impl Done {
             export,
             native,
             note: None,
-            shows_log: false,
+            saved_log: Some(Vec::new()),
         }
     }
 }

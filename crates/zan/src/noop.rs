@@ -1,13 +1,16 @@
 //! `zan build` when there is nothing to build: the answer of zan with no
 //! run of Lake.
 //!
-//! zan answers only if the plan says that Lake has nothing to do and
-//! nothing to show:
+//! zan answers only if the plan says that Lake has nothing to do, and shows
+//! what Lake shows:
 //!
 //! - The plan is exact, and each module, object file, static library and
 //!   executable is up to date.
-//! - The last builds left no messages. Lake shows the warnings of a module
-//!   again in each build, so with a warning zan runs Lake.
+//! - Lake warns in each build about a file that has no `module` in its
+//!   header and imports a package such as Mathlib. zan makes this warning
+//!   from the sources and shows it.
+//! - The last builds left no other messages. Lake shows the warnings of a
+//!   module again in each build, so with another warning zan runs Lake.
 //! - Lake has no work before the build: the manifest agrees with the
 //!   lakefile, each Git package is at its commit, and no package that the
 //!   build needs comes as a download. A package that writes to Lake's
@@ -28,11 +31,15 @@ use zan_workspace::{Node, Workspace};
 use crate::Output;
 use crate::gate::{OVERRIDES, Planned, movers};
 
-/// Say that the targets of the plan are up to date, if Lake has nothing to
-/// do and nothing to show. Otherwise give `false`, and Lake must run.
+/// Say that the targets of the plan are up to date, with the warnings that
+/// Lake shows in each build, if Lake has nothing to do. Otherwise give
+/// `false`, and Lake must run.
 pub(crate) fn answer(planned: &Planned, out: &Output) -> bool {
     if !is_quiet(planned) || !lake_only_loads(&planned.project.ws) {
         return false;
+    }
+    for warning in planned.reports.iter().flat_map(|r| &r.warnings) {
+        out.warn(warning);
     }
     let modules = u64::try_from(planned.plan.up_to_date.len()).unwrap_or(u64::MAX);
     out.summary(&format!(
@@ -43,7 +50,8 @@ pub(crate) fn answer(planned: &Planned, out: &Output) -> bool {
     true
 }
 
-/// Whether Lake builds, copies and shows nothing for the plan.
+/// Whether Lake builds and copies nothing for the plan, and has no messages
+/// of earlier builds to show.
 fn is_quiet(planned: &Planned) -> bool {
     let Planned {
         project,

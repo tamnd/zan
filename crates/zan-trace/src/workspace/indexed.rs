@@ -526,7 +526,7 @@ fn encode_done(name: &Name, d: &Done) -> Option<(Vec<u8>, usize)> {
         export,
         native,
         note,
-        shows_log,
+        saved_log,
     } = d;
     let mut out = Out::default();
     let hashes = |out: &mut Out, hashes: &[Hash; 9], recorded: bool| {
@@ -561,7 +561,13 @@ fn encode_done(name: &Name, d: &Done) -> Option<(Vec<u8>, usize)> {
     }
     let public = out.0.len();
     out.class(class);
-    out.bool(*shows_log);
+    out.bool(saved_log.is_some());
+    if let Some(log) = saved_log {
+        out.len(log.len());
+        for text in log {
+            out.str(text);
+        }
+    }
     out.action(action).then_some((out.0, public))
 }
 
@@ -583,7 +589,12 @@ fn decode_done(bytes: &[u8]) -> Option<Done> {
         _ => return None,
     };
     let class = r.class()?;
-    let shows_log = r.bool()?;
+    let saved_log = if r.bool()? {
+        let n = r.len()?;
+        Some((0..n).map(|_| r.string()).collect::<Option<_>>()?)
+    } else {
+        None
+    };
     let action = r.action()?;
     r.is_done().then_some(Done {
         class,
@@ -591,7 +602,7 @@ fn decode_done(bytes: &[u8]) -> Option<Done> {
         export,
         native,
         note,
-        shows_log,
+        saved_log,
     })
 }
 
@@ -632,7 +643,7 @@ mod tests {
             export: Export::Ready(Box::new(info)),
             native: true,
             note: Some("n".to_owned()),
-            shows_log: true,
+            saved_log: Some(vec!["a".to_owned(), "b".to_owned()]),
         };
         let (bytes, public) = encode_done(&name, &done).unwrap_or_else(|| panic!("no bytes"));
         let back = decode_done(&bytes).unwrap_or_else(|| panic!("not read"));
@@ -640,7 +651,13 @@ mod tests {
         assert_eq!(format!("{:?}", back.class), format!("{:?}", done.class));
         assert_eq!(format!("{:?}", back.action), format!("{:?}", done.action));
         assert_eq!((back.native, back.note.as_deref()), (true, Some("n")));
-        assert!(back.shows_log);
+        assert_eq!(back.saved_log, done.saved_log);
+        let shown = Done {
+            saved_log: None,
+            ..done
+        };
+        let (shown, _) = encode_done(&name, &shown).unwrap_or_else(|| panic!("no bytes"));
+        assert!(decode_done(&shown).is_some_and(|d| d.saved_log.is_none()));
         let (again, public_again) = encode_done(&name, &back).unwrap_or_else(|| panic!("no bytes"));
         assert_eq!((again, public_again), (bytes.clone(), public));
         let unknown = Done::unknown(Unknown::Cycle("A".to_owned()), false);
