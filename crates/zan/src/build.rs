@@ -18,6 +18,9 @@
 //! does, and `--keep-going` says it. With `--fail-fast`, zan gives the same
 //! option to Lake.
 //!
+//! With `--timings`, zan writes a report of the time of each module (see
+//! the `timings` module). Lake then prints one line for each module.
+//!
 //! With `ZAN_BUILD_ENGINE=native`, zan builds the modules of the plan
 //! itself when it can, and Lake does not run (see the `engine` module).
 //!
@@ -29,7 +32,7 @@
 //! use only a remote on the disk.
 
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, ExitStatus};
 
 use zan_cli::args::{BuildArgs, GlobalArgs};
 use zan_errors::{Code, Diagnostic, Exit};
@@ -40,12 +43,11 @@ use crate::engine::Ran;
 use crate::gate::{Again, Allow, Command, Moved, Planned, Verdict};
 use crate::pinned::Hold;
 use crate::plan::{Lakefiles, Project};
+use crate::timings::Recorder;
 
 /// `zan build TARGETS`.
 pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
-    if args.timings {
-        return out.error(&crate::missing("zan build --timings"), Exit::Usage);
-    }
+    let recorder = args.timings.then(Recorder::new);
     let (mut root, mut allow, mut planned) = match gated(args, global, out) {
         Ok(gated) => gated,
         Err(diagnostic) => return out.finish(Err(diagnostic)),
@@ -56,6 +58,7 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
             .as_deref()
             .is_some_and(|planned| crate::noop::answer(planned, out))
     {
+        report(recorder, &root, planned.as_deref(), out);
         return ExitCode::SUCCESS;
     }
     // With the engine on, Lake holds the build lock shared until it stops.
@@ -63,8 +66,12 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
     let mut held = None;
     while crate::engine::is_on() {
         let what = (args, held.take());
-        match crate::engine::build(&root, planned.as_deref(), what, global, out) {
-            Ok(Ran::Done(code)) => return code,
+        let plan = planned.as_deref();
+        match crate::engine::build(&root, plan, what, recorder.as_ref(), global, out) {
+            Ok(Ran::Done(code)) => {
+                report(recorder, &root, plan, out);
+                return code;
+            }
             Ok(Ran::Lake(kept)) => {
                 lock = kept;
                 break;
@@ -80,11 +87,46 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
             Err(diagnostic) => return out.finish(Err(diagnostic)),
         }
     }
-    let tag = planned.map(|planned| planned.project.loaded.workspace.tag.clone());
+    let planned = planned.as_deref();
+    let ran = lake(
+        args,
+        &root,
+        (allow.as_ref(), planned),
+        recorder.as_ref(),
+        global,
+        out,
+    );
+    drop(lock);
+    match ran {
+        Ok(status) => {
+            report(recorder, &root, planned, out);
+            crate::proxy::exit(status)
+        }
+        Err(diagnostic) => out.finish(Err(diagnostic)),
+    }
+}
+
+/// Write the report of `--timings`, see [`Recorder::finish`].
+fn report(recorder: Option<Recorder>, root: &Path, planned: Option<&Planned>, out: &Output) {
+    if let Some(recorder) = recorder {
+        recorder.finish(root, planned, out);
+    }
+}
+
+/// Run `lake build` in `root`. `allow` and `planned` come from [`gated`].
+fn lake(
+    args: &BuildArgs,
+    root: &Path,
+    (allow, planned): (Option<&Allow>, Option<&Planned>),
+    recorder: Option<&Recorder>,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<ExitStatus, Diagnostic> {
     let mut words = vec!["build"];
     if args.fail_fast {
-        if let Some(diagnostic) = tag.as_deref().and_then(no_fail_fast) {
-            return out.finish(Err(diagnostic));
+        let tag = planned.map(|planned| planned.project.loaded.workspace.tag.as_str());
+        if let Some(diagnostic) = tag.and_then(no_fail_fast) {
+            return Err(diagnostic);
         }
         words.push("--fail-fast");
     }
@@ -95,15 +137,20 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
     // Lake can change `lean-toolchain` and stop with exit code 4. Then zan
     // loads and plans all again with the new toolchain and manifest, and
     // checks that plan before the second run.
-    let mut again = || match &allow {
+    let mut again = || match allow {
         Some(allow) => check(&args.targets, global, out, allow).map(|_| ()),
         None => Ok(()),
     };
-    let ran = crate::proxy::lake_checked_in(&root, toolchain, &words, &vars, global, &mut again);
-    drop(lock);
-    match ran {
-        Ok(status) => crate::proxy::exit(status),
-        Err(diagnostic) => out.finish(Err(diagnostic)),
+    match recorder {
+        Some(recorder) => crate::proxy::lake_lines_in(
+            root,
+            toolchain,
+            &words,
+            (&vars, global),
+            &mut |line| recorder.line(line),
+            &mut again,
+        ),
+        None => crate::proxy::lake_checked_in(root, toolchain, &words, &vars, global, &mut again),
     }
 }
 

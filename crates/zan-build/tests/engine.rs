@@ -459,3 +459,31 @@ fn an_import_from_a_library_for_lake_only_gives_the_build_to_lake() {
     assert_eq!(events, []);
     assert!(!work.exists(".lake/build/lib/lean/App.trace"));
 }
+
+#[test]
+fn each_module_has_its_times() {
+    let work = Work::new(&CHAIN);
+    let config = work.config(&["App"], 2);
+    let times = || {
+        let seen = Mutex::new(Vec::new());
+        let on_event = |e: &Event<'_>| seen.lock().unwrap().push((e.kind, e.time));
+        zan_build::build(&config, &on_event);
+        seen.into_inner().unwrap()
+    };
+    let built = times();
+    assert_eq!(built.len(), CHAIN.len());
+    for (kind, time) in &built {
+        assert_eq!(*kind, Kind::Built);
+        assert!(time.ready <= time.start && time.start < time.end);
+        assert!(time.usage.user.is_some() && time.usage.peak_memory > Some(0));
+    }
+    // Each module of the chain waits for the one before.
+    for pair in built.windows(2) {
+        assert!(pair[0].1.end <= pair[1].1.ready);
+    }
+    // No `lean` ran for the second build.
+    for (kind, time) in times() {
+        assert_eq!(kind, Kind::Replayed);
+        assert_eq!(time.usage, zan_build::Usage::default());
+    }
+}

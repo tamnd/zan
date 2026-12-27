@@ -51,6 +51,7 @@ mod serve;
 #[cfg(unix)]
 mod setup;
 mod sync;
+mod timings;
 mod tool;
 mod toolchain;
 mod update;

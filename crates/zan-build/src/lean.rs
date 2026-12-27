@@ -20,7 +20,7 @@ use std::process::Command;
 
 use serde_json::{Map, Value};
 
-use crate::children::Children;
+use crate::children::{Children, Usage};
 
 /// The level of a log entry (`LogLevel`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -295,6 +295,8 @@ pub fn changed_text(source: &str) -> String {
 pub(crate) struct Run {
     /// The exit code. A signal gives 128 and its number.
     pub(crate) code: i32,
+    /// What `lean` used.
+    pub(crate) usage: Usage,
     /// The standard output.
     pub(crate) stdout: Vec<u8>,
     /// The standard error.
@@ -319,6 +321,7 @@ pub(crate) fn run(
     let output = children.run(&mut command)?;
     Ok(output.map(|output| Run {
         code: exit_code(output.status),
+        usage: output.usage,
         stdout: output.stdout,
         stderr: output.stderr,
     }))

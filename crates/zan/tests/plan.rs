@@ -919,11 +919,61 @@ fn build_runs_lake_build_in_the_root() {
         let lake = fs::read_to_string(&log).unwrap();
         assert_eq!(lake.lines().next(), Some(words), "{flag}");
     }
+}
 
-    let out = ws.zan(&["build", "--timings"]);
+// `zan build --timings` reads the lines of Lake and shows them. The report
+// has the times of the modules and the reasons of the plan.
+#[test]
+fn build_writes_a_report_of_the_times() {
+    let ws = Ws::new();
+    let lines = ws.root.join("lines");
+    let lake = format!(
+        "#!/bin/sh\nif [ \"$1\" = build ]; then cat '{lines}'; exit 1; fi\nfor out; do :; done\ncp '{config}' \"$out\"\n",
+        lines = lines.display(),
+        config = ws.root.join("config.toml").display()
+    );
+    let toolchain = ws
+        .root
+        .join("home/cache/toolchains-v1/leanprover--lean4---v4.36.0");
+    common::write_program(&toolchain.join("bin/lake"), &lake);
+    let text = "✔ [1/3] Built Demo (1.2s)\n✖ [2/3] Building demo:exe (31ms)\nerror: no\n";
+    fs::write(&lines, text).unwrap();
+    let out = ws.zan(&["build", "--timings", "Demo"]);
+    let (stdout, stderr) = texts(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(stderr.contains(text), "{stderr}");
+    assert!(
+        stderr.contains("The slowest jobs:\n    1.2s  Demo\n    31ms  demo:exe (failed)\n"),
+        "{stderr}"
+    );
+    let dir = ws.project().join(".lake/zan");
+    let html = dir.join("timings.html");
+    assert!(stderr.contains(html.to_str().unwrap()), "{stderr}");
+    assert!(fs::read_to_string(&html).unwrap().contains("Demo"));
+    let json = dir.join("timings.json");
+    let data: Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    assert_eq!(data["project"], "demo", "{data}");
+    assert_eq!(data["lean"], "v4.36.0", "{data}");
+    assert_eq!(data["longest_chain_ms"], 1200, "{data}");
+    let demo = data["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["name"] == "Demo")
+        .unwrap();
+    assert_eq!(demo["elapsed_ms"], 1200, "{data}");
+    assert_eq!(demo["by"], "lake", "{data}");
+    assert_eq!(demo["on_longest_chain"], true, "{data}");
+    assert!(demo["reason"].is_string(), "{data}");
+
+    // With nothing built, the last report stays.
+    fs::write(&lines, "Build completed successfully (3 jobs).\n").unwrap();
+    let before = fs::read(&json).unwrap();
+    let out = ws.zan(&["build", "--timings", "Demo"]);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.code(), Some(2), "{stderr}");
-    assert!(stderr.contains("is not available"), "{stderr}");
+    assert!(stderr.contains("nothing was built"), "{stderr}");
+    assert_eq!(fs::read(&json).unwrap(), before);
 }
 
 // When Lake changes the toolchain and stops with exit code 4, `zan build`

@@ -29,10 +29,24 @@ struct State {
     running: Vec<u32>,
 }
 
+/// What a process used. Each value is `None` where the system does not
+/// give it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// The time of the CPU in the program.
+    pub user: Option<Duration>,
+    /// The time of the CPU in the system for the program.
+    pub system: Option<Duration>,
+    /// The most memory that the process had at one time, in bytes (the peak
+    /// resident set).
+    pub peak_memory: Option<u64>,
+}
+
 /// What a process gave.
 #[derive(Debug)]
 pub(crate) struct Output {
     pub(crate) status: ExitStatus,
+    pub(crate) usage: Usage,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr: Vec<u8>,
 }
@@ -67,13 +81,14 @@ impl Children {
             self.ended.notify_all();
             state.stopping
         };
-        let status = child.wait()?;
+        let (status, usage) = wait(&mut child)?;
         let (stdout, stderr) = output?;
         if stopping && is_stopped(status) {
             return Ok(None);
         }
         Ok(Some(Output {
             status,
+            usage,
             stdout,
             stderr,
         }))
@@ -112,6 +127,46 @@ fn read(child: &mut Child) -> io::Result<(Vec<u8>, Vec<u8>)> {
         read.and(errors)
     })?;
     Ok((stdout, stderr))
+}
+
+/// Wait for `child`, and get what it used. `Child::wait` does not give it.
+#[cfg(unix)]
+fn wait(child: &mut Child) -> io::Result<(ExitStatus, Usage)> {
+    use std::os::unix::process::ExitStatusExt as _;
+    let pid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
+    let mut status: libc::c_int = 0;
+    #[allow(unsafe_code, reason = "libc has no safe wrapper for wait4")]
+    // SAFETY: `rusage` is plain data, so all zero bytes are a valid value.
+    let mut used: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        #[allow(unsafe_code, reason = "libc has no safe wrapper for wait4")]
+        // SAFETY: the pointers point to local values that live for the call.
+        let done = unsafe { libc::wait4(pid, &raw mut status, 0, &raw mut used) };
+        if done == pid {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    let time = |t: libc::timeval| {
+        let secs = Duration::from_secs(u64::try_from(t.tv_sec).unwrap_or(0));
+        secs + Duration::from_micros(u64::try_from(t.tv_usec).unwrap_or(0))
+    };
+    // Linux gives kilobytes and macOS gives bytes.
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    let usage = Usage {
+        user: Some(time(used.ru_utime)),
+        system: Some(time(used.ru_stime)),
+        peak_memory: u64::try_from(used.ru_maxrss).ok().map(|n| n * unit),
+    };
+    Ok((ExitStatus::from_raw(status), usage))
+}
+
+#[cfg(not(unix))]
+fn wait(child: &mut Child) -> io::Result<(ExitStatus, Usage)> {
+    Ok((child.wait()?, Usage::default()))
 }
 
 /// How to end a process.
@@ -175,6 +230,11 @@ mod tests {
         assert_eq!(output.status.code(), Some(3));
         assert_eq!(output.stdout, b"out\n");
         assert_eq!(output.stderr, b"err\n");
+        let usage = output.usage;
+        assert!(usage.user.is_some() && usage.system.is_some());
+        // A shell needs more than 100 KB and less than 1 GB.
+        let memory = usage.peak_memory.unwrap();
+        assert!((100_000..1_000_000_000).contains(&memory), "{memory}");
         assert_eq!(children.lock().running, [0_u32; 0]);
     }
 

@@ -25,7 +25,7 @@
 //! package.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Child;
@@ -292,7 +292,7 @@ pub(crate) fn lake_checked_in(
         toolchain,
         args,
         (vars, global),
-        || std::process::Stdio::from(io::stderr()),
+        LakeOut::To(|| std::process::Stdio::from(io::stderr())),
         check,
     )
 }
@@ -312,7 +312,7 @@ pub(crate) fn lake_through_in(
         toolchain,
         args,
         (vars, global),
-        std::process::Stdio::inherit,
+        LakeOut::To(std::process::Stdio::inherit),
         check,
     )
 }
@@ -330,7 +330,7 @@ pub(crate) fn lake_quiet_in(
         toolchain,
         args,
         (&[], global),
-        std::process::Stdio::null,
+        LakeOut::To(std::process::Stdio::null),
         &mut || Ok(()),
     )
 }
@@ -424,9 +424,38 @@ pub(crate) fn lake_env(
     Ok((PathBuf::from(command.get_program()), env))
 }
 
+/// [`lake_checked_in`], but `on_line` also gets each line of the stdout of
+/// Lake when it comes. Lake then writes to a pipe, so it uses no colors and
+/// prints one line for each job that it ran, with the time of the job.
+pub(crate) fn lake_lines_in(
+    dir: &Path,
+    toolchain: Option<&str>,
+    args: &[&str],
+    (vars, global): (&[(&str, &str)], &GlobalArgs),
+    on_line: &mut dyn FnMut(&str),
+    check: &mut dyn FnMut() -> Result<(), Diagnostic>,
+) -> Result<ExitStatus, Diagnostic> {
+    run_lake(
+        dir,
+        toolchain,
+        args,
+        (vars, global),
+        LakeOut::Lines(on_line),
+        check,
+    )
+}
+
+/// Where the stdout of Lake goes.
+enum LakeOut<'a> {
+    /// To this stream, for each run.
+    To(fn() -> std::process::Stdio),
+    /// To the stderr of zan, and each line to this function.
+    Lines(&'a mut dyn FnMut(&str)),
+}
+
 /// The steps of [`lake_in`]. `vars` are added to the environment, and
-/// `stdout` gives the stdout of each run. `check` runs before a second
-/// run.
+/// `stdout` says where the stdout of each run goes. `check` runs before a
+/// second run.
 ///
 /// zan does not start a Lake command that downloads when it is offline.
 /// To be safe, the git of this Lake then can use only a remote on the
@@ -436,7 +465,7 @@ fn run_lake(
     toolchain: Option<&str>,
     args: &[&str],
     (vars, global): (&[(&str, &str)], &GlobalArgs),
-    stdout: fn() -> std::process::Stdio,
+    mut stdout: LakeOut<'_>,
     check: &mut dyn FnMut() -> Result<(), Diagnostic>,
 ) -> Result<ExitStatus, Diagnostic> {
     let global = GlobalArgs {
@@ -447,7 +476,7 @@ fn run_lake(
     let offline = global.offline;
     // `prepare` finds the proxies from `argv[0]`.
     let line = [std::env::args_os().next().unwrap_or_default()];
-    let start = |prepared: Prepared| {
+    let mut start = |prepared: Prepared| {
         #[cfg(unix)]
         keep_tree(&prepared.name, dir)?;
         let mut command = prepared.command;
@@ -455,9 +484,17 @@ fn run_lake(
             .args(args)
             .envs(vars.iter().copied())
             .envs(offline.then_some(("GIT_ALLOW_PROTOCOL", "file")))
-            .current_dir(dir)
-            .stdout(stdout());
-        let status = wait(command);
+            .current_dir(dir);
+        let status = match &mut stdout {
+            LakeOut::To(stdio) => {
+                command.stdout(stdio());
+                wait(command)
+            }
+            LakeOut::Lines(on_line) => {
+                command.stdout(std::process::Stdio::piped());
+                wait_with(command, |child| copy_lines(child, on_line))
+            }
+        };
         // zan goes on after Lake, so Ctrl+C must stop it again.
         restore_interrupt();
         status
@@ -879,17 +916,44 @@ pub(crate) fn exec(command: Command) -> Result<ExitCode, Diagnostic> {
     Ok(exit(wait(command)?))
 }
 
-/// Start the command and wait for it. Ctrl+C goes to all the processes of
-/// the console, so zan ignores it and waits for the program to stop.
+/// Start the command and wait for it, see [`wait_with`].
+pub(crate) fn wait(command: Command) -> Result<ExitStatus, Diagnostic> {
+    wait_with(command, |_| {})
+}
+
+/// Copy the stdout of `child`, which is a pipe, to the stderr of zan, and
+/// give each line to `on_line` when it comes.
+fn copy_lines(child: &mut std::process::Child, on_line: &mut dyn FnMut(&str)) {
+    let Some(pipe) = child.stdout.take() else {
+        return;
+    };
+    let mut lines = io::BufReader::new(pipe);
+    let mut line = Vec::new();
+    while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        on_line(String::from_utf8_lossy(&line).trim_end());
+        // With no stderr left, Lake still builds to the end.
+        let _ = io::stderr().lock().write_all(&line);
+        line.clear();
+    }
+}
+
+/// Start the command, call `run` with the process, and wait for its end.
+/// Ctrl+C goes to all the processes of the console, so zan ignores it and
+/// waits for the program to stop.
 #[cfg(windows)]
-pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
+fn wait_with(
+    mut command: Command,
+    run: impl FnOnce(&mut std::process::Child),
+) -> Result<ExitStatus, Diagnostic> {
     #[allow(unsafe_code, reason = "the console API of Windows has no safe wrapper")]
     // SAFETY: a null handler with `TRUE` only tells Windows to ignore Ctrl+C
     // in this process. The child process does not inherit this setting.
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1);
     }
-    command.status().map_err(|e| run_error(&command, e))
+    let mut child = command.spawn().map_err(|e| run_error(&command, e))?;
+    run(&mut child);
+    child.wait().map_err(|e| run_error(&command, e))
 }
 
 /// Let Ctrl+C stop zan again after [`wait`].
@@ -915,14 +979,14 @@ pub(crate) fn stop_like(status: ExitStatus) -> ! {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-/// Start the command and wait for it. Ctrl+C and Ctrl+\ go to all the
-/// processes of the terminal, so zan catches them and waits for the
-/// program to stop. The program gets the default handlers. When zan was
-/// started with a signal ignored, as `nohup` does, zan and the program
-/// keep it ignored. A signal that came before the program started goes
-/// to the program (see `pass_on`).
+/// Start the command, call `run` with the process, and wait for its end.
+/// Ctrl+C and Ctrl+\ go to all the processes of the terminal, so zan
+/// catches them and waits for the program to stop. The program gets the
+/// default handlers. When zan was started with a signal ignored, as `nohup`
+/// does, zan and the program keep it ignored. A signal that came before
+/// the program started goes to the program (see `pass_on`).
 #[cfg(unix)]
-pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
+fn wait_with(mut command: Command, run: impl FnOnce(&mut Child)) -> Result<ExitStatus, Diagnostic> {
     CAUGHT.store(0, Ordering::Relaxed);
     let catch = note as extern "C" fn(libc::c_int) as libc::sighandler_t;
     for (signal, before) in SIGNALS.into_iter().zip(&BEFORE) {
@@ -945,22 +1009,24 @@ pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
             before.store(old, Ordering::Relaxed);
         }
     }
-    let child = command.spawn().map_err(|e| run_error(&command, e))?;
-    pass_on(child).map_err(|e| run_error(&command, e))
+    let mut child = command.spawn().map_err(|e| run_error(&command, e))?;
+    pass_on(&mut child).map_err(|e| run_error(&command, e))?;
+    run(&mut child);
+    child.wait().map_err(|e| run_error(&command, e))
 }
 
-/// Wait for `child`, which zan has just started. A signal that came
-/// before the child existed did not reach it, so zan sends it to the
-/// child, once. A signal that comes later reaches the child through its
-/// process group, and zan does not send it again: a program with its own
-/// handler can take a second Ctrl+C as "stop at once".
+/// `child` has just started. A signal that came before it existed did not
+/// reach it, so zan sends it to the child, once. A signal that comes later
+/// reaches the child through its process group, and zan does not send it
+/// again: a program with its own handler can take a second Ctrl+C as "stop
+/// at once".
 #[cfg(unix)]
-fn pass_on(mut child: Child) -> io::Result<ExitStatus> {
+fn pass_on(child: &mut Child) -> io::Result<()> {
     let signal = CAUGHT.swap(0, Ordering::Relaxed);
     if signal != 0 {
         // zan sends nothing to a child that has ended.
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        if child.try_wait()?.is_some() {
+            return Ok(());
         }
         if let Ok(pid) = libc::pid_t::try_from(child.id()) {
             #[allow(unsafe_code, reason = "libc has no safe wrapper for kill")]
@@ -972,7 +1038,7 @@ fn pass_on(mut child: Child) -> io::Result<ExitStatus> {
             }
         }
     }
-    child.wait()
+    Ok(())
 }
 
 /// Give Ctrl+C and Ctrl+\ back the handlers that they had before
@@ -1054,18 +1120,20 @@ mod tests {
     fn a_signal_before_the_spawn_reaches_the_child_once() {
         use std::os::unix::process::ExitStatusExt as _;
         CAUGHT.store(libc::SIGTERM, Ordering::Relaxed);
-        let child = Command::new("sleep")
+        let mut child = Command::new("sleep")
             .arg("60")
             .spawn()
             .unwrap_or_else(|e| panic!("{e}"));
-        let status = pass_on(child).unwrap_or_else(|e| panic!("{e}"));
+        pass_on(&mut child).unwrap_or_else(|e| panic!("{e}"));
+        let status = child.wait().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(status.signal(), Some(libc::SIGTERM));
         assert_eq!(CAUGHT.load(Ordering::Relaxed), 0);
-        let child = Command::new("sh")
+        let mut child = Command::new("sh")
             .args(["-c", "exit 3"])
             .spawn()
             .unwrap_or_else(|e| panic!("{e}"));
-        let status = pass_on(child).unwrap_or_else(|e| panic!("{e}"));
+        pass_on(&mut child).unwrap_or_else(|e| panic!("{e}"));
+        let status = child.wait().unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(status.code(), Some(3));
     }
 
