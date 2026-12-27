@@ -7,9 +7,9 @@
 //!
 //! zan can compute this answer itself (see [`native`]). By default it does
 //! so only for the toolchain tags that the replay checked, and it runs Lake
-//! when it declines. When Lake answers with exit code 0, zan records the
-//! answer. The next time, zan gives the recorded
-//! answer and does not start Lake, if all the inputs of Lake are the same:
+//! when it declines. zan records its own answer, and an answer of Lake with
+//! exit code 0. The next time, zan gives the recorded answer, if all the
+//! inputs of Lake are the same:
 //!
 //! - the request: the arguments, the header and the environment variables
 //!   that Lake can read;
@@ -102,7 +102,7 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::{Command, ExitCode, Output, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -210,16 +210,7 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
         return Ok(Ran::Done(exit(wait(command)?)));
     };
 
-    let stdin = if request.header == Header::Stdin {
-        let mut bytes = Vec::new();
-        io::stdin()
-            .lock()
-            .read_to_end(&mut bytes)
-            .map_err(stdin_error)?;
-        Some(bytes)
-    } else {
-        None
-    };
+    let stdin = read_header(&request)?;
     let given = lake::environment(&lake.command);
     let name = request_name(&lake, &given, &request, stdin.as_deref());
     let file = lake.cwd.join(".lake/zan").join(RECORDS).join(&name);
@@ -231,23 +222,48 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
 
     let mode = native::Mode::get();
     let ours = || native_answer(&lake, &given, &request, stdin.as_deref(), mode, entered);
+    let recorded = || {
+        let code = from_record(&file, &key)?;
+        debug("from the record");
+        Some(Ran::Done(code))
+    };
+    // The record is faster than a new answer of zan. With `on`, zan
+    // computes its answer each time.
+    if mode == native::Mode::Default
+        && let Some(done) = recorded()
+    {
+        return Ok(done);
+    }
     if mode.answers() {
+        let begun = SystemTime::now();
         match ours() {
-            (Ok(answer), took) => {
+            (Ok(native::Answer { text, files }), took) => {
+                let code = lake::write_stdout(text.as_bytes());
+                if mode == native::Mode::Default && code == ExitCode::SUCCESS {
+                    let answer = Answer {
+                        stdout: text.as_bytes(),
+                        files: Some(files),
+                    };
+                    let run = begun..SystemTime::now();
+                    let at = Instant::now();
+                    let result = record(&lake, &given, &request, &file, answer, &key, &run);
+                    debug(&format!("{} ({:.1} ms)", outcome(result), ms(at.elapsed())));
+                }
                 debug(&format!("native: answered (zan {:.1} ms)", ms(took)));
-                return Ok(Ran::Done(lake::write_stdout(answer.as_bytes())));
+                return Ok(Ran::Done(code));
             }
             (Err(why), took) => debug(&format!("native: declined: {why} (zan {:.1} ms)", ms(took))),
         }
     }
     // In `check` mode zan computes its answer before Lake runs, and Lake
-    // always runs, also when the record is valid.
+    // always runs, also when the record is valid. With no mode, zan looked
+    // at the record before.
     let checked = (mode == native::Mode::Check).then(ours);
     if checked.is_none()
-        && let Some(code) = from_record(&file, &key)
+        && mode != native::Mode::Default
+        && let Some(done) = recorded()
     {
-        debug("from the record");
-        return Ok(Ran::Done(code));
+        return Ok(done);
     }
 
     let mut command = lake.command;
@@ -258,15 +274,7 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     // A source or configuration file that changes after this time can
     // change after Lake read it.
     let started = SystemTime::now();
-    let mut child = command.spawn().map_err(|e| run_error(&command, e))?;
-    if let (Some(bytes), Some(mut pipe)) = (&stdin, child.stdin.take()) {
-        // Lake reads all of stdin first. An error means that Lake stopped
-        // early, and its exit status tells why.
-        let _ = pipe.write_all(bytes);
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| run_error(&command, e))?;
+    let output = output_of(&mut command, stdin.as_deref())?;
     if let Some((ours, took)) = &checked {
         native::compare(
             &lake.cwd,
@@ -285,12 +293,38 @@ pub(crate) fn run(lake: Prepared, args: &[OsString]) -> Result<Ran, Diagnostic> 
     if output.status.success() {
         let lake = Prepared { command, ..lake };
         let run = started..SystemTime::now();
-        match record(&lake, &given, &request, &file, &output.stdout, &key, &run) {
-            Ok(()) => debug("recorded"),
-            Err(reason) => debug(&format!("not recorded: {}", reason.text())),
-        }
+        let answer = Answer {
+            stdout: &output.stdout,
+            files: None,
+        };
+        let result = record(&lake, &given, &request, &file, answer, &key, &run);
+        debug(&outcome(result));
     }
     Ok(Ran::Done(exit(output.status)))
+}
+
+/// The header on stdin, if the request has one.
+fn read_header(request: &Request) -> Result<Option<Vec<u8>>, Diagnostic> {
+    if request.header != Header::Stdin {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .read_to_end(&mut bytes)
+        .map_err(stdin_error)?;
+    Ok(Some(bytes))
+}
+
+/// Run Lake with the header `stdin`, and wait for its output.
+fn output_of(command: &mut Command, stdin: Option<&[u8]>) -> Result<Output, Diagnostic> {
+    let mut child = command.spawn().map_err(|e| run_error(command, e))?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // Lake reads all of stdin first. An error means that Lake stopped
+        // early, and its exit status tells why.
+        let _ = pipe.write_all(bytes);
+    }
+    child.wait_with_output().map_err(|e| run_error(command, e))
 }
 
 /// With this variable set, the proxy tells on stderr if it recorded the
@@ -309,7 +343,7 @@ fn native_answer(
     stdin: Option<&[u8]>,
     mode: native::Mode,
     entered: Instant,
-) -> (Result<String, native::Decline>, Duration) {
+) -> (Result<native::Answer, native::Decline>, Duration) {
     let begun = Instant::now();
     let mut split = native::Split::new();
     let ours = native::answer(lake, given, request, stdin, mode, &mut split);
@@ -367,9 +401,26 @@ impl Skip {
     }
 }
 
-/// Record the answer `stdout` of Lake in `file`, if zan can know all its
-/// inputs. `key` is the key before Lake ran, and `run` is the time from
-/// the start to the end of Lake.
+/// The text of the result of [`record`], for [`debug`].
+fn outcome(result: Result<(), Skip>) -> Cow<'static, str> {
+    match result {
+        Ok(()) => "recorded".into(),
+        Err(reason) => format!("not recorded: {}", reason.text()).into(),
+    }
+}
+
+/// An answer to record.
+struct Answer<'a> {
+    /// The bytes of the answer.
+    stdout: &'a [u8],
+    /// The files that the answer of zan depends on. `None` for an answer
+    /// of Lake: zan then finds them (see [`answer_files`]).
+    files: Option<Vec<PathBuf>>,
+}
+
+/// Record the answer `answer` of Lake or of zan in `file`, if zan can know
+/// all its inputs. `key` is the key before Lake ran, and `run` is the time
+/// from the start to the end of Lake.
 ///
 /// zan does not record the answer if a source or configuration file
 /// changed while Lake ran, or less than [`RACY`] before it started (its
@@ -379,7 +430,7 @@ fn record(
     given: &BTreeMap<OsString, OsString>,
     request: &Request,
     file: &Path,
-    stdout: &[u8],
+    answer: Answer<'_>,
     key: &str,
     run: &Range<SystemTime>,
 ) -> Result<(), Skip> {
@@ -390,10 +441,12 @@ fn record(
     packages.sort();
     packages.dedup();
     let core = lake.dir.join("lib/lean");
-    let Some(mut files) = serde_json::from_slice::<Value>(stdout)
-        .ok()
-        .and_then(|answer| answer_files(&answer, &packages, &core))
-    else {
+    let Answer { stdout, files } = answer;
+    let files = files.or_else(|| {
+        let answer = serde_json::from_slice::<Value>(stdout).ok()?;
+        answer_files(&answer, &packages, &core)
+    });
+    let Some(mut files) = files else {
         return Err(Skip::Answer);
     };
     if let Header::File = request.header {
