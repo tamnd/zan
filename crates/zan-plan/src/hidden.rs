@@ -1,6 +1,6 @@
 //! What Lake's `translate-config` does not show of a `lakefile.lean`.
 //!
-//! When zan cannot run the probe (on Windows, for example), Lake's
+//! When zan cannot build or start the probe, Lake's
 //! `translate-config` reads each lakefile. Its output has each field of
 //! the packages, libraries, executables, input files and input
 //! directories, except `nativeFacets` (`genToToml` in

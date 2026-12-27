@@ -56,11 +56,6 @@ pub enum Error {
         /// The Lean release, if zan knows it.
         release: Option<String>,
     },
-    /// The probe cannot run on this operating system yet.
-    Unsupported {
-        /// The operating system, as in `std::env::consts::OS`.
-        os: &'static str,
-    },
     /// The directory is not a toolchain that zan can read.
     Toolchain {
         /// The toolchain directory.
@@ -86,6 +81,12 @@ pub enum Error {
         status: Option<i32>,
         /// The end of the probe's standard error.
         stderr: String,
+    },
+    /// zan could not build or start the probe a short time ago, so it asks
+    /// Lake and does not try again yet.
+    Later {
+        /// What failed at the last try.
+        why: String,
     },
     /// The probe could not evaluate the lakefile.
     Eval {
@@ -164,7 +165,6 @@ impl Error {
     pub fn code(&self) -> Code {
         match self {
             Error::UnknownToolchain { .. }
-            | Error::Unsupported { .. }
             | Error::Eval { .. }
             | Error::Lake { .. }
             | Error::Limit { .. } => Code::LakefileEval,
@@ -172,7 +172,10 @@ impl Error {
             Error::Compile { .. } => Code::NativeFailed,
             Error::Sandbox { .. } => Code::LakefileSandbox,
             Error::Output { .. } => Code::ToolOutput,
-            Error::Toolchain { .. } | Error::Start { .. } | Error::Request { .. } => Code::Internal,
+            Error::Toolchain { .. }
+            | Error::Start { .. }
+            | Error::Later { .. }
+            | Error::Request { .. } => Code::Internal,
             Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
             Error::Io { source, .. } => Code::of_io(source),
@@ -265,7 +268,6 @@ impl fmt::Display for Error {
                     "zan has no lakefile probe for the toolchain with Lean commit {githash}"
                 ),
             },
-            Error::Unsupported { os } => write!(f, "zan cannot run the lakefile probe on {os}"),
             Error::Toolchain { dir, message } => {
                 write!(
                     f,
@@ -297,6 +299,10 @@ impl fmt::Display for Error {
                     program.display()
                 ),
             },
+            Error::Later { why } => write!(
+                f,
+                "zan tries its lakefile probe again later. The last try failed: {why}"
+            ),
             Error::Eval { file, status, .. } => match status {
                 Some(code) => write!(
                     f,

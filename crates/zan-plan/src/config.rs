@@ -62,7 +62,7 @@ impl<'a> Reader<'a> {
     }
 
     /// A reader that asks Lake's `translate-config` for each lakefile, as
-    /// zan does when it cannot run the probe (on Windows, for example).
+    /// zan does when it cannot build or start the probe.
     /// `zan-dev partial-diff` compares the two.
     pub fn with_lake(probe: &'a Probe, toolchain: &'a zan_probe::Toolchain) -> Self {
         Reader {
