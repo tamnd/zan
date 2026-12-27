@@ -572,10 +572,23 @@ fn zan_build_gives_jobs_to_lake_as_lean_num_threads() {
     // Lake has no limit for the memory, and zan says so.
     let err = build(&["--mem", "50%"], &[]);
     assert!(err.contains("note: Lake does the build"), "{err}");
+    // The option is stronger than the variable.
+    let native = [("ZAN_BUILD_ENGINE", "native")];
+    let note = "not the engine of zan";
+    assert!(build(&[], &native).contains(note));
+    assert!(build(&["--engine", "native"], &[]).contains(note));
+    assert!(!build(&["--engine", "lake"], &native).contains(note));
     // There is no build with no job.
     let out = home
         .command(Path::new(BIN), &project, &[])
         .args(["build", "-j", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    // Lake cannot check its own build.
+    let out = home
+        .command(Path::new(BIN), &project, &[])
+        .args(["build", "--verify-with-lake"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));

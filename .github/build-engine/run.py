@@ -427,8 +427,11 @@ def compare_case(zan, lake, src, case, spec, where, row):
         raise Failure(f"zan must build some modules and find some up to date:\n{zan_side['log']}")
     if name == "clean":
         before = build_files(case, ["w", "dep"])
-        done = run([zan, "build"], cwd=case / "w", env=zan_env(), check=False)
+        verify = [zan, "build", "--engine", "native", "--verify-with-lake"]
+        done = run(verify, cwd=case / "w", env=lake_env(), check=False)
         built, _ = counts(done.stdout + done.stderr)
+        if "Lake agrees" not in done.stderr:
+            raise Failure(f"zan did not ask Lake:\n{done.stdout}{done.stderr}")
         if done.returncode != 0 or built != 0 or FALLBACK in done.stderr:
             raise Failure(f"the second zan build did work:\n{done.stdout}{done.stderr}")
         if build_files(case, ["w", "dep"]) != before:

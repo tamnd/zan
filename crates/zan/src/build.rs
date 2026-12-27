@@ -21,7 +21,7 @@
 //! With `--timings`, zan writes a report of the time of each module (see
 //! the `timings` module). Lake then prints one line for each module.
 //!
-//! With `ZAN_BUILD_ENGINE=native`, zan builds the modules of the plan
+//! With `--engine native` or `ZAN_BUILD_ENGINE=native`, zan builds the modules of the plan
 //! itself when it can, and Lake does not run (see the `engine` module).
 //!
 //! With a manifest, `lake build` writes neither `lake-manifest.json` nor
@@ -47,12 +47,16 @@ use crate::timings::Recorder;
 
 /// `zan build TARGETS`.
 pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
+    let native = match crate::engine::is_on(args) {
+        Ok(native) => native,
+        Err(diagnostic) => return out.finish(Err(diagnostic)),
+    };
     let recorder = args.timings.then(Recorder::new);
     let (mut root, mut allow, mut planned) = match gated(args, global, out) {
         Ok(gated) => gated,
         Err(diagnostic) => return out.finish(Err(diagnostic)),
     };
-    if !crate::engine::is_on()
+    if !native
         && global.verbose == 0
         && planned
             .as_deref()
@@ -64,27 +68,38 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
     // With the engine on, Lake holds the build lock shared until it stops.
     let mut lock = None;
     let mut held = None;
-    while crate::engine::is_on() {
-        let what = (args, held.take());
-        let plan = planned.as_deref();
-        match crate::engine::build(&root, plan, what, recorder.as_ref(), global, out) {
-            Ok(Ran::Done(code)) => {
-                report(recorder, &root, plan, out);
-                return code;
+    if native {
+        loop {
+            let what = (args, held.take());
+            let plan = planned.as_deref();
+            match crate::engine::build(&root, plan, what, recorder.as_ref(), global, out) {
+                Ok(Ran::Done(true)) if args.engine.verify_with_lake => {
+                    report(recorder, &root, plan, out);
+                    return out.finish(crate::engine::verify(&root, args, global, out));
+                }
+                Ok(Ran::Done(success)) => {
+                    report(recorder, &root, plan, out);
+                    return if success {
+                        Exit::Success
+                    } else {
+                        Exit::Failure
+                    }
+                    .into();
+                }
+                Ok(Ran::Lake(kept)) => {
+                    lock = kept;
+                    break;
+                }
+                // Another build ran while zan waited. Plan again with the lock.
+                Ok(Ran::Again(kept)) => {
+                    held = Some(kept);
+                    (root, allow, planned) = match gated(args, global, out) {
+                        Ok(gated) => gated,
+                        Err(diagnostic) => return out.finish(Err(diagnostic)),
+                    };
+                }
+                Err(diagnostic) => return out.finish(Err(diagnostic)),
             }
-            Ok(Ran::Lake(kept)) => {
-                lock = kept;
-                break;
-            }
-            // Another build ran while zan waited. Plan again with the lock.
-            Ok(Ran::Again(kept)) => {
-                held = Some(kept);
-                (root, allow, planned) = match gated(args, global, out) {
-                    Ok(gated) => gated,
-                    Err(diagnostic) => return out.finish(Err(diagnostic)),
-                };
-            }
-            Err(diagnostic) => return out.finish(Err(diagnostic)),
         }
     }
     let planned = planned.as_deref();

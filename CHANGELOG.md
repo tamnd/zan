@@ -13,6 +13,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan build --fail-fast` stops at the first module that fails. `--keep-going` builds all that does not need the failed module, which is also the default. With Lake, `--fail-fast` needs Lean v4.35.0 or later.
 - `zan build --timings` writes a report of the build to `.lake/zan/timings.html`. It shows when each module was built, how long it took, why it was built, and the longest chain of imports. The same data is in `timings.json`.
 - `--mem SIZE` or `ZAN_MEM` sets how much memory the Lean processes of a build can use, for example `--mem 16GiB`. The default is 80% of the free memory. Only the preview build engine (`ZAN_BUILD_ENGINE=native`) has this limit, Lake does not.
+- Preview: `zan build --engine native` turns on the build engine of zan, as `ZAN_BUILD_ENGINE=native` does. With `--verify-with-lake`, zan then asks Lake if it would build something again, and fails if it would.
 
 ## 0.3.0 - 2026-12-28
 
