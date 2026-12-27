@@ -36,6 +36,7 @@
 
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
+mod children;
 mod config;
 mod engine;
 mod error;

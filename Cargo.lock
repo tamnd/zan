@@ -2040,6 +2040,7 @@ dependencies = [
 name = "zan-build"
 version = "0.3.0"
 dependencies = [
+ "rustix",
  "serde_json",
  "tempfile",
  "zan-errors",

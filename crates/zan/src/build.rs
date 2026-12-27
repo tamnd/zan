@@ -14,6 +14,10 @@
 //! zan says so and Lake does not run (see the `noop` module). With
 //! `--verbose`, Lake always runs.
 //!
+//! A module that fails does not stop the other modules: this is what Lake
+//! does, and `--keep-going` says it. With `--fail-fast`, zan gives the same
+//! option to Lake.
+//!
 //! With `ZAN_BUILD_ENGINE=native`, zan builds the modules of the plan
 //! itself when it can, and Lake does not run (see the `engine` module).
 //!
@@ -28,7 +32,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use zan_cli::args::{BuildArgs, GlobalArgs};
-use zan_errors::{Diagnostic, Exit};
+use zan_errors::{Code, Diagnostic, Exit};
+use zan_version::LeanRelease;
 
 use crate::Output;
 use crate::engine::Ran;
@@ -38,14 +43,8 @@ use crate::plan::{Lakefiles, Project};
 
 /// `zan build TARGETS`.
 pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCode {
-    for (set, flag) in [
-        (args.keep_going, "--keep-going"),
-        (args.fail_fast, "--fail-fast"),
-        (args.timings, "--timings"),
-    ] {
-        if set {
-            return out.error(&crate::missing(&format!("zan build {flag}")), Exit::Usage);
-        }
+    if args.timings {
+        return out.error(&crate::missing("zan build --timings"), Exit::Usage);
     }
     let (mut root, mut allow, mut planned) = match gated(args, global, out) {
         Ok(gated) => gated,
@@ -63,8 +62,8 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
     let mut lock = None;
     let mut held = None;
     while crate::engine::is_on() {
-        let targets = (args.targets.as_slice(), held.take());
-        match crate::engine::build(&root, planned.as_deref(), targets, global, out) {
+        let what = (args, held.take());
+        match crate::engine::build(&root, planned.as_deref(), what, global, out) {
             Ok(Ran::Done(code)) => return code,
             Ok(Ran::Lake(kept)) => {
                 lock = kept;
@@ -81,8 +80,14 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
             Err(diagnostic) => return out.finish(Err(diagnostic)),
         }
     }
-    drop(planned);
+    let tag = planned.map(|planned| planned.project.loaded.workspace.tag.clone());
     let mut words = vec!["build"];
+    if args.fail_fast {
+        if let Some(diagnostic) = tag.as_deref().and_then(no_fail_fast) {
+            return out.finish(Err(diagnostic));
+        }
+        words.push("--fail-fast");
+    }
     words.extend(args.targets.iter().map(String::as_str));
     let vars = build_vars(global);
     let vars = vars_of(&vars);
@@ -100,6 +105,27 @@ pub(crate) fn run(args: &BuildArgs, global: &GlobalArgs, out: &Output) -> ExitCo
         Ok(status) => crate::proxy::exit(status),
         Err(diagnostic) => out.finish(Err(diagnostic)),
     }
+}
+
+/// The first Lean release whose Lake has `--fail-fast`.
+const FAIL_FAST: &str = "v4.35.0-rc1";
+
+/// The error if the Lake of the Lean release `tag` has no `--fail-fast`.
+/// For a tag that is not a version, Lake itself says it.
+fn no_fail_fast(tag: &str) -> Option<Diagnostic> {
+    let packed = |tag| LeanRelease::parse(tag).packed();
+    if packed(tag)? >= packed(FAIL_FAST)? {
+        return None;
+    }
+    Some(
+        Diagnostic::new(
+            Code::LeanTooOld,
+            format!("the Lake of Lean {tag} cannot stop at the first failure"),
+        )
+        .detail("Lake has `--fail-fast` from Lean v4.35.0")
+        .hint("Run `zan build` with no `--fail-fast`")
+        .exit(Exit::Usage),
+    )
 }
 
 /// What [`gated`] gives: the directory where Lake runs, the packages that
@@ -343,4 +369,26 @@ pub(crate) fn cannot_plan(out: &Output, why: &str) {
     out.warn(&format!(
         "zan cannot plan the build, so it does not check it: {why}"
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_lake_has_no_fail_fast() {
+        for tag in ["v4.30.0", "v4.34.1"] {
+            let diagnostic = no_fail_fast(tag).unwrap();
+            assert_eq!(diagnostic.code(), Code::LeanTooOld);
+            assert!(diagnostic.message().contains(tag));
+        }
+        for tag in [
+            "v4.35.0-rc1",
+            "v4.35.0",
+            "v4.38.0-rc2",
+            "nightly-2026-12-01",
+        ] {
+            assert!(no_fail_fast(tag).is_none(), "{tag}");
+        }
+    }
 }

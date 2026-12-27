@@ -1,0 +1,219 @@
+//! The `lean` processes that run now, and how the engine stops them.
+//!
+//! With `fail_fast`, the first module that fails stops the build
+//! ([`Children::stop`]): no new process starts, and the running ones get
+//! `SIGTERM`. A process that still runs after [`GRACE`] gets `SIGKILL`.
+//! Lake lets the running processes finish.
+
+use std::io::{self, Read as _};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// The time that a process has to end after `SIGTERM`.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// The processes that run now.
+#[derive(Debug, Default)]
+pub(crate) struct Children {
+    state: Mutex<State>,
+    /// Wakes [`Children::stop`] when a process ends.
+    ended: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    stopping: bool,
+    /// The process IDs. The engine waits for a process only after it is
+    /// out of this list, so an ID here is never the ID of a new process.
+    running: Vec<u32>,
+}
+
+/// What a process gave.
+#[derive(Debug)]
+pub(crate) struct Output {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
+
+impl Children {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Run `command` to its end and keep its output. `None` if
+    /// [`Children::stop`] ended the process, or if it came first.
+    pub(crate) fn run(&self, command: &mut Command) -> io::Result<Option<Output>> {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = {
+            let mut state = self.lock();
+            if state.stopping {
+                return Ok(None);
+            }
+            let child = command.spawn()?;
+            state.running.push(child.id());
+            child
+        };
+        let output = read(&mut child);
+        // A process that closed its output is about to end, so `stop` does
+        // not need it any more.
+        let stopping = {
+            let mut state = self.lock();
+            state.running.retain(|&id| id != child.id());
+            self.ended.notify_all();
+            state.stopping
+        };
+        let status = child.wait()?;
+        let (stdout, stderr) = output?;
+        if stopping && is_stopped(status) {
+            return Ok(None);
+        }
+        Ok(Some(Output {
+            status,
+            stdout,
+            stderr,
+        }))
+    }
+
+    /// Stop the running processes, and let no new one start.
+    pub(crate) fn stop(&self) {
+        let mut state = self.lock();
+        state.stopping = true;
+        signal(&state.running, End::Ask);
+        let (state, _) = self
+            .ended
+            .wait_timeout_while(state, GRACE, |state| !state.running.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        signal(&state.running, End::Force);
+    }
+}
+
+/// Read all that `child` writes to its two pipes.
+fn read(child: &mut Child) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    std::thread::scope(|scope| {
+        let errors = scope.spawn(|| match err {
+            Some(mut pipe) => pipe.read_to_end(&mut stderr),
+            None => Ok(0),
+        });
+        let read = match out {
+            Some(mut pipe) => pipe.read_to_end(&mut stdout),
+            None => Ok(0),
+        };
+        let errors = errors
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the reader of stderr panicked")));
+        read.and(errors)
+    })?;
+    Ok((stdout, stderr))
+}
+
+/// How to end a process.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    /// `SIGTERM`.
+    Ask,
+    /// `SIGKILL`.
+    Force,
+}
+
+#[cfg(unix)]
+fn signal(ids: &[u32], end: End) {
+    use rustix::process::{Pid, Signal, kill_process};
+    let signal = match end {
+        End::Ask => Signal::TERM,
+        End::Force => Signal::KILL,
+    };
+    let ids = ids.iter().filter_map(|&id| i32::try_from(id).ok());
+    for pid in ids.filter_map(Pid::from_raw) {
+        // The process can be gone already.
+        let _ = kill_process(pid, signal);
+    }
+}
+
+/// Whether a signal of [`signal`] ended the process.
+#[cfg(unix)]
+fn is_stopped(status: ExitStatus) -> bool {
+    use rustix::process::Signal;
+    use std::os::unix::process::ExitStatusExt as _;
+    let signals = [Signal::TERM, Signal::KILL].map(Signal::as_raw);
+    status.signal().is_some_and(|n| signals.contains(&n))
+}
+
+// The engine does not run on Windows, so the processes just finish here.
+#[cfg(not(unix))]
+fn signal(_ids: &[u32], _end: End) {}
+
+#[cfg(not(unix))]
+fn is_stopped(_status: ExitStatus) -> bool {
+    false
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn the_output_of_both_pipes_is_kept() {
+        let children = Children::default();
+        let output = children
+            .run(&mut sh("echo out; echo err >&2; exit 3"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+        assert_eq!(children.lock().running, [0_u32; 0]);
+    }
+
+    #[test]
+    fn a_stop_ends_the_running_process_and_lets_no_other_start() {
+        let children = Children::default();
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| children.run(&mut sh("exec sleep 600")));
+            while children.lock().running.is_empty() {
+                std::thread::yield_now();
+            }
+            children.stop();
+            assert!(run.join().unwrap().unwrap().is_none());
+        });
+        assert!(children.run(&mut sh("exit 0")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_process_that_ignores_the_first_signal_is_killed() {
+        let children = Children::default();
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        // A signal that a shell ignores stays ignored after `exec`.
+        let script = format!("trap '' TERM; : > '{}'; exec sleep 600", ready.display());
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| children.run(&mut sh(&script)));
+            while !ready.exists() {
+                std::thread::yield_now();
+            }
+            children.stop();
+            assert!(run.join().unwrap().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn a_process_that_ends_by_itself_keeps_its_result() {
+        let children = Children::default();
+        children.lock().stopping = true;
+        assert!(!is_stopped(sh("exit 1").status().unwrap()));
+        assert!(is_stopped(sh("kill -TERM $$").status().unwrap()));
+    }
+}

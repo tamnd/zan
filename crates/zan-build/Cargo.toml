@@ -19,6 +19,9 @@ zan-hash.workspace = true
 zan-imports.workspace = true
 zan-trace.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

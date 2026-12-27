@@ -16,9 +16,11 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde_json::{Map, Value};
+
+use crate::children::Children;
 
 /// The level of a log entry (`LogLevel`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -300,24 +302,26 @@ pub(crate) struct Run {
 }
 
 /// Run `lean` with `args` and exactly the environment `env`, in `cwd`.
+/// `None` if the build stopped before `lean` ended by itself.
 pub(crate) fn run(
+    children: &Children,
     lean: &Path,
     args: &[String],
     env: &[(OsString, OsString)],
     cwd: &Path,
-) -> std::io::Result<Run> {
-    let output = Command::new(lean)
+) -> std::io::Result<Option<Run>> {
+    let mut command = Command::new(lean);
+    command
         .args(args)
         .env_clear()
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()?;
-    Ok(Run {
+        .current_dir(cwd);
+    let output = children.run(&mut command)?;
+    Ok(output.map(|output| Run {
         code: exit_code(output.status),
         stdout: output.stdout,
         stderr: output.stderr,
-    })
+    }))
 }
 
 /// The error that Lake logs when the output of `lean` is not UTF-8. Lake
