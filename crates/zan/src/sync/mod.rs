@@ -291,6 +291,18 @@ fn sources(
     result
 }
 
+/// Check out the pin of each Git package of `manifest` in the new project
+/// `ws`, which zan made itself. The manifest does not change.
+pub(crate) fn checkout_pins(
+    ws: &Path,
+    manifest: &Manifest,
+    store: &Store,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    sources(ws, manifest, None, store, &mut Done::default(), global, out)
+}
+
 /// The packages whose pin is neither the `HEAD` of the clone
 /// nor in the Git store. This starts no git.
 fn not_here<'p>(

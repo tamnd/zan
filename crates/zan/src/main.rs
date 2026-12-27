@@ -230,7 +230,12 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Check(args) => lint::run(lint::Tool::Check, &args, &cli.global, &out),
         Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
         Command::Watch(args) => watch::run(&args, &cli.global, &out),
-        Command::Tool(ToolCommand::Run { tool, args }) => tool::run(&tool, &args, &cli.global),
+        Command::Tool(ToolCommand::Run {
+            tool,
+            exe,
+            yes,
+            args,
+        }) => tool::run(&tool, (exe.as_deref(), yes), &args, &cli.global),
         Command::Pack(args) => out.finish(pack::run(&args, &cli.global, &out)),
         command => not_available(&command.path(), &out),
     }

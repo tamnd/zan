@@ -7,6 +7,10 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
+use clap::{Arg, CommandFactory as _};
+
+use crate::args::Cli;
+
 /// The behaviour that the program name selects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Personality {
@@ -87,19 +91,64 @@ pub fn take_toolchain_override(args: &mut Vec<OsString>) -> Result<Option<String
     Ok(Some(name))
 }
 
-/// Rewrites `zanx <tool> [args]` as `zan tool run <tool> -- [args]`, and
-/// `zanx +<toolchain> <tool>` as `zan +<toolchain> tool run <tool> --`.
+/// Rewrites `zanx [options] <tool> [args]` as
+/// `zan tool run [options] <tool> -- [args]`, and `zanx +<toolchain> <tool>`
+/// as `zan +<toolchain> tool run <tool> --`.
 pub fn zanx_to_zan(args: Vec<OsString>) -> Vec<OsString> {
     let mut iter = args.into_iter().skip(1).peekable();
     let mut out: Vec<OsString> = vec!["zan".into()];
     out.extend(iter.next_if(|arg| arg.as_encoded_bytes().first() == Some(&b'+')));
     out.extend(["tool".into(), "run".into()]);
+    let mut options = None;
+    while let Some(option) = iter.next_if(|arg| arg.as_encoded_bytes().first() == Some(&b'-')) {
+        if option == "--" {
+            break;
+        }
+        let value = takes_next(options.get_or_insert_with(tool_run_options), &option);
+        out.push(option);
+        if value {
+            out.extend(iter.next());
+        }
+    }
     if let Some(tool) = iter.next() {
         out.push(tool);
         out.push("--".into());
         out.extend(iter);
     }
     out
+}
+
+/// The options of `zan tool run`, with the options for all commands.
+fn tool_run_options() -> Vec<Arg> {
+    let mut zan = Cli::command();
+    zan.build();
+    zan.find_subcommand("tool")
+        .and_then(|tool| tool.find_subcommand("run"))
+        .map_or_default(|run| run.get_arguments().cloned().collect())
+}
+
+/// Whether the value of `option` is the next word: `--exe NAME` or `-C DIR`,
+/// but not `--exe=NAME` or `-CDIR`.
+fn takes_next(options: &[Arg], option: &OsStr) -> bool {
+    let Some(text) = option.to_str() else {
+        return false;
+    };
+    let takes = |arg: &Arg| arg.get_action().takes_values();
+    if let Some(long) = text.strip_prefix("--") {
+        return options
+            .iter()
+            .any(|o| o.get_long() == Some(long) && takes(o));
+    }
+    let mut letters = text.chars().skip(1);
+    while let Some(letter) = letters.next() {
+        if options
+            .iter()
+            .any(|o| o.get_short() == Some(letter) && takes(o))
+        {
+            return letters.next().is_none();
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -167,5 +216,38 @@ mod tests {
             args(&["zan", "+v4.36.0", "tool", "run", "repl", "--", "+x"])
         );
         assert_eq!(zanx_to_zan(args(&["zanx"])), args(&["zan", "tool", "run"]));
+    }
+
+    #[test]
+    fn zanx_with_options_before_the_tool() {
+        for (given, options) in [
+            (&["--yes"][..], &["--yes"][..]),
+            (&["-y", "--exe", "x"], &["-y", "--exe", "x"]),
+            (&["--exe=x"], &["--exe=x"]),
+            (&["--offline", "-C", "dir"], &["--offline", "-C", "dir"]),
+            (&["-Cdir"], &["-Cdir"]),
+            (&["-qyC", "dir"], &["-qyC", "dir"]),
+            (&["--color", "never", "-q"], &["--color", "never", "-q"]),
+            (&["--exe", "-x", "--"], &["--exe", "-x"]),
+            (&["--no-such-option"], &["--no-such-option"]),
+        ] {
+            assert_eq!(
+                zanx_to_zan(args(&[&["zanx"], given, &["a/b", "-x", "--yes"]].concat())),
+                args(
+                    &[
+                        &["zan", "tool", "run"],
+                        options,
+                        &["a/b", "--", "-x", "--yes"]
+                    ]
+                    .concat()
+                )
+            );
+        }
+        for only in ["--help", "--version", "-h"] {
+            assert_eq!(
+                zanx_to_zan(args(&["zanx", only])),
+                args(&["zan", "tool", "run", only])
+            );
+        }
     }
 }

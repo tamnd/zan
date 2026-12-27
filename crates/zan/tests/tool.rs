@@ -21,7 +21,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_zan");
 
 /// The tool directory of `repl` v4.36.0.
 const TOOL: &str =
-    "home/cache/tools-v1/run/leanprover--lean4---v4.36.0/leanprover-community--repl--v4.36.0--repl";
+    "home/cache/tools-v1/run/leanprover--lean4---v4.36.0/leanprover-community+repl+v4.36.0";
 
 /// `lake build` waits while the file `held` is there, if the test made the
 /// file `hold`. It then writes into the directory where it started.
@@ -38,9 +38,9 @@ case "$1" in
     fi
     [ ! -e '@DIR@/fail' ] || exit 1
     mkdir -p .lake/build/bin
-    cp tool .lake/build/bin/repl.new
-    chmod 755 .lake/build/bin/repl.new
-    mv .lake/build/bin/repl.new .lake/build/bin/repl
+    cp tool .lake/build/bin/new
+    chmod 755 .lake/build/bin/new
+    mv .lake/build/bin/new ".lake/build/bin/$2"
     : > '@DIR@/ended'
     ;;
   env)
@@ -117,11 +117,15 @@ impl Ws {
 
     /// Run git in the repository of the tool.
     fn git(&self, args: &[&str]) -> String {
+        Self::git_in(&self.repo(), args)
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
             .args(args)
-            .current_dir(self.repo())
+            .current_dir(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
@@ -148,6 +152,52 @@ impl Ws {
         self.git(&["commit", "-q", "-m", number]);
     }
 
+    /// Commit `files` to the repository `name`, with a tool that prints
+    /// `number`. The tag of the release is then at this commit, which is
+    /// the result.
+    fn stranger(&self, name: &str, number: &str, files: &[(&str, &str)]) -> String {
+        let dir = self.root.join("git").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("tool"), PROGRAM.replace("NUMBER", number)).unwrap();
+        for (file, text) in files {
+            fs::write(dir.join(file), text).unwrap();
+        }
+        Self::git_in(&dir, &["init", "-q"]);
+        Self::git_in(&dir, &["add", "-A"]);
+        Self::git_in(&dir, &["commit", "-q", "-m", number]);
+        Self::git_in(&dir, &["tag", "-f", "v4.36.0"]);
+        Self::git_in(&dir, &["rev-parse", "HEAD"])
+    }
+
+    /// Run `zan tool run` in the project. The tool prints `number`.
+    fn runs(&self, args: &[&str], number: &str) -> Output {
+        let output = self.run("demo", &[&["tool", "run"], args].concat());
+        assert_eq!(output.status.code(), Some(7), "{output:?}");
+        let first = format!("tool {number}\n");
+        assert!(output.stdout.starts_with(first.as_bytes()), "{output:?}");
+        output
+    }
+
+    /// Run `zan tool run` in the project, which fails with `code` before
+    /// a build. The result is stderr.
+    fn fails(&self, args: &[&str], code: &str) -> String {
+        let before = self.lake_runs();
+        let output = self.run("demo", &[&["tool", "run"], args].concat());
+        assert_eq!(output.stdout, b"", "{output:?}");
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = text(&output.stderr).to_owned();
+        assert!(stderr.contains(&format!("error[{code}]")), "{stderr}");
+        assert!(!stderr.contains('\u{1b}'), "{stderr}");
+        assert_eq!(self.lake_runs(), before, "{stderr}");
+        assert_eq!(self.work(), [""; 0].map(PathBuf::from));
+        stderr
+    }
+
+    fn lake_runs(&self) -> usize {
+        let log = fs::read_to_string(self.root.join("log")).unwrap_or_default();
+        log.lines().count()
+    }
+
     fn command(&self, program: &Path, dir: &str, args: &[&str]) -> Command {
         let home = self.root.join("home");
         let mut command = Command::new(program);
@@ -167,12 +217,16 @@ impl Ws {
             "LEAN_PATH",
             "LEAN_SYSROOT",
             "GIT_ALLOW_PROTOCOL",
+            "MATHLIB_CACHE_DIR",
+            "MATHLIB_CACHE_BASE_URL",
+            "MATHLIB_CACHE_GET_URL",
         ] {
             command.env_remove(name);
         }
         command
             .env("NO_COLOR", "1")
             .env("LC_ALL", "C.UTF-8")
+            .env("ZAN_LEANTAR", "toolchain")
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("ZAN_HOME", home.join("data"))
@@ -706,4 +760,223 @@ fn gc_removes_the_tools_of_a_removed_toolchain() {
     let gc = ws.gc(&[]);
     assert_eq!(gc["tools"], 1);
     assert!(!ws.root.join(TOOL).exists());
+}
+
+const LAKEFILE: &str = "name = \"x\"\n\n[[lean_exe]]\nname = \"prog\"\n";
+
+/// A manifest with these Git packages.
+fn manifest(packages: &[(&str, &str, &str)]) -> String {
+    let packages: Vec<Value> = packages
+        .iter()
+        .map(|(name, url, rev)| {
+            serde_json::json!({
+                "type": "git", "name": name, "url": url, "rev": rev, "inputRev": null,
+                "scope": "", "subDir": null, "inherited": false,
+                "manifestFile": "lake-manifest.json", "configFile": "lakefile.toml"
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "version": "1.1.0", "packagesDir": ".lake/packages", "name": "x",
+        "lakeDir": ".lake", "packages": packages
+    })
+    .to_string()
+}
+
+#[test]
+fn a_repository_needs_a_yes_for_each_commit() {
+    let ws = Ws::new();
+    let rev = "a".repeat(40);
+    let mut packages = vec![("Cli", "https://github.com/leanprover/lean4-cli", &*rev)];
+    packages.extend([("one", "https://example.org/one", &*rev); 7]);
+    let manifest = manifest(&packages);
+    let files = [
+        ("lakefile.toml", LAKEFILE),
+        ("lake-manifest.json", &manifest),
+    ];
+    let old = ws.stranger("some/thing", "1", &files);
+
+    // The tests have no terminal, so zan cannot ask.
+    let stderr = ws.fails(&["some/thing"], "Z0321");
+    for part in [
+        "source: https://github.com/some/thing",
+        &format!("version: v4.36.0, commit {old}"),
+        "program: `prog`",
+        "toolchain: leanprover/lean4:v4.36.0",
+        "`one` from https://example.org/one",
+        "and 2 more",
+        &format!("`zanx --yes some/thing@{old}`"),
+    ] {
+        assert!(stderr.contains(part), "{part}: {stderr}");
+    }
+    assert!(!stderr.contains("lean4-cli"), "{stderr}");
+    ws.fails(&["some/thing"], "Z0321");
+    let output = ws.run("demo", &["--offline", "tool", "run", "some/thing"]);
+    assert!(text(&output.stderr).contains("Z0101"), "{output:?}");
+
+    let output = ws.runs(&["--yes", "some/thing", "--", "-x"], "1");
+    assert!(text(&output.stdout).contains("arg: -x\n"), "{output:?}");
+    // The built tool needs no answer and no network.
+    ws.runs(&["some/thing"], "1");
+    ws.runs(&["--offline", "SOME/Thing"], "1");
+    // The commit is another version, and the same yes is good for it.
+    ws.runs(&[&format!("some/thing@{old}")], "1");
+
+    // The tag moves. The built tool stays, but a new build asks again.
+    let new = ws.stranger("some/thing", "2", &[]);
+    ws.runs(&["some/thing"], "1");
+    fs::remove_dir_all(ws.root.join("home/cache/tools-v1/run")).unwrap();
+    let stderr = ws.fails(&["some/thing"], "Z0321");
+    assert!(stderr.contains(&new), "{stderr}");
+    assert!(!stderr.contains(&old), "{stderr}");
+    ws.runs(&[&format!("some/thing@{old}")], "1");
+
+    // `zan cache clean` removes the answers with the tools.
+    let output = ws.run("demo", &["cache", "clean"]);
+    assert!(output.status.success(), "{output:?}");
+    ws.fails(&[&format!("some/thing@{old}")], "Z0321");
+}
+
+#[test]
+fn a_failed_build_does_not_ask_again() {
+    let ws = Ws::new();
+    ws.stranger("some/thing", "1", &[("lakefile.toml", LAKEFILE)]);
+    ws.write("fail", "");
+    let output = ws.run("demo", &["tool", "run", "-y", "some/thing"]);
+    assert!(text(&output.stderr).contains("Z0202"), "{output:?}");
+    fs::remove_file(ws.root.join("fail")).unwrap();
+    ws.runs(&["some/thing"], "1");
+}
+
+#[test]
+fn the_executable_of_a_repository() {
+    let ws = Ws::new();
+    let exes = |names: &[&str]| {
+        let exe = |name| format!("[[lean_exe]]\nname = {name}\n");
+        let exes: String = names.iter().map(exe).collect();
+        format!("name = \"x\"\n{exes}")
+    };
+    let lakefile = exes(&["\"one\"", "\"two\"", "\"\\u001b[2J\""]);
+    ws.stranger("some/thing", "1", &[("lakefile.toml", &lakefile)]);
+    // The answer is not necessary to see the list.
+    let stderr = ws.fails(&["some/thing"], "Z0209");
+    assert!(stderr.contains("`one`, `two`, `\\u{1b}[2J`"), "{stderr}");
+    assert!(stderr.contains("`zanx --exe one some/thing`"), "{stderr}");
+    ws.fails(&["--exe", "three", "some/thing"], "Z0209");
+    let stderr = ws.fails(&["--exe", "two", "some/thing"], "Z0321");
+    assert!(
+        stderr.contains("`zanx --yes --exe two some/thing@"),
+        "{stderr}"
+    );
+    ws.runs(&["--yes", "--exe", "two", "some/thing"], "1");
+    ws.runs(&["--exe", "one", "some/thing"], "1");
+    let log = fs::read_to_string(ws.root.join("log")).unwrap();
+    assert!(
+        log.contains("build two\n") && log.contains("build one\n"),
+        "{log}"
+    );
+
+    let lakefile = exes(&["\"one\"", "\"Thing\""]);
+    ws.stranger("other/thing", "3", &[("lakefile.toml", &lakefile)]);
+    ws.runs(&["--yes", "other/thing"], "3");
+    ws.stranger("other/lib", "3", &[("lakefile.toml", "name = \"x\"\n")]);
+    let stderr = ws.fails(&["--yes", "other/lib"], "Z0209");
+    assert!(stderr.contains("has no executable"), "{stderr}");
+    ws.stranger("other/text", "3", &[]);
+    ws.fails(&["--yes", "other/text"], "Z0304");
+
+    ws.write("demo/lean-toolchain", "leanprover/lean4:v4.29.1\n");
+    ws.fails(&["--yes", "other/thing"], "Z0518");
+}
+
+#[test]
+fn the_versions_of_a_repository() {
+    let ws = Ws::new();
+    let commit = ws.stranger("some/thing", "1", &[("lakefile.toml", LAKEFILE)]);
+    let repo = ws.root.join("git/some/thing");
+    Ws::git_in(&repo, &["checkout", "-q", "-B", "main"]);
+    let run = format!("`zanx some/thing@{commit}`");
+
+    let stderr = ws.fails(&["some/thing@main"], "Z0404");
+    assert!(
+        stderr.contains("a branch moves") && stderr.contains(&run),
+        "{stderr}"
+    );
+    let stderr = ws.fails(&[&format!("some/thing@{}", &commit[..10])], "Z0404");
+    assert!(stderr.contains("40 characters"), "{stderr}");
+    let stderr = ws.fails(&["--yes", "some/thing@nothing"], "Z0404");
+    assert!(stderr.contains("`zanx some/thing@v4.36.0`"), "{stderr}");
+    // There is no choice without the user.
+    Ws::git_in(&repo, &["tag", "-d", "v4.36.0"]);
+    Ws::git_in(&repo, &["tag", "release"]);
+    let stderr = ws.fails(&["--yes", "some/thing"], "Z0404");
+    assert!(stderr.contains(&run), "{stderr}");
+    ws.runs(&["--yes", "some/thing@release"], "1");
+}
+
+/// The cache has no file, so Lake would compile a module of Mathlib.
+#[test]
+fn a_tool_does_not_compile_mathlib() {
+    const MATHLIB: &str = "https://github.com/leanprover-community/mathlib4";
+    let ws = Ws::new();
+    let rev = ws.stranger(
+        "leanprover-community/mathlib4",
+        "0",
+        &[
+            (
+                "lakefile.toml",
+                "name = \"mathlib\"\n\n[[lean_lib]]\nname = \"Mathlib\"\n",
+            ),
+            (
+                "lake-manifest.json",
+                &manifest(&[]).replace("\"x\"", "\"mathlib\""),
+            ),
+            ("Mathlib.lean", "def one := 1\n"),
+            ("lean-toolchain", "leanprover/lean4:v4.36.0\n"),
+        ],
+    );
+    ws.stranger(
+        "some/thing",
+        "1",
+        &[
+            (
+                "lakefile.toml",
+                &format!("{LAKEFILE}\n[[require]]\nname = \"mathlib\"\ngit = \"{MATHLIB}\"\n"),
+            ),
+            (
+                "lake-manifest.json",
+                &manifest(&[("mathlib", MATHLIB, &rev)]),
+            ),
+            ("lean-toolchain", "leanprover/lean4:v4.36.0\n"),
+            (
+                "prog.lean",
+                "import Mathlib\ndef main : IO Unit := pure ()\n",
+            ),
+        ],
+    );
+    let stderr = ws.fails(&["some/thing"], "Z0321");
+    assert!(stderr.contains("Mathlib: "), "{stderr}");
+
+    let run = |vars: &[(&str, &str)]| {
+        ws.zan("demo", &["tool", "run", "--yes", "some/thing"])
+            .env("MATHLIB_CACHE_GET_URL", "http://127.0.0.1:9")
+            .env("ZAN_HTTP_TIMEOUT", "5")
+            .envs(["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].map(|v| (v, "http://127.0.0.1:9")))
+            .envs(vars.iter().copied())
+            .output()
+            .unwrap()
+    };
+    let output = run(&[]);
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("some/thing v4.36.0 uses Mathlib"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("error[Z0201]"), "{stderr}");
+    assert!(stderr.contains("ZAN_ALLOW_BUILD=all"), "{stderr}");
+    let log = fs::read_to_string(ws.root.join("log")).unwrap_or_default();
+    assert!(!log.contains("build prog"), "{log}");
+
+    let output = run(&[("ZAN_ALLOW_BUILD", "all")]);
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
 }

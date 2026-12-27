@@ -120,6 +120,8 @@ enum By {
     Flag,
     /// `ZAN_ALLOW_BUILD`.
     Var,
+    /// The cache has no files for the package. Only for the build of a tool.
+    NoFiles,
     /// `allow-build` in this `zan.toml`.
     File(PathBuf),
 }
@@ -129,6 +131,7 @@ impl std::fmt::Display for By {
         match self {
             By::Flag => f.write_str("`--allow-build`"),
             By::Var => write!(f, "`{ALLOW_VAR}`"),
+            By::NoFiles => f.write_str("the build of a tool"),
             By::File(path) => write!(f, "`{ALLOW_KEY}` in {}", path.display()),
         }
     }
@@ -165,6 +168,25 @@ impl Allow {
             }
         }
         allow
+    }
+
+    /// The packages of `ZAN_ALLOW_BUILD` alone, for the build of a tool:
+    /// the `zan.toml` of a project says nothing about a tool.
+    pub(crate) fn of_var() -> Self {
+        Self::new(None, std::env::var(ALLOW_VAR).ok().as_deref())
+    }
+
+    /// Let Lake compile the packages of `manifest`, but not Mathlib.
+    pub(crate) fn all_but_mathlib(&mut self, manifest: &Manifest) {
+        for package in manifest.packages.iter().filter(|p| !is_mathlib(&p.name)) {
+            let name = package.name.to_string_unescaped();
+            self.add(std::iter::once(name.as_str()), &By::NoFiles);
+        }
+    }
+
+    /// Lake can compile each package.
+    pub(crate) fn is_all(&self) -> bool {
+        self.all.is_some()
     }
 
     /// The packages that Lake can compile in the workspace in `root`:
@@ -353,7 +375,7 @@ impl Command<'_> {
 }
 
 /// A word for a shell, in quotes if it needs them.
-fn quote(word: &str) -> String {
+pub(crate) fn quote(word: &str) -> String {
     let plain = !word.is_empty()
         && word
             .bytes()
@@ -560,11 +582,14 @@ pub(crate) fn check(
         let allowed = allowed
             .iter()
             .filter_map(|g| {
-                let by = allow.by(&g.package.to_string_unescaped())?;
+                let because = match allow.by(&g.package.to_string_unescaped())? {
+                    By::NoFiles => "the cache does not have them".to_owned(),
+                    by => format!("{by} allows it"),
+                };
                 Some(Diagnostic::new(
                     Code::BuildAllowed,
                     format!(
-                        "Lake compiles {} of `{}` that should come from the cache, because {by} allows it",
+                        "Lake compiles {} of `{}` that should come from the cache, because {because}",
                         modules(g.builds.len()),
                         g.package
                     ),
@@ -1762,6 +1787,28 @@ mod tests {
                 project.display()
             )
         );
+    }
+
+    #[test]
+    fn a_tool_can_compile_all_packages_but_mathlib() {
+        let package = |name: &str| {
+            format!(
+                r#"{{"type": "git", "name": "{name}", "scope": "", "rev": "0", "inputRev": null,
+                "url": "https://example.com/{name}", "subDir": null, "inherited": false,
+                "manifestFile": "lake-manifest.json", "configFile": "lakefile.toml"}}"#
+            )
+        };
+        let text = format!(
+            r#"{{"version": "1.2.0", "packagesDir": ".lake/packages", "name": "x", "packages": [{}, {}]}}"#,
+            package("mathlib"),
+            package("importGraph")
+        );
+        let manifest = zan_manifest::parse(text.as_bytes()).unwrap();
+        let mut allow = Allow::new(None, Some("aesop"));
+        allow.all_but_mathlib(&manifest);
+        assert_eq!(allow.by("mathlib"), None);
+        assert_eq!(allow.by("importGraph"), Some(&By::NoFiles));
+        assert_eq!(allow.by("aesop"), Some(&By::Var));
     }
 
     #[test]

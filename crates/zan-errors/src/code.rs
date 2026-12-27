@@ -200,6 +200,9 @@ codes! {
     /// Lake changes the files of a package before it builds, so the files on
     /// the disk do not say what it builds.
     PackagesChange = ("0320", Error, "Lake changes the packages first, so zan cannot tell what it builds"),
+    /// The build of a tool runs the code of a repository that the user did
+    /// not allow yet.
+    ToolNotAllowed = ("0321", Error, "The tool is not from a known repository, and you did not allow its build"),
 
     /// No set of versions satisfies the requirements.
     NoSolution = ("0401", Error, "No set of versions satisfies the requirements"),

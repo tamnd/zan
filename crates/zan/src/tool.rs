@@ -6,12 +6,17 @@
 //! [`zan_store::SharedDir`]):
 //!
 //! ```text
-//! tools-v1/run/<toolchain>/<owner>--<repository>--<version>--<program>
+//! tools-v1/run/<toolchain>/<owner>+<repository>+<version>[+<executable>]
 //! ```
 //!
 //! The version is a tag or a commit. zan resolves a tag to a commit when it
 //! builds, and the marker has the commit. When the tag moves later, the
 //! built tool stays.
+//!
+//! A build runs the lakefile of the tool. zan knows some tools by name and
+//! builds them with no question. For each other repository on GitHub, the
+//! user must allow each commit (see [`consent`]). Before that, zan only
+//! reads the files (see [`source`]).
 //!
 //! A build runs in a work directory of its own (see [`zan_store::WorkDir`]),
 //! and Lake has a handle of the lock of this directory. So a Lake that
@@ -27,7 +32,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, SystemTime};
@@ -36,8 +41,9 @@ use zan_cli::args::GlobalArgs;
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_fs::LockFile;
 use zan_git::{Origin, RemoteRefs, RemoteUrl, Rev};
+use zan_manifest::Manifest;
 use zan_probe::SandboxAsk;
-use zan_store::{SharedDir, SharedSweep, Store, StoreLock, TOOL_RUNS};
+use zan_store::{SharedDir, SharedSweep, Store, StoreLock, TOOL_RUNS, WorkDir};
 use zan_toolchain::Settings;
 use zan_version::{DEFAULT_ORIGIN, LeanRelease, Remote, ToolchainName};
 
@@ -47,32 +53,19 @@ use crate::update::LazyGit;
 use crate::watch::child::{self, Build};
 use crate::{Output, active, cache_get, proxy};
 
-/// A tool that zan knows by a short name.
-#[derive(Debug)]
-struct Known {
-    /// The name for the command line.
-    name: &'static str,
-    /// The owner and the name of the repository on GitHub.
-    repo: (&'static str, &'static str),
-    /// The executable target of Lake, which is also the name of the
-    /// program.
-    exe: &'static str,
-}
+mod ask;
+mod consent;
+mod mathlib;
+mod source;
 
-/// The tools that zan knows. Each repository must have a tag with the name
-/// of each Lean release that it supports.
-const KNOWN: &[Known] = &[Known {
-    name: "repl",
-    repo: ("leanprover-community", "repl"),
-    exe: "repl",
-}];
+use ask::{Ask, MAX_VERSION, Tool, encode, printable};
+use source::Exe;
 
 /// The directory in a [`zan_store::WorkDir`] for the source of the tool.
 const SOURCE: &str = "src";
 
-/// The longest version that a directory name can have, after
-/// [`encode`].
-const MAX_VERSION: usize = 100;
+/// The most characters of the repository in the name of a work directory.
+const MAX_WORK_NAME: usize = 20;
 
 /// The variables with a list of directories in the output of `lake env`.
 const SEARCH: [&str; 5] = [
@@ -97,24 +90,44 @@ const OF_PROJECT: [&str; 9] = [
     "LEAN_AR",
 ];
 
-/// `zan tool run TOOL -- ARGS`.
-pub(crate) fn run(tool: &str, args: &[OsString], global: &GlobalArgs) -> ExitCode {
+/// The answer to the question before the first build.
+#[derive(Debug, Clone, Copy)]
+struct Consent {
+    /// The user gave `--yes`.
+    yes: bool,
+    /// zan can ask on the terminal.
+    can_ask: bool,
+}
+
+/// `zan tool run TOOL -- ARGS`, with `--exe` and `--yes`.
+pub(crate) fn run(
+    tool: &str,
+    (exe, yes): (Option<&str>, bool),
+    args: &[OsString],
+    global: &GlobalArgs,
+) -> ExitCode {
+    let consent = Consent {
+        yes,
+        can_ask: !global.json && io::stdin().is_terminal() && io::stderr().is_terminal(),
+    };
     // stdout is for the tool only.
     let global = GlobalArgs {
         json: false,
         ..global.clone()
     };
     let out = Output::new(&global);
-    run_tool(tool, args, &global, &out).unwrap_or_else(|diagnostic| out.finish(Err(diagnostic)))
+    Ask::parse(tool, exe, &global)
+        .and_then(|ask| run_tool(&ask, consent, args, &global, &out))
+        .unwrap_or_else(|diagnostic| out.finish(Err(diagnostic)))
 }
 
 fn run_tool(
-    tool: &str,
+    ask: &Ask,
+    consent: Consent,
     args: &[OsString],
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<ExitCode, Diagnostic> {
-    let ask = Ask::parse(tool)?;
     let cx = Context::new(global)?;
     let root = match zan_workspace::find_root(&cx.cwd, global.project.as_deref()) {
         Ok(found) => Some(found.dir),
@@ -131,34 +144,40 @@ fn run_tool(
         project: None,
         ..global.clone()
     };
-    let remote = toolchain(&base, &ask)?;
+    let remote = toolchain(&base, ask)?;
     let store = open_store(&cx.dirs)?;
 
     let job = Job {
-        tool: ask.tool,
+        tool: &ask.tool,
+        given: ask.version.as_deref(),
         version: ask.version.as_deref().unwrap_or(&remote.release),
         remote: &remote,
         // The tag of a version is for the Lean release with the same name.
         // A nightly, or the Lean of another repository, has no such tag.
         exact: ask.version.is_some()
             || (remote.origin == DEFAULT_ORIGIN && packed(&remote.release).is_some()),
+        consent,
         store: &store,
         global: &base,
         out,
     };
     let dir = job.dir();
-    let lock = loop {
+    let (lock, program) = loop {
         if job.exact
-            && let Some(lock) = job.ready(&dir)?
+            && let Some(ready) = job.ready(&dir)?
         {
-            break lock;
+            break ready;
         }
-        if job.build(&dir)? == Built::Stopped {
-            return Ok(Exit::Interrupted.into());
+        match job.build(&dir)? {
+            Built::Done => {}
+            Built::Stopped => return Ok(Exit::Interrupted.into()),
+            Built::Refused => {
+                out.summary("zan built nothing");
+                return Ok(Exit::Failure.into());
+            }
         }
     };
 
-    let program = dir.path().join(job.program());
     let mut command = Command::new(&program);
     command.args(args).current_dir(&cx.cwd);
     let env = environment(root.as_deref(), &base);
@@ -180,74 +199,6 @@ fn run_tool(
     done
 }
 
-/// What the user asks for.
-#[derive(Debug)]
-struct Ask {
-    tool: &'static Known,
-    /// The text after `@`.
-    version: Option<String>,
-}
-
-impl Ask {
-    /// Read `NAME[@VERSION]`.
-    fn parse(text: &str) -> Result<Self, Diagnostic> {
-        let (name, version) = match text.split_once('@') {
-            Some((name, version)) => (name, Some(version)),
-            None => (text, None),
-        };
-        let Some(tool) = KNOWN.iter().find(|tool| tool.name == name) else {
-            let names: Vec<String> = KNOWN.iter().map(|t| format!("`{}`", t.name)).collect();
-            return Err(Diagnostic::new(
-                Code::UnknownTarget,
-                format!("zan does not know the tool `{}`", printable(name)),
-            )
-            .detail(format!("zan knows {}", names.join(", ")))
-            .hint(format!("Run `zanx {}`", KNOWN[0].name))
-            .exit(Exit::Usage));
-        };
-        // An upper case commit is the same commit.
-        let version = version.map(|v| Rev::parse(v).map_or(v.to_owned(), |r| r.as_str().into()));
-        if let Some(version) = &version
-            && (version.is_empty()
-                || version.starts_with('-')
-                || version.contains(|c: char| c.is_whitespace() || c.is_control())
-                || encode(version).len() > MAX_VERSION)
-        {
-            return Err(Diagnostic::new(
-                Code::VersionNotFound,
-                format!("`{}` is not a version of a tool", printable(version)),
-            )
-            .detail("a version is a tag or a full commit")
-            .hint(format!(
-                "Run `zanx {name}`. zan then takes the version of the toolchain."
-            ))
-            .exit(Exit::Usage));
-        }
-        Ok(Self { tool, version })
-    }
-}
-
-/// `text` with no control characters, for a message.
-fn printable(text: &str) -> String {
-    text.escape_debug().to_string()
-}
-
-/// `version` as a part of a file name. Two versions that differ only in
-/// case get two names on each system.
-fn encode(version: &str) -> String {
-    use std::fmt::Write as _;
-    let mut name = String::new();
-    for byte in version.bytes() {
-        match byte {
-            b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' => name.push(char::from(byte)),
-            _ => {
-                let _ = write!(name, "%{byte:02x}");
-            }
-        }
-    }
-    name
-}
-
 /// The number of a Lean version release, for a sort.
 fn packed(name: &str) -> Option<u64> {
     LeanRelease::parse(name).packed()
@@ -260,7 +211,14 @@ fn toolchain(global: &GlobalArgs, ask: &Ask) -> Result<Remote, Diagnostic> {
     let settings = Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let found = active::find(&cx, global.toolchain.as_deref(), &settings)?;
     match found.name {
-        ToolchainName::Remote(remote) => Ok(remote),
+        ToolchainName::Remote(remote) => {
+            if ask.tool.known.is_none() {
+                // zan reads the lakefile of the tool with the rules of Lake.
+                zan_workspace::lake_version(Some(&remote.to_string()))
+                    .map_err(|e| e.to_diagnostic())?;
+            }
+            Ok(remote)
+        }
         ToolchainName::Local(_) | ToolchainName::Path(_) => Err(Diagnostic::new(
             Code::UnknownToolchain,
             format!(
@@ -270,8 +228,8 @@ fn toolchain(global: &GlobalArgs, ask: &Ask) -> Result<Remote, Diagnostic> {
         )
         .detail(active::why(&found.resolution.active.reason, &cx))
         .hint(format!(
-            "Choose a release for one run, for example `zanx +v4.36.0 {}`",
-            ask.tool.name
+            "Choose a release for one run, for example `{}`",
+            ask.tool.command_on("v4.36.0", ask.version.as_deref())
         ))),
     }
 }
@@ -283,17 +241,37 @@ enum Built {
     Done,
     /// The user stopped it.
     Stopped,
+    /// The user said no.
+    Refused,
+}
+
+/// What Lake builds.
+struct Target {
+    exe: Exe,
+    /// The directory of the program, in the source.
+    bin: PathBuf,
+    manifest: Option<Manifest>,
+}
+
+/// What is next after zan read the source.
+enum Next {
+    Build(LockFile, Box<Target>),
+    /// There is nothing to build.
+    End(Built),
 }
 
 /// One tool for one toolchain.
 struct Job<'a> {
-    tool: &'static Known,
+    tool: &'a Tool,
+    /// The version that the user gave.
+    given: Option<&'a str>,
     /// The tag or the commit.
     version: &'a str,
     remote: &'a Remote,
     /// The version can be used for this toolchain. If not, zan only looks
     /// for the versions that the user can choose.
     exact: bool,
+    consent: Consent,
     store: &'a Store,
     /// The options with the directory of the project.
     global: &'a GlobalArgs,
@@ -303,52 +281,51 @@ struct Job<'a> {
 impl Job<'_> {
     /// The place of the tool in the store.
     fn dir(&self) -> SharedDir {
-        let (owner, repo) = self.tool.repo;
         self.store.shared_dir(
             &format!("{TOOL_RUNS}/{}", self.remote.dir_name()),
-            &format!(
-                "{owner}--{repo}--{}--{}",
-                encode(self.version),
-                self.tool.exe
-            ),
+            &self.tool.file_name(self.version),
         )
-    }
-
-    /// The file name of the program.
-    fn program(&self) -> String {
-        format!("{}{}", self.tool.exe, std::env::consts::EXE_SUFFIX)
-    }
-
-    fn url(&self) -> String {
-        let (owner, repo) = self.tool.repo;
-        format!("https://github.com/{owner}/{repo}")
     }
 
     /// The tool with its version, for messages.
     fn label(&self) -> String {
-        format!("{} {}", self.tool.name, self.version)
+        format!("{} {}", self.tool.name, printable(self.version))
     }
 
-    /// The build of `dir` is complete.
-    fn is_complete(&self, dir: &SharedDir) -> bool {
-        dir.is_complete() && dir.path().join(self.program()).is_file()
+    /// The command of the user again.
+    fn command(&self) -> String {
+        self.tool.command(self.given)
     }
 
-    /// The shared lock of the tool, if it is built. The time of the use is
-    /// now.
-    fn ready(&self, dir: &SharedDir) -> Result<Option<LockFile>, Diagnostic> {
-        if !self.is_complete(dir) {
+    /// The program in `dir`, if its build is complete. The marker has the
+    /// name.
+    fn program(dir: &SharedDir) -> Option<PathBuf> {
+        if !dir.is_complete() {
+            return None;
+        }
+        let marker: serde_json::Value = serde_json::from_slice(&dir.marker()?).ok()?;
+        let name = marker["program"]
+            .as_str()
+            .filter(|name| source::is_file_name(name))?;
+        let program = dir.path().join(file_of(name));
+        program.is_file().then_some(program)
+    }
+
+    /// The shared lock of the tool and its program, if it is built. The
+    /// time of the use is now.
+    fn ready(&self, dir: &SharedDir) -> Result<Option<(LockFile, PathBuf)>, Diagnostic> {
+        if Self::program(dir).is_none() {
             return Ok(None);
         }
         let lock = dir
             .lock_shared(|pid| self.waiting(pid))
             .map_err(|e| e.to_diagnostic())?;
         // gc can remove the tool before zan has the lock.
-        if !self.is_complete(dir) {
+        let Some(program) = Self::program(dir) else {
             return Ok(None);
-        }
+        };
         dir.touch();
-        Ok(Some(lock))
+        Ok(Some((lock, program)))
     }
 
     fn waiting(&self, pid: Option<u32>) {
@@ -359,8 +336,16 @@ impl Job<'_> {
         ));
     }
 
-    /// Build the tool and put it into the store.
-    fn build(&self, dir: &SharedDir) -> Result<Built, Diagnostic> {
+    /// The lock for a build in `dir`, or `None` if the tool is built.
+    fn lock(&self, dir: &SharedDir) -> Result<Option<LockFile>, Diagnostic> {
+        let lock = dir
+            .lock_exclusive(|pid| self.waiting(pid))
+            .map_err(|e| e.to_diagnostic())?;
+        Ok((!self.exact || Self::program(dir).is_none()).then_some(lock))
+    }
+
+    /// Stop if the options or the environment do not allow a build.
+    fn can_build(&self) -> Result<(), Diagnostic> {
         if self.global.offline {
             return Err(Diagnostic::new(
                 Code::OfflineMissing,
@@ -380,19 +365,25 @@ impl Job<'_> {
                     self.label()
                 ),
             )
-            .detail(format!("the build runs the lakefile of {}", self.url()))
+            .detail(format!(
+                "the build runs the lakefile of {}",
+                self.tool.url()
+            ))
             .hint("Build the tool one time without `LAKE_SANDBOX`. A built tool runs with it."));
         }
-        let lock = dir
-            .lock_exclusive(|pid| self.waiting(pid))
-            .map_err(|e| e.to_diagnostic())?;
-        if self.exact && self.is_complete(dir) {
-            return Ok(Built::Done);
-        }
+        Ok(())
+    }
 
+    /// Build the tool and put it into the store.
+    fn build(&self, dir: &SharedDir) -> Result<Built, Diagnostic> {
+        self.can_build()?;
+        let Some(lock) = self.lock(dir)? else {
+            return Ok(Built::Done);
+        };
         let git = LazyGit::for_command(self.store, self.global)?;
         let repos = git.repos().map_err(|e| e.to_diagnostic())?;
-        let url = RemoteUrl::parse(&self.url(), Origin::User).map_err(|e| e.to_diagnostic())?;
+        let url =
+            RemoteUrl::parse(&self.tool.url(), Origin::User).map_err(|e| e.to_diagnostic())?;
         let repo = repos.open(&url).map_err(|e| e.to_diagnostic())?;
         let commit = if let Ok(commit) = Rev::parse(self.version) {
             commit
@@ -400,69 +391,214 @@ impl Job<'_> {
             let refs = repo.ls_remote(&url).map_err(|e| e.to_diagnostic())?;
             self.commit_of_tag(&refs)?
         };
+        let from = format!("  from {} at {}", self.tool.url(), commit.as_str());
+        if self.tool.usual().is_some() {
+            self.say_building();
+            self.out.summary(&from);
+            self.install()?;
+        } else {
+            self.out
+                .summary(&format!("Getting the source of {}", self.label()));
+            self.out.summary(&from);
+        }
+
+        let mut name = self.tool.repo.to_ascii_lowercase();
+        name.truncate(MAX_WORK_NAME);
+        let work = self
+            .store
+            .work_dir(&format!("tool-{name}"))
+            .map_err(|e| e.to_diagnostic())?;
+        let source = work.path().join(SOURCE);
+        repo.checkout(&commit, &source, &self.tool.url(), &url)
+            .map_err(|e| e.to_diagnostic())?;
+        self.note_toolchain(&source);
+        let (lock, target) = if let Some(exe) = self.tool.usual() {
+            let target = Box::new(Target {
+                exe: Exe::named(exe)?,
+                bin: source::usual_bin(),
+                manifest: None,
+            });
+            (lock, target)
+        } else {
+            match self.look(&source, dir, lock, &commit)? {
+                Next::Build(lock, target) => (lock, target),
+                Next::End(built) => return Ok(built),
+            }
+        };
+        if let Some(manifest) = &target.manifest
+            && crate::gate::has_mathlib(manifest)
+        {
+            self.mathlib(&source, &target.exe.name, manifest)?;
+        }
+        if self.lake(&source, &target.exe.name, &work)? == Built::Stopped {
+            return Ok(Built::Stopped);
+        }
+        self.publish(&source, &target, (dir, &lock), &commit)?;
+        Ok(Built::Done)
+    }
+
+    fn say_building(&self) {
         self.out.summary(&format!(
             "Building {} for {}. zan does this one time, and it can take some minutes.",
             self.label(),
             self.remote
         ));
-        self.out
-            .summary(&format!("  from {} at {}", self.url(), commit.as_str()));
+    }
 
-        // Install the toolchain here: Lake below has it as an argument, and
-        // the note would say that the user gave it on the command line.
+    /// Install the toolchain here: Lake below has it as an argument, and
+    /// the note would say that the user gave it on the command line. The
+    /// result is its directory.
+    fn install(&self) -> Result<PathBuf, Diagnostic> {
         let argv0 = [std::env::args_os().next().unwrap_or_default()];
-        proxy::prepare("lean", &argv0, self.global)?;
+        Ok(proxy::prepare("lean", &argv0, self.global)?.dir)
+    }
 
-        let work = self
-            .store
-            .work_dir(&format!("tool-{}", self.tool.name))
-            .map_err(|e| e.to_diagnostic())?;
-        let source = work.path().join(SOURCE);
-        repo.checkout(&commit, &source, &self.url(), &url)
-            .map_err(|e| e.to_diagnostic())?;
-        self.note_toolchain(&source);
-        if self.lake(&source, &work)? == Built::Stopped {
-            return Ok(Built::Stopped);
+    /// Read the source, ask the user, and choose the executable.
+    fn look(
+        &self,
+        source: &Path,
+        dir: &SharedDir,
+        mut lock: LockFile,
+        commit: &Rev,
+    ) -> Result<Next, Diagnostic> {
+        let found = source::read(source, &self.remote.to_string())?;
+        let exe = match &found.config {
+            Some(config) => Some(config.choose(self.tool, self.given)?),
+            None => None,
+        };
+        if self.tool.known.is_none() {
+            let record = consent::Record::of(self.store, self.tool, commit);
+            if !record.is_there() {
+                let toolchain = self.remote.to_string();
+                let question = consent::Question {
+                    tool: self.tool,
+                    version: self.version,
+                    commit,
+                    toolchain: &toolchain,
+                    exe: exe.as_ref(),
+                    manifest: found.manifest.as_ref(),
+                };
+                if self.consent.yes {
+                    record.write(self.tool, commit)?;
+                } else if self.consent.can_ask {
+                    // Another zan does not have to wait for the answer.
+                    drop(lock);
+                    if !question.ask() {
+                        return Ok(Next::End(Built::Refused));
+                    }
+                    record.write(self.tool, commit)?;
+                    let Some(again) = self.lock(dir)? else {
+                        return Ok(Next::End(Built::Done));
+                    };
+                    lock = again;
+                } else {
+                    return Err(question.refuse());
+                }
+            }
         }
-        self.publish(&source, dir, &lock, &commit)?;
-        Ok(Built::Done)
+        self.say_building();
+        let toolchain = self.install()?;
+        let (exe, bin) = match (exe, found.config) {
+            (Some(exe), Some(config)) => (exe, config.bin),
+            _ => self.probe(source, &toolchain, found.manifest.as_ref())?,
+        };
+        Ok(Next::Build(
+            lock,
+            Box::new(Target {
+                exe,
+                bin,
+                manifest: found.manifest,
+            }),
+        ))
+    }
+
+    /// Run the `lakefile.lean` to choose the executable. The result is the
+    /// executable and the directory of its program.
+    fn probe(
+        &self,
+        source: &Path,
+        toolchain: &Path,
+        manifest: Option<&Manifest>,
+    ) -> Result<(Exe, PathBuf), Diagnostic> {
+        let error = match source::probe(self.store, source, toolchain, manifest) {
+            Ok(config) => return Ok((config.choose(self.tool, self.given)?, config.bin)),
+            Err(error) => error,
+        };
+        match &self.tool.exe {
+            // Lake says if there is no such executable.
+            Some(exe) if manifest.is_some() => Ok((Exe::named(exe)?, source::usual_bin())),
+            Some(_) => Err(error),
+            None => Err(error.hint("Give the name of the executable with `--exe`")),
+        }
     }
 
     /// The commit of the tag with the name of the version.
     fn commit_of_tag(&self, refs: &RemoteRefs) -> Result<Rev, Diagnostic> {
-        let tags = || {
-            refs.refs
-                .iter()
-                .filter_map(|r| Some((r.name.strip_prefix("refs/tags/")?, r)))
-        };
+        let find = |name: &str| refs.refs.iter().find(|r| r.name == name);
         if self.exact
-            && let Some((_, found)) = tags().find(|(name, _)| *name == self.version)
+            && let Some(found) = find(&format!("refs/tags/{}", self.version))
         {
             let commit = found.peeled.as_ref().unwrap_or(&found.oid);
             return Rev::parse(commit).map_err(|e| e.to_diagnostic());
         }
-        let names: Vec<&str> = tags().map(|(name, _)| name).collect();
-        let near = nearest(&names, self.version, &self.remote.release);
         let mut error = Diagnostic::new(
             Code::VersionNotFound,
             if self.exact {
-                format!("{} has no version `{}`", self.tool.name, self.version)
+                format!(
+                    "{} has no version `{}`",
+                    self.tool.name,
+                    printable(self.version)
+                )
             } else {
                 format!("{} has no version for {}", self.tool.name, self.remote)
             },
         );
         error = error.detail(if self.exact {
-            format!("{} has no tag with this name", self.url())
+            format!("{} has no tag with this name", self.tool.url())
         } else {
             "only the releases of leanprover/lean4 have a version of their own".to_owned()
         });
+        if self.given.is_some() {
+            if let Some(branch) = find(&format!("refs/heads/{}", self.version))
+                && let Ok(commit) = Rev::parse(&branch.oid)
+            {
+                return Err(error
+                    .detail("this is a branch, and a branch moves, so it is not a version")
+                    .hint(format!(
+                        "Run `{}` to use the newest commit of the branch",
+                        self.tool.command(Some(commit.as_str()))
+                    )));
+            }
+            if (7..40).contains(&self.version.len())
+                && self.version.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                error = error.detail("a commit needs all of its 40 characters");
+            }
+        }
+        let names: Vec<&str> = refs
+            .refs
+            .iter()
+            .filter_map(|r| r.name.strip_prefix("refs/tags/"))
+            .filter(|name| is_plain(name))
+            .collect();
+        let near = nearest(&names, self.version, &self.remote.release);
         if let Some(first) = near.first() {
-            error = error
+            return Err(error
                 .detail(format!("the nearest versions are {}", near.join(" and ")))
                 .hint(format!(
-                    "Run `zanx {}@{first}`. zan builds it with {}, and this can fail if Lean changed.",
-                    self.tool.name, self.remote
-                ));
+                    "Run `{}`. zan builds it with {}, and this can fail if Lean changed.",
+                    self.tool.command(Some(first)),
+                    self.remote
+                )));
+        }
+        error = error.detail("it has no tag with the name of a Lean release");
+        if let Some(head) = refs.head.as_deref().and_then(find)
+            && let Ok(commit) = Rev::parse(&head.oid)
+        {
+            error = error.hint(format!(
+                "Run `{}` to use the newest commit of its default branch",
+                self.tool.command(Some(commit.as_str()))
+            ));
         }
         Err(error)
     }
@@ -470,24 +606,30 @@ impl Job<'_> {
     /// Say that the source of the tool is for another toolchain.
     fn note_toolchain(&self, source: &Path) {
         let ours = self.remote.to_string();
-        if let Ok(text) = fs::read_to_string(source.join("lean-toolchain"))
-            && !text.trim().is_empty()
-            && text.trim() != ours
-        {
+        if let Some(theirs) = toolchain_of(source).filter(|theirs| *theirs != ours) {
             self.out.note(&format!(
                 "the source of {} is for {}, and zan builds it with {ours}",
                 self.label(),
-                printable(text.trim())
+                source::cut(&theirs)
             ));
         }
     }
 
-    /// Run `lake build` in `source`.
-    fn lake(&self, source: &Path, work: &zan_store::WorkDir) -> Result<Built, Diagnostic> {
+    /// The command with the toolchain of the source, if this is another
+    /// release of Lean.
+    fn on_own_toolchain(&self, source: &Path) -> Option<String> {
+        let theirs = toolchain_of(source)?;
+        let release = theirs.strip_prefix("leanprover/lean4:")?;
+        (packed(release).is_some() && is_plain(release) && theirs != self.remote.to_string())
+            .then(|| self.tool.command_on(release, Some(self.version)))
+    }
+
+    /// Run `lake build` for the executable `exe` in `source`.
+    fn lake(&self, source: &Path, exe: &str, work: &WorkDir) -> Result<Built, Diagnostic> {
         let mut command = proxy::lake_command_in(
             source,
             Some(&self.remote.to_string()),
-            &["build", self.tool.exe],
+            &["build", exe],
             // The program must be in the build directory, not in a cache.
             &[("LAKE_ARTIFACT_CACHE", "false")],
             self.global,
@@ -514,39 +656,47 @@ impl Job<'_> {
         if child::stopped() {
             return Ok(Built::Stopped);
         }
-        if !status.success() {
-            let mut error = Diagnostic::new(
-                Code::BuildFailed,
-                format!("Lake cannot build {} with {}", self.label(), self.remote),
-            )
-            .detail("the output of Lake is above");
-            // The tag of a release compiles with this release.
-            if packed(self.version).is_some() && self.version != self.remote.release {
-                error = error.hint(format!(
-                    "Run `zanx +{} {}` to use this version with its own toolchain. It can then import only Lean itself and projects of that toolchain.",
-                    self.version, self.tool.name
-                ));
-            }
-            return Err(error);
+        if status.success() {
+            return Ok(Built::Done);
         }
-        Ok(Built::Done)
+        let error = Diagnostic::new(
+            Code::BuildFailed,
+            format!("Lake cannot build {} with {}", self.label(), self.remote),
+        )
+        .detail("the output of Lake is above");
+        // The tag of a release compiles with this release.
+        let own = if packed(self.version).is_some() {
+            (self.version != self.remote.release).then(|| self.tool.command_on(self.version, None))
+        } else {
+            self.on_own_toolchain(source)
+        };
+        Err(match own {
+            Some(own) => error.hint(format!(
+                "Run `{own}` to use this version with its own toolchain. It can then import only Lean itself and projects of that toolchain."
+            )),
+            None => error,
+        })
     }
 
     /// Move the program into the store. The marker comes last.
     fn publish(
         &self,
         source: &Path,
-        dir: &SharedDir,
-        lock: &LockFile,
+        target: &Target,
+        (dir, lock): (&SharedDir, &LockFile),
         commit: &Rev,
     ) -> Result<(), Diagnostic> {
-        let made = source.join(".lake/build/bin").join(self.program());
+        let program = file_of(&target.exe.program);
+        let made = source.join(&target.bin).join(&program);
         if !fs::symlink_metadata(&made).is_ok_and(|meta| meta.is_file()) {
             return Err(Diagnostic::new(
                 Code::ToolOutput,
                 format!("Lake built {}, but its program is missing", self.label()),
             )
-            .detail(format!("`{}` is not a file", made.display())));
+            .detail(format!(
+                "`{}` is not a file",
+                printable(&made.display().to_string())
+            )));
         }
         if self.store.syncs() {
             fs::File::options()
@@ -556,19 +706,40 @@ impl Job<'_> {
                 .map_err(|e| io_error("sync", &made, e))?;
         }
         let build = dir.build(self.store, lock).map_err(|e| e.to_diagnostic())?;
-        let place = build.path().join(self.program());
+        let place = build.path().join(&program);
         zan_fs::rename(&made, &place).map_err(|e| io_error("rename", &made, e))?;
         build.seal().map_err(|e| e.to_diagnostic())?;
         let marker = serde_json::json!({
-            "url": self.url(),
+            "url": self.tool.url(),
             "version": self.version,
             "commit": commit.as_str(),
             "toolchain": self.remote.to_string(),
+            "program": target.exe.program,
         });
         build
             .publish(marker.to_string().as_bytes())
             .map_err(|e| e.to_diagnostic())
     }
+}
+
+/// The file name of a program on this system.
+fn file_of(program: &str) -> String {
+    format!("{program}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// The toolchain of the source of a tool.
+fn toolchain_of(source: &Path) -> Option<String> {
+    // The repository can have a link to a file of the user here.
+    let text = source::file(source, "lean-toolchain").ok()??;
+    let name = String::from_utf8_lossy(&text).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// `name` is a tag that a message and a command can have as it is.
+fn is_plain(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-+/".contains(&b))
+        && encode(name).len() <= MAX_VERSION
 }
 
 /// The versions next to `wanted` in `tags`: the newest one that is not
@@ -708,6 +879,9 @@ pub(crate) fn sweep(
     dry_run: bool,
 ) -> Result<SharedSweep, Diagnostic> {
     let installed: HashSet<String> = installed.iter().map(|n| zan_version::dir_name(n)).collect();
+    if !dry_run {
+        consent::sweep(store, keep, now);
+    }
     let mut swept = SharedSweep::default();
     let dir = store.root().join(TOOL_RUNS);
     let entries = match fs::read_dir(&dir) {
@@ -743,36 +917,6 @@ pub(crate) fn sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_tool_with_and_without_a_version() {
-        let ask = Ask::parse("repl").unwrap();
-        assert_eq!((ask.tool.name, ask.version), ("repl", None));
-        let ask = Ask::parse("repl@v4.37.0").unwrap();
-        assert_eq!(ask.version.as_deref(), Some("v4.37.0"));
-        let ask = Ask::parse(&format!("repl@{}", "AB".repeat(20))).unwrap();
-        assert_eq!(ask.version, Some("ab".repeat(20)));
-        for bad in [
-            "repl@",
-            "repl@-x",
-            "repl@a b",
-            "repl@a\nb",
-            &format!("repl@{}", "a".repeat(101)),
-        ] {
-            let error = Ask::parse(bad).unwrap_err();
-            assert_eq!(error.code(), Code::VersionNotFound, "{bad}");
-        }
-        for unknown in ["", "Repl", "a/b", "--help", "@v1"] {
-            let error = Ask::parse(unknown).unwrap_err();
-            assert_eq!(error.code(), Code::UnknownTarget, "{unknown}");
-        }
-    }
-
-    #[test]
-    fn names_differ_on_a_system_that_ignores_case() {
-        assert_eq!(encode("v4.37.0-rc1"), "v4.37.0-rc1");
-        assert_eq!(encode("V1/x%2f"), "%561%2fx%252f");
-    }
 
     #[test]
     fn the_nearest_versions() {

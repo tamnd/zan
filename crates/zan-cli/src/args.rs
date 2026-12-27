@@ -1103,11 +1103,26 @@ pub enum ToolCommand {
     /// environment of `lake env`, so it can import the modules that are
     /// built. zan does not build the project. Outside a project, the tool
     /// gets the default toolchain and can import only Lean itself.
+    ///
+    /// The tool can also be a repository on GitHub, for example
+    /// `leanprover/lean4export`. Its build runs its lakefile, so zan asks
+    /// you before the first build of each commit. zan keeps only the
+    /// program, so a tool that needs other files of its build can fail.
     Run {
-        /// The tool: `repl` (the REPL of leanprover-community). zan takes
-        /// the version of the tool with the name of the toolchain. Use
-        /// `repl@v4.36.0` for another version: a tag, or a full commit.
+        /// The tool: `repl` (the REPL of leanprover-community), or
+        /// OWNER/REPO on GitHub. zan takes the version of the tool with
+        /// the name of the toolchain. Use `repl@v4.36.0` for another
+        /// version: a tag, or a full commit.
         tool: String,
+        /// The executable of the repository. The default is the only one,
+        /// or the one with the name of the repository.
+        #[arg(long, value_name = "NAME")]
+        exe: Option<String>,
+        /// Answer yes to the question before the first build. zan keeps
+        /// the answer for this commit of this repository, until
+        /// `zan cache clean`.
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// The arguments for the tool.
         #[arg(last = true)]
         args: Vec<OsString>,
