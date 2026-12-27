@@ -16,7 +16,7 @@ The ways:
   scoop        Install Scoop as https://scoop.sh says, then run the two
                scoop commands of the docs.
 
-The docs come from docs/installation.md of tamnd/zan-site, branch main.
+The docs come from site/docs/installation.md of tamnd/zan-site, branch main.
 -Docs uses a local copy, and -SiteRef another branch or commit. Run each way
 on a new machine, because the script changes PATH and the profile of the
 user. The release-check workflow does that on windows-latest:
@@ -64,7 +64,7 @@ function New-Terminal {
 if (-not $Docs) {
     $Docs = Join-Path $work 'installation.md'
     Invoke-WebRequest -UseBasicParsing -OutFile $Docs `
-        -Uri "https://raw.githubusercontent.com/tamnd/zan-site/$SiteRef/docs/installation.md"
+        -Uri "https://raw.githubusercontent.com/tamnd/zan-site/$SiteRef/site/docs/installation.md"
 }
 if (-not (Test-Path $Docs)) { Fail "there is no file $Docs" }
 
