@@ -27,10 +27,12 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Child;
 use std::process::{Command, ExitCode, ExitStatus};
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use zan_cli::OverrideError;
@@ -918,15 +920,18 @@ pub(crate) fn stop_like(status: ExitStatus) -> ! {
 /// processes of the terminal, so zan catches them and waits for the
 /// program to stop. The program gets the default handlers. When zan was
 /// started with a signal ignored, as `nohup` does, zan and the program
-/// keep it ignored.
+/// keep it ignored. A signal that came before the program started goes
+/// to the program (see `pass_on`).
 #[cfg(unix)]
 pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
-    let catch = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    CAUGHT.store(0, Ordering::Relaxed);
+    let catch = note as extern "C" fn(libc::c_int) as libc::sighandler_t;
     for (signal, before) in SIGNALS.into_iter().zip(&BEFORE) {
         #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
-        // SAFETY: the handler does nothing, so it is safe in a signal. A new
-        // program does not keep a handler, so the child gets the default.
-        // An ignored signal stays ignored in the child.
+        // SAFETY: the handler does one atomic operation with no lock, which
+        // is safe in a signal. A new program does not keep a handler, so the
+        // child gets the default. An ignored signal stays ignored in the
+        // child.
         let old = unsafe { libc::signal(signal, catch) };
         if old == libc::SIG_IGN {
             #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
@@ -941,7 +946,34 @@ pub(crate) fn wait(mut command: Command) -> Result<ExitStatus, Diagnostic> {
             before.store(old, Ordering::Relaxed);
         }
     }
-    command.status().map_err(|e| run_error(&command, e))
+    let child = command.spawn().map_err(|e| run_error(&command, e))?;
+    pass_on(child).map_err(|e| run_error(&command, e))
+}
+
+/// Wait for `child`, which zan has just started. A signal that came
+/// before the child existed did not reach it, so zan sends it to the
+/// child, once. A signal that comes later reaches the child through its
+/// process group, and zan does not send it again: a program with its own
+/// handler can take a second Ctrl+C as "stop at once".
+#[cfg(unix)]
+fn pass_on(mut child: Child) -> io::Result<ExitStatus> {
+    let signal = CAUGHT.swap(0, Ordering::Relaxed);
+    if signal != 0 {
+        // zan sends nothing to a child that has ended.
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+            #[allow(unsafe_code, reason = "libc has no safe wrapper for kill")]
+            // SAFETY: `kill` only sends a signal. zan has not yet waited for
+            // the child, so the pid is still the child's, also if it has
+            // just ended.
+            unsafe {
+                libc::kill(pid, signal);
+            }
+        }
+    }
+    child.wait()
 }
 
 /// Give Ctrl+C and Ctrl+\ back the handlers that they had before
@@ -967,9 +999,15 @@ const SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
 #[cfg(unix)]
 static BEFORE: [AtomicUsize; 2] = [const { AtomicUsize::new(libc::SIG_DFL) }; 2];
 
-/// The handler of [`wait`]. It does nothing.
+/// The first signal of [`SIGNALS`] since [`wait`] began, or 0.
 #[cfg(unix)]
-extern "C" fn ignore(_: libc::c_int) {}
+static CAUGHT: AtomicI32 = AtomicI32::new(0);
+
+/// The handler of [`wait`]. It only notes the first signal in [`CAUGHT`].
+#[cfg(unix)]
+extern "C" fn note(signal: libc::c_int) {
+    let _ = CAUGHT.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+}
 
 /// Exit with the exit code of the program. If a signal stopped the
 /// program, stop zan with the same signal.
@@ -1007,6 +1045,30 @@ pub(crate) fn stop_like(status: ExitStatus) -> ! {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    // `CAUGHT` holds a signal as if it came after the handler was in place
+    // but before the spawn. The child gets it once. With no signal, the
+    // child ends as it would. The two cases share `CAUGHT`, so they are in
+    // one test. The test uses SIGTERM, because a shell can start the tests
+    // with SIGINT ignored, and the child would keep it ignored.
+    #[test]
+    fn a_signal_before_the_spawn_reaches_the_child_once() {
+        use std::os::unix::process::ExitStatusExt as _;
+        CAUGHT.store(libc::SIGTERM, Ordering::Relaxed);
+        let child = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let status = pass_on(child).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert_eq!(CAUGHT.load(Ordering::Relaxed), 0);
+        let child = Command::new("sh")
+            .args(["-c", "exit 3"])
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let status = pass_on(child).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(status.code(), Some(3));
+    }
 
     #[test]
     fn each_form_of_dir_names_a_project() {
