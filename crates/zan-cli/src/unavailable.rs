@@ -16,7 +16,6 @@ use crate::value::is_on;
 /// checks that each field is here or has a reader.
 pub const NOT_AVAILABLE: &[&str] = &[
     "refresh",
-    "mem",
     "no_revocation_check",
     "preview",
     "preview_features",
@@ -30,7 +29,7 @@ pub const NOT_AVAILABLE: &[&str] = &[
 /// [`NOT_AVAILABLE`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unavailable {
-    /// The first of these options on the command line, for example `--mem`.
+    /// The first of these options on the command line, for example `--preview`.
     pub option: Option<String>,
     /// The environment variables of these options that have a value.
     pub variables: Vec<String>,

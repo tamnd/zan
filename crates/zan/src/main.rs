@@ -402,7 +402,7 @@ impl Output {
         self.summary(&format!("note: {message}"));
     }
 
-    /// Write a warning diagnostic. The command goes on.
+    /// Write a diagnostic, most often a warning. The command goes on.
     fn warn_diagnostic(&self, diagnostic: &Diagnostic) {
         let _ = self.printer.diagnostic(
             diagnostic,

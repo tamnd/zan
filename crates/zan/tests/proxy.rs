@@ -569,6 +569,9 @@ fn zan_build_gives_jobs_to_lake_as_lean_num_threads() {
             "{args:?} {env:?}: {err}"
         );
     }
+    // Lake has no limit for the memory, and zan says so.
+    let err = build(&["--mem", "50%"], &[]);
+    assert!(err.contains("note: Lake does the build"), "{err}");
     // There is no build with no job.
     let out = home
         .command(Path::new(BIN), &project, &[])

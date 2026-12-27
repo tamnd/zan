@@ -122,6 +122,12 @@ fn lake(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<ExitStatus, Diagnostic> {
+    if global.mem.is_some() {
+        out.note(
+            "Lake does the build, and it has no limit for the memory. Use `--jobs` to run fewer \
+             Lean processes",
+        );
+    }
     let mut words = vec!["build"];
     if args.fail_fast {
         let tag = planned.map(|planned| planned.project.loaded.workspace.tag.as_str());

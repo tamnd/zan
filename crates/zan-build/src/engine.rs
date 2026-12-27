@@ -27,11 +27,13 @@
 //! after a power loss in a Lake build. If the process is killed, each
 //! `.trace` and `.hash` file is the old one or the new one, never a part.
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use zan_imports::{Header, Name};
@@ -42,13 +44,34 @@ use zan_trace::{
     postpones_compile,
 };
 
+use crate::admission::{Admission, Permit, Request};
 use crate::children::{Children, Usage};
 use crate::config::module_path;
+use crate::history::{Cost, History};
 use crate::lean::{self, Files, Level, LogEntry};
 use crate::outputs::{self, Paths};
 use crate::setup::setup_file;
 use crate::warnings::Warnings;
 use crate::{Config, Package};
+
+/// The time between two looks at the memory of the processes.
+const LOOK: Duration = Duration::from_millis(200);
+
+/// After so many looks the engine also reads the memory of the system.
+const LOOKS_OF_SYSTEM: u32 = 5;
+
+/// The estimate of the private memory of a `lean` that no build has run
+/// yet is `MEMORY_OF_LEAN` plus one byte for each `IMPORTS_FOR_A_BYTE`
+/// bytes of `.olean` files that it imports. The numbers come from 300 runs
+/// of `lean` on modules of Mathlib with Lean v4.36.0 and v4.37.1. About 9
+/// of 10 runs needed less than this.
+const MEMORY_OF_LEAN: u64 = 140 << 20;
+const IMPORTS_FOR_A_BYTE: u64 = 6;
+
+/// The estimate of the time comes from the same runs. It only sets the
+/// order of the modules.
+const MS_OF_LEAN: u64 = 800;
+const SOURCE_FOR_A_MS: u64 = 11;
 
 /// What happened to a module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +97,16 @@ pub struct Event<'a> {
     pub log: &'a [LogEntry],
     /// When the module was built.
     pub time: Timing,
+    /// The system killed `lean`.
+    pub killed: Option<Killed>,
+}
+
+/// The system killed the `lean` of a module. This is what Linux does when
+/// it has no memory left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Killed {
+    /// The limit of [`Config::memory`] in bytes at that time.
+    pub limit: Option<u64>,
 }
 
 /// When the engine had a module, and what its `lean` used.
@@ -81,7 +114,8 @@ pub struct Event<'a> {
 pub struct Timing {
     /// All the imports were done.
     pub ready: Instant,
-    /// The job of the module started.
+    /// The job of the module started. If the job ran `lean`, this is when
+    /// it had the memory for it.
     pub start: Instant,
     /// The job ended.
     pub end: Instant,
@@ -166,17 +200,42 @@ struct Ctx<'a> {
     lean_path: String,
     env: Vec<(OsString, OsString)>,
     exports: Vec<OnceLock<ExportInfo>>,
-    /// What the `lean` of each node used.
-    usage: Vec<OnceLock<Usage>>,
+    /// The run of `lean` for each node.
+    runs: Vec<OnceLock<LeanRun>>,
+    /// The size of the `.olean` file of each node, when a job asked for it.
+    sizes: Vec<OnceLock<u64>>,
+    /// For each node, the time of the longest chain of modules that starts
+    /// with it, in milliseconds. It is an estimate.
+    chains: Vec<u64>,
+    history: Mutex<History>,
+    admission: Admission,
     warnings: Warnings,
     children: Children,
+}
+
+/// The last run of `lean` for a node.
+#[derive(Debug, Clone, Copy)]
+struct LeanRun {
+    start: Instant,
+    usage: Usage,
+    killed: Option<Killed>,
+}
+
+/// How [`Ctx::run_lean`] ends.
+enum Ran {
+    Exit(lean::Run),
+    /// `lean` did not start, for this reason.
+    NoStart(String),
+    /// The build stopped.
+    Stopped,
 }
 
 /// The state of the jobs.
 #[derive(Debug, Default)]
 struct State {
-    /// The nodes that can start, and since when.
-    ready: VecDeque<(usize, Instant)>,
+    /// The nodes that can start: the time of the chain, the node, and since
+    /// when it can start. The longest chain is first.
+    ready: BinaryHeap<(u64, Reverse<usize>, Instant)>,
     waiting: Vec<usize>,
     blocked: Vec<bool>,
     finished: usize,
@@ -204,6 +263,7 @@ enum Done {
 struct StopOnPanic<'s> {
     state: &'s Mutex<State>,
     wake: &'s Condvar,
+    admission: &'s Admission,
 }
 
 impl Drop for StopOnPanic<'_> {
@@ -217,6 +277,7 @@ impl Drop for StopOnPanic<'_> {
                 .get_or_insert_with(|| "a job of the engine panicked".into());
             drop(s);
             self.wake.notify_all();
+            self.admission.stop();
         }
     }
 }
@@ -270,6 +331,10 @@ impl<'a> Ctx<'a> {
             }
         }
         let order = import_order(&deps, &importers)?;
+        let history = config.history.as_deref().map(History::read);
+        let history = history.unwrap_or_default();
+        let times = nodes.iter().map(|n| estimated_ms(config, n, &history));
+        let chains = chains(&times.collect::<Vec<_>>(), &importers, &order);
         let own = nodes.iter().map(|n| own_warnings(config, &nodes, n));
         let imports = nodes
             .iter()
@@ -301,7 +366,8 @@ impl<'a> Ctx<'a> {
             .collect();
         env.push(("LEAN_PATH".into(), lean_path.clone().into()));
         let exports = nodes.iter().map(|_| OnceLock::new()).collect();
-        let usage = nodes.iter().map(|_| OnceLock::new()).collect();
+        let runs = nodes.iter().map(|_| OnceLock::new()).collect();
+        let sizes = nodes.iter().map(|_| OnceLock::new()).collect();
         Ok(Ctx {
             config,
             nodes,
@@ -312,7 +378,11 @@ impl<'a> Ctx<'a> {
             lean_path,
             env,
             exports,
-            usage,
+            runs,
+            sizes,
+            chains,
+            history: Mutex::new(history),
+            admission: Admission::new(config.memory),
             warnings,
             children: Children::default(),
         })
@@ -324,7 +394,7 @@ impl<'a> Ctx<'a> {
         let state = State {
             ready: (0..n)
                 .filter(|&i| self.deps[i] == 0)
-                .map(|i| (i, now))
+                .map(|i| (self.chains[i], Reverse(i), now))
                 .collect(),
             waiting: self.deps.clone(),
             blocked: vec![false; n],
@@ -332,11 +402,34 @@ impl<'a> Ctx<'a> {
         };
         let state = Mutex::new(state);
         let wake = Condvar::new();
+        let (state_ref, wake_ref) = (&state, &wake);
         std::thread::scope(|scope| {
+            // Each worker has a sender, so the channel closes when all of
+            // them are done, also after a panic.
+            let (alive, workers) = channel::<()>();
             for _ in 0..self.config.jobs.clamp(1, n.max(1)) {
-                scope.spawn(|| self.worker(&state, &wake, on_event));
+                let alive = alive.clone();
+                scope.spawn(move || {
+                    let _alive = alive;
+                    self.worker(state_ref, wake_ref, on_event);
+                });
+            }
+            drop(alive);
+            let mut looks = 0_u32;
+            while workers.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
+                self.admission.sample();
+                looks = looks.wrapping_add(1);
+                if looks.is_multiple_of(LOOKS_OF_SYSTEM) {
+                    self.admission.read_system();
+                }
             }
         });
+        if let Some(path) = &self.config.history
+            && self.runs.iter().any(|run| run.get().is_some())
+        {
+            let history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+            history.write(path);
+        }
         let mut state = state
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -362,15 +455,19 @@ impl<'a> Ctx<'a> {
         };
         // If a job or `on_event` panics, the other workers must stop, so
         // that `thread::scope` returns and gives the panic to the caller.
-        let _guard = StopOnPanic { state, wake };
+        let _guard = StopOnPanic {
+            state,
+            wake,
+            admission: &self.admission,
+        };
         loop {
-            let (i, ready) = {
+            let (_, Reverse(i), ready) = {
                 let mut s = lock();
                 loop {
                     if s.stop.is_some() || s.halted || s.finished == n {
                         return;
                     }
-                    if let Some(next) = s.ready.pop_front() {
+                    if let Some(next) = s.ready.pop() {
                         break next;
                     }
                     s = wake
@@ -380,17 +477,20 @@ impl<'a> Ctx<'a> {
             };
             let start = Instant::now();
             let result = self.job(i);
+            let run = self.runs[i].get();
             let time = Timing {
                 ready,
-                start,
+                start: run.map_or(start, |run| run.start),
                 end: Instant::now(),
-                usage: self.usage[i].get().copied().unwrap_or_default(),
+                usage: run.map_or_default(|run| run.usage),
             };
+            let killed = run.and_then(|run| run.killed);
             let mut s = lock();
             let node = &self.nodes[i];
             match result {
                 Err(reason) => {
                     s.stop.get_or_insert(format!("{}: {reason}", node.name));
+                    self.admission.stop();
                 }
                 Ok(Done::Ok { export, built, log }) => {
                     let kind = if built { Kind::Built } else { Kind::Replayed };
@@ -399,6 +499,7 @@ impl<'a> Ctx<'a> {
                         kind,
                         log: &log,
                         time,
+                        killed,
                     });
                     // Each node has one job, so the cell is empty here.
                     let _ = self.exports[i].set(*export);
@@ -411,7 +512,7 @@ impl<'a> Ctx<'a> {
                     for &j in &self.importers[i] {
                         s.waiting[j] -= 1;
                         if s.waiting[j] == 0 && !s.blocked[j] {
-                            s.ready.push_back((j, time.end));
+                            s.ready.push((self.chains[j], Reverse(j), time.end));
                         }
                     }
                 }
@@ -421,6 +522,7 @@ impl<'a> Ctx<'a> {
                         kind: Kind::Failed,
                         log: &log,
                         time,
+                        killed,
                     });
                     s.summary.failed += 1;
                     s.finished += 1;
@@ -437,11 +539,12 @@ impl<'a> Ctx<'a> {
                         s.halted = true;
                         drop(s);
                         wake.notify_all();
+                        self.admission.stop();
                         self.children.stop();
                         return;
                     }
                 }
-                // The worker of the module that failed set `halted`.
+                // The worker that stopped the build set `halted` or `stop`.
                 Ok(Done::Stopped) => {}
             }
             wake.notify_all();
@@ -554,15 +657,97 @@ impl<'a> Ctx<'a> {
         Ok((export, zan_trace::module_outputs(is_module, &hashes)))
     }
 
-    /// Run `lean` with `args` for the node `i`, and keep what it used.
-    fn run_lean(&self, i: usize, args: &[String]) -> std::io::Result<Option<lean::Run>> {
-        let config = self.config;
-        let run = lean::run(&self.children, &config.lean, args, &self.env, &config.cwd)?;
-        if let Some(run) = &run {
-            // `lean` runs one time for a node, so the cell is empty here.
-            let _ = self.usage[i].set(run.usage);
+    /// Wait until the node `i` can run `lean`. `None` if the build stops.
+    fn permit(&self, i: usize, alone: bool) -> Option<Permit<'_>> {
+        self.admission.wait(Request {
+            node: i,
+            priority: self.chains[i],
+            memory: self.estimated_memory(i),
+            alone,
+        })
+    }
+
+    /// The private memory that the `lean` of the node `i` probably needs.
+    /// All the imports are done, so their files have their size.
+    fn estimated_memory(&self, i: usize) -> u64 {
+        let node = &self.nodes[i];
+        let history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = history.get(&self.package(node).name.to_string(), &node.name.to_string());
+        drop(history);
+        if let Some(cost) = known {
+            return cost.memory;
         }
-        Ok(run)
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![i];
+        let mut bytes = 0_u64;
+        while let Some(j) = stack.pop() {
+            for &import in self.nodes[j].imports.iter().flatten() {
+                if !std::mem::replace(&mut seen[import], true) {
+                    bytes += self.sizes[import].get_or_init(|| {
+                        std::fs::metadata(&self.nodes[import].paths.olean).map_or(0, |m| m.len())
+                    });
+                    stack.push(import);
+                }
+            }
+        }
+        MEMORY_OF_LEAN + bytes / IMPORTS_FOR_A_BYTE
+    }
+
+    /// Run `lean` with `args` for the node `i`, and keep what it used. If
+    /// the system kills it, it runs one more time when nothing else runs.
+    fn run_lean(&self, i: usize, first: Permit<'_>, args: &[String]) -> Result<Ran, String> {
+        let config = self.config;
+        let node = &self.nodes[i];
+        let mut permit = first;
+        let mut last = config.fail_fast;
+        loop {
+            let start = Instant::now();
+            let (lean, env) = (&config.lean, &self.env);
+            let run = match lean::run(&self.children, &permit, lean, args, env, &config.cwd) {
+                Ok(Some(run)) => run,
+                Ok(None) => {
+                    discard(&node.paths)?;
+                    return Ok(Ran::Stopped);
+                }
+                Err(e) => return Ok(Ran::NoStart(lean::spawn_text(lean, &e))),
+            };
+            let peak = permit.peak().or(run.usage.peak_memory);
+            drop(permit);
+            if run.killed {
+                // It can leave a part of a file.
+                discard(&node.paths)?;
+                if !last {
+                    last = true;
+                    let Some(alone) = self.permit(i, true) else {
+                        return Ok(Ran::Stopped);
+                    };
+                    permit = alone;
+                    continue;
+                }
+            }
+            if run.code == 0
+                && let Some(memory) = peak
+            {
+                let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.history
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .add(
+                        &self.package(node).name.to_string(),
+                        &node.name.to_string(),
+                        Cost { ms, memory },
+                    );
+            }
+            // This is the one place that sets the cell of the node.
+            let _ = self.runs[i].set(LeanRun {
+                start,
+                usage: run.usage,
+                killed: run.killed.then(|| Killed {
+                    limit: self.admission.budget(),
+                }),
+            });
+            return Ok(Ran::Exit(run));
+        }
     }
 
     /// `Module.buildLean` inside `buildAction`.
@@ -573,6 +758,9 @@ impl<'a> Ctx<'a> {
         trace: &zan_trace::BuildTrace,
     ) -> Result<Done, String> {
         let node = &self.nodes[i];
+        let Some(permit) = self.permit(i, false) else {
+            return Ok(Done::Stopped);
+        };
         let saved = if self.config.profile.saves_import_warnings() {
             self.warnings.saved(i)?
         } else {
@@ -612,17 +800,13 @@ impl<'a> Ctx<'a> {
         let args = lean::args(&lib.weak_lean_args, &lib.lean_args, &files);
         let line = lean::command_line(&self.lean_path, self.lean, &args);
         let mut log = vec![LogEntry::new(Level::Trace, line)];
-        match self.run_lean(i, &args) {
-            Err(e) => {
-                let text = lean::spawn_text(&self.config.lean, &e);
+        match self.run_lean(i, permit, &args)? {
+            Ran::NoStart(text) => {
                 log.push(LogEntry::new(Level::Error, text));
                 return Ok(Done::Failed(log));
             }
-            Ok(None) => {
-                discard(paths)?;
-                return Ok(Done::Stopped);
-            }
-            Ok(Some(run)) => {
+            Ran::Stopped => return Ok(Done::Stopped),
+            Ran::Exit(run) => {
                 let stdout = std::str::from_utf8(&run.stdout);
                 let (Ok(stdout), Ok(stderr)) = (stdout, std::str::from_utf8(&run.stderr)) else {
                     let names = self.config.profile.names_output_stream;
@@ -666,6 +850,30 @@ impl<'a> Ctx<'a> {
             log,
         })
     }
+}
+
+/// An estimate of the time that `lean` needs for `node`.
+fn estimated_ms(config: &Config, node: &Node, history: &History) -> u64 {
+    let package = config.packages[node.package].name.to_string();
+    let known = history.get(&package, &node.name.to_string());
+    known.map_or_else(
+        || {
+            let bytes = u64::try_from(node.source.len()).unwrap_or(u64::MAX);
+            MS_OF_LEAN + bytes / SOURCE_FOR_A_MS
+        },
+        |cost| cost.ms,
+    )
+}
+
+/// For each node, the sum of `times` on the longest chain of importers
+/// that starts with the node. `order` has each node after its imports.
+fn chains(times: &[u64], importers: &[Vec<usize>], order: &[usize]) -> Vec<u64> {
+    let mut chains = vec![0_u64; times.len()];
+    for &i in order.iter().rev() {
+        let longest = importers[i].iter().map(|&j| chains[j]).max();
+        chains[i] = longest.unwrap_or(0).saturating_add(times[i]);
+    }
+    chains
 }
 
 /// Remove what a stopped `lean` wrote. It can leave a part of a file. The
@@ -847,6 +1055,15 @@ mod tests {
             Some("A/B.lean")
         );
         assert_eq!(rel_path_from("/w", "/wa/B.lean"), None);
+    }
+
+    #[test]
+    fn a_chain_has_the_time_of_its_importers() {
+        // 0 <- 1 <- 3 and 0 <- 2 <- 3, and 4 has no imports.
+        let importers = [vec![1, 2], vec![3], vec![3], vec![], vec![]];
+        let times = [1, 10, 5, 2, 4];
+        let order = [0, 4, 1, 2, 3];
+        assert_eq!(chains(&times, &importers, &order), [13, 12, 7, 2, 4]);
     }
 
     #[test]
