@@ -52,6 +52,11 @@ pub struct File {
     pub make: Make,
     /// For an object file: how Lake compiles it, if zan knows it.
     pub compile: Option<Compile>,
+    /// For a static library or an executable: which one it is.
+    pub link: Option<Link>,
+    /// For a static library or an executable: the object files that Lake
+    /// links, as indices in [`Plan::objects`].
+    pub objects: Vec<usize>,
 }
 
 /// What `lake build` does with the modules of its targets and of their
@@ -476,6 +481,8 @@ fn link(loaded: &Loaded, reports: &[Report], rest: &mut Rest, plan: &mut Plan) -
             file: o.file,
             make: make(o.package, o.make),
             compile: o.compile,
+            link: None,
+            objects: Vec::new(),
         });
     }
     for l in native.links {
@@ -506,6 +513,8 @@ fn link(loaded: &Loaded, reports: &[Report], rest: &mut Rest, plan: &mut Plan) -
             file: l.file,
             make,
             compile: None,
+            link: Some(l.wanted),
+            objects: l.objects,
         });
     }
     unknown

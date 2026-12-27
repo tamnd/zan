@@ -29,6 +29,18 @@ The cases:
 - warning: a module logs a warning. After the build, `lake build --wfail`
   must give the same exit code on both trees.
 
+The project `exe` has the same package `dep`, a library, and two
+executables, one with `supportInterpreter` and arguments for `clang` and the
+linker. Its cases are clean, edit and error as above, and:
+
+- C warning: `clang` warns about a `.c` file, so the warning is in a trace.
+- C error: `clang` rejects the `.c` file of a module. The executable that
+  imports it is not linked, and the other one is.
+- link error: a symbol of one executable does not exist.
+
+For the error case, the root module of one executable does not compile. The
+cache of zan for object files is off, because its traces have no log.
+
 In each case zan must do the build itself: the note that Lake does the
 build is a failure.
 
@@ -92,17 +104,25 @@ def main():
     lean = which(zan, src / "w", "lean")
     lake = which(zan, src / "w", "lake")
     manifest(lake, src / "w")
+    exe_src = work / "src-exe"
+    write_exe(exe_src, toolchain)
+    manifest(lake, exe_src / "w")
 
     rows = []
     unstable = set()
     diffs = out / "diffs"
-    for name, variant, edit in CASES:
-        row = {"case": name}
+    cases = [(src, "", case) for case in CASES] + [(exe_src, "exe: ", case) for case in EXE_CASES]
+    for project, prefix, case in cases:
+        row = {"case": prefix + case[0]}
+        # The files of the two projects have the same names.
+        known = {path for start, path in unstable if start == prefix}
+        where = (known, diffs / row["case"].replace(": ", "-"))
         try:
-            compare_case(zan, lake, src, work / "case", (name, variant, edit), (unstable, diffs), row)
+            compare_case(zan, lake, project, work / "case", case, where, row)
             row["result"] = "pass"
         except Failure as e:
             row["result"] = f"FAIL: {e}"
+        unstable.update((prefix, path) for path in known)
         print(row, flush=True)
         rows.append(row)
     row = {"case": "stale plan"}
@@ -134,7 +154,8 @@ def main():
         print(row, flush=True)
         kills.append(row)
 
-    write_table(out / "table.md", tag, rows + kills, sorted(unstable), loops)
+    names = sorted(prefix + path for prefix, path in unstable)
+    write_table(out / "table.md", tag, rows + kills, names, loops)
     failed = [row for row in rows + kills if row["result"] != "pass"]
     if failed:
         sys.exit(f"{len(failed)} of {len(rows) + len(kills)} cases failed")
@@ -161,6 +182,7 @@ def lake_env():
 def zan_env():
     env = lake_env()
     env["ZAN_BUILD_ENGINE"] = "native"
+    env["ZAN_OBJECT_CACHE"] = "0"
     return env
 
 
@@ -222,12 +244,62 @@ W_MODULES = {
 }
 
 
+EXE_LAKEFILE = """name = "w"
+defaultTargets = ["W", "hello-w", "tool"]
+moreLeancArgs = ["-DOF_THE_PACKAGE"]
+
+[[require]]
+name = "dep"
+path = "../dep"
+
+[[lean_lib]]
+name = "W"
+
+[[lean_exe]]
+name = "hello-w"
+root = "Main"
+
+[[lean_exe]]
+name = "tool"
+root = "Tool"
+supportInterpreter = true
+moreLeancArgs = ["-DOF_THE_TOOL"]
+weakLeancArgs = ["-DWEAK=1"]
+moreLinkArgs = ["-L/the tool"]
+weakLinkArgs = ["-L/weak"]
+"""
+
+EXE_MODULES = {
+    "W.lean": "import W.B\n",
+    "W/A.lean": "module\n\npublic import Dep\n\npublic def a : Nat := depVal + 1\n",
+    "W/B.lean": "import W.A\n\ndef b : Nat := a + 1\n",
+    "W/C.lean": "import W.A\n\ndef c : Nat := a + 5\n",
+    "Main.lean": 'import W.B\n\ndef main : IO Unit := IO.println s!"{b}"\n',
+    "Tool.lean": 'import W.C\n\ndef main (args : List String) : IO Unit := IO.println s!"{args} {c}"\n',
+}
+
+
+def write_dep(dir, toolchain):
+    write(dir / "lakefile.toml", 'name = "dep"\n\n[[lean_lib]]\nname = "Dep"\n')
+    write(dir / "Dep.lean", "module\n\npublic def depVal : Nat := 3\n")
+    write(dir / "lean-toolchain", toolchain + "\n")
+
+
+def write_exe(dir, toolchain):
+    if dir.exists():
+        shutil.rmtree(dir)
+    write_dep(dir / "dep", toolchain)
+    w = dir / "w"
+    write(w / "lean-toolchain", toolchain + "\n")
+    write(w / "lakefile.toml", EXE_LAKEFILE)
+    for name, text in EXE_MODULES.items():
+        write(w / name, text)
+
+
 def write_main(dir, toolchain):
     if dir.exists():
         shutil.rmtree(dir)
-    write(dir / "dep" / "lakefile.toml", 'name = "dep"\n\n[[lean_lib]]\nname = "Dep"\n')
-    write(dir / "dep" / "Dep.lean", "module\n\npublic def depVal : Nat := 3\n")
-    write(dir / "dep" / "lean-toolchain", toolchain + "\n")
+    write_dep(dir / "dep", toolchain)
     w = dir / "w"
     write(w / "lean-toolchain", toolchain + "\n")
     write(w / "lakefile.toml", W_LAKEFILE)
@@ -250,6 +322,33 @@ def warn_d(case):
     path.write_text(path.read_text() + "\ntheorem warnMe : True := by sorry\n")
 
 
+def error_main(case):
+    (case / "w" / "Main.lean").write_text('def main : IO Unit := "text"\n')
+
+
+def extern(case, attribute):
+    """Give `W.C`, which only `tool` needs, a function in C."""
+    text = f"""import W.A
+
+@[extern {attribute}] opaque inC (n : UInt32) : UInt32
+
+def c : Nat := (inC (UInt32.ofNat a)).toNat
+"""
+    (case / "w" / "W" / "C.lean").write_text(text)
+
+
+def c_warning(case):
+    extern(case, 'c inline "((1 / 0) + #1)"')
+
+
+def c_error(case):
+    extern(case, 'c inline "(#1 +)"')
+
+
+def link_error(case):
+    extern(case, '"w_no_such_symbol"')
+
+
 # The name, a change before the first build, and a change after a Lake
 # build. With a change after, the measured build starts from that state.
 CASES = [
@@ -257,6 +356,17 @@ CASES = [
     ("edit", None, edit_b),
     ("error", error_d, None),
     ("warning", warn_d, None),
+]
+
+# The same for the project with the executables.
+EXE_CASES = [
+    ("clean", None, None),
+    ("edit", None, edit_b),
+    ("error", error_main, None),
+    ("C warning", c_warning, None),
+    ("C error", c_error, None),
+    ("C error after a build", None, c_error),
+    ("link error", link_error, None),
 ]
 
 
@@ -413,8 +523,8 @@ def compare_case(zan, lake, src, case, spec, where, row):
             raise Failure(
                 f"{key}: Lake {lake_side[key]}, zan {zan_side[key]}:\n{zan_side['log']}"
             )
-    compare((lake_side["bytes"], zan_side["bytes"]), unstable, diffs / name, row)
-    if name == "error":
+    compare((lake_side["bytes"], zan_side["bytes"]), unstable, diffs, row)
+    if "error" in name:
         if zan_side["code"] == 0:
             raise Failure("the build with an error exited with 0")
     elif zan_side["code"] != 0 or zan_side["no-build"] != 0:
@@ -423,6 +533,10 @@ def compare_case(zan, lake, src, case, spec, where, row):
         raise Failure("lake build --wfail did not fail on the warning")
     built, up = counts(zan_side["log"])
     row["zan"] = f"{built} built, {up} up to date" if built is not None else ""
+    if row["case"] == "exe: clean" and "linked 2 executables" not in zan_side["log"]:
+        raise Failure(f"zan did not link the executables:\n{zan_side['log']}")
+    if name == "C warning" and "division by zero" not in zan_side["log"]:
+        raise Failure(f"zan did not show the warning of clang:\n{zan_side['log']}")
     if name == "edit" and not (built and up):
         raise Failure(f"zan must build some modules and find some up to date:\n{zan_side['log']}")
     if name == "clean":

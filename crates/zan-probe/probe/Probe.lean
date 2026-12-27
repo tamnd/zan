@@ -343,7 +343,8 @@ unsafe def run (args : Args) : IO UInt32 := do
     native exe.toLeanLib exe.moreLinkObjs.size exe.moreLinkLibs.size [
       ("file_name", exe.fileName.toString),
       ("interpreter", exe.supportInterpreter),
-      ("link_args", toJson (pkg.moreLinkArgs ++ exe.config.moreLinkArgs))]
+      ("link_args", toJson (pkg.moreLinkArgs ++ exe.config.moreLinkArgs)),
+      ("weak_link_args", toJson (pkg.weakLinkArgs ++ exe.config.weakLinkArgs))]
   let scripts := pkg.scripts.toList.toArray.map fun (n, script) =>
     Json.mkObj [("name", nameStr n), ("doc", toJson script.doc?)]
 

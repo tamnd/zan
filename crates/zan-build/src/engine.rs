@@ -31,7 +31,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsString;
 use std::path::Path;
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -73,7 +73,20 @@ const IMPORTS_FOR_A_BYTE: u64 = 6;
 const MS_OF_LEAN: u64 = 800;
 const SOURCE_FOR_A_MS: u64 = 11;
 
-/// What happened to a module.
+/// Look at the memory of the processes until all senders of `workers` are
+/// gone.
+pub(crate) fn watch(admission: &Admission, workers: &Receiver<()>) {
+    let mut looks = 0_u32;
+    while workers.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
+        admission.sample();
+        looks = looks.wrapping_add(1);
+        if looks.is_multiple_of(LOOKS_OF_SYSTEM) {
+            admission.read_system();
+        }
+    }
+}
+
+/// What happened to a module or a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// The module was up to date, and the engine gives its log again.
@@ -84,11 +97,14 @@ pub enum Kind {
     Failed,
 }
 
-/// A module that is done, for the output of the caller.
+/// A module or a file that is done, for the output of the caller.
 #[derive(Debug, Clone, Copy)]
 pub struct Event<'a> {
-    /// The module.
+    /// The module. For an executable, its name in the lakefile.
     pub module: &'a Name,
+    /// What of the module: empty for the module itself, `:c.o` for its
+    /// object file, and `:exe` for an executable.
+    pub facet: &'static str,
     /// What happened to it.
     pub kind: Kind,
     /// Its log. For a module that was built, the first entry is the command
@@ -97,7 +113,7 @@ pub struct Event<'a> {
     pub log: &'a [LogEntry],
     /// When the module was built.
     pub time: Timing,
-    /// The system killed `lean`.
+    /// The system killed the process that built it.
     pub killed: Option<Killed>,
 }
 
@@ -415,14 +431,7 @@ impl<'a> Ctx<'a> {
                 });
             }
             drop(alive);
-            let mut looks = 0_u32;
-            while workers.recv_timeout(LOOK) == Err(RecvTimeoutError::Timeout) {
-                self.admission.sample();
-                looks = looks.wrapping_add(1);
-                if looks.is_multiple_of(LOOKS_OF_SYSTEM) {
-                    self.admission.read_system();
-                }
-            }
+            watch(&self.admission, &workers);
         });
         if let Some(path) = &self.config.history
             && self.runs.iter().any(|run| run.get().is_some())
@@ -496,6 +505,7 @@ impl<'a> Ctx<'a> {
                     let kind = if built { Kind::Built } else { Kind::Replayed };
                     on_event(&Event {
                         module: &node.name,
+                        facet: "",
                         kind,
                         log: &log,
                         time,
@@ -519,6 +529,7 @@ impl<'a> Ctx<'a> {
                 Ok(Done::Failed(log)) => {
                     on_event(&Event {
                         module: &node.name,
+                        facet: "",
                         kind: Kind::Failed,
                         log: &log,
                         time,

@@ -83,15 +83,15 @@ pub(crate) fn build(
     if native {
         loop {
             let what = (args, held.take());
-            let plan = planned.as_deref();
+            let plan = planned.as_deref_mut();
             match crate::engine::build(&root, plan, what, recorder.as_ref(), global, out)? {
                 Ran::Done(true) if args.engine.verify_with_lake => {
-                    report(recorder, &root, plan, out);
+                    report(recorder, &root, planned.as_deref(), out);
                     crate::engine::verify(&root, args, global, out)?;
                     return Ok(ExitCode::SUCCESS);
                 }
                 Ran::Done(success) => {
-                    report(recorder, &root, plan, out);
+                    report(recorder, &root, planned.as_deref(), out);
                     let exit = if success {
                         Exit::Success
                     } else {

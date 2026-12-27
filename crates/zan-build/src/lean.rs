@@ -159,7 +159,7 @@ pub fn command_line(lean_path: &str, lean: &str, args: &[String]) -> String {
 }
 
 /// `String.trimAscii`: trim spaces, tabs, CR and LF at both ends.
-fn trim_ascii(text: &str) -> &str {
+pub(crate) fn trim_ascii(text: &str) -> &str {
     text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
 }
 

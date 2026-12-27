@@ -11,7 +11,9 @@ on:
       - crates/zan-build/**
       - crates/zan-trace/src/**
       - crates/zan-plan/src/**
+      - crates/zan-probe/probe/**
       - crates/zan/src/engine.rs
+      - crates/zan/src/executables.rs
       - crates/zan/src/build.rs
       - .github/build-engine/**
       - .github/workflows/build-engine.yml

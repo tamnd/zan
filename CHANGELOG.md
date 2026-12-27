@@ -16,6 +16,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - Preview: `zan build --engine native` turns on the build engine of zan, as `ZAN_BUILD_ENGINE=native` does. With `--verify-with-lake`, zan then asks Lake if it would build something again, and fails if it would.
 - New command `zan run [NAME] [ARGS]...`: build an executable of the project and run it, as `lake exe` does. Without a name, it runs the only executable of the project. The output of the build goes to stderr, so stdout is only that of the program.
 - `zan build` and `zan run` keep the compiled C files of packages. The first program that imports Mathlib still compiles thousands of them, but the next project takes them from the store. `ZAN_OBJECT_CACHE=0` turns this off.
+- The preview engine (`zan build --engine native`) also builds executables: it compiles their C files and links them with the same files as Lake.
 
 ## 0.3.0 - 2026-12-28
 
