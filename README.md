@@ -6,7 +6,7 @@ zan installs Lean 4, picks the right version for each project, and gets Mathlib 
 [![crates.io](https://img.shields.io/crates/v/zan)](https://crates.io/crates/zan)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
 
-It does the work of [elan](https://github.com/leanprover/elan), and it runs Lake for you with your existing projects. zan is in early development: expect rough edges, and please [report them](https://github.com/tamnd/zan/issues).
+It does the work of [elan](https://github.com/leanprover/elan), and it runs Lake for you with your existing projects. Before 1.0, a new release can still change a command, and the [changelog](CHANGELOG.md) then says so. If something does not work, please [tell us](https://github.com/tamnd/zan/issues).
 
 ## Install
 
