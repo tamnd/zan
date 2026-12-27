@@ -7,7 +7,7 @@
 //! zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]
 //! zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]
 //! zan-dev replay-setup-file --project DIR --lake PROXY [--requests N] [--seed N] [--edit-every N] [--edit-during N] [--toolchain NAME] [--file FILE]... [--out FILE]
-//! zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]
+//! zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--bytes] [--json]
 //! zan-dev partial-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]
 //! zan-dev plan WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json] [TARGET]...
 //! zan-dev plan-check PLAN.json LAKE.log
@@ -81,7 +81,7 @@ fn main() -> ExitCode {
         Some("plan-check") => plan_check::check(&args[1..]),
         Some("toolchain") => toolchain(&args[1..]),
         _ => Err(
-            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev partial-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev plan WORKSPACE --toolchain DIR [...] [TARGET]...\n       zan-dev plan-check PLAN.json LAKE.log\n       zan-dev toolchain DIR\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
+            "usage: zan-dev catalogue [--check] [--data DIR] [--nightly-days N] [--unpack TAG/PLATFORM]... [--work DIR]\n       zan-dev bench --project DIR --zan DIR [...]\n       zan-dev lakefile-corpus DIR [--lake MINOR|newest] [--expect DIR | --edit OUT | --lean]\n       zan-dev manifest-corpus DIR [--as VERSION [--expect DIR]]\n       zan-dev replay-setup-file --project DIR --lake PROXY [...]\n       zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--bytes] [--json]\n       zan-dev partial-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--json]\n       zan-dev plan WORKSPACE --toolchain DIR [...] [TARGET]...\n       zan-dev plan-check PLAN.json LAKE.log\n       zan-dev toolchain DIR\n       zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N] [--grace-ms N] [--no-faults] [--dir DIR] [--keep]"
                 .into(),
         ),
     };

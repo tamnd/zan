@@ -24,9 +24,14 @@
 //! test that edits a file of the target expects it. A named module with
 //! no mismatch is a failure too.
 //!
+//! `--bytes` also writes each `.trace` and `.hash` file again and compares
+//! the bytes with the file on the disk. See the `bytes` module.
+//!
 //! Lake writes the commit of the toolchain in each trace, or the value of
 //! `LEAN_GITHASH` if it is set and not empty. The command does the same,
 //! so run it with the environment of the build.
+
+mod bytes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -37,9 +42,11 @@ use zan_imports::Name;
 use zan_probe::Probe;
 use zan_trace::{Action, Class, Report, trace_workspace};
 
+use self::bytes::Bytes;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--expect-mismatch MODULE]... [--json]";
+const USAGE: &str = "usage: zan-dev trace-diff WORKSPACE --toolchain DIR [--tools DIR] [--platform TARGET] [--expect-mismatch MODULE]... [--bytes] [--json]";
 
 #[derive(Debug)]
 struct Options {
@@ -48,6 +55,7 @@ struct Options {
     tools: Option<PathBuf>,
     platform: Option<String>,
     expect_mismatch: BTreeSet<Name>,
+    bytes: bool,
     json: bool,
 }
 
@@ -57,6 +65,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
     let mut tools = None;
     let mut platform = None;
     let mut expect_mismatch = BTreeSet::new();
+    let mut bytes = false;
     let mut json = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -68,6 +77,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--expect-mismatch" => {
                 expect_mismatch.insert(Name::parse(value()?));
             }
+            "--bytes" => bytes = true,
             "--json" => json = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option `{other}`\n{USAGE}").into());
@@ -82,6 +92,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
         tools,
         platform,
         expect_mismatch,
+        bytes,
         json,
     })
 }
@@ -99,10 +110,18 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let (tag, githash) = (&loaded.workspace.tag, &loaded.workspace.toolchain.githash);
     let reports = trace_workspace(&loaded.workspace);
     let summary = Summary::of(&reports, &opts.expect_mismatch);
+    let bytes = opts.bytes.then(|| Bytes::of(&loaded.workspace, &reports));
     if opts.json {
-        println!("{}", report_json(tag, githash, &summary, &reports));
+        let mut report = report_json(tag, githash, &summary, &reports);
+        if let Some(bytes) = &bytes {
+            report["bytes"] = bytes.to_json();
+        }
+        println!("{report}");
     } else {
         print_text(tag, githash, &summary, &reports);
+        if let Some(bytes) = &bytes {
+            bytes.print();
+        }
     }
     for name in &summary.missing {
         eprintln!("expected a mismatch: {name}: zan has none");
@@ -114,7 +133,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         )
         .into());
     }
-    Ok(())
+    match bytes.map_or(0, |b| b.faults.len()) {
+        0 => Ok(()),
+        n => Err(format!("{n} files are not the bytes that zan writes").into()),
+    }
 }
 
 /// Read the workspace at `dir` for `zan-plan`, with the environment of

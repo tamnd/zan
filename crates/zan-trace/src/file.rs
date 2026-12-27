@@ -371,6 +371,28 @@ pub fn read_hash_file(bytes: &[u8]) -> Option<Hash> {
     parse_hash(std::str::from_utf8(bytes).ok()?)
 }
 
+/// The `outputs` of the trace of a module build (`ModuleOutputDescrs.toJson`).
+///
+/// `hashes` are the hashes of the artifacts with their extensions, such as
+/// `olean` or `ir.sig`.
+pub fn module_outputs(is_module: bool, hashes: &[(Hash, &str)]) -> Value {
+    let name = |(hash, ext): &(Hash, &str)| Value::String(format!("{hash}.{ext}"));
+    let find = |ext: &str| hashes.iter().find(|(_, e)| *e == ext).map(name);
+    let mut obj = Map::new();
+    obj.insert("m".into(), is_module.into());
+    let olean = ["olean", "olean.server", "olean.private"]
+        .iter()
+        .filter_map(|ext| find(ext))
+        .collect();
+    obj.insert("o".into(), Value::Array(olean));
+    for (key, ext) in [("i", "ilean"), ("rs", "ir.sig"), ("r", "ir"), ("c", "c")] {
+        if let Some(value) = find(ext) {
+            obj.insert(key.into(), value);
+        }
+    }
+    Value::Object(obj)
+}
+
 /// The contents of the `.hash` file that Lake writes for `hash`.
 pub fn write_hash_file(hash: Hash) -> String {
     hash.to_string()
@@ -542,5 +564,18 @@ mod tests {
         );
         assert_eq!(Artifact::parse("0000000000000001"), None);
         assert_eq!(Artifact::parse("0000000000000001./x"), None);
+    }
+
+    #[test]
+    fn the_outputs_of_a_plain_file_have_no_ir() {
+        let hashes = [(Hash(1), "olean"), (Hash(2), "ilean"), (Hash(3), "c")];
+        let value = module_outputs(false, &hashes);
+        let want = json!({
+            "m": false,
+            "o": ["0000000000000001.olean"],
+            "i": "0000000000000002.ilean",
+            "c": "0000000000000003.c",
+        });
+        assert_eq!(value, want);
     }
 }
