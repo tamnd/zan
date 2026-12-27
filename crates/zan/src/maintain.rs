@@ -31,10 +31,11 @@ use crate::{Output, gc_data, tool};
 
 /// The buckets that `zan cache prune --ci` clears, because zan can download
 /// or make their data again.
-const CI_BUCKETS: [&str; 5] = [
+const CI_BUCKETS: [&str; 6] = [
     "git-v1",
     zan_store::LAKE_PROXY,
     zan_store::MATHLIB,
+    zan_store::MATHLIB_CLONE_TREES,
     zan_store::MATHLIB_TREES,
     "sources-v1",
 ];
@@ -282,6 +283,7 @@ fn bucket_label(name: &str, files: u64, dirs: u64) -> String {
         "trees-v1" => format!("trees ({})", format::thousands(files)),
         "mathlib-v1" => files_label("mathlib archives"),
         "mathlib-trees-v1" => files_label("mathlib build trees"),
+        "mathlib-clone-trees-v1" => files_label("mathlib clone trees"),
         "lake-v1" => files_label("lake cache"),
         "lake-proxy-v1" => files_label("lake proxy answers"),
         "sources-v1" => files_label("sources"),
@@ -296,13 +298,14 @@ fn bucket_label(name: &str, files: u64, dirs: u64) -> String {
 }
 
 /// `zan cache verify`: hash the files of each complete Mathlib build tree
-/// again and compare them with the traces.
+/// again and compare them with the traces. This covers the trees of hard
+/// links and the trees that projects clone.
 ///
 /// A file can change if a tool writes into a linked file in a project, for
-/// example `lean -o` by hand, or any tool that runs as root. zan removes
-/// the marker of a damaged tree, so the next `zan cache get` builds it
-/// again and links the new files. The result is an error if a tree was
-/// damaged.
+/// example `lean -o` by hand, or any tool that runs as root, or into the
+/// store itself. zan removes the marker of a damaged tree, so the next
+/// `zan cache get` builds it again and links or clones the new files. The
+/// result is an error if a tree was damaged.
 pub(crate) fn verify(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
     let Some(store) = Store::open_existing(&cx.dirs.cache).map_err(|e| e.to_diagnostic())? else {
@@ -316,9 +319,14 @@ pub(crate) fn verify(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic
     let mut checked: u64 = 0;
     let mut modules: u64 = 0;
     let mut damaged: u64 = 0;
-    let dirs = store
+    let mut dirs = store
         .shared_dirs(zan_store::MATHLIB_TREES)
         .map_err(|e| e.to_diagnostic())?;
+    dirs.extend(
+        store
+            .shared_dirs(zan_store::MATHLIB_CLONE_TREES)
+            .map_err(|e| e.to_diagnostic())?,
+    );
     for dir in dirs
         .iter()
         .filter(|d| zan_cache_mathlib::tree::is_id(d.name()))

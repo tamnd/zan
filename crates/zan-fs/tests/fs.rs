@@ -376,6 +376,81 @@ fn hardlink_shares_the_inode_and_copy_does_not() {
     assert_eq!(copy.downgraded(), None);
 }
 
+/// A kill can stop zan at each step of a clone. So a clone that has data
+/// must have the mode of its source too: a later run takes a build file by
+/// its data and does not look at the mode.
+#[cfg(unix)]
+#[test]
+fn a_clone_with_data_has_the_mode_of_its_source() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    fs::write(&src, b"{}").unwrap();
+    // `leantar` gives its files this mode, and a new file has 0644.
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+    if LinkMode::Clone
+        .link(&src, &dir.path().join("probe"))
+        .is_err()
+    {
+        // CI sets this on a disk that can clone.
+        assert!(
+            std::env::var_os("ZAN_TEST_MUST_CLONE").is_none(),
+            "ZAN_TEST_MUST_CLONE is set, but {} cannot clone",
+            dir.path().display()
+        );
+        return;
+    }
+    let stop = AtomicBool::new(false);
+    let dst = dir.path().join("dst");
+    let (seen, wrong) = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let (mut seen, mut wrong) = (0, 0);
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(meta) = fs::metadata(&dst)
+                    && meta.len() > 0
+                {
+                    seen += 1;
+                    wrong += usize::from(meta.mode() & 0o777 != 0o600);
+                }
+            }
+            (seen, wrong)
+        });
+        for _ in 0..5_000 {
+            LinkMode::Clone.link(&src, &dst).unwrap();
+            fs::remove_file(&dst).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        watcher.join().unwrap()
+    });
+    assert_eq!(
+        wrong, 0,
+        "{wrong} of {seen} looks saw data with another mode"
+    );
+}
+
+/// A clone has exactly the mode of its source, also with bits that the
+/// umask takes away and with no write bit. A clone that fails leaves no
+/// file.
+#[cfg(unix)]
+#[test]
+fn a_clone_keeps_each_mode_and_a_failure_leaves_no_file() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    let dst = dir.path().join("dst");
+    fs::write(&src, b"data").unwrap();
+    for mode in [0o444, 0o600, 0o666, 0o755] {
+        fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+        if LinkMode::Clone.link(&src, &dst).is_err() {
+            assert!(!dst.exists());
+            continue;
+        }
+        assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o777, mode);
+        assert_eq!(fs::read(&dst).unwrap(), b"data");
+        fs::remove_file(&dst).unwrap();
+    }
+}
+
 /// Another process can put the same object into the store while zan links
 /// it. The name always has a file, so the link must work.
 #[cfg(unix)]

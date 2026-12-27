@@ -266,8 +266,10 @@ fn the_help_says_what_jobs_and_link_mode_do() {
     for part in [
         "The number of threads of `zan cache verify`",
         "It does not change the number of build jobs of Lake",
+        "zan clones the files from a tree in the store if the store and the project are on XFS or btrfs",
         "`hardlink` links them from the store, only on Linux",
-        "`copy` replaces each linked build file of the project by its own copy",
+        "`copy` unpacks the files into the project and does not clone",
+        "It also replaces each linked build file of the project by its own copy",
     ] {
         assert!(words.contains(part), "{part}: {stdout}");
     }

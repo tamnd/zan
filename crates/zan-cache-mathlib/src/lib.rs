@@ -35,6 +35,7 @@
 
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
+mod clones;
 mod download;
 mod error;
 mod pack;
@@ -600,34 +601,23 @@ pub fn get(
         cx,
         report,
         threads,
-        changed: &proven.changed,
+        hashes: &hashes,
+        proven: &proven,
     };
-    let mut linked = false;
+    let modules = (cached.as_slice(), to_download.as_slice());
+    let shared = work.take_shared(project_lock.as_ref(), modules, &to_get, &mut summary)?;
     let mut found = proof::Digests::new();
-    if let Some(shared) = &cx.shared {
-        match (tree::plan(project, options, shared, &hashes), &project_lock) {
-            // The project has all its build files, so zan downloads nothing
-            // to build a tree.
-            (Ok(plan), _) if in_place(&proven, &to_get) && !plan.complete() => {}
-            (Ok(plan), Some(project_lock)) => {
-                let modules = (cached.as_slice(), to_download.as_slice());
-                linked = work.share(shared, &plan, project_lock, modules, &mut summary)?;
-            }
-            // A plan needs an unpack, and then zan holds the lock, unless
-            // it cannot write to the project.
-            (Ok(_), None) => {}
-            (Err(why), _) => report(Event::Note(why)),
-        }
-    }
-    if !linked {
+    if shared.files == Files::Unpack {
         let modules = (cached.as_slice(), to_get.as_slice());
         summary.up_to_date += proven.right.len();
         found = work.unpack(modules, project_lock.is_some(), &mut summary)?;
+    }
+    if shared.files != Files::Linked {
         // `forget` takes the lock itself.
         drop(project_lock);
-        // The files that zan unpacked replace the links, so the project no
-        // longer uses the tree, and gc can remove it.
-        if summary.unpacked > 0 {
+        // The files that zan unpacked or cloned replace the links, so the
+        // project no longer uses the tree of links, and gc can remove it.
+        if summary.unpacked + summary.linked > 0 {
             tree::forget(project.root(), report)?;
         }
     }
@@ -635,14 +625,19 @@ pub fn get(
     let some = !options.items.is_empty() || options.needed;
     archives::save(project.root(), names, some);
     if options.unpack {
-        let all: Vec<&Module> = hashes.modules.iter().collect();
-        if linked && (summary.linked > 0 || unpacked.count(&all) < all.len()) {
-            found = proof::of_linked(project, &hashes.modules, &cx.cache_dir, threads);
-        }
-        unpacked.save(project.root(), &hashes.modules, &found, some);
+        work.save_record(&shared.files, unpacked, found, &summary, some);
     }
     let complete =
         summary.missing == 0 && hashes.missing_sources.is_empty() && hashes.uncovered.is_empty();
+    // The next project with these modules can make a tree from the files
+    // of this one.
+    if complete
+        && shared.files == Files::Unpack
+        && let Some(plan) = &shared.clones
+        && !plan.complete()
+    {
+        plan.note_source(project);
+    }
     summary.leantar_failures = cx.leantar.failures();
     // The key has the path of the `leantar` that unpacks now. Without a
     // toolchain, nothing was to unpack, and zan keeps no record, so the
@@ -1075,8 +1070,38 @@ struct Work<'a> {
     cx: &'a Context<'a>,
     report: &'a (dyn Fn(Event) + Sync),
     threads: usize,
-    /// The modules whose build files in the project changed.
-    changed: &'a HashSet<u64>,
+    /// The modules of this `get`.
+    hashes: &'a Hashes,
+    /// What zan knows of the modules whose `.ltar` file is not in the cache.
+    proven: &'a proof::Proven,
+}
+
+/// Where the build files of the project come from.
+#[derive(Debug, PartialEq, Eq)]
+enum Files {
+    /// The project unpacks the `.ltar` files itself.
+    Unpack,
+    /// The files are hard links to a tree in the store.
+    Linked,
+    /// The files are clones of a tree in the store.
+    Cloned(proof::Record),
+}
+
+/// What [`Work::take_shared`] did.
+struct Taken {
+    /// Where the build files of the project come from.
+    files: Files,
+    /// The tree of clones, if the project can use one.
+    clones: Option<clones::Plan>,
+}
+
+impl From<Files> for Taken {
+    fn from(files: Files) -> Self {
+        Self {
+            files,
+            clones: None,
+        }
+    }
 }
 
 impl Work<'_> {
@@ -1110,7 +1135,7 @@ impl Work<'_> {
         };
         let job = Job {
             lacking: unchecked::read_lacking(self.project.root()),
-            changed: self.changed.clone(),
+            changed: self.proven.changed.clone(),
             ..Job::new(
                 self.project,
                 self.options,
@@ -1229,6 +1254,300 @@ impl Work<'_> {
         build.seal().map_err(Error::Store)?;
         build.publish(plan.marker()).map_err(Error::Store)?;
         Ok(true)
+    }
+}
+
+impl Work<'_> {
+    /// Take the build files from a tree in the store if `cx` has one:
+    /// clones or hard links. `to_get` are the modules with no `.ltar` file
+    /// and no right build files.
+    fn take_shared(
+        self,
+        project_lock: Option<&tree::ProjectLock>,
+        modules: (&[&Module], &[&Module]),
+        to_get: &[&Module],
+        summary: &mut Summary,
+    ) -> Result<Taken, Error> {
+        let Some(shared) = &self.cx.shared else {
+            return Ok(Files::Unpack.into());
+        };
+        let note = |why| {
+            (self.report)(Event::Note(why));
+            Ok(Files::Unpack.into())
+        };
+        // A plan needs an unpack, and then zan holds the lock, unless it
+        // cannot write to the project.
+        if shared.clone {
+            let plan = match clones::plan(self.project, self.options, shared, self.hashes) {
+                Ok(plan) => plan,
+                Err(why) => return note(why),
+            };
+            let Some(lock) = project_lock else {
+                return Ok(Files::Unpack.into());
+            };
+            let files = self.clone_tree(shared, &plan, lock, modules, to_get, summary)?;
+            let clones = Some(plan);
+            return Ok(Taken { files, clones });
+        }
+        let plan = match tree::plan(self.project, self.options, shared, self.hashes) {
+            Ok(plan) => plan,
+            Err(why) => return note(why),
+        };
+        let Some(lock) = project_lock else {
+            return Ok(Files::Unpack.into());
+        };
+        // The project has all its build files, so zan downloads nothing to
+        // build a tree.
+        if in_place(self.proven, to_get) && !plan.complete() {
+            return Ok(Files::Unpack.into());
+        }
+        let linked = self.share(shared, &plan, lock, modules, summary)?;
+        Ok(if linked { Files::Linked } else { Files::Unpack }.into())
+    }
+
+    /// Clone the build files from the tree in the store. If the tree is not
+    /// complete, make it first from the files of an earlier project.
+    ///
+    /// The project must unpack the files itself if there is no such
+    /// project, or if zan could not make the tree. It does so too if it has
+    /// most of the files, because the check of a tree then takes longer
+    /// than the unpack of the others.
+    fn clone_tree(
+        self,
+        shared: &Shared<'_>,
+        plan: &clones::Plan,
+        project_lock: &tree::ProjectLock,
+        modules: (&[&Module], &[&Module]),
+        to_get: &[&Module],
+        summary: &mut Summary,
+    ) -> Result<Files, Error> {
+        let most = self.absent() * 2 > self.hashes.modules.len();
+        // A complete tree saves the downloads of a few modules too.
+        if !most && (to_get.is_empty() || !plan.complete()) {
+            return Ok(Files::Unpack);
+        }
+        let cloned = self
+            .usable_tree(shared, plan, modules, most, summary)
+            .and_then(|usable| {
+                let Some((files, lock)) = usable else {
+                    return Ok(Files::Unpack);
+                };
+                let changed = &self.proven.changed;
+                let linked = clones::clone_into(
+                    self.project,
+                    plan,
+                    &files,
+                    changed,
+                    self.threads,
+                    project_lock,
+                )?;
+                let record = proof::Record::read(plan.dir.path());
+                drop(lock);
+                summary.linked = linked.linked;
+                summary.up_to_date = linked.up_to_date;
+                Ok(Files::Cloned(record))
+            });
+        match cloned {
+            Err(e) if store_fault(&e, shared.store.root()) => {
+                (self.report)(Event::Note(format!(
+                    "The store failed, so zan unpacks into the project: {e}"
+                )));
+                Ok(Files::Unpack)
+            }
+            result => result,
+        }
+    }
+
+    /// The number of modules whose build files are not in the project. As
+    /// in [`unpacked`], the trace decides. The unpack finds a module that
+    /// has its trace and not all its files.
+    fn absent(self) -> usize {
+        let absent = parallel::map(&self.hashes.modules, self.threads, |module| {
+            if self.proven.right.contains(&module.hash) {
+                return false;
+            }
+            let Some(src) = self.project.source_dir(&module.name) else {
+                return true;
+            };
+            let dir = self.project.root().join(src).join(LIB_DIR);
+            let have = trace_dep_hash(&dir.join(module_path(&module.name, "trace")));
+            let ltar = self.cx.cache_dir.join(ltar_name(module.hash));
+            self.proven.changed.contains(&module.hash)
+                || have.is_none()
+                || have != ltar_dep_hash(&ltar)
+        });
+        absent.into_iter().filter(|absent| *absent).count()
+    }
+
+    /// The files of the tree of `plan`, and the lock that keeps the tree.
+    /// If the tree is not usable and zan may `build` it, make it first from
+    /// the files of an earlier project.
+    fn usable_tree(
+        self,
+        shared: &Shared<'_>,
+        plan: &clones::Plan,
+        modules: (&[&Module], &[&Module]),
+        build: bool,
+        summary: &mut Summary,
+    ) -> Result<Option<(HashSet<PathBuf>, zan_fs::LockFile)>, Error> {
+        // The lock order: the project first, then the tree.
+        let lock = clones::lock(plan, false, self.report)?;
+        if let Some(files) = plan.usable() {
+            return Ok(Some((files, lock)));
+        }
+        drop(lock);
+        if !build {
+            return Ok(None);
+        }
+        let lock = clones::lock(plan, true, self.report)?;
+        // Another `get` can have made the tree while this one waited.
+        if let Some(files) = plan.usable() {
+            return Ok(Some((files, lock)));
+        }
+        if plan.complete() {
+            (self.report)(Event::Note(
+                "The build tree in the store does not have the files of its list, so zan makes it again.".to_owned(),
+            ));
+            plan.dir.remove(shared.store).map_err(Error::Store)?;
+        }
+        let Some(source) = plan.source(self.project) else {
+            return Ok(None);
+        };
+        if !self.fill_tree(shared, plan, &lock, &source, modules, summary)? {
+            return Ok(None);
+        }
+        Ok(plan.usable().map(|files| (files, lock)))
+    }
+
+    /// Make the tree of `plan` from the files of the project at `source`:
+    /// clone and check each module, unpack the others, and publish the
+    /// tree. `lock` is the exclusive lock of the tree. Give `false` if zan
+    /// could not make the tree.
+    fn fill_tree(
+        self,
+        shared: &Shared<'_>,
+        plan: &clones::Plan,
+        lock: &zan_fs::LockFile,
+        source: &Path,
+        (cached, to_download): (&[&Module], &[&Module]),
+        summary: &mut Summary,
+    ) -> Result<bool, Error> {
+        let build = plan.dir.build(shared.store, lock).map_err(Error::Store)?;
+        let cache_dir = &self.cx.cache_dir;
+        let filled = match clones::fill(source, build.path(), plan, cache_dir, self.threads) {
+            Ok(filled) => filled,
+            Err(e) => {
+                (self.report)(Event::Note(format!(
+                    "zan could not clone the build files of {}, so it unpacks into the project: {e}",
+                    source.display()
+                )));
+                return Ok(false);
+            }
+        };
+        let cloned = filled.digests.len();
+        // An unpack into the tree and then a clone takes longer than an
+        // unpack into the project.
+        if filled.unpack.len() > cloned {
+            (self.report)(Event::Note(format!(
+                "{} has the files of only {cloned} modules, so zan unpacks into the project.",
+                source.display()
+            )));
+            return Ok(false);
+        }
+        let unpack = |module: &&&Module| filled.unpack.contains(&module.name);
+        let cached: Vec<&Module> = cached.iter().filter(unpack).copied().collect();
+        let to_download: Vec<&Module> = to_download.iter().filter(unpack).copied().collect();
+        // The project needs no download for a module that is in place.
+        if to_download
+            .iter()
+            .any(|module| self.proven.right.contains(&module.hash))
+        {
+            (self.report)(Event::Note(
+                "The project has files that a tree must download, so zan unpacks into the project."
+                    .to_owned(),
+            ));
+            return Ok(false);
+        }
+        let mut digests = filled.digests;
+        let mut unpacked = 0;
+        if !filled.unpack.is_empty() {
+            let job = Job::new(
+                self.project,
+                self.options,
+                self.cx,
+                self.report,
+                build.path(),
+                None,
+            );
+            let ran = job.run(&cached, &to_download, self.threads);
+            job.finish();
+            digests.extend(
+                job.digests
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            let mut counts = job.counts;
+            counts.error(ran)?;
+            summary.downloaded += *counts.downloaded.get_mut();
+            summary.bytes += *counts.bytes.get_mut();
+            unpacked = *counts.unpacked.get_mut();
+            let missing = *counts.missing.get_mut();
+            if missing > 0 {
+                (self.report)(Event::Note(format!(
+                    "No location has {missing} of the files, so zan unpacks into the project and builds no tree."
+                )));
+                return Ok(false);
+            }
+        }
+        if let Some(module) = tree::first_missing(build.path(), plan.modules()) {
+            (self.report)(Event::Note(format!(
+                "The tree has no trace for `{module}`, so zan unpacks into the project."
+            )));
+            return Ok(false);
+        }
+        // The projects that clone the tree take their record from it.
+        proof::Record::default().save(build.path(), &self.hashes.modules, &digests, false);
+        clones::write_list(build.path())?;
+        build.publish(plan.marker()).map_err(Error::Store)?;
+        summary.unpacked += unpacked;
+        (self.report)(Event::Note(format!(
+            "zan made a build tree in the store from {}: {cloned} modules from clones, {} from the cache.",
+            source.display(),
+            filled.unpack.len()
+        )));
+        Ok(true)
+    }
+
+    /// Write the record of the build files for the next `get` (see
+    /// [`proof`]). `unpacked` is the record of the project from before this
+    /// `get`, and `found` are the digests of the unpack. With `some`, this
+    /// is a `get` of some modules.
+    fn save_record(
+        self,
+        files: &Files,
+        unpacked: proof::Record,
+        mut found: proof::Digests,
+        summary: &Summary,
+        some: bool,
+    ) {
+        let root = self.project.root();
+        let modules = &self.hashes.modules;
+        match files {
+            // The files are the ones of the tree, and so is the record.
+            Files::Cloned(record) => {
+                record.clone().save(root, modules, &found, false);
+                return;
+            }
+            Files::Linked => {
+                let all: Vec<&Module> = modules.iter().collect();
+                if summary.linked > 0 || unpacked.count(&all) < all.len() {
+                    let cache_dir = &self.cx.cache_dir;
+                    found = proof::of_linked(self.project, modules, cache_dir, self.threads);
+                }
+            }
+            Files::Unpack => {}
+        }
+        unpacked.save(root, modules, &found, some);
     }
 }
 

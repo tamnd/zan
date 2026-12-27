@@ -11,6 +11,9 @@
 //!   (see [`zan_cache_mathlib::tree::record`]) and no `get` linked it in
 //!   the keep period. Projects keep their hard links, so a removal frees
 //!   only the files that no project links.
+//! - A build tree in `mathlib-clone-trees-v1` goes when no `get` cloned
+//!   it in the keep period. Projects keep their clones, so a removal
+//!   frees only the blocks that no project shares.
 //! - A pack in `git-v1/*/zan-packs` stays while a package links it.
 //! - A list of module hashes in `index-v1/mathlib-hashes` (see
 //!   [`zan_cache_mathlib::hash_list`]) goes when zan did not write it in
@@ -268,8 +271,9 @@ pub(crate) fn sweep_index(
     Ok(swept)
 }
 
-/// Remove the Mathlib build trees that no project links (see the module
-/// documentation), or count them in a dry run.
+/// Remove the Mathlib build trees that no project links and the clone
+/// trees that no `get` used in `keep` (see the module documentation), or
+/// count them in a dry run.
 pub(crate) fn sweep_trees(
     store: &Store,
     lock: &StoreLock,
@@ -279,9 +283,27 @@ pub(crate) fn sweep_trees(
     dry_run: bool,
 ) -> Result<SharedSweep, Diagnostic> {
     let used = |id: &str| users.trees.contains(id);
-    store
+    let mut swept = store
         .sweep_shared(lock, zan_store::MATHLIB_TREES, &used, keep, now, dry_run)
-        .map_err(|e| e.to_diagnostic())
+        .map_err(|e| e.to_diagnostic())?;
+    // A project keeps no record of the tree that it cloned, so only the
+    // time of the last clone counts.
+    let cloned = store
+        .sweep_shared(
+            lock,
+            zan_store::MATHLIB_CLONE_TREES,
+            &|_| false,
+            keep,
+            now,
+            dry_run,
+        )
+        .map_err(|e| e.to_diagnostic())?;
+    swept.removed += cloned.removed;
+    swept.bytes += cloned.bytes;
+    swept.unused += cloned.unused;
+    swept.unused_bytes += cloned.unused_bytes;
+    swept.busy += cloned.busy;
+    Ok(swept)
 }
 
 /// Remove the packs that no package links and the store trees of their

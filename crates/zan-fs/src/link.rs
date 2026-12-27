@@ -46,7 +46,7 @@ impl LinkMode {
     /// Puts `src` at `dst` with this mode only. `dst` must not exist.
     pub fn link(self, src: &Path, dst: &Path) -> Result<()> {
         match self {
-            Self::Clone => reflink_copy::reflink(src, dst).at("clone", src),
+            Self::Clone => clone_new(src, dst).at("clone", src),
             Self::Hardlink => hard_link(src, dst).at("hard link", src),
             Self::Copy => copy_new(src, dst),
         }
@@ -249,6 +249,42 @@ fn is_caller_error(kind: io::ErrorKind) -> bool {
         kind,
         io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory
     )
+}
+
+/// Clones `src` to a new file `dst`. It fails if `dst` exists.
+///
+/// `dst` has no data until it has the mode of `src`. So a process that a
+/// kill stops here leaves an empty file or a whole clone, and never a
+/// whole clone with another mode.
+#[cfg(target_os = "linux")]
+fn clone_new(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let from = fs::File::open(src)?;
+    let meta = from.metadata()?;
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let permissions = meta.permissions();
+    let to = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(permissions.mode())
+        .open(dst)?;
+    // The umask can take bits away from the mode of a new file.
+    let done = to
+        .set_permissions(permissions)
+        .and_then(|()| reflink_copy::reflink_file(&from, &to));
+    if done.is_err() {
+        crate::clean_file(dst);
+    }
+    done
+}
+
+/// Clones `src` to a new file `dst`. It fails if `dst` exists. On macOS
+/// this is one `clonefile` call, which also gives `dst` the mode of `src`.
+#[cfg(not(target_os = "linux"))]
+fn clone_new(src: &Path, dst: &Path) -> io::Result<()> {
+    reflink_copy::reflink(src, dst)
 }
 
 /// Copies `src` to a new file `dst`. It fails if `dst` exists.

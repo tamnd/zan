@@ -94,6 +94,11 @@ pub const MATHLIB: &str = "mathlib-v1";
 /// not [`TREES`], which holds manifest files.
 pub const MATHLIB_TREES: &str = "mathlib-trees-v1";
 
+/// The directory of the Mathlib build trees that projects clone their
+/// build files from. These trees are not read-only, because a clone is a
+/// file of its own, so they are not in [`MATHLIB_TREES`].
+pub const MATHLIB_CLONE_TREES: &str = "mathlib-clone-trees-v1";
+
 /// The default Lake cache directory (`LAKE_CACHE_DIR`).
 pub const LAKE: &str = "lake-v1";
 

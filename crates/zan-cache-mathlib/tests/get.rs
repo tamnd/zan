@@ -250,13 +250,62 @@ impl Fixture {
         let shared = Shared {
             store,
             toolchain: TOOLCHAIN.trim().to_owned(),
+            clone: false,
         };
         let leantar = Leantar::at(leantar.to_path_buf());
         self.run_cx(server, &options(), config(), leantar, Some(shared))
     }
 
+    /// A full `get` that clones the build files from a clone tree in
+    /// `store`.
+    fn run_clone(
+        &self,
+        server: &Server,
+        store: &Store,
+        leantar: &Path,
+    ) -> (Result<Summary, Error>, Vec<Event>) {
+        let shared = Shared {
+            store,
+            toolchain: TOOLCHAIN.trim().to_owned(),
+            clone: true,
+        };
+        let leantar = Leantar::at(leantar.to_path_buf());
+        self.run_cx_in(
+            &clone_cache(store),
+            server,
+            &options(),
+            leantar,
+            Some(shared),
+        )
+    }
+
     fn run_cx(
         &self,
+        server: &Server,
+        options: &Options,
+        config: Config,
+        leantar: Leantar<'_>,
+        shared: Option<Shared<'_>>,
+    ) -> (Result<Summary, Error>, Vec<Event>) {
+        self.run_in_cache(&self.cache, server, options, config, leantar, shared)
+    }
+
+    /// [`Self::run_cx`] with the `.ltar` files in `cache`, with the
+    /// default config.
+    fn run_cx_in(
+        &self,
+        cache: &Path,
+        server: &Server,
+        options: &Options,
+        leantar: Leantar<'_>,
+        shared: Option<Shared<'_>>,
+    ) -> (Result<Summary, Error>, Vec<Event>) {
+        self.run_in_cache(cache, server, options, config(), leantar, shared)
+    }
+
+    fn run_in_cache(
+        &self,
+        cache: &Path,
         server: &Server,
         options: &Options,
         config: Config,
@@ -270,7 +319,7 @@ impl Fixture {
         let client = Client::new(config).unwrap();
         let cx = Context {
             client: &client,
-            cache_dir: self.cache.clone(),
+            cache_dir: cache.to_path_buf(),
             staging: None,
             leantar,
             settings,
@@ -284,6 +333,12 @@ impl Fixture {
         });
         (result, events.into_inner().unwrap())
     }
+}
+
+/// The Mathlib cache of the projects that clone from `store`. As for a
+/// user, all projects share it.
+fn clone_cache(store: &Store) -> PathBuf {
+    store.root().with_file_name("mathlib-cache")
 }
 
 fn config() -> Config {
@@ -2623,6 +2678,7 @@ fn modules_on_the_command_line_do_not_use_a_tree() {
     let shared = Shared {
         store: &store,
         toolchain: TOOLCHAIN.trim().to_owned(),
+        clone: false,
     };
     let only_a = Options {
         items: vec!["Mathlib.A".to_owned()],
@@ -3016,6 +3072,7 @@ fn a_forced_get_leaves_the_tree_alone() {
     let shared = Shared {
         store: &store,
         toolchain: TOOLCHAIN.trim().to_owned(),
+        clone: false,
     };
     let forced = Options {
         force_unpack: true,
@@ -3220,4 +3277,402 @@ fn a_trial_names_the_file_that_leantar_cannot_unpack() {
     write_program(&broken, "#!/bin/sh\ncat > /dev/null\nexit 1\n");
     let result = run_trial(&fx, &broken, |_| ());
     assert!(matches!(result, Err(Error::Leantar { .. })), "{result:?}");
+}
+
+/// The path of the record of the build files.
+const UNPACKED: &str = ".lake/zan/mathlib-unpacked-v1";
+
+/// The directory `dir` is on a file system that can clone. Without
+/// clones, a `get` in clone mode unpacks into each project.
+fn can_clone(dir: &Path) -> bool {
+    let probe = tempfile::tempdir_in(dir).unwrap();
+    let a = probe.path().join("a");
+    fs::write(&a, b"probe").unwrap();
+    let ok = zan_fs::LinkMode::Clone
+        .link(&a, &probe.path().join("b"))
+        .is_ok();
+    // CI sets this on an XFS disk, so that a test does not pass because
+    // it skipped the clones.
+    assert!(
+        ok || std::env::var_os("ZAN_TEST_MUST_CLONE").is_none(),
+        "ZAN_TEST_MUST_CLONE is set, but {} cannot clone",
+        dir.display()
+    );
+    ok
+}
+
+/// The one clone tree in the store.
+fn the_clone_tree(store: &Store) -> PathBuf {
+    let dirs = store.shared_dirs(zan_store::MATHLIB_CLONE_TREES).unwrap();
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    assert!(dirs[0].is_complete());
+    dirs[0].path().to_path_buf()
+}
+
+/// The record of the build files in the project.
+fn unpacked_record(fx: &Fixture) -> String {
+    let text = fs::read_to_string(fx.root.join(UNPACKED)).unwrap();
+    assert_eq!(text.lines().count(), 3, "{text}");
+    text
+}
+
+/// Each project has its own files, with the bytes of a plain unpack, and
+/// no record of a tree.
+fn has_own_files(fx: &Fixture) {
+    for (module, _, _) in MODULES {
+        let file = olean_path(fx, module);
+        assert_eq!(fs::read(&file).unwrap(), olean(module), "{module}");
+        assert_eq!(links(&file), 1, "{module}");
+        let hash = file.with_extension("olean.hash");
+        assert_eq!(
+            fs::read_to_string(&hash).unwrap(),
+            zan_hash::Hash::of_bytes(&olean(module)).to_string(),
+            "{module}"
+        );
+    }
+    assert_eq!(tree::record(&fx.root), None);
+}
+
+// The first project unpacks. The second makes the clone tree from the
+// files of the first and clones it, and the third clones the tree. Both
+// run no `leantar`. Without clones, each project unpacks.
+#[test]
+fn three_projects_clone_one_tree() {
+    let (_store_dir, store) = tree_store();
+    let projects = [Fixture::new(), Fixture::new(), Fixture::new()];
+    let hashes = projects[0].hashes();
+    let server = module_server(&hashes, 0);
+    let mut counts = Vec::new();
+    for fx in &projects {
+        let leantar = hashing_leantar(fx);
+        let summary = fx.run_clone(&server, &store, &leantar).0.unwrap();
+        counts.push((summary.unpacked, summary.linked));
+        has_own_files(fx);
+        assert_eq!(unpacked_record(fx), unpacked_record(&projects[0]));
+    }
+    if can_clone(store.root()) {
+        assert_eq!(counts, [(3, 0), (0, 3), (0, 3)]);
+        assert_eq!(projects[1].log(), "");
+        assert_eq!(projects[2].log(), "");
+        let tree = the_clone_tree(&store);
+        let in_tree = tree.join(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/A.olean");
+        assert_eq!(fs::read(in_tree).unwrap(), olean("Mathlib.A"));
+    } else {
+        assert_eq!(counts, [(3, 0), (3, 0), (3, 0)]);
+    }
+}
+
+// The tree takes a `.hash` file of the first project only if it has the
+// exact text that an unpack writes. Lake reads a `.hash` file with a new
+// line at its end as no hash, so zan unpacks that module into the tree.
+#[test]
+fn a_hash_file_that_differs_is_not_cloned() {
+    let (_store_dir, store) = tree_store();
+    let one = Fixture::new();
+    let two = Fixture::new();
+    let hashes = one.hashes();
+    let server = module_server(&hashes, 0);
+    one.run_clone(&server, &store, &hashing_leantar(&one))
+        .0
+        .unwrap();
+    let hash = olean_path(&one, "Mathlib.A").with_extension("olean.hash");
+    let good = fs::read_to_string(&hash).unwrap();
+    fs::write(&hash, format!("{good}\n")).unwrap();
+
+    let summary = two
+        .run_clone(&server, &store, &hashing_leantar(&two))
+        .0
+        .unwrap();
+    has_own_files(&two);
+    if can_clone(store.root()) {
+        assert_eq!((summary.unpacked, summary.linked), (1, 3), "{summary:?}");
+        let tree = the_clone_tree(&store);
+        let in_tree = tree.join(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/A.olean.hash");
+        assert_eq!(fs::read_to_string(in_tree).unwrap(), good);
+    }
+    // zan does not change the first project.
+    assert_eq!(fs::read_to_string(&hash).unwrap(), format!("{good}\n"));
+}
+
+// A file of the tree that does not have the size of the list of the tree
+// makes zan remove the tree and make it again.
+#[test]
+fn a_damaged_clone_tree_is_made_again() {
+    let (_store_dir, store) = tree_store();
+    let projects = [Fixture::new(), Fixture::new(), Fixture::new()];
+    let hashes = projects[0].hashes();
+    let server = module_server(&hashes, 0);
+    for fx in &projects[..2] {
+        fx.run_clone(&server, &store, &hashing_leantar(fx))
+            .0
+            .unwrap();
+    }
+    if !can_clone(store.root()) {
+        return;
+    }
+    let tree = the_clone_tree(&store);
+    let in_tree = tree.join(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/A.olean");
+    fs::write(&in_tree, b"a longer and damaged olean").unwrap();
+
+    let last = &projects[2];
+    let (result, events) = last.run_clone(&server, &store, &hashing_leantar(last));
+    let summary = result.unwrap();
+    assert_eq!((summary.unpacked, summary.linked), (0, 3), "{summary:?}");
+    assert!(
+        notes(&events)
+            .iter()
+            .any(|note| note.contains("does not have the files of its list")),
+        "{events:?}"
+    );
+    has_own_files(last);
+    let tree = the_clone_tree(&store);
+    let in_tree = tree.join(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/A.olean");
+    assert_eq!(fs::read(in_tree).unwrap(), olean("Mathlib.A"));
+}
+
+// The list of the tree has the change time of each file, so a change that
+// keeps the size and the time of a file shows too.
+#[test]
+fn a_clone_tree_with_a_change_of_the_same_size_is_made_again() {
+    let (_store_dir, store) = tree_store();
+    let projects = [Fixture::new(), Fixture::new(), Fixture::new()];
+    let server = module_server(&projects[0].hashes(), 0);
+    for fx in &projects[..2] {
+        fx.run_clone(&server, &store, &hashing_leantar(fx))
+            .0
+            .unwrap();
+    }
+    if !can_clone(store.root()) {
+        return;
+    }
+    let rel = ".lake/packages/mathlib/.lake/build/lib/lean/Mathlib/A.olean";
+    let in_tree = the_clone_tree(&store).join(rel);
+    let time = fs::metadata(&in_tree).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(&in_tree, vec![b'x'; olean("Mathlib.A").len()]).unwrap();
+    let file = fs::File::options().write(true).open(&in_tree).unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+
+    let last = &projects[2];
+    let leantar = hashing_leantar(last);
+    let summary = last.run_clone(&server, &store, &leantar).0.unwrap();
+    assert_eq!((summary.unpacked, summary.linked), (0, 3), "{summary:?}");
+    has_own_files(last);
+    let in_tree = the_clone_tree(&store).join(rel);
+    assert_eq!(fs::read(in_tree).unwrap(), olean("Mathlib.A"));
+}
+
+// The `.ltar` files are gone, for example after `zan gc`. The record of the
+// first project proves its files, and the record of the tree goes to each
+// project that clones it, so nobody downloads.
+#[test]
+fn a_clone_needs_no_ltar_files() {
+    let (_store_dir, store) = tree_store();
+    let projects = [Fixture::new(), Fixture::new(), Fixture::new()];
+    let server = module_server(&projects[0].hashes(), 0);
+    let run = |fx: &Fixture| {
+        fx.run_clone(&server, &store, &hashing_leantar(fx))
+            .0
+            .unwrap()
+    };
+    assert_eq!(run(&projects[0]).unpacked, 3);
+    if !can_clone(store.root()) {
+        return;
+    }
+    let requests = server.requests().len();
+    for fx in &projects[1..] {
+        let _ = fs::remove_dir_all(clone_cache(&store));
+        let summary = run(fx);
+        assert_eq!((summary.downloaded, summary.linked), (0, 3), "{summary:?}");
+        has_own_files(fx);
+        assert_eq!(unpacked_record(fx), unpacked_record(&projects[0]));
+        // The next `get` finds each file in place.
+        let summary = run(fx);
+        assert_eq!((summary.linked, summary.up_to_date), (0, 3), "{summary:?}");
+    }
+    assert_eq!(server.requests().len(), requests);
+}
+
+// With no `.ltar` file and no line in the record, nothing says that a build
+// file of the first project is right. zan downloads the `.ltar` file.
+#[test]
+fn a_clone_tree_downloads_the_files_that_nothing_proves() {
+    for (lines, downloaded, unpacked, linked) in [(2, 1, 1, 3), (0, 3, 3, 0)] {
+        let (_store_dir, store) = tree_store();
+        let (one, two) = (Fixture::new(), Fixture::new());
+        let server = module_server(&one.hashes(), 0);
+        one.run_clone(&server, &store, &hashing_leantar(&one))
+            .0
+            .unwrap();
+        if !can_clone(store.root()) {
+            return;
+        }
+        let record = unpacked_record(&one);
+        let some: Vec<&str> = record.split_inclusive('\n').take(lines).collect();
+        fs::write(one.root.join(UNPACKED), some.concat()).unwrap();
+        fs::remove_dir_all(clone_cache(&store)).unwrap();
+
+        let (result, events) = two.run_clone(&server, &store, &hashing_leantar(&two));
+        let summary = result.unwrap();
+        assert_eq!(
+            (summary.downloaded, summary.unpacked, summary.linked),
+            (downloaded, unpacked, linked),
+            "{lines}: {summary:?} {events:?}"
+        );
+        has_own_files(&two);
+        assert_eq!(unpacked_record(&two), record);
+    }
+}
+
+// The first project built a module again with other content, and its trace
+// is right for it. The record says that these are not the files of the
+// `.ltar` file.
+#[test]
+fn a_module_that_the_first_project_built_is_not_cloned() {
+    let (_store_dir, store) = tree_store();
+    let (one, two) = (Fixture::new(), Fixture::new());
+    let server = module_server(&one.hashes(), 0);
+    one.run_clone(&server, &store, &hashing_leantar(&one))
+        .0
+        .unwrap();
+    let file = olean_path(&one, "Mathlib.A");
+    let (old, new) = (olean("Mathlib.A"), b"built here".to_vec());
+    let (old_hash, new_hash) = (
+        zan_hash::Hash::of_bytes(&old).to_string(),
+        zan_hash::Hash::of_bytes(&new).to_string(),
+    );
+    let trace = trace_path(&one, "Mathlib.A");
+    let text = fs::read_to_string(&trace).unwrap();
+    assert!(text.contains(&old_hash), "{text}");
+    fs::write(&trace, text.replace(&old_hash, &new_hash)).unwrap();
+    fs::write(&file, new).unwrap();
+    fs::write(file.with_extension("olean.hash"), new_hash).unwrap();
+
+    let summary = two
+        .run_clone(&server, &store, &hashing_leantar(&two))
+        .0
+        .unwrap();
+    has_own_files(&two);
+    if can_clone(store.root()) {
+        assert_eq!((summary.unpacked, summary.linked), (1, 3), "{summary:?}");
+    }
+}
+
+// A file of the project changed and kept its size, and the `.ltar` files
+// are gone. The clone replaces the files of this module only.
+#[test]
+fn a_changed_build_file_is_cloned_again() {
+    let (_store_dir, store) = tree_store();
+    let (one, two) = (Fixture::new(), Fixture::new());
+    let server = module_server(&one.hashes(), 0);
+    for fx in [&one, &two] {
+        fx.run_clone(&server, &store, &hashing_leantar(fx))
+            .0
+            .unwrap();
+    }
+    if !can_clone(store.root()) {
+        return;
+    }
+    let file = olean_path(&two, "Mathlib.A");
+    fs::write(&file, vec![b'x'; olean("Mathlib.A").len()]).unwrap();
+    fs::remove_dir_all(clone_cache(&store)).unwrap();
+    let summary = two
+        .run_clone(&server, &store, &hashing_leantar(&two))
+        .0
+        .unwrap();
+    assert_eq!(
+        (summary.downloaded, summary.linked, summary.up_to_date),
+        (0, 1, 2),
+        "{summary:?}"
+    );
+    has_own_files(&two);
+}
+
+// A project that has its build files needs no tree, so zan makes none.
+#[test]
+fn a_project_with_its_files_in_place_makes_no_clone_tree() {
+    let (_store_dir, store) = tree_store();
+    let (one, two) = (Fixture::new(), Fixture::new());
+    let server = module_server(&one.hashes(), 0);
+    for fx in [&one, &two] {
+        fx.run_with(
+            &server,
+            &options(),
+            config(),
+            Leantar::at(hashing_leantar(fx)),
+        )
+        .0
+        .unwrap();
+    }
+    for fx in [&one, &two] {
+        let summary = fx
+            .run_clone(&server, &store, &hashing_leantar(fx))
+            .0
+            .unwrap();
+        // The shared cache has no `.ltar` files, and the record of each
+        // project proves its files.
+        assert_eq!(
+            (summary.downloaded, summary.linked, summary.up_to_date),
+            (0, 0, 3),
+            "{summary:?}"
+        );
+    }
+    let dirs = store.shared_dirs(zan_store::MATHLIB_CLONE_TREES).unwrap();
+    assert_eq!(dirs.len(), 0, "{dirs:?}");
+}
+
+// A project with links to a tree changes to clones. It then uses no tree
+// of links, so its record of that tree goes.
+#[test]
+fn clones_replace_the_links_of_another_mathlib() {
+    let (_store_dir, store) = tree_store();
+    let (one, two) = (Fixture::new(), Fixture::new());
+    let old = module_server(&two.hashes(), 0);
+    two.run_shared(&old, &store, &hashing_leantar(&two))
+        .0
+        .unwrap();
+    assert!(tree::record(&two.root).is_some());
+    for fx in [&one, &two] {
+        // Each other module imports this one, so each module changes.
+        let source = fx.root.join(".lake/packages/batteries/Batteries/B.lean");
+        let text = fs::read_to_string(&source).unwrap();
+        write(&source, &format!("{text}def c := 3\n"));
+    }
+    let server = module_server(&one.hashes(), 0);
+    for fx in [&one, &two] {
+        fx.run_clone(&server, &store, &hashing_leantar(fx))
+            .0
+            .unwrap();
+        has_own_files(fx);
+    }
+}
+
+// Two projects that clone at the same time both get their files, and
+// the store has one tree.
+#[test]
+fn two_gets_at_the_same_time_clone_one_tree() {
+    let (_store_dir, store) = tree_store();
+    let projects = [Fixture::new(), Fixture::new(), Fixture::new()];
+    let hashes = projects[0].hashes();
+    let server = module_server(&hashes, 0);
+    projects[0]
+        .run_clone(&server, &store, &hashing_leantar(&projects[0]))
+        .0
+        .unwrap();
+    let (two, three) = (&projects[1], &projects[2]);
+    let (leantar_two, leantar_three) = (hashing_leantar(two), hashing_leantar(three));
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| two.run_clone(&server, &store, &leantar_two));
+        let b = scope.spawn(|| three.run_clone(&server, &store, &leantar_three));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    let (a, b) = (a.0.unwrap(), b.0.unwrap());
+    has_own_files(two);
+    has_own_files(three);
+    if can_clone(store.root()) {
+        assert_eq!((a.unpacked, b.unpacked), (0, 0), "{a:?} {b:?}");
+        assert_eq!((a.linked, b.linked), (3, 3), "{a:?} {b:?}");
+        the_clone_tree(&store);
+    }
 }

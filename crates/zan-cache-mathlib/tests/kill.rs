@@ -4,7 +4,9 @@
 //! The test needs `leantar` 0.1.21 or newer. Set `ZAN_TEST_LEANTAR` to its
 //! path. Without it, the test does nothing. `ZAN_TEST_KILL_SEED` sets the
 //! seed of the kill points, `ZAN_TEST_KILL_ROUNDS` the number of rounds and
-//! `ZAN_TEST_KILL_MODULES` the number of modules.
+//! `ZAN_TEST_KILL_MODULES` the number of modules. The test of the clones
+//! also needs `ZAN_TEST_KILL_CLONE_DIR`, a directory on a file system that
+//! can clone, for example XFS or btrfs.
 
 #![cfg(unix)]
 
@@ -38,8 +40,14 @@ const MODULES: &str = "ZAN_TEST_KILL_MODULES";
 const CHILD_DIR: &str = "ZAN_TEST_KILL_DIR";
 /// The URL of the server of the parent, for the child.
 const CHILD_URL: &str = "ZAN_TEST_KILL_URL";
-/// Set when the child links the files from a tree in the store.
+/// Set when the child links the files from a tree in the store. With the
+/// value `clone`, the child clones them.
 const CHILD_SHARED: &str = "ZAN_TEST_KILL_SHARED";
+/// The project of the child, if it is not [`Paths::root`].
+const CHILD_PROJECT: &str = "ZAN_TEST_KILL_PROJECT";
+/// A directory on a file system that can clone, for the test of the
+/// clones.
+const CLONE_DIR: &str = "ZAN_TEST_KILL_CLONE_DIR";
 /// The program that the child runs in front of `leantar`, as zan runs the
 /// `leantar` of tamnd/leantar. The child then writes its warnings and
 /// details to the file `events` of its directory.
@@ -115,6 +123,11 @@ impl Paths {
 
     fn store(&self) -> PathBuf {
         self.dir.join("store")
+    }
+
+    /// The build directory of Mathlib in `project`.
+    fn build_of(project: &Path) -> PathBuf {
+        project.join(".lake/packages/mathlib/.lake/build")
     }
 
     /// Write the project and Mathlib, with no sources of the modules.
@@ -335,10 +348,24 @@ fn start_child_with(paths: &Paths, url: &str, shared: bool, fork: Option<&Path>)
     command.spawn().unwrap()
 }
 
-/// Run one `get` in a child process to the end, and give its time.
-fn run_child(paths: &Paths, url: &str, shared: bool) -> Duration {
-    let start = Instant::now();
-    let child = start_child(paths, url, shared);
+/// Start a child that clones the build files into `project`.
+fn start_clone(paths: &Paths, url: &str, project: &Path) -> Child {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["kill_child", "--exact", "--ignored", "--test-threads=1"])
+        .env(CHILD_DIR, &paths.dir)
+        .env(CHILD_URL, url)
+        .env(CHILD_SHARED, "clone")
+        .env(CHILD_PROJECT, project)
+        .env_remove(CHILD_FORK)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    command.spawn().unwrap()
+}
+
+/// Run a child to the end, and give its time.
+fn wait_for(child: Child, start: Instant) -> Duration {
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
@@ -349,10 +376,21 @@ fn run_child(paths: &Paths, url: &str, shared: bool) -> Duration {
     start.elapsed()
 }
 
+/// Run one `get` in a child process to the end, and give its time.
+fn run_child(paths: &Paths, url: &str, shared: bool) -> Duration {
+    let start = Instant::now();
+    wait_for(start_child(paths, url, shared), start)
+}
+
 /// Start a `get` and kill its process group, with `leantar`, after
 /// `after`. Give true if the child was still running then.
 fn start_and_kill(paths: &Paths, url: &str, shared: bool, after: Duration) -> bool {
-    let mut child = start_child(paths, url, shared);
+    kill_after(start_child(paths, url, shared), after)
+}
+
+/// Kill the process group of `child`, with `leantar`, after `after`.
+/// Give true if the child was still running then.
+fn kill_after(mut child: Child, after: Duration) -> bool {
     std::thread::sleep(after);
     let running = child.try_wait().unwrap().is_none();
     let group = format!("-{}", child.id());
@@ -622,7 +660,15 @@ fn a_killed_unpack_ends_with_the_files_of_a_plain_unpack() {
 /// `leantar`, put each `.ltar` file in the cache, and start a server that
 /// has them. Keep the directory and the server while the bench runs.
 fn setup(leantar: &Path, count: usize) -> (tempfile::TempDir, Server, Bench) {
-    let tmp = tempfile::tempdir().unwrap();
+    setup_in(tempfile::tempdir().unwrap(), leantar, count)
+}
+
+/// [`setup`] in the directory `tmp`.
+fn setup_in(
+    tmp: tempfile::TempDir,
+    leantar: &Path,
+    count: usize,
+) -> (tempfile::TempDir, Server, Bench) {
     let paths = Paths {
         dir: tmp.path().to_path_buf(),
     };
@@ -849,6 +895,147 @@ fn a_damaged_ltar_file_makes_the_fork_fail_one_time() {
     );
 }
 
+/// Copy the files and directories under `from` to `to`, with their modes.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// The directory `dir` is on a file system that can clone.
+fn can_clone(dir: &Path) -> bool {
+    let probe = tempfile::tempdir_in(dir).unwrap();
+    let a = probe.path().join("a");
+    fs::write(&a, b"probe").unwrap();
+    zan_fs::LinkMode::Clone
+        .link(&a, &probe.path().join("b"))
+        .is_ok()
+}
+
+/// The Mathlib build files of the complete clone tree in `store`, if
+/// there is one.
+fn clone_tree_files(store: &Path) -> Option<Listing> {
+    let bucket = store.join(zan_store::MATHLIB_CLONE_TREES);
+    let marker = fs::read_dir(&bucket)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "ok"))?;
+    Some(listing(&Paths::build_of(&marker.with_extension(""))))
+}
+
+/// The files of `got` without their modes, to compare a tree, whose files
+/// zan does not give to the user.
+fn without_modes(got: &Listing) -> BTreeMap<&PathBuf, (u64, &String)> {
+    got.iter()
+        .map(|(path, (_, size, hash))| (path, (*size, hash)))
+        .collect()
+}
+
+// Kill a `get` that makes a clone tree from the files of another project,
+// or that clones the files from a complete tree. The rounds alternate:
+// the even rounds start with no tree. After the last run, the project
+// must have the files of a plain unpack, a complete tree must have the
+// same files, and the other project must not change.
+#[test]
+#[allow(clippy::print_stdout, reason = "the seed and the counts of the test")]
+fn a_killed_clone_ends_with_the_files_of_a_plain_unpack() {
+    let (Some(leantar), Some(base)) = (std::env::var_os(LEANTAR), std::env::var_os(CLONE_DIR))
+    else {
+        return;
+    };
+    let base = PathBuf::from(base);
+    assert!(can_clone(&base), "{} cannot clone", base.display());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let seed = env_number(SEED, now);
+    let rounds = env_number(ROUNDS, 24);
+    let count = usize::try_from(env_number(MODULES, 2000)).unwrap();
+    println!("clones: seed {seed}, {rounds} rounds, {count} modules");
+    let mut rng = Rng(seed);
+    let (_tmp, _server, bench) = setup_in(
+        tempfile::tempdir_in(&base).unwrap(),
+        Path::new(&leantar),
+        count,
+    );
+    let (paths, url) = (&bench.paths, bench.url.as_str());
+    let root = paths.root();
+    clean(paths);
+    paths.set_version(&bench.modules, 0);
+    run_child(paths, url, false);
+    let want = listing(&paths.build());
+    // The other project unpacked the files before, so a `get` there notes
+    // it as the source of the next tree.
+    let other = paths.dir.join("other");
+    copy_tree(&root, &other);
+    let bucket = paths.store().join(zan_store::MATHLIB_CLONE_TREES);
+    let clone = |project: &Path| wait_for(start_clone(paths, url, project), Instant::now());
+    let new_tree = || {
+        if bucket.exists() {
+            fs::remove_dir_all(&bucket).unwrap();
+        }
+        clone(&other);
+    };
+    new_tree();
+    clean(paths);
+    let fill = clone(&root);
+    assert_eq!(
+        differences(&want, &listing(&paths.build()), 10),
+        Vec::<String>::new()
+    );
+    let tree = clone_tree_files(&paths.store()).expect("the get made no clone tree");
+    assert_eq!(without_modes(&tree), without_modes(&want));
+    clean(paths);
+    let from_tree = clone(&root);
+    println!("plain runs: fill {fill:?}, clone {from_tree:?}");
+
+    let lists = root.join(".lake/zan/mathlib-unchecked-v1");
+    let (mut running, mut failures) = (0, Vec::new());
+    for round in 0..rounds {
+        clean(paths);
+        let fills = round % 2 == 0;
+        if fills {
+            new_tree();
+        }
+        let span = if fills { fill } else { from_tree };
+        let after = span.mul_f64(rng.fraction(0.05, 0.95));
+        running += usize::from(kill_after(start_clone(paths, url, &root), after));
+        let mut note = format!("round {round}: fill {fills}, kill at {after:?}");
+        if rng.below(3) == 0 {
+            let again = span.mul_f64(rng.fraction(0.05, 0.95));
+            let _ = write!(note, ", repair killed at {again:?}");
+            kill_after(start_clone(paths, url, &root), again);
+        }
+        clone(&root);
+        let diff = differences(&want, &listing(&paths.build()), 10);
+        let tree = clone_tree_files(&paths.store());
+        let tree_differs = tree.is_some_and(|tree| without_modes(&tree) != without_modes(&want));
+        let left = fs::read_dir(&lists).map_or(0, Iterator::count);
+        let _ = write!(
+            note,
+            ": {} differences, tree differs {tree_differs}",
+            diff.len()
+        );
+        println!("{note}");
+        if !diff.is_empty() || tree_differs || left != 0 {
+            failures.push(format!("{note}, {left} lists left: {diff:#?}"));
+        }
+    }
+    println!("{running} of {rounds} kills stopped a running get");
+    let source = differences(&want, &listing(&Paths::build_of(&other)), 10);
+    assert!(source.is_empty(), "the other project changed: {source:#?}");
+    assert!(failures.is_empty(), "seed {seed}: {failures:#?}");
+}
+
 // The child of `a_killed_unpack_ends_with_the_files_of_a_plain_unpack`:
 // one `get` in the project of its parent.
 #[test]
@@ -873,9 +1060,10 @@ fn kill_child() {
     })
     .unwrap();
     let store = Store::open(paths.store()).unwrap().sync(false);
-    let shared = std::env::var_os(CHILD_SHARED).map(|_| Shared {
+    let shared = std::env::var_os(CHILD_SHARED).map(|value| Shared {
         store: &store,
         toolchain: TOOLCHAIN.trim().to_owned(),
+        clone: value == "clone",
     });
     let fork = std::env::var_os(CHILD_FORK);
     let leantar = match &fork {
@@ -896,7 +1084,8 @@ fn kill_child() {
         repo: Some(CANONICAL_REPO.to_owned()),
         ..Options::default()
     };
-    let project = Project::open(&paths.root()).unwrap();
+    let root = std::env::var_os(CHILD_PROJECT).map_or_else(|| paths.root(), PathBuf::from);
+    let project = Project::open(&root).unwrap();
     let events = std::sync::Mutex::new(String::new());
     let report = |event: Event| {
         let line = match event {
