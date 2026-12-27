@@ -1401,12 +1401,20 @@ fn a_stopped_probe_build_leaves_no_probe() {
     fs::write(toolchain.join("lean-step"), "sleep 60\n").unwrap();
     for (runs, signal) in [(1, "-INT"), (2, "-KILL")] {
         // As in a shell, zan and its `lean` are in one process group, and
-        // Ctrl-C sends `SIGINT` to the group.
-        let mut child = r
-            .command(&ws, &["cache", "get"])
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        // Ctrl-C sends `SIGINT` to the group. A shell starts a command in
+        // the background with SIGINT ignored, and zan and `lean` would keep
+        // it ignored. So the test can run that way too, zan starts with the
+        // default.
+        let mut command = r.command(&ws, &["cache", "get"]);
+        #[allow(unsafe_code, reason = "libc has no safe wrapper for signal")]
+        // SAFETY: `signal` is safe between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let mut child = command.process_group(0).spawn().unwrap();
         let start = Instant::now();
         while lean_runs(&toolchain) < runs {
             assert!(start.elapsed() < Duration::from_secs(60), "no build");
