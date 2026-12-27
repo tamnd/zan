@@ -1358,17 +1358,23 @@ jobs:
                 || fail "$1: the plan with the index ($run) is not the plan with no index"
             done
           }
-          # times N ARG...: the times of N runs of `zan plan ARG...` in
+          # runs N COMMAND...: the times of N runs of the command in
           # microseconds, sorted.
-          times() {
+          runs() {
             local n=$1
             shift
             for _ in $(seq "$n"); do
               local start
               start=$(date +%s%N)
-              zan plan "$@" > /dev/null 2>&1
+              "$@" > /dev/null 2>&1
               echo $(( ($(date +%s%N) - start) / 1000 ))
             done | sort -n
+          }
+          # times N ARG...: `runs` for `zan plan ARG...`.
+          times() {
+            local n=$1
+            shift
+            runs "$n" zan plan "$@"
           }
           stats() {
             awk '{ a[NR] = $1 } END {
@@ -1401,8 +1407,8 @@ jobs:
           {
             echo "### The trace index"
             echo
-            echo "| target | modules | no-op, index | no-op, frozen, no answer / answer | no-op, no index | first run, index / no index | one edit, index / no index | cold, index / no index |"
-            echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
+            echo "| target | modules | no-op, index | no-op, frozen, no answer / answer | no-op, no index | first run, index / no index | one edit, index / no index | cold, index / no index | no-op build, zan | no-op build, Lake |"
+            echo "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
           } >> "$GITHUB_STEP_SUMMARY"
           for t in "$small" Mathlib; do
             echo "::group::$t"
@@ -1421,6 +1427,12 @@ jobs:
             grep -q 'nothing changed' <<< "$notes" \
               || fail "$t: a run with no change did not take the kept answer"
             noop=$(ZAN_TRACE_INDEX=1 times 100 "$t" | stats)
+            # `zan build` with nothing to do, and the same with Lake.
+            said=$(zan build "$t" 2>&1) || fail "$t: zan build failed"
+            echo "$said" | tail -5
+            grep -q '^Up to date' <<< "$said" || fail "$t: zan build with nothing to do ran Lake"
+            build=$(runs 100 zan build "$t" | stats)
+            lake=$(runs 10 env ZAN_BUILD_GATE=0 lake build "$t" | stats)
             # The index with no kept answer. A run with --frozen keeps no
             # answer, so each run reads the index. The same frozen run with
             # the answer is the fair compare.
@@ -1477,7 +1489,7 @@ jobs:
               times 1 --no-index "$t" >> "$out/cold-none.txt"
             done
             cold="$(median < "$out/cold-index.txt") / $(median < "$out/cold-none.txt") ms"
-            echo "| $t | $n | $noop | $slow / $fast | $base | $first | $edit | $cold |" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "| $t | $n | $noop | $slow / $fast | $base | $first | $edit | $cold | $build | $lake |" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "::endgroup::"
           done
 
