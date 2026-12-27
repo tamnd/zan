@@ -723,10 +723,11 @@ pub struct BuildArgs {
     /// Lake can then compile Mathlib for hours.
     #[arg(long, value_name = "PKG", num_args = 0.., value_delimiter = ',', require_equals = true)]
     pub allow_build: Option<Vec<String>>,
-    /// Continue after a module fails.
+    /// Build all that does not need a module that failed. This is the default.
     #[arg(long, conflicts_with = "fail_fast")]
     pub keep_going: bool,
-    /// Stop at the first module that fails.
+    /// Start no new module after the first one that fails. This needs Lean
+    /// v4.35.0 or later.
     #[arg(long)]
     pub fail_fast: bool,
     /// Write a report of the time that each module took.

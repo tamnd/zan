@@ -121,6 +121,9 @@ pub struct Config {
     pub cwd: PathBuf,
     /// The number of `lean` processes that run at the same time.
     pub jobs: usize,
+    /// Stop at the first module that fails. The engine then also stops the
+    /// `lean` processes that run at this time.
+    pub fail_fast: bool,
 }
 
 impl Config {

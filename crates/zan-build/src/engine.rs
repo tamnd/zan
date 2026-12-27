@@ -13,7 +13,9 @@
 //!    writes the `.hash` files and the `.trace` file.
 //!
 //! A module that fails does not stop the build. Its importers are not
-//! built, and the other modules go on, as in Lake.
+//! built, and the other modules go on, as in Lake. With
+//! [`Config::fail_fast`] the first failure stops the build, also the
+//! modules that build at this time. The engine removes what they wrote.
 //!
 //! When the engine meets a case that it does not model, it starts no new
 //! job, waits for the running ones, and gives [`Outcome::Fallback`]. The
@@ -40,6 +42,7 @@ use zan_trace::{
     postpones_compile,
 };
 
+use crate::children::Children;
 use crate::config::module_path;
 use crate::lean::{self, Files, Level, LogEntry};
 use crate::outputs::{self, Paths};
@@ -82,6 +85,9 @@ pub struct Summary {
     pub failed: usize,
     /// Modules that were not built because an import failed.
     pub blocked: usize,
+    /// Modules that were not built because the build stopped at the first
+    /// failure ([`Config::fail_fast`]).
+    pub stopped: usize,
 }
 
 impl Summary {
@@ -146,6 +152,7 @@ struct Ctx<'a> {
     env: Vec<(OsString, OsString)>,
     exports: Vec<OnceLock<ExportInfo>>,
     warnings: Warnings,
+    children: Children,
 }
 
 /// The state of the jobs.
@@ -155,7 +162,10 @@ struct State {
     waiting: Vec<usize>,
     blocked: Vec<bool>,
     finished: usize,
+    /// Why Lake must do the build.
     stop: Option<String>,
+    /// A module failed, and the build stops at the first failure.
+    halted: bool,
     summary: Summary,
 }
 
@@ -167,6 +177,8 @@ enum Done {
         log: Vec<LogEntry>,
     },
     Failed(Vec<LogEntry>),
+    /// The build stopped before the module was done.
+    Stopped,
 }
 
 /// Stops the build when the worker that holds it panics. Without it the
@@ -282,6 +294,7 @@ impl<'a> Ctx<'a> {
             env,
             exports,
             warnings,
+            children: Children::default(),
         })
     }
 
@@ -300,12 +313,16 @@ impl<'a> Ctx<'a> {
                 scope.spawn(|| self.worker(&state, &wake, on_event));
             }
         });
-        let state = state
+        let mut state = state
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.halted {
+            state.summary.stopped = n - state.finished;
+        }
         match state.stop {
-            Some(reason) => Outcome::Fallback(reason),
-            None => Outcome::Done {
+            // With `halted`, a module failed, so Lake would fail too.
+            Some(reason) if !state.halted => Outcome::Fallback(reason),
+            _ => Outcome::Done {
                 summary: state.summary,
                 warnings: self.warnings.all().map(|w| w.message.clone()).collect(),
             },
@@ -326,7 +343,7 @@ impl<'a> Ctx<'a> {
             let i = {
                 let mut s = lock();
                 loop {
-                    if s.stop.is_some() || s.finished == n {
+                    if s.stop.is_some() || s.halted || s.finished == n {
                         return;
                     }
                     if let Some(i) = s.ready.pop_front() {
@@ -383,7 +400,16 @@ impl<'a> Ctx<'a> {
                             stack.extend(&self.importers[j]);
                         }
                     }
+                    if self.config.fail_fast {
+                        s.halted = true;
+                        drop(s);
+                        wake.notify_all();
+                        self.children.stop();
+                        return;
+                    }
                 }
+                // The worker of the module that failed set `halted`.
+                Ok(Done::Stopped) => {}
             }
             wake.notify_all();
         }
@@ -542,13 +568,24 @@ impl<'a> Ctx<'a> {
         let args = lean::args(&lib.weak_lean_args, &lib.lean_args, &files);
         let line = lean::command_line(&self.lean_path, self.lean, &args);
         let mut log = vec![LogEntry::new(Level::Trace, line)];
-        match lean::run(&self.config.lean, &args, &self.env, &self.config.cwd) {
+        let run = lean::run(
+            &self.children,
+            &self.config.lean,
+            &args,
+            &self.env,
+            &self.config.cwd,
+        );
+        match run {
             Err(e) => {
                 let text = lean::spawn_text(&self.config.lean, &e);
                 log.push(LogEntry::new(Level::Error, text));
                 return Ok(Done::Failed(log));
             }
-            Ok(run) => {
+            Ok(None) => {
+                discard(paths)?;
+                return Ok(Done::Stopped);
+            }
+            Ok(Some(run)) => {
                 let stdout = std::str::from_utf8(&run.stdout);
                 let (Ok(stdout), Ok(stderr)) = (stdout, std::str::from_utf8(&run.stderr)) else {
                     let names = self.config.profile.names_output_stream;
@@ -592,6 +629,16 @@ impl<'a> Ctx<'a> {
             log,
         })
     }
+}
+
+/// Remove what a stopped `lean` wrote. It can leave a part of a file. The
+/// old trace can match the source again later, so it must go too.
+fn discard(paths: &Paths) -> Result<(), String> {
+    paths
+        .clear()
+        .map_err(|e| format!("cannot remove the new artifacts: {e}"))?;
+    outputs::remove_if_exists(Path::new(&paths.trace))
+        .map_err(|e| format!("cannot remove {}: {e}", paths.trace))
 }
 
 /// The module of the workspace that has `name`: `None` if no library has

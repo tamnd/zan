@@ -28,7 +28,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
 
-use zan_cli::args::GlobalArgs;
+use zan_cli::args::{BuildArgs, GlobalArgs};
 use zan_errors::Diagnostic;
 use zan_fs::{LockFile, LockOptions};
 use zan_imports::Name;
@@ -72,18 +72,18 @@ impl From<String> for Why {
     }
 }
 
-/// Build `targets` of the workspace at `root` with the engine, from the
+/// Do the build `args` of the workspace at `root` with the engine, from the
 /// plan that the gate checked. With no plan, Lake does the build. `held`
 /// is the lock from a call that gave [`Ran::Again`].
 pub(crate) fn build(
     root: &Path,
     planned: Option<&Planned>,
-    (targets, held): (&[String], Option<LockFile>),
+    (args, held): (&BuildArgs, Option<LockFile>),
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Ran, Diagnostic> {
     let config = match planned {
-        Some(planned) => config(root, planned, targets, global),
+        Some(planned) => config(root, planned, args, global),
         None => Err(Why::Lake("zan has no plan of the build".to_owned())),
     };
     let config = match config {
@@ -155,28 +155,9 @@ fn wait_line(root: &Path, pid: Option<u32>, out: &Output) {
     ));
 }
 
-/// The configuration of the engine for the plan, or why the engine does
-/// not do the build.
-fn config(
-    root: &Path,
-    planned: &Planned,
-    targets: &[String],
-    global: &GlobalArgs,
-) -> Result<zan_build::Config, Why> {
-    if cfg!(windows) {
-        return Err("the engine does not run on Windows".to_owned().into());
-    }
-    if let Some(flag) = targets.iter().find(|t| t.starts_with('-')) {
-        return Err(format!("the engine does not take the Lake option {flag}").into());
-    }
-    let Planned { project, plan, .. } = planned;
-    let ws = &project.loaded.workspace;
-    let profile = zan_build::Profile::for_tag(&ws.tag)
-        .ok_or_else(|| format!("the engine does not know the Lake of {}", ws.tag))?;
-    check_plan(plan)?;
-    if let Some(why) = project.loaded.hidden_facets() {
-        return Err(why.to_owned().into());
-    }
+/// Check that the engine can build in the directory `root` of the project
+/// as it is now.
+fn check_root(root: &Path) -> Result<(), Why> {
     if std::fs::canonicalize(root).ok().as_deref() != Some(root) {
         return Err(format!(
             "{} is not a real path, and Lake writes the real path in its files",
@@ -193,6 +174,32 @@ fn config(
     if std::env::var_os("LAKE_OVERRIDE_LEAN").is_some_and(|v| !v.is_empty()) {
         return Err("LAKE_OVERRIDE_LEAN is set".to_owned().into());
     }
+    Ok(())
+}
+
+/// The configuration of the engine for the plan, or why the engine does
+/// not do the build.
+fn config(
+    root: &Path,
+    planned: &Planned,
+    args: &BuildArgs,
+    global: &GlobalArgs,
+) -> Result<zan_build::Config, Why> {
+    if cfg!(windows) {
+        return Err("the engine does not run on Windows".to_owned().into());
+    }
+    if let Some(flag) = args.targets.iter().find(|t| t.starts_with('-')) {
+        return Err(format!("the engine does not take the Lake option {flag}").into());
+    }
+    let Planned { project, plan, .. } = planned;
+    let ws = &project.loaded.workspace;
+    let profile = zan_build::Profile::for_tag(&ws.tag)
+        .ok_or_else(|| format!("the engine does not know the Lake of {}", ws.tag))?;
+    check_plan(plan)?;
+    if let Some(why) = project.loaded.hidden_facets() {
+        return Err(why.to_owned().into());
+    }
+    check_root(root)?;
     let mut packages = Vec::with_capacity(ws.packages.len());
     for (p, package) in ws.packages.iter().enumerate() {
         let joined = if p == 0 {
@@ -267,6 +274,7 @@ fn config(
         env,
         cwd: root.to_path_buf(),
         jobs,
+        fail_fast: args.fail_fast,
     })
 }
 
@@ -581,6 +589,10 @@ impl Printer {
     /// Write the end of the build and give the exit code: 1 if a module
     /// failed, as with Lake.
     fn finish(&self, summary: &zan_build::Summary) -> ExitCode {
+        let modules = |n: usize| {
+            let n = u64::try_from(n).unwrap_or(u64::MAX);
+            zan_output::format::count(n, "module", "modules")
+        };
         let mut err = io::stderr().lock();
         if summary.is_success() {
             let _ = writeln!(
@@ -597,6 +609,19 @@ impl Printer {
         let _ = writeln!(err, "Some required targets logged failures:");
         for module in failed.iter() {
             let _ = writeln!(err, "- {module}");
+        }
+        if summary.stopped > 0 {
+            let _ = writeln!(
+                err,
+                "zan stopped at the first failure. It did not finish {}.",
+                modules(summary.blocked + summary.stopped)
+            );
+        } else if summary.blocked > 0 {
+            let _ = writeln!(
+                err,
+                "zan did not build {}, because an import failed.",
+                modules(summary.blocked)
+            );
         }
         let _ = writeln!(err, "error: build failed");
         ExitCode::from(1)

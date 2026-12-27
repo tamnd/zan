@@ -908,12 +908,22 @@ fn build_runs_lake_build_in_the_root() {
         format!("build Demo\n{}\n", ws.project().display())
     );
 
-    for flag in ["--keep-going", "--fail-fast", "--timings"] {
-        let out = ws.zan(&["build", flag]);
+    // Lake goes on after a failure with no option.
+    for (flag, words) in [
+        ("--keep-going", "build Demo"),
+        ("--fail-fast", "build --fail-fast Demo"),
+    ] {
+        let out = ws.zan(&["build", flag, "Demo"]);
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(out.status.code(), Some(2), "{flag}: {stderr}");
-        assert!(stderr.contains("is not available"), "{flag}: {stderr}");
+        assert_eq!(out.status.code(), Some(3), "{flag}: {stderr}");
+        let lake = fs::read_to_string(&log).unwrap();
+        assert_eq!(lake.lines().next(), Some(words), "{flag}");
     }
+
+    let out = ws.zan(&["build", "--timings"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("is not available"), "{stderr}");
 }
 
 // When Lake changes the toolchain and stops with exit code 4, `zan build`

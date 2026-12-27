@@ -1,6 +1,8 @@
 //! The engine with a fake `lean`: a shell script that copies the source to
 //! the `.olean`. It fails on a source that has `FAIL`, and writes a byte
-//! that is not UTF-8 for a source that has `BYTES`.
+//! that is not UTF-8 for a source that has `BYTES`. A source with `SLOW`
+//! makes the file `slow` and does not end. A source with `WAIT` waits for
+//! this file first.
 
 #![cfg(unix)]
 
@@ -25,6 +27,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 text=$(while IFS= read -r l; do printf '%s\n' "$l"; done < "$src")
+case "$text" in
+  *WAIT*)
+    while [ ! -e slow ]; do sleep 0.05; done;;
+  *SLOW*)
+    printf 'half' > "$o"
+    : > slow
+    exec sleep 600;;
+esac
 case "$text" in
   *FAIL*)
     printf '%s\n' '{"fileName":"x","pos":{"line":1,"column":0},"endPos":null,"keepFullRange":false,"severity":"error","isSilent":false,"caption":"","data":"boom","kind":"x"}'
@@ -122,6 +132,7 @@ impl Work {
             env: vec![(OsString::from("ZAN_TEST_VAR"), OsString::from("x"))],
             cwd: PathBuf::from(&self.root),
             jobs,
+            fail_fast: false,
         }
     }
 
@@ -155,10 +166,13 @@ fn done(replayed: usize, built: usize, failed: usize, blocked: usize) -> Outcome
             built,
             failed,
             blocked,
+            stopped: 0,
         },
         warnings: Vec::new(),
     }
 }
+
+const OLD_TRACE: &str = r#"{"schemaVersion":"2025-09-10","depHash":"0000000000000001","inputs":[],"outputs":null,"log":[]}"#;
 
 const CHAIN: [(&str, &str); 3] = [
     ("App/A.lean", "def a := 1\n"),
@@ -260,6 +274,45 @@ fn a_failure_blocks_the_importers_and_the_other_branches_go_on() {
     assert!(!work.exists(".lake/build/lib/lean/App.trace"));
     assert!(work.exists(".lake/build/lib/lean/App/Good.trace"));
     assert!(work.exists(".lake/build/ir/App/Bad.setup.json"));
+}
+
+#[test]
+fn fail_fast_stops_the_modules_that_build_and_starts_no_other() {
+    let files = [
+        ("App/Bad.lean", "WAIT FAIL\n"),
+        ("App/Slow.lean", "SLOW\n"),
+        ("App/Next.lean", "import App.Slow\n"),
+        ("App/User.lean", "import App.Bad\n"),
+        ("App.lean", "import App.User\nimport App.Next\n"),
+    ];
+    for tag in Profile::tags() {
+        let work = Work::new(&files);
+        let mut config = work.config(&["App"], 2);
+        config.profile = Profile::for_tag(tag).unwrap();
+        config.fail_fast = true;
+        // The trace of an older build of `Slow`.
+        work.write(".lake/build/lib/lean/App/Slow.trace", OLD_TRACE);
+        let (outcome, events) = run(&config);
+        let mut want = done(0, 0, 1, 2);
+        if let Outcome::Done { summary, .. } = &mut want {
+            summary.stopped = 2;
+        }
+        assert_eq!(outcome, want);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            (events[0].0.as_str(), events[0].1),
+            ("App.Bad", Kind::Failed)
+        );
+        for ext in ["olean", "trace"] {
+            let file = format!(".lake/build/lib/lean/App/Slow.{ext}");
+            assert!(!work.exists(&file), "{tag}: {file}");
+        }
+
+        // The next build does the rest.
+        work.write("App/Bad.lean", "def bad := 1\n");
+        work.write("App/Slow.lean", "def slow := 1\n");
+        assert_eq!(run(&config).0, done(0, 5, 0, 0));
+    }
 }
 
 #[test]
