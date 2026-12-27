@@ -91,8 +91,8 @@ pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
 fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> {
     let mut first = prepare("lake", args, global)?;
     let name = first.name.clone();
-    // With `ZAN_BUILD_GATE=1`, the gate can stop `lake build` before Lake
-    // or zan changes a file.
+    // The build gate can stop `lake build` before Lake or zan changes a
+    // file.
     crate::gate::lake(args, &first.cwd, global)?;
     #[cfg(unix)]
     {
@@ -336,9 +336,8 @@ pub(crate) fn lake_quiet_in(
 }
 
 /// Run `lake` with `args` in `dir` once, as [`lake_in`] does, and keep
-/// all that it writes. zan does not run it again after exit code 4. With
-/// `ZAN_BUILD_GATE=1`, this runs the real Lake, so the gate does not check
-/// it again.
+/// all that it writes. zan does not run it again after exit code 4. This
+/// runs the real Lake, so the build gate does not check it again.
 pub(crate) fn lake_output_in(
     dir: &Path,
     toolchain: Option<&str>,

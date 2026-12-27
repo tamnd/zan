@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use zan_cli::args::{GlobalArgs, TargetsArgs};
@@ -40,14 +40,11 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
     let changes = checkout::changes(&project.ws, global)?;
     let mut loaded = project.loaded;
     checkout::mark(&mut loaded, &changes);
-    let config = index_on(args).then(|| {
-        let mut config = zan_plan::IndexConfig::new(
-            project.root.join(".lake").join("zan-trace-index"),
-            project.salt,
-        );
-        config.write = !global.frozen;
-        config
-    });
+    let config = if args.no_index {
+        None
+    } else {
+        index(&project.root, project.salt, global)
+    };
     let unknown = |e: zan_plan::Error| Diagnostic::new(Code::UnknownTarget, e.to_string());
     let (plan, later) = match &config {
         Some(config) => {
@@ -103,10 +100,16 @@ fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Dia
     error.map_or(Ok(()), Err)
 }
 
-/// If the plan uses the trace index: always, but with `--no-index` or
-/// `ZAN_TRACE_INDEX=0`.
-fn index_on(args: &TargetsArgs) -> bool {
-    !args.no_index && std::env::var_os("ZAN_TRACE_INDEX").is_none_or(|v| v != "0")
+/// The trace index of the project in `root`, but with `ZAN_TRACE_INDEX=0`.
+/// `salt` is [`Project::salt`].
+fn index(root: &Path, salt: String, global: &GlobalArgs) -> Option<zan_plan::IndexConfig> {
+    if std::env::var_os("ZAN_TRACE_INDEX").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let path = root.join(".lake").join("zan-trace-index");
+    let mut config = zan_plan::IndexConfig::new(path, salt);
+    config.write = !global.frozen;
+    Some(config)
 }
 
 /// With `--verbose`: what the index did, and why it was not read or not
@@ -139,6 +142,20 @@ pub(crate) struct Project {
     pub(crate) salt: String,
     /// What can be a test driver in each package. The root is the first.
     pub(crate) drivers: Vec<crate::drivers::Package>,
+}
+
+impl Project {
+    /// The plan of `lake build TARGETS` with the reports of its trace, for a
+    /// command that checks the plan before Lake runs. It uses the trace
+    /// index, as `zan plan` does.
+    pub(crate) fn plan(
+        &mut self,
+        targets: &[String],
+        global: &GlobalArgs,
+    ) -> Result<(zan_plan::Plan, Vec<zan_trace::Report>), zan_plan::Error> {
+        let index = index(&self.root, self.salt.clone(), global);
+        zan_plan::plan_with_reports(&mut self.loaded, targets, index.as_ref())
+    }
 }
 
 /// How [`load_with`] reads a `lakefile.lean`.

@@ -11,7 +11,7 @@ use zan_imports::Name;
 use zan_trace::{
     Action, Epoch, IndexConfig, IndexStats, IndexWrite, Library, Link, Make, Report, Restore,
     StaticLib, Target, Unknown, trace_native, trace_workspace, trace_workspace_later,
-    trace_workspace_timed,
+    trace_workspace_timed, trace_workspace_with,
 };
 
 use crate::Error;
@@ -328,6 +328,7 @@ pub fn plan(loaded: &mut Loaded, specs: &[String]) -> Result<Plan, Error> {
 /// [`plan`], with the reports of the trace that the plan comes from, in
 /// the order of [`zan_trace::trace_workspace`]. A caller that needs the
 /// reports too, such as the build gate, does not trace the workspace again.
+/// With `index`, the traces come from the trace index, as for [`plan_with`].
 ///
 /// # Errors
 ///
@@ -335,8 +336,12 @@ pub fn plan(loaded: &mut Loaded, specs: &[String]) -> Result<Plan, Error> {
 pub fn plan_with_reports(
     loaded: &mut Loaded,
     specs: &[String],
+    index: Option<&IndexConfig>,
 ) -> Result<(Plan, Vec<Report>), Error> {
-    plan_by(loaded, specs, trace_workspace)
+    plan_by(loaded, specs, |ws| match index {
+        Some(config) => trace_workspace_with(ws, config).0,
+        None => trace_workspace(ws),
+    })
 }
 
 /// [`plan`], with the trace index of `config`: the traces of the modules
