@@ -36,6 +36,10 @@
 //! marker file. Many projects then read it, under a lock that gc also
 //! takes.
 //!
+//! `cc-objects-v1` has the object files of modules that a build compiled
+//! before (see [`Store::compiled`]). A project gets a clone or a copy of
+//! such a file, never a hard link.
+//!
 //! [`Store::prune`] and [`Store::clean`] remove data under the exclusive
 //! store lock (`.lock`), and [`disk_usage`] measures the store. A writer
 //! that uses an object or a tree again holds the prune lock
@@ -47,6 +51,7 @@
 
 mod adopt;
 mod checkout;
+mod compiled;
 mod error;
 mod id;
 mod maintain;
@@ -59,6 +64,7 @@ mod work;
 
 pub use adopt::Adopted;
 pub use checkout::Checkout;
+pub use compiled::{COMPILED_AGE, CompiledFile};
 pub use error::Error;
 pub use id::{ObjectId, ParseIdError, TreeId};
 pub use maintain::{
@@ -112,6 +118,10 @@ pub const TOOLS: &str = "tools-v1";
 /// The tools that `zan tool run` built. It has one bucket of shared
 /// directories (see [`SharedDir`]) for each toolchain.
 pub const TOOL_RUNS: &str = "tools-v1/run";
+
+/// The directory of the files that a C compiler made from the `.c` files of
+/// Lean modules. See [`Store::compiled`].
+pub const COMPILED: &str = "cc-objects-v1";
 
 /// The directory of small indexes and cached answers, for example the
 /// answers of the Reservoir API in `index-v1/reservoir/` and the Mathlib

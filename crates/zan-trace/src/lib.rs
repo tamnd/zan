@@ -117,8 +117,8 @@ pub use module::{
 };
 pub use name::{name_hash, quick_cmp};
 pub use native::{
-    ExeInputs, ExeLink, Link, LinkReport, Make, Native, NativeReports, ObjectReport, StaticLib,
-    exe_trace, made_with_messages, object_trace, static_trace, trace_native,
+    Compile, ExeInputs, ExeLink, Link, LinkReport, Make, Native, NativeReports, ObjectReport,
+    StaticLib, exe_trace, made_with_messages, object_trace, static_trace, trace_native,
 };
 pub use options::{LeanOptions, OptionValue};
 pub use tree::BuildTrace;

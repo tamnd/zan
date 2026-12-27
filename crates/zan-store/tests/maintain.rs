@@ -1292,3 +1292,36 @@ fn prune_keeps_an_object_with_a_clone() {
     assert!(pruned.object_bytes >= 300_000, "{pruned:?}");
     assert!(!store.has_object(&object.id, true));
 }
+
+#[test]
+fn prune_removes_a_compiled_file_that_no_build_used_for_a_month() {
+    let (dir, store) = store();
+    let object = dir.path().join("A.c.o.export");
+    fs::write(&object, b"code").unwrap();
+    let (key, hash) = ("ab".repeat(32), "0123456789abcdef");
+    assert!(store.compiled().unwrap().is_empty());
+    store.put_compiled(&key, hash, &object).unwrap();
+    // The project can change its file, and the store keeps its own.
+    fs::write(&object, b"other").unwrap();
+    let files = store.compiled().unwrap();
+    let file = &files[&key];
+    assert_eq!(files.len(), 1);
+    assert_eq!(file.hash, hash);
+    assert_eq!(fs::read(&file.path).unwrap(), b"code");
+    assert_eq!(names(store.tmp()), Vec::<String>::new());
+
+    let lock = store.lock(|_| {}).unwrap();
+    let mut options = later(Vec::new());
+    let now = options.now;
+    options.now = now + zan_store::COMPILED_AGE - Duration::from_hours(48);
+    assert_eq!(store.prune(&lock, &options).unwrap().compiled, 0);
+    options.now = now + zan_store::COMPILED_AGE;
+    options.dry_run = true;
+    let pruned = store.prune(&lock, &options).unwrap();
+    assert_eq!(pruned.compiled, 1);
+    assert!(pruned.compiled_bytes > 0);
+    assert!(file.path.exists());
+    options.dry_run = false;
+    assert_eq!(store.prune(&lock, &options).unwrap().compiled, 1);
+    assert!(store.compiled().unwrap().is_empty());
+}

@@ -97,6 +97,9 @@ pub struct Native {
     /// `LeanLib.leancArgs`: the arguments of the build type, then
     /// `moreLeancArgs` of the package, then those of the library.
     pub leanc_args: Result<Vec<String>, String>,
+    /// `LeanLib.weakLeancArgs`: arguments that Lake gives to `leanc` too,
+    /// but that do not enter the trace of the object file.
+    pub weak_leanc_args: Result<Vec<String>, String>,
     /// `LeanLib.nativeFacets` for the `static` facet: for each object file
     /// of a module, whether it exports the Lean symbols.
     pub objects: Result<Vec<bool>, String>,
@@ -144,6 +147,7 @@ impl Native {
         Native {
             lib_name: lib_name.into(),
             leanc_args: Ok(vec!["-O3".to_owned(), "-DNDEBUG".to_owned()]),
+            weak_leanc_args: Ok(Vec::new()),
             objects: Ok(vec![!cfg!(windows)]),
             objects_export: Ok(vec![true]),
             other_objects: None,
@@ -217,6 +221,22 @@ impl Make {
     }
 }
 
+/// How Lake compiles an object file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Compile {
+    /// The module.
+    pub module: Name,
+    /// The `.c` file.
+    pub c: PathBuf,
+    /// The arguments of `leanc` that enter the trace.
+    pub args: Vec<String>,
+    /// The arguments of `leanc` that do not enter the trace.
+    pub weak_args: Vec<String>,
+    /// The hash of the inputs (see [`object_trace`]), if zan knows the `.c`
+    /// file before Lake runs.
+    pub input: Option<Hash>,
+}
+
 /// An object file.
 #[derive(Debug, Clone)]
 pub struct ObjectReport {
@@ -230,6 +250,9 @@ pub struct ObjectReport {
     pub file: PathBuf,
     /// What Lake does.
     pub make: Make,
+    /// How Lake compiles the file. `None` if zan does not know it, or if
+    /// Lake keeps the files of the package in its artifact cache.
+    pub compile: Option<Compile>,
 }
 
 /// A static library or an executable.
@@ -416,6 +439,9 @@ struct Parts {
     /// The library of each module.
     libs: Vec<Owner>,
 }
+
+/// What Lake does with an object file, its hash and the hash of its inputs.
+type Made = (Make, Option<Hash>, Option<Hash>);
 
 /// An object file.
 struct Object {
@@ -705,9 +731,9 @@ impl Context<'_> {
         let p = owner.0;
         let ext = if export { "c.o.export" } else { "c.o.noexport" };
         let file = module_path(&self.ws.packages[p].ir_dir, module, Some(ext));
-        let (make, hash, input) = self
+        let ((make, hash, input), compile) = self
             .object_make(module, owner, export, &file)
-            .unwrap_or_else(|why| (Make::Unknown(why), None, None));
+            .unwrap_or_else(|why| ((Make::Unknown(why), None, None), None));
         let id = self.objects.len();
         self.objects.push(Object {
             report: ObjectReport {
@@ -716,6 +742,7 @@ impl Context<'_> {
                 export,
                 file,
                 make,
+                compile,
             },
             owner,
             hash,
@@ -739,22 +766,26 @@ impl Context<'_> {
             && a.src_dir == b.src_dir
             && a.native.leanc_args == b.native.leanc_args
         {
+            if a.native.weak_leanc_args != b.native.weak_leanc_args {
+                object.report.compile = None;
+            }
             return;
         }
         let why = format!("{} and {} have it with other settings", a.name, b.name);
         object.report.make = Make::Unknown(why);
+        object.report.compile = None;
         (object.hash, object.input) = (None, None);
     }
 
     /// What Lake does with an object file, its hash and the hash of its
-    /// inputs, as in [`Object`].
+    /// inputs, as in [`Object`], and how Lake compiles it.
     fn object_make(
         &self,
         module: &Name,
         (p, id): Owner,
         export: bool,
         file: &Path,
-    ) -> Result<(Make, Option<Hash>, Option<Hash>), String> {
+    ) -> Result<(Made, Option<Compile>), String> {
         let ws = self.ws;
         let lib = ws.packages[p].library(id);
         if let Some(why) = lib.hidden.as_ref().or(lib.checkout.as_ref()) {
@@ -771,15 +802,27 @@ impl Context<'_> {
             .platform_target
             .as_deref()
             .ok_or_else(|| Unknown::PlatformTarget.to_string())?;
-        let c_path = module_path(&ws.packages[p].ir_dir, module, Some("c"));
-        let c_path = c_path.to_string_lossy();
+        let c_file = module_path(&ws.packages[p].ir_dir, module, Some("c"));
+        let c_path = c_file.to_string_lossy();
+        let weak_args = lib.native.weak_leanc_args.as_ref().ok();
+        let weak_args = weak_args.filter(|_| !ws.packages[p].cache_write);
+        let compile = |input| {
+            weak_args.map(|weak_args| Compile {
+                module: module.clone(),
+                c: c_file.clone(),
+                args: args.clone(),
+                weak_args: weak_args.clone(),
+                input,
+            })
+        };
         let trace = |c| object_trace(module, (c, c_path.as_ref()), &ws.toolchain, &args, platform);
         let out = Output::read(p, file, false)?;
         let c = self.c_file(module, p)?;
         if let CFile::Known(c) = c {
             let trace = trace(c);
             let (make, hash) = self.decide(&out, &trace)?;
-            return Ok((make, hash, Some(trace.hash)));
+            let input = Some(trace.hash);
+            return Ok(((make, hash, input), compile(input)));
         }
         let old = out.inputs();
         let old_c = old.as_ref().and_then(|old| old.inputs.first());
@@ -795,10 +838,10 @@ impl Context<'_> {
             Some(differs(ours, old))
         };
         if let Some(why) = self.surely(&out, own) {
-            return Ok((Make::Makes(why), None, input));
+            return Ok(((Make::Makes(why), None, input), compile(None)));
         }
         match c {
-            CFile::MayChange(why) => Ok((Make::MayMake(why), None, input)),
+            CFile::MayChange(why) => Ok(((Make::MayMake(why), None, input), compile(None))),
             CFile::Unknown(why) => Err(why),
             CFile::Known(_) => unreachable!("the hash is known above"),
         }

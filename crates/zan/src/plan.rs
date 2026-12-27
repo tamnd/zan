@@ -137,6 +137,8 @@ pub(crate) struct Project {
     pub(crate) ws: zan_workspace::Workspace,
     /// The name of the active toolchain.
     pub(crate) toolchain: String,
+    /// The directory of the active toolchain.
+    pub(crate) lean: PathBuf,
     /// All that the plan reads outside the workspace: the tag, the githash
     /// and the environment of Lake. The trace index keys on it.
     pub(crate) salt: String,
@@ -266,6 +268,7 @@ pub(crate) fn load_with(
         root: found.dir.clone(),
         ws,
         toolchain: name,
+        lean: lean.dir().to_path_buf(),
         salt: format!("{setup:?}"),
     })
 }

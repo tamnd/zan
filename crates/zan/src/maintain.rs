@@ -292,6 +292,7 @@ fn bucket_label(name: &str, files: u64, dirs: u64) -> String {
         "tools-v1" => format!("tools ({dirs})"),
         "index-v1" => files_label("index"),
         "catalogue-v1" => files_label("catalogue"),
+        "cc-objects-v1" => files_label("compiled objects"),
         "tmp" => files_label("temporary"),
         other => files_label(other),
     }
@@ -1297,6 +1298,7 @@ fn pruned_event(kind: &str, out: &Output, pruned: &Pruned) -> Event {
         .field("objects", pruned.objects)
         .field("trees", pruned.trees)
         .field("tmp", pruned.tmp)
+        .field("compiled", pruned.compiled)
         .field("buckets", pruned.buckets.clone())
         .field("bytes", pruned.bytes())
         .field("linked", pruned.linked)
@@ -1394,6 +1396,13 @@ fn pruned_parts(pruned: &Pruned) -> Vec<String> {
             pruned.tmp,
             "temporary entry",
             "temporary entries",
+        ));
+    }
+    if pruned.compiled > 0 {
+        parts.push(format::count(
+            pruned.compiled,
+            "compiled object",
+            "compiled objects",
         ));
     }
     if !pruned.buckets.is_empty() {

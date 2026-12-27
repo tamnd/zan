@@ -37,6 +37,7 @@ mod maintain;
 mod mirror;
 mod net;
 mod noop;
+mod objects;
 mod outdated;
 mod pack;
 mod pack_import;

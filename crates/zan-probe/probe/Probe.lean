@@ -331,6 +331,7 @@ unsafe def run (args : Args) : IO UInt32 := do
       ("name", nameStr lib.name),
       ("backend", lib.backend.toString),
       ("leanc_args", toJson lib.leancArgs),
+      ("weak_leanc_args", toJson lib.weakLeancArgs),
       ("link_objs", linkObjs),
       ("link_libs", linkLibs),
       ("facets", names false),
