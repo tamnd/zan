@@ -1074,8 +1074,13 @@ fn a_run_killed_while_it_writes_leaves_the_old_files_or_none() {
         );
     }
     assert!(caught > 0, "no kill came during a write");
-    // The words are the right ones: a cut index gives one of them.
+    // The words are the right ones: a cut index gives one of them. The last
+    // kill can leave an answer and no index. With no answer, the next run
+    // writes the index.
     settle();
+    for path in answers(&config) {
+        zan_fs::remove_file(&path).unwrap();
+    }
     let full = compare(&ws, &config, "after the kills");
     assert!(config.path.is_file(), "{full:?}");
     let bytes = std::fs::read(&config.path).unwrap();
