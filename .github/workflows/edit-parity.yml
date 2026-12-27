@@ -18,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       sets:
-        description: "Sets with ';' between them: RUNNER LEAN SECOND BATTERIES CORPUS:FIRST_SEED:SCRIPTS... LEAN is the tag of the project, SECOND the tag that an edit can select, BATTERIES the tag of Batteries. CORPUS is multi, native, exe or batteries."
+        description: "Sets with ';' between them: RUNNER LEAN SECOND BATTERIES CORPUS:FIRST_SEED:SCRIPTS... LEAN is the tag of the project, SECOND the tag that an edit can select, BATTERIES the tag of Batteries. CORPUS is multi, native, exe, gate or batteries."
         required: true
         type: string
         # Some new seeds, and seeds that once found a fault of zan or of the script.
@@ -69,7 +69,7 @@ jobs:
               if not texts:
                   sys.exit(f"no shard for {runner} {lean}")
               for text in texts:
-                  m = re.fullmatch(r"(multi|native|exe|batteries):([0-9]{1,9}):([1-9][0-9]{0,3})", text)
+                  m = re.fullmatch(r"(multi|native|exe|gate|batteries):([0-9]{1,9}):([1-9][0-9]{0,3})", text)
                   if not m:
                       sys.exit(f"bad shard {text}")
                   corpus, first, count = m[1], int(m[2]), int(m[3])

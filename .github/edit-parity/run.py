@@ -7,7 +7,9 @@ CORPUS is `multi` (a project with five packages: the root, two Git
 dependencies, one of them with a lakefile.lean, and a path dependency),
 `native` (the same project, with static libraries as targets and more edits
 of what Lake compiles from C), `exe` (as `native`, with two executables as
-targets and more edits of them) or `batteries` (the repository of Batteries).
+targets and more edits of them), `gate` (as `multi`, but the Git dependencies
+have the names `mathlib` and `batteries`, so that the build gate checks the
+project) or `batteries` (the repository of Batteries).
 
 The script makes the project in DIR and builds it with the real Lake of the
 toolchain, not with the proxy of zan. Then it runs COUNT edit scripts. Script
@@ -30,6 +32,12 @@ The script compares the plan with each run of Lake, module by module:
 - MISSED: zan says "up to date" or "restore", and Lake builds the module.
   This is the worst fault.
 - EXTRA: zan says "build", and Lake does not build the module.
+- FALSE STOP: the corpus `gate` builds with `ZAN_BUILD_GATE=1` and the `lake`
+  proxy of zan. The gate stopped the build with Z0201, but the real Lake then
+  builds no module of `mathlib` or `batteries`. If the real Lake fails, this is
+  not a difference, and the script counts it apart.
+- NO STOP: Lake builds a module of `mathlib` or `batteries`, and the gate did
+  not stop and did not say that it cannot tell.
 - OTHER: another difference, such as a module that is not in the plan.
 - INDEX: the plan with the trace index (ZAN_TRACE_INDEX=1) is not the plan
   without it. The index comes from the base project and from each `lake
@@ -279,6 +287,11 @@ meta def Multi.Mod.e : Nat := Multi.Mod.a
     "depc/DepC/X.lean": "def DepC.x : Nat := 5\n",
 }
 
+# The names of the Git dependencies in the corpus `gate`. The build gate of zan
+# checks a project with a package `mathlib`, and there the modules of its Git
+# dependencies whose root is in the Mathlib cache.
+GATED = {"DepA": "Mathlib", "DepB": "Batteries", "depa": "mathlib", "depb": "batteries"}
+
 # The second executable of the corpus `exe`. It links modules of all packages,
 # and one of a library that no other module uses.
 EXE = {
@@ -304,6 +317,7 @@ class World:
 
     def __init__(self, args):
         self.args = args
+        self.gate = args.corpus == "gate"
         self.top = pathlib.Path(args.work).resolve()
         self.live = self.top / "live"  # the project and Lake's cache of a script
         self.project = self.live / "project"
@@ -322,9 +336,19 @@ class World:
                 sys.exit(f"no lake for {tag}: {out}")
             self.homes[tag] = lake
         self.revs = {}
+        if self.gate:
+            self.proxy = self.top / "bin" / ("lake.exe" if WINDOWS else "lake")
+            self.proxy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.zan, self.proxy)
+
+    def named(self, text):
+        """`text` with the names of the dependencies in this corpus."""
+        for old, new in GATED.items() if self.gate else ():
+            text = text.replace(old, new)
+        return text
 
     def env(self, cache):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("LAKE", "LEAN", "ELAN", "ZAN_PLAN", "ZAN_TRACE"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("LAKE", "LEAN", "ELAN", "ZAN_PLAN", "ZAN_TRACE", "ZAN_BUILD_GATE", "ZAN_ALLOW_BUILD"))}
         env["LAKE_CACHE_DIR"] = str(self.live / "lake-cache")
         env["GIT_CONFIG_GLOBAL"] = str(self.top / "gitconfig")
         if cache is not None:
@@ -340,6 +364,12 @@ class World:
         env = self.env(cache)
         env["ELAN_TOOLCHAIN"] = f"leanprover/lean4:{self.tag()}"
         return run([self.homes[self.tag()], *args], self.project, env, check=False)
+
+    def gated(self, cache, *args):
+        """Run Lake through the proxy of zan, with the build gate."""
+        env = self.env(cache)
+        env["ZAN_BUILD_GATE"] = "1"
+        return run([self.proxy, *args], self.project, env, check=False)
 
     def plan(self, cache, targets, index=False):
         """The plan, or the error text. With `index`, zan reads and writes
@@ -399,6 +429,9 @@ class World:
             return run(["git", *args], at, env)[1].strip()
 
         for name, files in (("depb", DEPB), ("depa", DEPA)):
+            mod = self.named("DepA" if name == "depa" else "DepB")
+            first = "Basic" if name == "depa" else "Core"
+            name = self.named(name)
             at = self.remotes / name
             delete_dir(at)
             at.mkdir(parents=True)
@@ -406,8 +439,16 @@ class World:
             put(at / ".gitignore", "/.lake\n")
             put(at / "lean-toolchain", f"leanprover/lean4:{self.args.lean}\n")
             for file, text in files.items():
-                put(at / file, text.replace("@REMOTES@", self.remotes.as_uri()))
-            mod = "DepA" if name == "depa" else "DepB"
+                put(at / self.named(file), self.named(text).replace("@REMOTES@", self.remotes.as_uri()))
+            if self.gate and name == "mathlib":
+                # The gate reads the packages of the Mathlib cache in the
+                # manifest of Mathlib.
+                put(at / "lake-manifest.json", json.dumps({
+                    "version": "1.2.0", "packagesDir": ".lake/packages", "name": "mathlib", "lakeDir": ".lake",
+                    "packages": [{
+                        "url": (self.remotes / "batteries").as_uri(), "type": "git", "subDir": None, "scope": "",
+                        "rev": self.revs["batteries"][0], "name": "batteries", "manifestFile": "lake-manifest.json",
+                        "inputRev": "main", "inherited": False, "configFile": "lakefile.lean"}]}, indent=1) + "\n")
             commits = []
 
             def commit(what, at=at, commits=commits):
@@ -416,7 +457,6 @@ class World:
                 commits.append(git(at, "rev-parse", "HEAD"))
 
             commit("first")
-            first = "Basic" if name == "depa" else "Core"
             src = at / mod / f"{first}.lean"
             put(src, src.read_text() + f"theorem {mod}.more : True := trivial\n")
             commit("a new theorem")
@@ -431,7 +471,7 @@ class World:
                 git(at, "tag", f"t{i}", rev)
             self.revs[name] = commits
         for file, text in MULTI.items():
-            put(self.project / file, text.replace("@REMOTES@", self.remotes.as_uri()))
+            put(self.project / file, self.named(text).replace("@REMOTES@", self.remotes.as_uri()))
         if self.args.corpus == "exe":
             for file, text in EXE.items():
                 put(self.project / file, text)
@@ -445,6 +485,19 @@ class World:
     def reset(self):
         delete_dir(self.live)
         copy(self.base, self.live)
+
+    def as_from_cache(self):
+        """Make the build files of the Git dependencies look as after
+        `zan cache get`: the traces have no inputs and no log, and zan has
+        the record of the get."""
+        for name in ("mathlib", "batteries"):
+            for path in sorted((self.project / ".lake/packages" / name / ".lake/build/lib").rglob("*.trace")):
+                trace = json.loads(read(path))
+                if "depHash" in trace:
+                    put(path, json.dumps(trace | {"inputs": [], "log": []}))
+        put(self.project / ".lake/zan/cache-get-v2.json", json.dumps({
+            "rev": self.revs["mathlib"][0], "toolchain": f"leanprover/lean4:{self.args.lean}",
+            "missing": 0, "needed": False}) + "\n")
 
 
 # ------------------------------------------------------------------- edits
@@ -467,6 +520,10 @@ NATIVE_KINDS = KINDS | {"option": 18, "artifact": 16, "trace": 10, "hash": 8, "i
 # The corpus `exe` also has edits of the settings of an executable.
 EXE_KINDS = NATIVE_KINDS | {"option": 6, "exe_option": 18}
 
+# The corpus `gate` has more edits of the dependencies.
+GATE_KINDS = KINDS | {"body": 14, "manifest": 10, "checkout": 12, "lean_config": 6, "toolchain": 5, "artifact": 12,
+                      "trace": 12, "files_gone": 6}
+
 # Scripts with fixed edits: a library that needs a static library, whose
 # trace is part of the trace of each module of the library. After a build,
 # Lake makes the static library again, with other or with the same bytes.
@@ -487,6 +544,7 @@ class Editor:
         self.multi = world.args.corpus != "batteries"
         self.exe = world.args.corpus == "exe"
         self.native = world.args.corpus in ("native", "exe")
+        self.deps = [self.p / ".lake/packages" / world.named(name) for name in ("depa", "depb")]
         self.history = [self.sources()]
         self.builds = []
 
@@ -506,8 +564,8 @@ class Editor:
         out = {}
         roots = [self.p, self.p / "depc"] if self.multi else [self.p]
         if self.multi and package == "all":
-            roots += [self.p / ".lake/packages/depa", self.p / ".lake/packages/depb"]
-        tops = ("Multi", "Extra", "Loose", "Main", "DepA", "DepB", "DepC", "Batteries", "BatteriesTest", "App")
+            roots += self.deps
+        tops = ("Multi", "Extra", "Loose", "Main", "DepA", "DepB", "DepC", "Mathlib", "Batteries", "BatteriesTest", "App")
         for root in roots:
             for top in tops:
                 paths = [root / f"{top}.lean", *sorted((root / top).rglob("*.lean"))]
@@ -684,7 +742,7 @@ class Editor:
         path = self.p / "lakefile.toml"
         what = ""
         if self.multi and r.random() < 0.25:
-            path = r.choice([self.p / "depc/lakefile.toml", self.p / ".lake/packages/depa/lakefile.toml"])
+            path = r.choice([self.p / "depc/lakefile.toml", self.deps[0] / "lakefile.toml"])
             what = f" of {path.parent.name}"
         if not path.is_file():
             raise Skip
@@ -756,7 +814,7 @@ class Editor:
         return f"{key} = {value} in the executable {exe}"
 
     def lean_config(self, r):
-        path = self.p / ".lake/packages/depb/lakefile.lean"
+        path = self.deps[1] / "lakefile.lean"
         if not self.multi or not path.is_file():
             raise Skip
         text = read(path)
@@ -801,12 +859,12 @@ class Editor:
         return f"manifest: {what}"
 
     def checkout(self, r):
-        name = r.choice(["depa", "depb"])
-        at = self.p / ".lake/packages" / name
+        at = r.choice(self.deps)
+        name = at.name
         if not self.multi or not at.is_dir():
             raise Skip
         x = r.random()
-        mod = "DepA" if name == "depa" else "DepB"
+        mod = self.w.named("DepA" if at == self.deps[0] else "DepB")
         if x < 0.55:
             i = r.randrange(1, 4)
             run(["git", "checkout", "-q", "--detach", self.w.revs[name][i]], at, self.w.env(None), check=False)
@@ -825,6 +883,8 @@ class Editor:
 
     def build_files(self, pattern):
         tops = [self.p, self.p / "depc", *sorted((self.p / ".lake/packages").glob("*"))]
+        if self.w.gate:
+            tops = tops[2:]  # the gate looks at the dependencies only
         out = []
         for top in tops:
             out += [f for f in (top / ".lake/build").rglob("*") if re.search(pattern, f.name) and f.is_file()]
@@ -996,7 +1056,7 @@ class Editor:
         """One edit. If it does not fit, another kind takes its place."""
         r = random.Random(seed)
         for _ in range(20):
-            kinds = EXE_KINDS if self.exe else NATIVE_KINDS if self.native else KINDS
+            kinds = EXE_KINDS if self.exe else NATIVE_KINDS if self.native else GATE_KINDS if self.w.gate else KINDS
             kind = r.choices(list(kinds), list(kinds.values()))[0]
             try:
                 said = getattr(self, kind)(r)
@@ -1560,6 +1620,29 @@ def fingerprint(project):
     return out
 
 
+def gate_says(log):
+    """What the build gate did, from the output of the `lake` proxy with `-v`:
+    it stopped, it could not tell, or it let Lake run."""
+    if "error[Z0201]" in log:
+        return "stops"
+    lines = [line for line in log.splitlines() if re.match(r"(warning|note): ", line)]
+    if any(re.search(r"build gate|cannot (tell|check|plan)|does not (know|check|plan)", line) for line in lines):
+        return "unsure"
+    return "runs"
+
+
+def judge(said, built, code):
+    """The fault of the gate, or `None`, and the name of the case. `built` has
+    the modules of the dependencies that the real Lake built, and `code` is
+    its exit code."""
+    case = f"{said}, Lake {'builds' if built else 'builds none' if code == 0 else 'builds none and fails'}"
+    if said == "stops" and not built and code == 0:
+        return ("build", "FALSE STOP", "-", "the gate stops, and Lake builds no module of the dependencies"), case
+    if said == "runs" and built:
+        return ("build", "NO STOP", built[0], f"the gate says nothing, and Lake builds {len(built)} modules of the dependencies"), case
+    return None, case
+
+
 # ------------------------------------------------------------------ scripts
 
 
@@ -1576,9 +1659,9 @@ def script(world, seed, only=None, logs=None):
     elif world.args.corpus == "exe":
         choices = [["tool", "app"]] * 5 + [["app"]] * 3 + [
             ["tool"], ["tool:exe", "app:exe"], ["Multi", "Extra", "app"], ["app", "Extra:static", "Multi:static"], []]
-    elif world.args.corpus == "multi":
+    elif world.args.corpus in ("multi", "gate"):
         every = ["Multi", "Extra", "Loose", "tool"]
-        choices = [every] * 8 + [[], [], ["Multi.Top"], ["Extra", "tool"], ["Extra.Two"], ["Multi", "depa/DepA"]]
+        choices = [every] * 8 + [[], [], ["Multi.Top"], ["Extra", "tool"], ["Extra.Two"], ["Multi", world.named("depa/DepA")]]
     else:
         choices = [["Batteries", "BatteriesTest"]] * 7 + [["Batteries"], ["Batteries.Data.List.Lemmas"], []]
     targets = r.choice(choices)
@@ -1587,6 +1670,10 @@ def script(world, seed, only=None, logs=None):
         count, cache, targets = len(steps), None, ["Extra"]
     start = time.time()
     world.reset()
+    # Its own random numbers, so that the edits of a seed stay the same.
+    got = world.gate and random.Random(f"gate-cache/{seed}").random() < 0.6
+    if got:
+        world.as_from_cache()
     editor = Editor(world, targets, cache)
     edits = []
     for i in range(count):
@@ -1595,7 +1682,7 @@ def script(world, seed, only=None, logs=None):
             edits.append((i, *edit))
     result = {"corpus": world.args.corpus, "seed": seed, "targets": targets, "cache": cache,
               "toolchain": world.tag(), "edits": edits, "faults": [], "pairs": {}, "cannot": {},
-              "unreached": {}, "project": {}, "others": {}, "files": {}, "reused": {}}
+              "unreached": {}, "project": {}, "others": {}, "files": {}, "reused": {}, "gate": None, "cache_get": got}
     pairs = collections.Counter()
     unsure = collections.Counter()
     out = {}
@@ -1663,8 +1750,29 @@ def script(world, seed, only=None, logs=None):
     move(saved, world.live)
     before = stamps(plan, world.live / "lake-cache")
     was = fingerprint(world.project)
-    code, out["build"] = world.lake(cache, "build", "-v", *targets)
+    said = None
+    if world.gate:
+        copy(world.live, saved)
+        manifest = (world.project / "lake-manifest.json").exists()
+        code, out["gate"] = world.gated(cache, "build", "-v", *targets)
+        # Lake chooses the packages first, so the gate has nothing to check.
+        said = gate_says(out["gate"]) if manifest else "no manifest"
+        if said == "stops":
+            if code == 0 or jobs(out["gate"]):
+                result["faults"].append(("build", "OTHER", "-", f"the gate stops, but Lake ran (exit code {code})"))
+            delete_dir(world.live)
+            move(saved, world.live)
+        else:
+            delete_dir(saved)
+            out["build"] = out["gate"]
+    if said in (None, "stops"):
+        code, out["build"] = world.lake(cache, "build", "-v", *targets)
     result["status"] = code
+    if said:
+        built = sorted(m for m, verb in jobs(out["build"]).items()
+                       if verb in BUILT and m.split(".")[0] in ("Mathlib", "Batteries"))
+        fault, result["gate"] = judge(said, built, code)
+        result["faults"] += [fault] if fault else []
     check("build", plan, code, out["build"], False, graph, before, was)
     result["faults"], result["need_stops"] = excuse(result["faults"], stops, out["build"])
     if plan is None and code == 0:
@@ -1744,6 +1852,15 @@ def self_test():
                        (f"{job}\n{restored}\n", {})]:
         assert file_jobs(log, (), where)["Extra:static"] == "Replayed", log
     assert [f[0] for f in compare_files(plan, 0, f"{job}\n{other}\n", set())[0]] == ["OTHER"]
+
+    # The build gate.
+    assert gate_says("error[Z0201]: Lake would build 2 modules\n") == "stops"
+    assert gate_says("note: the build gate of zan does not check this build: x\n\u2139 [1/1] Built A\n") == "unsure"
+    assert gate_says("\u26a0 [1/1] Built A\nwarning: A.lean:1:1: declaration uses 'sorry'\n") == "runs"
+    assert judge("stops", [], 0)[0][1] == "FALSE STOP"
+    assert judge("runs", ["Mathlib"], 1)[0][1] == "NO STOP"
+    for said, built, code in [("stops", ["Mathlib"], 0), ("stops", [], 1), ("no manifest", ["Mathlib"], 0), ("unsure", ["Mathlib"], 0), ("runs", [], 0)]:
+        assert judge(said, built, code)[0] is None
 
     # "Reused" is work only if a file of the module changed.
     old = {"/p/.lake/build/lib/lean/Multi/Crlf.trace": (1, 1), "/p/.lake/build/ir/Multi.c": (1, 1), "/p/Loose.lean": (1, 1)}
@@ -1860,7 +1977,7 @@ def main():
         self_test()
         return 0
     parser = argparse.ArgumentParser()
-    parser.add_argument("corpus", choices=("multi", "native", "exe", "batteries"))
+    parser.add_argument("corpus", choices=("multi", "native", "exe", "gate", "batteries"))
     parser.add_argument("--first", type=int, required=True)
     parser.add_argument("--count", type=int, required=True)
     for name in ("--zan", "--work", "--out", "--lean", "--second"):
@@ -1894,6 +2011,8 @@ def main():
             lines.write(json.dumps(result) + "\n")
             lines.flush()
     bad = [r for r in results if r["faults"]]
+    for case, n in sorted(collections.Counter(r["gate"] for r in results if r["gate"]).items()):
+        print(f"gate {case}: {n}")
     print(f"{len(results)} scripts, {len(bad)} with a difference")
     return 1 if bad else 0
 

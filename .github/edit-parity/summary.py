@@ -120,6 +120,13 @@ def projects(results):
         print(f"| {text} | {n} |")
 
 
+def gate(results):
+    """The build gate: when it stops, and when Lake builds a dependency."""
+    cases = collections.Counter(r["gate"] for r in results if r.get("gate"))
+    if cases:
+        table("The build gate with `lake build`", "The gate, and what the real Lake does with the dependencies", cases)
+
+
 def decisions(results):
     """The tables for some of the scripts."""
     missed = [r for r in results if any(f[1] == "MISSED" for f in r["faults"])]
@@ -159,6 +166,7 @@ def main():
         for key, n in r["pairs"].items():
             if key.startswith("build: may_build / "):
                 may[key.split(" / ")[1]] += n
+    gate(results)
     print(f"""
 "Lake did not reach it": the build stopped before the module, so Lake made no decision.
 In {sum(bool(r["unreached"]) for r in results)} scripts zan says that such a module is up to date.
