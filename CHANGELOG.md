@@ -8,6 +8,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - `zan build` shows a warning again that Lake gives in each build and that 0.2.0 left out. It is about a file with no `module` at its start that imports Mathlib or another package made for the module system, on Lean v4.33.0 and later. On Lean v4.37 a project with such files also gets the fast "Up to date" now.
 
+### Changed
+
+- The editor now gets its answer from zan, and not from Lake, on Lean v4.35.0, v4.37.0 and v4.38.0-rc2 too. Until now this was so on v4.36.0 and v4.37.1 only. When zan is not sure, Lake answers as before.
+
 ## 0.2.0 - 2026-12-27
 
 zan now manages the packages of a project. `zan add`, `zan remove`, `zan update`, `zan upgrade` and `zan sync` came step by step in the releases before this one, and they are ready for daily use. This release also makes builds and the editor faster.
