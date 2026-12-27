@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "zan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "flate2",
@@ -2038,7 +2038,7 @@ dependencies = [
 
 [[package]]
 name = "zan-build"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -2051,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "zan-cache-lake"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
  "toml_edit",
@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "zan-cache-mathlib"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "serde_json",
@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "zan-catalogue"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "zan-errors",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "zan-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "zan-dev"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "libc",
@@ -2130,11 +2130,11 @@ dependencies = [
 
 [[package]]
 name = "zan-errors"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "zan-fetch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "sha2",
@@ -2148,7 +2148,7 @@ dependencies = [
 
 [[package]]
 name = "zan-fs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "reflink-copy",
@@ -2158,7 +2158,7 @@ dependencies = [
 
 [[package]]
 name = "zan-git"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "sha1",
@@ -2171,14 +2171,14 @@ dependencies = [
 
 [[package]]
 name = "zan-hash"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "zan-http"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "reqwest",
@@ -2190,11 +2190,11 @@ dependencies = [
 
 [[package]]
 name = "zan-imports"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "zan-lakefile"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tempfile",
  "toml_edit",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "zan-manifest"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "zan-errors",
  "zan-imports",
@@ -2211,7 +2211,7 @@ dependencies = [
 
 [[package]]
 name = "zan-olean"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "zan-errors",
  "zan-imports",
@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "zan-output"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "zan-errors",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "zan-pack"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "serde_json",
@@ -2241,7 +2241,7 @@ dependencies = [
 
 [[package]]
 name = "zan-plan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "zan-probe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "libc",
@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "zan-reservoir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "tempfile",
@@ -2283,7 +2283,7 @@ dependencies = [
 
 [[package]]
 name = "zan-resolver"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pubgrub",
  "serde_json",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "zan-self"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "rustix",
@@ -2311,7 +2311,7 @@ dependencies = [
 
 [[package]]
 name = "zan-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "tempfile",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "zan-toolchain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "zan-trace"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "foldhash",
  "hashbrown",
@@ -2356,11 +2356,11 @@ dependencies = [
 
 [[package]]
 name = "zan-version"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "zan-workspace"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
  "tempfile",
