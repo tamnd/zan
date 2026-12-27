@@ -3,7 +3,6 @@
 mod common;
 
 use std::io::Read;
-use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -268,14 +267,9 @@ fn honours_retry_after() {
 
 #[test]
 fn connection_refused_is_unreachable() {
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let e = client()
-        .get(&format!("http://127.0.0.1:{port}/a"))
-        .bytes()
-        .unwrap_err();
+    // No program listens on port 1. A port that this test opens and closes
+    // can go to the server of another test.
+    let e = client().get("http://127.0.0.1:1/a").bytes().unwrap_err();
     assert_eq!(e.kind(), &ErrorKind::Unreachable);
     assert_eq!(e.code(), Code::HostUnreachable);
     assert_eq!(e.attempts(), 5);
