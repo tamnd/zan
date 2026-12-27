@@ -1519,7 +1519,7 @@ def lib_has(lib, module):
     return False
 
 
-def need_stops(lakefile, log):
+def need_stops(lakefile, log, graph=None):
     """The module jobs of `log` that a failed target of `needs` stopped: each
     as (module, executable), with the executable whose root it is, or None.
 
@@ -1528,8 +1528,10 @@ def need_stops(lakefile, log):
     `lib.extraDep`, and `LeanLib.recBuildExtraDepTargets` in Lake's
     `Build/Library.lean` adds `needs` to it). If one fails, the module job ends
     with "Ran". A needed target of the root lakefile.toml failed if `log` has a
-    line with ✖ for it or for a module of its library. Other targets and other
-    packages never count."""
+    line with ✖ for it or for a module of its library. It also failed if Lake
+    stopped a module of its library at an import that failed, by the imports in
+    `graph`: that module only has "Ran". Other targets and other packages never
+    count."""
     try:
         import tomllib
         config = tomllib.loads(lakefile)
@@ -1537,6 +1539,7 @@ def need_stops(lakefile, log):
         return set()
     libs = {lib.get("name"): lib for lib in config.get("lean_lib", [])}
     failed = {found[2] for found in map(JOB.match, log.splitlines()) if found and found[0].startswith("✖")}
+    failed |= {m for m, verb in jobs(log).items() if verb in STOPPED and (reach(m, graph or {}) - {m}) & failed}
 
     def broke(spec):
         if not isinstance(spec, str) or "/" in spec:
@@ -1788,7 +1791,7 @@ def script(world, seed, only=None, logs=None):
     was = fingerprint(world.project)
     code2, out["no-build-after"] = world.lake(cache, "build", "--no-build", "-v", *targets)
     check("after", plan2, code2, out["no-build-after"], True, editor.graph(), before, was)
-    stops, broken = (need_stops(needs, out[name]) for name in ("no-build", "build"))
+    stops, broken = (need_stops(needs, out[name], graph) for name in ("no-build", "build"))
     result["faults"], result["need_stops"] = excuse(result["faults"], stops, out["build"], broken)
     if plan2 is None and code2 == 0:
         result["no_plan_after"] = cannot(plan2, out["plan-after"]).most_common(1)[0][0]
@@ -1920,6 +1923,12 @@ needs = ["Loose:static"]
     other_fail = stopped.replace("Loose:c.o", "Multi.Leaf:c.o")
     assert need_stops(toml, other_fail) == set()
     assert need_stops(toml.replace('needs = ["Loose:static"]', ""), stopped) == set()
+    # An import of Loose failed, so Lake stopped Loose, and with it the need.
+    by_import = ("\u2716 [13/55] Building Multi.List\n\u2714 [25/55] Ran Loose\n"
+                 "\u2714 [28/55] Ran Loose:static (without exports)\n\u2714 [29/55] Ran App\n")
+    assert need_stops(toml, by_import, {"Loose": {"Multi.List"}}) == {("App", "app")}
+    assert need_stops(toml, by_import, {"Loose": {"Multi.Leaf"}}) == set()
+    assert need_stops(toml, by_import.replace("Ran Loose\n", "Replayed Loose\n"), {"Loose": {"Multi.List"}}) == set()
     for real in [build.replace("Built App", "Replayed App"), build.replace("app:exe", "tool:exe")]:
         assert excuse([fault], need_stops(toml, stopped), real) == ([fault], []), real
     plain = (*fault[:3], "zan: builds (its trace differs), Lake: Replayed")
