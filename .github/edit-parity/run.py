@@ -73,6 +73,9 @@ The script compares the plan with each run of Lake, module by module:
   other library that it imports. If a module of that library fails, Lake
   never starts the importer. This is not a difference only if the job of the
   shared library ended with "Ran" and a module of it failed in the same log.
+  A module that nothing imports can be in the plan only for the shared library
+  of its library. If the importer that asks for that library is in a build
+  cycle, the log has no line for the module or the shared library.
 - `run.py --self-test` checks these rules on short logs, also the cases
   where the difference must stay.
 
@@ -1362,6 +1365,19 @@ def in_cycle(log):
     return out
 
 
+def cycle_stops_library(module, log, graph):
+    """Whether only a build cycle keeps Lake from a module that no module
+    imports. With `precompileModules`, Lake builds each module of a library
+    for its shared library, and a module that imports one of the library asks
+    for it. If that importer is in a cycle, Lake never starts the job of the
+    shared library, and the log has no line for it."""
+    lib = module.split(".")[0]
+    found = [f for f in map(JOB.match, log.splitlines()) if f]
+    if any(f[2].rsplit("/", 1)[-1] == f"{lib}:shared" for f in found):
+        return False
+    return any(under(n, lib) for m in in_cycle(log) if not under(m, lib) for n in reach(m, graph))
+
+
 def unplanned_roots(plan):
     """The root modules of executables that zan says it does not plan."""
     found = (re.match(r"the root module (\S+) of the executable ", part) for part in plan.get("not_planned", ()))
@@ -1410,7 +1426,9 @@ def compare(plan, code, log, graph, no_build):
             at_import = at_import or m in cycle or any(
                 under(n, lib) and not under(m, lib) for lib in broken for n in reach(m, graph)
             )
-            if code == 0 or not (at_import or (verb is None and users and users <= stopped)):
+            if verb is None:
+                at_import = at_import or (users <= stopped if users else cycle_stops_library(m, log, graph))
+            if code == 0 or not at_import:
                 fault = "OTHER"
         elif name == "restores":
             if lake not in ("restores", "fresh") or (entry.get("job") and verb != entry["job"]):
@@ -2042,8 +2060,25 @@ needs = ["Loose:static"]
     for code, log in [(1, cycle.replace("+Multi.Basic", "+Multi.Leaf")), (0, cycle)]:
         assert [f[:2] for f in compare(plan, code, log, graph, False)[0]] == [("OTHER", "Multi.Basic")], (code, log)
 
+    # Nothing imports DepB. Only its shared library needs it, and Multi.Sum,
+    # which asks for that library, is in the cycle.
+    plan["builds"] = [{"module": "DepB", "reason": "it has no trace"}]
+    plan["up_to_date"] = ["DepB.Core"]
+    plan["unknown"] = [{"module": m, "reason": "a build cycle", "kind": "cycle"} for m in ("Multi.Sum", "Multi.Top")]
+    graph = {"DepB": {"DepB.Core"}, "DepB.Core": set(), "Multi.Sum": {"DepB.Core", "Multi.Top"}, "Multi.Top": {"Multi.Sum"}}
+    cycle = ("\u2139 [1/3] Replayed DepB.Core\n\u2716 [2/3] Running Multi.Top\nerror: build cycle detected:\n"
+             "  multi/+Multi.Sum:irArts\n  multi/+Multi.Top:importInfo\n  multi/+Multi.Sum:irArts\n")
+    assert compare(plan, 1, cycle, graph, False)[0] == []
+    # It stays a difference when Lake has a job for the shared library or for
+    # the module, when no module of the cycle imports the library, when there
+    # is no cycle, or when nothing failed.
+    alone = graph | {"Multi.Sum": {"Multi.Top"}}
+    for code, log, imports in [(1, f"{cycle}\u2714 [3/3] Ran DepB:shared\n", graph), (1, f"{cycle}\u2714 [3/3] Ran DepB\n", graph),
+                               (1, cycle, alone), (1, cycle.replace("build cycle", "bad import"), graph), (0, cycle, graph)]:
+        assert ("OTHER", "DepB") in [f[:2] for f in compare(plan, code, log, imports, False)[0]], (code, log)
+
     # zan says that it does not plan the root module of an executable.
-    plan["builds"] = []
+    plan["builds"], plan["up_to_date"], plan["unknown"] = [], [], []
     plan["not_planned"] = ["the root module Loose of the executable tool: the library Loose of multi has it too"]
     log = "\u2139 [1/2] Built Loose (204ms)\n"
     assert compare(plan, 0, log, {}, False)[0] == []
