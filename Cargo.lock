@@ -2113,6 +2113,7 @@ dependencies = [
  "zan-catalogue",
  "zan-fetch",
  "zan-fs",
+ "zan-hash",
  "zan-http",
  "zan-imports",
  "zan-lakefile",

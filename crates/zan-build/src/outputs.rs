@@ -10,7 +10,6 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use serde_json::{Map, Value};
 use zan_hash::Hash;
 
 /// The paths of the files of one module, as Lake writes them.
@@ -170,26 +169,6 @@ pub(crate) fn write_quick(path: &Path, data: &[u8]) -> Result<(), String> {
     file.commit().map_err(|e| text(&e))
 }
 
-/// The `outputs` of the trace of a module build (`ModuleOutputDescrs.toJson`).
-/// `hashes` are in the order of [`Paths::computed`].
-pub(crate) fn outputs_json(is_module: bool, hashes: &[(Hash, &str)]) -> Value {
-    let name = |(hash, ext): &(Hash, &str)| Value::String(format!("{hash}.{ext}"));
-    let find = |ext: &str| hashes.iter().find(|(_, e)| *e == ext).map(name);
-    let mut obj = Map::new();
-    obj.insert("m".into(), is_module.into());
-    let olean = ["olean", "olean.server", "olean.private"]
-        .iter()
-        .filter_map(|ext| find(ext))
-        .collect();
-    obj.insert("o".into(), Value::Array(olean));
-    for (key, ext) in [("i", "ilean"), ("rs", "ir.sig"), ("r", "ir"), ("c", "c")] {
-        if let Some(value) = find(ext) {
-            obj.insert(key.into(), value);
-        }
-    }
-    Value::Object(obj)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,18 +212,5 @@ mod tests {
         assert!(!Path::new(&p.olean).exists());
         assert!(!Path::new(&hash_path(&p.olean)).exists());
         assert!(Path::new(&p.source).exists());
-    }
-
-    #[test]
-    fn the_outputs_of_a_plain_file_have_no_ir() {
-        let hashes = [(Hash(1), "olean"), (Hash(2), "ilean"), (Hash(3), "c")];
-        let value = outputs_json(false, &hashes);
-        let want = serde_json::json!({
-            "m": false,
-            "o": ["0000000000000001.olean"],
-            "i": "0000000000000002.ilean",
-            "c": "0000000000000003.c",
-        });
-        assert_eq!(value, want);
     }
 }

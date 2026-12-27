@@ -101,8 +101,8 @@ pub use epoch::Epoch;
 pub use error::Error;
 pub use fetch::{Action, Restore, Shown};
 pub use file::{
-    Artifact, Form, Input, InputValue, SCHEMA_VERSION, TraceFile, output_artifacts, parse_hash,
-    read_hash_file, write_hash_file,
+    Artifact, Form, Input, InputValue, SCHEMA_VERSION, TraceFile, module_outputs, output_artifacts,
+    parse_hash, read_hash_file, write_hash_file,
 };
 pub use import::{ExportInfo, ImportInfo, ModuleArtifacts, ResolvedImport};
 pub use index::{IndexConfig, IndexStats, SETTLE};

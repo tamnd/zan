@@ -468,7 +468,7 @@ impl<'a> Ctx<'a> {
         };
         let export = ExportInfo::new(self.config.profile.epoch, &node.name, info, &arts, false)
             .map_err(|e| e.to_string())?;
-        Ok((export, outputs::outputs_json(is_module, &hashes)))
+        Ok((export, zan_trace::module_outputs(is_module, &hashes)))
     }
 
     /// `Module.buildLean` inside `buildAction`.
