@@ -10,11 +10,12 @@
 //!   `ZAN_DEBUG_SETUP_FILE`, and when the answers differ it always writes
 //!   one line on stderr and keeps both answers in
 //!   `.lake/zan/setup-file-native`.
-//! - `on`: zan gives its answer if it has one, and else does what it did
-//!   before (the record, then Lake).
+//! - `on`: zan computes its answer each time and gives it if it has one.
+//!   Else it uses the record, then Lake.
 //!
 //! With no value, the path is on only for the toolchain tags in
-//! [`ENABLED_TAGS`]. A tag goes into that list only after replayed
+//! [`ENABLED_TAGS`], and only when there is no valid record. zan then
+//! records its answer. A tag goes into that list only after replayed
 //! requests gave the same answers as the real Lake of that tag, with no
 //! difference, over many files and edited states (see [`ENABLED_TAGS`]).
 //!
@@ -301,6 +302,15 @@ impl Split {
     }
 }
 
+/// An answer of zan.
+#[derive(Debug)]
+pub(crate) struct Answer {
+    /// The bytes that Lake would write on stdout.
+    pub(crate) text: String,
+    /// Each file that zan read for the answer, or that Lake would read.
+    pub(crate) files: Vec<PathBuf>,
+}
+
 /// The answer of zan for `request`: the bytes that Lake would write on
 /// stdout, with exit code 0. `stdin` is the header on stdin, if the request
 /// has one. `mode` is [`Mode::Default`] when the tag must be in
@@ -312,7 +322,7 @@ pub(crate) fn answer(
     stdin: Option<&[u8]>,
     mode: Mode,
     split: &mut Split,
-) -> Result<String, Decline> {
+) -> Result<Answer, Decline> {
     // A file that changed after this time, or less than `RACY` before it,
     // can have changed while zan read it.
     let started = SystemTime::now();
@@ -474,7 +484,7 @@ fn finish(
     mut closure: Closure,
     started: SystemTime,
     split: &mut Split,
-) -> Result<String, Decline> {
+) -> Result<Answer, Decline> {
     let claimed = |name: &Name| owners(&w.packages, name).next().is_some();
     let targets = header
         .imports
@@ -522,7 +532,10 @@ fn finish(
     // against a build that changed a file while zan read it.
     closure.unchanged(&first)?;
     split.mark("stat again");
-    Ok(answer)
+    Ok(Answer {
+        text: answer,
+        files: closure.read(),
+    })
 }
 
 /// Compare the answer `ours` of zan with the answer of Lake (`stdout` and
@@ -532,7 +545,7 @@ fn finish(
 pub(crate) fn compare(
     cwd: &Path,
     name: &str,
-    ours: &Result<String, Decline>,
+    ours: &Result<Answer, Decline>,
     took: Duration,
     stdout: &[u8],
     status: ExitStatus,
@@ -540,7 +553,7 @@ pub(crate) fn compare(
 ) {
     let ms = took.as_secs_f64() * 1000.0;
     let ours = match ours {
-        Ok(ours) => ours,
+        Ok(ours) => ours.text.as_str(),
         Err(why) => {
             debug(&format!("native: declined: {why} (zan {ms:.1} ms)"));
             return;
@@ -1174,6 +1187,14 @@ impl Closure {
         self.files.push((path, read));
     }
 
+    /// The files that zan read, or that Lake reads for the answer.
+    fn read(self) -> Vec<PathBuf> {
+        self.files
+            .into_iter()
+            .filter_map(|(path, read)| read.then_some(path))
+            .collect()
+    }
+
     /// The stat of each file. Decline if a file that zan read changed
     /// after `started`, or less than [`RACY`](super::RACY) before it.
     fn stat(&self, started: SystemTime) -> Result<Vec<Option<Stat>>, Decline> {
@@ -1542,6 +1563,18 @@ mod tests {
         fs::write(&file, b"two!").unwrap();
         let why = closure.unchanged(&first).unwrap_err();
         assert!(why.starts_with("changed: "), "{why}");
+    }
+
+    #[test]
+    fn the_files_of_the_record_are_those_that_zan_read() {
+        let mut closure = Closure::default();
+        closure.add(PathBuf::from("/p/Main.lean"), false);
+        closure.add(PathBuf::from("/p/A.lean"), true);
+        closure.add(PathBuf::from("/p/A.trace"), true);
+        // The header of `Main.lean` came on stdin, so an edit of the file
+        // keeps the record.
+        let files = [PathBuf::from("/p/A.lean"), PathBuf::from("/p/A.trace")];
+        assert_eq!(closure.read(), files);
     }
 
     #[test]
