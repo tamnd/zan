@@ -34,7 +34,8 @@ pub struct Profile {
 ///   and `Module.buildLean` has no check of the source time.
 /// - v4.37.1: `buildAction` deletes the old trace first,
 ///   `Module.buildLean` checks the source time after the run of `lean`,
-///   and the error for output that is not UTF-8 names the stream.
+///   the error for output that is not UTF-8 names the stream, and a trace
+///   has the warnings about the indirect imports.
 const PROFILES: [Profile; 2] = [
     Profile {
         tag: "v4.36.0",
@@ -63,6 +64,12 @@ impl Profile {
     /// ```
     pub fn for_tag(tag: &str) -> Option<Profile> {
         PROFILES.iter().copied().find(|p| p.tag == tag)
+    }
+
+    /// Whether the trace of a module has the warnings about the module
+    /// system of its indirect imports. v4.37.0 added them.
+    pub(crate) fn saves_import_warnings(&self) -> bool {
+        self.epoch != Epoch::V4_36
     }
 
     /// The tags that the engine builds for.

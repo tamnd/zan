@@ -18,6 +18,7 @@ use zan_hash::Hash;
 
 use crate::error::Error;
 use crate::json;
+use crate::warning::is_import_warning;
 
 /// The `schemaVersion` that Lake writes, in every supported toolchain.
 pub const SCHEMA_VERSION: &str = "2025-09-10";
@@ -151,7 +152,7 @@ impl TraceFile {
             }
             let text = entry.get("message").and_then(Value::as_str)?;
             let level = entry.get("level").and_then(Value::as_str);
-            if level != Some("warning") || !is_module_warning(text) {
+            if level != Some("warning") || !is_import_warning(text) {
                 return None;
             }
             if !out.iter().any(|w| w == text) {
@@ -300,14 +301,6 @@ fn is_shown(log: &Value) -> bool {
 
 fn is_hidden(entry: &Value) -> bool {
     entry.get("level").and_then(Value::as_str) == Some("trace")
-}
-
-/// Whether a warning can be one of `fetchImportInfo` in
-/// `src/lake/Lake/Build/Module.lean`, about a file with no `module` in its
-/// header.
-fn is_module_warning(text: &str) -> bool {
-    text.contains("designed for use with the module system")
-        || text.ends_with("required by the `requiresModuleSystem` option")
 }
 
 /// Check a log as Lake's `FromJson Log` does: an array of objects, each

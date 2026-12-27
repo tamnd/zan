@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Map, Value};
 
 /// The level of a log entry (`LogLevel`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
     /// `trace`: shown with `-v`.
     Trace,
@@ -63,7 +63,7 @@ impl fmt::Display for Level {
 
 /// An entry of the log of a module (`LogEntry`). The `log` of a trace file
 /// is an array of these.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LogEntry {
     /// The level.
     pub level: Level,

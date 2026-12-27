@@ -95,6 +95,7 @@ mod options;
 mod probe;
 pub mod setup;
 mod tree;
+mod warning;
 mod workspace;
 
 pub use epoch::Epoch;
@@ -121,6 +122,7 @@ pub use native::{
 };
 pub use options::{LeanOptions, OptionValue};
 pub use tree::BuildTrace;
+pub use warning::import_warning;
 pub use workspace::{
     Class, Copies, Difference, Executable, Glob, IndexWrite, Library, Package, Report, Target,
     Workspace, cache_may_have_outputs, trace_workspace, trace_workspace_later,
