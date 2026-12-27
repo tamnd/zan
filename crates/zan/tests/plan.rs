@@ -1478,6 +1478,11 @@ impl Ws {
     /// build: its files are there, and its trace has the hash that zan
     /// computes for it. The project gets a manifest with no packages.
     fn up_to_date(&self, log: &Value) {
+        self.up_to_date_with(log, &[]);
+    }
+
+    /// [`Ws::up_to_date`] with these entries of packages in the manifest.
+    fn up_to_date_with(&self, log: &Value, packages: &[&str]) {
         let trace = |hash: &str| {
             let trace = serde_json::json!({
                 "schemaVersion": "2025-09-10",
@@ -1489,17 +1494,14 @@ impl Ws {
             });
             self.write(TRACE, &trace.to_string());
         };
-        self.write(
-            "demo/lake-manifest.json",
-            r#"{"version": "1.2.0", "packagesDir": ".lake/packages", "packages": [], "name": "demo", "lakeDir": ".lake"}"#,
-        );
+        self.write("demo/lake-manifest.json", &manifest(&packages.join(", ")));
         for file in ["lib/lean/Demo.olean", "lib/lean/Demo.ilean", "ir/Demo.c"] {
             self.write(&format!("demo/.lake/build/{file}"), file);
         }
         let _ = fs::remove_file(self.root.join(LTAR));
         trace("0000000000000001");
         self.plan(false);
-        self.complete_probe_outputs();
+        self.complete_outputs(1 + packages.len());
         let data = self.why_rebuild("Demo");
         let hash = data["cause"]["current"]
             .as_str()
@@ -1508,6 +1510,35 @@ impl Ws {
         let text = self.plan(false);
         assert!(text.contains("1  up to date"), "{text}");
     }
+}
+
+/// A package that no module imports has no build directory, such as `Cli`
+/// in a Mathlib project. Lake would download a build of it only if it
+/// needed one of its modules, so there is still nothing to do.
+#[test]
+fn a_package_that_nothing_imports_does_not_make_lake_run() {
+    let ws = Ws::new();
+    let log = ws.root.join("build.log");
+    let lake = format!(
+        "#!/bin/sh\nif [ \"$1\" = build ]; then echo ran > '{}'; exit 0; fi\nfor out; do :; done\ncp \"$2\" \"$out\"\n",
+        log.display()
+    );
+    let toolchain = "home/cache/toolchains-v1/leanprover--lean4---v4.36.0";
+    common::write_program(&ws.root.join(toolchain).join("bin/lake"), &lake);
+    let require = "\n[[require]]\nname = \"dep\"\npath = \"dep\"\n";
+    ws.write("demo/lakefile.toml", &format!("{LAKEFILE}{require}"));
+    let dep = "name = \"dep\"\n\n[[lean_lib]]\nname = \"Dep\"\n";
+    ws.write("demo/dep/lakefile.toml", dep);
+    ws.write("demo/dep/Dep.lean", "def one := 1\n");
+    let entry = path_entry("dep").replace("\"scope\": \"\"", "\"scope\": \"leanprover\"");
+    ws.up_to_date_with(&serde_json::json!([]), &[&entry]);
+
+    let (_, text) = texts(&ws.zan(&["build", "Demo"]));
+    assert!(text.starts_with("Up to date (1 module) in "), "{text}");
+    assert!(!log.exists(), "{text}");
+    // With a module of the package, Lake has work.
+    let _ = ws.zan(&["build", "Demo", "dep/Dep"]);
+    assert!(log.exists());
 }
 
 /// With nothing to do for Lake, `zan build` says so and starts no Lake.

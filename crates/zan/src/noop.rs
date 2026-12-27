@@ -9,15 +9,17 @@
 //! - The last builds left no messages. Lake shows the warnings of a module
 //!   again in each build, so with a warning zan runs Lake.
 //! - Lake has no work before the build: the manifest agrees with the
-//!   lakefile, each Git package is at its commit, and no package comes as a
-//!   download. A package that writes to Lake's artifact cache puts files
-//!   there also when they are up to date, so zan runs Lake for it.
+//!   lakefile, each Git package is at its commit, and no package that the
+//!   build needs comes as a download. A package that writes to Lake's
+//!   artifact cache puts files there also when they are up to date, so zan
+//!   runs Lake if the build needs it.
 //!
 //! One difference is left: Lake warns in each build if the clone of a Git
 //! package has local changes, and zan does not look for them here, because
 //! that takes longer than all the rest. If such a change is in a file that
 //! the build reads, the plan is not up to date.
 
+use zan_imports::Name;
 use zan_manifest::Source;
 use zan_output::format;
 use zan_resolver::RequireSource;
@@ -50,13 +52,22 @@ fn is_quiet(planned: &Planned) -> bool {
     } = planned;
     let loaded = &project.loaded;
     let packages = &loaded.workspace.packages;
-    let mut files = plan.objects.iter().chain(&plan.links);
+    let files = || plan.objects.iter().chain(&plan.links);
+    // Lake downloads a build of a package only when it needs a module or a
+    // file of the package. A Mathlib project has packages that nothing
+    // imports, such as `Cli`.
+    let used = |name: &Name| {
+        reports
+            .iter()
+            .any(|r| r.package.as_ref().is_none_or(|p| p == name))
+            || files().any(|f| f.package == *name)
+    };
     plan.is_up_to_date()
         && !reports.iter().any(|r| r.shows_log)
         && !packages
             .iter()
-            .any(|p| p.cache_write || loaded.download(&p.name).is_some())
-        && !files.any(|f| zan_trace::made_with_messages(&f.file))
+            .any(|p| (p.cache_write || loaded.download(&p.name).is_some()) && used(&p.name))
+        && !files().any(|f| zan_trace::made_with_messages(&f.file))
 }
 
 /// Whether Lake only reads the workspace when it loads it: it writes no
