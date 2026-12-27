@@ -165,7 +165,7 @@ pub struct GlobalArgs {
 
     /// The memory that the Lean processes of a build can use, for example `16GiB` or `80%`.
     ///
-    /// Only the build engine of zan (`ZAN_BUILD_ENGINE=native`) has this
+    /// Only the build engine of zan (`--engine native`) has this
     /// limit. It starts another process only when there is memory for it. A
     /// percentage is of the memory that is free. The default is `80%`. Lake
     /// has no such limit: use `--jobs`.
@@ -739,6 +739,31 @@ pub struct BuildArgs {
     /// `.lake/zan/timings.html`, and the data to `timings.json` next to it.
     #[arg(long)]
     pub timings: bool,
+    #[command(flatten)]
+    pub engine: EngineArgs,
+}
+
+/// The program that builds the modules in `zan build`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EngineArg {
+    /// Lake builds the modules.
+    Lake,
+    /// zan builds the modules itself. This is a preview for Linux and macOS.
+    Native,
+}
+
+/// The options of `zan build` for the engine.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct EngineArgs {
+    /// What builds the modules. The default is `lake`. `native` is a
+    /// preview: it writes the same files as Lake, and Lake still does the
+    /// builds that it does not know. `ZAN_BUILD_ENGINE` does the same.
+    #[arg(long, value_enum, value_name = "ENGINE")]
+    pub engine: Option<EngineArg>,
+    /// After a build with `--engine native`, ask Lake if it would build
+    /// something again, and fail if it would.
+    #[arg(long)]
+    pub verify_with_lake: bool,
 }
 
 /// Arguments of `zan test`.

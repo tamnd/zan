@@ -1,4 +1,4 @@
-//! `ZAN_BUILD_ENGINE=native zan build`: zan builds the modules itself
+//! `zan build --engine native`: zan builds the modules itself
 //! with the `zan-build` crate, in place of `lake build`.
 //!
 //! zan uses the engine only when the plan of the build gate says exactly
@@ -16,7 +16,11 @@
 //! If zan had to wait for the lock, it plans again, because the other
 //! build can have changed the files. When the engine gives the build to
 //! Lake, it frees the lock first, and the Lake that zan starts takes the
-//! lock shared. With the variable not set, zan does not touch the lock.
+//! lock shared. With `--engine lake`, zan does not touch the lock.
+//!
+//! With `--verify-with-lake`, zan runs `lake build --no-build` after a
+//! build of the engine. If Lake would build a module again, the engine
+//! wrote something that Lake does not accept, and zan fails with Z0208.
 //!
 //! Each library that Lake must build is marked for the engine. If a
 //! source changes after the plan and imports a module of such a library,
@@ -25,12 +29,12 @@
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitCode;
+use std::process::Output as Ended;
 use std::sync::{Mutex, PoisonError};
 
-use zan_cli::args::{BuildArgs, GlobalArgs};
+use zan_cli::args::{BuildArgs, EngineArg, GlobalArgs};
 use zan_cli::value::MemLimit;
-use zan_errors::{Code, Diagnostic};
+use zan_errors::{Code, Diagnostic, Exit};
 use zan_fs::{LockFile, LockOptions};
 use zan_imports::Name;
 
@@ -38,19 +42,93 @@ use crate::Output;
 use crate::gate::Planned;
 use crate::timings::Recorder;
 
-/// The variable that turns the engine on.
-pub(crate) const VAR: &str = "ZAN_BUILD_ENGINE";
+/// The variable that does the same as `--engine`.
+const VAR: &str = "ZAN_BUILD_ENGINE";
 
-/// Whether `ZAN_BUILD_ENGINE` is `native`.
-pub(crate) fn is_on() -> bool {
-    std::env::var(VAR).is_ok_and(|v| v.trim() == "native")
+/// Whether the engine of zan does the build: `--engine`, else
+/// `ZAN_BUILD_ENGINE`, else no.
+pub(crate) fn is_on(args: &BuildArgs) -> Result<bool, Diagnostic> {
+    let on = match args.engine.engine {
+        Some(engine) => engine == EngineArg::Native,
+        None => from_variable(&std::env::var_os(VAR).unwrap_or_default().to_string_lossy())?,
+    };
+    if args.engine.verify_with_lake && !on {
+        return Err(Diagnostic::new(
+            Code::SettingInvalid,
+            "`--verify-with-lake` checks a build of the engine of zan, but Lake does this build",
+        )
+        .hint("Add `--engine native`")
+        .exit(Exit::Usage));
+    }
+    Ok(on)
 }
+
+fn from_variable(value: &str) -> Result<bool, Diagnostic> {
+    match value.trim() {
+        "" | "lake" => Ok(false),
+        "native" => Ok(true),
+        other => Err(Diagnostic::new(
+            Code::SettingInvalid,
+            format!("`{other}` is not a build engine"),
+        )
+        .detail(format!("The value comes from {VAR}"))
+        .hint("Use `lake` or `native`")
+        .exit(Exit::Usage)),
+    }
+}
+
+/// Ask Lake if the build is complete: `lake build --no-build` with the
+/// same targets and the same environment.
+pub(crate) fn verify(
+    root: &Path,
+    args: &BuildArgs,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<(), Diagnostic> {
+    let mut words = vec!["build", "--no-build"];
+    words.extend(args.targets.iter().map(String::as_str));
+    let vars = crate::build::build_vars(global);
+    let ended = crate::proxy::lake_output_in(
+        root,
+        global.toolchain.as_deref(),
+        &words,
+        &crate::build::vars_of(&vars),
+        global,
+    )?;
+    if ended.status.success() {
+        out.summary("Lake agrees that all is up to date");
+        return Ok(());
+    }
+    Err(disagrees(&ended))
+}
+
+/// The error if Lake would build again. It has the lines of Lake.
+fn disagrees(ended: &Ended) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(
+        Code::TraceMismatch,
+        "Lake does not accept the build of zan as up to date",
+    )
+    .detail(format!(
+        "`lake build --no-build` ended with {}",
+        ended.status
+    ));
+    let texts = [&ended.stdout, &ended.stderr].map(|bytes| String::from_utf8_lossy(bytes));
+    let lines = texts.iter().flat_map(|text| text.lines());
+    for line in lines.filter(|line| !line.trim().is_empty()).take(LINES) {
+        diagnostic = diagnostic.detail(line);
+    }
+    diagnostic
+        .hint("Build with `--engine lake`, and report this at https://github.com/tamnd/zan/issues")
+}
+
+/// The most lines of Lake in the error of [`verify`].
+const LINES: usize = 20;
 
 /// What `zan build` does after [`build`].
 #[derive(Debug)]
 pub(crate) enum Ran {
-    /// The engine did the build. This is the exit code of zan.
-    Done(ExitCode),
+    /// The engine did the build. `true` if no module failed.
+    Done(bool),
     /// Lake must do the build. zan keeps the lock, if it has one, until
     /// Lake stops.
     Lake(Option<LockFile>),
@@ -647,9 +725,8 @@ impl Printer {
         }
     }
 
-    /// Write the end of the build and give the exit code: 1 if a module
-    /// failed, as with Lake.
-    fn finish(&self, summary: &zan_build::Summary) -> ExitCode {
+    /// Write the end of the build. `true` if no module failed.
+    fn finish(&self, summary: &zan_build::Summary) -> bool {
         let modules = |n: usize| {
             let n = u64::try_from(n).unwrap_or(u64::MAX);
             zan_output::format::count(n, "module", "modules")
@@ -661,7 +738,7 @@ impl Printer {
                 "Build completed successfully: zan built {} modules and {} were up to date.",
                 summary.built, summary.replayed
             );
-            return ExitCode::SUCCESS;
+            return true;
         }
         let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = writeln!(err, "Some required targets logged failures:");
@@ -682,7 +759,7 @@ impl Printer {
             );
         }
         let _ = writeln!(err, "error: build failed");
-        ExitCode::from(1)
+        false
     }
 }
 
@@ -721,6 +798,33 @@ mod tests {
         assert_eq!(jobs(None, &threads("many")), 1);
         assert_eq!(jobs(None, &threads("-2")), cpus);
         assert_eq!(jobs(std::num::NonZeroUsize::new(5), &threads("3")), 5);
+    }
+
+    #[test]
+    fn the_variable_names_an_engine() {
+        for (value, on) in [("", false), ("lake", false), (" native ", true)] {
+            assert_eq!(from_variable(value).unwrap(), on, "{value}");
+        }
+        let error = from_variable("clang").unwrap_err();
+        assert_eq!(error.code(), Code::SettingInvalid);
+        assert_eq!(error.exit_status(), Exit::Usage);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_error_of_a_wrong_build_has_the_lines_of_lake() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let error = disagrees(&Ended {
+            status: std::process::ExitStatus::from_raw(3 << 8),
+            stdout: b"\n[1/2] Ran A\n".to_vec(),
+            stderr: b"error: target is out-of-date\n".to_vec(),
+        });
+        assert_eq!(error.code(), Code::TraceMismatch);
+        assert_eq!(error.exit_status(), Exit::Failure);
+        let text = format!("{error:?}");
+        for part in ["Ran A", "out-of-date", "exit status: 3"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
 
     #[test]
