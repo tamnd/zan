@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.2.0 - 2026-12-27
+
+zan now manages the packages of a project. `zan add`, `zan remove`, `zan update`, `zan upgrade` and `zan sync` came step by step in the releases before this one, and they are ready for daily use. This release also makes builds and the editor faster.
+
 ### Changed
 
 - When there is nothing to build, `zan build` now says so itself and does not start Lake. If the last build left warnings, or zan is not sure, it runs Lake as before. With `-v`, Lake always runs.
