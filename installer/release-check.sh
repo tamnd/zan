@@ -23,7 +23,7 @@
 # "Hello, world!". A way that fails does not stop the others. The script exits
 # with 1 if a way failed.
 #
-# The docs come from docs/installation.md of tamnd/zan-site, branch main.
+# The docs come from site/docs/installation.md of tamnd/zan-site, branch main.
 # --docs <file> uses a local copy, and --site-ref <ref> another branch or
 # commit. Each way downloads a version of Lean, about 3.5 GB on disk, and
 # removes it at the end.
@@ -92,7 +92,7 @@ fail() {
 if [ -z "$docs" ]; then
     docs="$work/installation.md"
     curl -LsSf --retry 5 -o "$docs" \
-        "https://raw.githubusercontent.com/tamnd/zan-site/$site_ref/docs/installation.md"
+        "https://raw.githubusercontent.com/tamnd/zan-site/$site_ref/site/docs/installation.md"
 fi
 [ -f "$docs" ] || fail "there is no file $docs"
 
