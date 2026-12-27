@@ -118,7 +118,7 @@ use crate::active::{self, Found as Active};
 use crate::pinned::{Hold, refuse};
 use crate::toolchain::Context;
 use commit::native;
-pub(crate) use commit::{NewFile, Snapshot, write_files};
+pub(crate) use commit::{NewFile, Snapshot, fs_error, write_files};
 use hooks::MATHLIB;
 pub(crate) use plain::{
     Change, cache_note, changes, check_names, mathlib_clone_pins, not_the_pin_of_mathlib,

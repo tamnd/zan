@@ -1,12 +1,14 @@
 name: tool_run
 
 # Build the real `repl` of leanprover-community with `zan tool run`, and let it
-# import a module of a project. See .github/tool-run/run.py. The tests in
-# crates/zan/tests/tool.rs use a script in place of Lake, and only on Unix.
+# import a module of a project. Then build tools from other repositories. See
+# .github/tool-run/run.py. The tests in crates/zan/tests/tool.rs use a script
+# in place of Lake, and only on Unix.
 on:
   pull_request:
     paths:
       - crates/zan/src/tool.rs
+      - crates/zan/src/tool/**
       - .github/tool-run/**
       - .github/workflows/tool-run.yml
   workflow_dispatch:
@@ -28,7 +30,7 @@ jobs:
   repl:
     name: zan tool run repl (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # The script builds `repl` about six times.
+    # The script builds `repl` about six times, and four other tools.
     timeout-minutes: 120
     strategy:
       fail-fast: false

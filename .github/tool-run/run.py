@@ -13,6 +13,9 @@ store of zan. The script needs the network. It checks these runs:
   hint and runs exactly this command.
 - a toolchain by path, which is no release
 - `zan gc`, and the command that its output names
+- tools from other repositories: one with a `lakefile.toml`, one with a
+  `lakefile.lean`, and one that uses Mathlib. zan asks before each build,
+  here also on a terminal (not on Windows).
 
 stdout must have only the JSON of `repl` in each run of a tool.
 """
@@ -30,6 +33,10 @@ TOOLCHAIN = "v4.37.0"
 # The repository of `repl` has no tag with this name.
 NO_TAG = "v4.37.1"
 URL = "https://github.com/leanprover-community/repl"
+# EXPORT has no tag TOOLCHAIN, and DOCS has one. DOCS has a `lakefile.lean`,
+# and MATH uses Mathlib.
+EXPORT, DOCS = "leanprover/lean4export", "leanprover/doc-gen4"
+MATH, MATH_TAG, MATH_EXE = "leanprover/cslib", "v4.37.1", "checkInitImports"
 # The source of tag OLD does not compile with OTHER.
 OLD, OTHER = "v4.35.0", "v4.36.0"
 EXE = ".exe" if os.name == "nt" else ""
@@ -66,7 +73,7 @@ def main():
         stdout, stderr = done.stdout.decode(), done.stderr.decode()
         print(f"== {what}: exit {done.returncode}, {time.monotonic() - start:.1f} s")
         print(stdout, stderr, sep="\n--- stderr\n", flush=True)
-        if (done.returncode == 0) != ok:
+        if ok is not None and (done.returncode == 0) != ok:
             sys.exit(f"{what}: wrong exit code")
         return stdout, stderr
 
@@ -116,6 +123,34 @@ def main():
         print(f"-- the text names: {found[0]}")
         first, *rest = found[0].split()
         return [{"zan": zan, "zanx": zanx}[first], *rest]
+
+    def on_terminal(what, args, cwd, reply):
+        """Run zan on a terminal and type `reply`. The result is the exit
+        code and the text on the terminal."""
+        import pty
+
+        print(f"== {what}", flush=True)
+        pid, terminal = pty.fork()
+        if pid == 0:
+            os.chdir(cwd)
+            os.execve(args[0], [str(arg) for arg in args], env)
+        text, sent = b"", False
+        while True:
+            try:
+                part = os.read(terminal, 65536)
+            except OSError:  # Linux, at the end of the program
+                break
+            if not part:
+                break
+            text += part
+            if not sent and b"[y/N] " in text:
+                os.write(terminal, reply + b"\n")
+                sent = True
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        text = text.decode()
+        print(text, f"exit {code}", sep="\n", flush=True)
+        check(what, sent, True)
+        return code, text
 
     def fails(what, args, cwd, code, **more):
         stdout, stderr = run(what, args, cwd, ok=False, **more)
@@ -182,6 +217,59 @@ def main():
     (empty / "lean-toolchain").write_text(f"{pathlib.Path(lean).parent.parent}\n")
     stderr = fails(name, [zanx, "repl"], empty, "Z0501")
     evaluates(f"{name}, hint", hint(name, stderr), empty)
+
+    # Tools of other repositories, with the toolchain TOOLCHAIN.
+    name = "a repository with no such tag"
+    (demo / "lean-toolchain").write_text(f"leanprover/lean4:{TOOLCHAIN}\n")
+    stderr = fails(name, [zanx, EXPORT], demo, "Z0404")
+    command = hint(name, stderr)
+    name = "a repository with no yes"
+    stderr = fails(name, command, demo, "Z0321")
+    check(name, f"source: https://github.com/{EXPORT}" in stderr, True)
+    command = hint(name, stderr)
+    check(name, command[1], "--yes")
+    # `zanx` gives the tool each argument after its name, also `--`.
+    export = ["Init.Prelude", "--", "Nat"]
+    stdout, stderr = run(f"{name}, hint", [*command, *export], demo)
+    check(name, '"Nat"' in stdout, True)
+    name = "a repository that is built"
+    again = [arg for arg in command if arg != "--yes"]
+    stdout, stderr = run(name, [*again, *export], demo, ZAN_OFFLINE="1")
+    check(name, '"Nat"' in stdout, True)
+    check(name, "Building" in stderr, False)
+
+    fails(
+        "a repository that is not there",
+        [zanx, f"{EXPORT}-no-such-repository"],
+        demo,
+        "Z0",
+    )
+
+    name = "a lakefile in Lean"
+    stderr = fails(name, [zanx, DOCS], demo, "Z0321")
+    check(name, "only the lakefile tells it" in stderr, True)
+    if os.name == "nt":
+        stdout, _ = run(name, [zanx, "--yes", "--exe", "doc-gen4", DOCS, "--help"], demo)
+        check(name, "USAGE" in stdout, True)
+    else:
+        code, text = on_terminal(f"{name}, no", [zanx, DOCS, "--help"], demo, b"n")
+        check(name, (code, "zan built nothing" in text), (1, True))
+        code, text = on_terminal(f"{name}, yes", [zanx, DOCS, "--help"], demo, b"y")
+        check(name, (code, "USAGE" in text), (0, True))
+
+    if sys.platform == "linux":
+        name = "a tool with Mathlib"
+        tool = [f"+{MATH_TAG}", "--exe", MATH_EXE, MATH]
+        stderr = fails(name, [zanx, *tool], empty, "Z0321")
+        check(name, "Mathlib: " in stderr, True)
+        before = shutil.disk_usage(work).free
+        # The program looks at the directory where it runs, which has no
+        # files of its repository, so its exit code says nothing.
+        command = hint(name, stderr)
+        stderr = run(f"{name}, yes", command, empty, ok=None)[1]
+        check(name, "uses Mathlib" in stderr, True)
+        check(name, len(list((work / "cache/tools-v1/run").glob("*/*cslib*.ok"))), 1)
+        print(f"-- disk: {(before - shutil.disk_usage(work).free) >> 20} MB")
 
     left = [p.name for p in (work / "cache/tmp").glob("work.*")]
     check("work directories", left, [])
