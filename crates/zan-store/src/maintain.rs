@@ -44,16 +44,17 @@ use crate::store::Store;
 use crate::tree::Node;
 use crate::work::{Claim, claim};
 use crate::{
-    INDEX, LAKE, LAKE_PROXY, MATHLIB, MATHLIB_CLONE_TREES, MATHLIB_TREES, OBJECTS, PRUNE_LOCK,
-    SHARED_MARKER_EXT, TMP, TOOL_RUNS, TOOLCHAINS, TOOLS, TREES,
+    COMPILED, INDEX, LAKE, LAKE_PROXY, MATHLIB, MATHLIB_CLONE_TREES, MATHLIB_TREES, OBJECTS,
+    PRUNE_LOCK, SHARED_MARKER_EXT, TMP, TOOL_RUNS, TOOLCHAINS, TOOLS, TREES,
 };
 
 /// The buckets of the current layout: each directory that zan can make at
 /// the top level of the store. Each name ends with the version of the
 /// format of the bucket. `zan doctor` reports other names as unknown.
-pub const BUCKETS: [&str; 15] = [
+pub const BUCKETS: [&str; 16] = [
     "builds-v1",
     "catalogue-v1",
+    COMPILED,
     "git-v1",
     INDEX,
     LAKE_PROXY,
@@ -147,6 +148,11 @@ pub struct Pruned {
     /// The disk bytes of the old entries. The bytes of the trash entries
     /// are in `released_bytes`.
     pub tmp_bytes: u64,
+    /// The number of compiled files that no build used for
+    /// [`crate::COMPILED_AGE`].
+    pub compiled: u64,
+    /// The disk bytes of these files.
+    pub compiled_bytes: u64,
     /// The old bucket versions.
     pub buckets: Vec<String>,
     /// The disk bytes of the old buckets.
@@ -184,6 +190,7 @@ impl Pruned {
         self.object_bytes
             + self.tree_bytes
             + self.tmp_bytes
+            + self.compiled_bytes
             + self.bucket_bytes
             + self.released_bytes
     }
@@ -255,6 +262,8 @@ impl Store {
     ///   get old, so that their delete does not make the objects young
     ///   again. A trash entry that appears during the prune stays for the
     ///   next prune.
+    /// - A compiled file goes if no build used it for
+    ///   [`crate::COMPILED_AGE`].
     /// - An old version of a bucket goes, for example `objects-v0`. A newer
     ///   or unknown bucket stays, because a newer zan can use the store.
     ///
@@ -365,6 +374,7 @@ impl Store {
         pruned.released_bytes = released.bytes().saturating_sub(kept);
         pruned.young_bytes += kept;
         self.prune_tmp(options, &mut pruned)?;
+        self.prune_compiled(options, &mut pruned)?;
         self.prune_buckets(options, &mut pruned)?;
         pruned.buckets.sort();
         young.measure(options, &mut pruned)?;
@@ -932,14 +942,14 @@ fn entries(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
 }
 
 /// The subdirectories of a directory. Symlinks are not followed.
-fn dirs(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
+pub(crate) fn dirs(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
     let mut out = entries(dir)?;
     out.retain(|(path, _)| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()));
     Ok(out)
 }
 
 /// The entries of a directory that are not directories.
-fn files(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
+pub(crate) fn files(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
     let mut out = entries(dir)?;
     out.retain(|(path, _)| fs::symlink_metadata(path).is_ok_and(|m| !m.is_dir()));
     Ok(out)
@@ -948,7 +958,7 @@ fn files(dir: &Path) -> Result<Vec<(PathBuf, String)>, Error> {
 /// The metadata of a path, without a follow of symlinks. `None` if another
 /// process removed the path. On Windows zan tries again while another
 /// process still has the path open (see [`zan_fs::symlink_metadata`]).
-fn stat(path: &Path) -> Result<Option<fs::Metadata>, Error> {
+pub(crate) fn stat(path: &Path) -> Result<Option<fs::Metadata>, Error> {
     match zan_fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1108,7 +1118,7 @@ pub(crate) fn changed(meta: &fs::Metadata) -> SystemTime {
 /// object to [`crate::OBJECT_MTIME`] before it renames the file out of
 /// `tmp/`. The modification time alone then looks old, but the status time
 /// is new, so the file stays.
-fn touched(meta: &fs::Metadata) -> SystemTime {
+pub(crate) fn touched(meta: &fs::Metadata) -> SystemTime {
     meta.modified()
         .map_or_else(|_| changed(meta), |t| t.max(changed(meta)))
 }
@@ -1146,7 +1156,7 @@ fn tree_bytes(path: &Path) -> Result<u64, Error> {
 
 /// Remove a read-only file. Windows refuses to remove a read-only file, so
 /// zan clears the flag and tries again. A missing file is not an error.
-fn remove_read_only(path: &Path) -> Result<(), Error> {
+pub(crate) fn remove_read_only(path: &Path) -> Result<(), Error> {
     match zan_fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

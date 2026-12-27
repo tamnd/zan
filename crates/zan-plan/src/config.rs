@@ -738,6 +738,7 @@ fn hide_libs(packages: &mut [Package], why: &str) {
             // no modules.
             let native = &mut lib.native;
             native.leanc_args = Err(why.to_owned());
+            native.weak_leanc_args = Err(why.to_owned());
             native.objects = Err(why.to_owned());
             native.objects_export = Err(why.to_owned());
             native.other_objects = Some(with_old(why, native.other_objects.take()));
@@ -791,6 +792,7 @@ fn unknown_native(name: &Name) -> Native {
     let why = "the probe output has no settings of the object files".to_owned();
     Native {
         leanc_args: Err(why.clone()),
+        weak_leanc_args: Err(why.clone()),
         objects: Err(why.clone()),
         objects_export: Err(why.clone()),
         other_objects: Some(why.clone()),
@@ -850,6 +852,9 @@ fn native(config: &Map<String, Value>, lib: &Library, bootstrap: bool, windows: 
             Some("c" | "default") => Ok(list(config, "leanc_args")),
             other => Err(format!("the backend {}", other.unwrap_or("is not known"))),
         };
+    }
+    if config.contains_key("weak_leanc_args") {
+        native.weak_leanc_args = Ok(list(config, "weak_leanc_args"));
     }
     for (key, facets) in [
         ("facets", &mut native.objects),
@@ -1586,7 +1591,7 @@ mod tests {
         let entry = |backend: &str, facets: &str, objs: u8| {
             format!(
                 r#""lib_name": "own", "backend": "{backend}", "link_objs": {objs},
-                    "leanc_args": ["-O3", "-DX"], "facets": {facets},
+                    "leanc_args": ["-O3", "-DX"], "weak_leanc_args": ["-w"], "facets": {facets},
                     "facets_export": ["module.o.export"]"#
             )
         };
@@ -1598,6 +1603,7 @@ mod tests {
         let want = Native {
             lib_name: "own".to_owned(),
             leanc_args: Ok(vec!["-O3".to_owned(), "-DX".to_owned()]),
+            weak_leanc_args: Ok(vec!["-w".to_owned()]),
             objects: Ok(vec![true, false]),
             objects_export: Ok(vec![true]),
             other_objects: None,
@@ -1616,6 +1622,7 @@ mod tests {
         let loaded = loaded(&[("app", r#""lean_libs": [{"name": "L"}]"#)]);
         let native = &loaded.workspace.packages[0].libs[0].native;
         assert!(native.leanc_args.is_err());
+        assert!(native.weak_leanc_args.is_err());
         assert!(native.objects.is_err());
         assert!(native.objects_export.is_err());
         assert!(native.other_objects.is_some());

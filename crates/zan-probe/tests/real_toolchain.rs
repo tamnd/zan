@@ -226,20 +226,13 @@ package hello
     assert_eq!(names.len(), 0);
 }
 
-/// The settings of the object files of each library, as Lake computes them.
-#[test]
-#[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
-fn the_settings_of_the_object_files_are_in_the_output() {
-    let Some(tc) = toolchain_dir() else { return };
-    let toolchain = Toolchain::open(&tc).unwrap();
-    let tmp = tempfile::tempdir().unwrap();
-    let ws = workspace(
-        tmp.path(),
-        r#"import Lake
+/// Libraries and executables with settings for the C compiler and the linker.
+const NATIVE_LAKEFILE: &str = r#"import Lake
 open Lake DSL
 
 package hello where
   moreLeancArgs := #["-DPKG"]
+  weakLeancArgs := #["-w"]
   moreLinkArgs := #["-L."]
 
 target extra pkg : System.FilePath := inputBinFile (pkg.dir / "extra.o")
@@ -251,6 +244,7 @@ lean_lib Other where
   buildType := .debug
   backend := .c
   moreLeancArgs := #["-DLIB"]
+  weakLeancArgs := #["-DWEAK"]
   moreLinkObjs := #[extra]
   nativeFacets := fun shouldExport =>
     if shouldExport then #[Module.oExportFacet, Module.coExportFacet]
@@ -270,8 +264,16 @@ lean_exe other where
   moreLinkArgs := #["-Lexe"]
   moreLeancArgs := #["-DEXE"]
   moreLinkObjs := #[extra]
-"#,
-    );
+"#;
+
+/// The settings of the object files of each library, as Lake computes them.
+#[test]
+#[ignore = "needs ZAN_PROBE_TOOLCHAIN"]
+fn the_settings_of_the_object_files_are_in_the_output() {
+    let Some(tc) = toolchain_dir() else { return };
+    let toolchain = Toolchain::open(&tc).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = workspace(tmp.path(), NATIVE_LAKEFILE);
     let probe = Probe::new(tmp.path().join("tools"), tmp.path().join("cache"));
     let loaded = probe
         .load(&toolchain, &Request::new(&ws, "lakefile.lean"))
@@ -282,6 +284,7 @@ lean_exe other where
             "lib_name": "hello_Plain",
             "backend": "default",
             "leanc_args": ["-O3", "-DNDEBUG", "-DPKG"],
+            "weak_leanc_args": ["-w"],
             "link_objs": 0,
             "link_libs": 0,
             "facets": ["module.o"],
@@ -292,6 +295,7 @@ lean_exe other where
             "lib_name": "own_name",
             "backend": "c",
             "leanc_args": ["-O0", "-g", "-DPKG", "-DLIB"],
+            "weak_leanc_args": ["-w", "-DWEAK"],
             "link_objs": 1,
             "link_libs": 0,
             "facets": ["module.o.noexport", "module.c.o.noexport"],
@@ -302,6 +306,7 @@ lean_exe other where
             "lib_name": "hello_Short",
             "backend": "default",
             "leanc_args": ["-O3", "-DNDEBUG", "-DPKG"],
+            "weak_leanc_args": ["-w"],
             "link_objs": 0,
             "link_libs": 0,
             "facets": ["module.o", "module.c.o"],
@@ -315,6 +320,7 @@ lean_exe other where
             "file_name": format!("my-tool{}", std::env::consts::EXE_SUFFIX),
             "backend": "default",
             "leanc_args": ["-O3", "-DNDEBUG", "-DPKG"],
+            "weak_leanc_args": ["-w"],
             "link_objs": 0,
             "link_libs": 0,
             "facets": ["module.o"],
@@ -327,6 +333,7 @@ lean_exe other where
             "file_name": format!("own-name{}", std::env::consts::EXE_SUFFIX),
             "backend": "default",
             "leanc_args": ["-O3", "-DNDEBUG", "-DPKG", "-DEXE"],
+            "weak_leanc_args": ["-w"],
             "link_objs": 1,
             "link_libs": 0,
             "facets": ["module.o"],

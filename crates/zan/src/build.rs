@@ -41,6 +41,7 @@ use zan_version::LeanRelease;
 use crate::Output;
 use crate::engine::Ran;
 use crate::gate::{Again, Allow, Command, Moved, Planned, Verdict};
+use crate::objects::Objects;
 use crate::pinned::Hold;
 use crate::plan::{Lakefiles, Project};
 use crate::timings::Recorder;
@@ -112,9 +113,14 @@ pub(crate) fn build(
     }
     let planned = planned.as_deref();
     let gated = (allow.as_ref(), planned);
+    let objects = planned.and_then(|planned| Objects::restore(planned, global, out));
     let ran = lake(args, command, &root, gated, recorder.as_ref(), cx);
     drop(lock);
     let status = ran?;
+    // Also after an error: the next build does not compile these files again.
+    if let Some(objects) = objects {
+        objects.save(global, out);
+    }
     report(recorder, &root, planned, out);
     if status.success() {
         // On Windows, `exit` stops zan, and `zan run` still has to run the

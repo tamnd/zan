@@ -9,8 +9,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zan_imports::Name;
 use zan_trace::{
-    Action, Epoch, IndexConfig, IndexStats, IndexWrite, Library, Link, Make, Report, Restore,
-    StaticLib, Target, Unknown, trace_native, trace_workspace, trace_workspace_later,
+    Action, Compile, Epoch, IndexConfig, IndexStats, IndexWrite, Library, Link, Make, Report,
+    Restore, StaticLib, Target, Unknown, trace_native, trace_workspace, trace_workspace_later,
     trace_workspace_timed, trace_workspace_with,
 };
 
@@ -50,6 +50,8 @@ pub struct File {
     pub file: PathBuf,
     /// What Lake does with it.
     pub make: Make,
+    /// For an object file: how Lake compiles it, if zan knows it.
+    pub compile: Option<Compile>,
 }
 
 /// What `lake build` does with the modules of its targets and of their
@@ -473,6 +475,7 @@ fn link(loaded: &Loaded, reports: &[Report], rest: &mut Rest, plan: &mut Plan) -
             package: ws.packages[o.package].name.clone(),
             file: o.file,
             make: make(o.package, o.make),
+            compile: o.compile,
         });
     }
     for l in native.links {
@@ -502,6 +505,7 @@ fn link(loaded: &Loaded, reports: &[Report], rest: &mut Rest, plan: &mut Plan) -
             package: pkg.name.clone(),
             file: l.file,
             make,
+            compile: None,
         });
     }
     unknown
