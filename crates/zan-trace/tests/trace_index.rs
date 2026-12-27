@@ -6,8 +6,6 @@
 //! `ZAN_INDEX_STEPS` sets the number of random changes (300 by default),
 //! and `ZAN_INDEX_SEED` the seed. A failure names the seed and the step.
 
-#![cfg(unix)]
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -23,6 +21,34 @@ const TAG: &str = "v4.36.0";
 /// The settle time of the tests: long enough for the clock of the file
 /// systems of CI, short enough for many steps.
 const SETTLE: Duration = Duration::from_millis(80);
+
+/// Change the mode of a file, and nothing else.
+#[cfg(unix)]
+fn chmod(file: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+    let new = if mode == 0o600 { 0o644 } else { 0o600 };
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(new)).unwrap();
+}
+
+/// Make a file read-only and undo it: the later steps write the file.
+#[cfg(windows)]
+fn chmod(file: &Path) {
+    let old = std::fs::metadata(file).unwrap().permissions();
+    let mut new = old.clone();
+    new.set_readonly(true);
+    std::fs::set_permissions(file, new).unwrap();
+    std::fs::set_permissions(file, old).unwrap();
+}
+
+/// A link to a file that is not there. On Windows not each user may make
+/// one: then `link` is only missing.
+fn dangling_link(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(target, link);
+}
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -446,14 +472,11 @@ fn change_file(p: &Project, file: &Path, k: usize, rng: &mut Rng, n: usize) -> S
 
 /// A change of the inode or of the type of one file, as change `k` says.
 fn replace_file(p: &Project, file: &Path, k: usize, n: usize) -> String {
-    use std::os::unix::fs::PermissionsExt as _;
     let shown = file.strip_prefix(&p.root).unwrap().display().to_string();
     match k {
         7 => {
-            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
-            let new = if mode == 0o600 { 0o644 } else { 0o600 };
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(new)).unwrap();
-            format!("chmod {new:o} {shown}")
+            chmod(file);
+            format!("chmod {shown}")
         }
         8 => {
             let old = mtime(file);
@@ -470,7 +493,7 @@ fn replace_file(p: &Project, file: &Path, k: usize, n: usize) -> String {
         }
         10 => {
             zan_fs::remove_file(file).unwrap();
-            std::os::unix::fs::symlink(p.root.join(format!("nowhere{n}")), file).unwrap();
+            dangling_link(&p.root.join(format!("nowhere{n}")), file);
             format!("a dangling link for the file {shown}")
         }
         _ => {
@@ -589,7 +612,6 @@ fn random_changes_give_the_same_reports() {
 /// and the answer comes back.
 #[test]
 fn a_kept_answer_is_taken_only_while_nothing_changes() {
-    use std::os::unix::fs::PermissionsExt as _;
     let p = Project::new();
     let config = p.config();
     let mut ws = workspace(&p.root);
@@ -607,9 +629,7 @@ fn a_kept_answer_is_taken_only_while_nothing_changes() {
     assert!(no_change(&ws, &config, "start"));
     let changes: [(&str, &dyn Fn()); 8] = [
         ("touch", &|| set_mtime(&trace, SystemTime::now())),
-        ("chmod", &|| {
-            std::fs::set_permissions(&trace, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }),
+        ("chmod", &|| chmod(&trace)),
         ("delete and make again", &|| {
             let old = mtime(&olean);
             zan_fs::remove_file(&olean).unwrap();
@@ -622,7 +642,7 @@ fn a_kept_answer_is_taken_only_while_nothing_changes() {
         }),
         ("an output replaced by a dangling link", &|| {
             zan_fs::remove_file(&olean).unwrap();
-            std::os::unix::fs::symlink(dep.join("nowhere"), &olean).unwrap();
+            dangling_link(&dep.join("nowhere"), &olean);
         }),
         ("write through a hard link", &|| {
             let link = p.root.join("other-name");
@@ -640,7 +660,6 @@ fn a_kept_answer_is_taken_only_while_nothing_changes() {
     assert!(!stats.answered, "write in place: {stats:?}");
     for (what, change) in changes {
         checkout(&p);
-        std::fs::set_permissions(&trace, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(no_change(&ws, &config, what), "before {what}");
         change();
         let first = compare(&ws, &config, what);
@@ -788,6 +807,7 @@ fn the_modules_of_a_shared_library_come_from_the_index() {
     assert_eq!(modules, ["Dep", "Pre", "Pre.New", "UsePre"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_frozen_or_read_only_project_writes_no_index() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -822,6 +842,12 @@ fn a_frozen_or_read_only_project_writes_no_index() {
 
 #[test]
 fn a_package_behind_a_symbolic_link_is_followed() {
+    #[cfg(unix)]
+    use std::fs::remove_file as remove_link;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::{fs::remove_dir as remove_link, os::windows::fs::symlink_dir as symlink};
     let p = Project::new();
     let config = p.config();
     let dep = p.root.join("dep");
@@ -834,19 +860,25 @@ fn a_package_behind_a_symbolic_link_is_followed() {
     let mut rng = Rng(7);
     same_size(&mut bytes, &mut rng);
     std::fs::write(&path, bytes).unwrap();
-    std::os::unix::fs::symlink(&first, &dep).unwrap();
+    if cfg!(windows) && symlink(&first, &dep).is_err() {
+        // Not each user of Windows may make a link.
+        return;
+    }
+    #[cfg(unix)]
+    symlink(&first, &dep).unwrap();
     let ws = workspace(&p.root);
     settle();
     compare(&ws, &config, "first");
     let again = compare(&ws, &config, "again");
     assert!(again.reused > 0, "{again:?}");
     // Point the link at the other copy: same names, other files.
-    zan_fs::remove_file(&dep).unwrap();
-    std::os::unix::fs::symlink(&second, &dep).unwrap();
+    remove_link(&dep).unwrap();
+    symlink(&second, &dep).unwrap();
     settle();
     compare(&ws, &config, "the link points elsewhere");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_file_that_cannot_be_read_is_not_kept() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -871,6 +903,7 @@ fn a_file_that_cannot_be_read_is_not_kept() {
 }
 
 /// The limit of open files of this process.
+#[cfg(unix)]
 fn nofile() -> libc::rlimit {
     let mut now = libc::rlimit {
         rlim_cur: 0,
@@ -883,6 +916,7 @@ fn nofile() -> libc::rlimit {
     now
 }
 
+#[cfg(unix)]
 fn set_nofile(limit: &libc::rlimit) {
     #[allow(unsafe_code, reason = "libc has no safe wrapper for setrlimit")]
     // SAFETY: `limit` is a valid rlimit that setrlimit reads.
@@ -896,6 +930,7 @@ fn set_nofile(limit: &libc::rlimit) {
 ///
 /// The limit is for the whole process, so the test runs alone in a child
 /// process of the test binary.
+#[cfg(unix)]
 #[test]
 fn a_passing_error_is_not_kept() {
     const CHILD: &str = "ZAN_INDEX_CHILD";

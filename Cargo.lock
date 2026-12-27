@@ -2346,6 +2346,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "windows-sys 0.61.2",
  "zan-errors",
  "zan-fs",
  "zan-hash",

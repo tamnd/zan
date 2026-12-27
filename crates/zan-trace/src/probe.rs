@@ -32,28 +32,34 @@ use std::fs::{DirEntry, File, FileType, Metadata, ReadDir};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::stat_with;
+#[cfg(windows)]
+pub(crate) use windows::{OpenDir, plain, remote, stat, stat_open};
+
 /// The fingerprint of a file or a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Fp {
     /// The device.
     pub(crate) dev: u64,
-    /// The inode.
+    /// The inode, or the file ID on Windows.
     pub(crate) ino: u64,
-    /// The type and the permissions.
+    /// The type and the permissions, or the attributes on Windows.
     pub(crate) mode: u32,
     /// The size in bytes.
     pub(crate) size: u64,
     /// The time of the last change of the bytes, in seconds and
     /// nanoseconds.
     pub(crate) mtime: (i64, i64),
-    /// The time of the last change of the inode, in seconds and
+    /// The time of the last change of the inode or of the file record, in seconds and
     /// nanoseconds.
     pub(crate) ctime: (i64, i64),
 }
 
 impl Fp {
-    /// The fingerprint in a `stat` result. On a system with no inodes it
-    /// has the size and the time only; the index is off there.
+    /// The fingerprint in a `stat` result.
     #[cfg(unix)]
     pub(crate) fn of(meta: &Metadata) -> Fp {
         use std::os::unix::fs::MetadataExt;
@@ -64,30 +70,6 @@ impl Fp {
             size: meta.size(),
             mtime: (meta.mtime(), meta.mtime_nsec()),
             ctime: (meta.ctime(), meta.ctime_nsec()),
-        }
-    }
-
-    /// The fingerprint in a `stat` result. On a system with no inodes it
-    /// has the size and the time only; the index is off there.
-    #[cfg(not(unix))]
-    pub(crate) fn of(meta: &Metadata) -> Fp {
-        let since = |t: io::Result<std::time::SystemTime>| {
-            t.ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or((0, 0), |d| {
-                    (
-                        i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-                        i64::from(d.subsec_nanos()),
-                    )
-                })
-        };
-        Fp {
-            dev: 0,
-            ino: 0,
-            mode: u32::from(meta.is_dir()),
-            size: meta.len(),
-            mtime: since(meta.modified()),
-            ctime: since(meta.modified()),
         }
     }
 
@@ -133,6 +115,7 @@ pub(crate) enum Seen {
 
 impl Seen {
     /// The result of a `stat` call.
+    #[cfg(unix)]
     fn of(result: &io::Result<Metadata>) -> Seen {
         match result {
             Ok(meta) => Seen::Here(Fp::of(meta)),
@@ -143,8 +126,23 @@ impl Seen {
 }
 
 /// `stat` of a path, following symbolic links.
+#[cfg(unix)]
 pub(crate) fn stat(path: &Path) -> Seen {
     Seen::of(&std::fs::metadata(path))
+}
+
+/// `stat` of an open file.
+#[cfg(unix)]
+pub(crate) fn stat_open(file: &File) -> Seen {
+    Seen::of(&file.metadata())
+}
+
+/// `std::fs::metadata`, with the fingerprint in it.
+#[cfg(unix)]
+fn stat_with(path: &Path) -> (io::Result<Metadata>, Seen) {
+    let result = std::fs::metadata(path);
+    let seen = Seen::of(&result);
+    (result, seen)
 }
 
 /// `stat` of the entry `name` of the directory `dir`, following symbolic
@@ -377,7 +375,7 @@ pub(crate) fn read_with_fp(path: &Path) -> (io::Result<Vec<u8>>, Seen) {
             return (Err(e), seen);
         }
     };
-    let seen = Seen::of(&file.metadata());
+    let seen = stat_open(&file);
     push(path, seen);
     let mut bytes = Vec::new();
     if let Seen::Here(fp) = seen {
@@ -402,8 +400,8 @@ pub(crate) fn look(path: &Path) -> io::Result<()> {
     parent_fact(path);
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            let result = std::fs::metadata(path);
-            push(path, Seen::of(&result));
+            let (result, seen) = stat_with(path);
+            push(path, seen);
             result.map(drop)
         }
         Ok(_) => Ok(()),
@@ -467,10 +465,11 @@ pub(crate) fn file_type(entry: &DirEntry) -> io::Result<FileType> {
 
 /// `stat` of a path that the caller follows, with its fact.
 pub(crate) fn follow(path: &Path) -> io::Result<Metadata> {
-    let result = std::fs::metadata(path);
-    if recording() {
-        push(path, Seen::of(&result));
+    if !recording() {
+        return std::fs::metadata(path);
     }
+    let (result, seen) = stat_with(path);
+    push(path, seen);
     result
 }
 
@@ -548,7 +547,12 @@ pub(crate) fn remote(dir: &Path) -> Option<String> {
 
 /// The kind of file system of `dir` if it is on the network: zan cannot
 /// tell on this system.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+)))]
 pub(crate) fn remote(_: &Path) -> Option<String> {
     None
 }
