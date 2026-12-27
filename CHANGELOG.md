@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.1.0 - 2026-12-27
+
+This is the first release for daily use. You can install zan in place of elan, or next to it, and keep your projects as they are. zan installs the Lean versions, runs `lean` and `lake` for you, and gets the Mathlib build files. Its own commands work from Lean v4.30.0 on, and older projects still run through Lake.
+
 ### Changed
 
 - On Windows, zan now reads a `lakefile.lean` with its own helper program, as on Linux and macOS. `zan plan` and the check before `zan build` then also know the custom targets, facets and compiler settings of a package. If Windows does not let the program run, zan asks Lake, as before.
