@@ -7,6 +7,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - When there is nothing to build, `zan build` now says so itself and does not start Lake. If the last build left warnings, or zan is not sure, it runs Lake as before. With `-v`, Lake always runs.
+- On Windows, `zan plan` and `zan build` now remember what they saw in the last run, as on Linux and macOS. The second run in a large project is much faster.
 
 ## 0.1.0 - 2026-12-27
 

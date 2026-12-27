@@ -127,10 +127,6 @@ pub(crate) fn write<'f>(
 /// The facts of one directory.
 #[derive(Debug)]
 struct Group<'a> {
-    #[cfg_attr(
-        not(unix),
-        allow(dead_code, reason = "only Unix looks at the facts again")
-    )]
     dir: &'a CStr,
     names: Vec<(&'a CStr, Seen)>,
 }
@@ -153,7 +149,9 @@ fn put_groups<'f>(out: &mut Out, facts: impl IntoIterator<Item = &'f Fact>) -> R
     let mut groups: Vec<_> = groups.into_iter().collect();
     groups.sort_by_key(|(dir, names)| {
         let sources = names.keys().any(|n| n.ends_with(b".lean"));
-        let package = dir.windows(7).any(|w| w == b"/.lake/");
+        let package = dir
+            .windows(7)
+            .any(|w| is_separator(w[0]) && &w[1..6] == b".lake" && is_separator(w[6]));
         (!sources, package)
     });
     out.len(groups.len());
@@ -184,16 +182,39 @@ fn read_groups<'a>(r: &mut In<'a>) -> Option<Vec<Group<'a>>> {
     Some(groups)
 }
 
+fn is_separator(byte: u8) -> bool {
+    std::path::is_separator(char::from(byte))
+}
+
 /// The directory and the name of an absolute path, if the path is the
-/// directory, `/` and the name: then `fstatat` from the directory is
-/// `stat` of the path.
+/// directory, a separator and the name: then `fstatat` from the directory
+/// is `stat` of the path.
 fn split(path: &Path) -> Option<(&[u8], &[u8])> {
     let bytes = codec::path_bytes(path)?;
-    let at = bytes.iter().rposition(|&b| b == b'/')?;
+    let at = bytes.iter().rposition(|&b| is_separator(b))?;
     let name = &bytes[at + 1..];
-    let dir = if at == 0 { &bytes[..1] } else { &bytes[..at] };
-    let ok = path.is_absolute() && !matches!(name, b"" | b"." | b"..") && !bytes.contains(&0);
+    // The root keeps its separator: `/`, or `C:\` and not `C:`.
+    let root = at == 0 || (cfg!(windows) && bytes[at - 1] == b':');
+    let dir = &bytes[..at + usize::from(root)];
+    let ok = path.is_absolute()
+        && !matches!(name, b"" | b"." | b"..")
+        && !bytes.contains(&0)
+        && is_plain(bytes, name);
     ok.then_some((dir, name))
+}
+
+/// Whether each call of the system means the same file by `name`.
+#[cfg(unix)]
+fn is_plain(_: &[u8], _: &[u8]) -> bool {
+    true
+}
+
+/// Whether each call of the system means the same file by `name`. In a
+/// path with the prefix `\\?\`, a `/` is not a separator.
+#[cfg(windows)]
+fn is_plain(path: &[u8], name: &[u8]) -> bool {
+    !(path.starts_with(br"\\?\") && path.contains(&b'/'))
+        && std::str::from_utf8(name).is_ok_and(crate::probe::plain)
 }
 
 fn put_reports(out: &mut Out, reports: &[Report]) -> Option<()> {
@@ -334,11 +355,23 @@ fn group_same(g: &Group<'_>) -> bool {
         .all(|(name, seen)| crate::probe::stat_at(&dir, name) == *seen)
 }
 
-/// Whether each fact of one directory is the same now: never, as the index
-/// is only on Unix.
-#[cfg(not(unix))]
-fn group_same(_: &Group<'_>) -> bool {
-    false
+/// Whether each fact of one directory is the same now. A directory that
+/// is not there has no entry; any other error is a change.
+#[cfg(windows)]
+fn group_same(g: &Group<'_>) -> bool {
+    let Ok(dir) = g.dir.to_str() else {
+        return false;
+    };
+    match crate::probe::OpenDir::open(Path::new(dir)) {
+        Ok(dir) => g
+            .names
+            .iter()
+            .all(|(name, seen)| name.to_str().is_ok_and(|name| dir.stat(name) == *seen)),
+        Err(e) => {
+            e.kind() == std::io::ErrorKind::NotFound
+                && g.names.iter().all(|(_, seen)| *seen == Seen::Absent)
+        }
+    }
 }
 
 /// Take away the oldest answers beside the index, so that at most
@@ -378,12 +411,36 @@ fn prune(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use crate::fetch::Action;
-    #[cfg(unix)]
     use crate::workspace::Class;
 
-    // The index is only on Unix, and these are Unix paths.
+    #[cfg(windows)]
+    #[test]
+    fn a_path_is_split_only_if_the_parts_give_it_back() {
+        let ok = |p: &str, d: &str, n: &str| {
+            assert_eq!(
+                split(Path::new(p)),
+                Some((d.as_bytes(), n.as_bytes())),
+                "{p}"
+            );
+        };
+        ok(r"C:\a\b/c", r"C:\a\b", "c");
+        ok(r"C:\c", r"C:\", "c");
+        ok(r"\\?\C:\a\c", r"\\?\C:\a", "c");
+        for bad in [
+            "c",
+            r"a\c",
+            r"C:\",
+            r"C:c",
+            r"C:\a\",
+            r"C:\a\..",
+            r"C:\a\nul",
+            r"\\?\C:\a/c",
+        ] {
+            assert_eq!(split(Path::new(bad)), None, "{bad}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_path_is_split_only_if_the_parts_give_it_back() {
@@ -428,7 +485,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_answer_comes_back_while_its_facts_stay() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
@@ -496,7 +552,6 @@ mod tests {
         assert!(write(&place, now, &twice, &reports).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn only_the_newest_answers_stay() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));

@@ -275,15 +275,12 @@ fn indexed(ws: &Workspace, config: &IndexConfig) -> (Vec<Report>, bool) {
 }
 
 /// The kept answer of the modules: after the settle time, a run keeps
-/// the answer if there is no answer yet, and the next run takes it. On
-/// other systems than Unix, the reports of a run with no index.
+/// the answer if there is no answer yet, and the next run takes it.
 fn answer(ws: &Workspace, config: &IndexConfig) -> Vec<Report> {
     std::thread::sleep(SETTLE + Duration::from_millis(30));
     indexed(ws, config);
     let (modules, answered) = indexed(ws, config);
-    // The index is only on Unix; elsewhere each run computes all, and the
-    // object files and libraries must come out the same.
-    assert_eq!(answered, cfg!(unix), "the answer is not taken");
+    assert!(answered, "the answer is not taken");
     modules
 }
 

@@ -384,8 +384,8 @@ pub fn trace_workspace(ws: &Workspace) -> Vec<Report> {
 /// facts, settings and imports are the same as in the last run takes its
 /// result from the index. The reports are the same as without the index.
 ///
-/// The index is used only on Unix for now. On other systems this is
-/// [`trace_workspace`], and the stats say why.
+/// On a network file system this is [`trace_workspace`], and the stats say
+/// why.
 pub fn trace_workspace_with(ws: &Workspace, config: &IndexConfig) -> (Vec<Report>, IndexStats) {
     let (reports, write) = trace_workspace_later(ws, config);
     let stats = write.finish(&reports);
@@ -405,12 +405,6 @@ pub fn trace_workspace_later<'c>(
         times: None,
     };
     let stats = &mut write.stats;
-    if !cfg!(unix) {
-        stats
-            .notes
-            .push("the trace index is only on Unix for now".to_owned());
-        return (run(ws, None).0, write);
-    }
     let start = Instant::now();
     if let Some(kind) = config.path.parent().and_then(probe::remote) {
         stats.notes.push(format!(

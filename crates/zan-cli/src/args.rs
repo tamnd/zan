@@ -314,9 +314,8 @@ pub enum Command {
     ///
     /// zan keeps a trace index in `.lake/zan-trace-index` of the root
     /// package, and its kept answers beside it. You may delete these files,
-    /// or all of `.lake`, at any time. On Windows and on network file
-    /// systems, zan uses no index. `--no-index` or `ZAN_TRACE_INDEX=0`
-    /// turns it off.
+    /// or all of `.lake`, at any time. On network file systems, zan uses
+    /// no index. `--no-index` or `ZAN_TRACE_INDEX=0` turns it off.
     Plan(TargetsArgs),
     /// Tell which input of a module is different from the last build.
     WhyRebuild(WhyRebuildArgs),
