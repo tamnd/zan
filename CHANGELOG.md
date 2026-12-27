@@ -4,6 +4,15 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.0.13 - 2026-12-27
+
+### Added
+
+- New commands `zan cache stage` and `zan cache unstage`: copy build outputs from the Lake cache to a folder, and back. You can build in one CI job and upload in another. `unstage` checks the hash of each file, and stops if a file is damaged.
+- Preview: with `ZAN_BUILD_ENGINE=native`, `zan build` compiles the modules itself and writes the same files as `lake build`. This works for Lean v4.36.0 and v4.37.1 on Linux and macOS. In all other cases zan says why and runs Lake.
+- `zan tool run repl` and `zanx repl` run the REPL of leanprover-community. The first run builds it from source for the toolchain of the project, and later runs start it from the cache. If `repl` has no version for the toolchain, zan names the nearest ones, and `zanx repl@v4.37.0` takes one of them.
+- New commands `zan pack FILE` and `zan pack import FILE`: move a project to a computer with no network. The file has the Lean toolchain for each platform that you name, the Git packages at their pins, and the build files of Mathlib. Copy the project, import the file, then run `zan sync --offline`.
+
 ### Changed
 
 - On Linux and macOS, `lake build` run through zan now stops with Z0201 before it compiles modules that should come from the Mathlib cache, as `zan build` does. The error says why, and how to get the files or to compile them anyway. `ZAN_BUILD_GATE=0` turns this off. On Windows, `ZAN_BUILD_GATE=1` still turns it on.
@@ -16,8 +25,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Fixed
 
-- With `ZAN_BUILD_GATE=1`, the check before `lake build` never builds the helper program of zan. Before, this could add a few seconds after Lake updated a dependency. Now zan prints a warning and lets Lake run.
-- With `ZAN_TRACE_INDEX=1`, zan no longer drops its index when somebody makes a hard link to the zan binary or changes its mode. The plan was right before too, but slower.
+- The check before `lake build` never builds the helper program of zan. In 0.0.12, with `ZAN_BUILD_GATE=1`, this could add a few seconds after Lake updated a dependency. Now zan prints a warning and lets Lake run.
+- zan no longer drops its trace index when somebody makes a hard link to the zan binary or changes its mode. The plan was right before too, but slower.
 - `zan new` and `zan init` with Mathlib now refuse the name of a library that comes with Mathlib, such as `mathlib`, `aesop`, `cache` or `archive`. Before, `zan new mathlib --mathlib` made a project that could not build.
 - When you cannot write in the store, for example because it belongs to another user, the hint now says so. Before, it said that another zan process was running. `zan sync`, `zan cache get` and `zan plan` now also work there when they have nothing to write.
 - `zan new --mathlib=<commit>` now uses the Lean version of that Mathlib commit. Before, it took the newest stable Lean, so `zan cache get` then stopped with Z0403.
@@ -27,13 +36,6 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan sync` and `zan cache get` no longer download the Mathlib cache again when its files are gone from the store but the build files are still in the project. This also works with `--offline`. zan reads each build file first, and gets a module again if one of its files changed or is missing.
 - With Lake's artifact cache on, `zan plan` no longer lists a module as work when only a file that Lake reads from the cache, such as an `.olean`, is missing in the build folder. zan now also reads `restoreAllArtifacts` and `LAKE_RESTORE_ARTIFACTS`.
 - A Ctrl+C that comes just as zan starts Lake or another program now stops that program. Before, zan could lose it, and then end with exit code 0.
-
-### Added
-
-- New commands `zan cache stage` and `zan cache unstage`: copy build outputs from the Lake cache to a folder, and back. You can build in one CI job and upload in another. `unstage` checks the hash of each file, and stops if a file is damaged.
-- Preview: with `ZAN_BUILD_ENGINE=native`, `zan build` compiles the modules itself and writes the same files as `lake build`. This works for Lean v4.36.0 and v4.37.1 on Linux and macOS. In all other cases zan says why and runs Lake.
-- `zan tool run repl` and `zanx repl` run the REPL of leanprover-community. The first run builds it from source for the toolchain of the project, and later runs start it from the cache. If `repl` has no version for the toolchain, zan names the nearest ones, and `zanx repl@v4.37.0` takes one of them.
-- New commands `zan pack FILE` and `zan pack import FILE`: move a project to a computer with no network. The file has the Lean toolchain for each platform that you name, the Git packages at their pins, and the build files of Mathlib. Copy the project, import the file, then run `zan sync --offline`.
 
 ## 0.0.12 - 2026-12-24
 
