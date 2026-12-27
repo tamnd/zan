@@ -20,6 +20,11 @@
 //! zan does not set `LD_LIBRARY_PATH`, because the programs that a lakefile
 //! starts would get it too.
 //!
+//! Windows has no run path, and a symbolic link can need a privilege there.
+//! The DLLs of a toolchain are in its `bin`, and zan puts that directory
+//! first in the `PATH` of each probe run. So the probe has no `lib` link on
+//! Windows, and one probe works for each copy of a toolchain there too.
+//!
 //! A lock file `<tools>/probe/<epoch>/<githash>.lock` lets one zan at a time
 //! check, build and link the probe. A zan that waits for the lock waits as
 //! long as the holder lives, not the 10 minutes of other locks of zan. The
@@ -33,6 +38,10 @@
 //! older known toolchain. If `lean -c` fails on that source, zan writes
 //! `<tools>/probe/<epoch>/<githash>.failed` with the source hash, the exit
 //! code and the error, so that it does not try the same build again.
+//!
+//! On Windows, a rule for new programs or a virus scanner can stop a build
+//! or the start of a probe. zan then writes `<githash>.later` next to it, and
+//! asks Lake for one hour. After that it tries the probe again.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -59,15 +68,25 @@ const STAMP: &str = "source.b3";
 const LEAN_C: &str = "lean -c";
 
 /// The name of the link to the toolchain's libraries.
+#[cfg(unix)]
 const LIB: &str = "lib";
 
 /// The run path of the probe. The linker gets it as it is, and the loader
 /// replaces `$ORIGIN` or `@loader_path` with the probe's directory.
+#[cfg(unix)]
 const RPATH: &str = if cfg!(target_os = "macos") {
     "-Wl,-rpath,@loader_path/lib"
 } else {
     "-Wl,-rpath,$ORIGIN/lib"
 };
+
+/// How long zan asks Lake after it could not build or start the probe on
+/// Windows, before it tries again.
+const TRY_AGAIN: Duration = Duration::from_hours(1);
+
+/// The exit code of a Windows program that Ctrl+C stopped
+/// (`STATUS_CONTROL_C_EXIT`, `0xC000013A`).
+const CTRL_C: i32 = 0xC000_013A_u32.cast_signed();
 
 static TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -137,6 +156,45 @@ fn source_failure(error: &Error) -> Option<(i32, &str)> {
     }
 }
 
+/// The file that says that zan could not build or start the probe a short
+/// time ago.
+fn later_path(tools: &Path, epoch: &Epoch, toolchain: &Toolchain) -> PathBuf {
+    probe_dir(tools, epoch, toolchain).with_extension("later")
+}
+
+/// Why zan could not build or start the probe, if that was less than one
+/// hour ago. A record of another source does not count, and a record from the
+/// future does not count, because the clock changed.
+pub(crate) fn failed_recently(tools: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Option<Error> {
+    let path = later_path(tools, epoch, toolchain);
+    let text = fs::read_to_string(&path).ok()?;
+    let age = fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
+    let (source, why) = text.split_once('\n')?;
+    (age < TRY_AGAIN && source == epoch.source_hash().to_hex().as_str()).then(|| Error::Later {
+        why: why.to_owned(),
+    })
+}
+
+/// Record that zan could not build or start the probe. If zan cannot write
+/// the record, the next load tries the probe again, which is only slower.
+pub(crate) fn remember_for_later(
+    tools: &Path,
+    epoch: &Epoch,
+    toolchain: &Toolchain,
+    error: &Error,
+) {
+    let passes = match error {
+        // Another zan builds the probe, or the store is not ours.
+        Error::Lock(_) | Error::Later { .. } => true,
+        Error::Compile { status, .. } => matches!(status, None | Some(CTRL_C)),
+        _ => false,
+    };
+    if !passes {
+        let text = format!("{}\n{error}", epoch.source_hash().to_hex());
+        let _ = zan_fs::write_atomic(&later_path(tools, epoch, toolchain), text.as_bytes());
+    }
+}
+
 /// The directory of the probe for one epoch and one toolchain.
 pub(crate) fn probe_dir(tools: &Path, epoch: &Epoch, toolchain: &Toolchain) -> PathBuf {
     tools
@@ -145,11 +203,16 @@ pub(crate) fn probe_dir(tools: &Path, epoch: &Epoch, toolchain: &Toolchain) -> P
         .join(toolchain.githash())
 }
 
+/// The file name of the probe program: `zan-probe.exe` on Windows.
+fn program_name() -> String {
+    format!("{PROGRAM}{}", std::env::consts::EXE_SUFFIX)
+}
+
 /// The probe program, if it was built from this source.
 pub(crate) fn built(tools: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Option<PathBuf> {
     let dir = probe_dir(tools, epoch, toolchain);
     let stamp = fs::read_to_string(dir.join(STAMP)).ok()?;
-    let program = dir.join(format!("{PROGRAM}{}", std::env::consts::EXE_SUFFIX));
+    let program = dir.join(program_name());
     (stamp.trim() == epoch.source_hash().to_hex().as_str() && program.is_file()).then_some(program)
 }
 
@@ -161,11 +224,6 @@ pub(crate) fn ensure(
     toolchain: &Toolchain,
     progress: &mut dyn FnMut(Step<'_>),
 ) -> Result<PathBuf, Error> {
-    if cfg!(windows) {
-        return Err(Error::Unsupported {
-            os: std::env::consts::OS,
-        });
-    }
     let dir = probe_dir(tools, epoch, toolchain);
     let parent = dir.parent().unwrap_or(tools);
     fs::create_dir_all(parent).map_err(Error::io("create", parent))?;
@@ -231,6 +289,7 @@ fn build(dir: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Result<(), Error> 
 }
 
 /// Whether the link `<dir>/lib` points to `lib`.
+#[cfg(unix)]
 fn links_to(dir: &Path, lib: &Path) -> bool {
     fs::read_link(dir.join(LIB)).is_ok_and(|target| target == lib)
 }
@@ -238,27 +297,30 @@ fn links_to(dir: &Path, lib: &Path) -> bool {
 /// Point the link `<dir>/lib` to `lib`, if it points somewhere else or
 /// nowhere. A new link replaces the old one in one rename, so a probe that
 /// starts at the same time sees the old link or the new one.
+#[cfg(unix)]
 fn link_lib(dir: &Path, lib: &Path) -> Result<(), Error> {
     if links_to(dir, lib) {
         return Ok(());
     }
     let link = dir.join(LIB);
     let temp = dir.join(temp_name(".lib"));
-    symlink_dir(lib, &temp).map_err(Error::io("link", &temp))?;
+    std::os::unix::fs::symlink(lib, &temp).map_err(Error::io("link", &temp))?;
     zan_fs::rename(&temp, &link).map_err(|e| {
         zan_fs::clean_file(&temp);
         Error::io("rename", &temp)(e)
     })
 }
 
-#[cfg(unix)]
-fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
+/// The probe has no link on Windows, so it is always right.
+#[cfg(not(unix))]
+fn links_to(_dir: &Path, _lib: &Path) -> bool {
+    true
 }
 
-#[cfg(windows)]
-fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps, reason = "it can fail on Unix")]
+fn link_lib(_dir: &Path, _lib: &Path) -> Result<(), Error> {
+    Ok(())
 }
 
 fn build_in(staging: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Result<(), Error> {
@@ -266,8 +328,7 @@ fn build_in(staging: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Result<(), 
     let main = staging.join("Main.lean");
     fs::write(&main, epoch.source).map_err(Error::io("write", &main))?;
 
-    let lib = toolchain.lib_dir();
-    let libs = shared_libs(&lib)?;
+    let shared = shared_args(toolchain)?;
 
     step(
         LEAN_C,
@@ -284,17 +345,12 @@ fn build_in(staging: &Path, epoch: &Epoch, toolchain: &Toolchain) -> Result<(), 
             // shorter.
             .args(["-c", "-o", "Main.o", "Main.c", "-O0", "-DNDEBUG"]),
     )?;
-    let mut link_args: Vec<OsString> = vec!["-o".into(), PROGRAM.into(), "Main.o".into()];
-    let mut l = OsString::from("-L");
-    l.push(&lib);
-    link_args.push(l);
-    link_args.extend(libs.iter().map(|name| OsString::from(format!("-l{name}"))));
-    link_args.push(RPATH.into());
     step(
         "leanc -o",
         Command::new(toolchain.bin("leanc"))
             .current_dir(staging)
-            .args(&link_args),
+            .args(["-o", &program_name(), "Main.o"])
+            .args(&shared),
     )?;
 
     for tmp in ["Main.lean", "Main.c", "Main.o"] {
@@ -322,9 +378,35 @@ fn step(name: &'static str, cmd: &mut Command) -> Result<(), Error> {
     })
 }
 
+/// The arguments of `leanc` that link the probe against the shared Lake and
+/// Lean libraries of the toolchain.
+#[cfg(unix)]
+fn shared_args(toolchain: &Toolchain) -> Result<Vec<OsString>, Error> {
+    let lib = toolchain.lib_dir();
+    let libs = shared_libs(&lib)?;
+    let mut l = OsString::from("-L");
+    l.push(&lib);
+    let mut args = vec![l];
+    args.extend(libs.iter().map(|name| OsString::from(format!("-l{name}"))));
+    args.push(RPATH.into());
+    Ok(args)
+}
+
+/// The arguments of `leanc` that link the probe against the shared Lake and
+/// Lean libraries of the toolchain. `-leanshared` selects the flags that
+/// Lake uses for a program with `supportInterpreter`. Without it, `leanc`
+/// adds the static libraries of Lean, and data of Lean could then come from
+/// them and not from the DLLs, so the probe would have it twice.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps, reason = "it can fail on Unix")]
+fn shared_args(_toolchain: &Toolchain) -> Result<Vec<OsString>, Error> {
+    Ok(vec!["-leanshared".into()])
+}
+
 /// The shared libraries that the probe links, in the order that the
 /// toolchain's own `lake` program needs them: `Lake_shared`, `Init_shared`,
 /// then `leanshared_N` from the highest `N` down, then `leanshared`.
+#[cfg(unix)]
 fn shared_libs(lib: &Path) -> Result<Vec<String>, Error> {
     let entries = fs::read_dir(lib).map_err(Error::io("read", lib))?;
     let mut names = Vec::new();
@@ -341,6 +423,7 @@ fn shared_libs(lib: &Path) -> Result<Vec<String>, Error> {
 }
 
 /// `libLake_shared.so` gives `Lake_shared`.
+#[cfg(unix)]
 fn lib_name(file: &str) -> Option<&str> {
     let stem = file
         .strip_suffix(".so")
@@ -348,6 +431,7 @@ fn lib_name(file: &str) -> Option<&str> {
     stem.strip_prefix("lib")
 }
 
+#[cfg(unix)]
 fn order(names: &[String]) -> Option<Vec<String>> {
     let has = |n: &str| names.iter().any(|x| x == n);
     if !has("Lake_shared") || !has("Init_shared") || !has("leanshared") {
@@ -391,6 +475,49 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_is_remembered_for_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path();
+        let toolchain = Toolchain::with_githash("/toolchain", "0");
+        let epoch = &crate::EPOCHS[0];
+        let path = later_path(tools, epoch, &toolchain);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let why = || failed_recently(tools, epoch, &toolchain).map(|e| e.to_string());
+        let failed = |status| Error::Compile {
+            step: "leanc -o",
+            status,
+            stderr: String::new(),
+        };
+
+        // A build that the user stopped can work at the next try.
+        for status in [None, Some(CTRL_C)] {
+            remember_for_later(tools, epoch, &toolchain, &failed(status));
+            assert_eq!(why(), None);
+        }
+        remember_for_later(tools, epoch, &toolchain, &failed(Some(5)));
+        assert_eq!(
+            why().as_deref(),
+            Some(
+                "zan tries its lakefile probe again later. The last try failed: the build of the lakefile probe failed: `leanc -o` exited with code 5"
+            )
+        );
+
+        let set_age = |time| {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        };
+        let now = std::time::SystemTime::now();
+        set_age(now - TRY_AGAIN);
+        assert_eq!(why(), None);
+        set_age(now + TRY_AGAIN);
+        assert_eq!(why(), None);
+        set_age(now);
+        assert!(why().is_some());
+        fs::write(&path, "another source\nwhy").unwrap();
+        assert_eq!(why(), None);
+    }
+
+    #[test]
     fn the_build_lock_waits_as_long_as_the_holder_lives() {
         assert_eq!(lock_wait(None), None);
         assert_eq!(lock_wait(Some(OsStr::new("soon"))), None);
@@ -401,6 +528,7 @@ mod tests {
         assert_eq!(lock_wait(Some(OsStr::new("0"))), Some(Duration::ZERO));
     }
 
+    #[cfg(unix)]
     #[test]
     fn orders_the_shared_libraries_as_lake_does() {
         let files = [
@@ -431,17 +559,20 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn macos_libraries_are_dylibs() {
         assert_eq!(lib_name("libLake_shared.dylib"), Some("Lake_shared"));
         assert_eq!(lib_name("Lake.olean"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_toolchain_without_lake_has_no_probe() {
         assert_eq!(order(&["leanshared".to_owned()]), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_run_path_is_relative_to_the_probe() {
         assert!(RPATH.ends_with("/lib"));

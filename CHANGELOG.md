@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+### Changed
+
+- On Windows, zan now reads a `lakefile.lean` with its own helper program, as on Linux and macOS. `zan plan` and the check before `zan build` then also know the custom targets, facets and compiler settings of a package. If Windows does not let the program run, zan asks Lake, as before.
+
 ## 0.0.13 - 2026-12-27
 
 ### Added
