@@ -133,8 +133,13 @@ fn resolve(
     steps: &mut Finish<'_>,
     out: &Output,
 ) -> Result<Vec<String>, Diagnostic> {
+    let differ = to_update(&seen.report.drift);
+    // The resolver drops an entry whose `require` is in a condition that is
+    // false now, as `lake update` does.
+    let mut to_update = differ.clone();
+    to_update.extend(seen.report.conditional.iter().cloned());
     let job = Job {
-        to_update: to_update(&seen.report.drift),
+        to_update,
         update_toolchain: true,
         dry_run: false,
         hooks: HookMode::Skip,
@@ -158,7 +163,7 @@ fn resolve(
         )
         .hint(format!(
             "Run `{}`: it runs the real `lake update`, which also checks out the pins",
-            command(&job.to_update)
+            command(&differ)
         ))),
     }
 }
