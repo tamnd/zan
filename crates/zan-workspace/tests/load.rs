@@ -317,3 +317,56 @@ fn the_packages_dir_comes_from_the_root_lakefile() {
     assert!(ws.packages[0].config().is_some());
     assert_eq!(ws.unknown_dirs, Vec::<String>::new());
 }
+
+#[test]
+fn the_package_overrides_give_the_source_that_lake_builds() {
+    let (_tmp, dir) = temp();
+    workspace(&dir);
+    let overrides = [
+        path_entry("a", "copies/a", "lakefile.toml"),
+        path_entry("more", "copies/more", "lakefile.toml"),
+    ];
+    write(
+        &dir,
+        ".lake/package-overrides.json",
+        &manifest(".lake/packages", &overrides),
+    );
+    write(&dir, "copies/a/lakefile.toml", "name = a\n");
+    write(&dir, "copies/more/lakefile.toml", "name = more\n");
+    let found = find_root(&dir, None).unwrap();
+    let ws = Workspace::load(&found, &mut TestReader::default()).unwrap();
+
+    // The manifest is as in the file, for the comparison with `require`.
+    let names = |manifest: &zan_manifest::Manifest| -> Vec<String> {
+        let entries = manifest.packages.iter();
+        entries.map(|entry| entry.name.to_string()).collect()
+    };
+    assert_eq!(names(ws.manifest.as_ref().unwrap()), ["a", "b", "c", "d"]);
+    // No lakefile names `more`, so Lake does not build it.
+    assert_eq!(names(ws.built_manifest().unwrap()), ["a", "b", "c", "d"]);
+    let dirs: Vec<&str> = ws.packages.iter().map(|p| p.rel_dir.as_str()).collect();
+    assert_eq!(
+        dirs,
+        [
+            "copies/a",
+            "vendor/b",
+            ".lake/packages/c",
+            ".lake/packages/d"
+        ]
+    );
+    // The old clone stays, and no package uses it.
+    assert_eq!(ws.unknown_dirs, ["a", "zzz"]);
+}
+
+#[test]
+fn a_bad_file_of_package_overrides_is_z0307() {
+    let (_tmp, dir) = temp();
+    workspace(&dir);
+    let found = find_root(&dir, None).unwrap();
+    for text in ["", "{}", "{\"version\": 7"] {
+        write(&dir, ".lake/package-overrides.json", text);
+        let err = Workspace::load(&found, &mut TestReader::default()).unwrap_err();
+        assert_eq!(err.code(), Code::ManifestUnreadable, "{text}");
+        assert!(err.to_string().contains("package-overrides"), "{err}");
+    }
+}

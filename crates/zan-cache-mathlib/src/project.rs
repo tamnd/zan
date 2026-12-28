@@ -7,11 +7,12 @@
 //! package. The Mathlib packages keep their sources at the top of the
 //! package, so this is the same list for every module that the cache has.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use zan_imports::Name;
-use zan_manifest::{Manifest, PackageEntry, Source};
+use zan_manifest::{Manifest, OVERRIDES_FILE, PackageEntry, Source};
 
 use crate::error::{Error, Mismatch};
 
@@ -32,6 +33,9 @@ pub const LIB_DIR: &str = ".lake/build/lib/lean";
 pub struct Project {
     root: PathBuf,
     manifest: Manifest,
+    /// The manifest with the entries of [`OVERRIDES_FILE`], in the same
+    /// order. Lake builds these sources.
+    built: Manifest,
     search_path: Vec<PathBuf>,
     mathlib: PathBuf,
     is_mathlib: bool,
@@ -44,12 +48,20 @@ impl Project {
     /// the project) must have `Mathlib.lean`.
     pub fn open(root: &Path) -> Result<Self, Error> {
         let manifest = read_manifest(&root.join(MANIFEST))?;
+        // As `lake exe cache`, the check of the commits uses the manifest
+        // with no overrides.
+        let built = match read_manifest(&root.join(OVERRIDES_FILE)) {
+            Ok(overrides) => manifest.with_overrides(&overrides),
+            Err(Error::NoManifest(_)) => None,
+            Err(e) => return Err(e),
+        }
+        .unwrap_or_else(|| manifest.clone());
         let packages_dir = manifest
             .packages_dir
             .clone()
             .unwrap_or_else(|| PACKAGES_DIR.to_owned());
         let mut search_path = Vec::with_capacity(manifest.packages.len() + 1);
-        for entry in &manifest.packages {
+        for entry in &built.packages {
             let dir = package_dir(&packages_dir, entry);
             if !root.join(&dir).is_dir() {
                 return Err(Error::PackageMissing {
@@ -70,6 +82,7 @@ impl Project {
         Ok(Project {
             root: root.to_path_buf(),
             manifest,
+            built,
             search_path,
             mathlib,
             is_mathlib,
@@ -98,6 +111,27 @@ impl Project {
         &self.mathlib
     }
 
+    /// The packages that are not where Mathlib has them. The key is the
+    /// directory of the package in the search path, and the value is the
+    /// one in Mathlib, for example `.lake/packages/batteries`. The paths in
+    /// the `.ltar` files start with it.
+    pub(crate) fn moved(&self) -> BTreeMap<PathBuf, PathBuf> {
+        self.manifest
+            .packages
+            .iter()
+            .zip(&self.search_path)
+            .filter_map(|(entry, dir)| {
+                let inside = match &entry.source {
+                    Source::Git { .. } => package_dir(PACKAGES_DIR, entry),
+                    Source::Path { .. } => {
+                        Path::new(PACKAGES_DIR).join(entry.name.to_string_unescaped())
+                    }
+                };
+                (*dir != inside).then(|| (dir.clone(), inside))
+            })
+            .collect()
+    }
+
     /// The project is Mathlib itself: it has a `Mathlib` directory.
     pub fn is_mathlib(&self) -> bool {
         self.is_mathlib
@@ -122,7 +156,7 @@ impl Project {
     /// path, or `None` if the entry is the project or a path package.
     pub(crate) fn git_rev(&self, entry: &Path) -> Option<&str> {
         let index = self.search_path.iter().position(|dir| dir == entry)?;
-        match &self.manifest.packages.get(index)?.source {
+        match &self.built.packages.get(index)?.source {
             Source::Git { rev, .. } => Some(rev),
             Source::Path { .. } => None,
         }
@@ -163,20 +197,17 @@ impl Project {
             .packages_dir
             .as_deref()
             .unwrap_or(PACKAGES_DIR);
-        self.manifest
-            .packages
-            .iter()
-            .all(|entry| match &entry.source {
-                Source::Path { .. } => true,
-                Source::Git { rev, .. } => {
-                    let head = self
-                        .root
-                        .join(packages_dir)
-                        .join(entry.name.to_string_unescaped())
-                        .join(".git/HEAD");
-                    fs::read_to_string(head).is_ok_and(|text| text.trim() == rev)
-                }
-            })
+        self.built.packages.iter().all(|entry| match &entry.source {
+            Source::Path { .. } => true,
+            Source::Git { rev, .. } => {
+                let head = self
+                    .root
+                    .join(packages_dir)
+                    .join(entry.name.to_string_unescaped())
+                    .join(".git/HEAD");
+                fs::read_to_string(head).is_ok_and(|text| text.trim() == rev)
+            }
+        })
     }
 }
 

@@ -230,7 +230,8 @@ impl Input {
         let manifest = crate::lock::read_manifest(ws, &file)?.map(|(_, m)| m);
         let (pins, user_urls, not_in_bundle) = match &manifest {
             Some(manifest) => {
-                let (pins, user_urls) = sync::pins(manifest)?;
+                let built = crate::vendor::built(ws, manifest)?;
+                let (pins, user_urls) = sync::pins(built.as_ref().unwrap_or(manifest))?;
                 (pins, user_urls, sync::check::unchecked(ws, manifest))
             }
             None => (Vec::new(), BTreeSet::new(), Vec::new()),

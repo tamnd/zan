@@ -39,7 +39,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use zan_imports::Name;
@@ -200,6 +200,15 @@ pub(crate) fn full_modules(
                 module.name
             ));
         };
+        if !package
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(format!(
+                "the package in {} is not in the project, so zan unpacks into the project",
+                package.display()
+            ));
+        }
         lines.push((package.to_path_buf(), module.name.to_string(), module.hash));
         packages.insert(package.to_path_buf());
         modules.push((module.name.clone(), package.to_path_buf()));

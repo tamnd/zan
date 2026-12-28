@@ -6,7 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use zan_imports::Name;
-use zan_manifest::{DEFAULT_LAKE_DIR, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
+use zan_manifest::{
+    DEFAULT_LAKE_DIR, DEFAULT_MANIFEST_FILE, Manifest, OVERRIDES_FILE, PackageEntry,
+};
 use zan_resolver::path::normalize;
 use zan_resolver::{ConfigLang, Require, Root, UpdateEpoch};
 use zan_version::lake::ToolchainVer;
@@ -33,12 +35,18 @@ pub struct Workspace {
     pub manifest_file: String,
     /// The manifest, or `None` if there is no file or the file is empty.
     pub manifest: Option<Manifest>,
+    /// The manifest with the entries of [`OVERRIDES_FILE`], or `None` if
+    /// there is no such file or it changes nothing. See
+    /// [`Workspace::built_manifest`].
+    pub overridden: Option<Manifest>,
     /// The text of `lean-toolchain` without the white space at the start
     /// and the end, or `None` if there is no file.
     pub toolchain: Option<String>,
     /// The packages directory, relative to the root and normal.
     pub packages_dir: String,
-    /// The packages of the manifest, in the order of the manifest.
+    /// The packages of the manifest, in the order of the manifest, each
+    /// with the source that Lake builds: an entry of [`OVERRIDES_FILE`]
+    /// replaces the one of the manifest.
     pub packages: Vec<Package>,
     /// The directories in the packages directory that no package of the
     /// manifest uses, sorted. Lake does not look at them.
@@ -138,7 +146,8 @@ impl Workspace {
     ///
     /// # Errors
     ///
-    /// The lakefile of the root or the manifest cannot be read, a file
+    /// The lakefile of the root, the manifest or [`OVERRIDES_FILE`] cannot
+    /// be read, a file
     /// cannot be read, or a manifest entry has a path that zan refuses
     /// (Z0410).
     pub fn load(found: &Found, reader: &mut dyn ConfigReader) -> Result<Workspace, Error> {
@@ -164,16 +173,12 @@ impl Workspace {
             .manifest_file
             .clone()
             .unwrap_or_else(|| DEFAULT_MANIFEST_FILE.to_owned());
-        let manifest_path = found.dir.join(&manifest_file);
-        let manifest = match read_optional(&manifest_path)? {
+        let manifest = read_manifest(&found.dir.join(&manifest_file), true)?;
+        // Lake stops if it cannot read this file.
+        let overridden = match &manifest {
+            Some(manifest) => read_manifest(&found.dir.join(OVERRIDES_FILE), false)?
+                .and_then(|overrides| manifest.with_overrides(&overrides)),
             None => None,
-            Some(bytes) if bytes.is_empty() => None,
-            Some(bytes) => Some(
-                zan_manifest::parse(&bytes).map_err(|source| Error::Manifest {
-                    file: manifest_path.clone(),
-                    source,
-                })?,
-            ),
         };
         let packages_dir = normalize(
             config
@@ -188,7 +193,8 @@ impl Workspace {
             .and_then(|t| UpdateEpoch::of_toolchain(&ToolchainVer::from_file(t)))
             .is_none_or(UpdateEpoch::copies_paths);
         let mut packages = Vec::new();
-        for (i, entry) in manifest.iter().flat_map(|m| &m.packages).enumerate() {
+        let built = overridden.as_ref().or(manifest.as_ref());
+        for (i, entry) in built.iter().flat_map(|m| &m.packages).enumerate() {
             let rel_dir = zan_resolver::entry_dir(entry, &packages_dir, copies_paths)
                 .map_err(Error::UnsafePath)?;
             let idx = u32::try_from(i + 1).unwrap_or(u32::MAX);
@@ -207,11 +213,19 @@ impl Workspace {
             config,
             manifest_file,
             manifest,
+            overridden,
             toolchain,
             packages_dir,
             packages,
             unknown_dirs,
         })
+    }
+
+    /// The manifest with the sources that Lake builds: [`Self::manifest`]
+    /// with the entries of [`OVERRIDES_FILE`]. Lake compares the `require`s
+    /// of the root with [`Self::manifest`].
+    pub fn built_manifest(&self) -> Option<&Manifest> {
+        self.overridden.as_ref().or(self.manifest.as_ref())
     }
 
     /// The index of the package of the manifest with this name.
@@ -397,6 +411,21 @@ fn unknown_dirs(
     }
     unknown.sort();
     Ok(unknown)
+}
+
+/// The manifest in `path`, or `None` if there is no file. An empty file is
+/// no manifest if `may_be_empty`.
+fn read_manifest(path: &Path, may_be_empty: bool) -> Result<Option<Manifest>, Error> {
+    match read_optional(path)? {
+        None => Ok(None),
+        Some(bytes) if bytes.is_empty() && may_be_empty => Ok(None),
+        Some(bytes) => zan_manifest::parse(&bytes)
+            .map(Some)
+            .map_err(|source| Error::Manifest {
+                file: path.to_path_buf(),
+                source,
+            }),
+    }
 }
 
 /// The bytes of a file, or `None` if there is no file.

@@ -153,7 +153,13 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
     };
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
     let start_bytes = start.as_ref().map(|(bytes, _)| bytes.as_slice());
-    sources(ws, &manifest, start_bytes, &store, &mut done, global, out)?;
+    let built = crate::vendor::built(ws, &manifest)?;
+    match &built {
+        Some(built) => crate::vendor::warn_old(ws, &manifest, built, out),
+        None => crate::vendor::note_unused(ws, out),
+    }
+    let built = built.as_ref().unwrap_or(&manifest);
+    sources(ws, built, start_bytes, &store, &mut done, global, out)?;
     let artifacts = artifacts(ws, args, toolchain_dir.as_deref(), global, out)?;
     last_line(&manifest_file, &manifest, &written, &done, artifacts, out);
     if global.locked && !done.away.is_empty() {

@@ -174,7 +174,8 @@ echo 'def dep := 4' > "$root/local/Dep.lean"
 jq '.packages |= map(select(.name == "dep")
   | {type: "path", name, scope, inherited, configFile, manifestFile, dir: "../local"})' \
   "$root/manifest.json" > "$over"
-unknown "the overrides have a directory" "$r1"
+known "the overrides have a directory"
+[ "$lake" = 3 ] || fail "Lake does not build the files of the directory"
 echo '{' > "$over"
 zan_plan "damaged overrides" 1
 lake_now

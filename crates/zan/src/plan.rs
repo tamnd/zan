@@ -37,7 +37,7 @@ pub(crate) fn run(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Exit
 
 fn plan(args: &TargetsArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let project = load(global, "the plan")?;
-    let changes = checkout::changes(&project.ws, global)?;
+    let changes = checkout::changes(&project.ws, global);
     let mut loaded = project.loaded;
     checkout::mark(&mut loaded, &changes);
     let config = if args.no_index {

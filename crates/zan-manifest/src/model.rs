@@ -27,6 +27,11 @@ pub const DEFAULT_CONFIG_FILE: &str = "lakefile";
 /// The `manifestFile` of an entry that has none.
 pub const DEFAULT_MANIFEST_FILE: &str = "lake-manifest.json";
 
+/// The file whose entries replace those of the manifest when Lake loads the
+/// workspace, relative to the root of the workspace. It has the form of a
+/// manifest with only a version and packages.
+pub const OVERRIDES_FILE: &str = ".lake/package-overrides.json";
+
 /// The contents of `lake-manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -44,6 +49,37 @@ pub struct Manifest {
     pub fixed_toolchain: bool,
     /// The dependencies.
     pub packages: Vec<PackageEntry>,
+}
+
+impl Manifest {
+    /// The manifest with the entries of `overrides`, which is the contents
+    /// of [`OVERRIDES_FILE`]: an entry replaces the one with the same name,
+    /// and the last one with a name counts. `None` if this changes nothing.
+    ///
+    /// Lake also takes an entry that the manifest does not have. That
+    /// counts only if a lakefile names the package, and then the manifest is
+    /// out of date, so this ignores such an entry.
+    pub fn with_overrides(&self, overrides: &Manifest) -> Option<Manifest> {
+        let mut changed = false;
+        let packages = self
+            .packages
+            .iter()
+            .map(|entry| {
+                let over = overrides.packages.iter().rfind(|o| o.name == entry.name);
+                match over {
+                    Some(over) if over != entry => {
+                        changed = true;
+                        over.clone()
+                    }
+                    _ => entry.clone(),
+                }
+            })
+            .collect();
+        changed.then(|| Manifest {
+            packages,
+            ..self.clone()
+        })
+    }
 }
 
 /// A dependency in the manifest.

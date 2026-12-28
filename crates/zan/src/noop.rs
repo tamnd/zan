@@ -29,7 +29,7 @@ use zan_resolver::RequireSource;
 use zan_workspace::{Node, Workspace};
 
 use crate::Output;
-use crate::gate::{OVERRIDES, Planned, movers};
+use crate::gate::{Planned, movers};
 
 /// Show the warnings that Lake shows in each build, and with `summary` say
 /// that the targets of the plan are up to date, if Lake has nothing to do.
@@ -93,14 +93,18 @@ fn lake_only_loads(ws: &Workspace) -> bool {
         || manifest.packages_dir.as_deref() == Some(ws.packages_dir.as_str());
     let nodes = std::iter::once(Node::Root).chain((0..ws.packages.len()).map(Node::Package));
     let mut edges = nodes.flat_map(|node| ws.edges(node));
+    // Lake compares the `require`s with the manifest, and then builds the
+    // sources of the package overrides.
+    let locked = |name: &Name| manifest.packages.iter().find(|p| p.name == *name);
     same_dir
         && edges.all(|edge| edge.to.is_some())
         && ws.edges(Node::Root).iter().all(|edge| {
-            let entry = edge.to.map(|i| &ws.packages[i].entry.source);
+            let entry = locked(&edge.require.name).map(|p| &p.source);
             agrees(edge.require.source.as_ref(), entry)
         })
-        && !ws.dir.join(OVERRIDES).exists()
-        && movers(&ws.dir, manifest).is_empty()
+        && ws
+            .built_manifest()
+            .is_some_and(|built| movers(&ws.dir, built).is_empty())
 }
 
 /// Whether the source of a `require` is the one of its entry in the

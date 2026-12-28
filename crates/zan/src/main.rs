@@ -60,6 +60,7 @@ mod timings;
 mod tool;
 mod toolchain;
 mod update;
+mod vendor;
 mod watch;
 mod why_rebuild;
 
@@ -116,6 +117,7 @@ const AVAILABLE: &[&str] = &[
     "sync",
     "pack",
     "pack import",
+    "vendor",
     "self update",
     "self install",
     "self uninstall",
@@ -249,6 +251,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         Command::Pool(args) => pool::run(&args, &cli.global),
         Command::Publish(args) => publish::run(&args, &cli.global, &out),
         Command::Pack(args) => out.finish(pack::run(&args, &cli.global, &out)),
+        Command::Vendor(args) => vendor::run(&args, &cli.global, &out),
         command => not_available(&command.path(), &out),
     }
 }

@@ -1195,7 +1195,7 @@ const CLONE_MANIFEST: (u64, u64, u64) = (1, 1, 0);
 /// zan clones only the packages that are not on disk. It never changes a
 /// checkout that is there.
 fn zan_can_clone(root: &Path) -> bool {
-    if root.join(".lake/package-overrides.json").exists()
+    if root.join(zan_manifest::OVERRIDES_FILE).exists()
         || std::env::var_os("LAKE_PKG_URL_MAP").is_some_and(|v| !v.is_empty())
     {
         return false;
@@ -1226,7 +1226,7 @@ const WORKSPACE_FILES: [&str; 5] = [
     "lakefile.toml",
     "lake-manifest.json",
     "lean-toolchain",
-    ".lake/package-overrides.json",
+    zan_manifest::OVERRIDES_FILE,
 ];
 
 /// A hash of the contents of the [`WORKSPACE_FILES`] in `root` and of the

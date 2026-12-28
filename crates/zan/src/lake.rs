@@ -33,6 +33,7 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use serde_json::{Value, json};
 use zan_errors::Diagnostic;
+use zan_manifest::OVERRIDES_FILE;
 
 use crate::proxy::{Prepared, exec, exit, run_error, wait};
 
@@ -505,7 +506,8 @@ pub(crate) struct Packages {
     /// The directory of the packages, as in the manifest.
     pub(crate) dir: PathBuf,
     /// The directory of each package: the workspace, each directory in
-    /// `dir`, and each package of type `path` in the manifest.
+    /// `dir`, and each package of type `path` in the manifest and in the
+    /// package overrides.
     pub(crate) list: Vec<PathBuf>,
     /// The real path of each directory in `list`, or an empty path if it
     /// has none. The workspace is the current directory, which is a real
@@ -520,10 +522,13 @@ pub(crate) struct Packages {
 /// asks the system for the real path of a link. With the 8 packages of
 /// Mathlib, a real path for each directory took 10 times as long as one.
 pub(crate) fn packages(cwd: &Path) -> Packages {
-    let manifest = fs::read(cwd.join("lake-manifest.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .unwrap_or_default();
+    let json_of = |file: &str| {
+        fs::read(cwd.join(file))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or_default()
+    };
+    let (manifest, overrides) = (json_of("lake-manifest.json"), json_of(OVERRIDES_FILE));
     let dir = cwd.join(manifest["packagesDir"].as_str().unwrap_or(".lake/packages"));
     let real_path = |path: &Path| fs::canonicalize(path).unwrap_or_default();
     let mut found = Vec::new();
@@ -545,7 +550,8 @@ pub(crate) fn packages(cwd: &Path) -> Packages {
         list.push(path);
         real.push(real_dir);
     }
-    for package in manifest["packages"].as_array().into_iter().flatten() {
+    let entries = [&manifest, &overrides].map(|m| m["packages"].as_array());
+    for package in entries.into_iter().flatten().flatten() {
         if package["type"] == "path"
             && let Some(path) = package["dir"].as_str()
         {
@@ -558,8 +564,8 @@ pub(crate) fn packages(cwd: &Path) -> Packages {
 }
 
 /// The files that Lake reads to make the environment: the configuration
-/// of the workspace and of each package in `packages`, the manifest,
-/// `lean-toolchain`, the configuration of Lake and Lake itself.
+/// of the workspace and of each package in `packages`, the manifest, the
+/// package overrides, `lean-toolchain`, the configuration of Lake and Lake itself.
 pub(crate) fn inputs(
     lake: &Prepared,
     given: &BTreeMap<OsString, OsString>,
@@ -570,6 +576,7 @@ pub(crate) fn inputs(
         lake.dir.join("bin/lake"),
         cwd.join("lean-toolchain"),
         cwd.join("lake-manifest.json"),
+        cwd.join(OVERRIDES_FILE),
         match given.get(OsStr::new("LAKE_CONFIG")) {
             Some(config) => PathBuf::from(config),
             None => given
@@ -763,5 +770,24 @@ mod tests {
         ] {
             assert!(!is_input(name.as_bytes()), "{name}");
         }
+    }
+
+    #[test]
+    fn a_package_of_the_overrides_is_a_directory_to_look_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = fs::canonicalize(tmp.path()).unwrap();
+        for dir in [".lake/packages/a", "copies/a", "b"] {
+            fs::create_dir_all(cwd.join(dir)).unwrap();
+        }
+        let manifest = json!({"packages": [{"type": "path", "name": "b", "dir": "b"}]});
+        fs::write(cwd.join("lake-manifest.json"), manifest.to_string()).unwrap();
+        let before = [cwd.clone(), cwd.join(".lake/packages/a"), cwd.join("b")];
+        assert_eq!(packages(&cwd).list, before);
+
+        let overrides = json!({"packages": [{"type": "path", "name": "a", "dir": "copies/a"}]});
+        fs::write(cwd.join(OVERRIDES_FILE), overrides.to_string()).unwrap();
+        let mut after = before.to_vec();
+        after.push(cwd.join("copies/a"));
+        assert_eq!(packages(&cwd).list, after);
     }
 }

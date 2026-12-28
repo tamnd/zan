@@ -69,12 +69,12 @@ pub(super) fn usual_bin() -> PathBuf {
 /// Read the source in `dir` with the rules of the Lake of `toolchain`.
 pub(super) fn read(dir: &Path, toolchain: &str) -> Result<Source, Diagnostic> {
     // It can give other packages than the manifest does.
-    if fs::symlink_metadata(dir.join(crate::gate::OVERRIDES)).is_ok() {
+    if fs::symlink_metadata(dir.join(zan_manifest::OVERRIDES_FILE)).is_ok() {
         return Err(Diagnostic::new(
             Code::PackagesChange,
             format!(
                 "the repository has `{}`, so zan cannot tell which packages Lake builds",
-                crate::gate::OVERRIDES
+                zan_manifest::OVERRIDES_FILE
             ),
         ));
     }
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(code(&[(LAKEFILE_TOML, requires)]), Code::PackagesChange);
         let usual = (LAKEFILE_TOML, "name = \"x\"\n");
         assert_eq!(
-            code(&[usual, (crate::gate::OVERRIDES, "{}")]),
+            code(&[usual, (zan_manifest::OVERRIDES_FILE, "{}")]),
             Code::PackagesChange
         );
         let error = source(&[(LAKEFILE_TOML, "\u{1b}[2J")]).unwrap_err();

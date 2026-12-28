@@ -1706,6 +1706,7 @@ impl<'a> Job<'a> {
                     let unpacker = Unpacker {
                         root: self.root.to_path_buf(),
                         mathlib_dir: self.project.mathlib_dir().to_path_buf(),
+                        moved: self.project.moved(),
                         force: self.options.force_unpack,
                         processes: leantar_processes(threads, available_memory()),
                         threads: LEANTAR_THREADS.min(threads),

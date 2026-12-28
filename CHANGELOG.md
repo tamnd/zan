@@ -9,10 +9,13 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - New command `zan pool` for programs that check many proofs. It keeps several copies of Lean ready with their imports loaded, and speaks the language of the REPL of leanprover-community. If a proof takes too long or too much memory, only its own answer is lost.
 - `zan sync` now works when the store of zan is read-only, as in a container that mounts one store into many sandboxes. If the store does not have a package that you need, zan says so. A project that is read-only also works, if it is in sync already.
 - New command `zan publish`: it checks that your project is ready, builds it, runs its tests, and pushes the Git tag of its version. Reservoir finds new versions by these tags. zan asks you before it pushes, and `--dry-run` only checks.
+- New command `zan vendor [DIR]`: copy the source of each Git package into the project, and build from these copies. Commit them, and a build no longer needs the repositories of the packages. `zan vendor --check` finds a copy that is old or edited.
 
 ### Fixed
 
 - `zanx repl` works with a patch release of Lean such as v4.37.1. The REPL has no version for it, so zan uses the one for v4.37.0 and says so. Before, it stopped with an error.
+- `lake env` and `lake setup-file` could give an old answer after a change of `.lake/package-overrides.json`.
+- `zan cache get` put the build files of packages such as Batteries in the wrong place if your project keeps its packages outside `.lake/packages`. Lake then compiled these packages again.
 
 ## 0.4.0 - 2026-12-28
 

@@ -39,7 +39,8 @@ mod write;
 
 pub use error::Error;
 pub use model::{
-    DEFAULT_CONFIG_FILE, DEFAULT_LAKE_DIR, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry, Source,
+    DEFAULT_CONFIG_FILE, DEFAULT_LAKE_DIR, DEFAULT_MANIFEST_FILE, Manifest, OVERRIDES_FILE,
+    PackageEntry, Source,
 };
 pub use unknown::unknown_fields;
 pub use version::Version;
@@ -102,6 +103,34 @@ mod tests {
         };
         assert_eq!((line, column), (2, 18));
         assert_eq!(parse(b"\xff").unwrap_err(), Error::Utf8 { offset: 0 });
+    }
+
+    #[test]
+    fn overrides_replace_the_entries_with_the_same_name() {
+        let entry = |name: &str, dir: &str| {
+            format!(r#"{{"type": "path", "name": "{name}", "dir": "{dir}", "inherited": false}}"#)
+        };
+        let parse = |version: &str, packages: &[String]| {
+            let text = format!(
+                r#"{{"{version}": "1.1.0", "packages": [{}]}}"#,
+                packages.join(", ")
+            );
+            parse_str(&text).unwrap()
+        };
+        let manifest = parse("version", &[entry("a", "a"), entry("b", "b")]);
+        let with = |packages: &[String]| {
+            manifest
+                .with_overrides(&parse("schemaVersion", packages))
+                .map(|m| m.packages)
+        };
+        assert_eq!(with(&[]), None);
+        assert_eq!(with(&[entry("a", "a")]), None);
+        assert_eq!(with(&[entry("c", "c")]), None);
+        let expected = parse("version", &[entry("a", "a"), entry("b", "y")]).packages;
+        assert_eq!(
+            with(&[entry("b", "x"), entry("c", "c"), entry("b", "y")]),
+            Some(expected)
+        );
     }
 
     #[test]

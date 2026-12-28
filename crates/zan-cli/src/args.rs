@@ -277,7 +277,23 @@ pub enum Command {
     Why(WhyArgs),
     /// List dependencies that have newer versions.
     Outdated,
-    /// Copy all sources, toolchains and artifacts that the project needs, for offline use.
+    /// Copy the sources of the Git packages into the project, and build from the copies.
+    ///
+    /// The copies are plain files that you can commit. After that, a build
+    /// needs no network and no Git for the packages, with zan and also with
+    /// Lake. `lake-manifest.json` does not change.
+    ///
+    /// Run the command again after each update: it copies only the packages
+    /// with a new commit, and removes the ones that the project does not
+    /// need now. It never replaces a copy that you edited.
+    ///
+    /// Lake reads the places of the copies from
+    /// `.lake/package-overrides.json`. Git ignores `.lake`, so run
+    /// `zan vendor` once in each new clone of the project. To go back to the
+    /// Git packages, remove this file and the directory.
+    ///
+    /// The Lean toolchain and the build files of Mathlib are not in the
+    /// copies. For these, use `zan pack`.
     Vendor(VendorArgs),
     /// Write one file with all that a computer with no network needs to open the project, or load it there.
     ///
@@ -663,14 +679,11 @@ pub struct WhyArgs {
 /// Arguments of `zan vendor`.
 #[derive(Debug, Args)]
 pub struct VendorArgs {
-    /// The output directory.
+    /// The directory for the copies, inside the project. The default is the one in use, or `vendor`.
     pub dir: Option<PathBuf>,
-    /// Also copy the toolchain.
+    /// Compare the copies with the manifest, and change nothing. This uses no network.
     #[arg(long)]
-    pub with_toolchain: bool,
-    /// Also copy the build artifacts.
-    #[arg(long)]
-    pub artifacts: bool,
+    pub check: bool,
 }
 
 /// Arguments of `zan pack`.
