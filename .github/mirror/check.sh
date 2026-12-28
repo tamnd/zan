@@ -69,7 +69,11 @@ for url in https://github.com https://cache.mathlib.org https://releases.lean-la
     fail "the user can reach ${url}"
   fi
 done
-as_closed store "${dir}" zan doctor --network || true
+as_closed store "${dir}" zan doctor --network | tee "${RUNNER_TEMP:-/tmp}/doctor" || true
+if grep -F "newest release of zan" "${RUNNER_TEMP:-/tmp}/doctor"; then
+  fail "the mirror does not give the newest release of zan"
+fi
+[ "$(count '^302 .* GET /github/tamnd/zan/releases/latest$')" -gt 0 ] || fail "zan did not ask for its newest release"
 
 echo "== A project on Mathlib"
 as_closed store "${dir}" zan new use "--mathlib=${mathlib}"
