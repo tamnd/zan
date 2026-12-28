@@ -183,9 +183,60 @@ jobs:
           path: dist/zan-${{ matrix.target }}.*
           if-no-files-found: error
 
+  # Only this job uses the release key. It runs no code of the build.
+  sign:
+    name: Sign the checksum file
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.plan.outputs.tag }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Write the checksum file
+        run: |
+          cd dist
+          cat ./*.sha256 > sha256.sum
+          sha256sum --check --strict sha256.sum
+      - name: Install minisign
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq minisign
+      - name: Sign the checksum file
+        env:
+          RELEASE_KEY: ${{ secrets.ZAN_RELEASE_KEY }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          if [ -z "${RELEASE_KEY}" ]; then
+            echo "::error::the environment has no secret ZAN_RELEASE_KEY"
+            exit 1
+          fi
+          umask 077
+          key="${RUNNER_TEMP}/release.key"
+          trap 'rm -f "${key}"' EXIT
+          printf '%s\n' "${RELEASE_KEY}" > "${key}"
+          minisign -S -W -s "${key}" -t "zan ${VERSION}" -m dist/sha256.sum
+          # zan has this public key in it.
+          minisign -V -H -p crates/zan-self/release.pub -m dist/sha256.sum
+          chmod 644 dist/sha256.sum.minisig
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-signature
+          path: |
+            dist/sha256.sum
+            dist/sha256.sum.minisig
+          if-no-files-found: error
+
   publish:
     name: Publish the GitHub release
-    needs: [plan, build]
+    needs: [plan, build, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -202,11 +253,11 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
-      - name: Write the checksum file
+      - name: Check the files
         run: |
           cd dist
-          cat ./*.sha256 > sha256.sum
-          cat sha256.sum
+          cat sha256.sum sha256.sum.minisig
+          sha256sum --check --strict sha256.sum
       - name: Stamp the installers
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -238,7 +289,7 @@ jobs:
         run: |
           prerelease=""
           case "${VERSION}" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "${TAG}" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/sha256.sum \
+          gh release create "${TAG}" dist/*.tar.gz dist/*.zip dist/*.sha256 dist/sha256.sum dist/sha256.sum.minisig \
             dist/install.sh dist/install.ps1 \
             --repo "${GITHUB_REPOSITORY}" --title "zan ${VERSION}" --notes-file notes.md --verify-tag ${prerelease}
 

@@ -130,6 +130,7 @@ fn source(server: &Server) -> Source {
         download: server.url("/download"),
         token: Some("secret-token".into()),
         latest: Some(server.url(PAGE)),
+        key: String::new(),
     }
 }
 

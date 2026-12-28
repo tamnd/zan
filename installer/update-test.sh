@@ -13,7 +13,8 @@
 # <to>. <binary> must be a build that says `zan <to>`. The test serves it
 # from a local HTTPS server as the only release, with the archive and the
 # checksum file that a release has, and points the zan of <from> at that
-# server. It needs python3 and openssl. <from> must be a published release:
+# server. It needs python3 and openssl, and minisign if <from> is after
+# 0.5.0. <from> must be a published release:
 #
 #   sh installer/update-test.sh --local target/release/zan 0.0.3 0.0.4
 #
@@ -62,7 +63,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 unset ZAN_HOME ZAN_INSTALL_DIR ZAN_NO_MODIFY_PATH ZAN_UNMANAGED_INSTALL ZAN_VERSION \
-    ZAN_INSTALLER_DOWNLOAD_URL ZAN_RELEASES_URL SSL_CERT_FILE \
+    ZAN_INSTALLER_DOWNLOAD_URL ZAN_RELEASES_URL ZAN_RELEASE_KEY SSL_CERT_FILE \
     XDG_DATA_HOME XDG_CONFIG_HOME XDG_BIN_HOME ZDOTDIR ELAN_HOME
 HOME="$work/home"
 export HOME
@@ -132,6 +133,15 @@ name = sys.argv[1]
 with open(name, "rb") as f:
     print(hashlib.sha256(f.read()).hexdigest() + "  " + name)
 ' "$archive" > sha256.sum)
+    # A zan after 0.5.0 also wants a signature. Sign with a new key, and
+    # give its public key to zan.
+    if command -v minisign > /dev/null; then
+        minisign -G -W -p "$work/sign.pub" -s "$work/sign.key" > /dev/null
+        minisign -S -W -s "$work/sign.key" -t "zan $to" \
+            -x "$mirror/v$to/sha256.sum.minisig" -m "$mirror/v$to/sha256.sum"
+        ZAN_RELEASE_KEY="$(cat "$work/sign.pub")"
+        export ZAN_RELEASE_KEY
+    fi
     printf '[{"tag_name": "v%s", "draft": false, "prerelease": false, "assets": [{"name": "%s"}]}]\n' \
         "$to" "$archive" > "$mirror/releases.json"
 

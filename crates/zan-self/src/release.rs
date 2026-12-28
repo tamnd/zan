@@ -7,6 +7,7 @@ use zan_fetch::Sha256;
 use zan_http::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue};
 use zan_http::{Client, ErrorKind};
 
+use crate::signature::{self, RELEASE_KEY, SIGNATURE};
 use crate::{Error, Version, archive_name, binary_member};
 
 /// The GitHub API URL of the release list of zan.
@@ -25,6 +26,7 @@ pub const MAX_ARCHIVE: u64 = 256 << 20;
 const MAX_LIST: u64 = 16 << 20;
 const MAX_SUMS: u64 = 1 << 20;
 const MAX_PAGE: u64 = 1 << 20;
+const MAX_SIGNATURE: u64 = 64 << 10;
 
 /// Where zan finds releases.
 #[derive(Clone, PartialEq, Eq)]
@@ -40,6 +42,9 @@ pub struct Source {
     /// form of [`DEFAULT_LATEST`]. With `None`, zan asks only the release
     /// list.
     pub latest: Option<String>,
+    /// The public key that the signature of a release must match, as
+    /// minisign writes it.
+    pub key: String,
 }
 
 impl std::fmt::Debug for Source {
@@ -49,6 +54,7 @@ impl std::fmt::Debug for Source {
             .field("download", &self.download)
             .field("token", &self.token.as_ref().map(|_| "<hidden>"))
             .field("latest", &self.latest)
+            .field("key", &self.key)
             .finish()
     }
 }
@@ -60,7 +66,8 @@ impl Source {
     /// uses the URL in the receipt, then the GitHub releases of zan.
     /// `ZAN_RELEASES_URL` sets the release list. Then zan does not ask
     /// github.com for the newest release. `ZAN_GITHUB_TOKEN` or
-    /// `GITHUB_TOKEN` sets the token.
+    /// `GITHUB_TOKEN` sets the token. `ZAN_RELEASE_KEY` sets the public key
+    /// for a download URL with builds that somebody else signed.
     pub fn from_lookup(
         lookup: impl Fn(&str) -> Option<OsString>,
         receipt_url: Option<&str>,
@@ -79,6 +86,7 @@ impl Source {
             api: api.unwrap_or_else(|| DEFAULT_API.to_owned()),
             download: download.trim_end_matches('/').to_owned(),
             token: var("ZAN_GITHUB_TOKEN").or_else(|| var("GITHUB_TOKEN")),
+            key: var("ZAN_RELEASE_KEY").unwrap_or_else(|| RELEASE_KEY.to_owned()),
         }
     }
 
@@ -198,7 +206,8 @@ impl Source {
     }
 
     /// The SHA-256 of the archive of `version` for `target`, from the
-    /// checksum file of the release.
+    /// checksum file of the release. zan checks the signature of that file
+    /// first.
     pub fn checksum(
         &self,
         client: &Client,
@@ -213,8 +222,35 @@ impl Source {
                 ErrorKind::NotFound(_) => Error::UnknownVersion(version.to_string()),
                 _ => Error::Http(e),
             })?;
+        self.check_signature(client, version, &sums)?;
         let asset = archive_name(target);
         find_checksum(&String::from_utf8_lossy(&sums), &asset).ok_or(Error::NoChecksum { asset })
+    }
+
+    /// Check the signature of `sums`, the checksum file of `version`. The
+    /// releases up to zan 0.5.0 have none.
+    fn check_signature(
+        &self,
+        client: &Client,
+        version: &Version,
+        sums: &[u8],
+    ) -> Result<(), Error> {
+        if !signature::is_signed(version) {
+            return Ok(());
+        }
+        let bad = |message: String| Error::Signature {
+            version: version.to_string(),
+            message,
+        };
+        let signature = client
+            .get(&self.file_url(version, SIGNATURE))
+            .limit(MAX_SIGNATURE)
+            .bytes()
+            .map_err(|e| match e.kind() {
+                ErrorKind::NotFound(_) => bad(format!("the release has no `{SIGNATURE}`")),
+                _ => Error::Http(e),
+            })?;
+        signature::verify(&self.key, version, sums, &signature).map_err(bad)
     }
 
     /// Download the archive of `version` for `target`, check it against the
@@ -483,6 +519,9 @@ mod tests {
         assert_eq!(s.api, DEFAULT_API);
         assert_eq!(s.download, DEFAULT_DOWNLOAD);
         assert_eq!(s.latest.as_deref(), Some(DEFAULT_LATEST));
+        assert_eq!(s.key, RELEASE_KEY);
+        let own = Source::from_lookup(vars(&[("ZAN_RELEASE_KEY", "RWS")]), None);
+        assert_eq!(own.key, "RWS");
         let s2 = Source::from_lookup(
             vars(&[("ZAN_RELEASES_URL", "https://r.example/list")]),
             None,

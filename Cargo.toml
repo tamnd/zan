@@ -23,6 +23,9 @@ flate2 = { version = "1.1.11", default-features = false, features = ["rust_backe
 foldhash = { version = "0.2.0", default-features = false }
 hashbrown = { version = "0.17.2", default-features = false }
 libc = "0.2.192"
+# Only for tests: sign a fake release.
+minisign = "0.11.0"
+minisign-verify = "0.3.2"
 # The default feature uses FSEvents on macOS.
 notify = "9.0.1"
 pubgrub = "0.4.0"

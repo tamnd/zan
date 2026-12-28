@@ -110,6 +110,11 @@ pub(crate) const VARIABLES: &[Variable] = &[
         "Where `zan self update` finds the list of releases, in place of GitHub",
     ),
     variable(
+        "ZAN_RELEASE_KEY",
+        "KEY",
+        "The public key of the releases at `ZAN_INSTALLER_DOWNLOAD_URL`, if you build and sign zan yourself",
+    ),
+    variable(
         "ZAN_SHARED_PACKAGES",
         "DIR",
         "Use Mathlib and the other libraries of this project when it has the same version of Lean and the same commits",

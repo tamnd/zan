@@ -14,11 +14,27 @@ Do not open a public issue for a security problem. Use GitHub private vulnerabil
 
 We reply within 7 days. We tell you when the fix is ready and we credit you in the release notes, unless you ask us not to.
 
+We ask you to keep the problem private until the fix is out, or for 90 days after your report. If we need more time, we ask you first.
+
+## Check a release
+
+The checksum file of each release after 0.5.0 has a signature. `zan self update` checks it before it installs anything. To check a download yourself, get `sha256.sum`, `sha256.sum.minisig` and the archive from the [release](https://github.com/tamnd/zan/releases), and run these commands with [minisign](https://jedisct1.github.io/minisign/):
+
+```sh
+minisign -V -P RWSOXvF4G6rVE32ZHKutsyVvm/OaZEtER5KvDF0B8MPx4ka2zRsGXgFT -m sha256.sum
+sha256sum --check --ignore-missing sha256.sum
+```
+
+The first command also writes the version, for example `zan 0.6.0`. The public key is in this file and in `crates/zan-self/release.pub`.
+
+GitHub also keeps a record of the workflow that built each archive. Check it with `gh attestation verify <archive> --repo tamnd/zan`.
+
 ## Scope
 
 These areas are important for security in zan:
 
 - The verification of downloaded toolchains and artifacts.
+- The signature of the releases, and `zan self update`.
 - The extraction of archives. zan must reject absolute paths, `..` entries and symbolic links that point outside the target directory.
 - The store and its file permissions.
 - The installer scripts.

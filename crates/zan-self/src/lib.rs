@@ -3,8 +3,8 @@
 //! The installers (`install.sh` and `install.ps1`) put the `zan` binary and
 //! its proxy links in one directory and write an install receipt. This crate
 //! reads the receipt. [`update`] downloads a release from GitHub, checks its
-//! SHA-256 against the checksum file of the release and then replaces the
-//! binary and the proxies. [`uninstall`] removes what the installer added.
+//! SHA-256 against the checksum file of the release, checks the signature of
+//! that file, and then replaces the binary and the proxies. [`uninstall`] removes what the installer added.
 //!
 //! zan does not change the programs of elan, except when the user asks for
 //! [`take_over`]. [`restore`] gives each file back. A zan that a package manager
@@ -20,6 +20,7 @@ mod proxies;
 mod receipt;
 mod release;
 mod replace;
+mod signature;
 mod takeover;
 mod uninstall;
 mod update;
@@ -38,6 +39,7 @@ pub use release::{
     parse_releases,
 };
 pub use replace::{Replaced, cleanup_old, same_file};
+pub use signature::{RELEASE_KEY, SIGNATURE, is_signed};
 pub use takeover::{
     Restored, Status, TAKEOVER, TakenOver, original_elan, own_takeovers, restore, take_over,
     takeover_status, takeovers,
