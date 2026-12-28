@@ -141,6 +141,7 @@ impl Work {
                 c_flags: vec!["-fPIC".into()],
                 lib_dir: "/t/lib/lean".into(),
                 link_flags: vec!["-lLean".into()],
+                shared_link_flags: Vec::new(),
             })
         };
         let events = Mutex::new(Vec::new());

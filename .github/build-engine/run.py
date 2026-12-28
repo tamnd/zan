@@ -1,7 +1,7 @@
 """Compare the files of `ZAN_BUILD_ENGINE=native zan build` with the files of
 a real `lake build`.
 
-Usage: python -I run.py ZAN TAG WORK OUT
+Usage: python -I -X utf8 run.py ZAN TAG WORK OUT
 
 ZAN is a zan binary and TAG is a Lean release, for example v4.37.1. WORK is
 an empty directory for the projects, and OUT gets the table of the results.
@@ -63,10 +63,12 @@ SIGKILL to the group when a given number of modules is built. Then a real
 `lake build` (or zan with the engine, in the last round) must finish, `lake
 build --no-build` must find nothing to build, and each file must be the same
 as after a clean Lake build.
+
+On Windows, only the cases of the projects `w` and `exe` run. The other
+cases use locks and signals of Unix.
 """
 
 import difflib
-import fcntl
 import hashlib
 import json
 import os
@@ -78,6 +80,10 @@ import signal
 import subprocess
 import sys
 import time
+
+WINDOWS = os.name == "nt"
+if not WINDOWS:
+    import fcntl
 
 FALLBACK = "Lake does the build"
 SLOW_MODULES = 12
@@ -125,6 +131,9 @@ def main():
         unstable.update((prefix, path) for path in known)
         print(row, flush=True)
         rows.append(row)
+    if WINDOWS:
+        finish(out, tag, rows, [], unstable, None)
+        return
     row = {"case": "stale plan"}
     try:
         stale_plan(zan, lake, src, work / "case", row)
@@ -153,14 +162,18 @@ def main():
             row["result"] = f"FAIL: {e}"
         print(row, flush=True)
         kills.append(row)
+    finish(out, tag, rows, kills, unstable, loops)
+    if sum(1 for row in kills if row.get("running", 0) > 0) * 2 < len(kills):
+        sys.exit("zan was running lean in less than half of the kill rounds")
 
+
+def finish(out, tag, rows, kills, unstable, loops):
+    """Write the table, and stop with an error if a case failed."""
     names = sorted(prefix + path for prefix, path in unstable)
     write_table(out / "table.md", tag, rows + kills, names, loops)
     failed = [row for row in rows + kills if row["result"] != "pass"]
     if failed:
         sys.exit(f"{len(failed)} of {len(rows) + len(kills)} cases failed")
-    if sum(1 for row in kills if row.get("running", 0) > 0) * 2 < len(kills):
-        sys.exit("zan was running lean in less than half of the kill rounds")
 
 
 def run(args, cwd=None, env=None, check=True):
@@ -396,7 +409,46 @@ def build_bytes(case, packages):
         for path in sorted(root.rglob("*")):
             if path.is_file():
                 files[f"{package}/{path.relative_to(root).as_posix()}"] = path.read_bytes()
+    for path in [p for p in files if p.endswith(".exe")]:
+        without_time(files, path)
     return files
+
+
+def without_time(files, path):
+    """The linker writes the time into an executable for Windows, and an id
+    that it makes from all bytes, so two builds never give the same file.
+    Take both out of the bytes to compare, and the hash of the file out of
+    its `.hash` and `.trace`."""
+    data = bytearray(files[path])
+
+    def number(at, size=4):
+        return int.from_bytes(data[at : at + size], "little")
+
+    header = number(0x3C)
+    if data[header : header + 4] != b"PE\0\0":
+        raise Failure(f"{path} is not an executable for Windows")
+    data[header + 8 : header + 12] = bytes(4)
+    optional = header + 24
+    if number(optional, 2) != 0x20B:
+        raise Failure(f"{path} is not a 64-bit executable")
+    # The table of the debug entries is the data directory 6.
+    table, size = number(optional + 112 + 6 * 8), number(optional + 112 + 6 * 8 + 4)
+    sections = optional + number(header + 20, 2)
+    for section in range(sections, sections + 40 * number(header + 6, 2), 40):
+        start, length = number(section + 12), number(section + 16)
+        if size and start <= table < start + length:
+            first = number(section + 20) + table - start
+            for entry in range(first, first + size, 28):
+                data[entry + 4 : entry + 8] = bytes(4)
+                info = number(entry + 24)
+                if data[info : info + 4] == b"RSDS":
+                    data[info + 4 : info + 20] = bytes(16)
+    files[path] = bytes(data)
+    digest = files.get(f"{path}.hash")
+    if digest:
+        for name in (f"{path}.hash", f"{path}.trace"):
+            if name in files:
+                files[name] = files[name].replace(digest.strip(), b"HASH")
 
 
 def side(zan, lake, src, case, variant, edit, use_zan):
@@ -740,7 +792,7 @@ def write_table(path, tag, rows, unstable, loops):
         "",
         f"{len(unstable)} files differ between two clean Lake builds"
         + (f": {', '.join(unstable)}." if unstable else "."),
-        f"The modules of `slow` run a loop of {loops} steps.",
+        *([f"The modules of `slow` run a loop of {loops} steps."] if loops else []),
         "",
         "| Case | Files | Exit codes of Lake (build/--no-build/--wfail) | zan | Built at the kill"
         " | `lean` running | Files that differ | Result |",

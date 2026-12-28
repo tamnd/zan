@@ -9,6 +9,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - With `--json`, each command now ends with one `result` line, also after an error. It has `ok`, the exit code, the time, and in `data` what the command did. A script only has to read this last line.
 - zan warns about a key in `zan.toml` that it does not know, and names the nearest one. Before, a typo such as `allow-builds` did nothing and zan did not say so.
 - The preview build engine (`zan build --engine native`) also works with Lean v4.35.0, v4.37.0 and v4.38.0-rc2.
+- The preview build engine works on Windows.
 
 ### Fixed
 

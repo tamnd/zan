@@ -1,7 +1,7 @@
 """Compare `ZAN_BUILD_ENGINE=native zan build` with `lake build` on a real
 project.
 
-Usage: python -I real.py ZAN PROJECT TAG WORK OUT [--edits N] [--seed N]
+Usage: python -I -X utf8 real.py ZAN PROJECT TAG WORK OUT [--edits N] [--seed N]
 
 PROJECT is one of:
 
@@ -68,8 +68,10 @@ import pathlib
 import random
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import time
 
 FALLBACK = "Lake does the build, not the engine of zan: "
 IMPORT = re.compile(
@@ -203,7 +205,8 @@ def main():
 def run(args, cwd=None, env=None, check=True, timeout=3600):
     """Run a command. With `check`, stop the script if it fails."""
     done = subprocess.run(
-        [str(arg) for arg in args], check=False, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
+        [str(arg) for arg in args], check=False, cwd=cwd, env=env, capture_output=True, encoding="utf-8",
+        errors="replace", timeout=timeout,
     )
     if check and done.returncode != 0:
         sys.exit(f"{args} failed with {done.returncode}:\n{done.stdout[-4000:]}\n{done.stderr[-4000:]}")
@@ -249,12 +252,12 @@ def make(ctx, project, tag):
     upstream = "v4.37.0" if tag == "v4.37.1" else tag
     run(["git", "clone", "-q", "--depth", "1", "--branch", upstream,
          f"https://github.com/leanprover-community/{project}", base])
-    (base / "lean-toolchain").write_text(f"leanprover/lean4:{tag}\n")
+    write(base / "lean-toolchain", f"leanprover/lean4:{tag}\n")
     run([zan, "toolchain", "install", f"leanprover/lean4:{tag}"], cwd=base)
     lake = run([zan, "toolchain", "which", "lake"], cwd=base).stdout.strip()
     manifest = (base / "lake-manifest.json").read_bytes()
     # Lake clones the packages of the manifest when it loads the workspace.
-    run([lake, "env", "true"], cwd=base, env=lake_env(tag))
+    run([lake, "env", "lean", "--version"], cwd=base, env=lake_env(tag))
     if (base / "lake-manifest.json").read_bytes() != manifest:
         sys.exit("Lake changed lake-manifest.json")
     for package in json.loads(manifest)["packages"]:
@@ -266,17 +269,33 @@ def make(ctx, project, tag):
 
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", newline="\n") as file:
+    with open(path, "w", encoding="utf-8", newline="\n") as file:
         file.write(text)
 
 
 def remove(path):
     if path.exists():
-        shutil.rmtree(path)
+        shutil.rmtree(path, onerror=remove_read_only if os.name == "nt" else None)
+
+
+def remove_read_only(function, path, _):
+    """Git makes its object files read-only, and Windows then refuses to
+    remove them."""
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
 
 
 def replace(src, dst):
     remove(dst)
+    # Windows refuses for a moment if a program still has a file open.
+    for wait in (1, 5, 20):
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            time.sleep(wait)
     os.rename(src, dst)
 
 
@@ -592,7 +611,9 @@ class Editor:
 
 
 def read(path):
-    return path.read_text(encoding="utf-8")
+    """The text with its line ends, which are CRLF in a clone on Windows."""
+    with open(path, encoding="utf-8", newline="") as file:
+        return file.read()
 
 
 def write_keep(path, text):

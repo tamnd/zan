@@ -29,8 +29,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::ffi::OsString;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{MAIN_SEPARATOR, Path};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -299,19 +299,37 @@ impl Drop for StopOnPanic<'_> {
 }
 
 /// A path that Lake and the engine write the same: absolute, with no `/`
-/// at the end, and no empty, `.` or `..` part.
+/// at the end, and no empty, `.` or `..` part. On Windows it starts with
+/// the upper case letter of a drive, and has only `\`.
 fn is_plain_path(path: &str) -> bool {
-    path.len() > 1
-        && path.starts_with('/')
-        && path[1..]
-            .split('/')
+    let rest = if cfg!(windows) {
+        path.strip_prefix(|c: char| c.is_ascii_uppercase())
+            .and_then(|rest| rest.strip_prefix(":\\"))
+            .filter(|rest| !rest.contains('/'))
+    } else {
+        path.strip_prefix('/')
+    };
+    rest.is_some_and(|rest| {
+        rest.split(MAIN_SEPARATOR)
             .all(|part| !part.is_empty() && part != "." && part != "..")
+    })
 }
 
 /// `relPathFrom dir file`.
 fn rel_path_from(dir: &str, file: &str) -> Option<String> {
     let rest = file.strip_prefix(dir)?;
-    rest.strip_prefix('/').map(str::to_owned)
+    rest.strip_prefix(MAIN_SEPARATOR).map(str::to_owned)
+}
+
+/// Whether `name` is the environment variable `wanted`. On Windows, upper
+/// and lower case are the same.
+pub fn same_variable(name: &OsStr, wanted: impl AsRef<OsStr>) -> bool {
+    let wanted = wanted.as_ref();
+    if cfg!(windows) {
+        name.eq_ignore_ascii_case(wanted)
+    } else {
+        name == wanted
+    }
 }
 
 impl<'a> Ctx<'a> {
@@ -377,7 +395,7 @@ impl<'a> Ctx<'a> {
         let mut env: Vec<(OsString, OsString)> = config
             .env
             .iter()
-            .filter(|(k, _)| k != "LEAN_PATH")
+            .filter(|(k, _)| !same_variable(k, "LEAN_PATH"))
             .cloned()
             .collect();
         env.push(("LEAN_PATH".into(), lean_path.clone().into()));
@@ -839,7 +857,10 @@ impl<'a> Ctx<'a> {
                     log.push(LogEntry::new(Level::Error, text));
                     return Ok(Done::Failed(log));
                 };
-                let output = lean::parse_output(stdout, stderr, &node.rel_source);
+                // Here Lake writes the path with `/` on each system
+                // (`mkRelPathString`).
+                let file = node.rel_source.replace(MAIN_SEPARATOR, "/");
+                let output = lean::parse_output(stdout, stderr, &file);
                 let exit = lean::exit(run.code, &output);
                 log.extend(output);
                 if let lean::Exit::Failure(entry) = exit {
@@ -1068,6 +1089,22 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
+    fn plain_paths_of_windows_have_a_drive() {
+        assert!(is_plain_path(r"C:\w\a"));
+        for path in [
+            r"c:\w", r"C:\", r"C:\w\", r"C:\w/a", r"C:w", r"\w", r"\\s\w", "/w",
+        ] {
+            assert!(!is_plain_path(path), "{path}");
+        }
+        assert_eq!(
+            rel_path_from(r"C:\w", r"C:\w\A\B.lean").as_deref(),
+            Some(r"A\B.lean")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn plain_paths_are_absolute_and_normal() {
         assert!(is_plain_path("/w/a"));
         assert!(!is_plain_path("/w/a/"));
@@ -1077,6 +1114,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_relative_source_drops_the_package_directory() {
         assert_eq!(
             rel_path_from("/w", "/w/A/B.lean").as_deref(),

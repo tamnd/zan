@@ -272,7 +272,7 @@ pub enum Exit {
 /// Lake fails a module when `lean` exits with a code that is not 0 or logs
 /// an error. With code 1 and an error in the log, it adds nothing. Else it
 /// adds `Lean exited with code <code>`.
-pub fn exit(code: i32, output: &[LogEntry]) -> Exit {
+pub fn exit(code: u32, output: &[LogEntry]) -> Exit {
     let errors = output.iter().any(|e| e.level == Level::Error);
     if code == 1 && errors {
         Exit::Failure(None)
@@ -295,7 +295,7 @@ pub fn changed_text(source: &str) -> String {
 #[derive(Debug, Clone)]
 pub(crate) struct Run {
     /// The exit code. A signal gives 128 and its number.
-    pub(crate) code: i32,
+    pub(crate) code: u32,
     /// `SIGKILL` ended the process, and the engine did not send it. This
     /// is what the system does when it has no memory left.
     pub(crate) killed: bool,
@@ -354,12 +354,14 @@ pub(crate) fn spawn_text(lean: &Path, e: &std::io::Error) -> String {
     format!("failed to execute '{}': {e}", lean.display())
 }
 
+/// The code as Lean gives it to Lake, a `UInt32`.
 #[cfg(unix)]
-fn exit_code(status: std::process::ExitStatus) -> i32 {
+fn exit_code(status: std::process::ExitStatus) -> u32 {
     use std::os::unix::process::ExitStatusExt;
     status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+        .cast_unsigned()
 }
 
 #[cfg(unix)]
@@ -368,22 +370,22 @@ fn was_killed(status: std::process::ExitStatus) -> bool {
     status.signal() == Some(rustix::process::Signal::KILL.as_raw())
 }
 
+// Windows does not end a process when it has no memory left.
 #[cfg(not(unix))]
 fn was_killed(_status: std::process::ExitStatus) -> bool {
     false
 }
 
 #[cfg(not(unix))]
-fn exit_code(status: std::process::ExitStatus) -> i32 {
-    status.code().unwrap_or(1)
+fn exit_code(status: std::process::ExitStatus) -> u32 {
+    status.code().unwrap_or(1).cast_unsigned()
 }
 
 /// The path of `lean` that Lake runs: the `bin/lean` of the toolchain of
-/// the real path of `lake` (`findLakeLeanJointHome?` in
-/// `Lake/Config/InstallPath.lean`).
+/// `lake` (`findLakeLeanJointHome?` in `Lake/Config/InstallPath.lean`).
 pub fn lean_of_lake(lake: &Path) -> std::io::Result<PathBuf> {
-    let real = std::fs::canonicalize(lake)?;
-    let sysroot = real
+    let app = app_path(lake)?;
+    let sysroot = app
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| std::io::Error::other("lake has no toolchain directory"))?;
@@ -392,9 +394,38 @@ pub fn lean_of_lake(lake: &Path) -> std::io::Result<PathBuf> {
         .join(format!("lean{}", std::env::consts::EXE_SUFFIX)))
 }
 
+/// `IO.appPath` in the process of `lake`: its real path.
+#[cfg(not(windows))]
+fn app_path(lake: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(lake)
+}
+
+/// `IO.appPath` in the process of `lake`. On Windows this is the path that
+/// started the process, and the letter of the drive becomes lower case.
+#[cfg(windows)]
+fn app_path(lake: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(lake)?;
+    let text = absolute
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("the path of lake is not UTF-8"))?;
+    Ok(match text.split_at_checked(1) {
+        Some((drive, rest)) if rest.starts_with(':') => {
+            PathBuf::from(drive.to_ascii_lowercase() + rest)
+        }
+        _ => absolute,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn lean_is_beside_lake_with_a_lower_case_drive() {
+        let lean = lean_of_lake(Path::new(r"C:\Lean\bin\lake.exe")).unwrap();
+        assert_eq!(lean.to_str(), Some(r"c:\Lean\bin\lean.exe"));
+    }
 
     fn msg(severity: &str, caption: &str, data: &str) -> String {
         serde_json::json!({

@@ -241,7 +241,26 @@ mod os {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+mod os {
+    use super::{Process, System};
+    use crate::windows;
+
+    pub(crate) fn system() -> Option<System> {
+        windows::system().ok()
+    }
+
+    /// Windows gives no number for the pressure.
+    pub(super) fn has_pressure() -> bool {
+        false
+    }
+
+    pub(super) fn process(pid: u32) -> Option<Process> {
+        windows::memory(pid)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod os {
     use super::{Process, System};
 
@@ -321,7 +340,7 @@ mod tests {
         assert_eq!(system(3).min(system(5)), system(3));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn this_system_gives_its_memory() {
         let system = system().unwrap();

@@ -28,7 +28,8 @@ use serde_json::Value;
 use zan_hash::Hash;
 use zan_imports::Name;
 use zan_trace::{
-    BuildTrace, ExeInputs, Form, SCHEMA_VERSION, Toolchain, TraceFile, exe_trace, object_trace,
+    BuildTrace, ExeInputs, Form, SCHEMA_VERSION, Toolchain, TraceFile, exe_only_link_args,
+    exe_trace, object_trace,
 };
 
 use crate::admission::{Admission, Imports, Request};
@@ -83,6 +84,9 @@ pub struct Compiler {
     pub lib_dir: String,
     /// `LeanInstall.ccLinkStaticFlags`.
     pub link_flags: Vec<String>,
+    /// `LeanInstall.ccLinkSharedFlags`. Only an executable for Windows with
+    /// `supportInterpreter` needs them, so they are empty elsewhere.
+    pub shared_link_flags: Vec<String>,
 }
 
 /// An object file.
@@ -401,6 +405,7 @@ impl Native<'_> {
     fn link(&self, exe: &ExecutableFile) -> Result<Done, String> {
         let config = self.config;
         let macos = config.platform.contains("darwin");
+        let windows = config.platform.contains("windows");
         let target = macos.then(|| deployment_target(&config.env));
         let files = exe.objects.iter().map(|&o| &config.objects[o].file);
         let mut objects: Vec<(Hash, String)> = Vec::with_capacity(exe.objects.len());
@@ -422,7 +427,7 @@ impl Native<'_> {
             .ok_or_else(|| format!("zan cannot compute the trace of {}", exe.file))?;
         let output = Output {
             file: &exe.file,
-            ext: "",
+            ext: if windows { ".exe" } else { "" },
             trace,
             memory: MEMORY_OF_CLANG + size,
         };
@@ -431,7 +436,7 @@ impl Native<'_> {
             let rsp = format!("{}.rsp", exe.file);
             Command {
                 args: vec!["-o".to_owned(), exe.file.clone(), format!("@{rsp}")],
-                rsp: Some((rsp, rsp_text(&link_args(compiler, exe, &files)))),
+                rsp: Some((rsp, rsp_text(&link_args(compiler, exe, &files, windows)))),
                 var: target
                     .clone()
                     .map(|target| ("MACOSX_DEPLOYMENT_TARGET", target)),
@@ -645,16 +650,24 @@ fn compile_args(compiler: &Compiler, object: &ObjectFile) -> Vec<String> {
 
 /// `mkLeanLinkArgs` for an executable with no libraries besides the ones of
 /// Lean.
-fn link_args(compiler: &Compiler, exe: &ExecutableFile, objects: &[&str]) -> Vec<String> {
-    let mut args: Vec<String> = objects.iter().map(|&o| o.to_owned()).collect();
-    // `LeanExe.exeOnlyLinkArgs`.
-    if exe.interpreter {
-        args.push("-rdynamic".to_owned());
-    }
+fn link_args(
+    compiler: &Compiler,
+    exe: &ExecutableFile,
+    objects: &[&str],
+    windows: bool,
+) -> Vec<String> {
+    let only = exe_only_link_args(windows, exe.interpreter);
+    let args = objects.iter().chain(only);
+    let mut args: Vec<String> = args.map(|&a| a.to_owned()).collect();
     args.extend_from_slice(&exe.weak_args);
     args.extend_from_slice(&exe.args);
     args.extend(["-L".to_owned(), compiler.lib_dir.clone()]);
-    args.extend_from_slice(&compiler.link_flags);
+    // `LeanExe.sharedLean`.
+    args.extend_from_slice(if windows && exe.interpreter {
+        &compiler.shared_link_flags
+    } else {
+        &compiler.link_flags
+    });
     args
 }
 

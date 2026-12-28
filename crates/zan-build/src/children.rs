@@ -3,6 +3,7 @@
 //! With `fail_fast`, the first module that fails stops the build
 //! ([`Children::stop`]): no new process starts, and the running ones get
 //! `SIGTERM`. A process that still runs after [`GRACE`] gets `SIGKILL`.
+//! Windows has no such signals, so the engine ends the processes at once.
 //! Lake lets the running processes finish.
 
 use std::io::{self, Read as _};
@@ -172,9 +173,10 @@ fn wait(child: &mut Child) -> io::Result<(ExitStatus, Usage)> {
     Ok((ExitStatus::from_raw(status), usage))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn wait(child: &mut Child) -> io::Result<(ExitStatus, Usage)> {
-    Ok((child.wait()?, Usage::default()))
+    let status = child.wait()?;
+    Ok((status, crate::windows::usage(child)))
 }
 
 /// How to end a process.
@@ -209,13 +211,72 @@ fn is_stopped(status: ExitStatus) -> bool {
     status.signal().is_some_and(|n| signals.contains(&n))
 }
 
-// The engine does not run on Windows, so the processes just finish here.
-#[cfg(not(unix))]
-fn signal(_ids: &[u32], _end: End) {}
+/// The exit code of a process that [`signal`] ends. Windows gives the same
+/// code to a program that stops at Ctrl+C (`STATUS_CONTROL_C_EXIT`).
+#[cfg(windows)]
+const STOPPED: u32 = 0xC000_013A;
 
-#[cfg(not(unix))]
-fn is_stopped(_status: ExitStatus) -> bool {
-    false
+#[cfg(windows)]
+fn signal(ids: &[u32], _end: End) {
+    // The handle of the child is open until the engine waited for it, so
+    // the ID does not go to another process.
+    for &id in ids {
+        crate::windows::terminate(id, STOPPED);
+    }
+}
+
+/// Whether [`signal`] ended the process.
+#[cfg(windows)]
+fn is_stopped(status: ExitStatus) -> bool {
+    status.code().map(i32::cast_unsigned) == Some(STOPPED)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn cmd(script: &str) -> Command {
+        let mut command = Command::new("cmd");
+        command.args(["/D", "/C", script]);
+        command
+    }
+
+    #[test]
+    fn a_process_gives_its_output_and_what_it_used() {
+        let children = Children::default();
+        let output = children
+            .run(&mut cmd("echo out& echo err>&2& exit 3"), &|_| ())
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"out\r\n");
+        assert_eq!(output.stderr, b"err\r\n");
+        let usage = output.usage;
+        assert!(usage.user.is_some() && usage.system.is_some());
+        let memory = usage.peak_memory.unwrap();
+        assert!((100_000..1_000_000_000).contains(&memory), "{memory}");
+    }
+
+    #[test]
+    fn a_stop_ends_the_running_process_and_lets_no_other_start() {
+        let children = Children::default();
+        let mut ping = Command::new("ping");
+        ping.args(["-n", "600", "127.0.0.1"]);
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| children.run(&mut ping, &|_| ()));
+            while children.lock().running.is_empty() {
+                std::thread::yield_now();
+            }
+            children.stop();
+            assert!(run.join().unwrap().unwrap().is_none());
+        });
+        assert!(children.run(&mut cmd("exit 0"), &|_| ()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_process_that_ends_by_itself_is_not_stopped() {
+        assert!(!is_stopped(cmd("exit 1").status().unwrap()));
+    }
 }
 
 #[cfg(all(test, unix))]

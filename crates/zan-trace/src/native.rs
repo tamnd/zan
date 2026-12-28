@@ -354,6 +354,23 @@ pub struct ExeInputs<'a> {
     pub deployment_target: Option<&'a str>,
 }
 
+/// `LeanExe.exeOnlyLinkArgs`: the arguments that Lake gives to the linker
+/// only for an executable. On Windows they link a manifest, so that the
+/// executable can use Unicode paths.
+pub fn exe_only_link_args(windows: bool, interpreter: bool) -> &'static [&'static str] {
+    if windows {
+        &[
+            "-Wl,--whole-archive",
+            "-lleanmanifest",
+            "-Wl,--no-whole-archive",
+        ]
+    } else if interpreter {
+        &["-rdynamic"]
+    } else {
+        &[]
+    }
+}
+
 /// The trace of an executable with these object files, or `None` for a tag
 /// that zan did not compare with real traces.
 pub fn exe_trace(
@@ -361,18 +378,7 @@ pub fn exe_trace(
     objects: impl IntoIterator<Item = (Hash, String)>,
 ) -> Option<BuildTrace> {
     let windows = inputs.platform.contains("windows");
-    // `LeanExe.exeOnlyLinkArgs`.
-    let only: &[&str] = if windows {
-        &[
-            "-Wl,--whole-archive",
-            "-lleanmanifest",
-            "-Wl,--no-whole-archive",
-        ]
-    } else if inputs.interpreter {
-        &["-rdynamic"]
-    } else {
-        &[]
-    };
+    let only = exe_only_link_args(windows, inputs.interpreter);
     let only: Vec<String> = only.iter().map(|a| (*a).to_owned()).collect();
     let lean = lean_trace(inputs.toolchain);
     let platform = BuildTrace::of_hash(Hash::of_str(inputs.platform), inputs.platform);
