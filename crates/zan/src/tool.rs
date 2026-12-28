@@ -128,6 +128,70 @@ fn run_tool(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<ExitCode, Diagnostic> {
+    let ready = match prepare(ask, consent, "`zan tool run`", global, out)? {
+        Prepared::Ready(ready) => ready,
+        Prepared::End(code) => return Ok(code),
+    };
+    let mut command = Command::new(&ready.program);
+    command.args(args).current_dir(&ready.cwd);
+    for (name, value) in ready.env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    #[cfg(unix)]
+    ready
+        .lock
+        .keep_over_exec()
+        .map_err(|e| io_error("keep the lock", ready.lock.path(), e))?;
+    let done = proxy::exec(command);
+    drop(ready.lock);
+    done
+}
+
+/// A tool that can start.
+pub(crate) struct Ready {
+    /// The tool stays in the store while this lives.
+    pub(crate) lock: LockFile,
+    pub(crate) program: PathBuf,
+    /// The changes of `lake env` in the project.
+    pub(crate) env: Changes,
+    /// The directory of the user.
+    pub(crate) cwd: PathBuf,
+}
+
+pub(crate) enum Prepared {
+    Ready(Box<Ready>),
+    /// The user stopped zan or said no, and saw it.
+    End(ExitCode),
+}
+
+/// The REPL of leanprover-community for the project. zan builds it if this
+/// is the first use. `command` is for messages.
+pub(crate) fn repl(
+    command: &str,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Prepared, Diagnostic> {
+    let ask = Ask::parse("repl", None, global)?;
+    // The REPL is a known tool, so there is no question.
+    let consent = Consent {
+        yes: false,
+        can_ask: false,
+    };
+    prepare(&ask, consent, command, global, out)
+}
+
+/// Build the tool if it is not in the store, and find the environment of
+/// the project.
+fn prepare(
+    ask: &Ask,
+    consent: Consent,
+    command: &str,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Prepared, Diagnostic> {
     let cx = Context::new(global)?;
     let root = match zan_workspace::find_root(&cx.cwd, global.project.as_deref()) {
         Ok(found) => Some(found.dir),
@@ -136,7 +200,7 @@ fn run_tool(
     };
     if let Some(root) = &root {
         // `lake env` writes the manifest if there is none.
-        crate::build::hold(root, global, "`zan tool run`")?;
+        crate::build::hold(root, global, command)?;
     }
     // The toolchain is the one of the project, also with `--project`.
     let base = GlobalArgs {
@@ -170,33 +234,24 @@ fn run_tool(
         }
         match job.build(&dir)? {
             Built::Done => {}
-            Built::Stopped => return Ok(Exit::Interrupted.into()),
+            Built::Stopped => return Ok(Prepared::End(Exit::Interrupted.into())),
             Built::Refused => {
                 out.summary("zan built nothing");
-                return Ok(Exit::Failure.into());
+                return Ok(Prepared::End(Exit::Failure.into()));
             }
         }
     };
-
-    let mut command = Command::new(&program);
-    command.args(args).current_dir(&cx.cwd);
     let env = environment(root.as_deref(), &base);
     // After a build, a signal only sets the flag of `stopped`.
     if child::stopped() {
-        return Ok(Exit::Interrupted.into());
+        return Ok(Prepared::End(Exit::Interrupted.into()));
     }
-    for (name, value) in env? {
-        match value {
-            Some(value) => command.env(name, value),
-            None => command.env_remove(name),
-        };
-    }
-    #[cfg(unix)]
-    lock.keep_over_exec()
-        .map_err(|e| io_error("keep the lock", lock.path(), e))?;
-    let done = proxy::exec(command);
-    drop(lock);
-    done
+    Ok(Prepared::Ready(Box::new(Ready {
+        lock,
+        program,
+        env: env?,
+        cwd: cx.cwd,
+    })))
 }
 
 /// The number of a Lean version release, for a sort.

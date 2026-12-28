@@ -40,6 +40,7 @@ zan-manifest.workspace = true
 zan-output.workspace = true
 zan-pack.workspace = true
 zan-plan.workspace = true
+zan-pool.workspace = true
 zan-probe.workspace = true
 zan-reservoir.workspace = true
 zan-resolver.workspace = true

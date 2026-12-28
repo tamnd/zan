@@ -19,4 +19,4 @@ mod name;
 mod parse;
 
 pub use name::{Name, Part};
-pub use parse::{Header, Import, ParseError, parse};
+pub use parse::{Header, Import, ParseError, parse, parse_with_end};

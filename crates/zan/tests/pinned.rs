@@ -169,6 +169,10 @@ const ROWS: &[Row] = &[
         changes: false,
         ..row("tool run", &["tool", "run", "repl"], Start::NoManifest)
     },
+    Row {
+        changes: false,
+        ..row("pool", &["pool"], Start::NoManifest)
+    },
     // The toolchain stays, and Mathlib gives a new manifest.
     Row {
         changes: false,

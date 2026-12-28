@@ -392,9 +392,9 @@ fn config(
     })
 }
 
-/// The memory that the engine can use: `--mem`, else 80% of the memory that
+/// The memory that Lean processes can use: `--mem`, else 80% of the memory that
 /// is free.
-fn memory(set: Option<MemLimit>) -> zan_build::Limit {
+pub(crate) fn memory(set: Option<MemLimit>) -> zan_build::Limit {
     match set {
         Some(MemLimit::Bytes(bytes)) => zan_build::Limit::Bytes(bytes),
         Some(MemLimit::Percent(percent)) => zan_build::Limit::Percent(percent),
