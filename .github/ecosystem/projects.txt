@@ -1,0 +1,55 @@
+# The projects of the weekly check (.github/ecosystem/check.py), one GitHub
+# repository on each line. The check takes the newest commit of the default
+# branch. All are public, and most are on Reservoir.
+
+# With no Mathlib
+leanprover-community/batteries
+leanprover-community/aesop
+leanprover-community/ProofWidgets4
+leanprover-community/quote4
+leanprover-community/plausible
+leanprover-community/import-graph
+leanprover-community/LeanSearchClient
+leanprover-community/repl
+leanprover-community/lean-auto
+leanprover-community/duper
+leanprover-community/lean4-metaprogramming-book
+leanprover/lean4-cli
+leanprover/lean4export
+leanprover/leansqlite
+leanprover/doc-gen4
+leanprover/verso
+leanprover/comparator
+leanprover/Pantograph
+digama0/lean4lean
+fgdorais/lean4-parser
+argumentcomputer/LSpec
+strata-org/Strata
+Verilean/sparkle
+verse-lab/veil
+verse-lab/Lentil
+palladin/lean-linq
+google/lean-virtio
+plclub/sf-in-lean
+
+# With Mathlib
+leanprover-community/LeanProject
+leanprover-community/mathematics_in_lean
+leanprover-community/NNG4
+leanprover-community/flt-regular
+leanprover-community/physlib
+leanprover-community/con-nf
+leanprover-community/sphere-eversion
+leanprover/cslib
+leanprover/TensorLib
+teorth/analysis
+teorth/pfr
+dwrensha/compfiles
+sdiehl/zero-to-qed
+eric-wieser/lean-matrix-cookbook
+YaelDillies/cam-combi
+vihdzp/combinatorial-games
+emilyriehl/infinity-cosmos
+Verified-zkEVM/CompPoly
+girving/interval
+ImperialCollegeLondon/FLT
