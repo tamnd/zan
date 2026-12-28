@@ -55,6 +55,11 @@ plan again, say that Lake does the build because of `Pre`, and Lake must
 build it all: the exit code is 0 and `lake build --no-build` finds nothing
 to build.
 
+The case "auto" runs zan with `--engine auto`. zan must build the project
+from nothing and after a change, answer "Up to date" when there is nothing
+to do, and give a library with `precompileModules` to Lake with no note. With
+`--verbose` there is a note.
+
 Each file that differs is in the table with its reason, and its diff is in
 OUT/diffs. A file that also differs between the two clean Lake builds does
 not fail the case, but the table lists it with that reason. Each other
@@ -67,7 +72,7 @@ SIGKILL to the group when a given number of modules is built. Then a real
 build --no-build` must find nothing to build, and each file must be the same
 as after a clean Lake build.
 
-On Windows, only the cases of the projects `w` and `exe` run. The other
+On Windows, only the cases of the projects `w` and `exe` and "auto" run. The other
 cases use locks and signals of Unix.
 """
 
@@ -134,17 +139,18 @@ def main():
         unstable.update((prefix, path) for path in known)
         print(row, flush=True)
         rows.append(row)
+    for name, check in [("auto", auto)] + ([] if WINDOWS else [("stale plan", stale_plan)]):
+        row = {"case": name}
+        try:
+            check(zan, lake, src, work / "case", row)
+            row["result"] = "pass"
+        except Failure as e:
+            row["result"] = f"FAIL: {e}"
+        print(row, flush=True)
+        rows.append(row)
     if WINDOWS:
         finish(out, tag, rows, [], unstable, None)
         return
-    row = {"case": "stale plan"}
-    try:
-        stale_plan(zan, lake, src, work / "case", row)
-        row["result"] = "pass"
-    except Failure as e:
-        row["result"] = f"FAIL: {e}"
-    print(row, flush=True)
-    rows.append(row)
 
     slow_src = work / "src-slow"
     loops = calibrate(lean, work / "calibrate")
@@ -540,6 +546,49 @@ def side(zan, lake, src, case, variant, edit, use_zan):
     result["no-build"] = run([lake, "build", "--no-build"], cwd=w, env=lake_env(), check=False).returncode
     result["wfail"] = run([lake, "build", "--wfail"], cwd=w, env=lake_env(), check=False).returncode
     return result
+
+
+def auto(zan, lake, src, case, row):
+    """Build with `--engine auto`: zan builds what it can, and Lake does the
+    rest with no note."""
+    fresh(src, case)
+    w = case / "w"
+
+    def build(*args):
+        done = run([zan, "build", "--engine", "auto", *args], cwd=w, env=zan_env(), check=False)
+        log = done.stdout + done.stderr
+        if done.returncode != 0:
+            raise Failure(f"zan build {args} exited with {done.returncode}: {log}")
+        if (FALLBACK in log) != ("--verbose" in args):
+            raise Failure(f"zan build {args}: only --verbose has the note about Lake: {log}")
+        return log
+
+    log = build("--verify-with-lake")
+    first, _ = counts(log)
+    if not first or "Lake agrees" not in log:
+        raise Failure(f"zan did not build from nothing: {log}")
+    log = build()
+    if "Up to date (" not in log or counts(log)[0] is not None:
+        raise Failure(f"zan did not say that all is up to date: {log}")
+    edit_b(case)
+    log = build()
+    built, up = counts(log)
+    if not (built and up):
+        raise Failure(f"zan did not build only the change: {log}")
+    row["zan"] = f"{first} built, up to date, {built} built after a change, then Lake"
+
+    lakefile = w / "lakefile.toml"
+    lakefile.write_text(lakefile.read_text() + '\n[[lean_lib]]\nname = "Pre"\nprecompileModules = true\n')
+    write(w / "Pre.lean", "def pre : Nat := 1\n")
+    log = build("Pre")
+    if counts(log)[0] is not None:
+        raise Failure(f"Lake must build Pre: {log}")
+    build("--verbose", "Pre")
+    no_build = run([lake, "build", "--no-build", "Pre"], cwd=w, env=lake_env(), check=False).returncode
+    row["codes"] = f"0/{no_build}/"
+    row["files"] = len(build_files(case, ["w", "dep"]))
+    if no_build != 0:
+        raise Failure(f"lake build --no-build exited with {no_build}")
 
 
 def stale_plan(zan, lake, src, case, row):

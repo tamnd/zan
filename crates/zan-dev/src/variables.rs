@@ -39,7 +39,7 @@ pub(crate) const VARIABLES: &[Variable] = &[
     variable(
         "ZAN_BUILD_ENGINE",
         "ENGINE",
-        "What builds the modules: `lake`, or the preview `native`",
+        "What builds the modules: `lake`, or the previews `auto` and `native`",
     )
     .or("--engine"),
     variable(

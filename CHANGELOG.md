@@ -2,6 +2,12 @@
 
 All notable changes to zan are in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). zan uses [Semantic Versioning](https://semver.org/). Before 1.0, a minor release can contain breaking changes. We list each breaking change under "Breaking".
 
+## Unreleased
+
+### Added
+
+- `zan build --engine auto` is a new preview: zan builds the project itself when it can, and Lake does the rest. Unlike `--engine native`, it does not print a note each time that Lake does the build, and a build that is up to date is as fast as without the option.
+
 ## 0.6.0 - 2026-12-29
 
 This release is about trust. Each release of zan now has a signature and a list of its parts, and you can build the Linux programs yourself and compare them. If GitHub does not answer, zan installs and updates from a second server. The preview build engine works with five versions of Lean, and on Windows too.

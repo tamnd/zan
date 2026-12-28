@@ -798,22 +798,27 @@ pub struct BuildArgs {
 /// The program that builds the modules in `zan build`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum EngineArg {
+    /// zan builds the modules itself when it can. If not, Lake builds them.
+    /// This is a preview.
+    Auto,
     /// Lake builds the modules.
     Lake,
-    /// zan builds the modules itself. This is a preview for Linux and macOS.
+    /// The same as `auto`, but zan also says why Lake does a build, and
+    /// looks at each module of a build that is up to date. This is a preview.
     Native,
 }
 
 /// The options of `zan build` and `zan run` for the engine.
 #[derive(Debug, Clone, Copy, Args)]
 pub struct EngineArgs {
-    /// What builds the modules. The default is `lake`. `native` is a
-    /// preview: it writes the same files as Lake, and Lake still does the
-    /// builds that it does not know. `ZAN_BUILD_ENGINE` does the same.
+    /// What builds the modules. The default is `lake`. With `auto`, a
+    /// preview, zan builds them itself and writes the same files as Lake.
+    /// Lake still does the builds that zan does not know. `ZAN_BUILD_ENGINE`
+    /// does the same.
     #[arg(long, value_enum, value_name = "ENGINE")]
     pub engine: Option<EngineArg>,
-    /// After a build with `--engine native`, ask Lake if it would build
-    /// something again, and fail if it would.
+    /// After a build with `--engine auto` or `--engine native`, ask Lake if
+    /// it would build something again, and fail if it would.
     #[arg(long)]
     pub verify_with_lake: bool,
 }
