@@ -60,7 +60,7 @@ mod warnings;
 mod windows;
 
 pub use children::Usage;
-pub use config::{Config, Library, Package, Target};
+pub use config::{Config, Library, Package, Target, different, library_of};
 pub use engine::{Event, Killed, Kind, Outcome, Summary, Timing, build, same_variable};
 pub use error::Error;
 pub use lean::{Level, LogEntry};

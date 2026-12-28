@@ -395,6 +395,31 @@ def link_error(case):
     extern(case, '"w_no_such_symbol"')
 
 
+def share(case, names, first):
+    """Add the libraries `names`. `Main` has the root of an executable, and
+    each other one has the modules under `W`. Lake builds them after the
+    other targets, or before them."""
+    path = case / "w" / "lakefile.toml"
+    more = ", ".join(f'"{name}"' for name in names)
+    old, new = ("defaultTargets = [", f"defaultTargets = [{more}, ") if first else ('"tool"]', f'"tool", {more}]')
+    text = path.read_text()
+    if old not in text:
+        raise Failure(f"{path} has no {old}")
+    text = text.replace(old, new, 1)
+    for name in names:
+        globs = "" if name == "Main" else 'globs = ["W.+"]\n'
+        text += f'\n[[lean_lib]]\nname = "{name}"\n{globs}'
+    path.write_text(text)
+
+
+def shared(case):
+    share(case, ["Parts", "Main"], first=False)
+
+
+def shared_first(case):
+    share(case, ["Parts", "Main", "More"], first=True)
+
+
 # The name, a change before the first build, and a change after a Lake
 # build. With a change after, the measured build starts from that state.
 CASES = [
@@ -414,6 +439,8 @@ EXE_CASES = [
     ("C error", c_error, None),
     ("C error after a build", None, c_error),
     ("link error", link_error, None),
+    ("shared modules", shared, None),
+    ("shared modules, first", shared_first, None),
 ]
 
 

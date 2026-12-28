@@ -7,8 +7,10 @@
 //! `src/lake/Lake` of each tag.
 //!
 //! Lake finds the module of an import by its name only. In each package,
-//! the last library that can build the module has it. An import that no
-//! package has, such as `Init`, does not enter the trace. zan gives
+//! the last library that can build the module has it. A target can name the
+//! module through another library of the package. zan knows the module only
+//! if both libraries have the same settings. An import that no package
+//! has, such as `Init`, does not enter the trace. zan gives
 //! [`Unknown::Ambiguous`] if more than one package has the module: Lake
 //! then compares the modules of the packages before it takes the first.
 //!
@@ -40,6 +42,7 @@ use crate::module::{
     ExtraDep, ModuleInput, Outcome, Toolchain, Unknown, module_trace, postpones_compile,
     recorded_extra_dep,
 };
+use crate::name;
 use crate::native::{ExeLink, Native};
 use crate::options::LeanOptions;
 use crate::probe::{self, Fact, Kept, Seen};
@@ -183,6 +186,33 @@ impl Library {
             && *unknown == other.unknown
             && *hidden == other.hidden
             && *checkout == other.checkout
+    }
+
+    /// Whether zan can tell what Lake does with a module that this library
+    /// and `other` of the same package have. Lake builds it once, for the
+    /// target that comes first, so all settings must be the same. The
+    /// libraries must also bring no modules: with a precompiled library,
+    /// the library of a module says which shared libraries Lake links.
+    fn can_share(&self, other: &Library) -> bool {
+        self.builds_like(other)
+            && self.requires_module_system == other.requires_module_system
+            && self.allow_non_modules == other.allow_non_modules
+            && self.native.compiles_like(&other.native)
+            && !self.brings_modules()
+    }
+
+    /// `LeanLib.getModuleArray`: the modules of the globs, in the order of
+    /// Lake. From v4.38 Lake sorts them with `Name.lt`. Before, they have the
+    /// order of the directory entries.
+    pub fn modules(&self, epoch: Option<Epoch>) -> Vec<Name> {
+        let mut modules = Vec::new();
+        for glob in &self.globs {
+            glob.modules(&self.src_dir, &mut modules);
+        }
+        if epoch == Some(Epoch::V4_38) {
+            modules.sort_by(name::cmp);
+        }
+        modules
     }
 
     /// Whether a build of a module of this library, or of an importer of
@@ -916,9 +946,11 @@ fn library_modules(
         out.push(id);
         let node = &mut nodes[id];
         if let Some((op, ol)) = node.owner.filter(|&o| o != (p, LibId::Lib(l))) {
-            let other = &ws.packages[op].library(ol).name;
-            let why = Unknown::Ambiguous(format!("two libraries: {other} and {}", lib.name));
-            node.problem.get_or_insert(why);
+            let other = ws.packages[op].library(ol);
+            if op != p || !lib.can_share(other) {
+                let what = format!("two libraries: {} and {}", other.name, lib.name);
+                node.problem.get_or_insert(Unknown::Ambiguous(what));
+            }
         }
     }
     out

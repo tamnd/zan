@@ -69,6 +69,72 @@ impl Library {
                     && self.globs.iter().any(|g| g.matches(root))
             })
     }
+
+    /// Whether the engine builds a module the same in this library and in
+    /// `other`: all settings but the name, the roots and the globs are the
+    /// same.
+    pub fn builds_like(&self, other: &Library) -> bool {
+        let Library {
+            name: _,
+            src_dir,
+            roots: _,
+            globs: _,
+            options,
+            lean_args,
+            weak_lean_args,
+            platform_independent,
+            lake_only,
+            extra_dep,
+            requires_module_system,
+            allow_non_modules,
+        } = self;
+        *src_dir == other.src_dir
+            && *options == other.options
+            && *lean_args == other.lean_args
+            && *weak_lean_args == other.weak_lean_args
+            && *platform_independent == other.platform_independent
+            && *lake_only == other.lake_only
+            && *extra_dep == other.extra_dep
+            && *requires_module_system == other.requires_module_system
+            && *allow_non_modules == other.allow_non_modules
+    }
+}
+
+/// The indices of the package and of the library that has `module`: `None`
+/// if no library has it.
+///
+/// Lake builds a module of a package one time, with the settings of the
+/// library that asks for it first. So if more than one library has the
+/// module, all must be in one package and build it the same. Then this is
+/// the last one, as in `Package.findModule?`. Else it is an error.
+pub fn library_of(packages: &[Package], module: &Name) -> Result<Option<(usize, usize)>, String> {
+    let mut found: Option<(usize, usize)> = None;
+    for (p, package) in packages.iter().enumerate() {
+        for (l, lib) in package.libs.iter().enumerate() {
+            if !lib.is_buildable(module) {
+                continue;
+            }
+            if let Some((q, k)) = found {
+                let other = &packages[q].libs[k];
+                if q != p {
+                    return Err(format!(
+                        "the packages {} and {} both have {module}",
+                        packages[q].name, package.name
+                    ));
+                }
+                if !lib.builds_like(other) {
+                    return Err(different(module, &other.name, &lib.name));
+                }
+            }
+            found = Some((p, l));
+        }
+    }
+    Ok(found)
+}
+
+/// Why the engine does not build a module that two targets have.
+pub fn different(module: &Name, one: &Name, other: &Name) -> String {
+    format!("{one} and {other} both have {module}, with different settings")
 }
 
 /// A package of the workspace.
@@ -111,7 +177,8 @@ pub struct Config {
     /// The packages in the order of Lake's `Workspace.packages`: the root
     /// first. Lake writes `LEAN_PATH` from this order.
     pub packages: Vec<Package>,
-    /// The modules to build. The engine also builds their imports.
+    /// The modules to build. The engine also builds their imports. The order
+    /// has an effect: it decides which library the trace of a module names.
     pub targets: Vec<Target>,
     /// The `lean` to run (see [`crate::lean::lean_of_lake`]).
     pub lean: PathBuf,
@@ -199,6 +266,48 @@ mod tests {
         let l = lib(&["A"], vec![Glob::Submodules(Name::parse("A.X"))]);
         assert!(l.is_buildable(&Name::parse("A.X.Y")));
         assert!(!l.is_buildable(&Name::parse("A.B")));
+    }
+
+    fn package(name: &str, libs: Vec<Library>) -> Package {
+        Package {
+            name: Name::parse(name),
+            id: None,
+            dir: "/w".into(),
+            lib_dir: "/w/.lake/build/lib/lean".into(),
+            ir_dir: "/w/.lake/build/ir".into(),
+            libs,
+        }
+    }
+
+    #[test]
+    fn libraries_with_the_same_settings_can_share_a_module() {
+        let named = |name: &str, glob| Library {
+            name: Name::parse(name),
+            ..lib(&[name], vec![glob])
+        };
+        let all = || named("A", Glob::One(Name::parse("A")));
+        let part = || named("A.B", Glob::Submodules(Name::parse("A.B")));
+        let of = |packages: &[Package], module| library_of(packages, &Name::parse(module));
+
+        let same = [package("p", vec![all(), part()])];
+        assert_eq!(of(&same, "A.C"), Ok(Some((0, 0))));
+        assert_eq!(of(&same, "A.B.C"), Ok(Some((0, 1))));
+        assert_eq!(of(&same, "B"), Ok(None));
+
+        let mut other = part();
+        other.weak_lean_args.push("-DmaxRecDepth=2".into());
+        let different = [package("p", vec![all(), other])];
+        assert_eq!(of(&different, "A.C"), Ok(Some((0, 0))));
+        assert_eq!(
+            of(&different, "A.B.C").unwrap_err(),
+            "A and A.B both have A.B.C, with different settings"
+        );
+
+        let two = [package("p", vec![all()]), package("q", vec![part()])];
+        assert_eq!(
+            of(&two, "A.B.C").unwrap_err(),
+            "the packages p and q both have A.B.C"
+        );
     }
 
     #[test]
