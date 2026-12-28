@@ -259,6 +259,11 @@ jobs:
           command: check advisories bans licenses sources
       - name: Collect the licenses for the release archives
         run: python3 installer/third-party-licenses.py "${RUNNER_TEMP}/licenses.txt"
+      - name: List the crates for security scanners
+        run: |
+          python3 installer/sbom.py "${RUNNER_TEMP}/zan.cdx.json"
+          python3 installer/sbom.py "${RUNNER_TEMP}/again.cdx.json"
+          cmp "${RUNNER_TEMP}/zan.cdx.json" "${RUNNER_TEMP}/again.cdx.json"
 
   typos:
     name: Spelling
