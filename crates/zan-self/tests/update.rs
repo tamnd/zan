@@ -5,6 +5,8 @@
 mod common;
 #[path = "../../zan-http/tests/common/server.rs"]
 mod server;
+#[path = "common/sign.rs"]
+mod sign;
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,6 +15,7 @@ use std::time::Duration;
 
 use common::{Install, fake_zan, tar_gz};
 use server::{Reply, Server};
+use sign::Signer;
 use zan_errors::Code;
 use zan_fetch::Sha256;
 use zan_http::{Client, Config};
@@ -42,6 +45,16 @@ fn v(text: &str) -> Version {
 /// `/releases`, and the files are at `/download/v<version>/<file>`.
 /// `bad_sum` gives a wrong checksum for that version.
 fn serve(versions: &[&str], bad_sum: Option<&str>) -> Server {
+    serve_signed(versions, bad_sum, |_, _| None)
+}
+
+/// The same with the signature that `sign` gives for a version and its
+/// checksum file.
+fn serve_signed(
+    versions: &[&str],
+    bad_sum: Option<&str>,
+    sign: impl Fn(&str, &[u8]) -> Option<String>,
+) -> Server {
     let asset = zan_self::archive_name(TARGET);
     let member = zan_self::binary_member(TARGET);
     let mut files: HashMap<String, Vec<u8>> = HashMap::new();
@@ -58,6 +71,12 @@ fn serve(versions: &[&str], bad_sum: Option<&str>) -> Server {
             Sha256::of(&archive)
         };
         let sums = format!("{sum}  {asset}\n{}  zan-other.zip\n", Sha256::of(b"x"));
+        if let Some(signature) = sign(version, sums.as_bytes()) {
+            files.insert(
+                format!("/download/v{version}/{}", zan_self::SIGNATURE),
+                signature.into_bytes(),
+            );
+        }
         files.insert(
             format!("/download/v{version}/sha256.sum"),
             sums.into_bytes(),
@@ -93,6 +112,7 @@ fn source(server: &Server) -> Source {
         download: server.url("/download"),
         token: None,
         latest: None,
+        key: zan_self::RELEASE_KEY.into(),
     }
 }
 
@@ -247,6 +267,73 @@ fn bad_checksum_changes_nothing() {
     assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.1.0"));
     assert!(same_file(&install.exe(), &install.bin.join("lean")));
     assert_eq!(fs::read_dir(&install.bin).unwrap().count(), 3);
+}
+
+/// Update from 0.5.0 to 0.6.0 with the public key `key`.
+fn update_signed(install: &Install, server: &Server, key: &str) -> Result<zan_self::Update, Error> {
+    let source = Source {
+        key: key.into(),
+        ..source(server)
+    };
+    update(
+        &client(),
+        &source,
+        &install.home,
+        &install.exe(),
+        &v("0.5.0"),
+        &UpdateOptions::default(),
+    )
+}
+
+#[test]
+fn a_signed_release_installs() {
+    let install = Install::new("0.5.0");
+    let signer = Signer::new();
+    let server = serve_signed(&["0.6.0"], None, |version, sums| {
+        Some(signer.sign(version, sums))
+    });
+    let result = update_signed(&install, &server, &signer.key).unwrap();
+    assert_eq!(result.to, v("0.6.0"));
+    assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.6.0"));
+}
+
+#[test]
+fn a_release_without_a_good_signature_changes_nothing() {
+    let signer = Signer::new();
+    let other = Signer::new();
+    let refused = |sign: &dyn Fn(&str, &[u8]) -> Option<String>, wanted: &str| {
+        let install = Install::new("0.5.0");
+        let server = serve_signed(&["0.6.0"], None, sign);
+        let err = update_signed(&install, &server, &signer.key).unwrap_err();
+        assert!(matches!(err, Error::Signature { .. }), "{err}");
+        assert_eq!(err.code(), Code::VerifyFailed);
+        assert_eq!(
+            err.to_string(),
+            format!("the signature of zan 0.6.0 is not valid: {wanted}")
+        );
+        assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.5.0"));
+        // zan does not download the archive.
+        assert_eq!(downloads(&server), 2);
+    };
+    refused(&|_, _| None, "the release has no `sha256.sum.minisig`");
+    refused(
+        &|_, _| Some("<html></html>".into()),
+        "it is not a signature of minisign",
+    );
+    refused(
+        &|version, sums| Some(other.sign(version, sums)),
+        "it is from a different key",
+    );
+    // The signature of another checksum file.
+    refused(
+        &|version, _| Some(signer.sign(version, b"other sums")),
+        "it is not the signature of this checksum file",
+    );
+    // An old release in the place of the new one.
+    refused(
+        &|_, sums| Some(signer.sign("0.5.9", sums)),
+        "it is for `zan 0.5.9`, not for `zan 0.6.0`",
+    );
 }
 
 #[test]

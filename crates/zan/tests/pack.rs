@@ -24,9 +24,12 @@ use zan_pack::{
 use zan_version::Channel;
 
 mod common;
+#[path = "../../zan-self/tests/common/sign.rs"]
+mod sign;
 #[path = "../../zan-fetch/tests/common/mod.rs"]
 mod tar_writer;
 
+use sign::Signer;
 use tar_writer::Tar;
 
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
@@ -226,7 +229,14 @@ impl World {
             world.file(&format!("files/zan/v{VERSION}/{name}"), bytes);
             world.file(&archive_file(platform), archive(platform));
         }
-        world.file(&format!("files/zan/v{VERSION}/sha256.sum"), sums.concat());
+        let sums = sums.concat();
+        let signer = Signer::new();
+        world.file(
+            &format!("files/zan/v{VERSION}/sha256.sum.minisig"),
+            signer.sign(VERSION, sums.as_bytes()),
+        );
+        world.file(&format!("files/zan/v{VERSION}/sha256.sum"), sums);
+        world.vars.push(("ZAN_RELEASE_KEY", signer.key));
         world.catalogue(true);
         for (name, value) in [
             (

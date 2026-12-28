@@ -9,6 +9,10 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+#[cfg(unix)]
+#[path = "../../zan-self/tests/common/sign.rs"]
+mod sign;
+
 const BIN: &str = env!("CARGO_BIN_EXE_zan");
 const LEAN: &str = "leanprover/lean4:v4.37.1\n";
 const OVERRIDES: &str = ".lake/package-overrides.json";
@@ -458,6 +462,7 @@ mod nix {
     use std::net::TcpListener;
 
     use super::App;
+    use super::sign::Signer;
 
     const TARGETS: [&str; 4] = [
         "x86_64-unknown-linux-musl",
@@ -466,34 +471,41 @@ mod nix {
         "aarch64-apple-darwin",
     ];
 
-    /// A server that answers each request with the checksum file of a
-    /// release of zan.
-    fn releases() -> String {
+    /// A server with the checksum file of a release of zan and its
+    /// signature, and the public key.
+    fn releases() -> (String, String) {
         let sums: Vec<String> = TARGETS
             .iter()
             .zip(["1", "2", "3", "4"])
             .map(|(target, digit)| format!("{}  zan-{target}.tar.gz\n", digit.repeat(64)))
             .collect();
         let sums = sums.concat();
+        let signer = Signer::new();
+        let signature = signer.sign(env!("CARGO_PKG_VERSION"), sums.as_bytes());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let lines = BufReader::new(stream.try_clone().unwrap()).lines();
-                let _ = lines
-                    .take_while(|l| l.as_ref().is_ok_and(|l| !l.is_empty()))
-                    .count();
+                let request: Vec<String> = lines
+                    .map_while(Result::ok)
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                let for_signature = request.first().is_some_and(|l| l.contains(".minisig "));
+                let body = if for_signature { &signature } else { &sums };
                 let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
-                let _ = write!(stream, "{head} {}\r\n\r\n{sums}", sums.len());
+                let _ = write!(stream, "{head} {}\r\n\r\n{body}", body.len());
             }
         });
-        url
+        (url, signer.key)
     }
 
     fn app() -> Option<App> {
         let mut app = App::new()?;
-        app.vars.push(("ZAN_INSTALLER_DOWNLOAD_URL", releases()));
+        let (url, key) = releases();
+        app.vars.push(("ZAN_INSTALLER_DOWNLOAD_URL", url));
+        app.vars.push(("ZAN_RELEASE_KEY", key));
         Some(app)
     }
 

@@ -88,6 +88,13 @@ pub enum Error {
         /// The SHA-256 of the download.
         actual: String,
     },
+    /// The checksum file of the release has no good signature.
+    Signature {
+        /// The version of the release.
+        version: String,
+        /// What is wrong.
+        message: String,
+    },
     /// The archive is damaged or does not contain the binary.
     Archive {
         /// The file name of the archive.
@@ -198,6 +205,7 @@ impl Error {
             Error::ReleaseList { .. }
             | Error::NoChecksum { .. }
             | Error::Checksum { .. }
+            | Error::Signature { .. }
             | Error::Archive { .. }
             | Error::BadBinary { .. } => Code::VerifyFailed,
             Error::Http(e) => e.code(),
@@ -292,6 +300,10 @@ impl Error {
                 diagnostic.cause("zan did not change the installed files")
                     .hint("Run the command again. If it fails again, report it")
             }
+            Error::Signature { .. } => diagnostic
+                .cause("zan did not install this release, because somebody may have changed it")
+                .hint("Run the command again. If it fails again, report it")
+                .hint("For releases that you sign yourself, set `ZAN_RELEASE_KEY` to your public key"),
             Error::Lock(zan_fs::LockError::Timeout { .. }) => {
                 diagnostic.hint("Wait for the other zan process to finish")
             }
@@ -382,6 +394,9 @@ impl fmt::Display for Error {
                 f,
                 "`{asset}` has SHA-256 {actual}, but the checksum file has {expected}"
             ),
+            Error::Signature { version, message } => {
+                write!(f, "the signature of zan {version} is not valid: {message}")
+            }
             Error::Archive { asset, message } => write!(f, "`{asset}` is not valid: {message}"),
             Error::BadBinary { version, output } => write!(
                 f,

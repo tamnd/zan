@@ -53,7 +53,7 @@ We use insta for snapshot tests of command output. When the output changes on pu
 ## Releases
 
 1. Change the version in `Cargo.toml` and add a `## <version>` section to `CHANGELOG.md`.
-2. Push the tag `v<version>`. The release workflow builds the archives, makes the GitHub release, and publishes the crates and the container image.
+2. Push the tag `v<version>`. The release workflow builds the archives, signs the checksum file, makes the GitHub release, and publishes the crates and the container image.
 3. Run `installer/packages.sh <version> <sha256.sum> <directory>` with the checksum file of the release. Commit `zan.rb` to `Formula/` in `tamnd/homebrew-tap` and `zan.json` to `bucket/` in `tamnd/scoop-bucket`.
 
 ## Writing rules
