@@ -5,14 +5,16 @@ name: mathlib_parity
 # of the cache, and compares each file byte for byte. All parts together are
 # all modules. See .github/build-engine/mathlib.py.
 #
-# One run needs about 50 hours of runners, so it runs only by hand. A pull
-# request that changes this test runs it with a few modules.
+# One run needs about 11 hours of runners, so it runs only by hand. A pull
+# request that changes this test or the memory limit runs it with a few
+# modules and with `--mem`.
 on:
   pull_request:
     paths:
       - .github/build-engine/mathlib.py
       - .github/build-engine/mathlib_total.py
       - .github/workflows/mathlib-parity.yml
+      - crates/zan-build/src/admission.rs
   workflow_dispatch:
     inputs:
       tags:
@@ -51,7 +53,7 @@ env:
   # The number of parts of Mathlib. `parts` can name fewer of them.
   SHARDS: 20
   LIMIT: ${{ inputs.limit || '60' }}
-  MEM: ${{ inputs.mem }}
+  MEM: ${{ github.event_name == 'pull_request' && '2GiB' || inputs.mem }}
 
 jobs:
   build:

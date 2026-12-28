@@ -83,7 +83,13 @@ def main():
 class Memory(threading.Thread):
     """Looks each second at the memory of all processes of the build. A page
     that n processes share counts as 1/n in each of them (`Pss`), so the sum
-    counts it one time."""
+    counts it one time.
+
+    The processes are read one after the other. When one starts or ends in
+    between, the parts of the others change and the sum is wrong. So a look
+    counts only when a second one right after it gives the same."""
+
+    TRIES = 6
 
     def __init__(self):
         super().__init__(daemon=True)
@@ -91,26 +97,51 @@ class Memory(threading.Thread):
         # For each look: the processes, the private memory of all, the files
         # of all (each page one time), the files of the largest one.
         self.looks = []
+        # The seconds in which no two looks gave the same.
+        self.unsteady = 0
         self.stop = threading.Event()
 
     def run(self):
         while not self.stop.wait(1.0):
-            count, private, files, largest = 0, 0, 0, 0
-            for pid in filter(str.isdigit, os.listdir("/proc")):
-                try:
-                    name = pathlib.Path(f"/proc/{pid}/comm").read_text().strip()
-                    if name in ("lean", "clang", "ld.lld"):
-                        text = pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text()
-                        kib = {m[1]: int(m[2]) for m in re.finditer(r"^(\w+): +(\d+) kB", text, re.M)}
-                        count += 1
-                        private += kib["Pss_Anon"] + kib["Pss_Shmem"]
-                        files += kib["Pss_File"]
-                        largest = max(largest, kib["Rss"] - kib["Anonymous"])
-                except (OSError, KeyError):
-                    # The process ended.
-                    pass
-            self.looks.append((count, private // 1024, files // 1024, largest // 1024))
+            before = self.look()
+            for _ in range(self.TRIES):
+                now = self.look()
+                if self.same(before, now):
+                    break
+                before = now
+            else:
+                self.unsteady += 1
+                continue
+            _, private, files, largest = now
+            self.looks.append((len(now[0]), private // 1024, files // 1024, largest // 1024))
             self.peak = max(self.peak, (private + files) * 1024)
+
+    @staticmethod
+    def same(one, two):
+        """The same processes, and sums that are at most 1% apart."""
+        a, b = one[1] + one[2], two[1] + two[2]
+        return one[0] == two[0] and abs(a - b) * 100 <= max(a, b)
+
+    @staticmethod
+    def look():
+        """The processes, and in KiB the private memory, the files, and the
+        files of the largest process."""
+        pids, private, files, largest = set(), 0, 0, 0
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                name = pathlib.Path(f"/proc/{pid}/comm").read_text().strip()
+                if name in ("lean", "clang", "ld.lld"):
+                    text = pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text()
+                    kib = {m[1]: int(m[2]) for m in re.finditer(r"^(\w+): +(\d+) kB", text, re.M)}
+                    parts = kib["Pss_Anon"] + kib["Pss_Shmem"], kib["Pss_File"]
+                    pids.add(pid)
+                    private += parts[0]
+                    files += parts[1]
+                    largest = max(largest, kib["Rss"] - kib["Anonymous"])
+            except (OSError, KeyError):
+                # The process ended.
+                pass
+        return pids, private, files, largest
 
     def end(self):
         self.stop.set()
@@ -251,7 +282,7 @@ class Part:
         memory.end()
         self.peak = memory.peak
         with open(self.out / "memory.jsonl", "a", encoding="utf-8") as file:
-            file.write(json.dumps({"who": who, "modules": len(names), "MiB": memory.looks}) + "\n")
+            file.write(json.dumps({"who": who, "modules": len(names), "unsteady": memory.unsteady, "MiB": memory.looks}) + "\n")
         log = done.stdout + done.stderr
         with open(self.out / f"{who}.log", "a", encoding="utf-8") as file:
             file.write(log)

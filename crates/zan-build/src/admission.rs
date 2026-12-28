@@ -6,24 +6,47 @@
 //! the running ones and its own estimate are not more than the limit, or
 //! when no other one runs. The job with the highest priority is the next.
 //!
+//! The processes map the `.olean` files that they import, and a page of a
+//! file is in the memory one time for all of them. So the estimate counts
+//! each file one time, also when more than one process maps it.
+//!
 //! [`Admission::sample`] looks at the running processes. A process that has
 //! more than its estimate gets a larger reservation, so fewer new ones
 //! start. zan never stops a process to get its memory, because its work
 //! would be lost.
 
 use std::cmp::Reverse;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::memory::{self, Limit, Process};
 
+/// A `lean` has this part of the `.olean` files that it imports in the
+/// memory, in percent. In 300 runs on modules of Mathlib with Lean v4.36.0
+/// and v4.37.1, the pages of files were always near a line: this part of
+/// the imports, and 560 to 640 MiB for the files of Lean itself. It is more
+/// than 100, because a module can have more files than its `.olean`.
+const PART_OF_IMPORTS: u64 = 118;
+
+/// The pages of the files of Lean itself, before a process shows it.
+pub(crate) const FILES_OF_LEAN: u64 = 640 << 20;
+
+/// A process with so many looks has opened all its files.
+const LOOKS_OF_A_LONG_RUN: u32 = 3;
+
+/// The files that a process maps: the number of the module and the size of
+/// its `.olean`.
+pub(crate) type Imports = Arc<[(usize, u64)]>;
+
 /// A job that wants to run `lean`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Request {
+    /// No other job that waits or runs has this number.
     pub(crate) node: usize,
     /// The job with the highest value starts first.
     pub(crate) priority: u64,
     /// The private memory that the process probably needs, in bytes.
     pub(crate) memory: u64,
+    pub(crate) imports: Imports,
     /// Run it when nothing else runs, and before all other jobs.
     pub(crate) alone: bool,
 }
@@ -39,15 +62,24 @@ struct Running {
     /// The private memory at the last look, and the most of all looks.
     now: u64,
     peak: Option<u64>,
+    imports: Imports,
+    looks: u32,
 }
 
 #[derive(Debug, Default)]
 struct State {
     running: Vec<Running>,
     waiting: Vec<Request>,
-    /// The most memory of files that one process had. The processes map
-    /// the same files, so it counts one time.
-    shared: u64,
+    /// How many running processes import each module.
+    uses: Vec<u32>,
+    /// The size of all modules that a running process imports.
+    imported: u64,
+    /// The pages of other files, which each process maps: the estimate, and
+    /// the most that a process had.
+    expected: u64,
+    seen: u64,
+    /// A long process has shown what the other files need.
+    known: bool,
     /// The limit in bytes. `None` if zan cannot read the memory.
     budget: Option<u64>,
     /// The system is short of memory.
@@ -68,11 +100,68 @@ impl State {
         if self.short || request.alone || self.running.iter().any(|r| r.alone) {
             return false;
         }
-        let used = self.running.iter().map(|r| r.reserved).fold(
-            self.shared.saturating_add(request.memory),
-            u64::saturating_add,
-        );
+        let new = |n: usize| self.uses.get(n).is_none_or(|&uses| uses == 0);
+        let more: u64 = request
+            .imports
+            .iter()
+            .filter(|(n, _)| new(*n))
+            .map(|(_, size)| size)
+            .sum();
+        let files = resident(self.imported + more).saturating_add(self.other_files());
+        let used = self
+            .running
+            .iter()
+            .map(|r| r.reserved)
+            .fold(files.saturating_add(request.memory), u64::saturating_add);
         self.budget.is_none_or(|budget| used <= budget)
+    }
+
+    /// The pages of the files that are not an import.
+    fn other_files(&self) -> u64 {
+        if self.known {
+            self.seen
+        } else {
+            self.seen.max(self.expected)
+        }
+    }
+
+    /// The process of `request` starts.
+    fn start(&mut self, request: Request) {
+        debug_assert!(self.running.iter().all(|r| r.node != request.node));
+        for &(n, size) in &*request.imports {
+            if self.uses.len() <= n {
+                self.uses.resize(n + 1, 0);
+            }
+            if self.uses[n] == 0 {
+                self.imported += size;
+            }
+            self.uses[n] += 1;
+        }
+        self.running.push(Running {
+            node: request.node,
+            alone: request.alone,
+            pid: None,
+            reserved: request.memory,
+            now: 0,
+            peak: None,
+            imports: request.imports,
+            looks: 0,
+        });
+    }
+
+    /// The process of the job `node` is done.
+    fn end(&mut self, node: usize) {
+        let Some(at) = self.running.iter().position(|r| r.node == node) else {
+            return;
+        };
+        let old = self.running.swap_remove(at);
+        self.known |= old.looks >= LOOKS_OF_A_LONG_RUN;
+        for &(n, size) in &*old.imports {
+            self.uses[n] -= 1;
+            if self.uses[n] == 0 {
+                self.imported -= size;
+            }
+        }
     }
 
     /// Take what a look at the process `pid` gave.
@@ -86,8 +175,15 @@ impl State {
         if private > running.reserved {
             running.reserved = private.saturating_add(private / 10);
         }
-        self.shared = self.shared.max(process.shared);
+        running.looks += 1;
+        let imports = resident(running.imports.iter().map(|(_, size)| size).sum());
+        self.seen = self.seen.max(process.shared.saturating_sub(imports));
     }
+}
+
+/// The pages of `.olean` files with `bytes` bytes that are in the memory.
+fn resident(bytes: u64) -> u64 {
+    (bytes / 100).saturating_mul(PART_OF_IMPORTS)
 }
 
 /// The jobs that run `lean` or wait for it.
@@ -100,10 +196,15 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
-    pub(crate) fn new(limit: Limit) -> Admission {
+    /// `expected` is the memory of the files that each process maps, when
+    /// they are not in [`Request::imports`].
+    pub(crate) fn new(limit: Limit, expected: u64) -> Admission {
         let admission = Admission {
             limit,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                expected,
+                ..State::default()
+            }),
             changed: Condvar::new(),
         };
         admission.read_system();
@@ -117,32 +218,26 @@ impl Admission {
     /// Wait until the job can run `lean`. `None` if [`Admission::stop`]
     /// came first.
     pub(crate) fn wait(&self, request: Request) -> Option<Permit<'_>> {
+        let node = request.node;
         let mut state = self.lock();
-        state.waiting.push(request);
+        state.waiting.push(request.clone());
         while !state.stopping && !state.admits(&request) {
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        state.waiting.retain(|r| r.node != request.node);
+        state.waiting.retain(|r| r.node != node);
         if state.stopping {
             return None;
         }
-        state.running.push(Running {
-            node: request.node,
-            alone: request.alone,
-            pid: None,
-            reserved: request.memory,
-            now: 0,
-            peak: None,
-        });
+        state.start(request);
         drop(state);
         // The next job is now the first one that waits.
         self.changed.notify_all();
         Some(Permit {
             admission: self,
-            node: request.node,
+            node,
         })
     }
 
@@ -217,10 +312,7 @@ impl Permit<'_> {
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        self.admission
-            .lock()
-            .running
-            .retain(|r| r.node != self.node);
+        self.admission.lock().end(self.node);
         self.admission.changed.notify_all();
     }
 }
@@ -234,6 +326,7 @@ mod tests {
             node,
             priority,
             memory,
+            imports: Imports::default(),
             alone: false,
         }
     }
@@ -246,6 +339,8 @@ mod tests {
             reserved,
             now: 0,
             peak: None,
+            imports: Imports::default(),
+            looks: 0,
         }
     }
 
@@ -262,7 +357,7 @@ mod tests {
         s.running = vec![running(0, 60)];
         s.waiting = vec![request(1, 1, 40)];
         assert!(s.admits(&s.waiting[0]));
-        s.shared = 1;
+        s.seen = 1;
         assert!(!s.admits(&s.waiting[0]));
         s.budget = None;
         assert!(s.admits(&s.waiting[0]));
@@ -297,7 +392,7 @@ mod tests {
             alone: true,
             ..request(1, 0, 1)
         };
-        s.waiting = vec![alone, request(2, 9, 1)];
+        s.waiting = vec![alone.clone(), request(2, 9, 1)];
         s.running = vec![running(0, 1)];
         assert!(!s.waiting.iter().any(|r| s.admits(r)));
         s.running.clear();
@@ -321,12 +416,67 @@ mod tests {
         s.looked(8, look(900, 900));
         let r = &s.running[0];
         assert_eq!((r.reserved, r.now, r.peak), (110, 20, Some(100)));
-        assert_eq!(s.shared, 30);
+        assert_eq!(s.seen, 30);
+    }
+
+    #[test]
+    fn a_file_that_two_processes_import_counts_one_time() {
+        let job = |node, imports: &[(usize, u64)]| Request {
+            imports: imports.into(),
+            ..request(node, 1, 10)
+        };
+        let mut s = state(10 + 10 + 354);
+        s.start(job(0, &[(5, 100), (7, 100)]));
+        assert_eq!(s.imported, 200);
+        s.waiting = vec![job(1, &[(5, 100), (6, 100)])];
+        assert!(s.admits(&s.waiting[0]));
+        s.waiting = vec![job(1, &[(5, 100), (6, 200)])];
+        assert!(!s.admits(&s.waiting[0]));
+        s.start(job(2, &[(5, 100)]));
+        s.end(0);
+        assert_eq!(s.imported, 100);
+        s.end(2);
+        assert_eq!((s.imported, s.running.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_long_run_shows_the_size_of_the_other_files() {
+        let mut s = state(1000);
+        s.expected = 600;
+        let job = Request {
+            imports: Imports::from([(0, 100)]),
+            ..request(3, 1, 10)
+        };
+        let look = Process {
+            private: 5,
+            shared: 418,
+        };
+        for (looks, other) in [(1, 600), (LOOKS_OF_A_LONG_RUN, 300)] {
+            s.start(job.clone());
+            s.running[0].pid = Some(3);
+            for _ in 0..looks {
+                s.looked(3, look);
+            }
+            assert_eq!(s.other_files(), 600.max(other));
+            s.end(3);
+            assert_eq!(s.other_files(), other);
+        }
+        // A larger process counts at once.
+        s.start(job);
+        s.running[0].pid = Some(3);
+        s.looked(
+            3,
+            Process {
+                shared: 518,
+                ..look
+            },
+        );
+        assert_eq!(s.other_files(), 400);
     }
 
     #[test]
     fn a_permit_gives_its_memory_back() {
-        let admission = Admission::new(Limit::Bytes(100));
+        let admission = Admission::new(Limit::Bytes(100), 0);
         let first = admission.wait(request(0, 1, 80)).unwrap();
         assert_eq!(first.peak(), None);
         std::thread::scope(|scope| {
@@ -343,7 +493,7 @@ mod tests {
 
     #[test]
     fn a_stop_ends_the_wait() {
-        let admission = Admission::new(Limit::Bytes(100));
+        let admission = Admission::new(Limit::Bytes(100), 0);
         let _first = admission.wait(request(0, 1, 80)).unwrap();
         std::thread::scope(|scope| {
             let second = scope.spawn(|| admission.wait(request(1, 1, 80)).is_none());
@@ -358,7 +508,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_sample_reads_the_running_process() {
-        let admission = Admission::new(Limit::Percent(80));
+        let admission = Admission::new(Limit::Percent(80), 0);
         assert!(admission.budget().unwrap() > 0);
         let permit = admission.wait(request(0, 1, 1)).unwrap();
         permit.set(Some(std::process::id()));
