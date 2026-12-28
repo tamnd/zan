@@ -16,6 +16,13 @@ pub enum Limit {
 }
 
 impl Limit {
+    /// The limit in bytes for processes that start now. `None` when the
+    /// system does not say how much is free.
+    #[must_use]
+    pub fn now(self) -> Option<u64> {
+        self.bytes(system().map(|system| system.available))
+    }
+
     /// The limit in bytes when `free` is available to the whole build.
     /// `None` when zan cannot tell.
     pub(crate) fn bytes(self, free: Option<u64>) -> Option<u64> {
@@ -52,11 +59,11 @@ impl System {
 
 /// The memory of a process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Process {
+pub struct Process {
     /// The memory that only this process uses.
-    pub(crate) private: u64,
+    pub private: u64,
     /// The pages of files that it maps.
-    pub(crate) shared: u64,
+    pub shared: u64,
 }
 
 /// Whether the system is short of memory now, so that no more processes
@@ -65,7 +72,14 @@ pub(crate) fn is_short(system: Option<System>) -> bool {
     system.is_some_and(System::is_short) || os::has_pressure()
 }
 
-pub(crate) use os::{process, system};
+pub(crate) use os::system;
+
+/// The memory of the process `pid`. `None` when it is gone, or when the
+/// system does not say.
+#[must_use]
+pub fn process(pid: u32) -> Option<Process> {
+    os::process(pid)
+}
 
 #[cfg(target_os = "linux")]
 mod os {
@@ -87,7 +101,7 @@ mod os {
             .is_some_and(|percent| percent > 10.0)
     }
 
-    pub(crate) fn process(pid: u32) -> Option<Process> {
+    pub(super) fn process(pid: u32) -> Option<Process> {
         let text = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
         linux::statm(&text, u64::try_from(rustix::param::page_size()).ok()?)
     }
@@ -209,7 +223,7 @@ mod os {
         (result == 0 && size == size_of::<T>()).then_some(value)
     }
 
-    pub(crate) fn process(pid: u32) -> Option<Process> {
+    pub(super) fn process(pid: u32) -> Option<Process> {
         let pid = libc::c_int::try_from(pid).ok()?;
         #[allow(unsafe_code, reason = "rustix has no proc_pid_rusage")]
         // SAFETY: `rusage_info_v0` is plain data, so all zero bytes are a
@@ -239,7 +253,7 @@ mod os {
         false
     }
 
-    pub(crate) fn process(_pid: u32) -> Option<Process> {
+    pub(super) fn process(_pid: u32) -> Option<Process> {
         None
     }
 }

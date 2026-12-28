@@ -1,0 +1,73 @@
+name: pool
+
+# `zan pool` with the real REPL of leanprover-community. Each recorded session
+# in the tests of the REPL must give the same answers from the pool as from the
+# REPL itself, also those on Mathlib. Then measure the pool on Mathlib. See
+# .github/pool/run.py. The tests in crates/zan-pool use a stand-in for the REPL.
+on:
+  pull_request:
+    paths:
+      - crates/zan-pool/**
+      - crates/zan/src/pool.rs
+      - .github/pool/**
+      - .github/workflows/pool.yml
+  workflow_dispatch:
+    inputs:
+      lean:
+        description: The version of Lean, and the tag of the REPL
+        default: v4.37.0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  PYTHONUTF8: 1
+  LEAN: ${{ inputs.lean || 'v4.37.0' }}
+
+jobs:
+  pool:
+    name: zan pool (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - run: cargo build --release --locked -p zan
+      - name: Get the tests of the REPL
+        run: |
+          git clone -q --depth 1 --branch "$LEAN" https://github.com/leanprover-community/repl "$RUNNER_TEMP/repl"
+          echo "ZAN=$PWD/target/release/zan" >> "$GITHUB_ENV"
+      - name: The same answers on Lean
+        run: python3 .github/pool/run.py same "$ZAN" "$RUNNER_TEMP/repl" --workers 2
+      - name: Get Mathlib
+        if: runner.os == 'Linux'
+        run: |
+          cp "$RUNNER_TEMP/repl/lean-toolchain" "$RUNNER_TEMP/repl/test/Mathlib/"
+          cd "$RUNNER_TEMP/repl/test/Mathlib"
+          "$ZAN" sync
+          "$ZAN" cache get
+      - name: The same answers on Mathlib
+        if: runner.os == 'Linux'
+        run: python3 .github/pool/run.py same "$ZAN" "$RUNNER_TEMP/repl/test/Mathlib" --workers 2 --import Mathlib
+      - name: Many commands on Mathlib
+        if: runner.os == 'Linux'
+        run: python3 .github/pool/run.py speed "$ZAN" "$RUNNER_TEMP/repl/test/Mathlib"

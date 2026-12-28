@@ -5,7 +5,7 @@
 //! sentences, one idea in each sentence, and the active voice.
 
 use std::ffi::OsString;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -163,12 +163,12 @@ pub struct GlobalArgs {
     #[arg(short, long, global = true, value_name = "N", env = "ZAN_JOBS")]
     pub jobs: Option<NonZeroUsize>,
 
-    /// The memory that the Lean processes of a build can use, for example `16GiB` or `80%`.
+    /// The memory that the Lean processes can use, for example `16GiB` or `80%`.
     ///
-    /// Only the build engine of zan (`--engine native`) has this
-    /// limit. It starts another process only when there is memory for it. A
-    /// percentage is of the memory that is free. The default is `80%`. Lake
-    /// has no such limit: use `--jobs`.
+    /// The build engine of zan (`--engine native`) starts another process
+    /// only when there is memory for it. `zan pool` shares the memory
+    /// between its workers. A percentage is of the memory that is free. The
+    /// default is `80%`. Lake has no such limit: use `--jobs`.
     #[arg(long, global = true, value_name = "SIZE", env = "ZAN_MEM")]
     pub mem: Option<MemLimit>,
 
@@ -409,8 +409,20 @@ pub enum Command {
     /// Run and install tools for the active toolchain.
     #[command(subcommand)]
     Tool(ToolCommand),
-    /// Run a pool of Lean workers with imports loaded.
-    Pool(PassArgs),
+    /// Run many Lean commands on workers that have their imports loaded.
+    ///
+    /// Each worker is a process of the REPL of leanprover-community. zan
+    /// builds the REPL for the toolchain of the project at the first use.
+    /// The pool reads the messages of the REPL from stdin, and writes the
+    /// answers to stdout. A worker that needs too long or too much memory
+    /// starts again, and the others go on.
+    ///
+    /// Give each request an `id` to get the answers as soon as they are
+    /// ready. `timeout` in a request is its time in seconds.
+    #[command(
+        after_help = "Example:\n  echo '{\"cmd\": \"import Mathlib\\n#eval 1 + 1\"}' | zan pool --import Mathlib"
+    )]
+    Pool(PoolArgs),
     /// Run the Lean language server.
     Serve(PassArgs),
 
@@ -768,6 +780,40 @@ pub struct EngineArgs {
     /// something again, and fail if it would.
     #[arg(long)]
     pub verify_with_lake: bool,
+}
+
+/// Arguments of `zan pool`.
+#[derive(Debug, Args)]
+pub struct PoolArgs {
+    /// A module that each worker loads before its first command. You can
+    /// give this more than once. A command with the same imports then
+    /// starts at once.
+    #[arg(long = "import", value_name = "MODULE", value_delimiter = ',')]
+    pub imports: Vec<String>,
+    /// The number of workers. The default is as many as the CPUs and the
+    /// memory allow.
+    #[arg(long, short = 'w', value_name = "N")]
+    pub workers: Option<NonZeroUsize>,
+    /// The threads of each worker. The default shares the CPUs between the
+    /// workers.
+    #[arg(long, value_name = "N")]
+    pub threads_per_worker: Option<NonZeroUsize>,
+    /// The time for one command in seconds. 0 is no limit.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+    pub timeout: u64,
+    /// The memory for one worker, for example `4GiB`. The memory of the
+    /// `.olean` files does not count, because the workers share it. The
+    /// default is an equal part of `--mem`.
+    #[arg(long, value_name = "SIZE")]
+    pub worker_mem: Option<MemLimit>,
+    /// Start a worker again after this number of commands. The default is
+    /// to do it only when the worker has grown.
+    #[arg(long, value_name = "N")]
+    pub max_requests: Option<NonZeroU64>,
+    /// Take requests from a socket instead of stdin: `unix:PATH` or
+    /// `tcp:127.0.0.1:PORT`. Each connection has its own environments.
+    #[arg(long, value_name = "ADDRESS")]
+    pub listen: Option<String>,
 }
 
 /// Arguments of `zan test`.

@@ -2024,6 +2024,7 @@ dependencies = [
  "zan-output",
  "zan-pack",
  "zan-plan",
+ "zan-pool",
  "zan-probe",
  "zan-reservoir",
  "zan-resolver",
@@ -2252,6 +2253,17 @@ dependencies = [
  "zan-probe",
  "zan-trace",
  "zan-workspace",
+]
+
+[[package]]
+name = "zan-pool"
+version = "0.4.0"
+dependencies = [
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "zan-fs",
+ "zan-imports",
 ]
 
 [[package]]

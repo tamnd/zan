@@ -730,6 +730,12 @@ const CASES: &[Case] = &[
         Missing(&["repl v4.37.1 for leanprover/lean4:v4.37.1 is not built yet"]),
     ),
     case(
+        "pool",
+        "empty",
+        &["pool"],
+        Missing(&["repl v4.37.1 for leanprover/lean4:v4.37.1 is not built yet"]),
+    ),
+    case(
         "pack",
         "empty",
         &["pack", "../bundle.zanpack"],

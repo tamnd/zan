@@ -44,6 +44,7 @@ mod pack;
 mod pack_import;
 mod pinned;
 mod plan;
+mod pool;
 mod project;
 mod proxy;
 mod run;
@@ -119,6 +120,7 @@ const AVAILABLE: &[&str] = &[
     "self uninstall",
     "elan restore",
     "tool run",
+    "pool",
     "doctor",
     "generate-shell-completion",
     "help",
@@ -242,6 +244,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             yes,
             args,
         }) => tool::run(&tool, (exe.as_deref(), yes), &args, &cli.global),
+        Command::Pool(args) => pool::run(&args, &cli.global),
         Command::Pack(args) => out.finish(pack::run(&args, &cli.global, &out)),
         command => not_available(&command.path(), &out),
     }

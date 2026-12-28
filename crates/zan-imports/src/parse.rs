@@ -83,14 +83,30 @@ impl std::error::Error for ParseError {}
 /// assert!(!header.is_module);
 /// ```
 pub fn parse(input: &str) -> Result<Header, ParseError> {
+    parse_with_end(input).map(|(header, _)| header)
+}
+
+/// Parse the import header as [`parse`] does, and give the byte offset of
+/// the first command after it. Spaces and comments before this command
+/// belong to the header.
+///
+/// ```
+/// let text = "import Mathlib -- all of it\n\ndef x := 1";
+/// let (_, end) = zan_imports::parse_with_end(text).unwrap();
+/// assert_eq!(&text[end..], "def x := 1");
+/// ```
+pub fn parse_with_end(input: &str) -> Result<(Header, usize), ParseError> {
     let p = Parser { input };
     let s = p.whitespace(State::default());
     let s = p.main(s);
     match s.error {
-        None => Ok(Header {
-            imports: s.imports,
-            is_module: s.is_module,
-        }),
+        None => Ok((
+            Header {
+                imports: s.imports,
+                is_module: s.is_module,
+            },
+            s.pos,
+        )),
         Some(message) => {
             let (line, column) = position(input, s.pos);
             Err(ParseError {

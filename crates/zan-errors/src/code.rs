@@ -277,14 +277,16 @@ codes! {
     /// The language server did not start.
     ServerStart = ("0603", Error, "The language server did not start"),
     /// A pool worker used too much memory or crashed, and zan replaced it.
-    /// Reserved for the worker pool; zan does not give it yet.
     WorkerReplaced = ("0604", Warning, "A pool worker was replaced"),
     /// The worker pool cannot start its workers within the memory limit.
-    /// Reserved for the worker pool; zan does not give it yet.
     PoolMemory = ("0605", Error, "The worker pool cannot start its workers within the memory limit"),
     /// The editor extension expects a `dump-state` schema that zan does not know.
     /// Reserved; zan does not give it yet.
     DumpStateSchema = ("0606", Warning, "The editor expects a dump-state schema that zan does not know"),
+
+    /// The first worker of the pool did not start, or it cannot load the
+    /// imports.
+    PoolStart = ("0607", Error, "The worker pool did not start"),
 
     /// An internal error. This is a bug in zan.
     Internal = ("0901", Error, "zan hit an internal error"),

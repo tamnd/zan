@@ -62,6 +62,6 @@ pub use config::{Config, Library, Package, Target};
 pub use engine::{Event, Killed, Kind, Outcome, Summary, Timing, build};
 pub use error::Error;
 pub use lean::{Level, LogEntry};
-pub use memory::Limit;
+pub use memory::{Limit, Process as ProcessMemory, process as process_memory};
 pub use native::{Compiler, ExecutableFile, NativeConfig, NativeSummary, ObjectFile, build_native};
 pub use profile::Profile;
