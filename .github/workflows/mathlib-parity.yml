@@ -1,0 +1,136 @@
+name: mathlib_parity
+
+# All of Mathlib, built with Lake and with `zan build --engine native`. Each
+# job takes a part of the modules, builds it with both on top of the files
+# of the cache, and compares each file byte for byte. All parts together are
+# all modules. See .github/build-engine/mathlib.py.
+#
+# One run needs about 50 hours of runners, so it runs only by hand. A pull
+# request that changes this test runs it with a few modules.
+on:
+  pull_request:
+    paths:
+      - .github/build-engine/mathlib.py
+      - .github/build-engine/mathlib_total.py
+      - .github/workflows/mathlib-parity.yml
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: "The versions of Lean, as a JSON list"
+        required: false
+        default: '["v4.36.0", "v4.37.1"]'
+        type: string
+      parts:
+        description: "The parts to run, as a JSON list"
+        required: false
+        default: "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]"
+        type: string
+      limit:
+        description: "The most modules of each part, 0 for all"
+        required: false
+        default: "0"
+        type: string
+      mem:
+        description: "The value of --mem for zan, for example 3GiB"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  # The number of parts of Mathlib. `parts` can name fewer of them.
+  SHARDS: 20
+  LIMIT: ${{ inputs.limit || '60' }}
+  MEM: ${{ inputs.mem }}
+
+jobs:
+  build:
+    name: Build zan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Build
+        run: cargo build --release --locked -p zan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mathlib-parity-bin
+          path: target/release/zan
+          retention-days: 7
+
+  part:
+    name: Part ${{ matrix.part }} with Lean ${{ matrix.tag }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        tag: ${{ fromJSON(inputs.tags || '["v4.36.0", "v4.37.1"]') }}
+        part: ${{ fromJSON(inputs.parts || '[1, 2]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mathlib-parity-bin
+          path: ${{ runner.temp }}/bin
+      - name: Free disk space
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/zan"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Compare the builds
+        env:
+          TAG: ${{ matrix.tag }}
+          PART: ${{ matrix.part }}
+        run: |
+          python3 -I .github/build-engine/mathlib.py "$RUNNER_TEMP/bin/zan" "$TAG" "$PART" "$SHARDS" \
+            "$RUNNER_TEMP/work" "$RUNNER_TEMP/results" --limit "$LIMIT" --mem "$MEM"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mathlib-parity-${{ matrix.tag }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+
+  total:
+    name: All parts
+    needs: part
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mathlib-parity-v*
+          path: ${{ runner.temp }}/parts
+      - name: Add up the parts
+        env:
+          PARTS: ${{ inputs.parts || '[1, 2]' }}
+        run: |
+          status=0
+          python3 -I .github/build-engine/mathlib_total.py "$RUNNER_TEMP/parts" "$SHARDS" "$PARTS" "$LIMIT" \
+            > "$RUNNER_TEMP/total.md" || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/total.md"
+          exit "$status"
