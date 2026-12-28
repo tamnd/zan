@@ -22,7 +22,9 @@ For each side of zan, the script compares with Lake:
   that both have in `.lake/build` of a package. Lake compiles a few modules
   of Batteries for the program that gets the cache, and zan has them from the
   cache. The trace in the cache has no list of inputs, so for these the
-  hashes in the traces must be equal,
+  hashes in the traces must be equal. A few `.hash` files in the cache have
+  no zeros at the start of the hash. Lake cannot read them, and it writes them
+  again when a build or a test needs the module, so these zeros do not count,
 - the targets that the build compiled: zan must not compile one that Lake
   did not compile, such as a module of Mathlib,
 - the files of the project that Git knows: a build must not change them in
@@ -96,6 +98,11 @@ def trace_facts(file):
 def digest_of(file):
     with open(file, "rb") as data:
         return hashlib.file_digest(data, "blake2b").hexdigest()[:32]
+
+
+def full_hash(file):
+    """The text of a `.hash` file, with the zeros at its start."""
+    return file.read_text(errors="replace").rjust(16, "0")
 
 
 def same(one, two):
@@ -427,7 +434,8 @@ class Check:
 
     def digests(self):
         """The hash of each build file of the project and of its packages. For
-        a trace of a package, also its `depHash`, and if it lists inputs."""
+        a trace of a package, also its `depHash`, and if it lists inputs. For
+        a `.hash` file of a package, the hash in it."""
         roots = {"./": self.case / ".lake" / "build"}
         for name in self.packages:
             roots[f"{name}/"] = self.case / ".lake" / "packages" / name / ".lake" / "build"
@@ -437,6 +445,9 @@ class Check:
                 for file in files:
                     full = pathlib.Path(folder) / file
                     if full.is_file():
+                        if start != "./" and file.endswith(".hash"):
+                            found[start + full.relative_to(root).as_posix()] = full_hash(full)
+                            continue
                         digest = digest_of(full)
                         if start != "./" and file.endswith(".trace"):
                             digest = (digest, *trace_facts(full))
