@@ -98,6 +98,9 @@ pub(crate) fn get(
     let cx = Context::new(global)?;
     let started = Instant::now();
     let got = get_with(&cx, args, None, &[], global, out)?;
+    if let Got::Shared(dir) = &got {
+        say_shared(dir, out);
+    }
     // Mathlib's own `lake exe cache get` has no `--needed`.
     if cfg!(windows)
         && !in_ci()
@@ -165,6 +168,9 @@ fn get_with(
                     "the Mathlib cache has no `--service` or `--rev`",
                 )
                 .hint("Set MATHLIB_CACHE_GET_URL to use another cache server"));
+            }
+            if let Some(got) = from_shared(&cx.cwd) {
+                return got;
             }
             let options = Options {
                 items: args.items.clone(),
@@ -464,10 +470,29 @@ pub(crate) fn cache_dir(store_root: &Path) -> PathBuf {
     user_cache_dir().unwrap_or_else(|| store_root.join(MATHLIB_DIR))
 }
 
+/// The result if the project takes Mathlib from the shared packages. The
+/// `get` then has no work, or the files are missing there.
+fn from_shared(ws: &Path) -> Option<Result<Got, Diagnostic>> {
+    let shared = crate::shared::Mathlib::of(ws)?;
+    Some(match shared.not_built() {
+        Some(diagnostic) => Err(diagnostic),
+        None => Ok(Got::Shared(shared.from)),
+    })
+}
+
+/// The last line of a `get` that had no work, because the project uses the
+/// Mathlib in `dir`.
+fn say_shared(dir: &str, out: &Output) {
+    out.summary(&format!("The project uses the built Mathlib in {dir}"));
+}
+
 /// What a Mathlib [`mathlib`] did.
 enum Got {
     /// zan did the work.
     Done,
+    /// The project uses the Mathlib of the shared packages in this
+    /// directory, so there is no work.
+    Shared(String),
     /// zan cannot do the work, for the reason in the text. Mathlib's own
     /// `lake exe cache get` must do it.
     Mathlib(String),
@@ -697,8 +722,13 @@ fn use_lock(cx: &MathlibContext<'_>, out: &Output) -> Result<Option<LockFile>, D
     if cx.staging.is_none() {
         return Ok(None);
     }
-    // If zan cannot make the directory, the lock gives the error.
-    let _ = fs::create_dir_all(&cx.cache_dir);
+    // A read-only store possibly has no directory for the archives.
+    fs::create_dir_all(&cx.cache_dir).map_err(|e| {
+        let message = format!("failed to create `{}`", cx.cache_dir.display());
+        Diagnostic::new(Code::of_io(&e), message)
+            .cause_chain(&e)
+            .store_hint()
+    })?;
     archives_lock(&cx.cache_dir, out).map(Some)
 }
 
@@ -1569,21 +1599,27 @@ pub(crate) fn from_lake(
     global.link_mode = link_mode_from_env();
     let out = Output::new(&global);
     let toolchain = Toolchain::Lake(&lake.dir);
-    let result = mathlib(
-        &lake.cwd,
-        &toolchain,
-        &lake.name,
-        &lake.cache,
-        &options,
-        &global,
-        &out,
-    );
-    match result {
+    let get = || {
+        mathlib(
+            &lake.cwd,
+            &toolchain,
+            &lake.name,
+            &lake.cache,
+            &options,
+            &global,
+            &out,
+        )
+    };
+    match from_shared(&lake.cwd).unwrap_or_else(get) {
         Ok(Got::Mathlib(why)) => {
             out.warn(&format!("{why}. zan runs Mathlib's own `lake exe cache`"));
             run_lake(lake)
         }
         Ok(Got::Done) => Ok(Ran::Done(out.finish(Ok(())))),
+        Ok(Got::Shared(dir)) => {
+            say_shared(&dir, &out);
+            Ok(Ran::Done(out.finish(Ok(()))))
+        }
         Err(e) => Ok(Ran::Done(out.finish(Err(e)))),
     }
 }

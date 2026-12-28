@@ -51,6 +51,19 @@ pub fn is_unsupported(error: &Error) -> bool {
     }
 }
 
+/// Whether the user cannot write the lock file, for example in a project
+/// that is read-only. The engine is then off: Lake builds nothing either,
+/// but it can say that all is up to date.
+pub fn is_not_writable(error: &Error) -> bool {
+    match error {
+        Error::Lock(e) => e.is_not_writable(),
+        Error::Io { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

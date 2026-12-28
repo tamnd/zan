@@ -91,6 +91,9 @@ pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
 fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> {
     let mut first = prepare("lake", args, global)?;
     let name = first.name.clone();
+    for dir in project_dirs(args) {
+        crate::shared::refresh(&first.cwd.join(dir), &Output::new(global))?;
+    }
     // The build gate can stop `lake build` before Lake or zan changes a
     // file.
     crate::gate::lake(args, &first.cwd, global)?;
@@ -124,7 +127,6 @@ fn lake(args: &[OsString], global: &GlobalArgs) -> Result<ExitCode, Diagnostic> 
 /// The list can have more directories than Lake uses, for example when
 /// `-d` is the value of `-K` or comes after `--`. This is safe: zan then
 /// copies the linked files of a project that this Lake does not touch.
-#[cfg(unix)]
 fn project_dirs(args: &[OsString]) -> Vec<PathBuf> {
     let words: Vec<Option<&str>> = args.iter().skip(1).map(|word| word.to_str()).collect();
     let mut dirs = vec![PathBuf::from(".")];

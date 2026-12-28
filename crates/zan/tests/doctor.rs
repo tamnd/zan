@@ -386,6 +386,32 @@ fn a_bad_manifest_is_a_problem() {
     assert!(left.is_empty(), "the probe left {left:?}");
 }
 
+/// A user who can write everywhere, such as root, does not see the warning.
+#[cfg(unix)]
+#[test]
+fn a_store_of_another_user_is_a_warning() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Home::new();
+    home.store();
+    home.dir("cache/tmp");
+    let tmp = home.root.join("cache/tmp");
+    let mode = |mode| fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    let root = fs::write(tmp.join("x"), "").is_ok();
+    let out = home.run(&[], &[]);
+    mode(0o755);
+    if root {
+        return;
+    }
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("  ! link mode: you cannot write in the store "),
+        "{stdout}"
+    );
+}
+
 #[test]
 fn the_store_is_checked() {
     let home = Home::new();

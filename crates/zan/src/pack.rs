@@ -218,6 +218,18 @@ impl Input {
         } else {
             None
         };
+        if let Some(dir) = crate::shared::in_use(ws) {
+            return Err(Diagnostic::new(
+                Code::SettingInvalid,
+                format!(
+                    "the project uses the packages in {dir}, and a bundle needs its own clones"
+                ),
+            )
+            .hint(format!(
+                "Set {} to the empty value and run `zan sync`, then run the same command again",
+                crate::shared::VAR
+            )));
+        }
         let (file, differences) = crate::lock::differences(global, out)?;
         if let Some(first) = differences.first() {
             return Err(Diagnostic::new(

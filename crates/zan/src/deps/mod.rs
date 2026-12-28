@@ -771,7 +771,7 @@ fn write(
         out.summary(&format!("Updated {TOOLCHAIN_FILE} to {}", toolchain.trim()));
     }
     let start = Instant::now();
-    let steps = &last.resolution.steps;
+    let steps = &last.steps(out)?;
     run_steps(disk, git, steps, out).map_err(|d| checkout_failed(d, &written, manifest_file))?;
     let checkouts = steps
         .iter()

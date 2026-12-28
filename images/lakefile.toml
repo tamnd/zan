@@ -1,0 +1,10 @@
+name = "work"
+defaultTargets = ["Work"]
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "@MATHLIB@"
+
+[[lean_lib]]
+name = "Work"

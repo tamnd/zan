@@ -91,7 +91,7 @@ fn name(entry: &PackageEntry) -> String {
 }
 
 /// The directory `rel` of `ws`. `rel` has `/` on each system.
-fn native(ws: &Path, rel: &str) -> PathBuf {
+pub(crate) fn native(ws: &Path, rel: &str) -> PathBuf {
     rel.split('/')
         .filter(|part| !part.is_empty())
         .fold(ws.to_path_buf(), |dir, part| dir.join(part))
@@ -102,7 +102,7 @@ fn io_error(op: &str, path: &Path) -> impl FnOnce(io::Error) -> Diagnostic {
     move |e| Diagnostic::new(Code::of_io(&e), text).cause(e.to_string())
 }
 
-fn write(path: &Path, text: &str) -> Result<(), Diagnostic> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<(), Diagnostic> {
     zan_fs::write_atomic(path, text.as_bytes())
         .map_err(|e| io_error("write", path)(io::Error::new(e.kind(), e.to_string())))
 }
@@ -233,12 +233,12 @@ fn read_record(ws: &Path, dir: &str) -> Result<Option<Vec<Copied>>, Diagnostic> 
 }
 
 /// The entry as JSON.
-fn entry_json(entry: &PackageEntry) -> Value {
+pub(crate) fn entry_json(entry: &PackageEntry) -> Value {
     serde_json::from_str(&entry.to_json(FORMAT).render()).unwrap_or_default()
 }
 
 /// The text of a JSON file with a list of packages.
-fn packages_text(version_key: &str, packages: &[Value]) -> String {
+pub(crate) fn packages_text(version_key: &str, packages: &[Value]) -> String {
     let value = json!({ version_key: FORMAT.version().to_string(), "packages": packages });
     format!("{value:#}\n")
 }
@@ -260,7 +260,8 @@ fn record_dir(ws: &Path, dir: &str) -> Option<String> {
     None
 }
 
-/// What the overrides of a project take from the copies of `zan vendor`.
+/// What the overrides of a project take from the copies of `zan vendor` and
+/// from the shared packages (see [`crate::shared`]).
 #[derive(Debug, Default)]
 pub(crate) struct Copies {
     /// The entries for the copies of the commit in the manifest.
@@ -273,7 +274,10 @@ pub(crate) struct Copies {
 /// one with the overrides. zan does not read the files of the copies here.
 pub(crate) fn copies(ws: &Path, locked: &Manifest, built: &Manifest) -> Copies {
     let mut records: BTreeMap<String, Vec<Copied>> = BTreeMap::new();
-    let mut found = Copies::default();
+    let mut found = Copies {
+        current: crate::shared::current(ws, locked, built),
+        old: Vec::new(),
+    };
     for (raw, over) in locked.packages.iter().zip(&built.packages) {
         let (Some(rev), Source::Path { dir, .. }) = (commit(raw), &over.source) else {
             continue;
@@ -806,7 +810,7 @@ fn write_overrides(place: &Place<'_>, out: &Output) -> Result<(), Diagnostic> {
                         || record_dir(place.ws, dir).is_some()
                 }
                 Source::Git { .. } => false,
-            };
+            } || crate::shared::mark(&value["packages"][i]).is_some();
             if !ours {
                 kept.push(entry.name.clone());
                 packages.push(value["packages"][i].clone());

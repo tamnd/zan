@@ -975,6 +975,18 @@ pub(crate) struct Last<'a> {
 }
 
 impl<'a> Last<'a> {
+    /// The steps, without the clones of the packages that the project takes
+    /// from the shared directory. See [`crate::shared`].
+    pub(crate) fn steps(&self, out: &Output) -> Result<Vec<Step>, Diagnostic> {
+        crate::shared::steps_left(
+            self.disk.ws,
+            &self.resolution.manifest,
+            self.toolchain,
+            &self.resolution.steps,
+            out,
+        )
+    }
+
     /// The files to write: `before`, then the manifest, then
     /// `lean-toolchain` if a round changed it. Each has the content at the
     /// start of the run, so [`write_files`] sees a change by another
@@ -1656,7 +1668,7 @@ fn finish(
         });
     }
     hooks::check(last, job, global)?;
-    let Ran { changed, clean } = run_steps(last.disk, git, &last.resolution.steps, out)?;
+    let Ran { changed, clean } = run_steps(last.disk, git, &last.steps(out)?, out)?;
     let written = commit::write_files(last.disk.ws, &new)?;
     if job.plain() {
         plain::show_changes(&rows, out);
