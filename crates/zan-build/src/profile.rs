@@ -20,7 +20,8 @@ pub struct Profile {
     /// [`crate::lean::changed_text`]. v4.37.0 added the check.
     pub checks_source_time: bool,
     /// `buildAction` deletes the old trace before the build. v4.37.0 added
-    /// this. Before, a failed build leaves the old trace.
+    /// this. Before, a failed build leaves the old trace. The engine always
+    /// removes it first, and writes it again when a build fails.
     pub deletes_trace_first: bool,
     /// When the output of `lean` is not UTF-8, the error of Lean names the
     /// command and the stream. v4.37.0 changed `IO.Process.output` to do

@@ -21,6 +21,7 @@ const FAKE_CLANG: &str = r#"#!/bin/sh
 if [ "$1" != -c ]; then
   exec /bin/cp "${3#@}" "$2"
 fi
+[ ! -e "$3.trace" ] || : > trace-seen
 text=$(/bin/cat "$4")
 case "$text" in
   *KILL*)
@@ -288,6 +289,7 @@ fn a_failure_keeps_the_old_trace_only_before_v4_37() {
         assert_eq!(work.run().0.unwrap().failed, 1);
         assert_eq!(exists(&work.path("ir/A.c.o.export.trace")), kept, "{tag}");
         assert!(!exists(&work.path("ir/A.c.o.export")), "{tag}");
+        assert!(!exists(&work.path("trace-seen")), "{tag}");
     }
 }
 

@@ -126,6 +126,39 @@ pub(crate) fn remove_if_exists(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The trace of the last build, away from its place while the build runs.
+///
+/// Before v4.37.0, Lake keeps the old trace until the build is done. When a
+/// process stops between the new files and the new trace, the old trace
+/// stays with the new files, and it matches again when the user takes the
+/// change of the source back. So the engine removes it first with each
+/// version of Lake, and writes it again only when Lake keeps it: after a
+/// build that failed.
+pub(crate) struct OldTrace<'p> {
+    path: &'p str,
+    bytes: Option<Vec<u8>>,
+}
+
+impl<'p> OldTrace<'p> {
+    /// Remove the trace. Without `forget`, keep its bytes in memory.
+    pub(crate) fn take(path: &'p str, forget: bool) -> Result<OldTrace<'p>, String> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) if !forget => Some(bytes),
+            Ok(_) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot read {path}: {e}")),
+        };
+        remove_if_exists(Path::new(path)).map_err(|e| format!("cannot remove {path}: {e}"))?;
+        Ok(OldTrace { path, bytes })
+    }
+
+    /// The build failed: write the trace again, if Lake keeps it.
+    pub(crate) fn put_back(self) -> Result<(), String> {
+        self.bytes
+            .map_or(Ok(()), |bytes| write_quick(Path::new(self.path), &bytes))
+    }
+}
+
 /// The `.hash` file of a file.
 pub(crate) fn hash_path(file: &str) -> String {
     format!("{file}.hash")

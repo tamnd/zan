@@ -49,7 +49,7 @@ use crate::children::{Children, Usage};
 use crate::config::module_path;
 use crate::history::{Cost, History};
 use crate::lean::{self, Files, Level, LogEntry};
-use crate::outputs::{self, Paths};
+use crate::outputs::{self, OldTrace, Paths};
 use crate::setup::setup_file;
 use crate::warnings::Warnings;
 use crate::{Config, Package};
@@ -624,7 +624,15 @@ impl<'a> Ctx<'a> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("cannot read {}: {e}", paths.trace)),
         }
-        self.compile(i, &info, &trace)
+        let Some(permit) = self.permit(i, false) else {
+            return Ok(Done::Stopped);
+        };
+        let old = OldTrace::take(&paths.trace, self.config.profile.deletes_trace_first)?;
+        let done = self.compile(i, permit, &info, &trace)?;
+        if matches!(done, Done::Failed(_)) {
+            old.put_back()?;
+        }
+        Ok(done)
     }
 
     /// An up-to-date module: the log of the trace, and the hashes of the
@@ -765,13 +773,11 @@ impl<'a> Ctx<'a> {
     fn compile(
         &self,
         i: usize,
+        permit: Permit<'_>,
         info: &ImportInfo,
         trace: &zan_trace::BuildTrace,
     ) -> Result<Done, String> {
         let node = &self.nodes[i];
-        let Some(permit) = self.permit(i, false) else {
-            return Ok(Done::Stopped);
-        };
         let saved = if self.config.profile.saves_import_warnings() {
             self.warnings.saved(i)?
         } else {
@@ -781,10 +787,6 @@ impl<'a> Ctx<'a> {
         let package = self.package(node);
         let lib = &package.libs[node.library];
         let io = |what: &str, path: &str, e: std::io::Error| format!("cannot {what} {path}: {e}");
-        if self.config.profile.deletes_trace_first {
-            outputs::remove_if_exists(Path::new(&paths.trace))
-                .map_err(|e| io("remove", &paths.trace, e))?;
-        }
         let setup = setup_file(
             &node.name,
             package.id.as_deref(),
