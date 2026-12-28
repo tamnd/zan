@@ -74,7 +74,7 @@ pub use lake::LakeVersion;
 pub use lakefile::Lakefile;
 pub use lean_edit::{
     LeanEditError, LeanEdited, LeanRefusal, LeanRequire, LeanRevPlace, lean_require_line,
-    lean_requires, set_lean_require_rev,
+    lean_require_names, lean_requires, set_lean_require_rev,
 };
 pub use lean_name::{LeanName, NamePart};
 pub use model::{

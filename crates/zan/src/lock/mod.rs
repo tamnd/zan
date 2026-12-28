@@ -3,7 +3,8 @@
 //! [`drift`] compares the manifest with the lakefiles, as Lake's
 //! `validateManifest` does, and adds the checks of spec 8.9: each root
 //! `require` has an entry with the same source kind, URL and input
-//! revision; no entry is left that nothing requires; and the packages
+//! revision; no entry is left that nothing requires, except one whose
+//! `require` is in a condition of a `lakefile.lean`; and the packages
 //! directory is the one of the workspace. A branch that moved upstream is
 //! not drift, because the manifest pins a commit.
 //!
@@ -384,6 +385,10 @@ pub(crate) struct Want<'a> {
     pub(crate) requires: &'a [Require],
     /// The packages directory of the workspace, normalized.
     pub(crate) packages_dir: &'a str,
+    /// The names of all `require`s in the text of the root
+    /// `lakefile.lean`. One that is not in `requires` is in a condition
+    /// that is false now, such as `meta if get_config? env = some "dev"`.
+    pub(crate) in_text: &'a BTreeSet<String>,
     /// `LAKE_PKG_URL_MAP`.
     pub(crate) url_map: &'a BTreeMap<Name, String>,
     /// Lake of the toolchain copies the directory of a path `require`
@@ -402,6 +407,10 @@ pub(crate) struct Report {
     /// The packages whose `require`s zan does not know, with the reason.
     /// zan then cannot tell if an inherited entry is still needed.
     pub(crate) unknown: Vec<(Name, String)>,
+    /// The entries of root `require`s in a condition that is false now.
+    /// Lake ignores such an entry, so it is no difference. zan then does
+    /// not say which inherited entries are still needed.
+    pub(crate) conditional: Vec<Name>,
 }
 
 /// Compare `manifest` with what the root wants. `deps` gives what zan
@@ -439,10 +448,16 @@ pub(crate) fn drift(
     }
     // Check 2: entries that nothing requires. Lake marks each entry of a
     // root `require` as not inherited, so such an entry with no root
-    // `require` is left from a removed `require`.
+    // `require` is left from a removed `require`, or from a `require` in a
+    // condition.
     let root: BTreeSet<&Name> = want.requires.iter().map(|r| &r.name).collect();
     for entry in &manifest.packages {
-        if !entry.inherited && !root.contains(&entry.name) {
+        if entry.inherited || root.contains(&entry.name) {
+            continue;
+        }
+        if want.in_text.contains(&entry.name.to_string_unescaped()) {
+            report.conditional.push(entry.name.clone());
+        } else {
             report.drift.push(Drift::Unreachable {
                 name: entry.name.clone(),
                 inherited: false,
@@ -488,7 +503,7 @@ pub(crate) fn drift(
             Deps::Unknown(why) => report.unknown.push((name.clone(), why)),
         }
     }
-    if report.unknown.is_empty() && unsure.is_empty() {
+    if report.unknown.is_empty() && unsure.is_empty() && report.conditional.is_empty() {
         for entry in &manifest.packages {
             if entry.inherited && !reached.contains(&entry.name) {
                 report.drift.push(Drift::Unreachable {
@@ -922,8 +937,10 @@ fn inspect(global: &GlobalArgs, out: &Output) -> Result<Inspection, Diagnostic> 
             || packages_dir.clone(),
             |d| zan_resolver::path::normalize(&d),
         );
+    let in_text = names_in_text(&found);
     let want = Want {
         requires: &config.requires,
+        in_text: &in_text,
         packages_dir: &packages_dir,
         url_map: &url_map,
         copies,
@@ -945,6 +962,21 @@ fn inspect(global: &GlobalArgs, out: &Output) -> Result<Inspection, Diagnostic> 
         manifest: file,
         overrides: ws.join(OVERRIDES_FILE).is_file(),
     })
+}
+
+/// The names of all `require`s in the text of a root `lakefile.lean`. A
+/// `lakefile.toml` has no conditions.
+fn names_in_text(found: &Found) -> BTreeSet<String> {
+    if found.lang == ConfigLang::Toml {
+        return BTreeSet::new();
+    }
+    fs::read_to_string(found.dir.join(found.config_file()))
+        .ok()
+        .and_then(|text| zan_lakefile::lean_require_names(&text))
+        .unwrap_or_default()
+        .iter()
+        .map(zan_lakefile::LeanName::plain)
+        .collect()
 }
 
 /// The lines of a list of packages and reasons.
@@ -1022,6 +1054,15 @@ fn notes(report: &Report, files: Files<'_>, overrides: bool, out: &Output) {
             out.summary(&format!("  {line}"));
         }
     }
+    if !report.conditional.is_empty() {
+        let names: Vec<String> = report.conditional.iter().map(shown).collect();
+        out.note(&format!(
+            "{} has an entry for {}. Its `require` in {} is in a condition that is false now, so Lake ignores the entry and zan keeps it",
+            files.manifest,
+            names.join(", "),
+            files.lakefile
+        ));
+    }
     if overrides {
         out.note(&format!(
             "The check ignores {OVERRIDES_FILE}, as Lake does when it reads the manifest. The build uses it"
@@ -1039,7 +1080,10 @@ fn verdict(report: &Report, files: Files<'_>) -> String {
             files.lakefile,
             if n == 1 { "" } else { "s" }
         )
-    } else if report.unchecked.is_empty() && report.unknown.is_empty() {
+    } else if report.unchecked.is_empty()
+        && report.unknown.is_empty()
+        && report.conditional.is_empty()
+    {
         format!(
             "{} matches {} and the lakefiles of the packages",
             files.manifest, files.lakefile
@@ -1279,11 +1323,23 @@ mod tests {
         map: &[(&str, &str)],
         deps: &[(&str, &[&str])],
     ) -> Report {
+        run_with(&[], requires, m, map, deps)
+    }
+
+    fn run_with(
+        in_text: &[&str],
+        requires: &[Require],
+        m: &Manifest,
+        map: &[(&str, &str)],
+        deps: &[(&str, &[&str])],
+    ) -> Report {
         let url_map: BTreeMap<Name, String> = map
             .iter()
             .map(|(n, u)| (name(n), (*u).to_owned()))
             .collect();
+        let in_text = in_text.iter().map(|n| (*n).to_owned()).collect();
         let want = Want {
+            in_text: &in_text,
             requires,
             packages_dir: ".lake/packages",
             url_map: &url_map,
@@ -1351,6 +1407,28 @@ mod tests {
                 name: name("b"),
                 inherited: false
             }]
+        );
+    }
+
+    /// The `require` of `b` is after `meta if get_config? env = some "dev"
+    /// then`, and `c` is a package that only `b` needs.
+    #[test]
+    fn an_entry_of_a_require_in_a_false_condition_is_no_drift() {
+        let m = manifest(vec![
+            git_entry("a", A, "main", false),
+            git_entry("b", A, "main", false),
+            git_entry("c", A, "main", true),
+        ]);
+        let req = [git_require("a", A, Some("main"))];
+        let report = run_with(&["a", "b"], &req, &m, &[], &[("a", &[])]);
+        assert_eq!(report.drift, []);
+        assert_eq!(report.conditional, [name("b")]);
+        // A real difference stays one.
+        let req = [git_require("a", A, Some("v1"))];
+        let report = run_with(&["a", "b"], &req, &m, &[], &[("a", &[])]);
+        assert!(
+            matches!(report.drift[..], [Drift::Rev { .. }]),
+            "{report:?}"
         );
     }
 
@@ -1493,6 +1571,7 @@ mod tests {
         let url_map = BTreeMap::new();
         let requires = [path_require("a", "../a", true)];
         let want = Want {
+            in_text: &BTreeSet::new(),
             requires: &requires,
             packages_dir: ".lake/packages",
             url_map: &url_map,

@@ -258,6 +258,29 @@ pub fn lean_requires(text: &str) -> Option<Vec<LeanRequire>> {
     Some(found)
 }
 
+/// The names of all `require` commands in the text of a `lakefile.lean`,
+/// also of those in a condition, such as after `meta if … then`. A name
+/// that zan cannot read is not in the list. Gives `None` if a comment, a
+/// string or a `«` name has no end.
+///
+/// ```
+/// use zan_lakefile::lean_require_names;
+///
+/// let text = "meta if get_config? env = some \"dev\" then\n  require «doc-gen4» from git \"https://github.com/leanprover/doc-gen4\"\n";
+/// assert_eq!(lean_require_names(text).unwrap()[0].plain(), "doc-gen4");
+/// ```
+pub fn lean_require_names(text: &str) -> Option<Vec<LeanName>> {
+    let tokens = lex::lex(text).ok()?;
+    let is_require = |t: &Token| t.kind == Kind::Ident && text[t.span.clone()] == *"require";
+    let names = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| is_require(t))
+        .filter_map(|(i, _)| read_require(text, &tokens[i + 1..]).0)
+        .collect();
+    Some(names)
+}
+
 /// The revision of a `require` as the editor reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Rev {
