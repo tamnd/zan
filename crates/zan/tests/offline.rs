@@ -417,7 +417,7 @@ use Want::{Fails, Missing, Works};
 
 /// One command line. `dir` is a project of [`World::projects`].
 struct Case {
-    /// The command, as `AVAILABLE` in `main.rs` names it.
+    /// The command, as `zan_cli::AVAILABLE` names it.
     command: &'static str,
     dir: &'static str,
     args: &'static [&'static str],
@@ -841,15 +841,7 @@ fn no_command_uses_the_network_offline() {
 /// A new command must get a line in [`CASES`].
 #[test]
 fn the_table_has_each_available_command() {
-    let main = include_str!("../src/main.rs");
-    let start = main.find("const AVAILABLE").unwrap();
-    let list = &main[start..start + main[start..].find("];").unwrap()];
-    let available: BTreeSet<&str> = list
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
-        .collect();
-    assert!(available.contains("toolchain install"), "{available:?}");
+    let available: BTreeSet<&str> = zan_cli::AVAILABLE.iter().copied().collect();
     let tested: BTreeSet<&str> = CASES
         .iter()
         .map(|case| case.command)

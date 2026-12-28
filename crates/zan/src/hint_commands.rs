@@ -4,13 +4,13 @@
 //! The test reads the source files of the workspace. It looks at each
 //! `` `zan ...` `` and `$(zan ...)` in code that is not a comment or a test,
 //! and finds the longest command path at its start. A name that is not a
-//! command, and a path that is not in [`AVAILABLE`](crate::AVAILABLE), fail
+//! command, and a path that is not in [`AVAILABLE`](zan_cli::AVAILABLE), fail
 //! the test.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::AVAILABLE;
+use zan_cli::AVAILABLE;
 
 /// The command paths of zan, such as `cache get`, and whether each one has
 /// subcommands.

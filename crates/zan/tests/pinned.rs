@@ -374,15 +374,7 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 /// decide what `--locked` and `--frozen` do with it.
 #[test]
 fn each_command_has_a_decision() {
-    let main = include_str!("../src/main.rs");
-    let start = main.find("const AVAILABLE").unwrap();
-    let list = &main[start..start + main[start..].find("];").unwrap()];
-    let available: BTreeSet<&str> = list
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\","))
-        .collect();
-    assert!(available.contains("toolchain pin"), "{available:?}");
+    let available: BTreeSet<&str> = zan_cli::AVAILABLE.iter().copied().collect();
     let rows: BTreeSet<&str> = ROWS.iter().map(|row| row.command).collect();
     for command in &available {
         assert!(

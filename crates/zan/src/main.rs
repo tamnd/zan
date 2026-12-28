@@ -70,69 +70,12 @@ use zan_cli::args::{
     CacheCommand, Command, ElanCommand, ExportCommand, GlobalArgs, SelfCommand, ToolCommand,
     ToolchainCommand,
 };
-use zan_cli::{Cli, OverrideError, Personality};
+use zan_cli::{AVAILABLE, Cli, OverrideError, Personality};
 use zan_errors::{Diagnostic, Exit};
 use zan_output::{Environment, Event, Mode, Painter, Printer, Style};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PLAN_URL: &str = "https://github.com/tamnd/zan/issues/1";
-
-/// The commands that this version of zan runs, as [`Command::path`] gives
-/// them. The other commands give the error of [`not_available`]. A test
-/// checks that the hints and messages name only these commands.
-const AVAILABLE: &[&str] = &[
-    "new",
-    "init",
-    "toolchain install",
-    "toolchain list",
-    "toolchain uninstall",
-    "toolchain pin",
-    "toolchain default",
-    "toolchain which",
-    "toolchain show",
-    "cache get",
-    "cache clean",
-    "cache prune",
-    "cache verify",
-    "cache dir",
-    "cache size",
-    "cache put",
-    "cache put-staged",
-    "cache stage",
-    "cache unstage",
-    "gc",
-    "update",
-    "upgrade",
-    "add",
-    "remove",
-    "tree",
-    "why",
-    "outdated",
-    "plan",
-    "build",
-    "run",
-    "test",
-    "lint",
-    "check",
-    "why-rebuild",
-    "watch",
-    "lock",
-    "sync",
-    "pack",
-    "pack import",
-    "vendor",
-    "export nix",
-    "self update",
-    "self install",
-    "self uninstall",
-    "elan restore",
-    "tool run",
-    "pool",
-    "publish",
-    "doctor",
-    "generate-shell-completion",
-    "help",
-];
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();

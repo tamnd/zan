@@ -22,7 +22,7 @@ use zan_errors::Code;
 pub use args::{Cli, Command, GlobalArgs};
 pub use dispatch::{OverrideError, Personality, take_toolchain_override, zanx_to_zan};
 pub use settings::OutputSettings;
-pub use unavailable::{NOT_AVAILABLE, Unavailable};
+pub use unavailable::{AVAILABLE, NOT_AVAILABLE, Unavailable};
 
 /// The clap command for zan, for help, completions and the CLI reference.
 /// It hides the options that have no effect in this version.
