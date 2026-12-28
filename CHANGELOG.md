@@ -4,6 +4,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-28
+
+This release is for programs and machines that check many proofs, and for groups that share one Mathlib. `zan pool` keeps Lean ready with Mathlib loaded and answers several requests at the same time. Many projects can use one built Mathlib, also from a read-only directory, and each new project then takes a few megabytes. `zan vendor` and `zan export nix` help where a build has no network, and `zan publish` releases your own package.
+
 ### Added
 
 - New command `zan pool` for programs that check many proofs. It keeps several copies of Lean ready with their imports loaded, and speaks the language of the REPL of leanprover-community. If a proof takes too long or too much memory, only its own answer is lost.
