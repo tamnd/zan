@@ -16,6 +16,7 @@ import json
 import subprocess
 import sys
 import urllib.parse
+import uuid
 import zlib
 from pathlib import Path
 
@@ -133,6 +134,10 @@ def main():
             for i in order
         ],
     }
+    # GitHub refuses to sign a list without a serial number. This one comes from
+    # the content, so it is always the same for the same commit.
+    serial = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(bom, sort_keys=True))
+    bom["serialNumber"] = serial.urn
     Path(sys.argv[1]).write_text(json.dumps(bom, indent=1) + "\n", encoding="utf-8")
     print(f"{sys.argv[1]}: {len(components)} crates")
 
