@@ -64,6 +64,8 @@ $ZanStampedVersion = "" # zan-stamp: version
 $ZanStampedChecksums = "" # zan-stamp: checksums
 
 $DefaultDownloadUrl = "https://github.com/tamnd/zan/releases/download"
+# A copy of the newest release, for the days on which GitHub does not answer.
+$DefaultMirrorUrl = "https://releases.zan.tamnd.com"
 $DefaultReleasesUrl = "https://api.github.com/repos/tamnd/zan/releases"
 $Proxies = @("zanx", "lean", "lake", "leanc", "leanmake", "leanchecker", "lean-beam", "lean-beam-mcp")
 # zan also makes elan.exe, for VS Code, on a machine that has no elan.
@@ -242,12 +244,19 @@ function Install-Zan {
     try {
         Say "Installing zan $Version ($target)"
         $zip = Join-Path $tmp $archive
+        $stamped = $Version -eq $ZanStampedVersion -and $ZanStampedChecksums
         try {
             Get-File "$base/v$Version/$archive" $zip
         } catch {
-            Die "cannot download $base/v$Version/$archive. Check that zan $Version exists: $_"
+            $why = "cannot download $base/v$Version/$archive. Check that zan $Version exists: $_"
+            # Try the copy of the release, but only if this script has the
+            # checksums. A server that gives both the archive and its
+            # checksum proves nothing.
+            if (-not $stamped -or $env:ZAN_INSTALLER_DOWNLOAD_URL) { Die $why }
+            Say "GitHub did not give the file. Trying $DefaultMirrorUrl"
+            try { Get-File "$DefaultMirrorUrl/v$Version/$archive" $zip } catch { Die $why }
         }
-        if ($Version -eq $ZanStampedVersion -and $ZanStampedChecksums) {
+        if ($stamped) {
             $sums = $ZanStampedChecksums
         } else {
             $sumsPath = Join-Path $tmp "sha256.sum"

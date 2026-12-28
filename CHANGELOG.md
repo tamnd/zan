@@ -6,6 +6,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Added
 
+- If GitHub does not answer, the install scripts get zan from `https://releases.zan.tamnd.com`. They check the file against the checksums that they contain.
 - Each release now has a signature, and `zan self update` checks it before it installs a new zan. You can check a download yourself with [minisign](https://jedisct1.github.io/minisign/) and the public key in `SECURITY.md`.
 - You can build the Linux archives of a release yourself and get the same files, byte for byte. `SECURITY.md` has the commands.
 - Each release now has a list of the crates in the program, `zan.cdx.json`. The program has the same list in it. Security scanners can read both.
