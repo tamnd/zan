@@ -26,19 +26,9 @@ pub enum Limit {
 impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Limit::Cpu(d) => write!(
-                f,
-                "the CPU time limit `lakefile.probe-timeout` ({}s)",
-                d.as_secs()
-            ),
-            Limit::Wall(d) => write!(
-                f,
-                "the wall time limit `lakefile.probe-wait` ({}s)",
-                d.as_secs()
-            ),
-            Limit::Memory(bytes) => {
-                write!(f, "`lakefile.probe-memory` ({} MiB)", bytes / (1024 * 1024))
-            }
+            Limit::Cpu(d) => write!(f, "the CPU time limit ({}s)", d.as_secs()),
+            Limit::Wall(d) => write!(f, "the wall time limit ({}s)", d.as_secs()),
+            Limit::Memory(bytes) => write!(f, "the memory limit ({} MiB)", bytes / (1024 * 1024)),
         }
     }
 }
@@ -206,17 +196,15 @@ impl Error {
             }
             Error::Limit { limit, .. } => diagnostic.hint(match limit {
                 Limit::Cpu(_) => {
-                    "The lakefile can loop. Set a higher limit in the `[lakefile]` table of \
-                     zan.toml if the lakefile needs more CPU time"
+                    "The lakefile can loop. Lake has no such limit, so run `lake env` to see if \
+                     the lakefile comes to an end"
                 }
                 Limit::Wall(_) => {
                     "The probe used little CPU time, so the lakefile can wait for input or for \
-                     the network. Set a higher limit in the `[lakefile]` table of zan.toml if \
-                     the lakefile needs it"
+                     the network. Run `lake env` to see what it does"
                 }
                 Limit::Memory(_) => {
-                    "Set a higher limit in the `[lakefile]` table of zan.toml if the lakefile \
-                     needs it"
+                    "Lake has no such limit, so run `lake env` to see if the lakefile works with it"
                 }
             }),
             Error::Sandbox {
@@ -383,8 +371,7 @@ mod tests {
         assert_eq!(e.code(), Code::LakefileEval);
         assert_eq!(
             e.to_string(),
-            "lakefile.lean: zan stopped the evaluation at the CPU time limit \
-             `lakefile.probe-timeout` (60s)"
+            "lakefile.lean: zan stopped the evaluation at the CPU time limit (60s)"
         );
         let d = e.to_diagnostic();
         assert_eq!(d.code(), Code::LakefileEval);
@@ -396,8 +383,7 @@ mod tests {
         assert_eq!(e.code(), Code::LakefileEval);
         assert_eq!(
             e.to_string(),
-            "lakefile.lean: zan stopped the evaluation at the wall time limit \
-             `lakefile.probe-wait` (1800s)"
+            "lakefile.lean: zan stopped the evaluation at the wall time limit (1800s)"
         );
         assert!(e.to_diagnostic().hints()[0].contains("wait for input"));
     }

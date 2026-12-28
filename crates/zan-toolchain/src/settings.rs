@@ -28,6 +28,77 @@ const OVERRIDES_HEADER: &str = "\
 # a toolchain. `zan toolchain pin --override` changes this file.
 ";
 
+/// A key of `zan.toml`.
+#[derive(Debug, Clone, Copy)]
+pub struct Key {
+    /// The name, with the table before it, such as `test.drivers`.
+    pub name: &'static str,
+    /// An example of a line with the key, and its table.
+    pub example: &'static str,
+    /// The `zan.toml` files that can have the key.
+    pub files: &'static [ZanToml],
+    /// What the key does, for the reference on the website.
+    pub help: &'static str,
+}
+
+/// One of the two `zan.toml` files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZanToml {
+    /// The file next to the lakefile of a project.
+    Project,
+    /// The file in `$ZAN_CONFIG_DIR`.
+    User,
+}
+
+/// All keys of `zan.toml`.
+pub const KEYS: &[Key] = &[
+    Key {
+        name: "allow-build",
+        example: "allow-build = [\"mathlib\"]",
+        files: &[ZanToml::Project, ZanToml::User],
+        help: "The libraries that a build can compile when their build files are not in the Mathlib download. `[\"all\"]` means every library. The key in a project replaces the one in your settings folder.",
+    },
+    Key {
+        name: "test.drivers",
+        example: "[test]\ndrivers = [\"MoreTests\"]",
+        files: &[ZanToml::Project],
+        help: "The test drivers that `zan test` runs after the one in the lakefile. Write `PKG/NAME` for a driver of another package.",
+    },
+    Key {
+        name: "toolchain.default",
+        example: "[toolchain]\ndefault = \"leanprover/lean4:stable\"",
+        files: &[ZanToml::User],
+        help: "The version of Lean for folders that do not name one. `zan toolchain default` writes this key.",
+    },
+];
+
+/// The keys in the `zan.toml` file `path` that zan does not read there,
+/// with the table before each name. A file that is missing or not valid
+/// TOML gives none: the code that reads the file reports it.
+pub fn unknown_keys(path: &Path, file: ZanToml) -> Vec<String> {
+    let Ok(Some(doc)) = read(path) else {
+        return Vec::new();
+    };
+    let known = |name: &str| {
+        KEYS.iter()
+            .any(|key| key.name == name && key.files.contains(&file))
+    };
+    let mut unknown = Vec::new();
+    for (name, item) in doc.iter() {
+        let prefix = format!("{name}.");
+        let is_table = KEYS.iter().any(|key| key.name.starts_with(&prefix));
+        match item.as_table_like() {
+            Some(table) if is_table => {
+                let names = table.iter().map(|(key, _)| format!("{prefix}{key}"));
+                unknown.extend(names.filter(|name| !known(name)));
+            }
+            _ if known(name) => {}
+            _ => unknown.push(name.to_owned()),
+        }
+    }
+    unknown
+}
+
 /// Which tool owns a setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
@@ -355,6 +426,48 @@ mod tests {
                 matches!(&e, Error::Setting { message: m, .. } if m.starts_with(message)),
                 "{bad}: {e}"
             );
+        }
+    }
+
+    #[test]
+    fn unknown_keys_of_each_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("zan.toml");
+        assert_eq!(unknown_keys(&path, ZanToml::Project), Vec::<String>::new());
+        for (text, project, user) in [
+            ("allow-build = []\n", &[][..], &[][..]),
+            ("allow-builds = []\n", &["allow-builds"], &["allow-builds"]),
+            ("[test]\ndrivers = []\n", &[], &["test.drivers"]),
+            ("test.driver = []\n", &["test.driver"], &["test.driver"]),
+            (
+                "jobs = 2\n[toolchain]\ndefault = \"x\"\n",
+                &["jobs", "toolchain.default"],
+                &["jobs"],
+            ),
+            ("[network]\noffline = true\n", &["network"], &["network"]),
+            ("allow-build = [\n", &[], &[]),
+        ] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(unknown_keys(&path, ZanToml::Project), project, "{text}");
+            assert_eq!(unknown_keys(&path, ZanToml::User), user, "{text}");
+        }
+    }
+
+    #[test]
+    fn each_key_has_an_example_that_zan_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("zan.toml");
+        for key in KEYS {
+            fs::write(&path, key.example).unwrap();
+            let doc = read(&path).unwrap().unwrap();
+            let item = key
+                .name
+                .split('.')
+                .try_fold(doc.as_item(), |item, name| item.get(name));
+            assert!(item.is_some(), "{}", key.name);
+            for file in key.files {
+                assert_eq!(unknown_keys(&path, *file), Vec::<String>::new());
+            }
         }
     }
 

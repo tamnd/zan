@@ -67,6 +67,7 @@ mod reference;
 mod replay;
 mod stress;
 mod trace_diff;
+mod variables;
 
 use std::process::ExitCode;
 

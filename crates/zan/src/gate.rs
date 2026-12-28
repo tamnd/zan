@@ -49,6 +49,7 @@ use zan_errors::{Code, Diagnostic};
 use zan_imports::Name;
 use zan_manifest::{Manifest, Source};
 use zan_output::format;
+use zan_toolchain::ZanToml;
 use zan_trace::{Action, Class, Report};
 
 use crate::Output;
@@ -254,7 +255,8 @@ impl Allow {
     /// A warning for each name in `allow-build` of the project's
     /// `zan.toml` in `root` that is not a package of `ws`, so that a typo
     /// does not look as if it works. The file of the user is for many
-    /// projects, so its names give no warning.
+    /// projects, so its names give no warning. A key that zan does not
+    /// know gives a warning in both files.
     pub(crate) fn unknown(&self, ws: &zan_workspace::Workspace, root: &Path) -> Vec<String> {
         let mut names: Vec<String> = ws
             .packages
@@ -263,7 +265,9 @@ impl Allow {
             .collect();
         names.extend(ws.manifest.as_ref().map(|m| m.name.to_string_unescaped()));
         let known: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.unknown_in(&root.join(zan_toolchain::ZAN_TOML), &known)
+        let mut warnings = unknown_keys(&allow_files(root));
+        warnings.extend(self.unknown_in(&root.join(zan_toolchain::ZAN_TOML), &known));
+        warnings
     }
 
     /// The warnings of [`Allow::unknown`] for the project file `project`
@@ -283,6 +287,39 @@ impl Allow {
             })
             .collect()
     }
+}
+
+/// A warning for each key in the `zan.toml` files of [`allow_files`] that
+/// zan does not read there. It is not an error, because a newer zan can
+/// know the key.
+fn unknown_keys(files: &[PathBuf]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (path, file) in files.iter().zip([ZanToml::Project, ZanToml::User]) {
+        for key in zan_toolchain::unknown_keys(path, file) {
+            let is_key = |name: &str| zan_toolchain::KEYS.iter().any(|k| k.name == name);
+            let why = if key.rsplit_once('.').is_some_and(|(_, name)| is_key(name)) {
+                ". Put this line before the first table, such as `[test]`".to_owned()
+            } else if is_key(&key) {
+                match file {
+                    ZanToml::Project => ". It works only in the zan.toml of your settings folder",
+                    ZanToml::User => ". It works only in the zan.toml of a project",
+                }
+                .to_owned()
+            } else {
+                let known: Vec<&str> = zan_toolchain::KEYS
+                    .iter()
+                    .filter(|k| k.files.contains(&file))
+                    .map(|k| k.name)
+                    .collect();
+                zan_lakefile::nearest(&key, &known).map_or_else(
+                    || ", because this zan does not know it".to_owned(),
+                    |near| format!(". Did you mean `{near}`?"),
+                )
+            };
+            warnings.push(format!("zan ignores `{key}` in {}{why}", path.display()));
+        }
+    }
+    warnings
 }
 
 /// The `zan.toml` files that can have `allow-build` for the workspace in
@@ -1758,6 +1795,38 @@ mod tests {
             let e = Allow::load_from(None, None, &files).unwrap_err();
             assert_eq!(e.code(), Code::SettingInvalid, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_key_that_zan_does_not_know_gives_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = [tmp.path().join("zan.toml"), tmp.path().join("user.toml")];
+        assert_eq!(unknown_keys(&files), Vec::<String>::new());
+        fs::write(&files[0], "allow-builds = []\ntoolchain.default = \"x\"\n").unwrap();
+        fs::write(&files[1], "colour = true\n[test]\ndrivers = []\n").unwrap();
+        let (project, user) = (files[0].display(), files[1].display());
+        let place = tmp.path().join("place.toml");
+        fs::write(&place, "[test]\ndrivers = []\nallow-build = []\n").unwrap();
+        assert_eq!(
+            unknown_keys(std::slice::from_ref(&place)),
+            [format!(
+                "zan ignores `test.allow-build` in {}. Put this line before the first table, such as `[test]`",
+                place.display()
+            )]
+        );
+        assert_eq!(
+            unknown_keys(&files),
+            [
+                format!("zan ignores `allow-builds` in {project}. Did you mean `allow-build`?"),
+                format!(
+                    "zan ignores `toolchain.default` in {project}. It works only in the zan.toml of your settings folder"
+                ),
+                format!("zan ignores `colour` in {user}, because this zan does not know it"),
+                format!(
+                    "zan ignores `test.drivers` in {user}. It works only in the zan.toml of a project"
+                ),
+            ]
+        );
     }
 
     #[test]
