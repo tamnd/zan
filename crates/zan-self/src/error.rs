@@ -65,6 +65,17 @@ pub enum Error {
         /// The error of the release list.
         list: Box<Error>,
     },
+    /// The mirror that the user has set for the page of the newest release
+    /// gave no answer. The value is why.
+    LatestOnMirror(String),
+    /// A mirror that the user has set would give both a release and its
+    /// checksum, and the release has no signature.
+    NotSigned {
+        /// The version of the release.
+        version: String,
+        /// The URL that the mirror stands in for.
+        upstream: String,
+    },
     /// The release does not exist, or it has no archive for the platform.
     UnknownVersion(String),
     /// The release list is not valid JSON or has an unknown form.
@@ -143,6 +154,12 @@ impl Error {
         }
     }
 
+    /// Whether a server gave no answer or an answer such as 503, so another
+    /// server with the same files can help.
+    pub(crate) fn is_outage(&self) -> bool {
+        matches!(self, Error::Http(e) if e.kind().is_transient())
+    }
+
     /// The advice for a rate limit of the release list: the limit is for
     /// each network address, when it ends if the server told it, and the
     /// two ways out.
@@ -197,7 +214,9 @@ impl Error {
             | Error::Takeover { .. }
             | Error::OtherInstall { .. }
             | Error::ElanDir(_)
+            | Error::NotSigned { .. }
             | Error::UnsafePurge(_) => Code::SettingInvalid,
+            Error::LatestOnMirror(_) => Code::RequestFailed,
             Error::UnsupportedTarget => Code::NoPlatformBuild,
             Error::BadVersion(_) | Error::NoRelease | Error::UnknownVersion(_) => {
                 Code::VersionNotFound
@@ -296,6 +315,12 @@ impl Error {
                 .hint("Build zan from source with `cargo install --locked zan`"),
             Error::BadVersion(_) | Error::UnknownVersion(_) => diagnostic
                 .hint("See the releases at https://github.com/tamnd/zan/releases"),
+            Error::LatestOnMirror(why) => diagnostic.cause(why.as_str()).hint(
+                "Run `zan self update --version <version>`, which does not ask for the newest release",
+            ),
+            Error::NotSigned { .. } => diagnostic
+                .cause("the release and its checksum would both come from the mirror, and only releases after zan 0.5.0 have a signature")
+                .hint("Set `ZAN_INSTALLER_DOWNLOAD_URL` to the URL of the releases on a server that you trust"),
             Error::Checksum { .. } | Error::Archive { .. } | Error::BadBinary { .. } => {
                 diagnostic.cause("zan did not change the installed files")
                     .hint("Run the command again. If it fails again, report it")
@@ -371,6 +396,11 @@ impl fmt::Display for Error {
             } => {
                 write!(f, "cannot find the newest release of zan: {list}")
             }
+            Error::LatestOnMirror(_) => f.write_str("cannot find the newest release of zan"),
+            Error::NotSigned { version, upstream } => write!(
+                f,
+                "zan {version} has no signature, so zan cannot use the mirror of {upstream} for it"
+            ),
             Error::UnknownVersion(version) => {
                 write!(
                     f,

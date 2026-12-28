@@ -130,6 +130,7 @@ fn source(server: &Server) -> Source {
         download: server.url("/download"),
         token: Some("secret-token".into()),
         latest: Some(server.url(PAGE)),
+        mirror: None,
         key: String::new(),
     }
 }
@@ -358,28 +359,35 @@ fn offline_asks_nothing() {
     assert!(server.requests().is_empty());
 }
 
+/// With a mirror of github.com, zan asks for the page of the newest release
+/// on the mirror. It does not ask the API, which has no mirror.
 #[test]
-fn a_mirror_of_the_page_asks_only_the_list() {
-    let server = Fake::new(to_tag("v0.2.0"), list(&["0.1.5"])).serve();
-    let mut mirrors = Mirrors::default();
-    mirrors
-        .add(&server.url("/gh"), &server.url("/mirror"))
+fn a_mirror_of_the_page_gives_the_newest_release() {
+    let github = Fake::new(Reply::status(500), list(&["0.1.5"])).serve();
+    let find = |page: Reply| {
+        let mirror = Fake::new(page, Reply::status(500)).serve();
+        let mut mirrors = Mirrors::default();
+        for part in ["/gh", "/download"] {
+            mirrors.add(&github.url(part), &mirror.url(part)).unwrap();
+        }
+        let client = Client::new(Config {
+            mirrors,
+            ..config()
+        })
         .unwrap();
-    let client = Client::new(Config {
-        mirrors,
-        ..config()
-    })
-    .unwrap();
-    let found = source(&server)
-        .latest(&client, TARGET, &v("0.1.0"))
-        .unwrap();
-    assert_eq!(found, v("0.1.5"));
-    assert!(
-        server
-            .requests()
-            .iter()
-            .all(|r| !r.path.contains("releases/latest"))
-    );
+        source(&github).latest(&client, TARGET, &v("0.1.0"))
+    };
+    // The redirect of GitHub, one to the mirror, and one without a host.
+    for location in [github.url(""), "{}".to_owned(), String::new()] {
+        let to = format!("{location}/gh/tamnd/zan/releases/tag/v0.2.0");
+        assert_eq!(find(Reply::redirect(&to)).unwrap(), v("0.2.0"), "{to}");
+    }
+    let err = find(Reply::status(404)).unwrap_err();
+    assert!(matches!(err, Error::LatestOnMirror(_)), "{err}");
+    let d = err.to_diagnostic();
+    assert_eq!(d.message(), "cannot find the newest release of zan");
+    assert!(d.causes()[0].contains("HTTP 404"), "{:?}", d.causes());
+    assert_eq!(github.requests().len(), 0);
 }
 
 #[cfg(unix)]

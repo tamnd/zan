@@ -393,10 +393,6 @@ fn release(cx: &Context, old: Option<&str>, global: &GlobalArgs) -> Result<Strin
     };
     let source = crate::selfcmd::release_source(&home);
     let client = crate::net::client(global)?;
-    let mirrors = &client.config().mirrors;
-    if let Some(e) = crate::selfcmd::mirror_error("zan export nix", mirrors, &source) {
-        return Err(e);
-    }
     let mut files = Vec::new();
     for (system, platform) in SYSTEMS {
         let target = zan_target(platform);

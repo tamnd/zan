@@ -15,9 +15,6 @@ use zan_self::{
 
 use crate::Output;
 
-/// The command that [`mirror_error`] names for an update.
-pub(crate) const UPDATE: &str = "`zan self update`";
-
 fn env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
@@ -50,25 +47,6 @@ fn warn(out: &Output, message: &str) {
     }
 }
 
-/// The error of `command` if a mirror stands in for the download URL of the
-/// releases. Then the SHA-256 of a release would also come from the mirror,
-/// so zan cannot check the release. `zan doctor` uses this too.
-pub(crate) fn mirror_error(
-    command: &str,
-    mirrors: &zan_http::Mirrors,
-    source: &Source,
-) -> Option<Diagnostic> {
-    let found = mirrors.find(&source.download)?;
-    Some(
-        Diagnostic::new(
-            Code::SettingInvalid,
-            format!("{command} cannot use the mirror of {}", found.upstream),
-        )
-        .cause("the SHA-256 of a release would also come from the mirror, so zan cannot check the release")
-        .hint("Set `ZAN_INSTALLER_DOWNLOAD_URL` to the URL of the releases on a server that you trust"),
-    )
-}
-
 /// Where zan finds its releases. `home` is the data directory of zan.
 pub(crate) fn release_source(home: &Path) -> Source {
     let receipt_url = Receipt::load(&home.join(zan_self::RECEIPT))
@@ -95,9 +73,6 @@ pub(crate) fn update(
     let exe = current_exe()?;
     let source = release_source(&home);
     let client = crate::net::client(global)?;
-    if let Some(e) = mirror_error(UPDATE, &client.config().mirrors, &source) {
-        return Err(e);
-    }
     let current = Version::current();
     let options = UpdateOptions { version, dry_run };
     let result = zan_self::update(&client, &source, &home, &exe, &current, &options)
@@ -135,6 +110,12 @@ pub(crate) fn update(
             show(&result.binary)
         ));
         return Ok(());
+    }
+    if let Some(mirror) = &result.mirror {
+        out.note(&format!(
+            "GitHub did not answer, so zan {} is from {mirror}",
+            result.to
+        ));
     }
     out.summary(&format!(
         "Updated zan from {} to {} in {}",
