@@ -109,7 +109,7 @@ fn answer(
     };
     let edited = Name::from_strs(["Fix", "Edit"]);
     let level = Level::of_setup(header.is_module, epoch);
-    let import_arts = setup::trans_import_arts(&edited, header, level, find)?;
+    let import_arts = setup::trans_import_arts(&edited, header, level, false, find)?;
     ModuleSetup {
         name: "Fix.Edit".to_owned(),
         package: Some("fixture".to_owned()),

@@ -8,7 +8,7 @@
 //! log two times. When Lake collects the artifacts of the indirect imports
 //! of a module (`fetchTransImportArts`), it adds the log of that job of
 //! each indirect import to the log of the module, before the command line
-//! of `lean`. So the number of entries doubles with each step in a chain of
+//! of `lean`. v4.38 no longer does this. So the number of entries doubles with each step in a chain of
 //! imports.
 
 use std::collections::HashSet;

@@ -37,7 +37,7 @@ jobs:
       max-parallel: 3
       matrix:
         project: [batteries, mathlib, small]
-        tag: [v4.36.0, v4.37.1]
+        tag: [v4.35.0, v4.36.0, v4.37.1, v4.38.0-rc2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

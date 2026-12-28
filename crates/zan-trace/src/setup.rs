@@ -133,6 +133,11 @@ impl ImportArts {
         }
     }
 
+    /// `arts` of `ModuleExportInfo`: only the `.olean`.
+    fn elab_arts(outputs: &Outputs) -> Self {
+        ImportArts(vec![vec![outputs.olean.clone()]])
+    }
+
     /// `allArts`: also the `.olean.private`.
     fn all_arts(outputs: &Outputs) -> Self {
         match &outputs.module {
@@ -330,8 +335,13 @@ struct Entry<'a> {
 
 /// The artifacts of the transitive imports of an edited module, as
 /// `setupEditedModule` computes them: `info.directArts` of
-/// `fetchImportInfo`, then `fetchTransImportArts` at `level` with
-/// `elabOnly := false`.
+/// `fetchImportInfo`, then `fetchTransImportArts` at `level`.
+///
+/// `elab_only` is the `elabOnly` of Lake: for the build of a module file
+/// from v4.38. A plain import then gives only its `.olean`. An imported
+/// module that sets `compiler.postponeCompile` would also give its
+/// `.ir.sig`, and the caller must not ask for such a module. For
+/// `lake setup-file` it is `false`.
 ///
 /// `module` is the name of the edited module, and `header` its header from
 /// the request. `find` gives what the workspace knows about a module name.
@@ -343,6 +353,7 @@ pub fn trans_import_arts<'w>(
     module: &Name,
     header: &'w Header,
     level: Level,
+    elab_only: bool,
     find: impl Fn(&Name) -> Option<&'w Found>,
 ) -> Result<BTreeMap<String, ImportArts>, Decline> {
     // `find` with the cases that Lake handles in another way.
@@ -357,6 +368,10 @@ pub fn trans_import_arts<'w>(
 
     // `fetchImportInfo` with `addImport`, in the order of the header.
     let non_module = !header.is_module;
+    // `needsIR`: a module can have two lines in the header, and one of them
+    // can ask for more.
+    let more = header.imports.iter().filter(|i| i.is_meta || i.import_all);
+    let needs_ir: HashSet<&Name> = more.map(|i| &i.module).collect();
     let mut arts: HashMap<&'w Name, ImportArts> = HashMap::new();
     for imp in &header.imports {
         if imp.module == *module {
@@ -365,7 +380,10 @@ pub fn trans_import_arts<'w>(
         let Some((_, outputs)) = one(&imp.module)? else {
             continue;
         };
-        if non_module || imp.import_all {
+        if elab_only && !non_module && !needs_ir.contains(&imp.module) {
+            arts.entry(&imp.module)
+                .or_insert_with(|| ImportArts::elab_arts(outputs));
+        } else if non_module || imp.import_all {
             arts.insert(&imp.module, ImportArts::all_arts(outputs));
         } else {
             arts.entry(&imp.module)
@@ -417,6 +435,8 @@ pub fn trans_import_arts<'w>(
         let want_all = all_visited.contains(name) || existing_private;
         let value = if want_all {
             ImportArts::all_arts(outputs)
+        } else if elab_only && !meta_visited.contains(name) {
+            ImportArts::elab_arts(outputs)
         } else {
             ImportArts::arts(outputs)
         };
@@ -478,6 +498,63 @@ mod tests {
         Import::new(Name::parse(module))
     }
 
+    /// The answers are those of `fetchTransImportArts` in v4.38.0-rc2, read
+    /// from its source. `.github/build-engine` compares them with real builds.
+    #[test]
+    fn a_build_of_a_module_file_gets_only_the_olean_of_a_plain_import() {
+        let found: Vec<(Name, Found)> = [
+            ("P", "module\npublic import Q\nimport R\n"),
+            ("Q", "module\n"),
+            ("R", "module\n"),
+            ("M", "module\npublic import N\npublic import Q\n"),
+            ("N", "module\n"),
+            ("T", "module\n"),
+        ]
+        .map(|(name, text)| {
+            let file = |kind: &str| format!("{name}.{kind}");
+            let outputs = Outputs {
+                olean: file("olean"),
+                module: Some(ModuleOutputs {
+                    olean_server: file("olean.server"),
+                    olean_private: file("olean.private"),
+                    ir_sig: file("ir.sig"),
+                    ir: file("ir"),
+                }),
+            };
+            let header = zan_imports::parse(text).unwrap();
+            (Name::parse(name), Found::One(header, outputs))
+        })
+        .into();
+        let arts = |text: &str, elab_only: bool| {
+            let header = zan_imports::parse(text).unwrap();
+            let find = |n: &Name| found.iter().find(|(name, _)| name == n).map(|(_, f)| f);
+            let arts =
+                trans_import_arts(&Name::parse("E"), &header, Level::Exported, elab_only, find);
+            let sizes = arts.unwrap().into_iter().map(|(name, arts)| {
+                let sizes: Vec<String> = arts
+                    .as_arrays()
+                    .iter()
+                    .map(|a| a.len().to_string())
+                    .collect();
+                format!("{name}:{}", sizes.join("+"))
+            });
+            sizes.collect::<Vec<_>>().join(" ")
+        };
+        let plain = "module\nimport P\n";
+        assert_eq!(arts(plain, true), "P:1 Q:1");
+        assert_eq!(arts(plain, false), "P:2+2 Q:2+2");
+        // `Q` is behind a plain and a meta import, in both orders.
+        let meta = "module\nimport P\nmeta import M\n";
+        assert_eq!(arts(meta, true), "M:2+2 N:2+2 P:1 Q:2+2");
+        let meta = "module\nmeta import M\nimport P\n";
+        assert_eq!(arts(meta, true), "M:2+2 N:2+2 P:1 Q:2+2");
+        // Two lines for one module: the plain one must not make it less.
+        let both = "module\nimport T\nmeta import T\n";
+        assert_eq!(arts(both, true), "T:2+2");
+        let all = "module\nimport all P\n";
+        assert_eq!(arts(all, true), "P:3+2 Q:1 R:1");
+    }
+
     #[test]
     fn names_with_escapes_are_declined() {
         for name in ["A.b", "_x.y'", "A.b!?", "A1.b2"] {
@@ -530,7 +607,9 @@ mod tests {
             imports: vec![imp("X")],
         };
         assert_eq!(
-            trans_import_arts(&Name::parse("E"), &header, Level::Private, |_| Some(&many)),
+            trans_import_arts(&Name::parse("E"), &header, Level::Private, false, |_| Some(
+                &many
+            )),
             Err(Decline::Ambiguous("X".to_owned()))
         );
         let header = Header {
@@ -538,7 +617,7 @@ mod tests {
             imports: vec![imp("E")],
         };
         assert_eq!(
-            trans_import_arts(&Name::parse("E"), &header, Level::Private, |_| None),
+            trans_import_arts(&Name::parse("E"), &header, Level::Private, false, |_| None),
             Err(Decline::ImportsItself("E".to_owned()))
         );
     }
@@ -564,7 +643,8 @@ mod tests {
             "Old2" => Some(&old2),
             _ => None,
         };
-        let arts = trans_import_arts(&Name::parse("E"), &header, Level::Private, found).unwrap();
+        let arts =
+            trans_import_arts(&Name::parse("E"), &header, Level::Private, false, found).unwrap();
         assert_eq!(arts.keys().collect::<Vec<_>>(), ["Old1", "Old2"]);
     }
 }
