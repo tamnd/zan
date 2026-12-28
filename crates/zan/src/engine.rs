@@ -1,4 +1,4 @@
-//! `zan build --engine native`: zan builds the modules itself
+//! `zan build --engine auto` and `--engine native`: zan builds the modules itself
 //! with the `zan-build` crate, in place of `lake build`. It also compiles
 //! and links the executables (see [`crate::executables`]).
 //!
@@ -11,8 +11,8 @@
 //! a static library, a module that two targets have with different settings,
 //! a lakefile that zan cannot read in full, and a toolchain that the engine
 //! does not know.
-//! zan then writes why on stderr and runs
-//! `lake build` as usual. When the engine stops in the middle of a build,
+//! zan then runs `lake build` as usual. With `--engine native` or
+//! `--verbose`, it writes why on stderr. When the engine stops in the middle of a build,
 //! Lake finds the modules that the engine built up to date.
 //!
 //! The engine takes `.lake/zan/build.lock` exclusive for the whole build.
@@ -50,34 +50,34 @@ use crate::timings::Recorder;
 /// The variable that does the same as `--engine`.
 const VAR: &str = "ZAN_BUILD_ENGINE";
 
-/// Whether the engine of zan does the build: `--engine`, else
-/// `ZAN_BUILD_ENGINE`, else no.
-pub(crate) fn is_on(args: &BuildArgs) -> Result<bool, Diagnostic> {
-    let on = match args.engine.engine {
-        Some(engine) => engine == EngineArg::Native,
+/// What does the build: `--engine`, else `ZAN_BUILD_ENGINE`, else Lake.
+pub(crate) fn chosen(args: &BuildArgs) -> Result<EngineArg, Diagnostic> {
+    let engine = match args.engine.engine {
+        Some(engine) => engine,
         None => from_variable(&std::env::var_os(VAR).unwrap_or_default().to_string_lossy())?,
     };
-    if args.engine.verify_with_lake && !on {
+    if args.engine.verify_with_lake && engine == EngineArg::Lake {
         return Err(Diagnostic::new(
             Code::SettingInvalid,
             "`--verify-with-lake` checks a build of the engine of zan, but Lake does this build",
         )
-        .hint("Add `--engine native`")
+        .hint("Add `--engine auto`")
         .exit(Exit::Usage));
     }
-    Ok(on)
+    Ok(engine)
 }
 
-fn from_variable(value: &str) -> Result<bool, Diagnostic> {
+fn from_variable(value: &str) -> Result<EngineArg, Diagnostic> {
     match value.trim() {
-        "" | "lake" => Ok(false),
-        "native" => Ok(true),
+        "" | "lake" => Ok(EngineArg::Lake),
+        "auto" => Ok(EngineArg::Auto),
+        "native" => Ok(EngineArg::Native),
         other => Err(Diagnostic::new(
             Code::SettingInvalid,
             format!("`{other}` is not a build engine"),
         )
         .detail(format!("The value comes from {VAR}"))
-        .hint("Use `lake` or `native`")
+        .hint("Use `auto`, `lake` or `native`")
         .exit(Exit::Usage)),
     }
 }
@@ -158,17 +158,19 @@ impl From<String> for Why {
 }
 
 /// Do the build `args` of the workspace at `root` with the engine, from the
-/// plan that the gate checked. With no plan, Lake does the build. `held`
-/// is the lock from a call that gave [`Ran::Again`]. `recorder` gets the
-/// time of each module.
+/// plan that the gate checked. With no plan, Lake does the build. `engine`
+/// comes from [`chosen`], and `held` is the lock from a call that gave
+/// [`Ran::Again`]. `recorder` gets the time of each module.
 pub(crate) fn build(
     root: &Path,
     planned: Option<&mut Planned>,
-    (args, held): (&BuildArgs, Option<LockFile>),
+    (args, engine, held): (&BuildArgs, EngineArg, Option<LockFile>),
     recorder: Option<&Recorder>,
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<Ran, Diagnostic> {
+    // With `auto`, it is normal that Lake does some builds.
+    let tell = engine == EngineArg::Native || global.verbose > 0;
     let config = match planned.as_deref() {
         Some(planned) => config(root, planned, args, global),
         None => Err(Why::Lake("zan has no plan of the build".to_owned())),
@@ -178,7 +180,7 @@ pub(crate) fn build(
         Err(Why::Error(diagnostic)) => return Err(diagnostic),
         Err(Why::Lake(why)) => {
             drop(held);
-            return to_lake(root, &why, out);
+            return to_lake(root, &why, tell, out);
         }
     };
     let waited = std::cell::Cell::new(false);
@@ -192,18 +194,7 @@ pub(crate) fn build(
     let lock = match lock {
         Ok(lock) if waited.get() => return Ok(Ran::Again(lock)),
         Ok(lock) => lock,
-        Err(e) if zan_build::lock::is_unsupported(&e) => {
-            note_lake(
-                &format!("the file system cannot lock {}", root.display()),
-                out,
-            );
-            return Ok(Ran::Lake(None));
-        }
-        Err(e) if zan_build::lock::is_not_writable(&e) => {
-            note_lake(&format!("you cannot write in {}", root.display()), out);
-            return Ok(Ran::Lake(None));
-        }
-        Err(e) => return Err(e.to_diagnostic()),
+        Err(e) => return no_lock(root, &e, tell, out),
     };
     let printer = Printer::new(global.verbose > 0);
     let killed = Mutex::new(Vec::new());
@@ -238,7 +229,7 @@ pub(crate) fn build(
                         Ok(linked) => Some(linked),
                         Err(why) => {
                             drop(lock);
-                            return to_lake(root, &why, out);
+                            return to_lake(root, &why, tell, out);
                         }
                     }
                 }
@@ -261,14 +252,32 @@ pub(crate) fn build(
         }
         zan_build::Outcome::Fallback(why) => {
             drop(lock);
-            to_lake(root, &why, out)
+            to_lake(root, &why, tell, out)
         }
     }
 }
 
-/// Say why Lake does the build, and take the lock for Lake.
-fn to_lake(root: &Path, why: &str, out: &Output) -> Result<Ran, Diagnostic> {
-    note_lake(why, out);
+/// Give the build to Lake with no lock if the directory cannot have one.
+fn no_lock(
+    root: &Path,
+    error: &zan_build::Error,
+    tell: bool,
+    out: &Output,
+) -> Result<Ran, Diagnostic> {
+    let why = if zan_build::lock::is_unsupported(error) {
+        "the file system cannot lock"
+    } else if zan_build::lock::is_not_writable(error) {
+        "you cannot write in"
+    } else {
+        return Err(error.to_diagnostic());
+    };
+    note_lake(&format!("{why} {}", root.display()), tell, out);
+    Ok(Ran::Lake(None))
+}
+
+/// Take the lock for Lake. If `tell`, first say why Lake does the build.
+fn to_lake(root: &Path, why: &str, tell: bool, out: &Output) -> Result<Ran, Diagnostic> {
+    note_lake(why, tell, out);
     let lock = zan_build::lock::take(root, LockOptions::shared(), |pid| wait_line(root, pid, out));
     match lock {
         Ok(lock) => Ok(Ran::Lake(Some(lock))),
@@ -279,10 +288,12 @@ fn to_lake(root: &Path, why: &str, out: &Output) -> Result<Ran, Diagnostic> {
     }
 }
 
-fn note_lake(why: &str, out: &Output) {
-    out.note(&format!(
-        "Lake does the build, not the engine of zan: {why}"
-    ));
+fn note_lake(why: &str, tell: bool, out: &Output) {
+    if tell {
+        out.note(&format!(
+            "Lake does the build, not the engine of zan: {why}"
+        ));
+    }
 }
 
 fn wait_line(root: &Path, pid: Option<u32>, out: &Output) {
@@ -968,8 +979,13 @@ mod tests {
 
     #[test]
     fn the_variable_names_an_engine() {
-        for (value, on) in [("", false), ("lake", false), (" native ", true)] {
-            assert_eq!(from_variable(value).unwrap(), on, "{value}");
+        for (value, engine) in [
+            ("", EngineArg::Lake),
+            ("lake", EngineArg::Lake),
+            ("auto", EngineArg::Auto),
+            (" native ", EngineArg::Native),
+        ] {
+            assert_eq!(from_variable(value).unwrap(), engine, "{value}");
         }
         let error = from_variable("clang").unwrap_err();
         assert_eq!(error.code(), Code::SettingInvalid);

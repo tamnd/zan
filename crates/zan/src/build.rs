@@ -21,8 +21,9 @@
 //! With `--timings`, zan writes a report of the time of each module (see
 //! the `timings` module). Lake then prints one line for each module.
 //!
-//! With `--engine native` or `ZAN_BUILD_ENGINE=native`, zan builds the modules of the plan
-//! itself when it can, and Lake does not run (see the `engine` module).
+//! With `--engine auto` or `ZAN_BUILD_ENGINE=auto`, zan builds the modules
+//! of the plan itself when it can, and Lake does not run (see the `engine`
+//! module). `native` does the same, but it never uses the `noop` module.
 //!
 //! With a manifest, `lake build` writes neither `lake-manifest.json` nor
 //! `lean-toolchain` (Lake v4.30.0 to v4.38.0-rc2: a package that the
@@ -34,7 +35,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 
-use zan_cli::args::{BuildArgs, GlobalArgs};
+use zan_cli::args::{BuildArgs, EngineArg, GlobalArgs};
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_version::LeanRelease;
 
@@ -62,7 +63,7 @@ pub(crate) fn build(
     global: &GlobalArgs,
     out: &Output,
 ) -> Result<ExitCode, Diagnostic> {
-    let native = crate::engine::is_on(args)?;
+    let engine = crate::engine::chosen(args)?;
     let recorder = args.timings.then(Recorder::new);
     let cx = (global, out);
     let (mut root, mut allow, mut planned) = gated(args, command, project, cx)?;
@@ -74,7 +75,9 @@ pub(crate) fn build(
     }
     // `zan run` only shows the output of the program.
     let summary = !matches!(command, Command::Run(_));
-    if !native
+    // `--verify-with-lake` always asks Lake.
+    if engine != EngineArg::Native
+        && !args.engine.verify_with_lake
         && global.verbose == 0
         && planned
             .as_deref()
@@ -86,9 +89,9 @@ pub(crate) fn build(
     // With the engine on, Lake holds the build lock shared until it stops.
     let mut lock = None;
     let mut held = None;
-    if native {
+    if engine != EngineArg::Lake {
         loop {
-            let what = (args, held.take());
+            let what = (args, engine, held.take());
             let plan = planned.as_deref_mut();
             match crate::engine::build(&root, plan, what, recorder.as_ref(), global, out)? {
                 Ran::Done(true) if args.engine.verify_with_lake => {

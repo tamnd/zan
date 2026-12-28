@@ -549,7 +549,7 @@ fn zan_build_gives_jobs_to_lake_as_lean_num_threads() {
         ok(&out);
         text(&out.stderr)
     };
-    for engine in ["", "native"] {
+    for engine in ["", "auto", "native"] {
         let err = build(&["-j", "2"], &[("ZAN_BUILD_ENGINE", engine)]);
         assert!(err.contains("lake build threads=2"), "{engine}: {err}");
         // The fake toolchain has no `Init.olean`, so the engine cannot plan
@@ -578,6 +578,10 @@ fn zan_build_gives_jobs_to_lake_as_lean_num_threads() {
     assert!(build(&[], &native).contains(note));
     assert!(build(&["--engine", "native"], &[]).contains(note));
     assert!(!build(&["--engine", "lake"], &native).contains(note));
+    // With `auto`, it is normal that Lake does some builds.
+    assert!(!build(&["--engine", "auto"], &native).contains(note));
+    assert!(build(&["--engine", "auto", "-v"], &[]).contains(note));
+    build(&["--engine", "auto", "--verify-with-lake"], &[]);
     // There is no build with no job.
     let out = home
         .command(Path::new(BIN), &project, &[])

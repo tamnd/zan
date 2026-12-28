@@ -1,4 +1,4 @@
-//! The executables of `zan build --engine native`.
+//! The executables that the engine of zan builds.
 //!
 //! The engine first builds the modules. Then zan plans the targets again,
 //! because only now all `.c` files are there, and gives the object files
