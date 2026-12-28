@@ -24,7 +24,10 @@ For each side of zan, the script compares with Lake:
   cache. The trace in the cache has no list of inputs, so for these the
   hashes in the traces must be equal. A few `.hash` files in the cache have
   no zeros at the start of the hash. Lake cannot read them, and it writes them
-  again when a build or a test needs the module, so these zeros do not count,
+  again when a build or a test needs the module, so these zeros do not count.
+  A package can also have an archive with its build files. Lake can unpack it
+  while a target of the package writes the same trace, so a trace can be the
+  one of the archive on one side only,
 - the targets that the build compiled: zan must not compile one that Lake
   did not compile, such as a module of Mathlib,
 - the files of the project that Git knows: a build must not change them in
@@ -63,6 +66,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import zlib
 
@@ -291,6 +296,8 @@ class Check:
             # Lake stops at the first error, so what is there differs.
             differ = {f for f in differ if f in one and f in two}
         if differ:
+            differ -= self.unpacked(one, two, differ)
+        if differ:
             differ -= self.unstable(lake, any(not f.startswith("./") for f in differ))
             differ -= self.repeat(lake, differ)
         if differ:
@@ -304,6 +311,24 @@ class Check:
             "only Lake": len(missing), "only zan": len(extra),
             "examples": sorted(missing)[:5] + sorted(extra)[:5],
         }
+
+    def unpacked(self, one, two, files):
+        """The traces in `files` that are the same but for the text in them,
+        and that one side has from the archive of the package."""
+        found = set()
+        for name in sorted({f.partition("/")[0] for f in files} - {"."}):
+            folder = self.case / ".lake" / "packages" / name / ".lake"
+            for archive in sorted([*folder.glob("*.tar.gz"), *folder.glob("*.barrel")]):
+                with tempfile.TemporaryDirectory(dir=self.work) as root, tarfile.open(archive) as tar:
+                    tar.extractall(root, filter="data")
+                    inside = self.folder(f"{name}/", pathlib.Path(root))
+                for f in files & inside.keys():
+                    a, b = one.get(f), two.get(f)
+                    if isinstance(a, tuple) and isinstance(b, tuple) and a[1:] == b[1:] and inside[f] in (a, b):
+                        found.add(f)
+        if found:
+            self.result["from an archive"] = sorted({*self.result.get("from an archive", []), *found})[:SHOWN]
+        return found
 
     def unstable(self, lake, packages):
         """The files that two builds of Lake from the same source do not make
@@ -441,19 +466,27 @@ class Check:
             roots[f"{name}/"] = self.case / ".lake" / "packages" / name / ".lake" / "build"
         found = {}
         for start, root in roots.items():
-            for folder, _, files in os.walk(root):
-                for file in files:
-                    full = pathlib.Path(folder) / file
-                    if full.is_file():
-                        if start != "./" and file.endswith(".hash"):
-                            found[start + full.relative_to(root).as_posix()] = full_hash(full)
-                            continue
-                        digest = digest_of(full)
-                        if start != "./" and file.endswith(".trace"):
-                            digest = (digest, *trace_facts(full))
-                            # To show a difference.
-                            self.texts[start + full.relative_to(root).as_posix()] = zlib.compress(full.read_bytes())
-                        found[start + full.relative_to(root).as_posix()] = digest
+            found |= self.folder(start, root)
+        return found
+
+    def folder(self, start, root):
+        """The same for one folder. `start` is the name of its package."""
+        found = {}
+        for folder, _, files in os.walk(root):
+            for file in files:
+                full = pathlib.Path(folder) / file
+                if not full.is_file():
+                    continue
+                name = start + full.relative_to(root).as_posix()
+                if start != "./" and file.endswith(".hash"):
+                    found[name] = full_hash(full)
+                    continue
+                digest = digest_of(full)
+                if start != "./" and file.endswith(".trace"):
+                    digest = (digest, *trace_facts(full))
+                    # To show a difference.
+                    self.texts[name] = zlib.compress(full.read_bytes())
+                found[name] = digest
         return found
 
     def keep(self, name):
