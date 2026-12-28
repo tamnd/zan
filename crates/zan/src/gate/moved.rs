@@ -58,7 +58,7 @@ use zan_cli::args::GlobalArgs;
 use zan_errors::{Code, Diagnostic};
 use zan_git::{Change, Git, GitStore, Origin, RemoteUrl, Rev};
 use zan_imports::{Name, Part};
-use zan_manifest::{Manifest, Source};
+use zan_manifest::{Manifest, OVERRIDES_FILE, Source};
 use zan_trace::{Action, Class, Input, InputValue, Report, Target, TraceFile};
 
 use super::{
@@ -66,9 +66,6 @@ use super::{
 };
 use crate::Output;
 use crate::plan::Project;
-
-/// The file of Lake that changes the commits of the manifest.
-pub(crate) const OVERRIDES: &str = ".lake/package-overrides.json";
 
 /// A Git package whose clone is not at the commit of the manifest.
 #[derive(Debug, Clone)]
@@ -231,9 +228,9 @@ pub(crate) fn decide(
             m.name
         ));
     }
-    if project.root.join(OVERRIDES).exists() {
+    if project.root.join(OVERRIDES_FILE).exists() {
         return Moved::Skip(format!(
-            "the checkout of `{}` is not at the commit of the manifest, and {OVERRIDES} can change that commit",
+            "the checkout of `{}` is not at the commit of the manifest, and {OVERRIDES_FILE} can change that commit",
             movers[0].name
         ));
     }
@@ -265,7 +262,7 @@ pub(crate) fn decide(
     let unsure = |m: &Mover, why: &str| Moved::Unsure(warning(m, why));
 
     // The checks with no git come first.
-    let manifest_rev = project.ws.manifest.as_ref().and_then(mathlib_rev);
+    let manifest_rev = crate::vendor::pinned(&project.ws).and_then(|m| mathlib_rev(&m));
     let record = read_record(&project.root);
     if record
         .as_ref()

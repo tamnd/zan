@@ -9,6 +9,7 @@
 //! zan unpacks one batch after another into a directory of its own and
 //! removes it at once, so all of Mathlib needs little free space.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fs, thread};
@@ -107,6 +108,7 @@ fn check(root: &Path, leantar: &Path, threads: usize, batch: &[Item]) -> Result<
     let unpacker = Unpacker {
         root: root.to_owned(),
         mathlib_dir: MATHLIB.into(),
+        moved: BTreeMap::new(),
         force: false,
         processes: 1,
         threads,

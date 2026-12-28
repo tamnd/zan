@@ -2013,6 +2013,9 @@ cp -R "$ZAN_TEST_CACHE_KEY/Cache" "$m/"
 echo "LAKE=on-stdout"
 "#;
 
+/// Package overrides with no entry.
+const NO_OVERRIDES: &str = r#"{"schemaVersion": "1.2.0", "packages": []}"#;
+
 const MATHLIB_MANIFEST: &str = r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"url": "https://github.com/leanprover-community/mathlib4", "type": "git", "subDir": null, "scope": "leanprover-community", "rev": "1111111111111111111111111111111111111111", "name": "mathlib", "manifestFile": "lake-manifest.json", "inputRev": "master", "inherited": false, "configFile": "lakefile.lean"}], "name": "p", "lakeDir": ".lake"}"#;
 
 #[test]
@@ -2472,7 +2475,7 @@ fn cache_get_lets_lake_clone_when_the_manifest_is_not_enough() {
         home.file("p/lake-manifest.json", manifest);
         home.file("p/lakefile.lean", "-- p\n");
         if case == "overrides" {
-            home.file("p/.lake/package-overrides.json", "{}");
+            home.file("p/.lake/package-overrides.json", NO_OVERRIDES);
         }
         home.program("v4.37.1", "lake", CLONING_LAKE);
         home.program("v4.37.1", "leantar", "cat > /dev/null\n");
@@ -2892,7 +2895,7 @@ fn ctrl_c_after_lake_stops_the_download() {
     home.file("p/lakefile.lean", "-- p\n");
     home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
     // With overrides, Lake clones the packages.
-    home.file("p/.lake/package-overrides.json", "{}");
+    home.file("p/.lake/package-overrides.json", NO_OVERRIDES);
     home.program("v4.37.1", "lake", CLONING_LAKE);
     home.program("v4.37.1", "leantar", "cat > /dev/null\n");
     let log = home.root.join("lake.log");
@@ -2914,7 +2917,7 @@ fn ignored_ctrl_c_stays_ignored_after_lake() {
     home.file("p/lean-toolchain", "v4.37.1\n");
     home.file("p/lakefile.lean", "-- p\n");
     home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
-    home.file("p/.lake/package-overrides.json", "{}");
+    home.file("p/.lake/package-overrides.json", NO_OVERRIDES);
     home.program("v4.37.1", "lake", CLONING_LAKE);
     // zan writes the list of files to `leantar`, so it must read it.
     home.program("v4.37.1", "leantar", "cat > /dev/null\n");

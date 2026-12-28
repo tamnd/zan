@@ -57,7 +57,7 @@ use crate::plan::{Lakefiles, Project};
 
 mod moved;
 
-pub(crate) use moved::{Git2, Moved, Mover, OVERRIDES, by_hand, decide as moved, movers};
+pub(crate) use moved::{Git2, Moved, Mover, by_hand, decide as moved, movers};
 
 /// The variable that turns off the gate of `zan build` and of the `lake`
 /// proxy with `0`.
@@ -526,8 +526,9 @@ struct Group {
 /// The Mathlib of a workspace.
 #[derive(Debug)]
 struct Mathlib {
-    /// The commit in the manifest. `None` if the workspace is Mathlib, or
-    /// if Mathlib is a path dependency.
+    /// The commit in the manifest, also of a Mathlib that `zan vendor`
+    /// copied. `None` if the workspace is Mathlib, or if Mathlib is a path
+    /// dependency.
     rev: Option<String>,
     /// The directory of Mathlib.
     dir: PathBuf,
@@ -535,7 +536,7 @@ struct Mathlib {
 
 /// The Mathlib of the workspace `ws`, if it has one.
 fn mathlib(ws: &zan_workspace::Workspace) -> Option<Mathlib> {
-    let manifest = ws.manifest.as_ref()?;
+    let manifest = crate::vendor::pinned(ws)?;
     if is_mathlib(&manifest.name) {
         return Some(Mathlib {
             rev: None,
@@ -544,7 +545,7 @@ fn mathlib(ws: &zan_workspace::Workspace) -> Option<Mathlib> {
     }
     let package = ws.packages.iter().find(|p| is_mathlib(&p.entry.name))?;
     Some(Mathlib {
-        rev: mathlib_rev(manifest),
+        rev: mathlib_rev(&manifest),
         dir: ws.dir.join(&package.rel_dir),
     })
 }
@@ -567,9 +568,9 @@ pub(crate) fn mathlib_rev(manifest: &Manifest) -> Option<String> {
 }
 
 /// The packages whose modules can be cached: the Git dependencies of a
-/// workspace that has Mathlib.
+/// workspace that has Mathlib, and their copies of `zan vendor`.
 fn cached_packages(ws: &zan_workspace::Workspace) -> HashSet<Name> {
-    let Some(manifest) = ws.manifest.as_ref().filter(|m| has_mathlib(m)) else {
+    let Some(manifest) = crate::vendor::pinned(ws).filter(|m| has_mathlib(m)) else {
         return HashSet::new();
     };
     manifest
@@ -1193,8 +1194,7 @@ fn plan_again(
     let mut project = crate::plan::load_with(&global, "the build", lakefiles).ok()?;
     let moved = project
         .ws
-        .manifest
-        .as_ref()
+        .built_manifest()
         .is_some_and(|manifest| !movers(&project.root, manifest).is_empty());
     if moved {
         return None;
@@ -1347,7 +1347,6 @@ fn lake_build(
     if !has_mathlib(&manifest) {
         return Proxy::Silent;
     }
-    let mut movers = movers(root, &manifest);
     let global = GlobalArgs {
         directory: Some(root.to_path_buf()),
         project: None,
@@ -1371,6 +1370,10 @@ fn lake_build(
         Ok(planned) => planned,
         Err(e) => return Proxy::Skip(e.to_string()),
     };
+    let mut movers = project
+        .ws
+        .built_manifest()
+        .map_or_else(Vec::new, |manifest| movers(root, manifest));
     let allow = proxy_allow(&project, out);
     let command = Command::Lake(words);
     let mut notes = Vec::new();

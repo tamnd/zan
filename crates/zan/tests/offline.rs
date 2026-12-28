@@ -747,6 +747,8 @@ const CASES: &[Case] = &[
         &["pack", "../bundle.zanpack"],
         Fails("--offline does not allow it"),
     ),
+    // Copies of packages have their tests in `vendor.rs`.
+    case("vendor", "empty", &["vendor"], Works),
     // An import of a good bundle has its test in `pack.rs`.
     case(
         "pack import",

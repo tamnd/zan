@@ -1291,14 +1291,23 @@ fn the_package_overrides_of_lake() {
         "Lake checks out {} of .lake/package-overrides.json",
         &two[..7]
     );
-    ws.dep_unknown("another commit", &why, "Run `lake build`");
+    let hint = format!("git -C .lake/packages/dep checkout --detach {two}");
+    ws.dep_unknown("another commit", &why, &hint);
     // The clone has the commit of the overrides and not of the manifest.
     git(&ws.root.join(DEP), &["checkout", "-q", "--detach", &two]);
     ws.dep_known("the commit of the overrides");
     git(&ws.root.join(DEP), &["checkout", "-q", "--detach", &one]);
 
+    // Lake builds another directory, which has no build files yet.
+    ws.write(
+        "other/lakefile.toml",
+        "name = \"dep\"\n\n[[lean_lib]]\nname = \"Dep\"\n",
+    );
+    ws.write("other/Dep.lean", "def one := 1\n");
     ws.write(OVERRIDES, &manifest(&path_entry("../other")));
-    ws.dep_unknown("another directory", "another source", "Run `lake build`");
+    ws.dep_known("another directory");
+    let (data, stdout) = ws.dep_plan(false, 0);
+    assert_eq!(data["up_to_date"], serde_json::json!([]), "{stdout}");
     ws.write(OVERRIDES, &manifest(&path_entry(".lake/packages/dep")));
     ws.dep_known("the same directory");
     // An entry that the manifest does not have.

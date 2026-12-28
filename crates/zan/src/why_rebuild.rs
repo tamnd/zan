@@ -34,7 +34,7 @@ pub(crate) fn run(args: &WhyRebuildArgs, global: &GlobalArgs, out: &Output) -> E
 
 fn why_rebuild(args: &WhyRebuildArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let project = crate::plan::load(global, "the command")?;
-    let changes = checkout::changes(&project.ws, global)?;
+    let changes = checkout::changes(&project.ws, global);
     let mut loaded = project.loaded;
     checkout::mark(&mut loaded, &changes);
     let name = Name::parse(&args.module);

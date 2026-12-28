@@ -28,7 +28,7 @@ use zan_errors::{Code, Diagnostic, Exit};
 use zan_imports::Name;
 use zan_lakefile::LakeVersion;
 use zan_manifest::json::Value;
-use zan_manifest::{DEFAULT_MANIFEST_FILE, Format, Manifest, PackageEntry, Source};
+use zan_manifest::{DEFAULT_MANIFEST_FILE, Format, Manifest, OVERRIDES_FILE, PackageEntry, Source};
 use zan_output::{Event, Mode};
 use zan_resolver::{ConfigLang, InputVer, Require, RequireSource, UpdateEpoch};
 use zan_version::lake::ToolchainVer;
@@ -928,7 +928,17 @@ fn inspect(global: &GlobalArgs, out: &Output) -> Result<Inspection, Diagnostic> 
         url_map: &url_map,
         copies,
     };
-    let deps = |entry: &PackageEntry| deps_on_disk(ws, entry, &clones_dir, copies, lake);
+    // A copy of `zan vendor` has the lakefile of the commit.
+    let vendored = match &manifest {
+        Some(manifest) => crate::vendor::built(ws, manifest)?
+            .map(|built| crate::vendor::copies(ws, manifest, &built).current),
+        None => None,
+    }
+    .unwrap_or_default();
+    let deps = |entry: &PackageEntry| {
+        let copy = vendored.iter().find(|copy| copy.name == entry.name);
+        deps_on_disk(ws, copy.unwrap_or(entry), &clones_dir, copies, lake)
+    };
     Ok(Inspection {
         report: drift(&want, manifest.as_ref(), &deps),
         lakefile: found.config_file().to_owned(),
@@ -936,9 +946,6 @@ fn inspect(global: &GlobalArgs, out: &Output) -> Result<Inspection, Diagnostic> 
         overrides: ws.join(OVERRIDES_FILE).is_file(),
     })
 }
-
-/// The file of the local overrides of Lake, relative to the root.
-const OVERRIDES_FILE: &str = ".lake/package-overrides.json";
 
 /// The lines of a list of packages and reasons.
 fn reasons(list: &[(Name, String)]) -> Vec<String> {

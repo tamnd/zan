@@ -33,12 +33,10 @@ use std::borrow::Cow;
 use zan_cli::args::GlobalArgs;
 use zan_errors::{Code, Diagnostic};
 use zan_imports::Name;
-use zan_manifest::{Manifest, Source};
-use zan_resolver::UpdateEpoch;
-use zan_version::lake::ToolchainVer;
+use zan_manifest::{Manifest, OVERRIDES_FILE};
 use zan_workspace::Workspace;
 
-use crate::gate::{Git2, Mover, OVERRIDES, by_hand, has_mathlib, movers, short};
+use crate::gate::{Git2, Mover, by_hand, has_mathlib, movers, short};
 use crate::sync::and_list;
 
 /// A package whose files Lake changes before it builds.
@@ -54,35 +52,33 @@ pub(crate) struct Change {
 
 /// The packages of `ws` whose files Lake changes before it builds. The
 /// list is empty when each clone is at its commit, and zan then ran no git.
-///
-/// # Errors
-///
-/// Lake cannot read `.lake/package-overrides.json`, so it does not build.
-pub(crate) fn changes(ws: &Workspace, global: &GlobalArgs) -> Result<Vec<Change>, Diagnostic> {
-    let Some(manifest) = &ws.manifest else {
-        return Ok(Vec::new());
+pub(crate) fn changes(ws: &Workspace, global: &GlobalArgs) -> Vec<Change> {
+    let (Some(manifest), Some(locked)) = (ws.built_manifest(), &ws.manifest) else {
+        return Vec::new();
     };
     let mut found = Vec::new();
-    let (manifest, from) = match overridden(ws, manifest, &mut found)? {
-        Some(manifest) => (Cow::Owned(manifest), OVERRIDES),
-        None => (Cow::Borrowed(manifest), ws.manifest_file.as_str()),
-    };
     // Lake takes the packages directory of the lakefile.
-    let mut manifest = manifest;
+    let mut manifest = Cow::Borrowed(manifest);
     if manifest.packages_dir.as_ref() != Some(&ws.packages_dir) {
         manifest.to_mut().packages_dir = Some(ws.packages_dir.clone());
     }
     let mut git = None;
     for mover in movers(&ws.dir, &manifest) {
-        if found.iter().any(|c| c.name == mover.name) {
-            continue;
-        }
+        let source = |m: &Manifest| {
+            let entry = m.packages.iter().find(|e| e.name == mover.name);
+            entry.map(|e| e.source.clone())
+        };
+        let from = if source(locked) == source(&manifest) {
+            ws.manifest_file.as_str()
+        } else {
+            OVERRIDES_FILE
+        };
         let git = git.get_or_insert_with(|| Git2::new(global));
         if let Some(change) = change(mover, from, git.as_ref().ok()) {
             found.push(change);
         }
     }
-    Ok(found)
+    found
 }
 
 /// What Lake does with the clone of `mover`, whose `HEAD` is not its commit
@@ -129,63 +125,7 @@ fn change(mut mover: Mover, from: &str, git: Option<&Git2>) -> Option<Change> {
         "the clone of `{name}` is at {}, and Lake checks out {to} of {from} before it builds",
         short(head)
     );
-    // `zan sync` does not read the overrides.
-    let mover = (from != OVERRIDES).then_some(mover);
-    found(why, mover)
-}
-
-/// The manifest with the entries of `.lake/package-overrides.json`, or
-/// `None` if they change nothing. A package that Lake takes from another
-/// directory goes into `found`.
-fn overridden(
-    ws: &Workspace,
-    manifest: &Manifest,
-    found: &mut Vec<Change>,
-) -> Result<Option<Manifest>, Diagnostic> {
-    let Some((_, overrides)) = crate::lock::read_manifest(&ws.dir, OVERRIDES)? else {
-        return Ok(None);
-    };
-    let copies = ws
-        .toolchain
-        .as_deref()
-        .and_then(|t| UpdateEpoch::of_toolchain(&ToolchainVer::from_file(t)))
-        .is_none_or(UpdateEpoch::copies_paths);
-    let mut manifest = manifest.clone();
-    let mut changed = false;
-    // The last entry with a name counts.
-    for over in &overrides.packages {
-        let Some(entry) = manifest.packages.iter_mut().find(|e| e.name == over.name) else {
-            continue;
-        };
-        if entry.source != over.source || entry.config_file != over.config_file {
-            *entry = over.clone();
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(None);
-    }
-    for (entry, package) in manifest.packages.iter().zip(&ws.packages) {
-        let dir = zan_resolver::entry_dir(entry, &ws.packages_dir, copies).ok();
-        if dir.as_deref() != Some(package.rel_dir.as_str())
-            || entry.config_file != package.entry.config_file
-        {
-            found.push(Change {
-                name: entry.name.clone(),
-                why: format!(
-                    "{OVERRIDES} gives `{}` another source, and zan does not read it",
-                    entry.name
-                ),
-                mover: None,
-            });
-        }
-    }
-    // A Git entry in place of a path, or the other way around, has another
-    // directory, so it is in `found` already.
-    manifest
-        .packages
-        .retain(|e| matches!(e.source, Source::Git { .. }));
-    Ok(Some(manifest))
+    found(why, Some(mover))
 }
 
 /// Tell the plan which packages Lake changes first: their modules, and the
@@ -243,7 +183,7 @@ fn hint(ws: &Workspace, changes: &[&Change], global: &GlobalArgs) -> String {
     };
     let sync = if sync {
         "`zan sync` to check out the commits of the manifest"
-    } else if ws.manifest.as_ref().is_some_and(has_mathlib) {
+    } else if ws.built_manifest().is_some_and(has_mathlib) {
         "`zan cache get`"
     } else {
         ""

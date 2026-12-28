@@ -69,7 +69,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use zan_imports::{Name, Part};
-use zan_manifest::Source;
+use zan_manifest::{OVERRIDES_FILE, Source};
 use zan_trace::setup::{self, Found, Header, Level, ModuleOutputs, ModuleSetup, Outputs};
 use zan_trace::{Action, Class, Epoch, KnownDep, Report, Target, Unknown};
 
@@ -706,6 +706,7 @@ fn header_line(header: &Header) -> String {
 fn check_workspace(ws: &zan_workspace::Workspace, closure: &mut Closure) -> Result<(), Decline> {
     let manifest_path = ws.dir.join(&ws.manifest_file);
     closure.add(manifest_path, true);
+    closure.add(ws.dir.join(OVERRIDES_FILE), true);
     match &ws.manifest {
         None if !ws.config.requires.is_empty() || !ws.packages.is_empty() => {
             return Err(decline("manifest", "no manifest"));

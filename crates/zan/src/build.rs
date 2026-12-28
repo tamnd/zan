@@ -66,6 +66,12 @@ pub(crate) fn build(
     let recorder = args.timings.then(Recorder::new);
     let cx = (global, out);
     let (mut root, mut allow, mut planned) = gated(args, command, project, cx)?;
+    if let Some(planned) = &planned {
+        let ws = &planned.project.ws;
+        if let (Some(locked), Some(built)) = (&ws.manifest, &ws.overridden) {
+            crate::vendor::warn_old(&ws.dir, locked, built, out);
+        }
+    }
     // `zan run` only shows the output of the program.
     let summary = !matches!(command, Command::Run(_));
     if !native
@@ -335,7 +341,7 @@ pub(crate) fn check_project(
     for warning in allow.unknown(&project.ws, &project.root) {
         out.warn(&warning);
     }
-    let mut movers = match project.ws.manifest.as_ref() {
+    let mut movers = match project.ws.built_manifest() {
         Some(manifest) if crate::gate::has_mathlib(manifest) => {
             crate::gate::movers(&project.root, manifest)
         }

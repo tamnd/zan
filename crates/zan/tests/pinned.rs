@@ -43,6 +43,7 @@ const KEEPS: &[&str] = &[
     "outdated",
     "pack",
     "pack import",
+    "vendor",
     "plan",
     "self update",
     "self install",

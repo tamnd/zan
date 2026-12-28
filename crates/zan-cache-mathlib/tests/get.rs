@@ -1104,7 +1104,8 @@ fn unpacking_leantar(fx: &Fixture) -> PathBuf {
     leantar_program(fx, "unpacking-leantar", "")
 }
 
-/// A fake `leantar` with the name `name`. It unpacks each [`module_ltar`]
+/// A fake `leantar` with the name `name`. It unpacks each [`module_ltar`],
+/// into the base of the file if zan made that directory for it,
 /// and then runs the shell line `then` for the module, with `$olean` and
 /// `$json` set.
 fn leantar_program(fx: &Fixture, name: &str, then: &str) -> PathBuf {
@@ -1115,9 +1116,13 @@ fn leantar_program(fx: &Fixture, name: &str, then: &str) -> PathBuf {
             r#"#!/bin/sh
 list=$(cat)
 echo "args: $* $list" >> '{log}'
-for f in $(printf '%s' "$list" | grep -o '[^"]*\.ltar'); do
+for item in $(printf '%s' "$list" | grep -o '"[^"]*\.ltar"\(,"base":"[^"]*\.tmp"\)*'); do
+  f=${{item#\"}}
+  f=${{f%%\"*}}
+  base=$(printf '%s' "$item" | sed -n 's|.*"base":"\(.*\)"|\1/|p')
   tail -c +14 "$f" | {{
     read -r trace; read -r json; read -r olean
+    trace=$base$trace olean=$base$olean
     mkdir -p "$(dirname "$trace")"
     cat > "$olean.new" && mv -f "$olean.new" "$olean"
     printf '%s' "$json" > "$trace.new" && mv -f "$trace.new" "$trace"
@@ -1203,6 +1208,49 @@ fn a_damaged_file_downloads_again() {
     }
     let lists = fx.root.join(".lake/zan/mathlib-unchecked-v1");
     assert_eq!(fs::read_dir(lists).unwrap().count(), 0);
+}
+
+/// The paths in the `.ltar` files start with `.lake/packages`, but
+/// `zan vendor` and other overrides put a package somewhere else.
+#[test]
+fn a_package_in_another_directory_gets_its_build_files() {
+    for tree in [false, true] {
+        let fx = Fixture::new();
+        let hashes = fx.hashes();
+        let vendor = fx.root.join("vendor");
+        fs::create_dir(&vendor).unwrap();
+        fs::rename(
+            fx.root.join(".lake/packages/batteries"),
+            vendor.join("batteries"),
+        )
+        .unwrap();
+        write(
+            &fx.root.join(".lake/package-overrides.json"),
+            r#"{"version": "1.1.0", "packages": [{"type": "path", "name": "batteries", "scope": "x", "dir": "vendor/batteries", "manifestFile": "lake-manifest.json", "inherited": true, "configFile": "lakefile.lean"}]}"#,
+        );
+        let server = module_server(&hashes, 0);
+        let leantar = unpacking_leantar(&fx);
+        let (_tmp, store) = tree_store();
+        let run = || {
+            let (result, _) = if tree {
+                fx.run_shared(&server, &store, &leantar)
+            } else {
+                fx.run_with(&server, &options(), config(), Leantar::at(leantar.clone()))
+            };
+            result.unwrap()
+        };
+        assert_eq!(run().missing, 0);
+        let lake = vendor.join("batteries/.lake");
+        let built = lake.join("build/lib/lean/Batteries/B.olean");
+        assert_eq!(fs::read(built).unwrap(), olean("Batteries.B"), "{tree}");
+        assert!(!fx.root.join(".lake/packages/batteries").exists(), "{tree}");
+        let left: Vec<_> = fs::read_dir(&lake)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["build"], "{tree}");
+        assert_eq!(run().up_to_date, 3, "{tree}");
+    }
 }
 
 #[test]

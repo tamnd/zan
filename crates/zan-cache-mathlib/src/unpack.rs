@@ -5,11 +5,19 @@
 //! that is not Mathlib gets `{"file": ..., "base": <Mathlib dir>}`, so that
 //! its build files go into the Mathlib package. Every other file is a plain
 //! string.
+//!
+//! The `.ltar` file of a module that is not Mathlib's has paths such as
+//! `.lake/packages/batteries/.lake/build/...`, relative to the project. A
+//! package can be somewhere else, for example in the directory of `zan
+//! vendor`. `leantar` then unpacks into a new directory in the `.lake` of
+//! that package, a [`Stage`], and zan moves the files from there.
 
-use std::fs::File;
-use std::io::{Read, Write};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -102,6 +110,9 @@ pub(crate) struct Unpacker {
     pub(crate) root: PathBuf,
     /// The Mathlib directory, relative to the project.
     pub(crate) mathlib_dir: PathBuf,
+    /// The packages that are not where their `.ltar` files put them, see
+    /// [`crate::Project::moved`].
+    pub(crate) moved: BTreeMap<PathBuf, PathBuf>,
     /// Pass `-f`, so that `leantar` writes over files that are there.
     pub(crate) force: bool,
     /// The number of `leantar` processes that run at the same time.
@@ -110,9 +121,77 @@ pub(crate) struct Unpacker {
     pub(crate) threads: usize,
 }
 
+/// The directory that `leantar` unpacks the files of one moved package
+/// into. zan removes it when it drops this.
+#[derive(Debug)]
+struct Stage {
+    /// The directory, relative to the project.
+    dir: PathBuf,
+    /// The full path of the directory.
+    full: PathBuf,
+}
+
+impl Stage {
+    /// Make a new directory in the `.lake` of `package`, so that zan can
+    /// rename the files into the package.
+    fn new(root: &Path, package: &Path) -> Result<Self, Error> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = package
+            .join(".lake")
+            .join(format!(".zan.{}-{n}.tmp", std::process::id()));
+        let full = root.join(&dir);
+        fs::create_dir_all(&full).map_err(|e| Error::io("create directory", &full, e))?;
+        Ok(Stage { dir, full })
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        zan_fs::clean_dir(&self.full);
+    }
+}
+
+/// Move each file in `from` to the same place in `to`, over a file that is
+/// there. It is no error if there is no `from`.
+fn move_files(from: &Path, to: &Path) -> Result<(), Error> {
+    let entries = match fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("read", from, e)),
+    };
+    fs::create_dir_all(to).map_err(|e| Error::io("create directory", to, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io("read", from, e))?;
+        let (old, new) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type().map_err(|e| Error::io("read", &old, e))?;
+        if kind.is_dir() {
+            move_files(&old, &new)?;
+        } else {
+            zan_fs::rename(&old, &new).map_err(|e| Error::io("write", &new, e))?;
+        }
+    }
+    Ok(())
+}
+
 impl Unpacker {
+    /// A new [`Stage`] for each moved package that has a module in `items`.
+    fn stages<'a>(&self, items: &'a [Item]) -> Result<BTreeMap<&'a Path, Stage>, Error> {
+        let mut stages = BTreeMap::new();
+        for item in items {
+            if let Some(package) = &item.package
+                && !item.in_mathlib
+                && self.moved.contains_key(package)
+                && !stages.contains_key(package.as_path())
+            {
+                stages.insert(package.as_path(), Stage::new(&self.root, package)?);
+            }
+        }
+        Ok(stages)
+    }
+
     /// The JSON list that `leantar -j -` reads.
-    pub(crate) fn config(&self, items: &[Item]) -> String {
+    fn config(&self, items: &[Item], stages: &BTreeMap<&Path, Stage>) -> String {
         let list: Vec<serde_json::Value> = items
             .iter()
             .map(|item| {
@@ -121,6 +200,13 @@ impl Unpacker {
                     serde_json::json!({
                         "file": file,
                         "base": self.mathlib_dir.to_string_lossy(),
+                    })
+                } else if let Some(package) = &item.package
+                    && let Some(stage) = stages.get(package.as_path())
+                {
+                    serde_json::json!({
+                        "file": file,
+                        "base": stage.dir.to_string_lossy(),
                     })
                 } else {
                     serde_json::Value::String(file)
@@ -137,6 +223,7 @@ impl Unpacker {
         if items.is_empty() {
             return Ok(());
         }
+        let stages = self.stages(items)?;
         let mut command = Command::new(leantar);
         if self.force || again {
             command.arg("-f");
@@ -149,7 +236,7 @@ impl Unpacker {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
         let mut child = command.spawn().map_err(|e| Error::io("run", leantar, e))?;
-        let config = self.config(items);
+        let config = self.config(items, &stages);
         let written = child
             .stdin
             .take()
@@ -167,6 +254,11 @@ impl Unpacker {
         }
         if let Some(Err(e)) = written {
             return Err(Error::io("write to", leantar, e));
+        }
+        for (package, stage) in &stages {
+            if let Some(inside) = self.moved.get(*package) {
+                move_files(&stage.full.join(inside), &self.root.join(package))?;
+            }
         }
         Ok(())
     }
@@ -296,6 +388,7 @@ mod tests {
         let unpacker = Unpacker {
             root: PathBuf::from("."),
             mathlib_dir: PathBuf::from(".lake/packages/mathlib"),
+            moved: BTreeMap::new(),
             force: false,
             processes: 1,
             threads: 1,
@@ -317,7 +410,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            unpacker.config(&items),
+            unpacker.config(&items, &BTreeMap::new()),
             r#"[{"file":"/c/a.ltar","base":".lake/packages/mathlib"},"/c/b.ltar"]"#
         );
     }
@@ -365,6 +458,7 @@ mod tests {
         let unpacker = Unpacker {
             root: dir.path().to_path_buf(),
             mathlib_dir: PathBuf::from("m"),
+            moved: BTreeMap::new(),
             force: false,
             processes: 4,
             threads: 2,
@@ -410,6 +504,7 @@ mod tests {
         let unpacker = Unpacker {
             root: dir.path().to_path_buf(),
             mathlib_dir: PathBuf::from("m"),
+            moved: BTreeMap::new(),
             force: false,
             processes: 3,
             threads: 1,

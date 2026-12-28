@@ -87,7 +87,11 @@ pub(super) fn run(
     let manifest = read_manifest(ws, &manifest_file)?.map(|(_, m)| m);
     let mut checked = Checked::default();
     if let Some(manifest) = &manifest {
-        let (pins, user_urls) = pins(manifest)?;
+        let built = crate::vendor::built(ws, manifest)?;
+        if let Some(built) = &built {
+            crate::vendor::warn_old(ws, manifest, built, out);
+        }
+        let (pins, user_urls) = pins(built.as_ref().unwrap_or(manifest))?;
         let away = sources(ws, &cx.dirs.cache, &pins, &user_urls, &mut missing);
         checked.commits = pins.len();
         if !args.no_artifacts && crate::cache_get::depends_on_mathlib(ws) {
