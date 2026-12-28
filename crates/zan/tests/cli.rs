@@ -100,6 +100,42 @@ fn json_errors_go_to_stdout() {
     assert_eq!(last["data"], serde_json::Value::Null, "{line}");
 }
 
+/// With `--json`, a wrong command line also ends with the `result` line.
+#[test]
+fn json_has_the_result_of_a_wrong_command_line() {
+    let ends = |out: &std::process::Output, part: &str| {
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(text(&out.stderr), "");
+        let events: Vec<serde_json::Value> = text(&out.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let [error, result] = events.as_slice() else {
+            panic!("not two lines: {events:?}");
+        };
+        assert_eq!(error["type"], "error");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.starts_with(part), "{message}");
+        assert_eq!(error["exit_code"], 2);
+        assert_eq!(result["type"], "result");
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["exit_code"], 2);
+    };
+    ends(&zan(&["nope", "--json"]), "unrecognized subcommand 'nope'");
+    ends(
+        &zan(&["--json", "add"]),
+        "the following required arguments were not provided",
+    );
+    ends(&zan(&["+", "fmt", "--json"]), "`+` must have");
+    let out = zan(&["fmt", "--nope", "--", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(text(&out.stdout), "");
+    // The help is still text.
+    let out = zan(&["--json", "--help"]);
+    assert!(out.status.success());
+    assert!(text(&out.stdout).contains("Global options"));
+}
+
 #[test]
 fn toolchain_override() {
     let out = zan(&["+v4.21.0", "fmt"]);

@@ -113,13 +113,25 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         zan_self::cleanup_old(dir);
     }
 
+    let json = asks_json(&args);
     let toolchain = match zan_cli::take_toolchain_override(&mut args) {
         Ok(toolchain) => toolchain,
-        Err(err) => return override_error(&err),
+        Err(err) => {
+            let message = override_error(&err);
+            return if json {
+                json_usage_error(message)
+            } else {
+                usage_error(message)
+            };
+        }
     };
 
     let mut cli = match zan_cli::parse(args) {
         Ok(cli) => cli,
+        Err(err) if json && err.use_stderr() => {
+            let text = err.to_string();
+            return json_usage_error(text.strip_prefix("error: ").unwrap_or(&text).trim_end());
+        }
         Err(err) => {
             let _ = err.print();
             return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
@@ -334,11 +346,15 @@ impl Output {
         let env = Environment::from_lookup(lookup);
         let terminal = io::stderr().is_terminal();
         let color = settings.color.use_color(&env, terminal);
-        let printer = Printer::new(settings.mode, color);
+        let progress = settings.progress && terminal && settings.mode != Mode::Json;
+        Self::of(Printer::new(settings.mode, color), progress)
+    }
+
+    fn of(printer: Printer, progress: bool) -> Self {
         Self {
             painter: printer.painter(),
             printer,
-            progress: settings.progress && terminal && settings.mode != Mode::Json,
+            progress,
             last: Mutex::default(),
         }
     }
@@ -466,9 +482,11 @@ impl Output {
 
     fn error(&self, message: &str, exit: Exit) -> ExitCode {
         if self.mode() == Mode::Json {
+            // An error with a code has `exit_code`. `exit` is the old name.
             let event = Event::new("error", self.elapsed_ms())
                 .field("message", message)
-                .field("exit", exit.code());
+                .field("exit", exit.code())
+                .field("exit_code", exit.code());
             let _ = event.write_to(io::stdout().lock());
         } else {
             let label = self.painter.paint(Style::Error, "error");
@@ -480,11 +498,26 @@ impl Output {
 }
 
 /// The usage error for a bad `+toolchain` argument.
-fn override_error(err: &OverrideError) -> ExitCode {
-    usage_error(match err {
+fn override_error(err: &OverrideError) -> &'static str {
+    match err {
         OverrideError::Empty => "`+` must have a toolchain name after it",
         OverrideError::NotUtf8 => "the toolchain name after `+` is not valid UTF-8",
-    })
+    }
+}
+
+/// Whether the user asks for JSON, before zan knows if the command line is
+/// correct: `--json` before a `--`, or `ZAN_JSON`.
+fn asks_json(args: &[OsString]) -> bool {
+    let mut options = args.iter().take_while(|arg| *arg != "--");
+    options.any(|arg| arg == "--json")
+        || std::env::var_os("ZAN_JSON").is_some_and(|value| zan_cli::value::is_on(&value))
+}
+
+/// The error for a wrong command line in JSON. The `result` event is the
+/// last line here too.
+fn json_usage_error(message: &str) -> ExitCode {
+    let out = Output::of(Printer::new(Mode::Json, false), false);
+    out.end(out.error(message, Exit::Usage))
 }
 
 fn usage_error(message: &str) -> ExitCode {

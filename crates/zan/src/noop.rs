@@ -41,10 +41,15 @@ pub(crate) fn answer(planned: &Planned, summary: bool, out: &Output) -> bool {
     for warning in planned.reports.iter().flat_map(|r| &r.warnings) {
         out.warn(warning);
     }
+    let modules = u64::try_from(planned.plan.up_to_date.len()).unwrap_or(u64::MAX);
+    out.data(crate::build::data(Some((
+        0,
+        planned.plan.up_to_date.len(),
+        0,
+    ))));
     if !summary {
         return true;
     }
-    let modules = u64::try_from(planned.plan.up_to_date.len()).unwrap_or(u64::MAX);
     out.summary(&format!(
         "Up to date ({}) in {}ms",
         format::count(modules, "module", "modules"),

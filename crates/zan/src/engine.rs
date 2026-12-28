@@ -250,6 +250,12 @@ pub(crate) fn build(
             for error in &*killed.lock().unwrap_or_else(PoisonError::into_inner) {
                 out.warn_diagnostic(error);
             }
+            let failed = summary.failed + summary.blocked + summary.stopped;
+            out.data(crate::build::data(Some((
+                summary.built,
+                summary.replayed,
+                failed,
+            ))));
             Ok(Ran::Done(printer.finish(&summary, linked.as_ref())))
         }
         zan_build::Outcome::Fallback(why) => {
