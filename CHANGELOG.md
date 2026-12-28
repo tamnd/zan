@@ -10,6 +10,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan sync` now works when the store of zan is read-only, as in a container that mounts one store into many sandboxes. If the store does not have a package that you need, zan says so. A project that is read-only also works, if it is in sync already.
 - New command `zan publish`: it checks that your project is ready, builds it, runs its tests, and pushes the Git tag of its version. Reservoir finds new versions by these tags. zan asks you before it pushes, and `--dry-run` only checks.
 
+### Fixed
+
+- `zanx repl` works with a patch release of Lean such as v4.37.1. The REPL has no version for it, so zan uses the one for v4.37.0 and says so. Before, it stopped with an error.
+
 ## 0.4.0 - 2026-12-28
 
 zan can now build a project itself, without Lake. This build engine is a preview: you turn it on with `zan build --engine native`, and Lake stays the default. It writes the same files as Lake. We built all of Mathlib with both, on Lean v4.36.0 and v4.37.1, and every file was the same, byte for byte. The release also adds `zan run`, tools from GitHub with `zanx OWNER/REPO`, and a report that shows where the time of a build goes.
