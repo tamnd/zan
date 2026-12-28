@@ -48,6 +48,7 @@ const KEEPS: &[&str] = &[
     "self install",
     "self uninstall",
     "elan restore",
+    "publish",
     "doctor",
     "generate-shell-completion",
     "help",

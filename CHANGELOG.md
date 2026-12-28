@@ -8,6 +8,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - New command `zan pool` for programs that check many proofs. It keeps several copies of Lean ready with their imports loaded, and speaks the language of the REPL of leanprover-community. If a proof takes too long or too much memory, only its own answer is lost.
 - `zan sync` now works when the store of zan is read-only, as in a container that mounts one store into many sandboxes. If the store does not have a package that you need, zan says so. A project that is read-only also works, if it is in sync already.
+- New command `zan publish`: it checks that your project is ready, builds it, runs its tests, and pushes the Git tag of its version. Reservoir finds new versions by these tags. zan asks you before it pushes, and `--dry-run` only checks.
 
 ## 0.4.0 - 2026-12-28
 
