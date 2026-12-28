@@ -1680,6 +1680,12 @@ fn a_build_with_no_lake_shows_the_warnings_about_the_module_system() {
         stdout.contains("\"warning\"") && stdout.contains(warning),
         "{stdout}"
     );
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(
+        result["data"],
+        serde_json::json!({"builder": "zan", "built": 0, "up_to_date": 2, "failed": 0})
+    );
     // Lake v4.37 also saves such a warning in the trace of an importer.
     settle(&[warning, warning]);
     let (_, text) = texts(&ws.zan(&["build", "Demo"]));
@@ -1725,6 +1731,12 @@ fn a_build_with_nothing_to_do_does_not_run_lake() {
     let (ran, text) = run(&["-q", "build", "Demo"], &[]);
     assert!(!ran && text.is_empty(), "{text}");
     assert!(run(&["-v", "build", "Demo"], &[]).0);
+    let (stdout, _) = texts(&ws.zan(&["--json", "-v", "build", "Demo"]));
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        result["data"],
+        serde_json::json!({"builder": "lake", "built": null, "up_to_date": null, "failed": null})
+    );
     // zan does not plan one facet of a module.
     assert!(run(&["build", "+Demo:olean"], &[]).0);
     assert!(run(&["build", "Demo"], &[("ZAN_BUILD_GATE", "0")]).0);

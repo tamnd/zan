@@ -123,6 +123,7 @@ pub(crate) fn build(
     let ran = lake(args, command, &root, gated, recorder.as_ref(), cx);
     drop(lock);
     let status = ran?;
+    out.data(data(None));
     // Also after an error: the next build does not compile these files again.
     if let Some(objects) = objects {
         objects.save(global, out);
@@ -133,6 +134,22 @@ pub(crate) fn build(
         return Ok(ExitCode::SUCCESS);
     }
     Ok(crate::proxy::exit(status))
+}
+
+/// The `data` of the `result` event of a build. `modules` has the numbers of
+/// the modules that zan built, that were up to date, and that zan did not
+/// build because of an error. If Lake did the build, zan does not know them.
+pub(crate) fn data(modules: Option<(usize, usize, usize)>) -> serde_json::Value {
+    let builder = if modules.is_some() { "zan" } else { "lake" };
+    let (built, up_to_date, failed) = modules.map_or_default(|(built, up_to_date, failed)| {
+        (Some(built), Some(up_to_date), Some(failed))
+    });
+    serde_json::json!({
+        "builder": builder,
+        "built": built,
+        "up_to_date": up_to_date,
+        "failed": failed,
+    })
 }
 
 /// Write the report of `--timings`, see [`Recorder::finish`].

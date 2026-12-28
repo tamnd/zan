@@ -44,7 +44,7 @@ use zan_version::ToolchainName;
 
 use crate::active::{self, Found};
 use crate::toolchain::{Context, Installer};
-use crate::{Output, override_error};
+use crate::{Output, override_error, usage_error};
 
 /// The most proxy calls inside each other. elan uses the same limit
 /// (`LEAN_RECURSION_COUNT_MAX`).
@@ -65,7 +65,7 @@ pub(crate) fn run(program: &str, mut args: Vec<OsString>) -> ExitCode {
             args.remove(1);
             Some(String::new())
         }
-        Err(err) => return override_error(&err),
+        Err(err) => return usage_error(override_error(&err)),
     };
     let global = GlobalArgs {
         toolchain: argument,
