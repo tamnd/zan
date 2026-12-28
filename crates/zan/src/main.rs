@@ -9,6 +9,7 @@
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 mod active;
 mod build;
@@ -66,6 +67,7 @@ mod vendor;
 mod watch;
 mod why_rebuild;
 
+use serde_json::Value;
 use zan_cli::args::{
     CacheCommand, Command, ElanCommand, ExportCommand, GlobalArgs, SelfCommand, ToolCommand,
     ToolchainCommand,
@@ -75,6 +77,8 @@ use zan_errors::{Diagnostic, Exit};
 use zan_output::{Environment, Event, Mode, Painter, Printer, Style};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The type of the last event of each command.
+const RESULT: &str = "result";
 const PLAN_URL: &str = "https://github.com/tamnd/zan/issues/1";
 
 fn main() -> ExitCode {
@@ -126,7 +130,18 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
     }
 
     let out = Output::new(&cli.global);
-    run_command(cli, &out)
+    // The program of these commands, or their text, has stdout for itself.
+    // `lake check --json` writes one JSON value.
+    let own_stdout = matches!(
+        cli.command,
+        Command::GenerateShellCompletion(_)
+            | Command::Help(_)
+            | Command::Check(_)
+            | Command::Tool(ToolCommand::Run { .. })
+            | Command::Pool(_)
+    );
+    let code = run_command(cli, &out);
+    if own_stdout { code } else { out.end(code) }
 }
 
 /// Run the command that the user gave.
@@ -298,6 +313,18 @@ struct Output {
     /// Draw progress on stderr. It is off for JSON, for `-q` and when stderr
     /// is not a terminal.
     progress: bool,
+    /// What the last event of the command says.
+    last: Mutex<Last>,
+}
+
+/// The parts of the `result` event, which comes at the end of each command
+/// with `--json`.
+#[derive(Debug, Default)]
+struct Last {
+    /// The `result` event of a command that makes its own.
+    result: Option<Event>,
+    /// The `data` of the other commands.
+    data: Option<Value>,
 }
 
 impl Output {
@@ -312,6 +339,7 @@ impl Output {
             painter: printer.painter(),
             printer,
             progress: settings.progress && terminal && settings.mode != Mode::Json,
+            last: Mutex::default(),
         }
     }
 
@@ -323,11 +351,67 @@ impl Output {
         self.printer.elapsed_ms()
     }
 
-    /// Write a JSON event to stdout. Other modes write nothing.
+    /// Write a JSON event to stdout. Other modes write nothing. A `result`
+    /// event waits for the end of the command, see [`Output::end`].
     fn event(&self, event: &Event) {
-        if self.mode() == Mode::Json {
+        if self.mode() != Mode::Json {
+            return;
+        }
+        if event.kind() == RESULT {
+            self.last().result = Some(event.clone());
+        } else {
             let _ = event.write_to(io::stdout().lock());
         }
+    }
+
+    /// Write the event that says what the command did. Its fields are also
+    /// the `data` of the `result` event.
+    fn done(&self, event: &Event) {
+        self.event(event);
+        self.data(event.data());
+    }
+
+    /// Write an event as [`Output::done`] does, for work that is most often
+    /// a part of another command. The data of that command stays.
+    fn done_inside(&self, event: &Event) {
+        self.event(event);
+        if self.last().data.is_none() {
+            self.data(event.data());
+        }
+    }
+
+    /// Set the `data` of the `result` event.
+    fn data(&self, data: impl Into<Value>) {
+        if self.mode() == Mode::Json {
+            self.last().data = Some(data.into());
+        }
+    }
+
+    fn last(&self) -> MutexGuard<'_, Last> {
+        self.last.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Write the `result` event, the last line of each command with
+    /// `--json`. `code` is the exit code of zan.
+    fn end(&self, code: ExitCode) -> ExitCode {
+        if self.mode() == Mode::Json {
+            let Last { result, data } = std::mem::take(&mut *self.last());
+            // `ExitCode` does not give its number, only a comparison.
+            let number = (0..=u8::MAX).find(|&n| ExitCode::from(n) == code);
+            let now = self.elapsed_ms();
+            let fields = |event: Event| {
+                event
+                    .field("ok", code == ExitCode::SUCCESS)
+                    .field("exit_code", number)
+                    .field("elapsed_ms", now)
+            };
+            let event = match result {
+                Some(own) => fields(own.at(now)),
+                None => fields(Event::new(RESULT, now)).field("data", data),
+            };
+            let _ = event.write_to(io::stdout().lock());
+        }
+        code
     }
 
     /// Write a summary line to stderr, except in quiet and JSON modes.

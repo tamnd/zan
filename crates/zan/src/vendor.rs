@@ -157,6 +157,7 @@ fn vendor(args: &VendorArgs, global: &GlobalArgs, out: &Output) -> Result<(), Di
         dir,
     };
     if place.wanted().next().is_none() && place.record.is_none() {
+        out.data(json!({ "packages": 0 }));
         out.summary("The project has no Git packages, so there is nothing to copy");
         return Ok(());
     }
@@ -798,7 +799,7 @@ impl Place<'_> {
     fn last_line(&self, done: &Done, first: bool, out: &Output) {
         let total = self.wanted().count();
         if out.mode() == Mode::Json {
-            out.event(
+            out.done(
                 &Event::new("vendor.done", out.elapsed_ms())
                     .field("dir", self.dir.clone())
                     .field("packages", total)

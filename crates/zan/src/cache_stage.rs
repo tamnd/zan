@@ -48,7 +48,7 @@ pub(crate) fn stage(
         args.force_overwrite,
     )
     .map_err(|e| e.to_diagnostic())?;
-    out.event(
+    out.done(
         &Event::new("cache_stage", out.elapsed_ms())
             .field("dir", args.dir.display().to_string())
             .field("artifacts", done.artifacts)
@@ -120,7 +120,7 @@ pub(crate) fn unstage(
             },
         )
         .map_err(|e| e.to_diagnostic())?;
-    out.event(
+    out.done(
         &Event::new("cache_unstage", out.elapsed_ms())
             .field("package", package.as_str())
             .field("artifacts", done.artifacts)

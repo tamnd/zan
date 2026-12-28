@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::json;
 use zan_cli::args::{GlobalArgs, ResolverArg};
 use zan_errors::{Code, Diagnostic};
 use zan_imports::Name;
@@ -40,6 +41,7 @@ pub(super) fn write(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic>
         let seen = inspect(global, out)?;
         notes(&seen.report, seen.files(), seen.overrides, out);
         if seen.report.drift.is_empty() {
+            out.data(json!({ "written": [] }));
             out.summary(&format!(
                 "{}, so zan lock changes nothing",
                 verdict(&seen.report, seen.files())
@@ -48,6 +50,7 @@ pub(super) fn write(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic>
             return Ok(());
         }
         let written = resolve(session, &seen, &mut |_, _| Ok(()), out)?;
+        out.data(json!({ "written": written }));
         if out.mode() == zan_output::Mode::Json {
             return Ok(());
         }

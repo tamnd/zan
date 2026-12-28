@@ -756,7 +756,7 @@ fn report(
         .map(|a| platform_name(a.platform).to_owned())
         .collect();
     let id = index.id().to_string();
-    out.event(
+    out.done(
         &Event::new("pack", out.elapsed_ms())
             .field("file", output.to_string_lossy().into_owned())
             .field("bytes", size)

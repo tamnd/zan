@@ -30,9 +30,28 @@ impl Event {
     /// Add a field. A field with the name of an envelope field is ignored.
     #[must_use]
     pub fn field(mut self, name: &str, value: impl Into<Value>) -> Self {
-        if !matches!(name, "zan" | "type" | "t") {
+        if !is_envelope(name) {
             self.fields.insert(name.into(), value.into());
         }
+        self
+    }
+
+    /// The type of the event.
+    pub fn kind(&self) -> &str {
+        self.fields["type"].as_str().unwrap_or_default()
+    }
+
+    /// The fields of the event without those of the envelope.
+    pub fn data(&self) -> Map<String, Value> {
+        let mut data = self.fields.clone();
+        data.retain(|name, _| !is_envelope(name));
+        data
+    }
+
+    /// Set the time of the event.
+    #[must_use]
+    pub fn at(mut self, t_ms: u64) -> Self {
+        self.fields.insert("t".into(), Value::from(t_ms));
         self
     }
 
@@ -65,6 +84,11 @@ impl Event {
     }
 }
 
+/// Each event has the field `name`.
+fn is_envelope(name: &str) -> bool {
+    matches!(name, "zan" | "type" | "t")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +110,20 @@ mod tests {
     fn envelope_fields_cannot_be_replaced() {
         let line = Event::new("phase", 2).field("type", "other").to_line();
         assert_eq!(line, r#"{"zan":1,"type":"phase","t":2}"#);
+    }
+
+    #[test]
+    fn data_has_no_envelope_and_a_new_time_keeps_the_fields() {
+        let event = Event::new("cache.dir", 2).field("path", "/zan").at(7);
+        assert_eq!(event.kind(), "cache.dir");
+        assert_eq!(
+            Value::Object(event.data()).to_string(),
+            r#"{"path":"/zan"}"#
+        );
+        assert_eq!(
+            event.to_line(),
+            r#"{"zan":1,"type":"cache.dir","t":7,"path":"/zan"}"#
+        );
     }
 
     #[test]

@@ -670,7 +670,10 @@ fn lint_and_check_give_options_to_lake() {
     // `lake lint` writes text and `lake check --json` one JSON value.
     let run = ws.zan(&["lint", "--json"]);
     assert_eq!(run.lake, ["lint"], "{run:?}");
-    assert_eq!(run.stdout, "", "{run:?}");
+    let last: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(last["type"], "result", "{run:?}");
+    assert_eq!(last["ok"], true, "{run:?}");
+    assert_eq!(last["data"]["lake"][0], "lint", "{run:?}");
     assert!(run.stderr.contains("out: lint\n"), "{run:?}");
     let run = ws.zan_unplanned(&["check", "--json", "-d", "."], &[]);
     assert_eq!(run.lake, ["check --json -d ."], "{run:?}");

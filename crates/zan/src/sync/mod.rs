@@ -416,7 +416,7 @@ fn last_line(
     let kept = names(&done.kept, &packages_dir(Some(manifest)));
     let total = manifest.packages.len();
     if out.mode() == Mode::Json {
-        out.event(
+        out.done(
             &Event::new("sync.done", out.elapsed_ms())
                 .field("packages", total)
                 .field("checked_out", done.changed)

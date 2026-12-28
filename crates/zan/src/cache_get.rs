@@ -1053,7 +1053,7 @@ fn report(
     if let Some(closure) = summary.closure {
         event = event.field("closure", format!("{closure:016x}"));
     }
-    out.event(
+    out.done_inside(
         &event
             .field("modules", summary.modules)
             .field("cached", summary.cached)

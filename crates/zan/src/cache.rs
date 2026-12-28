@@ -262,7 +262,7 @@ fn get_one(
     let done = getter
         .download(service, &query.scope, &descrs)
         .map_err(|e| e.to_diagnostic())?;
-    out.event(
+    out.done(
         &Event::new("cache_get", out.elapsed_ms())
             .field("package", query.package.as_str())
             .field("rev", query.rev.as_str())

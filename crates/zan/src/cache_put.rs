@@ -519,7 +519,7 @@ fn report(event: &str, rev: &str, done: &Put, out: &Output) {
         MappingsOutcome::Different => "different",
         MappingsOutcome::NotCompared { .. } => "not_compared",
     };
-    out.event(
+    out.done(
         &Event::new(event, out.elapsed_ms())
             .field("rev", rev)
             .field("artifacts", done.artifacts)

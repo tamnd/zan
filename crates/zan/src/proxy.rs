@@ -978,10 +978,15 @@ pub(crate) fn restore_interrupt() {
     }
 }
 
-/// Exit with the exit code of the program.
+/// Exit with the exit code of the program. An [`ExitCode`] has only 8 bits,
+/// so for a larger code this stops zan at once.
 #[cfg(windows)]
 pub(crate) fn exit(status: ExitStatus) -> ExitCode {
-    std::process::exit(status.code().unwrap_or(1));
+    let code = status.code().unwrap_or(1);
+    match u8::try_from(code) {
+        Ok(code) => ExitCode::from(code),
+        Err(_) => std::process::exit(code),
+    }
 }
 
 /// Stop zan at once as the program stopped: with its exit code.

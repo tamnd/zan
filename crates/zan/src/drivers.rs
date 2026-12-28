@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use zan_cli::args::{GlobalArgs, TestArgs};
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_imports::Name;
@@ -588,6 +588,7 @@ impl<'a> Test<'a> {
     fn run_all(&self, drivers: &[Driver]) -> Result<ExitCode, Diagnostic> {
         let mut first = None;
         let mut failed: Vec<String> = Vec::new();
+        let mut results = Vec::new();
         for driver in drivers {
             self.out
                 .summary(&format!("Running the test driver `{}`", driver.label));
@@ -600,6 +601,8 @@ impl<'a> Test<'a> {
                     self.check(project, std::slice::from_ref(&target))
                 })
             })?;
+            results.push(json!({ "driver": driver.label, "ok": status.success() }));
+            self.out.data(json!({ "drivers": results }));
             if status.success() {
                 continue;
             }

@@ -838,6 +838,58 @@ fn no_command_uses_the_network_offline() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }
 
+/// These have stdout for a program or for a text, also with `--json`.
+const OWN_STDOUT: &[&str] = &[
+    "check",
+    "generate-shell-completion",
+    "help",
+    "pool",
+    "tool run",
+];
+
+/// The faults of the `result` line of `case` with `--json`.
+fn check_result(world: &World, case: &Case) -> Vec<String> {
+    let mut args = vec!["--offline", "--json"];
+    args.extend(case.args);
+    let out = world.zan(case.dir, &args);
+    let what = format!("{} in {}", case.args.join(" "), case.dir);
+    let stdout = text(&out.stdout);
+    let mut events = Vec::new();
+    for line in stdout.lines() {
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(event) => events.push(event),
+            Err(_) => return vec![format!("{what}: a line is not JSON: {line}")],
+        }
+    }
+    let results = events.iter().filter(|event| event["type"] == "result");
+    let last = match events.last() {
+        Some(last) if last["type"] == "result" && results.count() == 1 => last,
+        _ => return vec![format!("{what}: not one result at the end\n{stdout}")],
+    };
+    let ok = out.status.success();
+    if last["ok"] != ok
+        || last["exit_code"].as_i64() != out.status.code().map(i64::from)
+        || !last["elapsed_ms"].is_u64()
+        || (ok && last["data"].is_null())
+    {
+        return vec![format!("{what}: {last}")];
+    }
+    Vec::new()
+}
+
+/// With `--json`, each command ends with one `result` line. It has the exit
+/// code, and the data if the command did its work.
+#[test]
+fn each_command_ends_with_a_result_in_json() {
+    let world = World::new();
+    let wrong: Vec<String> = CASES
+        .iter()
+        .filter(|case| !OWN_STDOUT.contains(&case.command))
+        .flat_map(|case| check_result(&world, case))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 /// A new command must get a line in [`CASES`].
 #[test]
 fn the_table_has_each_available_command() {

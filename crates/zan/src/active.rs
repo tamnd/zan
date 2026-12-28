@@ -165,7 +165,7 @@ pub(crate) fn show(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
             .location
             .as_ref()
             .map(|(p, _)| p.display().to_string());
-        out.event(
+        out.done(
             &Event::new("toolchain.active", out.elapsed_ms())
                 .field("name", found.name.to_string())
                 .field("channel", found.channel.clone())
@@ -372,7 +372,7 @@ pub(crate) fn which(tool: &str, global: &GlobalArgs, out: &Output) -> Result<(),
         .to_diagnostic());
     }
     if out.mode() == Mode::Json {
-        out.event(
+        out.done(
             &Event::new("toolchain.which", out.elapsed_ms())
                 .field("name", found.name.to_string())
                 .field("program", tool)
@@ -419,7 +419,7 @@ pub(crate) fn pin(args: &PinArgs<'_>, global: &GlobalArgs, out: &Output) -> Resu
     install_if_missing(&write.resolved, &cx, global, out)?;
     let pinned = zan_toolchain::pin(&root, &write.text).map_err(|e| e.to_diagnostic())?;
     crate::proxy::note_project(&cx, &root, &write.resolved.to_string());
-    out.event(
+    out.done(
         &Event::new("toolchain.pinned", out.elapsed_ms())
             .field("name", write.text.as_str())
             .field("resolved", write.resolved.to_string())
@@ -453,7 +453,7 @@ fn set_override(
     if args.unset {
         let old =
             zan_toolchain::set_override(&cx.dirs, &key, None).map_err(|e| e.to_diagnostic())?;
-        out.event(
+        out.done(
             &Event::new("toolchain.override.removed", out.elapsed_ms())
                 .field("path", key.as_str())
                 .field("old", old.clone()),
@@ -475,7 +475,7 @@ fn set_override(
     install_if_missing(&write.resolved, cx, global, out)?;
     zan_toolchain::set_override(&cx.dirs, &key, Some(&write.text))
         .map_err(|e| e.to_diagnostic())?;
-    out.event(
+    out.done(
         &Event::new("toolchain.override", out.elapsed_ms())
             .field("path", key.as_str())
             .field("name", write.text.as_str())
@@ -495,7 +495,7 @@ pub(crate) fn default(
     let cx = Context::new(global)?;
     if toolchain.trim() == "none" {
         zan_toolchain::set_default(&cx.dirs, None).map_err(|e| e.to_diagnostic())?;
-        out.event(&Event::new("toolchain.default", out.elapsed_ms()).field("name", None::<String>));
+        out.done(&Event::new("toolchain.default", out.elapsed_ms()).field("name", None::<String>));
         out.summary("Removed the default toolchain of zan");
         return Ok(());
     }
@@ -516,7 +516,7 @@ pub(crate) fn default(
         _ => (None, text.clone()),
     };
     zan_toolchain::set_default(&cx.dirs, Some(&text)).map_err(|e| e.to_diagnostic())?;
-    out.event(
+    out.done(
         &Event::new("toolchain.default", out.elapsed_ms())
             .field("name", text.as_str())
             .field("resolved", resolved),

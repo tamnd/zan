@@ -130,7 +130,7 @@ fn release(
 
 /// The event of the end.
 fn report(package: &Package, repo: &Repo<'_>, dry_run: bool, pushed: bool, out: &Output) {
-    out.event(
+    out.done(
         &Event::new("publish", out.elapsed_ms())
             .field("package", package.name.as_str())
             .field("version", package.version.as_str())

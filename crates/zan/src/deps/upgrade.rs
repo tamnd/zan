@@ -417,6 +417,7 @@ fn at_target(
         }
     }
     if wrong.is_empty() {
+        out.data(json!({ "package": name, "rev": rev, "applied": false }));
         out.summary(&format!(
             "{name} asks for {rev} already, so zan changed nothing"
         ));
@@ -619,9 +620,10 @@ impl Report {
         self.json["applied"] = json!(applied);
     }
 
-    /// Write the report. A failure is a warning: the report is only a
-    /// record.
+    /// Write the report, which is also the result with `--json`. A failure
+    /// is a warning: the report is only a record.
     fn write(&self, ws: &Path, out: &Output) {
+        out.data(self.json.clone());
         let path = REPORT
             .iter()
             .fold(ws.to_path_buf(), |path, part| path.join(part));
@@ -721,6 +723,9 @@ impl Upgrading<'_> {
         if self.build {
             out.summary(&format!("would run `lake build` with {}", last.toolchain));
         }
+        let mut report = self.report(last);
+        report.ended("not run", false);
+        out.data(report.json);
     }
 
     /// Write the files and check out the packages. With a build, zan
