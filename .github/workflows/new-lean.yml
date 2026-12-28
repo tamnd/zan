@@ -1,0 +1,103 @@
+name: new_lean
+
+# Use the newest released zan with each new version of Lean. zan 1.0 needs
+# the last three stable versions of Lean to work within 48 hours, with no new
+# release of zan. So this looks each day for a version that is less than four
+# days old. See .github/new-lean/check.py for the steps.
+#
+# On a pull request, the version is one that zan 0.5.0 does not know.
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  pull_request:
+    paths:
+      - .github/new-lean/**
+      - .github/workflows/new-lean.yml
+  workflow_dispatch:
+    inputs:
+      lean:
+        description: "A version of Lean, for example v4.38.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  find:
+    name: Look for a new Lean
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tags: ${{ steps.find.outputs.tags }}
+      zan: ${{ steps.find.outputs.zan }}
+    steps:
+      - name: Look for a new Lean
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          LEAN: ${{ inputs.lean }}
+        run: |
+          case $EVENT in
+            pull_request) tags='["v4.38.0-rc1"]' ;;
+            workflow_dispatch) tags=$(jq -nc --arg lean "$LEAN" '[$lean]') ;;
+            *)
+              since=$(date -u -d '4 days ago' +%Y-%m-%dT%H:%M:%SZ)
+              tags=$(gh api 'repos/leanprover/lean4/releases?per_page=20' | jq -c --arg since "$since" \
+                '[.[] | select(.draft | not) | select(.published_at > $since) | .tag_name | select(test("^v4[.]"))]')
+              ;;
+          esac
+          zan=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          echo "Lean: $tags, zan: $zan" | tee -a "$GITHUB_STEP_SUMMARY"
+          for tag in $(jq -r '.[]' <<< "$tags"); do
+            gh release view "$tag" -R leanprover/lean4 --json tagName,publishedAt \
+              -q '"Lean " + .tagName + " came out at " + .publishedAt' | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          {
+            echo "tags=$tags"
+            echo "zan=$zan"
+          } >> "$GITHUB_OUTPUT"
+
+  check:
+    name: Lean ${{ matrix.lean }} on ${{ matrix.host.os }}
+    needs: find
+    if: needs.find.outputs.tags != '[]'
+    runs-on: ${{ matrix.host.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ${{ fromJSON(needs.find.outputs.tags) }}
+        host:
+          - { os: ubuntu-latest, file: zan-x86_64-unknown-linux-gnu.tar.gz }
+          - { os: macos-latest, file: zan-aarch64-apple-darwin.tar.gz }
+          - { os: windows-latest, file: zan-x86_64-pc-windows-msvc.zip }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the released zan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZAN: ${{ needs.find.outputs.zan }}
+          FILE: ${{ matrix.host.file }}
+        run: |
+          mkdir released
+          gh release download "$ZAN" -R "$GITHUB_REPOSITORY" -p "$FILE"
+          case $FILE in
+            *.zip) 7z x -y -oreleased "$FILE" >/dev/null ;;
+            *) tar xzf "$FILE" -C released ;;
+          esac
+      - name: Use it with the new Lean
+        shell: bash
+        env:
+          LEAN: ${{ matrix.lean }}
+        run: |
+          zan=$(find released -type f \( -name zan -o -name zan.exe \) | head -1)
+          python -I .github/new-lean/check.py "$zan" "$LEAN" "$RUNNER_TEMP/work"
