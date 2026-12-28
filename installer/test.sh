@@ -167,7 +167,7 @@ for elan_dir in "$HOME/.elan/bin" "$work/other"; do
     rm -rf "$HOME/.elan" "$work/other"
 done
 
-step "Install with --as-elan"
+step "Start a server with the zan of this tree"
 # The releases before 0.0.11 have no takeover, so a server on this machine
 # gives an archive with the zan of this tree.
 target="$(sed -n 's/.*"target": "\(.*\)".*/\1/p' "$work/receipt.json")"
@@ -188,6 +188,41 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 [ -n "$port" ] || fail "the server did not start"
 
+step "Install from the copy of the release"
+# The first address has no files, as if GitHub did not answer.
+copy="http://127.0.0.1:$port"
+use_copy() {
+    sed -e "s|^DEFAULT_DOWNLOAD_URL=.*|DEFAULT_DOWNLOAD_URL=\"$copy/none\"|" \
+        -e "s|^DEFAULT_MIRROR_URL=.*|DEFAULT_MIRROR_URL=\"$copy\"|"
+}
+stamp="$(dirname "$installer")/stamp.sh"
+sums="$mirror/v$tree_version/sha256.sum"
+sh "$stamp" "$installer" "$tree_version" "$sums" | use_copy > "$work/stamped.sh"
+copy_home="$work/copy-home"
+mkdir "$copy_home"
+HOME="$copy_home" PATH="$plain_path" sh "$work/stamped.sh" --no-modify-path 2> "$work/log" ||
+    fail "install.sh did not use the copy: $(cat "$work/log")"
+cat "$work/log" >&2
+cmp "$pr_zan" "$copy_home/.local/bin/zan" || fail "install.sh did not install the zan of the copy"
+if grep -Fq download_url "$copy_home/.local/share/zan/receipt.json"; then
+    fail "the receipt names the copy of the release"
+fi
+# Without its own checksums, or with other ones, install.sh installs nothing.
+rm -rf "$copy_home"
+mkdir "$copy_home"
+use_copy < "$installer" > "$work/plain.sh"
+sed 's/^[0-9a-f]\{8\}/00000000/' "$sums" > "$work/other.sum"
+sh "$stamp" "$installer" "$tree_version" "$work/other.sum" | use_copy > "$work/other.sh"
+for script in plain other; do
+    if HOME="$copy_home" PATH="$plain_path" sh "$work/$script.sh" --version "$tree_version" 2> "$work/log"; then
+        fail "$script.sh installed a zan that it cannot check"
+    fi
+    cat "$work/log" >&2
+    [ -z "$(ls -A "$copy_home")" ] || fail "$script.sh changed $copy_home"
+done
+grep -Fq "but the release says 00000000" "$work/log" || fail "other.sh did not compare the checksum"
+
+step "Install with --as-elan"
 elan_bin="$HOME/.elan/bin"
 mkdir -p "$elan_bin"
 printf '#!/bin/sh\necho elan\n' > "$elan_bin/elan"

@@ -20,6 +20,8 @@ ZAN_STAMPED_VERSION="" # zan-stamp: version
 ZAN_STAMPED_CHECKSUMS="" # zan-stamp: checksums
 
 DEFAULT_DOWNLOAD_URL="https://github.com/tamnd/zan/releases/download"
+# A copy of the newest release, for the days on which GitHub does not answer.
+DEFAULT_MIRROR_URL="https://releases.zan.tamnd.com"
 DEFAULT_RELEASES_URL="https://api.github.com/repos/tamnd/zan/releases"
 PROXIES="zanx lean lake leanc leanmake leanchecker lean-beam lean-beam-mcp"
 # zan also makes `elan`, for VS Code, on a machine that has no elan.
@@ -130,12 +132,24 @@ download() {
         http://*) proto="=http,https" ;;
     esac
     if has curl; then
-        curl --proto "$proto" --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"
+        curl --proto "$proto" --tlsv1.2 -fsSL --connect-timeout 20 --retry 3 -o "$2" "$1"
     elif has wget; then
         wget -q -O "$2" "$1"
     else
         die "zan needs curl or wget to download the release"
     fi
+}
+
+# Download the archive. If GitHub does not give it, try the copy of the
+# release, but only if this script has the checksums. A server that gives
+# both the archive and its checksum proves nothing.
+download_archive() {
+    download "$base/v$version/$archive" "$tmp/$archive" && return
+    if [ "$stamped" = 0 ] || [ -n "${ZAN_INSTALLER_DOWNLOAD_URL:-}" ]; then
+        return 1
+    fi
+    say "GitHub did not give the file. Trying $DEFAULT_MIRROR_URL"
+    download "$DEFAULT_MIRROR_URL/v$version/$archive" "$tmp/$archive"
 }
 
 sha256_of() {
@@ -470,11 +484,16 @@ main() {
         fi
     fi
 
+    stamped=0
+    if [ "$version" = "$ZAN_STAMPED_VERSION" ] && [ -n "$ZAN_STAMPED_CHECKSUMS" ]; then
+        stamped=1
+    fi
+
     say "Installing zan $version ($target)"
-    download "$base/v$version/$archive" "$tmp/$archive" ||
+    download_archive ||
         die "cannot download $base/v$version/$archive. Check that zan $version exists"
 
-    if [ "$version" = "$ZAN_STAMPED_VERSION" ] && [ -n "$ZAN_STAMPED_CHECKSUMS" ]; then
+    if [ "$stamped" = 1 ]; then
         printf '%s\n' "$ZAN_STAMPED_CHECKSUMS" > "$tmp/sha256.sum"
     else
         download "$base/v$version/sha256.sum" "$tmp/sha256.sum" ||

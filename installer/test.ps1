@@ -207,7 +207,7 @@ try {
             Remove-Item -LiteralPath $elanDir -Recurse -Force
         }
 
-        Step "Install with -AsElan"
+        Step "Start a server with the zan of this tree"
         # The releases before 0.0.11 have no takeover, so a server on this
         # machine gives an archive with the zan of this tree.
         $target = "x86_64-pc-windows-msvc"
@@ -234,6 +234,45 @@ try {
                     Start-Sleep -Milliseconds 500
                 }
             }
+
+            Step "Install from the copy of the release"
+            # The first address has no files, as if GitHub did not answer.
+            $copy = $env:ZAN_INSTALLER_DOWNLOAD_URL
+            Remove-Item -LiteralPath "env:ZAN_INSTALLER_DOWNLOAD_URL"
+            $env:ZAN_HOME = Join-Path $work "copy-home"
+            $copyBin = Join-Path $work "copy-bin"
+            $plain = [IO.File]::ReadAllText($installer).
+                Replace('$DefaultDownloadUrl = "https://github.com/tamnd/zan/releases/download"', "`$DefaultDownloadUrl = '$copy/none'").
+                Replace('$DefaultMirrorUrl = "https://releases.zan.tamnd.com"', "`$DefaultMirrorUrl = '$copy'")
+            $old = $ErrorActionPreference
+            # Without its own checksums, or with other ones, install.ps1
+            # installs nothing.
+            foreach ($case in @(@("plain", ""), @("other", ("0" * 64)), @("stamped", $hash))) {
+                $text = $plain
+                if ($case[1]) {
+                    $text = $text.Replace('"" # zan-stamp: version', "'$treeVersion'").
+                        Replace('"" # zan-stamp: checksums', "'$($case[1])  zan-$target.zip'")
+                }
+                $script = Join-Path $work "$($case[0]).ps1"
+                [IO.File]::WriteAllText($script, $text)
+                $ErrorActionPreference = "Continue"
+                $got = & powershell -NoProfile -ExecutionPolicy Bypass -File $script -Version $treeVersion -InstallDir $copyBin -NoModifyPath 2>&1 | ForEach-Object { "$_" } | Out-String
+                $code = $LASTEXITCODE
+                $ErrorActionPreference = $old
+                Write-Host $got
+                $installed = Test-Path -LiteralPath (Join-Path $copyBin "zan.exe")
+                if ($case[0] -eq "stamped") {
+                    if ($code -ne 0 -or -not $installed) { Fail "install.ps1 did not use the copy" }
+                } elseif ($code -eq 0 -or $installed) {
+                    Fail "$($case[0]).ps1 installed a zan that it cannot check"
+                }
+            }
+            if ((Get-FileHash -LiteralPath (Join-Path $copyBin "zan.exe")).Hash -ne (Get-FileHash -LiteralPath $prZan).Hash) { Fail "install.ps1 did not install the zan of the copy" }
+            if ((Get-Content -LiteralPath (Join-Path $env:ZAN_HOME "receipt.json") -Raw) -match "download_url") { Fail "the receipt names the copy of the release" }
+            Remove-Item -LiteralPath "env:ZAN_HOME"
+            $env:ZAN_INSTALLER_DOWNLOAD_URL = $copy
+
+            Step "Install with -AsElan"
             $elanBin = Join-Path $elanHome "bin"
             New-Item -ItemType Directory -Force -Path $elanBin | Out-Null
             foreach ($name in @("elan", "lean")) { [IO.File]::WriteAllText((Join-Path $elanBin "$name.exe"), "not zan") }
