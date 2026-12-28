@@ -10,6 +10,10 @@ on:
       - .github/nix/**
       - .github/workflows/nix.yml
   workflow_dispatch:
+    inputs:
+      release:
+        description: A released zan, for example 0.5.0. Nix then downloads it. Empty builds this branch
+        default: ""
 
 permissions:
   contents: read
@@ -42,6 +46,7 @@ jobs:
           save-if: false
       # On Linux, a program for Nix can only be a static one.
       - name: Build zan
+        if: ${{ !inputs.release }}
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update && sudo apt-get install -y musl-tools
@@ -53,6 +58,20 @@ jobs:
             cp target/release/zan "$RUNNER_TEMP/zan"
           fi
           rm -rf target
+      - name: Get the released zan
+        if: ${{ inputs.release }}
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          case "$RUNNER_OS" in
+            Linux) target=x86_64-unknown-linux-musl ;;
+            *) target=aarch64-apple-darwin ;;
+          esac
+          mkdir "$RUNNER_TEMP/release"
+          curl -fsSL --retry 5 "https://github.com/tamnd/zan/releases/download/v$RELEASE/zan-$target.tar.gz" \
+            | tar xz -C "$RUNNER_TEMP/release"
+          cp "$(find "$RUNNER_TEMP/release" -type f -name zan)" "$RUNNER_TEMP/zan"
+          echo ZAN_RELEASED=1 >>"$GITHUB_ENV"
       - name: Install Nix
         uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:

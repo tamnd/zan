@@ -4,7 +4,8 @@
 # Usage: check.sh ZAN LEAN WORK [MATHLIB]
 #
 # ZAN is a zan binary, LEAN a Lean release and WORK an empty directory. The
-# file normally gets zan from its release. Here each build gets ZAN.
+# file normally gets zan from its release. Here each build gets ZAN, unless
+# ZAN_RELEASED is set: then ZAN is a release, and Nix downloads it.
 #
 # 1. A project with a package from Git and an executable. The build must
 #    give the program, and the program must have the right output.
@@ -20,12 +21,15 @@ mathlib=${4:-}
 mkdir -p "$work"
 work=$(realpath "$work")
 
-mkdir -p "$work/tool/bin"
-install -m755 "$zan" "$work/tool/bin/zan"
-tool=$(nix-store --add "$work/tool")
+args=()
+if [ -z "${ZAN_RELEASED:-}" ]; then
+  mkdir -p "$work/tool/bin"
+  install -m755 "$zan" "$work/tool/bin/zan"
+  args=(--arg zan "$(nix-store --add "$work/tool")")
+fi
 
 build() {
-  time nix-build "$1/zan.nix" --arg zan "$tool" -o "$1-result" 2>&1 | tee "$1.log"
+  time nix-build "$1/zan.nix" ${args[@]+"${args[@]}"} -o "$1-result" 2>&1 | tee "$1.log"
 }
 
 fault() {
