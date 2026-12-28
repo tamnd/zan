@@ -84,11 +84,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zan_fs::{LinkMode, LockFile};
+use zan_fs::LinkMode;
 use zan_store::{SharedBuild, SharedDir, Store};
 
 use crate::error::Error;
 use crate::index::{Entry, Index, Stat, blob_id};
+use crate::lock::RepoLock;
 use crate::pack::TREES;
 use crate::repo::{BUCKET, Repo};
 use crate::rev::Rev;
@@ -187,7 +188,7 @@ impl Repo<'_> {
         dir: &Path,
         git_dir: &Path,
         probed: &[(String, String)],
-        lock: &LockFile,
+        lock: &RepoLock,
     ) -> Result<bool, Error> {
         if !self.store().copies() || rev.as_str().len() != 40 {
             return Ok(false);
@@ -209,7 +210,7 @@ impl Repo<'_> {
         dir: &Path,
         git_dir: &Path,
         probed: &[(String, String)],
-        lock: &LockFile,
+        lock: &RepoLock,
     ) -> Result<bool, Stop> {
         let repos = self.store();
         let store = repos.tree_store().map_err(|_| Stop::Store)?;
@@ -260,7 +261,7 @@ impl Repo<'_> {
         rev: &Rev,
         dir: &Path,
         probed: &[(String, String)],
-        lock: &LockFile,
+        lock: &RepoLock,
     ) {
         if !self.store().copies() || rev.as_str().len() != 40 {
             return;
@@ -284,9 +285,9 @@ impl Repo<'_> {
         rev: &Rev,
         git_dir: &Path,
         probed: &[(String, String)],
-        lock: &LockFile,
+        lock: &RepoLock,
     ) -> Result<bool, Error> {
-        let build = shared.build(store, lock)?;
+        let build = shared.build(store, lock.write()?)?;
         self.store().tree_made(shared.path());
         let files = build.path().join("files");
         fs::create_dir(&files).map_err(Error::io("create directory", &files))?;

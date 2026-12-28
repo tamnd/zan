@@ -27,9 +27,11 @@
 //! runs `--locked` to be sure that the workspace matches.
 //!
 //! `zan sync --check` changes nothing and uses no network. See [`check`].
+//! If zan cannot write the workspace, see [`read_only`].
 
 pub(crate) mod check;
 mod hashes;
+mod read_only;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -102,7 +104,13 @@ impl Done {
 fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let (cx, found) = workspace(global)?;
     let ws = found.dir.as_path();
-    let _lock = update::lock_workspace(ws, out)?;
+    let _lock = match update::lock_workspace(ws, out) {
+        Ok(lock) => lock,
+        Err(refused) if read_only::is_cause(&refused) => {
+            return read_only::sync(&cx, &found, refused, args, global, out);
+        }
+        Err(e) => return Err(e),
+    };
     update::recover(ws, global, out)?;
     let start = read_manifest(ws, DEFAULT_MANIFEST_FILE)?;
     for warning in update::tidy(ws, &packages_dir(start.as_ref().map(|(_, m)| m)))? {

@@ -194,7 +194,7 @@ fn sources(
 }
 
 /// `a is not at its pin`, or `a and b are not at their pin`.
-fn not_at_pin(away: &[String]) -> String {
+pub(super) fn not_at_pin(away: &[String]) -> String {
     let (verb, pin) = if away.len() == 1 {
         ("is", "its")
     } else {

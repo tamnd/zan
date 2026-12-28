@@ -412,6 +412,106 @@ fn offline_sync_needs_the_pins_in_the_store() {
     assert_eq!(r.head(&ws, "a"), old, "{text}");
 }
 
+/// Lets the user write each directory under `dir`, or none of them. Gives
+/// `false` if the user can write them in any case, as root can.
+#[cfg(unix)]
+fn set_writable(dir: &Path, on: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |mode| fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o755);
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            set_writable(&entry.path(), on);
+        } else if entry.file_name() == "lock"
+            || entry.path().extension().is_some_and(|e| e == "lock")
+        {
+            let mode = if on { 0o644 } else { 0o444 };
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+    if on {
+        return true;
+    }
+    mode(0o555);
+    fs::write(dir.join("probe"), "").is_err()
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_works_in_a_project_that_only_reads() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    r.ok(&ws, &["sync", "--no-toolchain"]);
+    let old = pin(&ws, "a");
+    let new = r.advance("a", "second\n");
+    let args = ["sync", "--offline", "--no-toolchain"];
+    if !set_writable(&ws, false) {
+        return;
+    }
+    let text = r.ok(&ws, &args);
+    assert_eq!(
+        last(&text),
+        "Synced 1 package with lake-manifest.json: it was in place already",
+        "{text}"
+    );
+
+    // A clone that is not at its pin needs a write.
+    set_writable(&ws, true);
+    set_pin(&ws, "a", &new);
+    set_writable(&ws, false);
+    let out = r.zan(&ws, &args);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("Z0508") && text.contains("a is not at its pin"),
+        "{text}"
+    );
+    set_writable(&ws, true);
+    assert_eq!(r.head(&ws, "a"), old);
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_uses_a_store_that_only_reads() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws) = updated();
+    r.ok(&ws, &["sync", "--no-toolchain"]);
+    let cache = r.root.join("cache");
+    let next = r.root.join("next");
+    fs::create_dir(&next).unwrap();
+    for name in ["lakefile.toml", "lean-toolchain", "lake-manifest.json"] {
+        fs::copy(ws.join(name), next.join(name)).unwrap();
+    }
+    if !set_writable(&cache, false) {
+        return;
+    }
+    let text = r.ok(&next, &["sync", "--offline", "--no-toolchain"]);
+    assert_eq!(
+        last(&text),
+        "Synced 1 package with lake-manifest.json: checked out 1 package",
+        "{text}"
+    );
+    assert_eq!(r.head(&next, "a"), pin(&ws, "a"));
+
+    // The store does not have the new commit, and zan cannot add it.
+    let new = r.advance("a", "second\n");
+    set_pin(&next, "a", &new);
+    let out = r.zan(&next, &["sync", "--no-toolchain"]);
+    set_writable(&cache, true);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("Z0508") && text.contains("the store does not have all of this package"),
+        "{text}"
+    );
+}
+
 #[test]
 fn check_passes_when_the_machine_has_all() {
     if !git_works() {

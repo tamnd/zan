@@ -54,6 +54,7 @@ mod files;
 mod git;
 #[cfg(unix)]
 mod index;
+mod lock;
 mod pack;
 mod peek;
 mod quarantine;

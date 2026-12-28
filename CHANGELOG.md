@@ -7,6 +7,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Added
 
 - New command `zan pool` for programs that check many proofs. It keeps several copies of Lean ready with their imports loaded, and speaks the language of the REPL of leanprover-community. If a proof takes too long or too much memory, only its own answer is lost.
+- `zan sync` now works when the store of zan is read-only, as in a container that mounts one store into many sandboxes. If the store does not have a package that you need, zan says so. A project that is read-only also works, if it is in sync already.
 
 ## 0.4.0 - 2026-12-28
 
