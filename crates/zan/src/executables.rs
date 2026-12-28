@@ -10,6 +10,7 @@
 //! for each toolchain and platform.
 
 use std::collections::HashSet;
+use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
@@ -37,7 +38,7 @@ pub(crate) fn check(
     }
     // With these, Lake takes another compiler, or other flags.
     for name in ["LEAN_CC", "LEAN_SYSROOT"] {
-        if env.iter().any(|(k, _)| k == name) {
+        if env.iter().any(|(k, _)| zan_build::same_variable(k, name)) {
             return Err(format!("{name} is set"));
         }
     }
@@ -176,7 +177,7 @@ fn make(
 fn compiler(lean: &Path, env: &[(OsString, OsString)]) -> Result<Compiler, String> {
     let bin = lean.parent().unwrap_or(Path::new(""));
     let root = text(bin.parent().unwrap_or(Path::new("")))?;
-    let leanc = bin.join("leanc");
+    let leanc = bin.join(format!("leanc{EXE_SUFFIX}"));
     let run = |args: &[&str]| {
         let mut command = Command::new(&leanc);
         command.args(args).env_clear();
@@ -191,11 +192,18 @@ fn compiler(lean: &Path, env: &[(OsString, OsString)]) -> Result<Compiler, Strin
             Err(format!("{} ended with {status}", leanc.display()))
         }
     };
-    let flags = run(&["--print-ldflags"])?.stdout;
-    let line = run(&["-v", "--version"])?.stderr;
-    let texts = [flags, line].map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    parse(&root, &texts[0], &texts[1])
-        .ok_or_else(|| format!("zan cannot read the flags of {}", leanc.display()))
+    let read = |first: &[&str]| {
+        let flags = run(&[first, &["--print-ldflags"]].concat())?.stdout;
+        let line = run(&[first, &["-v", "--version"]].concat())?.stderr;
+        let texts = [flags, line].map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        parse(&root, cfg!(windows), &texts[0], &texts[1])
+            .ok_or_else(|| format!("zan cannot read the flags of {}", leanc.display()))
+    };
+    let mut compiler = read(&[])?;
+    if cfg!(windows) {
+        compiler.shared_link_flags = read(&["-leanshared"])?.link_flags;
+    }
+    Ok(compiler)
 }
 
 /// The flag that `leanc` and Lake give to `clang` besides the ones of the
@@ -210,27 +218,37 @@ const NO_WARNING: &str = "-Wno-unused-command-line-argument";
 /// `getCFlags`, `getInternalCFlags`, the two arguments,
 /// `getInternalLinkerFlags`, `getLinkerFlags` and [`NO_WARNING`]. `None` if
 /// the outputs are not like this.
-fn parse(root: &str, flags: &str, ran: &str) -> Option<Compiler> {
-    let clang = format!("{root}/bin/clang");
-    let include_dir = format!("{root}/include");
-    let lib_dir = format!("{root}/lib/lean");
+///
+/// On Windows `leanc` also has the arguments that link the manifest after
+/// `getLinkerFlags`, and it writes the path of `clang.exe` with `/`.
+fn parse(root: &str, windows: bool, flags: &str, ran: &str) -> Option<Compiler> {
+    let (sep, exe, manifest) = if windows {
+        ("\\", ".exe", zan_trace::exe_only_link_args(true, false))
+    } else {
+        ("/", "", [].as_slice())
+    };
+    let leanc_clang = format!("{root}/bin/clang{exe}");
+    let clang = [root, "bin", &format!("clang{exe}")].join(sep);
+    let include_dir = [root, "include"].join(sep);
+    let lib_dir = [root, "lib", "lean"].join(sep);
     let words = |text: &str| -> Vec<String> {
         let words = text.split(' ').map(str::trim);
         words.filter(|w| !w.is_empty()).map(str::to_owned).collect()
     };
     let flags = words(flags);
+    let flags = without_end(&flags, manifest)?;
     let at = flags
         .windows(2)
         .position(|pair| pair[0] == "-L" && pair[1] == lib_dir)?;
     let (c, link) = flags.split_at(at);
     let ran = ran
         .lines()
-        .find_map(|line| line.strip_prefix(&clang)?.strip_prefix(' '))?;
+        .find_map(|line| line.strip_prefix(&leanc_clang)?.strip_prefix(' '))?;
     let ran = words(ran);
     let ran = ran
         .strip_prefix(c)?
         .strip_suffix(&[NO_WARNING.to_owned()])?;
-    let ran = ran.strip_suffix(link)?;
+    let ran = without_end(ran, manifest)?.strip_suffix(link)?;
     let at = ran
         .windows(2)
         .position(|pair| pair[0] == "-v" && pair[1] == "--version")?;
@@ -246,7 +264,14 @@ fn parse(root: &str, flags: &str, ran: &str) -> Option<Compiler> {
         c_flags,
         lib_dir,
         link_flags,
+        shared_link_flags: Vec::new(),
     })
+}
+
+/// `words` without the words `end` at its end. `None` if they are not there.
+fn without_end<'a>(words: &'a [String], end: &[&str]) -> Option<&'a [String]> {
+    let (words, last) = words.split_at_checked(words.len().checked_sub(end.len())?)?;
+    (last == end).then_some(words)
 }
 
 #[cfg(test)]
@@ -262,7 +287,7 @@ mod tests {
 
     #[test]
     fn the_flags_of_leanc_become_those_of_lake() {
-        let compiler = parse("/t", FLAGS, RAN).unwrap();
+        let compiler = parse("/t", false, FLAGS, RAN).unwrap();
         assert_eq!(compiler.clang, "/t/bin/clang");
         assert_eq!(
             compiler.c_flags.join(" "),
@@ -278,11 +303,34 @@ mod tests {
 
     #[test]
     fn another_output_of_leanc_gives_no_compiler() {
-        assert_eq!(parse("/other", FLAGS, RAN), None);
-        assert_eq!(parse("/t", "", RAN), None);
+        assert_eq!(parse("/other", false, FLAGS, RAN), None);
+        assert_eq!(parse("/t", false, "", RAN), None);
         let another = RAN.replace("/t/bin/clang", "/usr/bin/cc");
-        assert_eq!(parse("/t", FLAGS, &another), None);
+        assert_eq!(parse("/t", false, FLAGS, &another), None);
         let more = RAN.replace("-lLean", "-lLean -lm");
-        assert_eq!(parse("/t", FLAGS, &more), None);
+        assert_eq!(parse("/t", false, FLAGS, &more), None);
+        // Only on Windows does `leanc` link a manifest.
+        assert_eq!(parse("/t", true, FLAGS, RAN), None);
+    }
+
+    #[test]
+    fn the_flags_of_leanc_on_windows_have_the_manifest() {
+        let flags = r"-I c:\t\include -DX -L c:\t\lib\lean -lLean -Wl,--whole-archive -lleanmanifest -Wl,--no-whole-archive";
+        let ran = r"c:\t/bin/clang.exe -I c:\t\include -DX --sysroot c:\t -isystem c:\t/include/clang -v --version -L c:\t/lib -L c:\t\lib\lean -lLean -Wl,--whole-archive -lleanmanifest -Wl,--no-whole-archive -Wno-unused-command-line-argument";
+        let compiler = parse(
+            r"c:\t",
+            true,
+            &format!("{flags}\r\n"),
+            &format!("{ran}\r\n"),
+        )
+        .unwrap();
+        assert_eq!(compiler.clang, r"c:\t\bin\clang.exe");
+        assert_eq!(compiler.include_dir, r"c:\t\include");
+        assert_eq!(compiler.lib_dir, r"c:\t\lib\lean");
+        assert_eq!(
+            compiler.c_flags.join(" "),
+            r"-DX -Wno-unused-command-line-argument --sysroot c:\t -isystem c:\t/include/clang"
+        );
+        assert_eq!(compiler.link_flags.join(" "), r"-L c:\t/lib -lLean");
     }
 }

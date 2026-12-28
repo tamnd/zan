@@ -8,7 +8,7 @@
 //! release toolchains have no LLVM backend.
 
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR as SEP, Path};
 
 use zan_hash::Hash;
 
@@ -44,10 +44,10 @@ pub(crate) struct Paths {
 impl Paths {
     /// The paths of the module at `path` (see [`crate::config::module_path`]).
     pub(crate) fn new(src_dir: &str, lib_dir: &str, ir_dir: &str, path: &str) -> Paths {
-        let lib = |ext: &str| format!("{lib_dir}/{path}.{ext}");
-        let ir = |ext: &str| format!("{ir_dir}/{path}.{ext}");
+        let lib = |ext: &str| format!("{lib_dir}{SEP}{path}.{ext}");
+        let ir = |ext: &str| format!("{ir_dir}{SEP}{path}.{ext}");
         Paths {
-            source: format!("{src_dir}/{path}.lean"),
+            source: format!("{src_dir}{SEP}{path}.lean"),
             olean: lib("olean"),
             olean_server: lib("olean.server"),
             olean_private: lib("olean.private"),
@@ -222,10 +222,11 @@ mod tests {
     #[test]
     fn the_paths_follow_lake() {
         let p = Paths::new("/w", "/w/.lake/build/lib/lean", "/w/.lake/build/ir", "A/B");
-        assert_eq!(p.source, "/w/A/B.lean");
-        assert_eq!(p.olean_server, "/w/.lake/build/lib/lean/A/B.olean.server");
-        assert_eq!(p.setup, "/w/.lake/build/ir/A/B.setup.json");
-        assert_eq!(p.trace, "/w/.lake/build/lib/lean/A/B.trace");
+        let is = |path: &str, want: &str| assert_eq!(path.replace(SEP, "/"), want);
+        is(&p.source, "/w/A/B.lean");
+        is(&p.olean_server, "/w/.lake/build/lib/lean/A/B.olean.server");
+        is(&p.setup, "/w/.lake/build/ir/A/B.setup.json");
+        is(&p.trace, "/w/.lake/build/lib/lean/A/B.trace");
         assert_eq!(p.needed(false).len(), 3);
         assert_eq!(p.needed(true).len(), 7);
     }

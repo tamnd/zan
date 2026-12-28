@@ -56,10 +56,12 @@ mod outputs;
 mod profile;
 mod setup;
 mod warnings;
+#[cfg(windows)]
+mod windows;
 
 pub use children::Usage;
 pub use config::{Config, Library, Package, Target};
-pub use engine::{Event, Killed, Kind, Outcome, Summary, Timing, build};
+pub use engine::{Event, Killed, Kind, Outcome, Summary, Timing, build, same_variable};
 pub use error::Error;
 pub use lean::{Level, LogEntry};
 pub use memory::{Limit, Process as ProcessMemory, process as process_memory};

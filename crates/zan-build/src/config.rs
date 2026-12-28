@@ -3,10 +3,11 @@
 //! The caller fills these types from the Lake configuration. Each string
 //! path must be the text that Lake makes for it, because Lake writes these
 //! paths in the log of a trace. For example the `.olean` of `A.B` in a
-//! package at `/w` is `/w/.lake/build/lib/lean/A/B.olean`.
+//! package at `/w` is `/w/.lake/build/lib/lean/A/B.olean`. On Windows the
+//! paths have `\`, and the letter of the drive is upper case: `C:\w`.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{MAIN_SEPARATOR, PathBuf};
 
 use zan_hash::Hash;
 use zan_imports::{Name, Part};
@@ -142,7 +143,7 @@ impl Config {
             .rev()
             .map(|p| p.lib_dir.as_str())
             .collect();
-        dirs.join(":")
+        dirs.join(if cfg!(windows) { ";" } else { ":" })
     }
 }
 
@@ -161,7 +162,7 @@ pub(crate) fn module_path(name: &Name) -> Option<String> {
             return None;
         }
         if i > 0 {
-            path.push('/');
+            path.push(MAIN_SEPARATOR);
         }
         path.push_str(text);
     }
@@ -202,11 +203,9 @@ mod tests {
 
     #[test]
     fn a_module_path_has_a_directory_for_each_part() {
-        assert_eq!(module_path(&Name::parse("A.B")).as_deref(), Some("A/B"));
-        assert_eq!(
-            module_path(&Name::parse("A.«my-mod»")).as_deref(),
-            Some("A/my-mod")
-        );
+        let path = |name| module_path(&Name::parse(name)).map(|p| p.replace(MAIN_SEPARATOR, "/"));
+        assert_eq!(path("A.B").as_deref(), Some("A/B"));
+        assert_eq!(path("A.«my-mod»").as_deref(), Some("A/my-mod"));
         assert_eq!(module_path(&Name::parse("A.«..»")), None);
         assert_eq!(module_path(&Name::anonymous()), None);
     }

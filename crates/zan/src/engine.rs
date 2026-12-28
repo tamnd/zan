@@ -10,7 +10,8 @@
 //! `extraDepTargets`, `needs`, `precompileModules` or native libraries,
 //! a static library, an executable whose root module is also in a library,
 //! a lakefile that zan cannot read in full, and a toolchain that the engine
-//! does not know. zan then writes why on stderr and runs
+//! does not know.
+//! zan then writes why on stderr and runs
 //! `lake build` as usual. When the engine stops in the middle of a build,
 //! Lake finds the modules that the engine built up to date.
 //!
@@ -288,7 +289,7 @@ fn wait_line(root: &Path, pid: Option<u32>, out: &Output) {
 /// Check that the engine can build in the directory `root` of the project
 /// as it is now.
 fn check_root(root: &Path) -> Result<(), Why> {
-    if std::fs::canonicalize(root).ok().as_deref() != Some(root) {
+    if zan_workspace::canonical(root).ok().as_deref() != Some(root) {
         return Err(format!(
             "{} is not a real path, and Lake writes the real path in its files",
             root.display()
@@ -315,9 +316,6 @@ fn config(
     args: &BuildArgs,
     global: &GlobalArgs,
 ) -> Result<zan_build::Config, Why> {
-    if cfg!(windows) {
-        return Err("the engine does not run on Windows".to_owned().into());
-    }
     if let Some(flag) = args.targets.iter().find(|t| t.starts_with('-')) {
         return Err(format!("the engine does not take the Lake option {flag}").into());
     }
@@ -458,7 +456,7 @@ fn jobs(set: Option<std::num::NonZeroUsize>, env: &[(OsString, OsString)]) -> us
     }
     let threads = env
         .iter()
-        .find(|(k, _)| k == "LEAN_NUM_THREADS")
+        .find(|(k, _)| zan_build::same_variable(k, "LEAN_NUM_THREADS"))
         .and_then(|(_, v)| atoi(&v.to_string_lossy()));
     match threads {
         Some(n) => usize::try_from(n).unwrap_or(usize::MAX).max(1),
@@ -546,7 +544,7 @@ fn lake_dir(joined: &Path) -> Result<PathBuf, String> {
             other => dir.push(other),
         }
     }
-    if std::fs::canonicalize(&dir).ok().as_deref() == Some(dir.as_path()) {
+    if zan_workspace::canonical(&dir).ok().as_deref() == Some(dir.as_path()) {
         Ok(dir)
     } else {
         Err(format!(
@@ -618,10 +616,16 @@ fn engine_package(
 }
 
 /// The path as text. The engine writes paths in JSON, so it takes only
-/// UTF-8 paths.
+/// UTF-8 paths. On Windows, Lake writes each `/` of a lakefile as `\`.
 pub(crate) fn text(path: &Path) -> Result<String, String> {
     path.to_str()
-        .map(str::to_owned)
+        .map(|text| {
+            if cfg!(windows) {
+                text.replace('/', "\\")
+            } else {
+                text.to_owned()
+            }
+        })
         .ok_or_else(|| format!("the path {} is not UTF-8", path.display()))
 }
 
@@ -867,19 +871,19 @@ impl Printer {
 }
 
 /// `base` with the variables of `set`: a value sets the variable, and
-/// `None` removes it. The list is sorted by name.
+/// `None` removes it. The list is sorted by name. On Windows, `PATH` and
+/// `Path` are the same variable.
 pub(crate) fn env_list(
     base: impl Iterator<Item = (OsString, OsString)>,
     set: impl Iterator<Item = (OsString, Option<OsString>)>,
 ) -> Vec<(OsString, OsString)> {
-    let mut env: std::collections::BTreeMap<OsString, OsString> = base.collect();
+    let mut env: Vec<(OsString, OsString)> = base.collect();
     for (key, value) in set {
-        match value {
-            Some(value) => env.insert(key, value),
-            None => env.remove(&key),
-        };
+        env.retain(|(k, _)| !zan_build::same_variable(k, &key));
+        env.extend(value.map(|value| (key, value)));
     }
-    env.into_iter().collect()
+    env.sort();
+    env
 }
 
 #[cfg(test)]
@@ -978,6 +982,21 @@ mod tests {
         assert_eq!(pairs, [("A", "1"), ("C", "3")]);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_variable_of_windows_has_one_value() {
+        let base = [("Path".into(), "old".into())].into_iter();
+        let set = [("PATH".into(), Some("new".into()))].into_iter();
+        assert_eq!(env_list(base, set), [("PATH".into(), "new".into())]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_of_a_lakefile_gets_the_separator_of_windows() {
+        let path = Path::new(r"C:\w").join("src/lib");
+        assert_eq!(text(&path).unwrap(), r"C:\w\src\lib");
+    }
+
     #[test]
     fn the_paths_of_a_package_move_to_the_directory_of_lake() {
         let pair = (Path::new("/w/../dep"), Path::new("/dep"));
@@ -992,7 +1011,7 @@ mod tests {
     #[test]
     fn a_package_directory_loses_its_dot_parts() {
         let dir = tempfile::tempdir().unwrap();
-        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let real = zan_workspace::canonical(dir.path()).unwrap();
         std::fs::create_dir(real.join("dep")).unwrap();
         let joined = real.join("w").join("..").join(".").join("dep");
         assert_eq!(lake_dir(&joined).unwrap(), real.join("dep"));

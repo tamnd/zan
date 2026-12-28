@@ -7,9 +7,10 @@ name: build_engine_real
 # Batteries already there), then makes 20 random edits and
 # builds each with both. It compares each file of `.lake/build` byte for
 # byte. A build that zan gives to Lake fails, except the clean build of
-# Aesop, where Lake can download a build of Batteries first. The Mathlib
-# project also runs on macOS, and its job fails if the engine built no
-# edit of a module that imports Mathlib.
+# Aesop, where Lake can download a build of Batteries first. The job of the
+# Mathlib project fails if the engine built no edit of a module that
+# imports Mathlib. It also runs on macOS and Windows, with fewer edits on
+# Windows, where it takes long to copy the files of Mathlib.
 # The jobs measure no times. See .github/build-engine/real.py.
 #
 # The jobs are long, so they run only when the engine or this test changes,
@@ -26,9 +27,9 @@ on:
   workflow_dispatch:
     inputs:
       edits:
-        description: "The number of random edits of each project"
+        description: "The number of random edits of each project. Empty: 20, or 8 for Mathlib on Windows"
         required: false
-        default: "20"
+        default: ""
         type: string
       seed:
         description: "The seed of the edits"
@@ -75,6 +76,28 @@ jobs:
           - project: batteries
             tag: v4.37.0
             os: ubuntu-latest
+          - project: batteries
+            tag: v4.35.0
+            os: windows-latest
+          - project: batteries
+            tag: v4.37.1
+            os: windows-latest
+          - project: aesop
+            tag: v4.38.0-rc2
+            os: windows-latest
+          - project: mathlib
+            tag: v4.37.1
+            os: windows-latest
+            edits: "8"
+          - project: mathlib
+            tag: v4.38.0-rc2
+            os: windows-latest
+            edits: "8"
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -91,16 +114,16 @@ jobs:
         run: |
           cargo build --release --locked -p zan
           mkdir -p "$RUNNER_TEMP/bin"
-          cp target/release/zan "$RUNNER_TEMP/bin/"
+          cp "target/release/zan$EXE" "$RUNNER_TEMP/bin/"
           rm -rf target
       - name: Compare the builds
         env:
           PROJECT: ${{ matrix.project }}
           TAG: ${{ matrix.tag }}
-          EDITS: ${{ inputs.edits || '20' }}
+          EDITS: ${{ inputs.edits || matrix.edits || '20' }}
           SEED: ${{ inputs.seed || '20261225' }}
         run: |
-          python3 -I .github/build-engine/real.py "$RUNNER_TEMP/bin/zan" "$PROJECT" "$TAG" \
+          python3 -I -X utf8 .github/build-engine/real.py "$RUNNER_TEMP/bin/zan$EXE" "$PROJECT" "$TAG" \
             "$RUNNER_TEMP/work" "$RUNNER_TEMP/results" --edits "$EDITS" --seed "$SEED"
       - name: Show the table
         if: always()

@@ -505,7 +505,7 @@ mod tests {
         });
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn a_sample_reads_the_running_process() {
         let admission = Admission::new(Limit::Percent(80), 0);

@@ -5,7 +5,8 @@ name: build_engine
 # engine of zan, at the same path, and compares each file of `.lake/build`
 # byte for byte. It also stops the engine with SIGKILL and checks that Lake
 # then builds a good tree. See .github/build-engine/run.py. kill.py stops the
-# engine at 50 random moments, and 20 times just after it wrote a file.
+# engine at 50 random moments, and 20 times just after it wrote a file. On
+# Windows, nothing stops the engine.
 on:
   pull_request:
     paths:
@@ -43,6 +44,20 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         tag: [v4.35.0, v4.36.0, v4.37.0, v4.37.1, v4.38.0-rc2]
+        include:
+          - os: windows-latest
+            tag: v4.35.0
+          - os: windows-latest
+            tag: v4.36.0
+          - os: windows-latest
+            tag: v4.37.1
+          - os: windows-latest
+            tag: v4.38.0-rc2
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,15 +69,15 @@ jobs:
       - name: Compare the builds
         env:
           TAG: ${{ matrix.tag }}
-        run: python -I .github/build-engine/run.py target/release/zan "$TAG" "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
+        run: python -I -X utf8 .github/build-engine/run.py "target/release/zan$EXE" "$TAG" "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
       - name: Stop builds at random moments
-        if: always()
+        if: always() && runner.os != 'Windows'
         env:
           TAG: ${{ matrix.tag }}
         run: python -I .github/build-engine/kill.py target/release/zan "$TAG" "$RUNNER_TEMP/kill" "$RUNNER_TEMP/results"
       - name: Show the tables
         if: always()
-        run: cat "$RUNNER_TEMP/results/table.md" "$RUNNER_TEMP/results/kill.md" >> "$GITHUB_STEP_SUMMARY"
+        run: cat "$RUNNER_TEMP"/results/*.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
