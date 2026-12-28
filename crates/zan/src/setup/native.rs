@@ -370,8 +370,9 @@ pub(crate) fn answer(
     let mut loaded =
         zan_plan::load(&ws, outputs, &plan_setup).map_err(|e| decline("workspace", e))?;
     // The probe output of each package, in the order of the packages.
+    let used = ws.used();
     let configs: Vec<&zan_probe::ProbeOutput> = std::iter::once(".")
-        .chain(ws.packages.iter().map(|p| p.rel_dir.as_str()))
+        .chain(used.iter().map(|p| p.rel_dir.as_str()))
         .map(|dir| {
             outputs
                 .get(dir)
@@ -382,13 +383,11 @@ pub(crate) fn answer(
         return Err(decline("probe", "the packages are not the same"));
     }
     let mut exes = Vec::new();
-    let dirs = std::iter::once(found.dir.clone())
-        .chain(ws.packages.iter().map(|p| found.dir.join(&p.rel_dir)));
-    for ((pkg, config), dir) in loaded.workspace.packages.iter().zip(&configs).zip(dirs) {
+    for (pkg, config) in loaded.workspace.packages.iter().zip(&configs) {
         if pkg.cache_write {
             return Err(decline("config", "Lake's artifact cache is on"));
         }
-        exes.push(check_dirs(&pkg.name, &dir, config)?);
+        exes.push(check_dirs(&pkg.name, &pkg.dir, config)?);
     }
 
     let w = &loaded.workspace;
@@ -402,8 +401,7 @@ pub(crate) fn answer(
     };
     if p > 0 {
         let build = text(config.package(), "buildDir").unwrap_or(".lake/build");
-        let dir = found.dir.join(&ws.packages[p - 1].rel_dir);
-        if !dir.join(build).is_dir() {
+        if !pkg.dir.join(build).is_dir() {
             return Err(decline(
                 "package",
                 "Lake would download a build of the package",
@@ -732,7 +730,7 @@ fn check_workspace(ws: &zan_workspace::Workspace, closure: &mut Closure) -> Resu
             }
         }
     }
-    for pkg in &ws.packages {
+    for pkg in ws.used() {
         let name = &pkg.entry.name;
         let Source::Git { rev, sub_dir, .. } = &pkg.entry.source else {
             return Err(decline("package", format!("{name} is a path dependency")));

@@ -119,6 +119,51 @@ fn loads_each_state_of_a_package() {
     assert_eq!(root.packages_dir, ".lake/packages");
 }
 
+/// Lake does not load a package that no `require` asks for, and none of
+/// its dependencies.
+#[test]
+fn only_the_packages_that_the_root_reaches_are_used() {
+    let (_tmp, dir) = temp();
+    write(
+        &dir,
+        "lakefile.toml",
+        "name = ws\nrequire c git https://example.com/c\nrequire a git https://example.com/a\n",
+    );
+    let names = ["a", "left", "b", "right", "c"];
+    let entries = names.map(|name| git_entry(name, None, "lakefile.toml"));
+    write(
+        &dir,
+        "lake-manifest.json",
+        &manifest(".lake/packages", &entries),
+    );
+    let requires = [
+        ("a", "require b git https://example.com/b\n"),
+        // `left` requires itself through its dependency.
+        (
+            "left",
+            "require b git https://example.com/b\nrequire right git https://example.com/right\n",
+        ),
+        ("b", ""),
+        ("right", "require left git https://example.com/left\n"),
+        ("c", "require b git https://example.com/b\n"),
+    ];
+    for (name, requires) in requires {
+        write(
+            &dir,
+            &format!(".lake/packages/{name}/lakefile.toml"),
+            &format!("name = {name}\n{requires}"),
+        );
+    }
+    let found = find_root(&dir, None).unwrap();
+    let ws = Workspace::load(&found, &mut TestReader::default()).unwrap();
+    assert_eq!(ws.packages.len(), 5);
+    let used: Vec<&str> = ws.used().iter().map(|p| p.rel_dir.as_str()).collect();
+    assert_eq!(
+        used,
+        [".lake/packages/a", ".lake/packages/b", ".lake/packages/c"]
+    );
+}
+
 #[test]
 fn a_package_whose_lakefile_fails_does_not_stop_the_load() {
     let (_tmp, dir) = temp();

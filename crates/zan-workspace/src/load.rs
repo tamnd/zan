@@ -256,6 +256,27 @@ impl Workspace {
             .collect()
     }
 
+    /// The packages that Lake loads, in the order of the manifest: those
+    /// that the root requires, and those that these packages require.
+    ///
+    /// The manifest can have more. With a `require` in a condition that is
+    /// false, Lake keeps the entries of the package and of its
+    /// dependencies, but does not load them (`Workspace.resolveDepsCore`
+    /// in `src/lake/Lake/Load/Resolve.lean`).
+    pub fn used(&self) -> Vec<&Package> {
+        let mut used = vec![false; self.packages.len()];
+        let mut nodes = vec![Node::Root];
+        while let Some(node) = nodes.pop() {
+            for i in self.edges(node).iter().filter_map(|edge| edge.to) {
+                if !std::mem::replace(&mut used[i], true) {
+                    nodes.push(Node::Package(i));
+                }
+            }
+        }
+        let packages = self.packages.iter().zip(used);
+        packages.filter(|(_, used)| *used).map(|(p, _)| p).collect()
+    }
+
     /// The toolchain of `lean-toolchain`, as Lake reads it.
     pub fn toolchain_ver(&self) -> Option<ToolchainVer> {
         self.toolchain.as_deref().map(ToolchainVer::from_file)

@@ -517,23 +517,10 @@ pub(crate) fn check_plan(plan: &zan_plan::Plan) -> Result<(), String> {
 /// The directory of each package of the workspace, as zan joins it and as
 /// Lake writes it (see [`lake_dir`]).
 pub(crate) fn package_dirs(project: &Project) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let root = &project.ws.dir;
-    let mut dirs = Vec::new();
-    for (p, package) in project.loaded.workspace.packages.iter().enumerate() {
-        let joined = if p == 0 {
-            root.clone()
-        } else {
-            let entry = project
-                .ws
-                .packages
-                .get(p - 1)
-                .ok_or_else(|| format!("zan cannot find the directory of {}", package.name))?;
-            root.join(&entry.rel_dir)
-        };
-        let dir = lake_dir(&joined)?;
-        dirs.push((joined, dir));
-    }
-    Ok(dirs)
+    let packages = project.loaded.workspace.packages.iter();
+    packages
+        .map(|package| Ok((package.dir.clone(), lake_dir(&package.dir)?)))
+        .collect()
 }
 
 /// The directory of a package as Lake writes it: `joined` with no `.` and
