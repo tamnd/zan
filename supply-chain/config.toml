@@ -1,0 +1,567 @@
+
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[imports.bytecode-alliance]
+url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-chain/audits.toml"
+
+[imports.embark-studios]
+url = "https://raw.githubusercontent.com/EmbarkStudios/rust-ecosystem/main/audits.toml"
+
+[imports.google]
+url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
+
+[imports.isrg]
+url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/audits.toml"
+
+[imports.mozilla]
+url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
+
+[imports.zcash]
+url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
+
+[policy.zan]
+audit-as-crates-io = false
+
+[policy.zan-build]
+audit-as-crates-io = false
+
+[policy.zan-cache-lake]
+audit-as-crates-io = false
+
+[policy.zan-cache-mathlib]
+audit-as-crates-io = false
+
+[policy.zan-catalogue]
+audit-as-crates-io = false
+
+[policy.zan-cli]
+audit-as-crates-io = false
+
+[policy.zan-errors]
+audit-as-crates-io = false
+
+[policy.zan-fetch]
+audit-as-crates-io = false
+
+[policy.zan-fs]
+audit-as-crates-io = false
+
+[policy.zan-git]
+audit-as-crates-io = false
+
+[policy.zan-hash]
+audit-as-crates-io = false
+
+[policy.zan-http]
+audit-as-crates-io = false
+
+[policy.zan-imports]
+audit-as-crates-io = false
+
+[policy.zan-lakefile]
+audit-as-crates-io = false
+
+[policy.zan-manifest]
+audit-as-crates-io = false
+
+[policy.zan-output]
+audit-as-crates-io = false
+
+[policy.zan-pack]
+audit-as-crates-io = false
+
+[policy.zan-plan]
+audit-as-crates-io = false
+
+[policy.zan-pool]
+audit-as-crates-io = false
+
+[policy.zan-probe]
+audit-as-crates-io = false
+
+[policy.zan-reservoir]
+audit-as-crates-io = false
+
+[policy.zan-resolver]
+audit-as-crates-io = false
+
+[policy.zan-self]
+audit-as-crates-io = false
+
+[policy.zan-store]
+audit-as-crates-io = false
+
+[policy.zan-toolchain]
+audit-as-crates-io = false
+
+[policy.zan-trace]
+audit-as-crates-io = false
+
+[policy.zan-version]
+audit-as-crates-io = false
+
+[policy.zan-workspace]
+audit-as-crates-io = false
+
+[[exemptions.android_system_properties]]
+version = "0.1.7"
+criteria = "safe-to-deploy"
+
+[[exemptions.arrayvec]]
+version = "0.7.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.aws-lc-rs]]
+version = "1.20.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.aws-lc-sys]]
+version = "0.48.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.bitflags]]
+version = "2.13.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.blake3]]
+version = "1.8.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.block-buffer]]
+version = "0.12.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.cc]]
+version = "1.15.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.cipher]]
+version = "0.5.3"
+criteria = "safe-to-run"
+
+[[exemptions.cmov]]
+version = "0.5.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.const-oid]]
+version = "0.10.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.constant_time_eq]]
+version = "0.6.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.core-foundation]]
+version = "0.10.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.cpufeatures]]
+version = "0.3.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.crc32fast]]
+version = "1.5.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.crypto-common]]
+version = "0.2.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.ct-codecs]]
+version = "1.1.8"
+criteria = "safe-to-run"
+
+[[exemptions.ctutils]]
+version = "0.4.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.digest]]
+version = "0.11.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.fastrand]]
+version = "2.5.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.find-msvc-tools]]
+version = "0.1.18"
+criteria = "safe-to-deploy"
+
+[[exemptions.flate2]]
+version = "1.1.11"
+criteria = "safe-to-deploy"
+
+[[exemptions.futures-task]]
+version = "0.3.34"
+criteria = "safe-to-deploy"
+
+[[exemptions.futures-util]]
+version = "0.3.34"
+criteria = "safe-to-deploy"
+
+[[exemptions.getrandom]]
+version = "0.2.17"
+criteria = "safe-to-deploy"
+
+[[exemptions.getrandom]]
+version = "0.4.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.hashbrown]]
+version = "0.17.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.hmac]]
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.hybrid-array]]
+version = "0.4.16"
+criteria = "safe-to-deploy"
+
+[[exemptions.icu_collections]]
+version = "2.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.icu_locale_core]]
+version = "2.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.icu_normalizer]]
+version = "2.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.icu_normalizer_data]]
+version = "2.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.icu_properties]]
+version = "2.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.icu_properties_data]]
+version = "2.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.icu_provider]]
+version = "2.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.idna_adapter]]
+version = "1.2.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.inotify]]
+version = "0.11.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.inotify-sys]]
+version = "0.1.8"
+criteria = "safe-to-deploy"
+
+[[exemptions.inout]]
+version = "0.2.6"
+criteria = "safe-to-run"
+
+[[exemptions.ipnet]]
+version = "2.12.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.jni]]
+version = "0.22.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.jni-macros]]
+version = "0.22.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.jni-sys]]
+version = "0.4.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.jni-sys-macros]]
+version = "0.4.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.jobserver]]
+version = "0.1.36"
+criteria = "safe-to-deploy"
+
+[[exemptions.js-sys]]
+version = "0.3.107"
+criteria = "safe-to-deploy"
+
+[[exemptions.kqueue]]
+version = "1.2.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.kqueue-sys]]
+version = "1.1.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.libc]]
+version = "0.2.192"
+criteria = "safe-to-deploy"
+
+[[exemptions.litemap]]
+version = "0.8.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.log]]
+version = "0.4.35"
+criteria = "safe-to-deploy"
+
+[[exemptions.minisign]]
+version = "0.11.0"
+criteria = "safe-to-run"
+
+[[exemptions.minisign-verify]]
+version = "0.3.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.miniz_oxide]]
+version = "0.9.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.objc2-core-services]]
+version = "0.3.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.once_cell]]
+version = "1.21.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.pbkdf2]]
+version = "0.13.0"
+criteria = "safe-to-run"
+
+[[exemptions.pin-project-lite]]
+version = "0.2.19"
+criteria = "safe-to-deploy"
+
+[[exemptions.potential_utf]]
+version = "0.1.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.priority-queue]]
+version = "2.7.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.pubgrub]]
+version = "0.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.r-efi]]
+version = "7.2.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.rand]]
+version = "0.10.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.rand_pcg]]
+version = "0.10.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.reflink-copy]]
+version = "0.1.34"
+criteria = "safe-to-deploy"
+
+[[exemptions.rpassword]]
+version = "7.5.5"
+criteria = "safe-to-run"
+
+[[exemptions.rtoolbox]]
+version = "0.0.8"
+criteria = "safe-to-run"
+
+[[exemptions.rustc-hash]]
+version = "2.1.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.rustls-platform-verifier]]
+version = "0.7.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.rustls-platform-verifier-android]]
+version = "0.2.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.rustls-webpki]]
+version = "0.103.17"
+criteria = "safe-to-deploy"
+
+[[exemptions.salsa20]]
+version = "0.11.0"
+criteria = "safe-to-run"
+
+[[exemptions.schannel]]
+version = "0.1.31"
+criteria = "safe-to-deploy"
+
+[[exemptions.scrypt]]
+version = "0.12.0"
+criteria = "safe-to-run"
+
+[[exemptions.security-framework]]
+version = "3.7.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.security-framework-sys]]
+version = "2.17.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.sha1]]
+version = "0.11.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.sha2]]
+version = "0.11.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.simd-adler32]]
+version = "0.3.10"
+criteria = "safe-to-deploy"
+
+[[exemptions.simd_cesu8]]
+version = "1.2.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.smallvec]]
+version = "1.16.7"
+criteria = "safe-to-deploy"
+
+[[exemptions.socket2]]
+version = "0.6.7"
+criteria = "safe-to-deploy"
+
+[[exemptions.stable_deref_trait]]
+version = "1.2.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.sync_wrapper]]
+version = "1.0.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.synstructure]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.tempfile]]
+version = "3.27.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.terminal_size]]
+version = "0.4.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.tinystr]]
+version = "0.8.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.tower-layer]]
+version = "0.3.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.tower-service]]
+version = "0.3.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.tracing]]
+version = "0.1.45"
+criteria = "safe-to-deploy"
+
+[[exemptions.tracing-core]]
+version = "0.1.37"
+criteria = "safe-to-deploy"
+
+[[exemptions.typenum]]
+version = "1.20.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.unicode-ident]]
+version = "1.0.27"
+criteria = "safe-to-deploy"
+
+[[exemptions.version-ranges]]
+version = "0.1.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasm-bindgen]]
+version = "0.2.130"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasm-bindgen-futures]]
+version = "0.4.80"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasm-bindgen-macro]]
+version = "0.2.130"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasm-bindgen-macro-support]]
+version = "0.2.130"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasm-bindgen-shared]]
+version = "0.2.130"
+criteria = "safe-to-deploy"
+
+[[exemptions.web-sys]]
+version = "0.3.107"
+criteria = "safe-to-deploy"
+
+[[exemptions.writeable]]
+version = "0.6.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.xxhash-rust]]
+version = "0.8.21"
+criteria = "safe-to-deploy"
+
+[[exemptions.yoke]]
+version = "0.8.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.yoke-derive]]
+version = "0.8.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.zerofrom]]
+version = "0.1.8"
+criteria = "safe-to-deploy"
+
+[[exemptions.zerofrom-derive]]
+version = "0.1.8"
+criteria = "safe-to-deploy"
+
+[[exemptions.zeroize]]
+version = "1.9.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.zerotrie]]
+version = "0.2.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.zerovec]]
+version = "0.11.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.zerovec-derive]]
+version = "0.11.7"
+criteria = "safe-to-deploy"
+
+[[exemptions.zstd]]
+version = "0.14.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.zstd-safe]]
+version = "8.4.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.zstd-sys]]
+version = "2.2.0+zstd.1.6.0"
+criteria = "safe-to-deploy"

@@ -38,6 +38,18 @@ Some tests need a Lean toolchain or network access. These tests are ignored by d
 
 We use insta for snapshot tests of command output. When the output changes on purpose, review the new snapshots with `cargo insta review` and commit them with your change.
 
+## Dependencies
+
+Each crate that zan uses needs an audit. We use [cargo-vet](https://mozilla.github.io/cargo-vet/) for this, and CI runs `cargo vet --locked`. When you add or update a crate:
+
+1. Run `cargo vet`. If it succeeds, commit the changes in `supply-chain/`. Mozilla, Google, the Bytecode Alliance, Zcash, ISRG and Embark Studios publish their audits, and we accept them.
+2. If it fails, run the `cargo vet diff` or `cargo vet inspect` command that it prints. Read the code, then record your audit with `cargo vet certify`.
+3. If you cannot read all of the code, run `cargo vet add-exemption <crate> <version> --criteria safe-to-deploy --notes "<reason>"`. Tell in the pull request why zan needs the crate.
+
+We trust a publisher for a crate only if two or more of these groups trust the same publisher. Do not use `cargo vet trust --all`.
+
+The crates without an audit are in `supply-chain/config.toml`. Most of them were already there when we started to use cargo-vet, so an exemption does not mean that somebody read the code.
+
 ## Commit messages
 
 - Write the subject line in the imperative mood, for example "Add the toolchain name parser".
