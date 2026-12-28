@@ -1,10 +1,16 @@
 name: Mirrors
 
-# Install a real Lean release through a mirror, on a machine that can reach
-# nothing but the mirror. The tests of zan use small archives and a server in
-# the test. This workflow uses the archive of about 630 MB that users get.
+# Use zan through a mirror, on a machine that can reach nothing but the
+# mirror. The tests of zan use small archives and a server in the test. This
+# workflow uses the files that users get.
 #
-# What it covers, on x86_64 Linux and for toolchains only:
+# What the job "Mathlib" covers, on x86_64 Linux: nginx with the settings of
+# .github/mirror/nginx.conf, which the guide in the docs gives, stands in for
+# all servers. zan makes and builds a project on Mathlib and adds a package
+# from Reservoir. A second store gets Lean and Mathlib from the disk of the
+# mirror.
+#
+# What the job "Toolchain" covers, on x86_64 Linux:
 # - `zan toolchain install --mirror` and the `lean` proxy with `ZAN_MIRROR`
 #   install from the mirror. zan runs in a network namespace that has only
 #   the loopback interface.
@@ -16,21 +22,25 @@ name: Mirrors
 # - With a mirror of github.com only, zan stops before it asks github.com.
 #
 # What it does not cover:
-# - Mirrors of Reservoir, of the Mathlib cache and of Git remotes.
 # - macOS and Windows.
-# - A mirror with TLS, a login, a redirect, or range requests.
-# - Lake. It does not know the mirrors.
+# - A mirror with TLS or a login.
+# - Downloads of Lake. It does not know the mirrors.
 
 on:
   schedule:
     - cron: "41 4 * * 1"
+  pull_request:
+    paths:
+      - .github/mirror/**
+      - .github/scripts/mirror-install.sh
+      - .github/workflows/mirrors.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: mirrors
+  group: mirrors-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -78,3 +88,18 @@ jobs:
           cat err
           grep -F "asks only the mirror of https://github.com" err
           grep -F "Add a mirror of https://releases.lean-lang.org" err
+
+  mathlib:
+    name: Mathlib
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release -p zan --locked
+      - name: Get nginx
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nginx
+      - run: bash .github/mirror/check.sh "${PWD}/target/release/zan" "${TAG}" /mnt/mirror-check
