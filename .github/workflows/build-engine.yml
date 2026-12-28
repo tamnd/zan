@@ -4,7 +4,8 @@ name: build_engine
 # build`. The job builds projects once with real Lake and once with the
 # engine of zan, at the same path, and compares each file of `.lake/build`
 # byte for byte. It also stops the engine with SIGKILL and checks that Lake
-# then builds a good tree. See .github/build-engine/run.py.
+# then builds a good tree. See .github/build-engine/run.py. kill.py stops the
+# engine at 50 random moments, and 20 times just after it wrote a file.
 on:
   pull_request:
     paths:
@@ -54,9 +55,14 @@ jobs:
         env:
           TAG: ${{ matrix.tag }}
         run: python -I .github/build-engine/run.py target/release/zan "$TAG" "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
-      - name: Show the table
+      - name: Stop builds at random moments
         if: always()
-        run: cat "$RUNNER_TEMP/results/table.md" >> "$GITHUB_STEP_SUMMARY"
+        env:
+          TAG: ${{ matrix.tag }}
+        run: python -I .github/build-engine/kill.py target/release/zan "$TAG" "$RUNNER_TEMP/kill" "$RUNNER_TEMP/results"
+      - name: Show the tables
+        if: always()
+        run: cat "$RUNNER_TEMP/results/table.md" "$RUNNER_TEMP/results/kill.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

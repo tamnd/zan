@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
     *) src=$1; shift;;
   esac
 done
+[ ! -e "${o%.olean}.trace" ] || : > trace-seen
 text=$(while IFS= read -r l; do printf '%s\n' "$l"; done < "$src")
 case "$text" in
   *WAIT*)
@@ -497,6 +498,29 @@ fn a_small_limit_runs_one_lean_at_a_time() {
         let ran = pair[1].start - pair[0].start;
         let cpu = pair[0].usage.user.unwrap() + pair[0].usage.system.unwrap();
         assert!(ran >= cpu, "{pair:?}");
+    }
+}
+
+/// A process that stops while `lean` runs must not leave the old trace: it
+/// would match again with the old source, but not with the new files.
+#[test]
+fn the_old_trace_is_away_while_lean_runs() {
+    let trace = ".lake/build/lib/lean/App.trace";
+    for (tag, kept) in [("v4.36.0", true), ("v4.37.1", false)] {
+        let work = Work::new(&[("App.lean", "one\n")]);
+        let mut config = work.config(&["App"], 1);
+        config.profile = Profile::for_tag(tag).unwrap();
+        assert_eq!(run(&config).0, done(0, 1, 0, 0), "{tag}");
+        let old = work.read(trace);
+        work.write("App.lean", "FAIL\n");
+        assert_eq!(run(&config).0, done(0, 0, 1, 0), "{tag}");
+        assert_eq!(work.exists(trace), kept, "{tag}");
+        if kept {
+            assert_eq!(work.read(trace), old);
+        }
+        work.write("App.lean", "two\n");
+        assert_eq!(run(&config).0, done(0, 1, 0, 0), "{tag}");
+        assert!(!work.exists("trace-seen"), "{tag}");
     }
 }
 

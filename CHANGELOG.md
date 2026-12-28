@@ -18,6 +18,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan build` and `zan run` keep the compiled C files of packages. The first program that imports Mathlib still compiles thousands of them, but the next project takes them from the store. `ZAN_OBJECT_CACHE=0` turns this off.
 - The preview engine (`zan build --engine native`) also builds executables: it compiles their C files and links them with the same files as Lake.
 
+### Fixed
+
+- A build with the preview build engine that is killed can no longer leave an old trace next to new files on Lean v4.36.0. With such a trace, wrong files could count as up to date after you undid an edit.
+
 ## 0.3.0 - 2026-12-28
 
 zan now tells you what a build will do before it starts, and stops a build that would compile Mathlib by accident. `zan plan`, `zan why-rebuild` and the checks in `zan build` and `lake build` came step by step in the releases before this one, and they are ready for daily use. We compared zan with Lake in 12,480 scripts of random edits, and zan was never wrong about whether there was anything to build. When it cannot tell, it says so, and Lake decides.

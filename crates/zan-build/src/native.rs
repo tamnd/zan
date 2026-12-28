@@ -36,7 +36,7 @@ use crate::children::{Children, Usage};
 use crate::engine::{Event, Killed, Kind, Timing, watch};
 use crate::lean::{self, Level, LogEntry};
 use crate::memory::Limit;
-use crate::outputs;
+use crate::outputs::{self, OldTrace};
 use crate::profile::Profile;
 
 /// The estimate of the memory of a `clang` that compiles is
@@ -451,14 +451,27 @@ impl Native<'_> {
         }
         let compiler = self.compiler.get_or_init(self.ask);
         let compiler = compiler.as_ref().map_err(Clone::clone)?;
-        let command = command(compiler);
+        let old = OldTrace::take(&trace_file, self.config.profile.deletes_trace_first)?;
+        let done = self.write(output, &compiler.clang, &trace_file, &command(compiler))?;
+        if matches!(done, Done::Failed { .. }) {
+            old.put_back()?;
+        }
+        Ok(done)
+    }
+
+    /// Run the command that writes the file, and write its trace.
+    fn write(
+        &self,
+        output: &Output<'_>,
+        clang: &str,
+        trace_file: &str,
+        command: &Command,
+    ) -> Result<Done, String> {
+        let file = output.file;
         let io = |what: &str, path: &str, e: std::io::Error| format!("cannot {what} {path}: {e}");
         let remove = |path: &str| {
             outputs::remove_if_exists(Path::new(path)).map_err(|e| io("remove", path, e))
         };
-        if self.config.profile.deletes_trace_first {
-            remove(&trace_file)?;
-        }
         remove(file)?;
         if let Some(dir) = Path::new(file).parent() {
             std::fs::create_dir_all(dir).map_err(|e| io("create", file, e))?;
@@ -466,9 +479,8 @@ impl Native<'_> {
         if let Some((rsp, text)) = &command.rsp {
             std::fs::write(rsp, text).map_err(|e| io("write", rsp, e))?;
         }
-        let clang = &compiler.clang;
-        let mut log = vec![LogEntry::new(Level::Trace, command_line(clang, &command))];
-        let (exit, run) = match self.run(output, clang, &command)? {
+        let mut log = vec![LogEntry::new(Level::Trace, command_line(clang, command))];
+        let (exit, run) = match self.run(output, clang, command)? {
             Ran::Exit(exit, run) => (exit, run),
             Ran::NoStart(text) => {
                 log.push(LogEntry::new(Level::Error, text));
@@ -492,7 +504,7 @@ impl Native<'_> {
             Some(Value::String(format!("{hash}{}", output.ext))),
             Value::Array(log.iter().map(LogEntry::to_json).collect()),
         );
-        outputs::write_quick(Path::new(&trace_file), trace.write().as_bytes())?;
+        outputs::write_quick(Path::new(trace_file), trace.write().as_bytes())?;
         remove(&format!("{trace_file}.nobuild"))?;
         Ok(Done::Ok { log, run })
     }
