@@ -7,6 +7,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Added
 
 - With `--json`, each command now ends with one `result` line, also after an error. It has `ok`, the exit code, the time, and in `data` what the command did. A script only has to read this last line.
+- zan warns about a key in `zan.toml` that it does not know, and names the nearest one. Before, a typo such as `allow-builds` did nothing and zan did not say so.
+
+### Fixed
+
+- If a lakefile ran too long or needed too much memory, the message of zan named a setting that does not exist. It now tells you how to see what the lakefile does.
 
 ## 0.5.0 - 2026-12-28
 

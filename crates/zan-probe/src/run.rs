@@ -22,18 +22,18 @@ use crate::error::{Error, Limit, MAX_OUTPUT};
 /// The limits of one probe run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// `lakefile.probe-timeout`: the most CPU time that one run can use.
+    /// The most CPU time that one run can use.
     ///
     /// Lake has no time limit, so this limit is only for a lakefile that
     /// loops. zan sets it in whole seconds, at least 1.
     pub cpu: Duration,
-    /// `lakefile.probe-wait`: the longest wall time that one run can take.
+    /// The longest wall time that one run can take.
     ///
     /// This limit is only for a lakefile that waits for something forever.
     /// A probe that reads a large toolchain from a busy disk can wait for
     /// minutes and use only a few seconds of CPU time.
     pub wall: Duration,
-    /// `lakefile.probe-memory`: the most resident memory, in bytes.
+    /// The most resident memory, in bytes.
     ///
     /// zan reads the resident memory of the probe every 100 ms. It can do
     /// this on Linux only, so on other systems only the time limit applies.

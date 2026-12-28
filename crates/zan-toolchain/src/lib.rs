@@ -73,7 +73,8 @@ pub use receipt::{RECEIPT, Receipt};
 pub use repair::{Repaired, hard_linked, repair_links};
 pub use resolve::{Target, canonical, parse, parse_in, resolve, resolve_channel};
 pub use settings::{
-    OVERRIDES_TOML, Owner, Settings, ZAN_TOML, set_default, set_override, string_array, table_array,
+    KEYS, Key, OVERRIDES_TOML, Owner, Settings, ZAN_TOML, ZanToml, set_default, set_override,
+    string_array, table_array, unknown_keys,
 };
 pub use uninstall::{Removed, uninstall};
 

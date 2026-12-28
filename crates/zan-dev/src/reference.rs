@@ -1,14 +1,18 @@
-//! `zan-dev reference`: the commands and options of zan as JSON.
+//! `zan-dev reference`: the commands, options and settings of zan as JSON.
 //!
-//! The website makes its reference page from this output, so the page says
-//! what `--help` says. The test below makes sure that each command and
-//! each option has a text.
+//! The website makes its reference pages from this output, so a page says
+//! what `--help` says. The tests below make sure that each command and
+//! each option has a text, and that the reference has each variable that
+//! the code of zan reads.
 
 use std::fs;
 
 use clap::{Arg, ArgAction, Command};
 use serde_json::{Value, json};
 use zan_cli::AVAILABLE;
+use zan_toolchain::{KEYS, ZanToml};
+
+use crate::variables::VARIABLES;
 
 /// Write the reference to stdout, or to the file of `--out`.
 pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -32,7 +36,51 @@ fn reference() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "global": global,
         "commands": commands,
+        "variables": variables(&zan),
+        "settings": settings(),
     })
+}
+
+/// The variables of zan, by name: those of the global options, and those
+/// of [`VARIABLES`].
+fn variables(zan: &Command) -> Vec<Value> {
+    let mut all: Vec<Value> = shown(zan)
+        .filter_map(|arg| {
+            let takes = arg.get_action().takes_values();
+            let value = arg.get_value_names().filter(|_| takes);
+            Some(json!({
+                "name": arg.get_env()?.to_string_lossy(),
+                "value": value.map_or("1", |names| names[0].as_str()),
+                "option": arg.get_long().map(|long| format!("--{long}")),
+                "help": arg.get_help().map(ToString::to_string),
+            }))
+        })
+        .collect();
+    all.extend(VARIABLES.iter().map(|variable| {
+        json!({
+            "name": variable.name,
+            "value": variable.value,
+            "option": variable.option,
+            "help": variable.help,
+        })
+    }));
+    all.sort_by_key(|variable| variable["name"].to_string());
+    all
+}
+
+/// The keys of `zan.toml`.
+fn settings() -> Vec<Value> {
+    KEYS.iter()
+        .map(|key| {
+            json!({
+                "name": key.name,
+                "example": key.example,
+                "project": key.files.contains(&ZanToml::Project),
+                "user": key.files.contains(&ZanToml::User),
+                "help": key.help,
+            })
+        })
+        .collect()
 }
 
 /// Add the commands below `parent`. `path` is the name of `parent`, with a
@@ -114,7 +162,11 @@ fn option(arg: &Arg) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
     use super::*;
+    use crate::variables::INTERNAL;
 
     fn text(value: &Value) -> &str {
         value.as_str().unwrap_or_default()
@@ -163,6 +215,61 @@ mod tests {
             assert!(text(&command["usage"]).starts_with("zan "), "{command}");
         }
         assert_eq!(missing, Vec::<String>::new());
+    }
+
+    /// The names `ZAN_…` in a string of the code of zan.
+    fn names_in_the_code() -> BTreeSet<String> {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut dirs: Vec<PathBuf> = fs::read_dir(crates)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| !path.ends_with("zan-dev"))
+            .map(|path| path.join("src"))
+            .filter(|path| path.is_dir())
+            .collect();
+        let mut names = BTreeSet::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let text = fs::read_to_string(&path).unwrap();
+                    names.extend(
+                        text.split('"')
+                            .filter(|word| word.len() > 4 && word.starts_with("ZAN_"))
+                            .filter(|word| {
+                                word.bytes().all(|b| b == b'_' || b.is_ascii_uppercase())
+                            })
+                            .map(str::to_owned),
+                    );
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn the_reference_has_each_variable_of_the_code() {
+        let reference = reference();
+        let listed: Vec<&str> = reference["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|variable| {
+                let help = text(&variable["help"]);
+                assert!(!help.is_empty(), "{variable}");
+                text(&variable["name"])
+            })
+            .chain(INTERNAL.iter().map(|(name, _)| *name))
+            .collect();
+        let once: BTreeSet<String> = listed.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(once.len(), listed.len(), "a variable is there twice");
+        assert_eq!(
+            once,
+            names_in_the_code(),
+            "put a new variable in VARIABLES or, if it is not for users, in INTERNAL"
+        );
     }
 
     #[test]
