@@ -44,7 +44,7 @@ use zan_trace::{
     postpones_compile,
 };
 
-use crate::admission::{Admission, Permit, Request};
+use crate::admission::{Admission, FILES_OF_LEAN, Imports, Permit, Request};
 use crate::children::{Children, Usage};
 use crate::config::module_path;
 use crate::history::{Cost, History};
@@ -398,7 +398,7 @@ impl<'a> Ctx<'a> {
             sizes,
             chains,
             history: Mutex::new(history),
-            admission: Admission::new(config.memory),
+            admission: Admission::new(config.memory, FILES_OF_LEAN),
             warnings,
             children: Children::default(),
         })
@@ -678,38 +678,46 @@ impl<'a> Ctx<'a> {
 
     /// Wait until the node `i` can run `lean`. `None` if the build stops.
     fn permit(&self, i: usize, alone: bool) -> Option<Permit<'_>> {
+        let imports = self.imports(i);
         self.admission.wait(Request {
             node: i,
             priority: self.chains[i],
-            memory: self.estimated_memory(i),
+            memory: self.estimated_memory(i, &imports),
+            imports,
             alone,
         })
     }
 
-    /// The private memory that the `lean` of the node `i` probably needs.
-    /// All the imports are done, so their files have their size.
-    fn estimated_memory(&self, i: usize) -> u64 {
-        let node = &self.nodes[i];
-        let history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = history.get(&self.package(node).name.to_string(), &node.name.to_string());
-        drop(history);
-        if let Some(cost) = known {
-            return cost.memory;
-        }
+    /// All modules that the node `i` imports, also through others. They are
+    /// done, so their files have their size.
+    fn imports(&self, i: usize) -> Imports {
         let mut seen = vec![false; self.nodes.len()];
         let mut stack = vec![i];
-        let mut bytes = 0_u64;
+        let mut found = Vec::new();
         while let Some(j) = stack.pop() {
             for &import in self.nodes[j].imports.iter().flatten() {
                 if !std::mem::replace(&mut seen[import], true) {
-                    bytes += self.sizes[import].get_or_init(|| {
+                    let size = self.sizes[import].get_or_init(|| {
                         std::fs::metadata(&self.nodes[import].paths.olean).map_or(0, |m| m.len())
                     });
+                    found.push((import, *size));
                     stack.push(import);
                 }
             }
         }
-        MEMORY_OF_LEAN + bytes / IMPORTS_FOR_A_BYTE
+        found.into()
+    }
+
+    /// The private memory that the `lean` of the node `i` probably needs.
+    fn estimated_memory(&self, i: usize, imports: &Imports) -> u64 {
+        let node = &self.nodes[i];
+        let history = self.history.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = history.get(&self.package(node).name.to_string(), &node.name.to_string());
+        drop(history);
+        known.map_or_else(
+            || MEMORY_OF_LEAN + imports.iter().map(|(_, n)| n).sum::<u64>() / IMPORTS_FOR_A_BYTE,
+            |cost| cost.memory,
+        )
     }
 
     /// Run `lean` with `args` for the node `i`, and keep what it used. If

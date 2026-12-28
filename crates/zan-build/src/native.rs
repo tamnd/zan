@@ -31,7 +31,7 @@ use zan_trace::{
     BuildTrace, ExeInputs, Form, SCHEMA_VERSION, Toolchain, TraceFile, exe_trace, object_trace,
 };
 
-use crate::admission::{Admission, Request};
+use crate::admission::{Admission, Imports, Request};
 use crate::children::{Children, Usage};
 use crate::engine::{Event, Killed, Kind, Timing, watch};
 use crate::lean::{self, Level, LogEntry};
@@ -160,7 +160,8 @@ pub fn build_native(
         config,
         ask: compiler,
         compiler: OnceLock::new(),
-        admission: Admission::new(config.memory),
+        admission: Admission::new(config.memory, 0),
+        jobs: AtomicUsize::new(0),
         children: Children::default(),
         halted: AtomicBool::new(false),
         ended: Mutex::new(Ended::default()),
@@ -212,6 +213,8 @@ struct Native<'a> {
     ask: &'a (dyn Fn() -> Result<Compiler, String> + Sync),
     compiler: OnceLock<Result<Compiler, String>>,
     admission: Admission,
+    /// The number of the next job for `admission`.
+    jobs: AtomicUsize,
     children: Children,
     /// A file failed, and the build stops at the first failure.
     halted: AtomicBool,
@@ -546,9 +549,10 @@ impl Native<'_> {
         let mut alone = false;
         loop {
             let request = Request {
-                node: 0,
+                node: self.jobs.fetch_add(1, Ordering::Relaxed),
                 priority: 0,
                 memory: output.memory,
+                imports: Imports::default(),
                 alone,
             };
             let Some(permit) = self.admission.wait(request) else {
