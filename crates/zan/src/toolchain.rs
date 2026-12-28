@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use zan_catalogue::{Catalogue, Platform};
 use zan_cli::args::GlobalArgs;
 use zan_cli::value::is_on;
@@ -211,9 +212,12 @@ pub(crate) fn install(
 ) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
     let installer = Installer::new(&cx, global)?;
+    let mut paths = Vec::new();
     for name in toolchains {
-        installer.install(&cx, name, out)?;
+        let path = installer.install(&cx, name, out)?;
+        paths.push(path.display().to_string());
     }
+    out.data(json!({ "paths": paths }));
     crate::selfcmd::hint_proxies(out);
     Ok(())
 }
@@ -229,6 +233,7 @@ pub(crate) fn uninstall(
     for name in toolchains {
         uninstall_one(&store, &cx, name, out).map_err(|e| e.to_diagnostic())?;
     }
+    out.data(json!({ "removed": toolchains }));
     Ok(())
 }
 
@@ -508,6 +513,7 @@ pub(crate) fn list(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
     let toolchains = zan_toolchain::installed(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let mut stdout = io::stdout().lock();
     let width = toolchains.iter().map(|t| t.name.len()).max().unwrap_or(0);
+    let mut listed = Vec::new();
     for toolchain in &toolchains {
         let bytes = toolchain.receipt.as_ref().map(|r| r.bytes);
         if out.mode() == Mode::Json {
@@ -519,6 +525,7 @@ pub(crate) fn list(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
                 event = event.field("bytes", bytes);
             }
             out.event(&event);
+            listed.push(Value::Object(event.data()));
             continue;
         }
         let size = bytes.map_or_else(String::new, format::bytes);
@@ -536,6 +543,7 @@ pub(crate) fn list(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
             event = event.field(channel, *tag);
         }
         out.event(&event);
+        out.data(json!({ "toolchains": listed, "available": event.data() }));
     } else if !available.is_empty() {
         let parts: Vec<String> = available
             .iter()

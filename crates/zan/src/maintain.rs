@@ -45,7 +45,7 @@ pub(crate) fn dir(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     let cx = Context::new(global)?;
     let path = cx.dirs.cache.display().to_string();
     if out.mode() == Mode::Json {
-        out.event(&Event::new("cache.dir", out.elapsed_ms()).field("path", path));
+        out.done(&Event::new("cache.dir", out.elapsed_ms()).field("path", path));
     } else {
         let _ = writeln!(io::stdout().lock(), "{path}");
     }
@@ -148,7 +148,7 @@ fn size_event(out: &Output, usage: &zan_store::Usage, projects: &[ProjectSize]) 
         })
         .collect();
     let projects: Vec<Value> = projects.iter().map(ProjectSize::json).collect();
-    out.event(
+    out.done(
         &Event::new("cache.size", out.elapsed_ms())
             .field("path", usage.root.display().to_string())
             .field("exists", usage.exists)
@@ -371,7 +371,7 @@ pub(crate) fn verify(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic
             ));
         }
     }
-    out.event(
+    out.done(
         &Event::new("cache.verified", out.elapsed_ms())
             .field("trees", checked)
             .field("modules", modules)
@@ -421,7 +421,7 @@ pub(crate) fn clean(
         .iter()
         .map(|p| p.display().to_string())
         .collect();
-    out.event(
+    out.done(
         &Event::new("cache.cleaned", out.elapsed_ms())
             .field("path", cx.dirs.cache.display().to_string())
             .field("entries", cleaned.entries)
@@ -523,7 +523,7 @@ pub(crate) fn prune(
         .prune(&lock, &options)
         .map_err(|e| e.to_diagnostic())?;
     let bytes = pruned.bytes() + freed_now + cleared_bytes;
-    out.event(
+    out.done(
         &pruned_event("cache.pruned", out, &pruned)
             .field("dry_run", dry_run)
             .field("toolchains", toolchains)
@@ -671,7 +671,7 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
 
     let removed = report_removed(&cx, out, &plan, &released, &freed.each, keep_days);
     let bytes = pruned.bytes() + released.iter().flatten().sum::<u64>() + data.bytes();
-    out.event(
+    out.done(
         &data.fields(
             pruned_event("gc.done", out, &pruned)
                 .field("toolchains", removed)
@@ -1122,7 +1122,7 @@ fn report_plan(
                     .field("action", "external"),
             );
         }
-        out.event(
+        out.done(
             &data.fields(
                 pruned_event("gc.plan", out, pruned)
                     .field("toolchains", removals.len() as u64)

@@ -174,7 +174,7 @@ fn create(
     proxy::note_project(&cx, &dir, &toolchain);
     let shown = shown_path(request, &dir, &cx.cwd);
     let installed = chosen.dir.is_some();
-    out.event(
+    out.done(
         &Event::new("project.created", out.elapsed_ms())
             .field("name", name.name().to_string())
             .field("path", dir.display().to_string())

@@ -89,7 +89,7 @@ zan_plan() {
     got=0
     ZAN_TRACE_INDEX=$index zan --json plan > "$root/out-$index.json" || got=$?
     [ "$got" = "$2" ] || fail "$1: zan plan exited with $got, not $2: $(cat "$root/out-$index.json")"
-    jq -c 'select(.type == "result") | .data' "$root/out-$index.json" > "$root/plan-$index.json"
+    jq -c 'select(.type == "result") | .data // empty' "$root/out-$index.json" > "$root/plan-$index.json"
   done
   cmp -s "$root/plan-0.json" "$root/plan-1.json" || fail "$1: another plan with the index"
   mv "$root/plan-0.json" "$root/plan.json"

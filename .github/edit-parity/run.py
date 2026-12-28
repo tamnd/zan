@@ -397,7 +397,7 @@ class World:
                 event = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(event, dict) and event.get("type") == "result":
+            if isinstance(event, dict) and event.get("type") == "result" and event.get("data"):
                 plan = event["data"]
                 # Exit code 1 says that Lake changes a package first.
                 want = 1 if any(e.get("kind") == "checkout" for e in plan["unknown"]) else 0

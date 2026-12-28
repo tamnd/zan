@@ -129,8 +129,7 @@ pub(crate) fn build(
     }
     report(recorder, &root, planned, out);
     if status.success() {
-        // On Windows, `exit` stops zan, and `zan run` still has to run the
-        // program.
+        // `zan run` still has to run the program.
         return Ok(ExitCode::SUCCESS);
     }
     Ok(crate::proxy::exit(status))

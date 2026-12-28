@@ -98,11 +98,21 @@ fn stderr(out: &Output) -> String {
     String::from_utf8(out.stderr.clone()).unwrap()
 }
 
+/// The events before the `result` line, which has the exit code.
 fn json_events(out: &Output) -> Vec<serde_json::Value> {
-    stdout(out)
+    let mut events: Vec<serde_json::Value> = stdout(out)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+        .collect();
+    let result = events.pop().unwrap();
+    assert_eq!(result["type"], "result", "{result}");
+    assert_eq!(result["ok"], out.status.success(), "{result}");
+    assert_eq!(
+        result["exit_code"].as_i64(),
+        out.status.code().map(i64::from),
+        "{result}"
+    );
+    events
 }
 
 #[test]
@@ -112,6 +122,12 @@ fn dir_writes_the_store_path() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out).trim_end(), home.cache().display().to_string());
     let out = home.run(&["--json", "cache", "dir"]);
+    let result: serde_json::Value =
+        serde_json::from_str(stdout(&out).lines().last().unwrap()).unwrap();
+    assert_eq!(
+        result["data"],
+        serde_json::json!({ "path": home.cache().display().to_string() })
+    );
     let events = json_events(&out);
     assert_eq!(events[0]["type"], "cache.dir");
     assert_eq!(events[0]["path"], home.cache().display().to_string());

@@ -103,7 +103,7 @@ pub(crate) fn update(
     let result = zan_self::update(&client, &source, &home, &exe, &current, &options)
         .map_err(|e| e.to_diagnostic())?;
 
-    out.event(
+    out.done(
         &Event::new("self.update", out.elapsed_ms())
             .field("from", result.from.to_string())
             .field("to", result.to.to_string())
@@ -226,7 +226,7 @@ fn report(plan: &zan_self::Plan, removed: &zan_self::Removed, out: &Output) {
         (None, Some(manager)) => Some(format!("Now run `{}`", manager.uninstall_command())),
         (None, None) => Some(format!("Now remove `{}`", show(&plan.binary))),
     };
-    out.event(
+    out.done(
         &Event::new("self.uninstall", out.elapsed_ms())
             .field(
                 "version",
@@ -365,7 +365,7 @@ pub(crate) fn install(as_elan: bool, out: &Output) -> Result<(), Diagnostic> {
         let done = zan_self::take_over(&home, &exe, &Version::current(), &elan)
             .map_err(|e| e.to_diagnostic())?;
         let bin = elan.join("bin");
-        out.event(
+        out.done(
             &Event::new("elan.take_over", out.elapsed_ms())
                 .field("dir", bin.to_string_lossy().into_owned())
                 .field("replaced", names(&done.replaced))
@@ -428,7 +428,7 @@ pub(crate) fn restore_elan(out: &Output) -> Result<(), Diagnostic> {
         }
     }
     if !changed {
-        out.event(&Event::new("elan.restore", out.elapsed_ms()).field("changed", false));
+        out.done(&Event::new("elan.restore", out.elapsed_ms()).field("changed", false));
         out.summary("zan has no name of elan. zan changed nothing");
     }
     Ok(())
@@ -437,7 +437,7 @@ pub(crate) fn restore_elan(out: &Output) -> Result<(), Diagnostic> {
 /// Tell what zan gave back to elan.
 fn report_restored(restored: &zan_self::Restored, out: &Output) {
     let bin = restored.elan_home.join("bin");
-    out.event(
+    out.done(
         &Event::new("elan.restore", out.elapsed_ms())
             .field("dir", bin.to_string_lossy().into_owned())
             .field("restored", names(&restored.restored))
@@ -481,7 +481,7 @@ fn install_proxies(taken: bool, out: &Output) -> Result<Option<PathBuf>, Diagnos
     let receipt = own_receipt(&exe, &home);
     let manager = package_manager(&exe, &home);
     if let Some(manager) = manager.filter(|m| m.owns_bin_dir()) {
-        out.event(
+        out.done(
             &Event::new("self.install", out.elapsed_ms())
                 .field("dir", dir.to_string_lossy().into_owned())
                 .field("manager", manager.name().replace('`', ""))
@@ -529,7 +529,7 @@ fn install_proxies(taken: bool, out: &Output) -> Result<Option<PathBuf>, Diagnos
             ),
         );
     }
-    out.event(
+    out.done(
         &Event::new("self.install", out.elapsed_ms())
             .field("dir", dir.to_string_lossy().into_owned())
             .field("manager", manager.map(|m| m.name().replace('`', "")))

@@ -183,7 +183,7 @@ fn show_json() {
     let path = home.installed("v4.37.1");
     let out = home.run(&cwd, &["--json", "toolchain", "show"]);
     let line = ok(&out);
-    let event: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let event: serde_json::Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
     assert_eq!(event["type"], "toolchain.active");
     assert_eq!(event["name"], "leanprover/lean4:v4.37.1");
     assert_eq!(event["channel"], serde_json::Value::Null);

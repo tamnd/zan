@@ -125,7 +125,7 @@ fn export(
         .field("mathlib_files", deps.archives)
         .field("current", current);
     if args.check {
-        out.event(&event);
+        out.done(&event);
         if current {
             out.summary(&format!("{shown} is current"));
             return Ok(());
@@ -158,7 +158,7 @@ fn export(
         zan_fs::write_atomic(&file, text.as_bytes())
             .map_err(|e| io_error("write", &file)(io::Error::new(e.kind(), e.to_string())))?;
     }
-    out.event(&event);
+    out.done(&event);
     let mathlib = if deps.archives > 0 {
         let files = format::count(deps.archives, "build file", "build files");
         format!(" and {files} of Mathlib")

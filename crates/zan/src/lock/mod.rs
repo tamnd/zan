@@ -1204,6 +1204,7 @@ fn normalize(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     };
     let new = normalized(&file, bytes)?;
     if new.as_bytes() == bytes {
+        out.data(json!({ "file": file, "changed": false }));
         out.summary(&format!("{file} is already in the format of Lake"));
         note_project(&cx, ws);
         return Ok(());
@@ -1217,6 +1218,7 @@ fn normalize(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> {
     }
     write_files(ws, &[start.with(new.as_bytes())])?;
     note_project(&cx, ws);
+    out.data(json!({ "file": file, "changed": true }));
     out.summary(&format!("Wrote {file} in the format of Lake"));
     Ok(())
 }

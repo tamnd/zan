@@ -623,6 +623,10 @@ fn mathlib_comes_from_the_store_the_second_time() {
     assert_eq!(stored[0]["package"], "mathlib");
     assert_eq!(stored[0]["tag"], "v4.36.0");
     assert_eq!(stored[0]["commit"], mathlib.tag.as_str());
+    // The update is a part of the command, so the result is the project.
+    let last: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(last["type"], "result", "{stdout}");
+    assert_eq!(last["data"]["name"], "third", "{stdout}");
 }
 
 #[test]

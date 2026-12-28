@@ -15,6 +15,7 @@
 
 use std::process::ExitCode;
 
+use serde_json::json;
 use zan_cli::args::{GlobalArgs, LakeArgs};
 use zan_errors::Diagnostic;
 
@@ -167,6 +168,8 @@ fn run_checked(
         None => Ok(()),
     };
     check()?;
+    let words = lake_words(tool, &args.args, global);
+    out.data(json!({ "lake": words }));
     // With `--json`, stdout has only JSON. `lake lint` writes text.
     let lake = if tool == Tool::Lint && global.json {
         crate::proxy::lake_checked_in
@@ -176,7 +179,7 @@ fn run_checked(
     let status = lake(
         &root,
         global.toolchain.as_deref(),
-        &lake_words(tool, &args.args, global),
+        &words,
         crate::build::frozen_vars(global),
         global,
         &mut check,

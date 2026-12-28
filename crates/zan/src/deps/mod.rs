@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use serde_json::json;
 use zan_cli::args::{AddArgs, GlobalArgs, PackagesArgs, ResolverArg, UpdateArgs};
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_imports::Name;
@@ -473,7 +474,8 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             })
             .collect();
         if to_update.is_empty() {
-            write_files(&ws, &[plan.new_lakefile()]).map_err(|e| changed(&ws, e))?;
+            let written = write_files(&ws, &[plan.new_lakefile()]).map_err(|e| changed(&ws, e))?;
+            out.data(json!({ "written": written }));
             show_lines(&plan.lines, out);
             crate::proxy::note_project(session.cx, &ws, &opened.active.name.to_string());
             return Ok(Ended::Done);
@@ -751,6 +753,7 @@ fn write(
     let disk = last.disk;
     let new = last.files(&[plan.new_lakefile()]);
     let written = write_files(disk.ws, &new).map_err(|e| changed(disk.ws, e))?;
+    out.data(json!({ "written": written }));
     if written.contains(&plan.lakefile.rel) {
         show_lines(&plan.lines, out);
     }

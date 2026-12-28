@@ -93,6 +93,11 @@ fn json_errors_go_to_stdout() {
     let line = text(&out.stdout);
     assert!(line.contains(r#""type":"error""#), "{line}");
     assert!(line.contains(r#""exit":1"#), "{line}");
+    let last: serde_json::Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
+    assert_eq!(last["type"], "result", "{line}");
+    assert_eq!(last["ok"], false, "{line}");
+    assert_eq!(last["exit_code"], 1, "{line}");
+    assert_eq!(last["data"], serde_json::Value::Null, "{line}");
 }
 
 #[test]
@@ -323,7 +328,19 @@ fn toolchain_list_shows_the_channels() {
 
     let out = zan_in(home.path(), &["--json", "toolchain", "list"]);
     assert!(out.status.success());
-    assert!(text(&out.stdout).contains(r#""type":"toolchain.available""#));
+    let stdout = text(&out.stdout);
+    let (available, result) = stdout.trim_end().split_once('\n').unwrap();
+    assert!(
+        available.contains(r#""type":"toolchain.available""#),
+        "{stdout}"
+    );
+    let result: serde_json::Value = serde_json::from_str(result).unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["data"]["toolchains"], serde_json::json!([]));
+    let tag = result["data"]["available"]["stable"].as_str().unwrap();
+    assert!(tag.starts_with("v4."), "{stdout}");
 }
 
 #[test]

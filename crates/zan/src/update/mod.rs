@@ -2151,7 +2151,7 @@ fn show_plan(steps: &[&Step], out: &Output) {
 /// changed the packages directory.
 fn show_written(written: &[String], changed: usize, out: &Output) {
     if out.mode() == zan_output::Mode::Json {
-        out.event(
+        out.done_inside(
             &OutEvent::new("update.done", out.elapsed_ms())
                 .field("written", written.to_vec())
                 .field("changed", changed),

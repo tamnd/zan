@@ -487,7 +487,7 @@ struct Counts {
 }
 
 fn report(path: &Path, index: &Index, id: &str, counts: &Counts, out: &Output) {
-    out.event(
+    out.done(
         &Event::new("pack.imported", out.elapsed_ms())
             .field("file", path.to_string_lossy().into_owned())
             .field("id", id)
