@@ -1,0 +1,133 @@
+name: ecosystem
+
+# Build public Lean projects with Lake and with zan, and compare what they
+# made, each week. The projects are in .github/ecosystem/projects.txt, and
+# .github/ecosystem/check.py says what it compares. zan 1.0 needs four weeks
+# in a row with no difference.
+#
+# The jobs run code of these projects, so they get no secrets, and their
+# token can only read this repository. The jobs measure no times.
+#
+# On a pull request that changes the check, only three small projects run.
+on:
+  schedule:
+    - cron: "17 3 * * 6"
+  pull_request:
+    paths:
+      - .github/ecosystem/**
+      - .github/workflows/ecosystem.yml
+  workflow_dispatch:
+    inputs:
+      projects:
+        description: "Repositories with a space between them, or nothing for all"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  zan:
+    name: Build zan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      projects: ${{ steps.list.outputs.projects }}
+      count: ${{ steps.list.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Choose the projects
+        id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          PROJECTS: ${{ inputs.projects }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            PROJECTS="leanprover/lean4-cli leanprover-community/aesop leanprover-community/LeanProject"
+          elif [ -z "$PROJECTS" ]; then
+            PROJECTS=$(grep -v '^#' .github/ecosystem/projects.txt)
+          fi
+          list=$(printf '%s' "$PROJECTS" | tr -s '[:space:]' '\n' | grep . |
+            jq -Rnc '[inputs | {repo: ., name: gsub("/"; "--")}]')
+          echo "projects=$list" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq length <<< "$list")" >> "$GITHUB_OUTPUT"
+      - run: cargo build --release --locked -p zan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zan
+          path: target/release/zan
+
+  project:
+    name: ${{ matrix.project.repo }}
+    needs: zan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        project: ${{ fromJson(needs.zan.outputs.projects) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zan
+          path: ${{ runner.temp }}/zan
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+      - name: Compare
+        env:
+          PROJECT: ${{ matrix.project.repo }}
+        run: |
+          chmod +x "$RUNNER_TEMP/zan/zan"
+          python3 -I .github/ecosystem/check.py "$RUNNER_TEMP/zan/zan" "$PROJECT" \
+            "$RUNNER_TEMP/work" "$RUNNER_TEMP/results"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: result-${{ matrix.project.name }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: warn
+
+  summary:
+    name: Summary
+    needs: [zan, project]
+    if: always() && needs.zan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: result-*
+          path: results
+      - name: Write the table
+        env:
+          COUNT: ${{ needs.zan.outputs.count }}
+        run: |
+          code=0
+          python3 -I .github/ecosystem/summary.py results "$COUNT" > table.md || code=$?
+          cat table.md
+          cat table.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$code"
