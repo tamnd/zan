@@ -302,8 +302,14 @@ pub enum Command {
     /// Write files for other build systems.
     #[command(subcommand)]
     Export(ExportCommand),
-    /// Tag a release and register it with Reservoir.
-    Publish,
+    /// Check the project, build it, run its tests, and push the tag of its
+    /// version.
+    ///
+    /// The version of a Lean package is a Git tag: version 1.2.0 of the
+    /// lakefile gets the tag `v1.2.0`. Reservoir finds the tags of public
+    /// repositories on GitHub by itself, so there is nothing to upload.
+    /// zan asks you before it pushes the tag.
+    Publish(PublishArgs),
 
     // Building and running
     /// Plan the build, check that no cached dependency compiles, then run `lake build`.
@@ -780,6 +786,24 @@ pub struct EngineArgs {
     /// something again, and fail if it would.
     #[arg(long)]
     pub verify_with_lake: bool,
+}
+
+/// Arguments of `zan publish`.
+#[derive(Debug, Args)]
+pub struct PublishArgs {
+    /// Do all the checks, the build and the tests, but push nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Do not build the project and do not run its tests.
+    #[arg(long)]
+    pub no_verify: bool,
+    /// The Git remote that gets the tag. The default is the remote of the
+    /// current branch, else `origin`.
+    #[arg(long, value_name = "NAME")]
+    pub remote: Option<String>,
+    /// Push the tag and do not ask.
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }
 
 /// Arguments of `zan pool`.
@@ -1356,7 +1380,7 @@ impl Command {
             Self::Vendor(_) => ("vendor", None),
             Self::Pack(args) => ("pack", args.command.as_ref().map(|_| "import")),
             Self::Export(ExportCommand::Nix { .. }) => ("export", Some("nix")),
-            Self::Publish => ("publish", None),
+            Self::Publish(_) => ("publish", None),
             Self::Build(_) => ("build", None),
             Self::Plan(_) => ("plan", None),
             Self::WhyRebuild(_) => ("why-rebuild", None),

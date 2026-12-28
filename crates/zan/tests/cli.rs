@@ -76,18 +76,18 @@ fn help_flag_goes_to_stdout() {
 
 #[test]
 fn commands_that_are_not_ready_fail_with_exit_1() {
-    let out = zan(&["publish"]);
+    let out = zan(&["fmt"]);
     assert_eq!(out.status.code(), Some(1));
     let err = text(&out.stderr);
     assert!(
-        err.starts_with("error: `zan publish` is not available"),
+        err.starts_with("error: `zan fmt` is not available"),
         "{err}"
     );
 }
 
 #[test]
 fn json_errors_go_to_stdout() {
-    let out = zan(&["--json", "publish"]);
+    let out = zan(&["--json", "fmt"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(text(&out.stderr), "");
     let line = text(&out.stdout);
@@ -97,9 +97,9 @@ fn json_errors_go_to_stdout() {
 
 #[test]
 fn toolchain_override() {
-    let out = zan(&["+v4.21.0", "publish"]);
+    let out = zan(&["+v4.21.0", "fmt"]);
     assert_eq!(out.status.code(), Some(1));
-    let out = zan(&["+", "publish"]);
+    let out = zan(&["+", "fmt"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stderr).contains("toolchain name"));
 }

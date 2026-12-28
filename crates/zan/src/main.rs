@@ -47,6 +47,7 @@ mod plan;
 mod pool;
 mod project;
 mod proxy;
+mod publish;
 mod run;
 mod screen;
 mod selfcmd;
@@ -121,6 +122,7 @@ const AVAILABLE: &[&str] = &[
     "elan restore",
     "tool run",
     "pool",
+    "publish",
     "doctor",
     "generate-shell-completion",
     "help",
@@ -245,6 +247,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             args,
         }) => tool::run(&tool, (exe.as_deref(), yes), &args, &cli.global),
         Command::Pool(args) => pool::run(&args, &cli.global),
+        Command::Publish(args) => publish::run(&args, &cli.global, &out),
         Command::Pack(args) => out.finish(pack::run(&args, &cli.global, &out)),
         command => not_available(&command.path(), &out),
     }

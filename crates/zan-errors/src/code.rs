@@ -203,6 +203,8 @@ codes! {
     /// The build of a tool runs the code of a repository that the user did
     /// not allow yet.
     ToolNotAllowed = ("0321", Error, "The tool is not from a known repository, and you did not allow its build"),
+    /// `zan publish` found something that must change first.
+    NotReady = ("0322", Error, "The project is not ready to be published"),
 
     /// No set of versions satisfies the requirements.
     NoSolution = ("0401", Error, "No set of versions satisfies the requirements"),

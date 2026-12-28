@@ -417,6 +417,21 @@ pub(crate) fn run_test(args: &TestArgs, global: &GlobalArgs, out: &Output) -> Ex
     code.unwrap_or_else(|diagnostic| out.finish(Err(diagnostic)))
 }
 
+/// Does the project have a test driver, for Lake or in `zan.toml`? Lake
+/// reads the lakefile.
+pub(crate) fn has_tests(global: &GlobalArgs) -> Result<bool, Diagnostic> {
+    let root = crate::build::root(global)?;
+    let file = root.join(zan_toolchain::ZAN_TOML);
+    let listed = zan_toolchain::table_array(&file, TABLE, KEY).map_err(|e| e.to_diagnostic())?;
+    if listed.is_some_and(|list| !list.is_empty()) {
+        return Ok(true);
+    }
+    let vars = crate::build::frozen_vars(global);
+    let toolchain = global.toolchain.as_deref();
+    let done = crate::proxy::lake_output_in(&root, toolchain, &["check-test"], vars, global)?;
+    Ok(done.status.success())
+}
+
 /// One `zan test`.
 struct Test<'a> {
     args: &'a TestArgs,
