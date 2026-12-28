@@ -46,7 +46,7 @@ use zan_trace::{
 
 use crate::admission::{Admission, FILES_OF_LEAN, Imports, Permit, Request};
 use crate::children::{Children, Usage};
-use crate::config::module_path;
+use crate::config::{different, library_of, module_path};
 use crate::history::{Cost, History};
 use crate::lean::{self, Files, Level, LogEntry};
 use crate::outputs::{self, OldTrace, Paths};
@@ -935,23 +935,6 @@ fn discard(paths: &Paths) -> Result<(), String> {
         .map_err(|e| format!("cannot remove {}: {e}", paths.trace))
 }
 
-/// The module of the workspace that has `name`: `None` if no library has
-/// it, and an error if more than one has it.
-fn resolve(config: &Config, name: &Name) -> Result<Option<(usize, usize)>, String> {
-    let mut found = None;
-    for (p, package) in config.packages.iter().enumerate() {
-        for (l, lib) in package.libs.iter().enumerate() {
-            if lib.is_buildable(name) {
-                if found.is_some() {
-                    return Err(format!("more than one library has {name}"));
-                }
-                found = Some((p, l));
-            }
-        }
-    }
-    Ok(found)
-}
-
 /// Read a module and its header.
 fn read_node(config: &Config, name: &Name, package: usize, library: usize) -> Result<Node, String> {
     let pkg = config
@@ -998,6 +981,10 @@ fn read_node(config: &Config, name: &Name, package: usize, library: usize) -> Re
 
 /// Read the modules of the targets and of all their imports in the
 /// workspace.
+///
+/// Lake goes to all imports of a target before it goes to the next target,
+/// and it builds a module for the library that asks first. The trace has the
+/// name of that library.
 fn graph(config: &Config) -> Result<Vec<Node>, String> {
     let mut nodes: Vec<Node> = Vec::new();
     let mut index: HashMap<Name, usize> = HashMap::new();
@@ -1005,8 +992,13 @@ fn graph(config: &Config) -> Result<Vec<Node>, String> {
         |nodes: &mut Vec<Node>, name: &Name, p: usize, l: usize| -> Result<usize, String> {
             if let Some(&i) = index.get(name) {
                 let node: &Node = &nodes[i];
-                if (node.package, node.library) != (p, l) {
-                    return Err(format!("{name} is in two libraries"));
+                let libs = &config.packages[p].libs;
+                if node.package != p {
+                    return Err(format!("{name} is in two packages"));
+                }
+                if !libs[node.library].builds_like(&libs[l]) {
+                    let (one, other) = (&libs[node.library].name, &libs[l].name);
+                    return Err(different(name, one, other));
                 }
                 return Ok(i);
             }
@@ -1014,29 +1006,29 @@ fn graph(config: &Config) -> Result<Vec<Node>, String> {
             index.insert(name.clone(), nodes.len() - 1);
             Ok(nodes.len() - 1)
         };
+    let mut i = 0;
     for target in &config.targets {
         add(&mut nodes, &target.module, target.package, target.library)?;
-    }
-    let mut i = 0;
-    while i < nodes.len() {
-        let mut imports = Vec::new();
-        let names: Vec<Name> = nodes[i]
-            .header
-            .imports
-            .iter()
-            .map(|m| m.module.clone())
-            .collect();
-        for name in names {
-            if name == nodes[i].name {
-                return Err(format!("{name} imports itself"));
+        while i < nodes.len() {
+            let mut imports = Vec::new();
+            let names: Vec<Name> = nodes[i]
+                .header
+                .imports
+                .iter()
+                .map(|m| m.module.clone())
+                .collect();
+            for name in names {
+                if name == nodes[i].name {
+                    return Err(format!("{name} imports itself"));
+                }
+                imports.push(match library_of(&config.packages, &name)? {
+                    Some((p, l)) => Some(add(&mut nodes, &name, p, l)?),
+                    None => None,
+                });
             }
-            imports.push(match resolve(config, &name)? {
-                Some((p, l)) => Some(add(&mut nodes, &name, p, l)?),
-                None => None,
-            });
+            nodes[i].imports = imports;
+            i += 1;
         }
-        nodes[i].imports = imports;
-        i += 1;
     }
     Ok(nodes)
 }

@@ -80,7 +80,6 @@ use crate::epoch::Epoch;
 use crate::fetch::{self, Action, Item, Restore, Saved};
 use crate::file::{TraceFile, parse_hash};
 use crate::module::{Toolchain, Unknown};
-use crate::name;
 use crate::probe;
 use crate::tree::BuildTrace;
 use crate::workspace::{
@@ -111,6 +110,17 @@ pub struct Native {
     /// Why zan does not know the libraries that an executable takes from
     /// this library, such as `moreLinkLibs`.
     pub other_libs: Option<String>,
+}
+
+impl Native {
+    /// Whether the object files of a module are the same with these
+    /// settings and with those of `other`.
+    pub(crate) fn compiles_like(&self, other: &Self) -> bool {
+        self.leanc_args == other.leanc_args
+            && self.weak_leanc_args == other.weak_leanc_args
+            && self.objects == other.objects
+            && self.objects_export == other.objects_export
+    }
 }
 
 /// The settings of an executable that enter its link, besides those in the
@@ -980,13 +990,7 @@ impl Context<'_> {
     fn local_modules(&mut self, (p, l): (usize, usize)) -> Result<Vec<Placed>, String> {
         let ws = self.ws;
         let lib = &ws.packages[p].libs[l];
-        let mut roots = Vec::new();
-        for glob in &lib.globs {
-            glob.modules(&lib.src_dir, &mut roots);
-        }
-        if self.epoch == Some(Epoch::V4_38) {
-            roots.sort_by(name::cmp);
-        }
+        let roots = lib.modules(self.epoch);
         for root in &roots {
             if find(ws, root) != [(p, l)] {
                 return Err(format!("another library has the module {root} too"));

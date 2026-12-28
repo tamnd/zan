@@ -476,6 +476,44 @@ fn an_import_from_a_library_for_lake_only_gives_the_build_to_lake() {
     assert!(!work.exists(".lake/build/lib/lean/App.trace"));
 }
 
+/// Lake builds a module one time, for the library that asks first. A target
+/// names its library, and an import finds the module in the last library that
+/// has it.
+#[test]
+fn an_import_can_find_a_module_of_a_target_in_another_library() {
+    let build = |targets: &[&str]| {
+        let work = Work::new(&CHAIN);
+        let mut config = work.config(targets, 1);
+        let mut part = config.packages[0].libs[0].clone();
+        part.name = Name::parse("Part");
+        part.roots = vec![Name::parse("Part")];
+        part.globs = vec![Glob::Submodules(Name::parse("App"))];
+        config.packages[0].libs.push(part);
+        assert_eq!(run(&config).0, done(0, 3, 0, 0));
+        let labels = ["App/A", "App/B"].map(|module| {
+            let trace = work.read(&format!(".lake/build/lib/lean/{module}.trace"));
+            let trace = TraceFile::parse(&trace).unwrap();
+            let extra = zan_trace::recorded_extra_dep(config.profile.epoch, &trace);
+            extra.unwrap().caption
+        });
+        assert_eq!(run(&config).0, done(3, 0, 0, 0));
+        (work, config, labels)
+    };
+    let (app, part) = ("app/App:extraDep", "app/Part:extraDep");
+    // `App` imports `App.B`, which imports `App.A`.
+    assert_eq!(build(&["App", "App.A"]).2, [part, part]);
+    assert_eq!(build(&["App.B", "App", "App.A"]).2, [part, app]);
+    let (_work, mut config, labels) = build(&["App.A", "App"]);
+    assert_eq!(labels, [app, part]);
+
+    config.packages[0].libs[1].lean_args.clear();
+    let (outcome, _) = run(&config);
+    let Outcome::Fallback(reason) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(reason.ends_with("with different settings"), "{reason}");
+}
+
 const CROWD: [(&str, &str); 5] = [
     ("App/A.lean", "def a := 1\n"),
     ("App/B.lean", "def b := 1\n"),

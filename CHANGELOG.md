@@ -11,6 +11,11 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - The preview build engine (`zan build --engine native`) also works with Lean v4.35.0, v4.37.0 and v4.38.0-rc2.
 - The preview build engine works on Windows.
 - The preview build engine builds modules with names such as `Real-EReal`, which Lean writes as `«Real-EReal»`.
+- The preview build engine builds a project in which several libraries of one package have the same modules, if their settings are the same.
+
+### Changed
+
+- `zan build` also says "Up to date" by itself in a project in which several libraries of one package have the same modules. Before, it always asked Lake there. The settings of the libraries must be the same.
 
 ### Fixed
 

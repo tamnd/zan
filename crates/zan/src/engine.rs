@@ -8,7 +8,7 @@
 //! restores from an archive or from its artifact cache, a package that
 //! writes to the artifact cache or has outputs in it, a library with
 //! `extraDepTargets`, `needs`, `precompileModules` or native libraries,
-//! a static library, an executable whose root module is also in a library,
+//! a static library, a module that two targets have with different settings,
 //! a lakefile that zan cannot read in full, and a toolchain that the engine
 //! does not know.
 //! zan then writes why on stderr and runs
@@ -29,6 +29,7 @@
 //! source changes after the plan and imports a module of such a library,
 //! the engine meets it and gives the build to Lake.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -359,14 +360,22 @@ fn config(
         }
     }
     let roots = roots(plan, ws);
+    // The targets come first, in the order of Lake.
+    let targets = ws.targets.as_deref().unwrap_or_default();
+    let named = named(&ws.packages, targets, profile.epoch, &roots);
+    let rest = modules.map(|module| (module.clone(), None));
+    let mut seen = HashSet::new();
     let mut chosen = Vec::new();
-    for module in modules {
-        let (p, l) = find(&packages, &roots, module)?;
+    for (module, first) in named.into_iter().chain(rest) {
+        if !seen.insert(module.clone()) {
+            continue;
+        }
+        let (p, l) = find(&packages, &ws.packages, &roots, &module, first)?;
         if let Some(why) = &packages[p].libs[l].lake_only {
             return Err(why.clone().into());
         }
         chosen.push(zan_build::Target {
-            module: module.clone(),
+            module,
             package: p,
             library: l,
         });
@@ -640,30 +649,87 @@ fn roots<'a>(
         .collect()
 }
 
-/// The package and the library of `module`, as the engine finds the
-/// imports: exactly one library or executable must have it. `roots` comes
-/// from [`roots`].
-fn find(
-    packages: &[zan_build::Package],
+/// The modules that the targets name, in the order of Lake, each with the
+/// package and the library or executable that the target gives it. `None` is
+/// the library of an import. `roots` comes from [`roots`].
+fn named(
+    packages: &[zan_trace::Package],
+    targets: &[zan_trace::Target],
+    epoch: zan_trace::Epoch,
     roots: &[(&Name, (usize, usize))],
-    module: &Name,
-) -> Result<(usize, usize), String> {
-    let mut of_roots = roots.iter().filter(|(root, _)| *root == module);
-    let mut found = of_roots.next().map(|&(_, at)| at);
-    if of_roots.next().is_some() {
-        return Err(format!("more than one executable has {module}"));
-    }
-    for (p, package) in packages.iter().enumerate() {
-        for (l, lib) in package.libs.iter().enumerate() {
-            if lib.is_buildable(module) {
-                if found.is_some() {
-                    return Err(format!("more than one target has {module}"));
-                }
-                found = Some((p, l));
+) -> Vec<(Name, Option<(usize, usize)>)> {
+    use zan_trace::Target;
+    let mut named = Vec::new();
+    for target in targets {
+        match target {
+            Target::Library(p, l) | Target::Shared(p, l) => {
+                let modules = packages[*p].libs[*l].modules(Some(epoch));
+                named.extend(modules.into_iter().map(|m| (m, Some((*p, *l)))));
+            }
+            Target::Module(name) => {
+                let root = roots.iter().find(|(root, _)| *root == name);
+                named.push((name.clone(), root.map(|&(_, at)| at)));
+            }
+            Target::Executable(p, e) => {
+                let package = &packages[*p];
+                let at = (*p, package.libs.len() + e);
+                named.push((package.exes[*e].root.clone(), Some(at)));
             }
         }
     }
-    found.ok_or_else(|| format!("no target has {module}"))
+    named
+}
+
+/// The package and the library of `module`. `roots` comes from [`roots`]. An
+/// executable and a library can both have the module if they are in the
+/// same package and build it the same.
+///
+/// Then the library is `first`, from [`named`]. For a module that is only an
+/// import it is the one of [`zan_build::library_of`].
+fn find(
+    packages: &[zan_build::Package],
+    own: &[zan_trace::Package],
+    roots: &[(&Name, (usize, usize))],
+    module: &Name,
+    first: Option<(usize, usize)>,
+) -> Result<(usize, usize), String> {
+    let mut of_roots = roots.iter().filter(|(root, _)| *root == module);
+    let root = of_roots.next().map(|&(_, at)| at);
+    if of_roots.next().is_some() {
+        return Err(format!("more than one executable has {module}"));
+    }
+    let last = zan_build::library_of(packages, module)?;
+    let (p, l) = first
+        .or(last)
+        .or(root)
+        .ok_or_else(|| format!("no target has {module}"))?;
+    let lib = &packages[p].libs[l];
+    if let Some((q, e)) = root {
+        let exe = &packages[q].libs[e];
+        if q != p || !exe.builds_like(lib) {
+            return Err(zan_build::different(module, &exe.name, &lib.name));
+        }
+    }
+    // The plan has the object file of the module from one of its targets.
+    let own = &own[p];
+    let libs = own.libs.iter().filter(|lib| lib.is_buildable(module));
+    let exe = root.and_then(|(_, e)| own.exes.get(e.checked_sub(own.libs.len())?));
+    let mut targets = libs.chain(exe.map(|exe| &exe.lib));
+    if let Some(first) = targets.next()
+        && let Some(other) = targets.find(|other| !same_objects(&first.native, &other.native))
+    {
+        return Err(zan_build::different(module, &first.name, &other.name));
+    }
+    Ok((p, l))
+}
+
+/// Whether Lake compiles the C file of a module the same with the settings
+/// of two targets.
+fn same_objects(one: &zan_trace::Native, other: &zan_trace::Native) -> bool {
+    one.leanc_args == other.leanc_args
+        && one.weak_leanc_args == other.weak_leanc_args
+        && one.objects == other.objects
+        && one.objects_export == other.objects_export
 }
 
 /// Fail if Lake does more for a module of the library `lib` of the package
@@ -1089,6 +1155,144 @@ mod tests {
             requires_module_system: false,
             allow_non_modules: false,
         }
+    }
+
+    /// A library with no settings that has the module `root` and those
+    /// under it.
+    fn plain_library(name: &str, root: Option<&str>) -> zan_trace::Library {
+        let root = root.map(Name::parse);
+        zan_trace::Library {
+            name: Name::parse(name),
+            roots: root.iter().cloned().collect(),
+            globs: root.into_iter().map(zan_trace::Glob::One).collect(),
+            known_dep: None,
+            native: zan_trace::Native::of_name(name),
+            ..widget_library(Path::new("/w"))
+        }
+    }
+
+    /// Where [`find`] finds `module` in a package that has two libraries for
+    /// the modules under `T`, and the executable `tests` with the root
+    /// `T.Main`. `change` can change the settings.
+    fn found_in(
+        module: &str,
+        change: impl Fn(&mut zan_trace::Package),
+    ) -> Result<(usize, usize), String> {
+        found_for(&[], module, change)
+    }
+
+    /// [`found_in`] for a build of `targets`.
+    fn found_for(
+        targets: &[zan_trace::Target],
+        module: &str,
+        change: impl Fn(&mut zan_trace::Package),
+    ) -> Result<(usize, usize), String> {
+        let mut own = zan_trace::Package {
+            name: Name::parse("w"),
+            id: None,
+            dir: "/w".into(),
+            lib_dir: "/w/lib".into(),
+            ir_dir: "/w/ir".into(),
+            native_dir: "/w/native".into(),
+            bin_dir: "/w/bin".into(),
+            cache_read: false,
+            cache_write: false,
+            copies: zan_trace::Copies::Needed,
+            libs: vec![
+                plain_library("T", Some("T")),
+                plain_library("Main", Some("T.Main")),
+            ],
+            exes: vec![zan_trace::Executable {
+                root: Name::parse("T.Main"),
+                lib: plain_library("tests", None),
+                link: zan_trace::ExeLink::of_file("tests"),
+            }],
+            extern_libs: false,
+        };
+        change(&mut own);
+        let every = own.libs.iter().chain(own.exes.iter().map(|exe| &exe.lib));
+        let libs = every.map(|lib| zan_build::Library {
+            name: lib.name.clone(),
+            src_dir: "/w".into(),
+            roots: lib.roots.clone(),
+            globs: lib.globs.clone(),
+            options: lib.options.clone(),
+            lean_args: lib.lean_args.clone(),
+            weak_lean_args: Vec::new(),
+            platform_independent: lib.platform_independent,
+            lake_only: None,
+            extra_dep: None,
+            requires_module_system: lib.requires_module_system,
+            allow_non_modules: lib.allow_non_modules,
+        });
+        let package = zan_build::Package {
+            name: own.name.clone(),
+            id: None,
+            dir: "/w".into(),
+            lib_dir: "/w/lib".into(),
+            ir_dir: "/w/ir".into(),
+            libs: libs.collect(),
+        };
+        let root = own.exes[0].root.clone();
+        let at = (0, own.libs.len());
+        let (own, roots, module) = ([own], [(&root, at)], Name::parse(module));
+        let named = named(&own, targets, zan_trace::Epoch::V4_37, &roots);
+        let first = named.iter().find(|(name, _)| *name == module);
+        find(
+            &[package],
+            &own,
+            &roots,
+            &module,
+            first.and_then(|(_, at)| *at),
+        )
+    }
+
+    #[test]
+    fn targets_with_the_same_settings_can_share_a_module() {
+        assert_eq!(found_in("T.A", |_| {}), Ok((0, 0)));
+        assert_eq!(found_in("T.Main", |_| {}), Ok((0, 1)));
+        assert_eq!(found_in("T.Main", |own| own.libs.clear()), Ok((0, 0)));
+        assert_eq!(
+            found_in("X", |_| {}).unwrap_err(),
+            "no target has X".to_owned()
+        );
+        let args = || vec!["-DmaxRecDepth=9".to_owned()];
+        assert_eq!(
+            found_in("T.Main", |own| own.exes[0].lib.lean_args = args()).unwrap_err(),
+            "tests and Main both have T.Main, with different settings"
+        );
+        // Only the C compiler gets these.
+        assert_eq!(
+            found_in("T.Main", |own| own.libs[1].native.leanc_args = Ok(args())).unwrap_err(),
+            "T and Main both have T.Main, with different settings"
+        );
+        let other = |own: &mut zan_trace::Package| own.exes[0].lib.native.leanc_args = Ok(args());
+        assert_eq!(
+            found_in("T.Main", other).unwrap_err(),
+            "T and tests both have T.Main, with different settings"
+        );
+        assert_eq!(found_in("T.A", other), Ok((0, 0)));
+    }
+
+    #[test]
+    fn the_first_target_that_names_a_module_gives_its_library() {
+        use zan_trace::Target;
+        let root = || Target::Module(Name::parse("T.Main"));
+        let found = |targets: &[Target], module| found_for(targets, module, |_| {}).unwrap();
+        assert_eq!(found(&[root(), Target::Library(0, 1)], "T.Main"), (0, 2));
+        assert_eq!(found(&[Target::Library(0, 1), root()], "T.Main"), (0, 1));
+        // The first library has only `T` in its globs.
+        assert_eq!(found(&[Target::Library(0, 0), root()], "T.Main"), (0, 2));
+        assert_eq!(found(&[root()], "T.A"), (0, 0));
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "T/Main.lean", b"");
+        let globs = |own: &mut zan_trace::Package| {
+            own.libs[0].src_dir = dir.path().into();
+            own.libs[0].globs = vec![zan_trace::Glob::Submodules(Name::parse("T"))];
+        };
+        let both = [Target::Library(0, 0), Target::Library(0, 1)];
+        assert_eq!(found_for(&both, "T.Main", globs), Ok((0, 0)));
+        assert_eq!(found_for(&both[1..], "T.Main", globs), Ok((0, 1)));
     }
 
     fn job_of(lib: &zan_trace::Library) -> Result<Option<zan_hash::Hash>, String> {

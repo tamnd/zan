@@ -343,6 +343,48 @@ fn the_root_of_an_executable_has_the_library_of_the_executable() {
     );
 }
 
+/// Changes one setting of a library.
+type Change = fn(&mut Library);
+
+/// Lake builds a module once, also if two libraries of the package have it.
+/// zan knows it if the settings of the libraries are the same.
+#[test]
+fn libraries_with_the_same_settings_share_a_module() {
+    let tag = "v4.36.0";
+    let dir = copy(tag);
+    let dep = dir.path().join("dep");
+    let mut ws = workspace(dir.path(), tag);
+    ws.packages[0].libs.push(lib(&dep, "Dep"));
+    ws.packages[0].libs[1].name = Name::parse("Again");
+    ws.targets = Some(vec![Target::Library(0, 0), Target::Library(0, 1)]);
+    assert_eq!(
+        *action_of(&trace_workspace(&ws), "Dep"),
+        Action::UpToDate,
+        "the same settings"
+    );
+    let changes: [(&str, Change); 5] = [
+        ("lean_args", |l| l.lean_args.push("-DmaxRecDepth=2".into())),
+        ("allow_non_modules", |l| l.allow_non_modules = true),
+        ("requires_module_system", |l| {
+            l.requires_module_system = true;
+        }),
+        ("precompile_imports", |l| l.precompile_imports = true),
+        ("leanc_args", |l| {
+            l.native.leanc_args = Ok(vec!["-O0".into()]);
+        }),
+    ];
+    for (what, change) in changes {
+        let mut ws = ws.clone();
+        change(&mut ws.packages[0].libs[1]);
+        let reports = trace_workspace(&ws);
+        let action = action_of(&reports, "Dep");
+        assert!(
+            matches!(action, Action::Unknown(Unknown::Ambiguous(_))),
+            "{what}: {action:?}"
+        );
+    }
+}
+
 /// Lake links the shared library of a precompiled library from all of its
 /// modules, and first builds the shared libraries of the libraries that
 /// these modules import. So it builds modules that nothing imports.
