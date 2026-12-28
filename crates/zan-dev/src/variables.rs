@@ -145,6 +145,7 @@ pub(crate) const VARIABLES: &[Variable] = &[
 pub(crate) const INTERNAL: &[(&str, &str)] = &[
     ("ZAN_BUILD_COMMIT", "set when a release is built"),
     ("ZAN_CONFIG_FILE", "its option has no effect yet"),
+    ("ZAN_CRATE_LIST", "set when a release is built"),
     ("ZAN_DEBUG_SETUP_FILE", "for tests of `lake setup-file`"),
     ("ZAN_NO_CONFIG", "its option has no effect yet"),
     ("ZAN_PATH_DIR", "from zan to its own PowerShell script"),

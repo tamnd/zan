@@ -19,6 +19,8 @@ mod cache_put;
 mod cache_stage;
 mod checkout;
 mod clock;
+#[cfg(zan_crate_list)]
+mod crate_list;
 mod deps;
 mod disk;
 mod doctor;

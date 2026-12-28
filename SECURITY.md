@@ -31,7 +31,7 @@ GitHub also keeps a record of the workflow that built each archive. Check it wit
 
 ## See what is in the program
 
-Each release after 0.5.0 has the file `zan.cdx.json`. It lists the crates that zan links, with their versions, licenses and checksums, in the [CycloneDX](https://cyclonedx.org) format. Most security scanners can read it, for example `grype sbom:zan.cdx.json`.
+Each release after 0.5.0 has the file `zan.cdx.json`. It lists the crates that zan links, with their versions, licenses and checksums, in the [CycloneDX](https://cyclonedx.org) format. Most security scanners can read it, for example `grype sbom:zan.cdx.json`. The program has the same list in it, so a scanner of a container image finds the crates of zan too.
 
 ## Build a release yourself
 
