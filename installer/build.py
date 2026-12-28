@@ -25,18 +25,22 @@ import time
 import zipfile
 from pathlib import Path
 
+import sbom
+
 ROOT = Path(__file__).resolve().parent.parent
 FILES = ["README.md", "LICENSE", "THIRD_PARTY_LICENSES.txt", "CHANGELOG.md"]
 
 
-def environment(target):
+def environment(target, crates):
     """The environment of the build. It takes the directories of this machine
-    out of the program."""
+    out of the program. `crates` is the file with the list of the crates."""
     cargo = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo").resolve()
     maps = [f"{ROOT}=/zan", f"{cargo}=/cargo"]
     env = dict(os.environ)
     env.pop("RUSTFLAGS", None)
-    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f"--remap-path-prefix={m}" for m in maps)
+    flags = [f"--remap-path-prefix={m}" for m in maps] + ["--cfg=zan_crate_list"]
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    env["ZAN_CRATE_LIST"] = str(crates)
     if not target.endswith("msvc"):
         env["CFLAGS"] = " ".join(f"-ffile-prefix-map={m}" for m in maps)
     env["SOURCE_DATE_EPOCH"] = str(commit_time())
@@ -49,11 +53,17 @@ def commit_time():
 
 
 def build(target):
+    crates = ROOT / "target" / target / "crates.zlib"
+    crates.parent.mkdir(parents=True, exist_ok=True)
+    crates.write_bytes(sbom.embedded(target))
     command = ["cargo", "build", "--release", "--locked", "--target", target, "-p", "zan"]
     command += ["--target-dir", str(ROOT / "target")]
-    subprocess.run(command, check=True, cwd=ROOT, env=environment(target))
+    subprocess.run(command, check=True, cwd=ROOT, env=environment(target, crates))
     name = "zan.exe" if "windows" in target else "zan"
-    return ROOT / "target" / target / "release" / name
+    program = ROOT / "target" / target / "release" / name
+    if crates.read_bytes() not in program.read_bytes():
+        sys.exit(f"{program} does not have the list of its crates")
+    return program
 
 
 def tar(name, files, when):

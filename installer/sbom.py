@@ -15,8 +15,8 @@ import importlib.util
 import json
 import subprocess
 import sys
-import tomllib
 import urllib.parse
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -59,9 +59,38 @@ def component(package, sums):
     return entry
 
 
+def embedded(target):
+    """The list that `build.py` puts in the program for `target`. It has the
+    format of `cargo auditable`, which scanners read from the section
+    `.dep-v0`."""
+    names = licenses()
+    packages, edges = names.closure(names.metadata(target))
+    order = sorted(packages, key=lambda i: (packages[i]["name"], packages[i]["version"]))
+    place = {i: n for n, i in enumerate(order)}
+    entries = []
+    for i in order:
+        package = packages[i]
+        entry = {
+            "name": package["name"],
+            "version": package["version"],
+            "source": "local" if package["source"] is None else "crates.io",
+        }
+        if edges[i]:
+            entry["dependencies"] = sorted(place[d] for d in set(edges[i]))
+        if entry["name"] == "zan" and entry["source"] == "local":
+            entry["root"] = True
+        entries.append(entry)
+    data = json.dumps({"packages": entries, "format": 2}, separators=(",", ":"))
+    return zlib.compress(data.encode(), 9)
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
+    # Here, because the Python of Ubuntu 22.04 does not have it and build.py
+    # uses this file there.
+    import tomllib
+
     names = licenses()
     lock = tomllib.loads((HERE.parent / "Cargo.lock").read_text(encoding="utf-8"))
     sums = {(p["name"], p["version"]): p.get("checksum") for p in lock["package"]}
@@ -88,7 +117,7 @@ def main():
 
     command = ["git", "-C", str(HERE), "log", "-1", "--format=%ct"]
     when = int(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
-    timestamp = datetime.datetime.fromtimestamp(when, datetime.UTC)
+    timestamp = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
     bom = {
         "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
         "bomFormat": "CycloneDX",
@@ -108,4 +137,5 @@ def main():
     print(f"{sys.argv[1]}: {len(components)} crates")
 
 
-main()
+if __name__ == "__main__":
+    main()
