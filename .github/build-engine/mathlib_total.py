@@ -23,7 +23,7 @@ def main():
         tags.setdefault(result["tag"], {})[result["shard"]] = result
     if not tags:
         faults.append("no results")
-    print("| Lean | Parts | Modules | Files | Modules with other bytes | Unstable | Same files as the cache"
+    print("| Lean | Parts | Modules | Files | Faults | Unstable | Same files as the cache"
           " | Same depHash as the cache | Lake | zan | Most memory of Lake | Most memory of zan |")
     print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for tag, parts in sorted(tags.items()):
@@ -44,6 +44,10 @@ def main():
               f" | {sum(r.get('cache', {}).get('same depHash', 0) for r in rows):,}"
               f" | {times[0] / 3600:.1f} h | {times[1] / 3600:.1f} h"
               f" | {peaks[0]:,} MiB | {peaks[1]:,} MiB |")
+        over = [sum(r.get("over the limit", {}).get(side, 0) for r in rows) for side in ("lake", "zan")]
+        if any(over):
+            print(f"\n{tag}: more memory than the limit for {over[0]:,} s with Lake and {over[1]:,} s with zan. zan is"
+                  " over it only when a running module needed more than expected.\n")
         if unstable:
             print(f"\nLake itself does not write the same files each time for: {', '.join(unstable)}\n")
     for fault in faults:
