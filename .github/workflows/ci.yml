@@ -269,6 +269,8 @@ jobs:
           python3 installer/sbom.py "${RUNNER_TEMP}/zan.cdx.json"
           python3 installer/sbom.py "${RUNNER_TEMP}/again.cdx.json"
           cmp "${RUNNER_TEMP}/zan.cdx.json" "${RUNNER_TEMP}/again.cdx.json"
+          # Without one of these, GitHub does not sign the list in a release.
+          jq -e '.bomFormat and .specVersion and .serialNumber' "${RUNNER_TEMP}/zan.cdx.json"
 
   typos:
     name: Spelling
