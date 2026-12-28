@@ -12,12 +12,13 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zan_errors::Code;
-use zan_fs::{LinkMode, LockFile, LockOptions};
+use zan_fs::{LinkMode, LockOptions};
 use zan_store::Store;
 
 use crate::config;
 use crate::error::{Error, NotInStore};
 use crate::git::{Git, GitVersion};
+use crate::lock::RepoLock;
 use crate::pack::{RevPack, pack_name, sync_read_only};
 use crate::quarantine::Quarantine;
 use crate::refs::{self, SavedRefs};
@@ -64,11 +65,15 @@ const MISSING_ROUNDS: usize = 4;
 ///
 /// A kill of zan does not stop its git. So each git that changes the refs
 /// or fetches into the repository also holds the lock (see
-/// [`LockFile::for_child`]), and the next zan waits for it. Two commands
+/// [`zan_fs::LockFile::for_child`]), and the next zan waits for it. Two commands
 /// read a list on their standard input and do not hold the lock: the fetch
 /// of the objects for [`Repo::make_pack`], and `git pack-objects`. They
 /// change no ref, and each file that they make has a new name or the hash
 /// of its content as its name.
+///
+/// zan can also use a store that it cannot write. Then a checkout works if
+/// the store has the pack of the commit, and [`Error::ReadOnly`] says that
+/// the store does not have what a command needs.
 #[derive(Debug, Clone)]
 pub struct GitStore {
     git: Git,
@@ -224,11 +229,17 @@ impl GitStore {
         &self.tmp
     }
 
-    /// Takes the lock of the repository `git-v1/<name>`.
-    pub(crate) fn lock_repo(&self, name: &str) -> Result<LockFile, Error> {
-        fs::create_dir_all(&self.dir).map_err(Error::io("create directory", &self.dir))?;
+    /// Takes the lock of the repository `git-v1/<name>`. If zan cannot
+    /// write the store, this gives a [`RepoLock`] that only reads.
+    pub(crate) fn lock_repo(&self, name: &str) -> Result<RepoLock, Error> {
         let path = self.dir.join(format!("{name}.lock"));
-        Ok(self.lock.lock(&path, |_| {})?)
+        let taken = fs::create_dir_all(&self.dir)
+            .map_err(Error::io("create directory", &self.dir))
+            .and_then(|()| Ok(self.lock.lock(&path, |_| {})?));
+        match taken {
+            Err(e) if e.is_not_writable() => RepoLock::to_read(path),
+            taken => taken.map(RepoLock::Write),
+        }
     }
 
     /// Sets the time to wait for the lock of a repository. `None` waits
@@ -325,7 +336,7 @@ impl Repo<'_> {
     /// [`Error::Offline`].
     pub fn fetch(&self, rev: &Rev, from: &RemoteUrl) -> Result<bool, Error> {
         let lock = self.lock()?;
-        self.prepare()?;
+        self.prepare(&lock)?;
         self.fetch_locked(rev, from, &lock)
     }
 
@@ -349,7 +360,7 @@ impl Repo<'_> {
             return Ok(saved.into_bytes());
         }
         let lock = self.lock()?;
-        self.prepare()?;
+        self.prepare(&lock)?;
         self.fetch_locked(rev, from, &lock)?;
         let bytes = read_blob(&self.store.git, &self.path, rev, path, from, Some(&lock))?;
         self.store.save_file(from, rev, path, bytes.as_deref());
@@ -364,7 +375,7 @@ impl Repo<'_> {
             check_path(path)?;
         }
         let lock = self.lock()?;
-        self.prepare()?;
+        self.prepare(&lock)?;
         self.fetch_locked(rev, from, &lock)?;
         if path == "." {
             return Ok(true);
@@ -408,7 +419,7 @@ impl Repo<'_> {
         rev: &Rev,
         path: &str,
         from: &RemoteUrl,
-        lock: &LockFile,
+        lock: &RepoLock,
     ) -> Result<Vec<u8>, Error> {
         let git = &self.store.git;
         let mut ls = git.remote(from);
@@ -430,7 +441,7 @@ impl Repo<'_> {
     /// The fetch goes into the store, as with [`Repo::fetch`].
     pub fn commit_of(&self, oid: &Rev, from: &RemoteUrl) -> Result<Option<Rev>, Error> {
         let lock = self.lock()?;
-        self.prepare()?;
+        self.prepare(&lock)?;
         match self.fetch_locked(oid, from, &lock) {
             Ok(_) => {}
             Err(err) if err.is_missing_object() => return Ok(None),
@@ -495,8 +506,12 @@ impl Repo<'_> {
             return saved_or_offline(&self.store.git, saved.as_ref(), from);
         }
         {
-            let _lock = self.lock()?;
-            self.prepare()?;
+            let lock = self.lock()?;
+            self.prepare(&lock)?;
+            // git runs in the repository.
+            if !self.path.exists() {
+                lock.write()?;
+            }
         }
         // git reads `remote.origin.url` from the command line. In the
         // store repository no other config gives a URL for `origin`.
@@ -652,14 +667,18 @@ impl Repo<'_> {
         };
         fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
         let lock = self.lock()?;
-        self.prepare()?;
+        self.prepare(&lock)?;
         self.fetch_locked(rev, from, &lock)?;
         // A checkout that a crash stopped leaves its temporary directory.
         // Other checkouts of this name wait for the same lock.
         let prefix = format!(".{}.zan-", name.to_string_lossy());
         let left = remove_dirs_with_prefix(parent, &prefix, |p| zan_fs::remove_dir_all(p))?;
         let pack = self.rev_pack(rev);
-        let had_pack = pack.is_some();
+        if pack.is_none() {
+            self.can_make_pack(rev, from, &lock)?;
+        }
+        // zan makes a damaged pack again, if it can write the store.
+        let had_pack = pack.is_some() && lock.write().is_ok();
         let to = Target {
             dir,
             prefix: &parent.join(&prefix),
@@ -689,18 +708,35 @@ impl Repo<'_> {
     /// this fetches only the commit and gives `false`.
     pub fn make_pack(&self, rev: &Rev, from: &RemoteUrl) -> Result<bool, Error> {
         let lock = self.lock()?;
-        self.prepare()?;
+        self.prepare(&lock)?;
         self.fetch_locked(rev, from, &lock)?;
         if self.rev_pack(rev).is_some() || self.store.git.version() < FETCH_STDIN {
             return Ok(false);
         }
+        self.can_make_pack(rev, from, &lock)?;
         self.new_pack(rev, from, &lock)?;
         Ok(true)
     }
 
+    /// Checks that zan can write the store, before it makes the pack of
+    /// `rev`. If it cannot, and offline mode is on and the store does not
+    /// have the files either, the error is the one of offline mode.
+    fn can_make_pack(&self, rev: &Rev, from: &RemoteUrl, lock: &RepoLock) -> Result<(), Error> {
+        let Err(read_only) = lock.write() else {
+            return Ok(());
+        };
+        if !self.store.git.can_ask(from) && !self.has_all(rev) {
+            return Err(Error::Offline {
+                url: self.store.git.shown(from),
+                missing: NotInStore::Files(rev.to_string()),
+            });
+        }
+        Err(read_only)
+    }
+
     /// Fetches what the pack of `rev` needs, and makes the pack. The caller
     /// holds the lock, and the store has the commit.
-    fn new_pack(&self, rev: &Rev, from: &RemoteUrl, lock: &LockFile) -> Result<RevPack, Error> {
+    fn new_pack(&self, rev: &Rev, from: &RemoteUrl, lock: &RepoLock) -> Result<RevPack, Error> {
         self.fetch_objects(rev, from)?;
         let history = self.history(rev)?;
         self.build_pack(rev, &history, lock)
@@ -715,7 +751,7 @@ impl Repo<'_> {
     /// with [`Quarantine`](crate::Quarantine).
     pub fn export_pack(&self, rev: &Rev, from: &RemoteUrl, dest: &Path) -> Result<(), Error> {
         let lock = self.lock()?;
-        self.prepare()?;
+        self.prepare(&lock)?;
         self.fetch_locked(rev, from, &lock)?;
         let pack = match self.rev_pack(rev) {
             Some(pack) => pack,
@@ -726,7 +762,10 @@ impl Repo<'_> {
                     needed: FETCH_STDIN,
                 });
             }
-            None => self.new_pack(rev, from, &lock)?,
+            None => {
+                self.can_make_pack(rev, from, &lock)?;
+                self.new_pack(rev, from, &lock)?
+            }
         };
         zan_fs::link_or_copy(self.store.link_mode(), pack.path(), dest)?;
         Ok(())
@@ -769,7 +808,8 @@ impl Repo<'_> {
         write(&promisor, "")?;
 
         let lock = self.lock()?;
-        self.prepare()?;
+        self.prepare(&lock)?;
+        lock.write()?;
         let dir = self.path.join("objects/pack");
         fs::create_dir_all(&dir).map_err(Error::io("create directory", &dir))?;
         let files = [("promisor", &promisor), ("pack", &pack), ("idx", &idx)]
@@ -897,7 +937,7 @@ impl Repo<'_> {
         format!("{BUCKET}/{}", self.id)
     }
 
-    fn lock(&self) -> Result<LockFile, Error> {
+    fn lock(&self) -> Result<RepoLock, Error> {
         self.store.lock_repo(self.id.as_str())
     }
 
@@ -929,7 +969,16 @@ impl Repo<'_> {
     /// `zan cache clean` just removed. It makes the directories again,
     /// but not `config`. A power loss can leave `config` empty. The
     /// packages do not use the store, so zan can remove such a repository.
-    fn prepare(&self) -> Result<(), Error> {
+    ///
+    /// In a store that zan cannot write, this only checks the repository.
+    /// It can be missing then.
+    fn prepare(&self, lock: &RepoLock) -> Result<(), Error> {
+        if lock.write().is_err() {
+            if !self.check_url()? && self.path.exists() {
+                lock.write()?;
+            }
+            return Ok(());
+        }
         self.remove_old_staging()?;
         if self.check_url()? {
             return self.remove_leftovers();
@@ -1023,7 +1072,7 @@ impl Repo<'_> {
         }
     }
 
-    fn fetch_locked(&self, rev: &Rev, from: &RemoteUrl, lock: &LockFile) -> Result<bool, Error> {
+    fn fetch_locked(&self, rev: &Rev, from: &RemoteUrl, lock: &RepoLock) -> Result<bool, Error> {
         if self.has(rev) {
             return Ok(false);
         }
@@ -1037,6 +1086,7 @@ impl Repo<'_> {
                 missing: NotInStore::Commit(rev.to_string()),
             });
         }
+        lock.write()?;
         self.remove_ref(rev)?;
         // The tags let `git describe` work in a package as in a clone, as
         // Lake fetches them too. They are commits and tag objects only. One
@@ -1067,7 +1117,7 @@ impl Repo<'_> {
         &self,
         from: &RemoteUrl,
         refspecs: &[&str],
-        lock: &LockFile,
+        lock: &RepoLock,
     ) -> Result<(), Error> {
         let mut cmd = self.store.git.remote(from);
         cmd.arg("--git-dir").arg(&self.path).args([
@@ -1174,7 +1224,7 @@ struct Target<'a> {
     /// The URL of the package in `lake-manifest.json`.
     manifest_url: &'a str,
     /// The lock of the repository, which the checkout holds.
-    lock: &'a LockFile,
+    lock: &'a RepoLock,
 }
 
 /// The settings that `git init` wrote in `[core]`, without the ones that
@@ -1361,7 +1411,7 @@ pub(crate) fn read_blob(
     rev: &Rev,
     path: &str,
     from: &RemoteUrl,
-    lock: Option<&LockFile>,
+    lock: Option<&RepoLock>,
 ) -> Result<Option<Vec<u8>>, Error> {
     let run = |cmd, op| match lock {
         Some(lock) => git.run_locked(cmd, op, Some(from), lock),

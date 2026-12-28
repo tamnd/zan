@@ -943,7 +943,95 @@ fn a_store_that_the_user_cannot_write_gives_the_true_cause() {
         .unwrap_err()
         .to_diagnostic();
     assert_eq!(error.code(), zan_errors::Code::PermissionDenied);
-    assert!(error.causes().iter().any(|c| c.contains("denied")));
-    assert_eq!(error.hints().len(), 1, "{error:?}");
-    assert!(error.hints()[0].contains("ZAN_CACHE_DIR"), "{error:?}");
+    assert!(
+        error.message().contains(&lock.display().to_string()),
+        "{error:?}"
+    );
+    assert_eq!(error.hints().len(), 2, "{error:?}");
+    assert!(error.hints()[0].contains("zan sync"), "{error:?}");
+    assert!(error.hints()[1].contains("ZAN_CACHE_DIR"), "{error:?}");
+}
+
+/// Sets the mode of each directory and each file under `dir`, so that the
+/// user can write them or not.
+#[cfg(unix)]
+fn set_writable(dir: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    if on {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            set_writable(&entry.path(), on);
+        } else if kind.is_file() && !on {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o444)).unwrap();
+        }
+    }
+    if !on {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+}
+
+/// A container can mount the store read-only. A checkout works if the
+/// store has the pack, and else the error says that the store is not
+/// complete.
+#[cfg(unix)]
+#[test]
+fn a_store_that_only_reads_gives_what_it_has() {
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    let remote = fx.remote();
+    let [c0, c1, c2] = [&fx.revs[0], &fx.revs[1], &fx.revs[2]];
+    let first = GitStore::new(&store, fx.zan_git());
+    fx.checkout(&first, c2, &fx.path("a/dep"));
+    first.open(&remote).unwrap().fetch(c1, &remote).unwrap();
+    set_writable(store.root(), false);
+    if fs::write(store.root().join("probe"), b"").is_ok() {
+        // Root can write in each directory.
+        return;
+    }
+
+    let far = zan_git::RemoteUrl::parse("https://up.invalid/a", zan_git::Origin::User).unwrap();
+    for offline in [false, true] {
+        let store = fx.store("store");
+        let repos = GitStore::new(&store, fx.zan_git().offline(offline));
+        let repo = repos.open(&remote).unwrap();
+        let pkg = fx.path(&format!("b-{offline}/dep"));
+        fx.checkout(&repos, c2, &pkg);
+        assert_eq!(files(&pkg), files(&fx.path("a/dep")));
+        assert_works_alone(&fx, &pkg, c2);
+        assert!(!repo.make_pack(c2, &remote).unwrap());
+        assert_eq!(
+            repo.read_file(c2, "Dep/Extra.lean", &remote)
+                .unwrap()
+                .unwrap(),
+            b"def extra : Nat := 4\n"
+        );
+
+        // The store has the commit c1 but not its files, and nothing of the
+        // commit c0. zan can ask a remote on the disk also in offline mode.
+        let from = if offline { &far } else { &remote };
+        for rev in [c1, c0] {
+            let dir = fx.path(&format!("c-{offline}/dep"));
+            let err = repo.checkout(rev, &dir, &fx.url, from).unwrap_err();
+            let expected = if offline {
+                matches!(err, Error::Offline { .. })
+            } else {
+                matches!(err, Error::ReadOnly { .. })
+            };
+            assert!(expected, "{rev} {offline}: {err:?}");
+            assert!(!dir.exists());
+        }
+    }
+
+    // A repository that the store does not have at all.
+    let other = zan_git::RemoteUrl::parse(&format!("{}x", fx.url), zan_git::Origin::User).unwrap();
+    let store = fx.store("store");
+    let repos = GitStore::new(&store, fx.zan_git());
+    let err = repos.open(&other).unwrap().fetch(c2, &other).unwrap_err();
+    assert!(matches!(err, Error::ReadOnly { .. }), "{err:?}");
+    set_writable(store.root(), true);
 }

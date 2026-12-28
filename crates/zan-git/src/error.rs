@@ -144,6 +144,12 @@ pub enum Error {
     },
     /// zan could not take the lock of a store repository.
     Lock(zan_fs::LockError),
+    /// zan has to add data to a store repository, and it cannot write the
+    /// store.
+    ReadOnly {
+        /// The lock file of the repository.
+        path: PathBuf,
+    },
     /// A file operation failed.
     Fs(zan_fs::Error),
     /// The store failed, for example to publish a store tree.
@@ -224,6 +230,18 @@ impl Error {
         move |source| Error::Io { op, path, source }
     }
 
+    /// Whether zan cannot write the file or directory of this error.
+    pub(crate) fn is_not_writable(&self) -> bool {
+        match self {
+            Error::Lock(e) => e.is_not_writable(),
+            Error::Io { source, .. } => matches!(
+                source.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ),
+            _ => false,
+        }
+    }
+
     /// The zan error code for this error.
     pub fn code(&self) -> Code {
         match self {
@@ -242,6 +260,7 @@ impl Error {
             Error::Offline { .. } => Code::OfflineMissing,
             Error::Lock(zan_fs::LockError::Io(e)) | Error::Fs(e) => Code::of_io(e.io()),
             Error::Lock(_) => Code::LockTimeout,
+            Error::ReadOnly { .. } => Code::PermissionDenied,
             Error::Io { source, .. } => Code::of_io(source),
             Error::Store(e) => e.code(),
         }
@@ -304,6 +323,9 @@ impl Error {
                 diagnostic.hint("Run the same command once without --offline")
             }
             Error::Lock(zan_fs::LockError::Io(_)) => diagnostic.store_hint(),
+            Error::ReadOnly { .. } => diagnostic
+                .hint("Run `zan sync` in this project once as a user that can write the store")
+                .store_hint(),
             Error::Lock(_) => {
                 diagnostic.hint("Another zan process, or a git that a stopped zan left, fetches from this repository. Wait for it, or set ZAN_LOCK_TIMEOUT")
             }
@@ -350,6 +372,26 @@ fn git_code(stderr: &str) -> Code {
         Code::GitNotFound
     } else {
         Code::RequestFailed
+    }
+}
+
+impl NotInStore {
+    /// Writes what the store does not have of the repository `url`.
+    fn fmt_of(&self, url: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NotInStore::Refs => write!(f, "zan has no saved refs of {url}"),
+            NotInStore::Commit(rev) => {
+                write!(f, "the commit {rev} of {url} is not in the store")
+            }
+            NotInStore::Files(rev) => write!(
+                f,
+                "the store does not have all files of the commit {rev} of {url}"
+            ),
+            NotInStore::Lfs(rev) => write!(
+                f,
+                "the store does not have the Git LFS files of the commit {rev} of {url}"
+            ),
+        }
     }
 }
 
@@ -429,24 +471,16 @@ impl fmt::Display for Error {
                 limit.as_secs().div_ceil(60)
             ),
             Error::Offline { url, missing } => {
-                match missing {
-                    NotInStore::Refs => write!(f, "zan has no saved refs of {url}"),
-                    NotInStore::Commit(rev) => {
-                        write!(f, "the commit {rev} of {url} is not in the store")
-                    }
-                    NotInStore::Files(rev) => write!(
-                        f,
-                        "the store does not have all files of the commit {rev} of {url}"
-                    ),
-                    NotInStore::Lfs(rev) => write!(
-                        f,
-                        "the store does not have the Git LFS files of the commit {rev} of {url}"
-                    ),
-                }?;
+                missing.fmt_of(url, f)?;
                 f.write_str(", and offline mode is on")
             }
             Error::Exists { path } => write!(f, "`{}` exists", path.display()),
             Error::Lock(e) => e.fmt(f),
+            Error::ReadOnly { path } => write!(
+                f,
+                "the store does not have all of this package, and zan cannot write `{}`",
+                path.display()
+            ),
             Error::Fs(e) => e.fmt(f),
             Error::Store(e) => e.fmt(f),
             Error::Io { op, path, .. } => write!(f, "failed to {op} `{}`", path.display()),

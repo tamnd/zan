@@ -12,9 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zan_fs::LockFile;
-
 use crate::error::Error;
+use crate::lock::RepoLock;
 use crate::url::{RemoteUrl, Scheme};
 
 /// A version of git, for example `2.43.0`.
@@ -369,16 +368,16 @@ impl Git {
 
     /// Like [`Git::run`], for a git that writes what `lock` protects. git
     /// has a handle of the lock as its standard input, so the lock stays
-    /// held while git runs, also if zan is killed.
+    /// held while git runs, also if zan is killed. In a store that zan
+    /// cannot write, git only reads the store and has no handle.
     pub(crate) fn run_locked(
         &self,
         cmd: Command,
         op: &'static str,
         url: Option<&RemoteUrl>,
-        lock: &LockFile,
+        lock: &RepoLock,
     ) -> Result<Output, Error> {
-        let handle = lock.for_child().map_err(Error::io("open", lock.path()))?;
-        self.run_with_stdin(cmd, op, url, Stdio::from(handle))
+        self.run_with_stdin(cmd, op, url, lock.for_child()?)
     }
 
     /// Like [`Git::run`], and git reads `stdin`, for example a file.

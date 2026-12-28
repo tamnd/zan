@@ -15,6 +15,7 @@ use zan_fs::{LinkMode, LockFile, LockOptions};
 use zan_store::Store;
 
 use crate::error::Error;
+use crate::lock::RepoLock;
 use crate::repo::{BUCKET, GitStore, Repo, unique};
 use crate::rev::Rev;
 
@@ -128,7 +129,7 @@ impl Repo<'_> {
         &self,
         rev: &Rev,
         history: &[u8],
-        lock: &LockFile,
+        lock: &RepoLock,
     ) -> Result<RevPack, Error> {
         let staging = self
             .store()
@@ -156,7 +157,7 @@ impl Repo<'_> {
         rev: &Rev,
         history: &[u8],
         staging: &Path,
-        lock: &LockFile,
+        lock: &RepoLock,
     ) -> Result<RevPack, Error> {
         let git = self.store().git();
         // The HEAD of the store names a branch that does not exist. With
