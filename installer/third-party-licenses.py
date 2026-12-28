@@ -59,26 +59,34 @@ def metadata(target):
     return json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
 
 
-def linked(data):
-    """The packages that the program `zan` links, by their id."""
+def closure(data):
+    """The packages that the program `zan` links, by their id, and the ids of
+    the packages that each one needs. `sbom.py` uses this function too."""
     packages = {package["id"]: package for package in data["packages"]}
     nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
     root = next(p["id"] for p in packages.values() if p["name"] == "zan" and p["source"] is None)
-    seen = set()
+    seen = {}
     todo = [root]
     while todo:
         package = todo.pop()
         if package in seen:
             continue
-        seen.add(package)
+        needs = seen[package] = []
         for dep in nodes[package]["deps"]:
             # A kind of null is a normal dependency. The others are for
             # tests and for build scripts.
             if any(kind["kind"] is None for kind in dep["dep_kinds"]):
                 target = packages[dep["pkg"]]["targets"]
                 if not any("proc-macro" in t["kind"] for t in target):
-                    todo.append(dep["pkg"])
-    return {i: packages[i] for i in seen if packages[i]["source"] is not None}
+                    needs.append(dep["pkg"])
+        todo += needs
+    return {i: packages[i] for i in seen}, seen
+
+
+def linked(data):
+    """The packages of other people that the program `zan` links."""
+    packages, _ = closure(data)
+    return {i: package for i, package in packages.items() if package["source"] is not None}
 
 
 def license_files(directory):

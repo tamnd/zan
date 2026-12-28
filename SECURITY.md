@@ -29,6 +29,10 @@ The first command also writes the version, for example `zan 0.6.0`. The public k
 
 GitHub also keeps a record of the workflow that built each archive. Check it with `gh attestation verify <archive> --repo tamnd/zan`.
 
+## See what is in the program
+
+Each release after 0.5.0 has the file `zan.cdx.json`. It lists the crates that zan links, with their versions, licenses and checksums, in the [CycloneDX](https://cyclonedx.org) format. Most security scanners can read it, for example `grype sbom:zan.cdx.json`.
+
 ## Build a release yourself
 
 After 0.5.0 you can build the Linux archives of a release from the source and get the same files, byte for byte. You need the Ubuntu version that `.github/workflows/release.yml` names for the target, and for the `musl` targets the package `musl-tools`. The archive for x86-64, for example:

@@ -8,6 +8,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - Each release now has a signature, and `zan self update` checks it before it installs a new zan. You can check a download yourself with [minisign](https://jedisct1.github.io/minisign/) and the public key in `SECURITY.md`.
 - You can build the Linux archives of a release yourself and get the same files, byte for byte. `SECURITY.md` has the commands.
+- Each release now has a list of the crates in the program, `zan.cdx.json`. Security scanners can read it.
 - With `--json`, each command now ends with one `result` line, also after an error. It has `ok`, the exit code, the time, and in `data` what the command did. A script only has to read this last line.
 - zan warns about a key in `zan.toml` that it does not know, and names the nearest one. Before, a typo such as `allow-builds` did nothing and zan did not say so.
 - The preview build engine (`zan build --engine native`) also works with Lean v4.35.0, v4.37.0 and v4.38.0-rc2.
