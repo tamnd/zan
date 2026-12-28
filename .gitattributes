@@ -9,3 +9,5 @@ crates/*/tests/lake/** -text
 # The source of the probe is part of its cache key, so its bytes are the
 # same on each system.
 crates/zan-probe/probe/** -text
+# zan compares this file with the one it wrote into a project.
+crates/zan/src/export/zan.nix -text

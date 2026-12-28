@@ -197,6 +197,26 @@ impl Source {
         Ok(newest.max(current.clone()))
     }
 
+    /// The SHA-256 of the archive of `version` for `target`, from the
+    /// checksum file of the release.
+    pub fn checksum(
+        &self,
+        client: &Client,
+        version: &Version,
+        target: &str,
+    ) -> Result<Sha256, Error> {
+        let sums = client
+            .get(&self.file_url(version, "sha256.sum"))
+            .limit(MAX_SUMS)
+            .bytes()
+            .map_err(|e| match e.kind() {
+                ErrorKind::NotFound(_) => Error::UnknownVersion(version.to_string()),
+                _ => Error::Http(e),
+            })?;
+        let asset = archive_name(target);
+        find_checksum(&String::from_utf8_lossy(&sums), &asset).ok_or(Error::NoChecksum { asset })
+    }
+
     /// Download the archive of `version` for `target`, check it against the
     /// checksum file of the release and give the binary in it.
     pub fn download(
@@ -210,16 +230,7 @@ impl Source {
             _ => Error::Http(e),
         };
         let asset = archive_name(target);
-        let sums = client
-            .get(&self.file_url(version, "sha256.sum"))
-            .limit(MAX_SUMS)
-            .bytes()
-            .map_err(unknown)?;
-        let expected = find_checksum(&String::from_utf8_lossy(&sums), &asset).ok_or_else(|| {
-            Error::NoChecksum {
-                asset: asset.clone(),
-            }
-        })?;
+        let expected = self.checksum(client, version, target)?;
         let get = || {
             client
                 .get(&self.file_url(version, &asset))

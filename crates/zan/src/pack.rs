@@ -430,6 +430,46 @@ impl Mathlib {
         staging: &Path,
         out: &Output,
     ) -> Result<Self, Diagnostic> {
+        let Archives {
+            dir,
+            files,
+            project,
+            modules,
+            lock,
+        } = Archives::find(ws, store_root, out)?;
+        let size: u64 = files.values().sum();
+        let space = size.saturating_mul(TRIAL_SPACE).min(MAX_TRIAL_SPACE);
+        disk::check(staging, space, "the check of the build files")?;
+        let count = Count::new(modules.len(), out);
+        let start = out.elapsed_ms();
+        let result = trial(&project, &modules, &dir, leantar, staging, &|n| {
+            count.add(n);
+        });
+        count.clear();
+        result.map_err(|e| e.to_diagnostic())?;
+        Ok(Self {
+            dir,
+            files,
+            check_ms: out.elapsed_ms().saturating_sub(start),
+            _lock: lock,
+        })
+    }
+}
+
+/// The `.ltar` files that the sources need.
+pub(crate) struct Archives {
+    pub(crate) dir: PathBuf,
+    /// The size of each file, by the hash in its name.
+    pub(crate) files: BTreeMap<u64, u64>,
+    project: Project,
+    modules: Vec<hash::Module>,
+    /// Keeps `zan gc` from the files.
+    lock: Option<LockFile>,
+}
+
+impl Archives {
+    /// Find the file of each module in the store.
+    pub(crate) fn find(ws: &Path, store_root: &Path, out: &Output) -> Result<Self, Diagnostic> {
         let dir = cache_dir(store_root);
         // As in a get, only the directory of the store has the lock.
         let lock = if user_cache_dir().is_none() && dir.is_dir() {
@@ -464,21 +504,12 @@ impl Mathlib {
             )
             .hint("Run `zan cache get --force`, then run the same command again"));
         }
-        let size: u64 = files.values().sum();
-        let space = size.saturating_mul(TRIAL_SPACE).min(MAX_TRIAL_SPACE);
-        disk::check(staging, space, "the check of the build files")?;
-        let count = Count::new(hashes.modules.len(), out);
-        let start = out.elapsed_ms();
-        let result = trial(&project, &hashes.modules, &dir, leantar, staging, &|n| {
-            count.add(n);
-        });
-        count.clear();
-        result.map_err(|e| e.to_diagnostic())?;
         Ok(Self {
             dir,
             files,
-            check_ms: out.elapsed_ms().saturating_sub(start),
-            _lock: lock,
+            project,
+            modules: hashes.modules,
+            lock,
         })
     }
 }

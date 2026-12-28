@@ -743,12 +743,29 @@ pub enum PlatformArg {
 /// Subcommands of `zan export`.
 #[derive(Debug, Subcommand)]
 pub enum ExportCommand {
-    /// Write Nix expressions for the resolved workspace.
-    Nix {
-        /// Check that the files are current, and do not write them.
-        #[arg(long)]
-        check: bool,
-    },
+    /// Write `zan.nix`, a file that builds the project with Nix.
+    ///
+    /// The file has the SHA-256 of the Lean toolchain, of zan, and of the
+    /// packages with the build files of Mathlib, so a build with Nix gets
+    /// the same files each time. Run `nix-build zan.nix`, or import the
+    /// file from a flake. Write it again after each change of Lean or of a
+    /// package.
+    Nix(ExportNixArgs),
+}
+
+/// Arguments of `zan export nix`.
+#[derive(Debug, Args)]
+pub struct ExportNixArgs {
+    /// The file to write.
+    #[arg(long, value_name = "FILE", default_value = "zan.nix")]
+    pub out: PathBuf,
+    /// Check that the file is current, and do not write it.
+    #[arg(long)]
+    pub check: bool,
+    /// Copy the packages and the build files of Mathlib into this new
+    /// directory. The build in `zan.nix` runs this.
+    #[arg(long, value_name = "DIR", hide = true, conflicts_with_all = ["out", "check"])]
+    pub deps: Option<PathBuf>,
 }
 
 /// Arguments of `zan build`.
@@ -1392,7 +1409,7 @@ impl Command {
             Self::Outdated => ("outdated", None),
             Self::Vendor(_) => ("vendor", None),
             Self::Pack(args) => ("pack", args.command.as_ref().map(|_| "import")),
-            Self::Export(ExportCommand::Nix { .. }) => ("export", Some("nix")),
+            Self::Export(ExportCommand::Nix(_)) => ("export", Some("nix")),
             Self::Publish(_) => ("publish", None),
             Self::Build(_) => ("build", None),
             Self::Plan(_) => ("plan", None),

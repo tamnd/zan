@@ -44,6 +44,7 @@ const KEEPS: &[&str] = &[
     "pack",
     "pack import",
     "vendor",
+    "export nix",
     "plan",
     "self update",
     "self install",

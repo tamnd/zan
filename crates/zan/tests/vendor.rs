@@ -18,6 +18,8 @@ struct App {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     urls: BTreeMap<&'static str, String>,
+    /// More variables for zan.
+    vars: Vec<(&'static str, String)>,
     /// The value of `ZAN_SHARED_PACKAGES`.
     shared: Option<PathBuf>,
 }
@@ -38,6 +40,7 @@ impl App {
             _tmp: tmp,
             root,
             urls: BTreeMap::new(),
+            vars: Vec::new(),
             shared: None,
         };
         app.write(
@@ -166,6 +169,7 @@ impl App {
                 "LAKE_PKG_URL_MAP",
                 serde_json::to_string(&self.urls).unwrap(),
             )
+            .envs(self.vars.iter().map(|(name, value)| (name, value)))
             .output()
             .unwrap()
     }
@@ -444,6 +448,170 @@ fn a_record_cannot_name_a_directory_outside() {
         app.run(1, &["vendor"]);
         assert!(app.exists("home/.gitconfig"), "{name}");
         assert!(app.exists("ws/lakefile.toml"), "{name}");
+    }
+}
+
+/// `zan export nix`. The workflow `nix` runs Nix with such a file.
+#[cfg(unix)]
+mod nix {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+
+    use super::App;
+
+    const TARGETS: [&str; 4] = [
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+        "x86_64-apple-darwin",
+        "aarch64-apple-darwin",
+    ];
+
+    /// A server that answers each request with the checksum file of a
+    /// release of zan.
+    fn releases() -> String {
+        let sums: Vec<String> = TARGETS
+            .iter()
+            .zip(["1", "2", "3", "4"])
+            .map(|(target, digit)| format!("{}  zan-{target}.tar.gz\n", digit.repeat(64)))
+            .collect();
+        let sums = sums.concat();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let _ = lines
+                    .take_while(|l| l.as_ref().is_ok_and(|l| !l.is_empty()))
+                    .count();
+                let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length:";
+                let _ = write!(stream, "{head} {}\r\n\r\n{sums}", sums.len());
+            }
+        });
+        url
+    }
+
+    fn app() -> Option<App> {
+        let mut app = App::new()?;
+        app.vars.push(("ZAN_INSTALLER_DOWNLOAD_URL", releases()));
+        Some(app)
+    }
+
+    #[test]
+    fn the_file_has_a_pin_for_each_download() {
+        let Some(app) = app() else { return };
+        let text = app.run(1, &["export", "nix", "--check"]);
+        assert!(text.contains("zan.nix does not exist"), "{text}");
+        let text = app.ok(&["export", "nix"]);
+        assert!(text.contains("Wrote zan.nix for"), "{text}");
+        assert!(text.contains("with 2 packages\n"), "{text}");
+        assert!(!app.exists("ws/.lake/zan/vendor"));
+
+        let file = app.read("ws/zan.nix");
+        for part in [
+            "name = \"app\";",
+            "name = \"leanprover/lean4:v4.37.1\";",
+            "directory = \"leanprover--lean4---v4.37.1\";",
+            "mathlib = false;",
+            "src ? ./.,",
+            &format!("version = \"{}\";", env!("CARGO_PKG_VERSION")),
+            &format!("sha256 = \"{}\";", "1".repeat(64)),
+        ] {
+            assert!(file.contains(part), "{part}: {file}");
+        }
+        assert!(!file.contains("deps = null"), "{file}");
+        assert!(!file.contains('@'), "{file}");
+        for system in [
+            "x86_64-linux",
+            "aarch64-linux",
+            "x86_64-darwin",
+            "aarch64-darwin",
+        ] {
+            assert_eq!(
+                file.matches(&format!("{system} = {{")).count(),
+                2,
+                "{system}"
+            );
+        }
+
+        // With the same release of zan, a second run needs no network.
+        app.ok(&["--offline", "export", "nix", "--check"]);
+        app.ok(&["--offline", "export", "nix"]);
+        assert_eq!(app.read("ws/zan.nix"), file);
+    }
+
+    #[test]
+    fn a_new_commit_makes_the_file_old() {
+        let Some(app) = app() else { return };
+        app.ok(&["export", "nix"]);
+        let first = app.read("ws/zan.nix");
+        app.advance("a", "second\n");
+        let text = app.run(1, &["export", "nix", "--check"]);
+        assert!(text.contains("zan.nix is old"), "{text}");
+        assert_eq!(app.read("ws/zan.nix"), first);
+        app.ok(&["export", "nix"]);
+        app.ok(&["export", "nix", "--check"]);
+        assert_ne!(app.read("ws/zan.nix"), first);
+    }
+
+    #[test]
+    fn nix_gets_copies_that_need_no_git() {
+        let Some(app) = app() else { return };
+        app.ok(&["export", "nix", "--deps", "deps"]);
+        assert_eq!(app.read("ws/deps/packages/a/src/README"), "first\n");
+        assert!(!app.exists("ws/deps/packages/a/.git"));
+        assert!(!app.exists("ws/deps/mathlib"));
+        let overrides = app.json("ws/deps/package-overrides.json");
+        assert_eq!(
+            super::dirs(&overrides),
+            [("b", ".lake/nix/b"), ("a", ".lake/nix/a")]
+        );
+
+        // The build puts them into the project, and has no network.
+        app.remove("ws/.lake");
+        std::fs::create_dir(app.root.join("ws/.lake")).unwrap();
+        for (from, to) in [
+            ("packages", "nix"),
+            ("package-overrides.json", super::OVERRIDES),
+        ] {
+            let to = to.trim_start_matches(".lake/");
+            let from = app.root.join("ws/deps").join(from);
+            std::fs::rename(from, app.root.join("ws/.lake").join(to)).unwrap();
+        }
+        app.remove("up");
+        app.remove("cache");
+        app.ok(&["sync", "--offline", "--no-toolchain"]);
+        assert!(!app.exists("ws/.lake/packages"));
+    }
+
+    #[test]
+    fn a_file_of_the_user_stays() {
+        let Some(app) = app() else { return };
+        app.write("ws/default.nix", "{ }\n");
+        let text = app.run(1, &["export", "nix", "--out", "default.nix"]);
+        assert!(text.contains("is not a file of `zan export nix`"), "{text}");
+        assert_eq!(app.read("ws/default.nix"), "{ }\n");
+        app.run(1, &["export", "nix", "--out", "../zan.nix"]);
+
+        app.write("ws/nix/x", "");
+        app.ok(&["export", "nix", "--out", "nix/lean.nix"]);
+        let file = app.read("ws/nix/lean.nix");
+        assert!(file.contains("src ? ././..,"), "{file}");
+    }
+
+    #[test]
+    fn a_package_outside_the_project_stops_the_export() {
+        let Some(app) = app() else { return };
+        app.write("near/lakefile.toml", "name = \"near\"\n");
+        app.write("near/lean-toolchain", super::LEAN);
+        let text = app.read("ws/lakefile.toml");
+        app.write(
+            "ws/lakefile.toml",
+            &format!("{text}\n[[require]]\nname = \"near\"\npath = \"../near\"\n"),
+        );
+        app.ok(&["update"]);
+        let text = app.run(1, &["export", "nix"]);
+        assert!(text.contains("the package near is in `../near`"), "{text}");
     }
 }
 

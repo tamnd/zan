@@ -1,0 +1,61 @@
+name: nix
+
+# Build projects with a real Nix from the file of `zan export nix`. See
+# .github/nix/check.sh. The tests in crates/zan/tests/vendor.rs use no Nix.
+on:
+  pull_request:
+    paths:
+      - crates/zan/src/export.rs
+      - crates/zan/src/export/**
+      - .github/nix/**
+      - .github/workflows/nix.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+
+jobs:
+  nix:
+    name: zan export nix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      # On Linux, a program for Nix can only be a static one.
+      - name: Build zan
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y musl-tools
+            rustup target add x86_64-unknown-linux-musl
+            cargo build --release --locked -p zan --target x86_64-unknown-linux-musl
+            cp target/x86_64-unknown-linux-musl/release/zan "$RUNNER_TEMP/zan"
+          else
+            cargo build --release --locked -p zan
+            cp target/release/zan "$RUNNER_TEMP/zan"
+          fi
+          rm -rf target
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          nix_path: nixpkgs=channel:nixpkgs-unstable
+      # Mathlib is on Linux only, because that runner has the disk for it.
+      - run: bash .github/nix/check.sh "$RUNNER_TEMP/zan" v4.37.1 "$RUNNER_TEMP/nix" ${{ matrix.os == 'ubuntu-latest' && 'v4.37.1' || '' }}

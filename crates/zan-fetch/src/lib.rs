@@ -35,7 +35,8 @@ pub use extract::{ExtractOptions, Limits, MIN_MTIME, Summary, extract};
 pub use file::download_file;
 pub use rules::{Reason, Unsafe};
 pub use verify::{
-    HashingReader, ParseSha256Error, SNIFF_SIZE, Sha256, WINDOW_LOG_MAX, ZSTD_MAGIC, sniff,
+    HashingReader, HashingWriter, ParseSha256Error, SNIFF_SIZE, Sha256, WINDOW_LOG_MAX, ZSTD_MAGIC,
+    sniff,
 };
 
 use std::io::{self, BufReader, Read};
