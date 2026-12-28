@@ -45,7 +45,7 @@ use zan_manifest::Manifest;
 use zan_probe::SandboxAsk;
 use zan_store::{SharedDir, SharedSweep, Store, StoreLock, TOOL_RUNS, WorkDir};
 use zan_toolchain::Settings;
-use zan_version::{DEFAULT_ORIGIN, LeanRelease, Remote, ToolchainName};
+use zan_version::{DEFAULT_ORIGIN, LeanRelease, Pre, Remote, ToolchainName};
 
 use crate::gc_data::io_error;
 use crate::toolchain::{Context, open_store};
@@ -211,22 +211,35 @@ fn prepare(
     let remote = toolchain(&base, ask)?;
     let store = open_store(&cx.dirs)?;
 
-    let job = Job {
+    // The tag of a version is for the Lean release with the same name.
+    // A nightly, or the Lean of another repository, has no such tag.
+    let official = remote.origin == DEFAULT_ORIGIN && packed(&remote.release).is_some();
+    // zan chooses another version only for a tool that it knows.
+    let earlier = if official && ask.version.is_none() && ask.tool.known.is_some() {
+        patches_before(&remote.release)
+    } else {
+        Vec::new()
+    };
+    let mut job = Job {
         tool: &ask.tool,
         given: ask.version.as_deref(),
         version: ask.version.as_deref().unwrap_or(&remote.release),
         remote: &remote,
-        // The tag of a version is for the Lean release with the same name.
-        // A nightly, or the Lean of another repository, has no such tag.
-        exact: ask.version.is_some()
-            || (remote.origin == DEFAULT_ORIGIN && packed(&remote.release).is_some()),
+        earlier: &earlier,
+        exact: ask.version.is_some() || official,
         consent,
         store: &store,
         global: &base,
         out,
     };
-    let dir = job.dir();
+    let is_built = |version: &str| Job::program(&job.dir(version)).is_some();
+    if !is_built(job.version)
+        && let Some(built) = earlier.iter().find(|version| is_built(version))
+    {
+        job.version = built;
+    }
     let (lock, program) = loop {
+        let dir = job.dir(job.version);
         if job.exact
             && let Some(ready) = job.ready(&dir)?
         {
@@ -234,6 +247,7 @@ fn prepare(
         }
         match job.build(&dir)? {
             Built::Done => {}
+            Built::Earlier(at) => job.version = &earlier[at],
             Built::Stopped => return Ok(Prepared::End(Exit::Interrupted.into())),
             Built::Refused => {
                 out.summary("zan built nothing");
@@ -298,6 +312,8 @@ enum Built {
     Stopped,
     /// The user said no.
     Refused,
+    /// Nothing is built: the tool has only this version of [`Job::earlier`].
+    Earlier(usize),
 }
 
 /// What Lake builds.
@@ -323,6 +339,8 @@ struct Job<'a> {
     /// The tag or the commit.
     version: &'a str,
     remote: &'a Remote,
+    /// The versions that zan can use if there is no `version`.
+    earlier: &'a [String],
     /// The version can be used for this toolchain. If not, zan only looks
     /// for the versions that the user can choose.
     exact: bool,
@@ -334,11 +352,11 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
-    /// The place of the tool in the store.
-    fn dir(&self) -> SharedDir {
+    /// The place of this version of the tool in the store.
+    fn dir(&self, version: &str) -> SharedDir {
         self.store.shared_dir(
             &format!("{TOOL_RUNS}/{}", self.remote.dir_name()),
-            &self.tool.file_name(self.version),
+            &self.tool.file_name(version),
         )
     }
 
@@ -444,6 +462,9 @@ impl Job<'_> {
             commit
         } else {
             let refs = repo.ls_remote(&url).map_err(|e| e.to_diagnostic())?;
+            if let Some(at) = self.earlier(&refs) {
+                return Ok(Built::Earlier(at));
+            }
             self.commit_of_tag(&refs)?
         };
         let from = format!("  from {} at {}", self.tool.url(), commit.as_str());
@@ -585,6 +606,26 @@ impl Job<'_> {
             Some(_) => Err(error),
             None => Err(error.hint("Give the name of the executable with `--exe`")),
         }
+    }
+
+    /// The version to use in place of this one, if this one has no tag: a
+    /// tool often has no tag for a patch release of Lean, and the one for
+    /// the patch release before it works. The result is an index in
+    /// `earlier`.
+    fn earlier(&self, refs: &RemoteRefs) -> Option<usize> {
+        let has = |version: &str| {
+            let tag = format!("refs/tags/{version}");
+            refs.refs.iter().any(|r| r.name == tag)
+        };
+        if has(self.version) {
+            return None;
+        }
+        let at = self.earlier.iter().position(|version| has(version))?;
+        self.out.note(&format!(
+            "{} has no version `{}`, so zan uses its version `{}`",
+            self.tool.name, self.version, self.earlier[at]
+        ));
+        Some(at)
     }
 
     /// The commit of the tag with the name of the version.
@@ -797,6 +838,23 @@ fn is_plain(name: &str) -> bool {
         && encode(name).len() <= MAX_VERSION
 }
 
+/// The patch releases of Lean before the stable release `release`, with the
+/// newest one first: v4.36.1 and v4.36.0 for v4.36.2.
+fn patches_before(release: &str) -> Vec<String> {
+    match LeanRelease::parse(release) {
+        LeanRelease::Version {
+            major,
+            minor,
+            patch,
+            pre: Pre::Release,
+        } => (0..patch)
+            .rev()
+            .map(|patch| format!("v{major}.{minor}.{patch}"))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The versions next to `wanted` in `tags`: the newest one that is not
 /// newer, then the oldest one that is newer. If `wanted` is not a Lean
 /// version, `toolchain` is in its place. If that is no version too, the
@@ -993,6 +1051,14 @@ mod tests {
             ["v4.38.0-rc1"]
         );
         assert_eq!(nearest(&["x"], "v4.36.0", "v4.36.0"), [""; 0]);
+    }
+
+    #[test]
+    fn the_patch_releases_before() {
+        assert_eq!(patches_before("v4.36.2"), ["v4.36.1", "v4.36.0"]);
+        for release in ["v4.37.0", "v4.37.1-rc1", "nightly-2026-12-01", "x"] {
+            assert_eq!(patches_before(release), [""; 0], "{release}");
+        }
     }
 
     #[cfg(unix)]

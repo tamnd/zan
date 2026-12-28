@@ -190,16 +190,20 @@ def main():
 
     name = "no tag"
     (demo / "lean-toolchain").write_text(f"leanprover/lean4:{NO_TAG}\n")
-    stderr = fails(name, [zanx, "repl"], demo, "Z0404")
+    stderr = fails(name, [zanx, f"repl@{NO_TAG}"], demo, "Z0404")
     command = hint(name, stderr)
     check(name, command[1:], [f"repl@{TOOLCHAIN}"])
     stderr = fails(f"{name}, offline", command, demo, "Z0101", ZAN_OFFLINE="1")
     check(name, "without --offline" in stderr, True)
     stderr = fails(f"{name}, sandbox", command, demo, "Z0318", LAKE_SANDBOX="1")
     check(name, "without `LAKE_SANDBOX`" in stderr, True)
-    # These two hints say to run the same command again.
-    stderr = evaluates(f"{name}, hint", command, demo)
+    # These two hints say to run the same command again. With no version in
+    # the command, zan takes the one of the hint.
+    stderr = evaluates(f"{name}, no version", [zanx, "repl"], demo)
+    check(name, f"so zan uses its version `{TOOLCHAIN}`" in stderr, True)
     check(name, f"the source of repl {TOOLCHAIN} is for" in stderr, True)
+    stderr = evaluates(f"{name}, hint", command, demo)
+    check(name, "Building repl" in stderr, False)
 
     name = "a version that does not compile"
     stderr = fails(name, [zanx, f"+{OTHER}", f"repl@{OLD}"], empty, "Z0202")

@@ -480,6 +480,40 @@ fn a_missing_version_names_the_nearest_ones() {
 }
 
 #[test]
+fn a_patch_release_uses_the_version_before_it() {
+    let ws = Ws::new();
+    let name = "leanprover--lean4---v4.36.2";
+    let status = Command::new("cp")
+        .arg("-R")
+        .arg(ws.toolchain())
+        .arg(ws.toolchain().with_file_name(name))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    ws.write("demo/lean-toolchain", "leanprover/lean4:v4.36.2\n");
+    let output = ws.runs(&["repl"], "1");
+    let stderr = text(&output.stderr);
+    let note = "repl has no version `v4.36.2`, so zan uses its version `v4.36.0`";
+    assert!(stderr.contains(note), "{stderr}");
+
+    // The tool is built, so the next run needs no network.
+    let output = ws.run("demo", &["--offline", "tool", "run", "repl"]);
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(!text(&output.stderr).contains("no version"), "{output:?}");
+    assert_eq!(ws.builds(), 1);
+
+    // A version that the user gives must be there.
+    let stderr = ws.fails(&["repl@v4.36.2"], "Z0404");
+    assert!(stderr.contains("`zanx repl@v4.36.0`"), "{stderr}");
+
+    // The tool can get its version later.
+    ws.commit("2");
+    ws.git(&["tag", "v4.36.2"]);
+    ws.runs(&["repl@v4.36.2"], "2");
+    ws.runs(&["repl"], "2");
+}
+
+#[test]
 fn errors_go_to_stderr_and_nothing_is_built() {
     let ws = Ws::new();
     let zan = |args: &[&str], env: &[(&str, &str)]| {
