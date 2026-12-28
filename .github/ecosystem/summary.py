@@ -3,6 +3,7 @@
 Usage: python -I summary.py DIR COUNT
 
 DIR has one directory for each project, with the `result.json` of check.py.
+With only one project, the download of the artifacts puts the file in DIR.
 COUNT is the number of projects that ran.
 """
 
@@ -12,7 +13,8 @@ import sys
 
 
 def main():
-    results = [json.loads(f.read_text()) for f in sorted(pathlib.Path(sys.argv[1]).glob("*/result.json"))]
+    root = pathlib.Path(sys.argv[1])
+    results = [json.loads(f.read_text()) for f in sorted([*root.glob("result.json"), *root.glob("*/result.json")])]
     results.sort(key=lambda r: (["different", "both fail", "skipped", "same"].index(r["result"]), r["project"].lower()))
     count = int(sys.argv[2])
     kinds = {kind: sum(r["result"] == kind for r in results) for kind in ("same", "both fail", "skipped", "different")}

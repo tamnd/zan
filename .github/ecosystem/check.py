@@ -33,8 +33,14 @@ Lake finds nothing to do after its own build. A second `zan build` must not
 change a file.
 
 Some projects do not give the same files each time, also with only Lake. So
-when a file differs, Lake builds the project once more. A file that also
-differs between the two builds of Lake does not count.
+when a file differs, Lake builds the project once more, and its packages too
+if the file is of a package. If files of a few modules still differ, Lake
+builds only these modules some more times. A file that also differs between
+two builds of Lake does not count. OUT gets the traces of packages that
+differ.
+
+The engine of zan runs without the object cache of zan, so that it compiles
+each C file. The cache has its own check, object-cache.yml.
 
 The result is one of these:
 
@@ -56,6 +62,7 @@ import signal
 import subprocess
 import sys
 import time
+import zlib
 
 # zan gives its own answers from this Lean version.
 OLDEST = 30
@@ -65,6 +72,10 @@ FALLBACK = "Lake does the build, not the engine of zan: "
 BUILT = re.compile(r"^\S+ (?:\[\d+/\d+\] )?(?:\(Optional\) )?(?:Built|Building) (\S+)", re.MULTILINE)
 FAILED = re.compile(r"^- (\S+)$", re.MULTILINE)
 SHOWN = 40
+# How often Lake builds a module again whose files differ, and for how many.
+ROUNDS = 8
+MODULES = 5
+MODULE_FILE = re.compile(r"\./(?:lib/lean|ir)/([\w/]+)\.[a-z.]+")
 
 
 class Skip(Exception):
@@ -80,6 +91,11 @@ def trace_facts(file):
     if not isinstance(trace, dict):
         return None, True
     return trace.get("depHash"), bool(trace.get("inputs"))
+
+
+def digest_of(file):
+    with open(file, "rb") as data:
+        return hashlib.file_digest(data, "blake2b").hexdigest()[:32]
 
 
 def same(one, two):
@@ -102,6 +118,7 @@ class Check:
         self.out = pathlib.Path(args.out).resolve()
         self.start, self.case = self.work / "start", self.work / "case"
         self.faults = []
+        self.texts = {}
         self.result = {"project": self.project}
 
     # The three sides.
@@ -113,7 +130,13 @@ class Check:
             self.clone()
             lake = self.lake_side()
             zan = self.zan_side(lake)
-            self.engine_side(lake, zan)
+            try:
+                engine = self.engine_side(zan)
+            finally:
+                # After the engine, because this can build the project again.
+                self.compare("zan build", "zan", lake, zan)
+            if engine:
+                self.compare("the engine", "engine", lake, engine)
             self.result["result"] = "different" if self.faults else "same" if lake["build"] == 0 else "both fail"
         except Skip as e:
             self.result["result"] = "skipped"
@@ -150,13 +173,14 @@ class Check:
         self.need([self.zan, "toolchain", "install", toolchain], self.start)
         self.lake = pathlib.Path(self.need([self.zan, "toolchain", "which", "lake"], self.start).strip())
 
-    def lake_side(self):
+    def lake_build(self, name):
+        """Build a new copy of the project with Lake."""
         self.fresh()
         env = self.lake_env()
         first = set()
         if self.mathlib:
             for tries in range(3):
-                code, log = self.call("lake", [self.lake, "exe", "cache", "get"], env)
+                code, log = self.call(name, [self.lake, "exe", "cache", "get"], env)
                 # Lake compiles the program that gets the files.
                 first |= set(BUILT.findall(log))
                 if code == 0:
@@ -164,13 +188,18 @@ class Check:
                 time.sleep(30 * (tries + 1))
             else:
                 raise Skip("`lake exe cache get` failed three times")
-        side = self.build("lake", [self.lake, "build"], env)
+        side = self.build(name, [self.lake, "build"], env)
         if side["build"] != 0:
             # Lake can fail because a server did not answer.
-            again = self.build("lake", [self.lake, "build"], env)
+            again = self.build(name, [self.lake, "build"], env)
             again["built"] |= side["built"]
             side = again
         side["built"] |= first
+        return side
+
+    def lake_side(self):
+        side = self.lake_build("lake")
+        env = self.lake_env()
         side["no-build"] = self.no_build()
         side["test"] = None
         if self.call("lake", [self.lake, "check-test"], env)[0] == 0:
@@ -215,29 +244,28 @@ class Check:
             side["test"], _ = self.call("zan", [self.zan, "test", *command[2:]], env)
         side["git"] = self.changed()
         self.keep("zan")
-        self.compare("zan build", lake, side)
         return side
 
-    def engine_side(self, lake, zan):
+    def engine_side(self, zan):
         if self.tag not in ENGINE:
             self.result["engine"] = "does not know this Lean version"
-            return
+            return None
         shutil.rmtree(self.case / ".lake" / "build", ignore_errors=True)
         command = [self.zan, "build", "--engine", "native"]
         if self.result.get("asked"):
             command.append("--allow-build=all")
-        side = self.build("engine", command, self.zan_env())
+        side = self.build("engine", command, self.zan_env() | {"ZAN_OBJECT_CACHE": "0"})
         why = next((x.split(FALLBACK, 1)[1] for x in side["log"].splitlines() if FALLBACK in x), None)
         self.result["engine"] = f"Lake did the build: {why}" if why else "built"
         side["no-build"] = self.no_build()
         # The tests and the clones are those of the side before.
         side["test"], side["git"] = zan["test"], zan["git"]
         self.keep("engine")
-        self.compare("the engine", lake, side)
+        return side
 
     # The comparison.
 
-    def compare(self, who, lake, zan):
+    def compare(self, who, name, lake, zan):
         for key, what in (("build", "the build"), ("test", "the tests"), ("no-build", "`lake build --no-build`")):
             if lake[key] != zan[key]:
                 self.faults.append(f"{who}: {what} ended with {zan[key]}, and with {lake[key]} for Lake")
@@ -256,8 +284,11 @@ class Check:
             # Lake stops at the first error, so what is there differs.
             differ = {f for f in differ if f in one and f in two}
         if differ:
-            differ -= self.unstable(lake)
+            differ -= self.unstable(lake, any(not f.startswith("./") for f in differ))
+            differ -= self.repeat(lake, differ)
         if differ:
+            for side, files in (("lake", lake), (name, zan)):
+                self.keep_texts(side, files, differ)
             shown = {f: "only Lake" if f not in two else "only zan" if f not in one else "other bytes" for f in sorted(differ)[:SHOWN]}
             self.faults.append(f"{who}: {len(differ)} files differ: {json.dumps(shown)}")
         missing = {f for f in one.keys() - two.keys() if not f.startswith("./")}
@@ -267,16 +298,50 @@ class Check:
             "examples": sorted(missing)[:5] + sorted(extra)[:5],
         }
 
-    def unstable(self, lake):
+    def unstable(self, lake, packages):
         """The files that two builds of Lake from the same source do not make
-        the same."""
-        if "twice" not in lake:
-            shutil.rmtree(self.case / ".lake" / "build", ignore_errors=True)
-            again = self.build("lake-again", [self.lake, "build"], self.lake_env())
+        the same. With `packages`, build the packages again too."""
+        kind = "all twice" if packages else "twice"
+        if kind not in lake:
+            if packages:
+                again = self.lake_build("lake-again")
+            else:
+                shutil.rmtree(self.case / ".lake" / "build", ignore_errors=True)
+                again = self.build("lake-again", [self.lake, "build"], self.lake_env())
             one, two = lake["files"], again["files"]
-            lake["twice"] = {f for f in one.keys() | two.keys() if f.startswith("./") and one.get(f) != two.get(f)}
-            self.result["unstable"] = sorted(lake["twice"])[:SHOWN]
-        return lake["twice"]
+            own = {f for f in one.keys() | two.keys() if f.startswith("./") and one.get(f) != two.get(f)}
+            others = {f for f in one.keys() & two.keys() if packages and not same(one[f], two[f])}
+            lake[kind] = own | others
+            self.keep_texts("lake", lake, others)
+            self.keep_texts("lake-again", again, others)
+            self.result["unstable"] = sorted(lake[kind])[:SHOWN]
+        return lake[kind]
+
+    def repeat(self, lake, files):
+        """The files of modules in `files` that Lake does not make the same
+        when it builds only these modules again."""
+        modules = {f: m[1] for f in files if (m := MODULE_FILE.fullmatch(f)) and f in lake["files"]}
+        names = sorted(set(modules.values()))
+        if not 1 <= len(names) <= MODULES:
+            return set()
+        root = self.case / ".lake" / "build"
+        seen = {f: {lake["files"][f]} for f in modules}
+        for _ in range(ROUNDS):
+            for name in names:
+                for folder in ("lib/lean", "ir"):
+                    for old in (root / folder / name).parent.glob(pathlib.PurePath(name).name + ".*"):
+                        old.unlink()
+            targets = ["+" + name.replace("/", ".") for name in names]
+            if self.call("lake-again", [self.lake, "build", *targets], self.lake_env())[0] != 0:
+                break
+            for file, digests in seen.items():
+                if (root / file).is_file():
+                    digests.add(digest_of(root / file))
+            if all(len(digests) > 1 for digests in seen.values()):
+                break
+        found = {f for f, digests in seen.items() if len(digests) > 1}
+        self.result["unstable"] = sorted({*self.result.get("unstable", []), *found})[:SHOWN]
+        return found
 
     # Commands and files.
 
@@ -334,10 +399,13 @@ class Check:
 
     def build(self, name, args, env):
         code, log = self.call(name, args, env)
+        self.texts = {}
+        files, texts = self.digests(), self.texts
+        self.texts = {}
         tail = log.rpartition("Some required targets logged failures:")[2] if code else ""
         return {
             "build": code, "log": log, "failed": set(FAILED.findall(tail)), "built": set(BUILT.findall(log)),
-            "files": self.digests(),
+            "files": files, "texts": texts,
         }
 
     def no_build(self):
@@ -369,10 +437,11 @@ class Check:
                 for file in files:
                     full = pathlib.Path(folder) / file
                     if full.is_file():
-                        with open(full, "rb") as data:
-                            digest = hashlib.file_digest(data, "blake2b").hexdigest()[:32]
+                        digest = digest_of(full)
                         if start != "./" and file.endswith(".trace"):
                             digest = (digest, *trace_facts(full))
+                            # To show a difference.
+                            self.texts[start + full.relative_to(root).as_posix()] = zlib.compress(full.read_bytes())
                         found[start + full.relative_to(root).as_posix()] = digest
         return found
 
@@ -383,6 +452,14 @@ class Check:
             target = self.out / "traces" / name / file.relative_to(root)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, target)
+
+    def keep_texts(self, name, side, files):
+        """Copy the traces of packages in `files` to OUT."""
+        for file in sorted(files)[:SHOWN]:
+            if file in side["texts"]:
+                target = self.out / "differ" / name / file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zlib.decompress(side["texts"][file]))
 
 
 def main():
