@@ -2991,8 +2991,12 @@ fn libs_of_rc2(home: &Home, githash: &str) -> PathBuf {
     toolchain
 }
 
-/// A built probe for `githash` that names the package as `--name` says.
-/// Gives the directory of all probes and the directory of this probe.
+/// The `require` of mathlib, as the probe writes it.
+const MATHLIB_REQUIRE: &str = r#"{"name":"mathlib","scope":"leanprover-community","version":null,"src":null,"options":{},"static":true,"pos":null}"#;
+
+/// A built probe for `githash` that names the package as `--name` says. The
+/// package `p` requires mathlib. Gives the directory of all probes and the
+/// directory of this probe.
 fn named_probe(home: &Home, githash: &str) -> (PathBuf, PathBuf) {
     let epoch = zan_probe::for_githash(githash).unwrap();
     let probes = home.root.join("cache/tools-v1/probe");
@@ -3008,9 +3012,18 @@ fn named_probe(home: &Home, githash: &str) -> (PathBuf, PathBuf) {
         .replace(
             r#""package":{"name":"p"}"#,
             r#""package":{"name":"'"$name"'"}"#,
-        );
+        )
+        .replace(
+            ": > \"$out\"\n",
+            &format!(
+                ": > \"$out\"\nrequires=\n[ \"$name\" = p ] && requires='{MATHLIB_REQUIRE}'\n"
+            ),
+        )
+        .replace(r#""requires":[]"#, r#""requires":['"$requires"']"#);
     assert!(text_of_probe.contains("--name) name=$2"), "{text_of_probe}");
     assert!(text_of_probe.contains("\"$name\""), "{text_of_probe}");
+    assert!(text_of_probe.contains("requires='{"), "{text_of_probe}");
+    assert!(text_of_probe.contains("\"$requires\""), "{text_of_probe}");
     home.program_file(
         dir.join("zan-probe")
             .strip_prefix(&home.root)
@@ -3137,7 +3150,10 @@ fn the_build_gate_does_not_compile_the_probe_after_lake_checks_out() {
     let home = Home::new();
     let project = home.dir("p");
     home.file("p/lean-toolchain", "v4.38.0-rc2\n");
-    home.file("p/lakefile.toml", "name = \"p\"\n");
+    home.file(
+        "p/lakefile.toml",
+        "name = \"p\"\n\n[[require]]\nname = \"mathlib\"\nscope = \"leanprover-community\"\n",
+    );
     // With no extension, Lake takes `lakefile.lean`, else `lakefile.toml`.
     home.file(
         "p/lake-manifest.json",

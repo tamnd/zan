@@ -257,8 +257,9 @@ struct Read {
 }
 
 /// The workspace of `zan-trace` for the workspace that `ws` loaded, with
-/// the root first, then the packages of the manifest, as Lake orders them
-/// from v4.36.0. `outputs` are the outputs of the probe ([`Reader`]).
+/// the root first, then the packages of the manifest that Lake loads
+/// ([`zan_workspace::Workspace::used`]), as Lake orders them from v4.36.0.
+/// `outputs` are the outputs of the probe ([`Reader`]).
 ///
 /// # Errors
 ///
@@ -303,7 +304,7 @@ pub fn load<S: BuildHasher>(
         hidden: first.hidden,
         ..targets_of(root, None)
     }];
-    for pkg in &ws.packages {
+    for pkg in ws.used() {
         let name = &pkg.entry.name;
         if !matches!(pkg.state, PackageState::Read { .. }) {
             return Err(Error::new(format!(

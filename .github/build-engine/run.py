@@ -26,6 +26,9 @@ The cases:
   must build some modules and find the others up to date.
 - error: a module does not compile. Its importers are not built, and the
   other modules are.
+- package not required: the `require` of a package is in a condition of
+  `lakefile.lean` that is false, and the manifest still has its entry. Lake
+  does not load the package, so it must not be in `LEAN_PATH`.
 - warning: a module logs a warning. After the build, `lake build --wfail`
   must give the same exit code on both trees.
 
@@ -292,6 +295,21 @@ EXE_MODULES = {
 }
 
 
+CONDITION_LAKEFILE = """import Lake
+open Lake DSL
+
+package w
+
+require dep from "../dep"
+
+meta if get_config? extra = some "on" then
+require extra from "../extra"
+
+@[default_target]
+lean_lib W
+"""
+
+
 def write_dep(dir, toolchain):
     write(dir / "lakefile.toml", 'name = "dep"\n\n[[lean_lib]]\nname = "Dep"\n')
     write(dir / "Dep.lean", "module\n\npublic def depVal : Nat := 3\n")
@@ -339,6 +357,19 @@ def error_main(case):
     (case / "w" / "Main.lean").write_text('def main : IO Unit := "text"\n')
 
 
+def condition(case):
+    w = case / "w"
+    (w / "lakefile.toml").unlink()
+    write(w / "lakefile.lean", CONDITION_LAKEFILE)
+    write(case / "extra" / "lakefile.toml", 'name = "extra"\n\n[[lean_lib]]\nname = "Extra"\n')
+    write(case / "extra" / "Extra.lean", "def extra : Nat := 1\n")
+    path = w / "lake-manifest.json"
+    manifest = json.loads(path.read_text())
+    [dep] = manifest["packages"]
+    manifest["packages"].append(dep | {"name": "extra", "dir": "../extra"})
+    write(path, json.dumps(manifest, indent=1) + "\n")
+
+
 def extern(case, attribute):
     """Give `W.C`, which only `tool` needs, a function in C."""
     text = f"""import W.A
@@ -368,6 +399,7 @@ CASES = [
     ("clean", None, None),
     ("edit", None, edit_b),
     ("error", error_d, None),
+    ("package not required", condition, None),
     ("warning", warn_d, None),
 ]
 

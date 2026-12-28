@@ -15,6 +15,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - If a lakefile ran too long or needed too much memory, the message of zan named a setting that does not exist. It now tells you how to see what the lakefile does.
 - `zan sync` removed packages from `lake-manifest.json` if their `require` is in a condition of `lakefile.lean`, such as `meta if get_config? env = some "dev"`. It now keeps them, as Lake does.
+- The preview build engine also gave Lean the paths of such packages when the condition was false. Lake leaves them out, and now zan does too.
 
 ## 0.5.0 - 2026-12-28
 

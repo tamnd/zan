@@ -140,11 +140,11 @@ pub(crate) fn lint_targets(
     LintTargets { targets, script }
 }
 
-/// The packages of the workspace, with the root first. `outputs` has the
+/// The packages that Lake loads, with the root first. `outputs` has the
 /// output of the probe by the directory of the package.
 pub(crate) fn packages(ws: &Workspace, outputs: &HashMap<String, ProbeOutput>) -> Vec<Package> {
     let root = Package::new(&ws.config.name, ws.lang, outputs.get("."));
-    let others = ws.packages.iter().map(|p| {
+    let others = ws.used().into_iter().map(|p| {
         let lang = match &p.state {
             PackageState::Read { lang, .. } => *lang,
             _ => ConfigLang::Lean,
