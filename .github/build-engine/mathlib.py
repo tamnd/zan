@@ -27,8 +27,10 @@ No build may change a file of another module. The engine must do the build:
 the script fails when zan gives it to Lake.
 
 The script measures the time of both builds, and once a second the memory of
-all their processes. `--mem` goes to zan, and the script fails when zan used
-more than that.
+all their processes. `--mem` goes to zan. zan never stops a process to get its
+memory, so a module that needs more than zan expected can go over the limit.
+That is only a number in the report. The script fails when zan started a
+process that did not fit.
 
 It also compares the files of Lake with the ones from the cache,
 which another computer built. That is only a number in the report.
@@ -95,13 +97,16 @@ class Memory(threading.Thread):
         super().__init__(daemon=True)
         self.peak = 0
         # For each look: the processes, the private memory of all, the files
-        # of all (each page one time), the files of the largest one.
+        # of all (each page one time), the files of the largest one, and
+        # the private memory that these processes had when the last one of
+        # them started.
         self.looks = []
         # The seconds in which no two looks gave the same.
         self.unsteady = 0
         self.stop = threading.Event()
 
     def run(self):
+        at_start = {}
         while not self.stop.wait(1.0):
             before = self.look()
             for _ in range(self.TRIES):
@@ -113,20 +118,23 @@ class Memory(threading.Thread):
                 self.unsteady += 1
                 continue
             _, private, files, largest = now
-            self.looks.append((len(now[0]), private // 1024, files // 1024, largest // 1024))
+            if now[0].keys() - at_start.keys():
+                at_start = now[0]
+            known = sum(at_start[pid] for pid in now[0])
+            self.looks.append((len(now[0]), private // 1024, files // 1024, largest // 1024, known // 1024))
             self.peak = max(self.peak, (private + files) * 1024)
 
     @staticmethod
     def same(one, two):
         """The same processes, and sums that are at most 1% apart."""
         a, b = one[1] + one[2], two[1] + two[2]
-        return one[0] == two[0] and abs(a - b) * 100 <= max(a, b)
+        return one[0].keys() == two[0].keys() and abs(a - b) * 100 <= max(a, b)
 
     @staticmethod
     def look():
-        """The processes, and in KiB the private memory, the files, and the
-        files of the largest process."""
-        pids, private, files, largest = set(), 0, 0, 0
+        """In KiB: the private memory of each process, the sum of it, the
+        files, and the files of the largest process."""
+        pids, private, files, largest = {}, 0, 0, 0
         for pid in filter(str.isdigit, os.listdir("/proc")):
             try:
                 name = pathlib.Path(f"/proc/{pid}/comm").read_text().strip()
@@ -134,7 +142,7 @@ class Memory(threading.Thread):
                     text = pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text()
                     kib = {m[1]: int(m[2]) for m in re.finditer(r"^(\w+): +(\d+) kB", text, re.M)}
                     parts = kib["Pss_Anon"] + kib["Pss_Shmem"], kib["Pss_File"]
-                    pids.add(pid)
+                    pids[pid] = parts[0]
                     private += parts[0]
                     files += parts[1]
                     largest = max(largest, kib["Rss"] - kib["Anonymous"])
@@ -146,6 +154,14 @@ class Memory(threading.Thread):
     def end(self):
         self.stop.set()
         self.join()
+
+
+def too_much(looks, limit):
+    """The looks with more MiB than `limit`, and those of them that zan could
+    avoid. It cannot avoid one when a process runs alone, or when all fits
+    without the memory that the processes took after the last start."""
+    over = [x for x in looks if x[1] + x[2] > limit]
+    return over, [x for x in over if x[0] > 1 and min(x[1], x[4]) + x[2] > limit]
 
 
 def size(text):
@@ -163,7 +179,7 @@ class Part:
         self.zan, self.tag, self.out = zan, args.tag, out
         self.zan_first = args.shard % 2 == 0
         self.mem = ["--mem", args.mem] if args.mem else []
-        self.peak = 0
+        self.peak, self.looks = 0, []
         self.root = work / "mathlib"
         self.saved = work / "saved"
         self.saved.mkdir(parents=True)
@@ -280,7 +296,7 @@ class Part:
         done = real.run(command, cwd=self.root, env=env, check=False, timeout=4 * 3600)
         seconds = time.monotonic() - start
         memory.end()
-        self.peak = memory.peak
+        self.peak, self.looks = memory.peak, memory.looks
         with open(self.out / "memory.jsonl", "a", encoding="utf-8") as file:
             file.write(json.dumps({"who": who, "modules": len(names), "unsteady": memory.unsteady, "MiB": memory.looks}) + "\n")
         log = done.stdout + done.stderr
@@ -322,11 +338,11 @@ class Part:
         self.accepted("with the files of the cache")
         self.take(names, "cache")
         others = self.others()
-        seconds, peak = {}, {}
+        seconds, peak, looks = {}, {}, {}
         for use_zan in (self.zan_first, not self.zan_first):
             side = "zan" if use_zan else "lake"
             seconds[side] = self.build(names, use_zan)
-            peak[side] = self.peak // MIB
+            peak[side], looks[side] = self.peak // MIB, self.looks
             if self.others() != others:
                 raise real.Failure(f"{side} changed files of other modules")
             self.take(names, side)
@@ -334,8 +350,13 @@ class Part:
         result["peak MiB"] = peak
         if self.mem:
             result["limit MiB"] = size(self.mem[1]) // MIB
-            if peak["zan"] > result["limit MiB"]:
-                result["faults"].append(f"the build of zan used {peak['zan']} MiB, more than --mem {self.mem[1]}")
+            result["over the limit"] = {}
+            for side in looks:
+                over, avoidable = too_much(looks[side], result["limit MiB"])
+                result["over the limit"][side] = len(over)
+                if side == "zan" and avoidable:
+                    most = max(x[1] + x[2] for x in avoidable)
+                    result["faults"].append(f"zan started a process that did not fit: {most} MiB, --mem {self.mem[1]}")
         result["files"] = sum(len(self.kept(n, "lake")) for n in names)
         if any(not self.kept(n, "lake") for n in names):
             raise real.Failure("Lake wrote no files for a module")
