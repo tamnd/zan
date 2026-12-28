@@ -93,10 +93,30 @@ impl Paths {
         files
     }
 
-    /// `Module.clearOutputArtifacts`: remove the artifacts, then their
-    /// `.hash` files.
+    /// Remove the artifacts, then their `.hash` files.
     pub(crate) fn clear(&self) -> io::Result<()> {
-        let files = [
+        self.clear_artifacts()?;
+        self.clear_hashes()
+    }
+
+    /// `Module.clearOutputArtifacts`.
+    pub(crate) fn clear_artifacts(&self) -> io::Result<()> {
+        for file in self.artifacts() {
+            remove_if_exists(Path::new(file))?;
+        }
+        Ok(())
+    }
+
+    /// `Module.clearOutputHashes`.
+    pub(crate) fn clear_hashes(&self) -> io::Result<()> {
+        for file in self.artifacts() {
+            remove_if_exists(Path::new(&hash_path(file)))?;
+        }
+        Ok(())
+    }
+
+    fn artifacts(&self) -> [&str; 9] {
+        [
             &self.ltar,
             &self.olean,
             &self.olean_server,
@@ -106,14 +126,7 @@ impl Paths {
             &self.ir,
             &self.c,
             &self.bc,
-        ];
-        for file in files {
-            remove_if_exists(Path::new(file))?;
-        }
-        for file in files {
-            remove_if_exists(Path::new(&hash_path(file)))?;
-        }
-        Ok(())
+        ]
     }
 }
 

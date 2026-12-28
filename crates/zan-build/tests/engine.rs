@@ -442,10 +442,16 @@ fn a_file_with_no_module_header_has_the_warnings_of_lake() {
     assert_eq!(outcome, result(4, 0));
     assert!(!events.iter().any(|e| shown(&e.2)), "{events:?}");
 
-    config.profile = Profile::for_tag("v4.36.0").unwrap();
-    work.write("App.lean", "import App.B\n\n");
-    run(&config);
-    assert_eq!(count("App"), 0);
+    for (tag, text) in [
+        ("v4.35.0", "import App.B\n\n"),
+        ("v4.36.0", "import App.B\n\n\n"),
+        ("v4.38.0-rc2", "import App.B\n\n\n\n"),
+    ] {
+        config.profile = Profile::for_tag(tag).unwrap();
+        work.write("App.lean", text);
+        run(&config);
+        assert_eq!(count("App"), 0, "{tag}");
+    }
 }
 
 #[test]
@@ -501,12 +507,38 @@ fn a_small_limit_runs_one_lean_at_a_time() {
     }
 }
 
+/// Lake v4.35.0 removes the `.hash` files only after `lean` made the new
+/// files.
+#[test]
+fn a_failure_leaves_the_hash_files_of_v4_35() {
+    let hash = ".lake/build/lib/lean/App.olean.hash";
+    for (tag, kept) in [("v4.35.0", true), ("v4.36.0", false), ("v4.37.1", false)] {
+        let work = Work::new(&[("App.lean", "one\n")]);
+        let mut config = work.config(&["App"], 1);
+        config.profile = Profile::for_tag(tag).unwrap();
+        assert_eq!(run(&config).0, done(0, 1, 0, 0), "{tag}");
+        let old = work.read(hash);
+        work.write("App.lean", "FAIL\n");
+        assert_eq!(run(&config).0, done(0, 0, 1, 0), "{tag}");
+        assert_eq!(work.exists(hash), kept, "{tag}");
+        assert!(!work.exists(".lake/build/lib/lean/App.olean"), "{tag}");
+        work.write("App.lean", "two\n");
+        assert_eq!(run(&config).0, done(0, 1, 0, 0), "{tag}");
+        assert_ne!(work.read(hash), old, "{tag}");
+    }
+}
+
 /// A process that stops while `lean` runs must not leave the old trace: it
 /// would match again with the old source, but not with the new files.
 #[test]
 fn the_old_trace_is_away_while_lean_runs() {
     let trace = ".lake/build/lib/lean/App.trace";
-    for (tag, kept) in [("v4.36.0", true), ("v4.37.1", false)] {
+    for (tag, kept) in [
+        ("v4.35.0", true),
+        ("v4.36.0", true),
+        ("v4.37.1", false),
+        ("v4.38.0-rc2", false),
+    ] {
         let work = Work::new(&[("App.lean", "one\n")]);
         let mut config = work.config(&["App"], 1);
         config.profile = Profile::for_tag(tag).unwrap();

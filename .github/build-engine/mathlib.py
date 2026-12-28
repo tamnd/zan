@@ -60,7 +60,7 @@ MIB = 1024 * 1024
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("zan")
-    parser.add_argument("tag", choices=["v4.36.0", "v4.37.1"])
+    parser.add_argument("tag", choices=["v4.35.0", "v4.36.0", "v4.37.0", "v4.37.1", "v4.38.0-rc2"])
     parser.add_argument("shard", type=int)
     parser.add_argument("shards", type=int)
     parser.add_argument("work")

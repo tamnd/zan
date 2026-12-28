@@ -1087,7 +1087,8 @@ mod tests {
     fn an_up_to_date_widget_job_enters_the_engine() {
         let dir = widget_package();
         let mut lib = widget_library(dir.path());
-        for epoch in [zan_trace::Epoch::V4_36, zan_trace::Epoch::V4_37] {
+        for tag in zan_build::Profile::tags() {
+            let epoch = zan_build::Profile::for_tag(tag).unwrap().epoch;
             assert_eq!(library_job(&lib, epoch, false), Ok(Some(JOB)));
         }
         lib.known_dep = None;

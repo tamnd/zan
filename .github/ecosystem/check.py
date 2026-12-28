@@ -59,7 +59,7 @@ import time
 
 # zan gives its own answers from this Lean version.
 OLDEST = 30
-ENGINE = ("v4.36.0", "v4.37.1")
+ENGINE = ("v4.35.0", "v4.36.0", "v4.37.0", "v4.37.1", "v4.38.0-rc2")
 REFUSED = "Z0201"
 FALLBACK = "Lake does the build, not the engine of zan: "
 BUILT = re.compile(r"^\S+ (?:\[\d+/\d+\] )?(?:\(Optional\) )?(?:Built|Building) (\S+)", re.MULTILINE)

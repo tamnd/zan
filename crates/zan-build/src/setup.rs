@@ -6,6 +6,8 @@
 //! `.exported` for a module file and `.private` for other files. In v4.36.0
 //! Lake calls it with `nonModule := !isModule`, and in v4.37.1 with
 //! `importLevel isModule (inServer := false)`. Both give the same level.
+//! From v4.38, a module file gets only the `.olean` of a plain import
+//! (`elabOnlyImports`).
 //! [`zan_trace::setup::trans_import_arts`] has the walk.
 
 use std::collections::HashMap;
@@ -17,19 +19,23 @@ use zan_trace::{LeanOptions, OptionValue};
 
 /// The text of the setup file of the module `name`, or the reason why the
 /// engine does not write it. `found` has each module of the build.
+/// `elab_only` says that Lake has `elabOnlyImports`.
 pub(crate) fn setup_file(
     name: &Name,
     package_id: Option<&str>,
     header: &Header,
     options: &LeanOptions,
     found: &HashMap<Name, Found>,
+    elab_only: bool,
 ) -> Result<String, String> {
     let level = if header.is_module {
         Level::Exported
     } else {
         Level::Private
     };
-    let arts = trans_import_arts(name, header, level, |n| found.get(n))
+    let in_server = options.get(&Name::parse("Elab.inServer")) == Some(&OptionValue::Bool(true));
+    let elab_only = elab_only && header.is_module && !in_server;
+    let arts = trans_import_arts(name, header, level, elab_only, |n| found.get(n))
         .map_err(|e| format!("the setup of {name}: {e:?}"))?;
     let mut import_arts = Map::new();
     for (module, value) in arts {
@@ -104,7 +110,15 @@ mod tests {
         found.insert(Name::parse("B"), Found::One(b, outputs));
         let mut options = LeanOptions::new();
         options.insert(Name::parse("pp.all"), OptionValue::Bool(true));
-        let text = setup_file(&Name::parse("A"), Some("app"), &header, &options, &found).unwrap();
+        let text = setup_file(
+            &Name::parse("A"),
+            Some("app"),
+            &header,
+            &options,
+            &found,
+            false,
+        )
+        .unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
         let want = serde_json::json!({
             "name": "A", "package": "app", "isModule": false,
@@ -120,6 +134,6 @@ mod tests {
         let header = zan_imports::parse("").unwrap();
         let name = Name::parse("A.«my-mod»");
         let found = HashMap::new();
-        assert!(setup_file(&name, None, &header, &LeanOptions::new(), &found).is_err());
+        assert!(setup_file(&name, None, &header, &LeanOptions::new(), &found, false).is_err());
     }
 }

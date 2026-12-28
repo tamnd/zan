@@ -281,7 +281,7 @@ fn fail_fast_stops_at_the_first_failure() {
 
 #[test]
 fn a_failure_keeps_the_old_trace_only_before_v4_37() {
-    for (tag, kept) in [("v4.36.0", true), ("v4.37.1", false)] {
+    for (tag, kept) in [("v4.35.0", true), ("v4.36.0", true), ("v4.37.1", false)] {
         let mut work = Work::new("int a;\n", "int b;\n");
         work.tag = tag;
         work.run().0.unwrap();

@@ -3,8 +3,9 @@
 //! The engine builds a module as `Module.buildLean` and `buildAction` in
 //! `src/lake/Lake/Build/Module.lean` and `Common.lean` of the tag do. The
 //! rules of each tag here come from a line by line read of the Lake and
-//! Lean sources of the tag. No test compares the files yet with those of a
-//! real Lake build. For any other tag the build goes to Lake.
+//! Lean sources of the tag. The workflows `build_engine` and
+//! `build_engine_real` compare the files with those of a real Lake build
+//! for each tag. For any other tag the build goes to Lake.
 
 use zan_trace::Epoch;
 
@@ -31,13 +32,24 @@ pub struct Profile {
 
 /// The tags that the engine builds for.
 ///
-/// - v4.36.0: `buildAction` keeps the old trace until the build is done,
-///   and `Module.buildLean` has no check of the source time.
-/// - v4.37.1: `buildAction` deletes the old trace first,
-///   `Module.buildLean` checks the source time after the run of `lean`,
-///   the error for output that is not UTF-8 names the stream, and a trace
-///   has the warnings about the indirect imports.
-const PROFILES: [Profile; 2] = [
+/// - v4.35.0 and v4.36.0: `buildAction` keeps the old trace until the build
+///   is done, and `Module.buildLean` has no check of the source time. The
+///   two differ for `compiler.postponeCompile`, which goes to Lake, and in
+///   when they remove the old `.hash` files.
+/// - v4.37.0 and v4.37.1, which have the same Lake: `buildAction` deletes
+///   the old trace first, `Module.buildLean` checks the source time after
+///   the run of `lean`, the error for output that is not UTF-8 names the
+///   stream, and a trace has the warnings about the indirect imports.
+/// - v4.38.0-rc2: as v4.37, but a trace has no warnings about the indirect
+///   imports, and the setup file has only the `.olean` of a plain import.
+const PROFILES: [Profile; 5] = [
+    Profile {
+        tag: "v4.35.0",
+        epoch: Epoch::V4_33,
+        checks_source_time: false,
+        deletes_trace_first: false,
+        names_output_stream: false,
+    },
     Profile {
         tag: "v4.36.0",
         epoch: Epoch::V4_36,
@@ -46,8 +58,22 @@ const PROFILES: [Profile; 2] = [
         names_output_stream: false,
     },
     Profile {
+        tag: "v4.37.0",
+        epoch: Epoch::V4_37,
+        checks_source_time: true,
+        deletes_trace_first: true,
+        names_output_stream: true,
+    },
+    Profile {
         tag: "v4.37.1",
         epoch: Epoch::V4_37,
+        checks_source_time: true,
+        deletes_trace_first: true,
+        names_output_stream: true,
+    },
+    Profile {
+        tag: "v4.38.0-rc2",
+        epoch: Epoch::V4_38,
         checks_source_time: true,
         deletes_trace_first: true,
         names_output_stream: true,
@@ -61,16 +87,29 @@ impl Profile {
     /// ```
     /// use zan_build::Profile;
     /// assert!(Profile::for_tag("v4.37.1").is_some());
-    /// assert!(Profile::for_tag("v4.37.0").is_none());
+    /// assert!(Profile::for_tag("v4.34.0").is_none());
     /// ```
     pub fn for_tag(tag: &str) -> Option<Profile> {
         PROFILES.iter().copied().find(|p| p.tag == tag)
     }
 
     /// Whether the trace of a module has the warnings about the module
-    /// system of its indirect imports. v4.37.0 added them.
+    /// system of its indirect imports. Only v4.37 has them.
     pub(crate) fn saves_import_warnings(&self) -> bool {
-        self.epoch != Epoch::V4_36
+        self.epoch == Epoch::V4_37
+    }
+
+    /// Whether Lake removes the `.hash` files of a module only after `lean`
+    /// made the new files, so that a failed build leaves them. v4.36.0
+    /// removes them before.
+    pub(crate) fn clears_hashes_last(&self) -> bool {
+        self.epoch == Epoch::V4_33
+    }
+
+    /// Whether the setup file of a module file has only the `.olean` of a
+    /// plain import. v4.38 added this (`elabOnlyImports`).
+    pub(crate) fn imports_only_oleans(&self) -> bool {
+        self.epoch == Epoch::V4_38
     }
 
     /// The tags that the engine builds for.
@@ -89,6 +128,6 @@ mod tests {
             let profile = Profile::for_tag(tag).unwrap();
             assert_eq!(Epoch::for_tag(tag), Some(profile.epoch), "{tag}");
         }
-        assert!(Profile::for_tag("v4.38.0-rc2").is_none());
+        assert!(Profile::for_tag("v4.38.0-rc1").is_none());
     }
 }

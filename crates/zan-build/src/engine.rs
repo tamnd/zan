@@ -801,10 +801,14 @@ impl<'a> Ctx<'a> {
             &node.header,
             &lib.options,
             &self.found,
+            self.config.profile.imports_only_oleans(),
         )?;
-        paths
-            .clear()
-            .map_err(|e| format!("cannot remove the old artifacts: {e}"))?;
+        let hashes_last = self.config.profile.clears_hashes_last();
+        let old = |e: std::io::Error| format!("cannot remove the old artifacts: {e}");
+        paths.clear_artifacts().map_err(old)?;
+        if !hashes_last {
+            paths.clear_hashes().map_err(old)?;
+        }
         for file in [&paths.olean, &paths.ilean, &paths.c, &paths.setup] {
             if let Some(dir) = Path::new(file).parent() {
                 std::fs::create_dir_all(dir).map_err(|e| io("create", file, e))?;
@@ -853,6 +857,9 @@ impl<'a> Ctx<'a> {
                 ));
                 return Ok(Done::Failed(log));
             }
+        }
+        if hashes_last {
+            paths.clear_hashes().map_err(old)?;
         }
         let (export, outputs) = self.artifacts(node, info)?;
         let entries = saved.iter().chain(&log).map(LogEntry::to_json).collect();

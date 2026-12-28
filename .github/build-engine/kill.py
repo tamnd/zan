@@ -39,10 +39,13 @@ CHAINS = 4
 MODULES = 16
 LIB = pathlib.Path(".lake/build/lib/lean")
 IR = pathlib.Path(".lake/build/ir")
-# `lean`, `clang` and zan write a file under another name first: `M.c.tmp12`,
-# `M.olean.tmp.12`, `M.c.o-1a2b3c4d.export.tmp`, `.M.trace.12-3.tmp`. A killed one
-# leaves that file, and nothing reads it.
-LEFT = re.compile(r"\.tmp\.?[0-9]+$|-[0-9a-f]{8}\.[a-z.]+\.tmp$|^\..*\.[0-9]+-[0-9]+\.tmp$")
+# `lean`, `clang`, the linker and zan write a file under another name first:
+# `M.c.tmp12`, `M.olean.tmp.12`, `killed.tmpb961a4b`,
+# `M.c.o-1a2b3c4d.export.tmp`, `.M.trace.12-3.tmp`. A killed one leaves that
+# file, and nothing reads it.
+LEFT = re.compile(
+    r"\.tmp\.?[0-9]+$|\.tmp[0-9a-f]{7}$|-[0-9a-f]{8}\.[a-z.]+\.tmp$|^\..*\.[0-9]+-[0-9]+\.tmp$"
+)
 
 
 class Failure(Exception):

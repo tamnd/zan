@@ -15,7 +15,7 @@ PROJECT is one of:
   three chains that import parts of Mathlib, a `#eval` and a warning. Only
   the modules of `Use` get built.
 
-TAG is the Lean release, v4.36.0 or v4.37.1. Batteries and Aesop have no tag
+TAG is the Lean release, for example v4.37.1. Batteries and Aesop have no tag
 v4.37.1, so the script takes their tag v4.37.0 and writes TAG in
 `lean-toolchain`. WORK is an empty directory, and OUT gets the table and
 the diffs.
@@ -128,7 +128,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("zan")
     parser.add_argument("project", choices=sorted(PROJECTS))
-    parser.add_argument("tag", choices=["v4.36.0", "v4.37.1"])
+    parser.add_argument("tag", choices=["v4.35.0", "v4.36.0", "v4.37.0", "v4.37.1", "v4.38.0-rc2"])
     parser.add_argument("work")
     parser.add_argument("out")
     parser.add_argument("--edits", type=int, default=20)

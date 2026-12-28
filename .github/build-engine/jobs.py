@@ -91,7 +91,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("zan")
     parser.add_argument("project", choices=sorted(TARGETS))
-    parser.add_argument("tag", choices=["v4.36.0", "v4.37.1"])
+    parser.add_argument("tag", choices=["v4.35.0", "v4.36.0", "v4.37.0", "v4.37.1", "v4.38.0-rc2"])
     parser.add_argument("work")
     parser.add_argument("out")
     parser.add_argument("--interval", type=int, default=200, help="milliseconds")
