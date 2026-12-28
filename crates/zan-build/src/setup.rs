@@ -39,7 +39,10 @@ pub(crate) fn setup_file(
         .map_err(|e| format!("the setup of {name}: {e:?}"))?;
     let mut import_arts = Map::new();
     for (module, value) in arts {
-        plain(&module)?;
+        // Each of these modules is in `found`.
+        if !Name::from_json_str(&module).is_some_and(|n| found.contains_key(&n)) {
+            return Err(unreadable(&module));
+        }
         let arrays = value
             .as_arrays()
             .iter()
@@ -49,8 +52,7 @@ pub(crate) fn setup_file(
     }
     let mut opts = Map::new();
     for (key, value) in options.iter() {
-        let key = key.to_string();
-        plain(&key)?;
+        let key = readable(key)?;
         let value = match value {
             OptionValue::Str(s) => Value::String(s.clone()),
             OptionValue::Bool(b) => Value::Bool(*b),
@@ -61,8 +63,7 @@ pub(crate) fn setup_file(
         };
         opts.insert(key, value);
     }
-    let module = name.to_string();
-    plain(&module)?;
+    let module = readable(name)?;
     let mut obj = Map::new();
     obj.insert("name".into(), Value::String(module));
     if let Some(id) = package_id {
@@ -76,21 +77,20 @@ pub(crate) fn setup_file(
     Ok(zan_trace::json::pretty(&Value::Object(obj)))
 }
 
-/// Accept only a name that `Name.toString` writes with no `«»`: each part
-/// an ASCII identifier. The engine does not model the escapes of Lean.
-fn plain(name: &str) -> Result<(), String> {
-    let part_ok = |part: &str| {
-        let mut bytes = part.bytes();
-        bytes
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'!' | b'?'))
-    };
-    if name.split('.').all(part_ok) {
-        Ok(())
+/// Accept only the text of a name that Lean reads back as the same name.
+/// Lean writes some names with no `«»` although they need them, such as a
+/// name whose last part is `_hyg`.
+fn readable(name: &Name) -> Result<String, String> {
+    let text = name.to_string();
+    if Name::from_json_str(&text).as_ref() == Some(name) {
+        Ok(text)
     } else {
-        Err(format!("the name {name} needs escapes"))
+        Err(unreadable(&text))
     }
+}
+
+fn unreadable(name: &str) -> String {
+    format!("Lean cannot read the name {name} back")
 }
 
 #[cfg(test)]
@@ -130,10 +130,29 @@ mod tests {
     }
 
     #[test]
-    fn a_name_with_escapes_is_declined() {
-        let header = zan_imports::parse("").unwrap();
-        let name = Name::parse("A.«my-mod»");
-        let found = HashMap::new();
-        assert!(setup_file(&name, None, &header, &LeanOptions::new(), &found, false).is_err());
+    fn a_name_has_the_escapes_of_lean() {
+        let header = zan_imports::parse("import A.«1st»\n").unwrap();
+        let first = zan_imports::parse("").unwrap();
+        let outputs = Outputs {
+            olean: "/w/A/1st.olean".into(),
+            module: None,
+        };
+        let found = HashMap::from([(Name::parse("A.«1st»"), Found::One(first, outputs))]);
+        let setup = |name| setup_file(&name, None, &header, &LeanOptions::new(), &found, false);
+        let text = setup(Name::parse("A.«my-mod»")).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["name"], "A.«my-mod»");
+        let arts = serde_json::json!({"A.«1st»": [["/w/A/1st.olean"]]});
+        assert_eq!(value["importArts"], arts);
+
+        // `Name.toString` gives these names no escapes, so Lean does not
+        // read them back.
+        for name in [
+            Name::from_strs(["A", "my-mod", "_hyg"]),
+            Name::from_strs(["A", "my.mod", "_hyg"]),
+            Name::from_strs(["A", "b»c"]),
+        ] {
+            assert!(setup(name).is_err());
+        }
     }
 }

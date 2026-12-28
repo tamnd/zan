@@ -10,6 +10,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - zan warns about a key in `zan.toml` that it does not know, and names the nearest one. Before, a typo such as `allow-builds` did nothing and zan did not say so.
 - The preview build engine (`zan build --engine native`) also works with Lean v4.35.0, v4.37.0 and v4.38.0-rc2.
 - The preview build engine works on Windows.
+- The preview build engine builds modules with names such as `Real-EReal`, which Lean writes as `«Real-EReal»`.
 
 ### Fixed
 
