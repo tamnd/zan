@@ -29,6 +29,20 @@ The first command also writes the version, for example `zan 0.6.0`. The public k
 
 GitHub also keeps a record of the workflow that built each archive. Check it with `gh attestation verify <archive> --repo tamnd/zan`.
 
+## Build a release yourself
+
+After 0.5.0 you can build the Linux archives of a release from the source and get the same files, byte for byte. You need the Ubuntu version that `.github/workflows/release.yml` names for the target, and for the `musl` targets the package `musl-tools`. The archive for x86-64, for example:
+
+```sh
+git clone --branch v0.6.0 https://github.com/tamnd/zan
+cd zan
+rustup target add x86_64-unknown-linux-musl
+python3 installer/third-party-licenses.py THIRD_PARTY_LICENSES.txt
+python3 installer/build.py x86_64-unknown-linux-musl dist
+```
+
+Compare the file in `dist` with `sha256.sum` of the release. A job of this repository does this each week. The programs for macOS and Windows still differ from one build to the next.
+
 ## Scope
 
 These areas are important for security in zan:

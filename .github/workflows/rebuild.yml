@@ -1,0 +1,173 @@
+name: rebuild
+
+# Two builds of the same commit must give the same programs for Linux, so that
+# everybody can check that a release comes from the source. For macOS and
+# Windows they still differ.
+#
+# A pull request that changes the build of the releases builds each target two
+# times, in two directories. Each week, the Linux programs of the newest
+# release are built again and compared with the published files.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/rebuild.yml
+      - .github/workflows/release.yml
+      - installer/build.py
+      - rust-toolchain.toml
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release to compare with, for example 0.6.0. Empty builds the ref two times.
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rebuild-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      skip: ${{ steps.version.outputs.skip }}
+    steps:
+      - name: Find the release to compare with
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${EVENT}" = schedule ]; then
+            tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" -q .tag_name)"
+            VERSION="${tag#v}"
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          # The releases before the build script cannot be built again.
+          if [ -n "${VERSION}" ] &&
+            ! gh api "repos/${GITHUB_REPOSITORY}/contents/installer/build.py?ref=v${VERSION}" > /dev/null; then
+            echo "::notice::zan ${VERSION} has no installer/build.py"
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+  twice:
+    name: Two builds (${{ matrix.target }})
+    needs: plan
+    if: ${{ needs.plan.outputs.version == '' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        # The runners are the ones of release.yml.
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, same: true, musl: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, same: true, musl: true }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04, same: true }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm, same: true }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update -qq && sudo apt-get install -qq musl-tools
+      - run: rustup target add "${TARGET}"
+        env:
+          TARGET: ${{ matrix.target }}
+      - name: Build in this directory
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 installer/third-party-licenses.py THIRD_PARTY_LICENSES.txt
+          python3 installer/build.py "${TARGET}" "${RUNNER_TEMP}/a"
+      - name: Build in another directory, with other downloads
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          git clone -q . "${RUNNER_TEMP}/another-place/zan"
+          export CARGO_HOME="${RUNNER_TEMP}/another-home"
+          cd "${RUNNER_TEMP}/another-place/zan"
+          python3 installer/third-party-licenses.py THIRD_PARTY_LICENSES.txt
+          python3 installer/build.py "${TARGET}" "${RUNNER_TEMP}/b"
+      - name: Compare
+        env:
+          MUST_BE_SAME: ${{ matrix.same }}
+        run: |
+          cd "${RUNNER_TEMP}"
+          cat a/*.sha256 b/*.sha256
+          if diff -r a b; then
+            echo "same"
+          elif [ "${MUST_BE_SAME}" = true ]; then
+            echo "::error::the two archives differ"
+            exit 1
+          else
+            echo "::notice::the two archives differ"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: rebuild-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/a
+            ${{ runner.temp }}/b
+
+  release:
+    name: Build ${{ needs.plan.outputs.version }} again (${{ matrix.target }})
+    needs: plan
+    if: ${{ needs.plan.outputs.version != '' && needs.plan.outputs.skip != 'true' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, musl: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: v${{ needs.plan.outputs.version }}
+      - name: Install musl tools
+        if: matrix.musl
+        run: sudo apt-get update -qq && sudo apt-get install -qq musl-tools
+      - run: rustup target add "${TARGET}"
+      - run: python3 installer/third-party-licenses.py THIRD_PARTY_LICENSES.txt
+      - run: python3 installer/build.py "${TARGET}" built
+      - name: Compare with the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v${VERSION}" -p "zan-${TARGET}.tar.gz" -p "zan-${TARGET}.tar.gz.sha256" -D published
+          if ! diff -r built published; then
+            mkdir x y
+            tar -xzf "built/zan-${TARGET}.tar.gz" -C x
+            tar -xzf "published/zan-${TARGET}.tar.gz" -C y
+            diff -rq x y || true
+            echo "::error::the files of the release differ from this build"
+            exit 1
+          fi
+          echo "same"
