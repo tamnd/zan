@@ -255,7 +255,8 @@ W_MODULES = {
     "W/B.lean": "module\n\npublic import W.A\nmeta import W.A\n\npublic def b : Nat := a + 1\ndef bPriv : Nat := 2\n",
     "W/C.lean": "module\n\nimport all W.B\n\npublic def c : Nat := bPriv + b\n",
     "W/D.lean": "import W.A\n\ndef d : Nat := a + 5\n",
-    "W/E.lean": "import W.D\nimport W.C\n\ndef e : Nat := d + c\n",
+    "W/E.lean": "import W.D\nimport W.C\nimport W.«E-2»\n\ndef e : Nat := d + c + e2\n",
+    "W/E-2.lean": "module\n\npublic import W.A\n\npublic def e2 : Nat := a + 2\n",
     "Plain.lean": "import W.E\n\ndef plain : Nat := e\n",
 }
 
@@ -290,7 +291,8 @@ EXE_MODULES = {
     "W/A.lean": "module\n\npublic import Dep\n\npublic def a : Nat := depVal + 1\n",
     "W/B.lean": "import W.A\n\ndef b : Nat := a + 1\n",
     "W/C.lean": "import W.A\n\ndef c : Nat := a + 5\n",
-    "Main.lean": 'import W.B\n\ndef main : IO Unit := IO.println s!"{b}"\n',
+    "W/2.lean": "import W.A\n\ndef two : Nat := a + 2\n",
+    "Main.lean": 'import W.B\nimport W.«2»\n\ndef main : IO Unit := IO.println s!"{b + two}"\n',
     "Tool.lean": 'import W.C\n\ndef main (args : List String) : IO Unit := IO.println s!"{args} {c}"\n',
 }
 
