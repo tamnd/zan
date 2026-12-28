@@ -749,6 +749,20 @@ const CASES: &[Case] = &[
     ),
     // Copies of packages have their tests in `vendor.rs`.
     case("vendor", "empty", &["vendor"], Works),
+    #[cfg(not(windows))]
+    case(
+        "export nix",
+        "empty",
+        &["export", "nix"],
+        Fails("offline mode is on"),
+    ),
+    #[cfg(windows)]
+    case(
+        "export nix",
+        "empty",
+        &["export", "nix"],
+        Fails("does not work on Windows"),
+    ),
     // An import of a good bundle has its test in `pack.rs`.
     case(
         "pack import",

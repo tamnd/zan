@@ -26,6 +26,7 @@ mod elan;
 mod engine;
 mod executables;
 mod explain;
+mod export;
 mod gate;
 mod gc_data;
 mod graph;
@@ -66,9 +67,10 @@ mod watch;
 mod why_rebuild;
 
 use zan_cli::args::{
-    CacheCommand, Command, ElanCommand, GlobalArgs, SelfCommand, ToolCommand, ToolchainCommand,
+    CacheCommand, Command, ElanCommand, ExportCommand, GlobalArgs, SelfCommand, ToolCommand,
+    ToolchainCommand,
 };
-use zan_cli::{OverrideError, Personality};
+use zan_cli::{Cli, OverrideError, Personality};
 use zan_errors::{Diagnostic, Exit};
 use zan_output::{Environment, Event, Mode, Painter, Printer, Style};
 
@@ -119,6 +121,7 @@ const AVAILABLE: &[&str] = &[
     "pack",
     "pack import",
     "vendor",
+    "export nix",
     "self update",
     "self install",
     "self uninstall",
@@ -180,9 +183,14 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
     }
 
     let out = Output::new(&cli.global);
+    run_command(cli, &out)
+}
+
+/// Run the command that the user gave.
+fn run_command(cli: Cli, out: &Output) -> ExitCode {
     let path = cli.command.path();
     if !AVAILABLE.contains(&path.as_str()) {
-        return not_available(&path, &out);
+        return not_available(&path, out);
     }
     if let Some(option) = &cli.unavailable.option {
         return out.error(&missing(option), Exit::Usage);
@@ -192,7 +200,7 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
         cli.command,
         Command::GenerateShellCompletion(_) | Command::Help(_)
     ) {
-        warn_variables(&cli.unavailable.variables, &out);
+        warn_variables(&cli.unavailable.variables, out);
     }
     match cli.command {
         Command::GenerateShellCompletion(args) => {
@@ -207,42 +215,42 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             }
             Err(err) => out.error(&err.to_string(), Exit::Usage),
         },
-        Command::Toolchain(command) => toolchain_command(command, &cli.global, &out),
-        Command::Cache(command) => cache_command(command, &cli.global, &out),
-        Command::Gc(args) => out.finish(maintain::gc(&args, &cli.global, &out)),
+        Command::Toolchain(command) => toolchain_command(command, &cli.global, out),
+        Command::Cache(command) => cache_command(command, &cli.global, out),
+        Command::Gc(args) => out.finish(maintain::gc(&args, &cli.global, out)),
         Command::Zan(SelfCommand::Update { version, dry_run }) => out.finish(selfcmd::update(
             version.as_deref(),
             dry_run,
             &cli.global,
-            &out,
+            out,
         )),
         Command::Zan(SelfCommand::Install { as_elan }) => {
-            out.finish(selfcmd::install(as_elan, &out))
+            out.finish(selfcmd::install(as_elan, out))
         }
-        Command::Elan(ElanCommand::Restore) => out.finish(selfcmd::restore_elan(&out)),
+        Command::Elan(ElanCommand::Restore) => out.finish(selfcmd::restore_elan(out)),
         Command::Zan(SelfCommand::Uninstall { purge, yes }) => {
-            selfcmd::uninstall(purge, yes, &cli.global, &out)
+            selfcmd::uninstall(purge, yes, &cli.global, out)
         }
-        Command::New(args) => project::new(&args, &cli.global, &out),
-        Command::Init(args) => project::init(&args, &cli.global, &out),
-        Command::Doctor(args) => doctor::run(&args, &cli.global, &out),
-        Command::Update(args) => update::run(&args, &cli.global, &out),
-        Command::Add(args) => deps::run_add(&args, &cli.global, &out),
-        Command::Remove(args) => deps::run_remove(&args, &cli.global, &out),
-        Command::Upgrade(args) => deps::run_upgrade(&args, &cli.global, &out),
-        Command::Tree(args) => graph::run_tree(&args, &cli.global, &out),
-        Command::Why(args) => graph::run_why(&args, &cli.global, &out),
-        Command::Outdated => outdated::run(&cli.global, &out),
-        Command::Lock(args) => lock::run(&args, &cli.global, &out),
-        Command::Sync(args) => sync::run(&args, &cli.global, &out),
-        Command::Plan(args) => plan::run(&args, &cli.global, &out),
-        Command::Build(args) => build::run(&args, &cli.global, &out),
-        Command::Run(args) => run::run(&args, &cli.global, &out),
-        Command::Test(args) => drivers::run_test(&args, &cli.global, &out),
-        Command::Lint(args) => lint::run(lint::Tool::Lint, &args, &cli.global, &out),
-        Command::Check(args) => lint::run(lint::Tool::Check, &args, &cli.global, &out),
-        Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, &out),
-        Command::Watch(args) => watch::run(&args, &cli.global, &out),
+        Command::New(args) => project::new(&args, &cli.global, out),
+        Command::Init(args) => project::init(&args, &cli.global, out),
+        Command::Doctor(args) => doctor::run(&args, &cli.global, out),
+        Command::Update(args) => update::run(&args, &cli.global, out),
+        Command::Add(args) => deps::run_add(&args, &cli.global, out),
+        Command::Remove(args) => deps::run_remove(&args, &cli.global, out),
+        Command::Upgrade(args) => deps::run_upgrade(&args, &cli.global, out),
+        Command::Tree(args) => graph::run_tree(&args, &cli.global, out),
+        Command::Why(args) => graph::run_why(&args, &cli.global, out),
+        Command::Outdated => outdated::run(&cli.global, out),
+        Command::Lock(args) => lock::run(&args, &cli.global, out),
+        Command::Sync(args) => sync::run(&args, &cli.global, out),
+        Command::Plan(args) => plan::run(&args, &cli.global, out),
+        Command::Build(args) => build::run(&args, &cli.global, out),
+        Command::Run(args) => run::run(&args, &cli.global, out),
+        Command::Test(args) => drivers::run_test(&args, &cli.global, out),
+        Command::Lint(args) => lint::run(lint::Tool::Lint, &args, &cli.global, out),
+        Command::Check(args) => lint::run(lint::Tool::Check, &args, &cli.global, out),
+        Command::WhyRebuild(args) => why_rebuild::run(&args, &cli.global, out),
+        Command::Watch(args) => watch::run(&args, &cli.global, out),
         Command::Tool(ToolCommand::Run {
             tool,
             exe,
@@ -250,10 +258,13 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
             args,
         }) => tool::run(&tool, (exe.as_deref(), yes), &args, &cli.global),
         Command::Pool(args) => pool::run(&args, &cli.global),
-        Command::Publish(args) => publish::run(&args, &cli.global, &out),
-        Command::Pack(args) => out.finish(pack::run(&args, &cli.global, &out)),
-        Command::Vendor(args) => vendor::run(&args, &cli.global, &out),
-        command => not_available(&command.path(), &out),
+        Command::Publish(args) => publish::run(&args, &cli.global, out),
+        Command::Pack(args) => out.finish(pack::run(&args, &cli.global, out)),
+        Command::Vendor(args) => vendor::run(&args, &cli.global, out),
+        Command::Export(ExportCommand::Nix(args)) => {
+            out.finish(export::nix(&args, &cli.global, out))
+        }
+        command => not_available(&command.path(), out),
     }
 }
 

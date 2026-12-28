@@ -10,6 +10,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 - `zan sync` now works when the store of zan is read-only, as in a container that mounts one store into many sandboxes. If the store does not have a package that you need, zan says so. A project that is read-only also works, if it is in sync already.
 - New command `zan publish`: it checks that your project is ready, builds it, runs its tests, and pushes the Git tag of its version. Reservoir finds new versions by these tags. zan asks you before it pushes, and `--dry-run` only checks.
 - New command `zan vendor [DIR]`: copy the source of each Git package into the project, and build from these copies. Commit them, and a build no longer needs the repositories of the packages. `zan vendor --check` finds a copy that is old or edited.
+- New command `zan export nix`: write `zan.nix`, which builds the project with Nix on Linux and macOS. The file has the SHA-256 of each download, also for projects with Mathlib, and Nix then compiles no module of Mathlib. `zan export nix --check` tells if the file is old.
 - `ZAN_SHARED_PACKAGES=/path/to/project`: many projects use the built packages of one project, such as Mathlib, with no copies of their own. zan does this only if the version of Lean and the commits of the packages are the same. The directory can be read-only, for example in a container image.
 
 ### Fixed

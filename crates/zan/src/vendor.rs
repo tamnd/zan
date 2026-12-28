@@ -45,7 +45,7 @@ use crate::toolchain::{Context, open_store};
 use crate::update::{self, LazyGit, Runner};
 
 /// The record of the copies, in their directory.
-const RECORD: &str = "zan-vendor.json";
+pub(crate) const RECORD: &str = "zan-vendor.json";
 
 /// The directory of the copies, if the user gives none.
 const DEFAULT_DIR: &str = "vendor";
@@ -67,6 +67,21 @@ struct Copied {
     entry: PackageEntry,
     /// The checksum of the files, see [`Files::read`].
     files: String,
+}
+
+/// The text of the record.
+fn record_text(copies: &[Copied]) -> String {
+    let mut copies: Vec<&Copied> = copies.iter().collect();
+    copies.sort_by_key(|c| name(&c.entry));
+    let packages: Vec<Value> = copies
+        .into_iter()
+        .map(|copy| {
+            let mut value = entry_json(&copy.entry);
+            value["files"] = json!(copy.files);
+            value
+        })
+        .collect();
+    packages_text("version", &packages)
 }
 
 /// The files of a copy.
@@ -97,7 +112,7 @@ pub(crate) fn native(ws: &Path, rel: &str) -> PathBuf {
         .fold(ws.to_path_buf(), |dir, part| dir.join(part))
 }
 
-fn io_error(op: &str, path: &Path) -> impl FnOnce(io::Error) -> Diagnostic {
+pub(crate) fn io_error(op: &str, path: &Path) -> impl FnOnce(io::Error) -> Diagnostic {
     let text = format!("cannot {op} `{}`", path.display());
     move |e| Diagnostic::new(Code::of_io(&e), text).cause(e.to_string())
 }
@@ -163,7 +178,11 @@ fn vendor(args: &VendorArgs, global: &GlobalArgs, out: &Output) -> Result<(), Di
 
 /// The manifest of the project. It must match the lakefiles: a copy of an
 /// old pin helps nobody. With `--frozen`, zan does not compare them.
-fn manifest(ws: &Path, global: &GlobalArgs, out: &Output) -> Result<Manifest, Diagnostic> {
+pub(crate) fn manifest(
+    ws: &Path,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Manifest, Diagnostic> {
     let file = if global.frozen {
         DEFAULT_MANIFEST_FILE.to_owned()
     } else {
@@ -429,6 +448,52 @@ fn with_line_feeds(bytes: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(text)
 }
 
+/// Remove [`STAGING`].
+pub(crate) fn clear_staging(ws: &Path) -> Result<(), Diagnostic> {
+    let staging = native(ws, STAGING);
+    match zan_fs::remove_dir_all(&staging) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error("remove", &staging)(e)),
+        _ => Ok(()),
+    }
+}
+
+/// Copies for a project in another place.
+pub(crate) struct Export {
+    /// The directory with the copies. [`clear_staging`] removes it.
+    pub(crate) copies: PathBuf,
+    /// The text of [`RECORD`], which belongs next to the copies.
+    pub(crate) record: String,
+    /// The text of [`OVERRIDES_FILE`].
+    pub(crate) overrides: String,
+}
+
+/// Copy the Git packages of `manifest` for a project that has them in
+/// `dir`. This changes nothing in the project but the staging directory.
+pub(crate) fn export(
+    (cx, ws): (&Context, &Path),
+    manifest: &Manifest,
+    dir: &str,
+    global: &GlobalArgs,
+    out: &Output,
+) -> Result<Export, Diagnostic> {
+    let place = Place {
+        ws,
+        manifest,
+        record: None,
+        dir: dir.to_owned(),
+    };
+    place.check_names()?;
+    clear_staging(ws)?;
+    let wanted: Vec<&PackageEntry> = place.wanted().collect();
+    let made = place.stage(&wanted, cx, global, out)?;
+    let entries = wanted.iter().map(|e| entry_json(&place.path_entry(e)));
+    Ok(Export {
+        copies: native(ws, STAGING).join("new"),
+        record: record_text(&made),
+        overrides: packages_text("schemaVersion", &entries.collect::<Vec<_>>()),
+    })
+}
+
 /// The project and the directory of its copies.
 struct Place<'a> {
     ws: &'a Path,
@@ -532,11 +597,7 @@ impl Place<'_> {
             ));
         }
         let staging = native(self.ws, STAGING);
-        let clear = || match zan_fs::remove_dir_all(&staging) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error("remove", &staging)(e)),
-            _ => Ok(()),
-        };
-        clear()?;
+        clear_staging(self.ws)?;
         let made = self.stage(&new, cx, global, out)?;
         let extra = self.extra();
         self.keeps_edits(&made, &extra)?;
@@ -565,7 +626,7 @@ impl Place<'_> {
         };
         record.extend(made);
         self.write_record(&record)?;
-        clear()?;
+        clear_staging(self.ws)?;
         Ok(done)
     }
 
@@ -668,17 +729,7 @@ impl Place<'_> {
 
     fn write_record(&self, copies: &[Copied]) -> Result<(), Diagnostic> {
         let file = native(self.ws, &self.dir).join(RECORD);
-        let mut copies: Vec<&Copied> = copies.iter().collect();
-        copies.sort_by_key(|c| name(&c.entry));
-        let packages: Vec<Value> = copies
-            .into_iter()
-            .map(|copy| {
-                let mut value = entry_json(&copy.entry);
-                value["files"] = json!(copy.files);
-                value
-            })
-            .collect();
-        let text = packages_text("version", &packages);
+        let text = record_text(copies);
         if fs::read_to_string(&file).is_ok_and(|old| old == text) {
             return Ok(());
         }

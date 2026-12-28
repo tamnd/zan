@@ -2,7 +2,7 @@
 //! it is before zan decodes it.
 
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::str::FromStr;
 
 use sha2::Digest as _;
@@ -137,6 +137,28 @@ impl<R: Read> Read for HashingReader<R> {
             return Err(io::Error::other("the download is larger than expected"));
         }
         Ok(n)
+    }
+}
+
+/// A writer that keeps only the SHA-256 of all bytes that it gets.
+#[derive(Debug, Default)]
+pub struct HashingWriter(sha2::Sha256);
+
+impl HashingWriter {
+    /// The digest of all bytes written.
+    pub fn finish(self) -> Sha256 {
+        Sha256(self.0.finalize().into())
+    }
+}
+
+impl Write for HashingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
