@@ -5,6 +5,7 @@
                           same answers from `zan pool` and from the REPL
   speed ZAN DIR           many commands on Mathlib: a pool, one REPL for all,
                           and a new REPL for each
+  scale ZAN DIR N...      the memory of pools with N workers, with Mathlib loaded
 
 DIR is a project. `same` reads `DIR/test/*.in`. The REPL that zan built runs
 in both cases, so a difference comes from the pool.
@@ -210,8 +211,75 @@ def speed(zan, folder, more):
     return int(pool < 5 * new)
 
 
+# The most memory in MiB that one more worker can need, with Mathlib loaded.
+EACH = 150
+
+
+def ticks(root):
+    """The CPU time of `root` and all processes below it."""
+    total = 0
+    for pid in tree(root):
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        total += int(fields[11]) + int(fields[12])
+    return total
+
+
+def full(zan, folder, size):
+    """The peak memory in MiB of a pool with `size` workers. All of them have
+    Mathlib loaded before the first command, and no command can fail."""
+    process = subprocess.Popen([zan, "pool", "--import", "Mathlib", "--workers", str(size),
+                                "--threads-per-worker", "1", "--worker-mem", "2GiB"],
+                               cwd=folder, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    peak = Peak(process.pid)
+    peak.start()
+    old, since, start = -1, time.monotonic(), time.monotonic()
+    # No worker loads anything when the CPU time stays the same.
+    while len(tree(process.pid)) <= size or time.monotonic() - since < 10:
+        assert process.poll() is None, process.returncode
+        assert time.monotonic() - start < 1800, "the workers do not get ready"
+        time.sleep(1)
+        if (now := ticks(process.pid)) > old + 5:
+            old, since = now, time.monotonic()
+    loaded = peak.most
+    texts = commands(4 * size)
+    ids = "".join(json.dumps({"id": n, "cmd": text}) + "\n\n" for n, text in enumerate(texts))
+    out = answers(process.communicate(ids)[0])
+    peak.done = True
+    assert process.returncode == 0, process.returncode
+    good = [answer for answer in out if "env" in answer and not any(
+        message["severity"] == "error" for message in answer.get("messages", []))]
+    assert len(good) == len(texts), (len(good), [answer for answer in out if answer not in good][:2])
+    return loaded // 1024, peak.most // 1024
+
+
+def scale(zan, folder, sizes):
+    """The memory of pools with `sizes` workers. The files of Mathlib are in
+    memory once, so a worker more needs only the memory that Lean itself uses."""
+    lines = ["| Workers | Memory with Mathlib loaded | Peak with commands | For each more worker |",
+             "|---|---|---|---|"]
+    print("\n".join(lines), flush=True)
+    first, failed = None, 0
+    for size in map(int, sizes):
+        loaded, most = full(zan, folder, size)
+        first = first or (size, most)
+        each = (most - first[1]) / (size - first[0]) if size > first[0] else 0
+        failed |= each > EACH
+        more = f"{each:,.0f} MiB" if each else ""
+        lines.append(f"| {size} | {loaded:,} MiB | {most:,} MiB | {more} |")
+        print(lines[-1], flush=True)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a") as file:
+            file.write("\n".join(lines) + "\n")
+    if failed:
+        print(f"FAULT: a worker more needs over {EACH} MiB")
+    return int(failed)
+
+
 if __name__ == "__main__":
     what, zan, folder, *more = sys.argv[1:]
     # The output of Lake for the build of the REPL is not part of a test.
-    checks = {"same": same, "speed": speed}
+    checks = {"same": same, "speed": speed, "scale": scale}
     sys.exit(min(1, checks[what](str(Path(zan).resolve()), Path(folder).resolve(), more)))

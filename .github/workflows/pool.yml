@@ -16,6 +16,9 @@ on:
       lean:
         description: The version of Lean, and the tag of the REPL
         default: v4.37.0
+      workers:
+        description: Measure the memory of pools with these numbers of workers (32 are too many for 16 GB)
+        default: 1 8 16
 
 permissions:
   contents: read
@@ -71,3 +74,10 @@ jobs:
       - name: Many commands on Mathlib
         if: runner.os == 'Linux'
         run: python3 .github/pool/run.py speed "$ZAN" "$RUNNER_TEMP/repl/test/Mathlib"
+      - name: The memory of many workers
+        if: runner.os == 'Linux'
+        env:
+          WORKERS: ${{ inputs.workers || '1 16' }}
+        run: |
+          read -ra workers <<< "$WORKERS"
+          python3 .github/pool/run.py scale "$ZAN" "$RUNNER_TEMP/repl/test/Mathlib" "${workers[@]}"
