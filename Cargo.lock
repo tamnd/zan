@@ -2109,11 +2109,13 @@ name = "zan-dev"
 version = "0.4.0"
 dependencies = [
  "blake3",
+ "clap",
  "libc",
  "serde_json",
  "tempfile",
  "toml_edit",
  "zan-catalogue",
+ "zan-cli",
  "zan-fetch",
  "zan-fs",
  "zan-hash",

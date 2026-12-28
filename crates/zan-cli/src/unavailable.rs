@@ -1,4 +1,5 @@
-//! The global options that have no effect in this version of zan.
+//! The commands that this version of zan runs, and the global options that
+//! have no effect in it.
 //!
 //! The definitions in [`crate::args`] also have the options that a later
 //! version gives an effect. The help and the completions do not show them.
@@ -10,6 +11,64 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, Command};
 
 use crate::value::is_on;
+
+/// The commands that this version of zan runs, as
+/// [`Command::path`](crate::Command::path) gives them. The binary gives an
+/// error for the others. A test there checks that the hints and messages
+/// name only these commands.
+pub const AVAILABLE: &[&str] = &[
+    "new",
+    "init",
+    "toolchain install",
+    "toolchain list",
+    "toolchain uninstall",
+    "toolchain pin",
+    "toolchain default",
+    "toolchain which",
+    "toolchain show",
+    "cache get",
+    "cache clean",
+    "cache prune",
+    "cache verify",
+    "cache dir",
+    "cache size",
+    "cache put",
+    "cache put-staged",
+    "cache stage",
+    "cache unstage",
+    "gc",
+    "update",
+    "upgrade",
+    "add",
+    "remove",
+    "tree",
+    "why",
+    "outdated",
+    "plan",
+    "build",
+    "run",
+    "test",
+    "lint",
+    "check",
+    "why-rebuild",
+    "watch",
+    "lock",
+    "sync",
+    "pack",
+    "pack import",
+    "vendor",
+    "export nix",
+    "self update",
+    "self install",
+    "self uninstall",
+    "elan restore",
+    "tool run",
+    "pool",
+    "publish",
+    "doctor",
+    "generate-shell-completion",
+    "help",
+];
 
 /// The fields of [`GlobalArgs`](crate::GlobalArgs) that no code reads.
 /// Remove a name when the option gets an effect. A test of the `zan` crate
