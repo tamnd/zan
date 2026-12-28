@@ -46,6 +46,8 @@ Each crate that zan uses needs an audit. We use [cargo-vet](https://mozilla.gith
 2. If it fails, run the `cargo vet diff` or `cargo vet inspect` command that it prints. Read the code, then record your audit with `cargo vet certify`.
 3. If you cannot read all of the code, run `cargo vet add-exemption <crate> <version> --criteria safe-to-deploy --notes "<reason>"`. Tell in the pull request why zan needs the crate.
 
+CI also runs `cargo shear --locked`, which fails if a `Cargo.toml` lists a crate that the code does not use. Remove such a crate.
+
 We trust a publisher for a crate only if two or more of these groups trust the same publisher. Do not use `cargo vet trust --all`.
 
 The crates without an audit are in `supply-chain/config.toml`. Most of them were already there when we started to use cargo-vet, so an exemption does not mean that somebody read the code.
