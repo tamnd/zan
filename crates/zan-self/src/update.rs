@@ -35,6 +35,8 @@ pub struct Update {
     pub asset: String,
     /// The SHA-256 of the archive. It is empty if zan did not download.
     pub sha256: String,
+    /// The mirror that gave the release, if GitHub did not answer.
+    pub mirror: Option<String>,
     /// The run was a dry run.
     pub dry_run: bool,
 }
@@ -81,6 +83,7 @@ pub fn update(
         kept: Vec::new(),
         asset: String::new(),
         sha256: String::new(),
+        mirror: None,
         dry_run: options.dry_run,
     };
     if options.dry_run || to == *current {
@@ -94,5 +97,6 @@ pub fn update(
     update.kept = replaced.kept;
     update.asset = release.asset;
     update.sha256 = release.sha256.to_string();
+    update.mirror = release.mirror;
     Ok(update)
 }

@@ -27,6 +27,8 @@ sha256sum --check --ignore-missing sha256.sum
 
 The first command also writes the version, for example `zan 0.6.0`. The public key is in this file and in `crates/zan-self/release.pub`.
 
+If GitHub does not answer, the newest release is also at `https://releases.zan.tamnd.com/<tag>/`, for example `https://releases.zan.tamnd.com/v0.6.0/sha256.sum`. `zan self update` uses this copy only for releases with a signature.
+
 GitHub also keeps a record of the workflow that built each archive. Check it with `gh attestation verify <archive> --repo tamnd/zan`.
 
 ## See what is in the program

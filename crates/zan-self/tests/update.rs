@@ -112,6 +112,7 @@ fn source(server: &Server) -> Source {
         download: server.url("/download"),
         token: None,
         latest: None,
+        mirror: None,
         key: zan_self::RELEASE_KEY.into(),
     }
 }
@@ -334,6 +335,121 @@ fn a_release_without_a_good_signature_changes_nothing() {
         &|_, sums| Some(signer.sign("0.5.9", sums)),
         "it is for `zan 0.5.9`, not for `zan 0.6.0`",
     );
+}
+
+/// A server that answers each request with `status`.
+fn broken(status: u16) -> Server {
+    Server::start(move |_, _| Reply::status(status))
+}
+
+/// A copy of the signed releases `versions`, with the file `latest`.
+fn mirror_of(versions: &[&str], signer: &Signer) -> (Server, Server) {
+    let files = serve_signed(versions, None, |version, sums| {
+        Some(signer.sign(version, sums))
+    });
+    let to = files.url("/download");
+    let tag = format!("v{}\n", versions.last().unwrap());
+    let front = Server::start(move |_, request| {
+        if request.path == "/latest" {
+            return Reply::ok(tag.as_bytes());
+        }
+        Reply::redirect(&format!("{to}{}", request.path))
+    });
+    (front, files)
+}
+
+/// GitHub is `github`, and the mirror of zan is `mirror`.
+fn with_mirror(github: &Server, mirror: &Server, key: &str) -> Source {
+    Source {
+        latest: Some(github.url("/releases/latest")),
+        mirror: Some(mirror.url("")),
+        key: key.into(),
+        ..source(github)
+    }
+}
+
+#[test]
+fn the_mirror_helps_when_github_does_not_answer() {
+    let install = Install::new("0.5.0");
+    let signer = Signer::new();
+    let (mirror, _files) = mirror_of(&["0.6.0", "0.7.0"], &signer);
+    let github = broken(503);
+    let run = |version: Option<&str>, key: &str| {
+        let options = UpdateOptions {
+            version: version.map(v),
+            ..UpdateOptions::default()
+        };
+        let source = with_mirror(&github, &mirror, key);
+        let exe = install.exe();
+        update(
+            &client(),
+            &source,
+            &install.home,
+            &exe,
+            &v("0.5.0"),
+            &options,
+        )
+    };
+    // A mirror with other signatures changes nothing.
+    let other = Signer::new();
+    let err = run(None, &other.key).unwrap_err();
+    assert!(matches!(err, Error::Latest { .. }), "{err}");
+    let err = run(Some("0.6.0"), &other.key).unwrap_err();
+    assert!(matches!(err, Error::Signature { .. }), "{err}");
+    assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.5.0"));
+    // For a version that the mirror does not have, the error is about GitHub.
+    let err = run(Some("0.8.0"), &signer.key).unwrap_err();
+    assert!(err.to_string().contains("HTTP 503"), "{err}");
+
+    let result = run(Some("0.6.0"), &signer.key).unwrap();
+    assert_eq!(result.to, v("0.6.0"));
+    let result = run(None, &signer.key).unwrap();
+    assert_eq!(result.to, v("0.7.0"));
+    assert_eq!(result.mirror, Some(mirror.url("")));
+    assert_eq!(fs::read(install.exe()).unwrap(), fake_zan("0.7.0"));
+}
+
+#[test]
+fn zan_does_not_ask_its_mirror_without_a_reason() {
+    let signer = Signer::new();
+    let (mirror, _files) = mirror_of(&["0.6.0"], &signer);
+    let get = |github: &Server, version: &str, client: &Client| {
+        with_mirror(github, &mirror, &signer.key).download(client, &v(version), TARGET)
+    };
+    // GitHub does not have the release.
+    let github = serve_signed(&["0.7.0"], None, |version, sums| {
+        Some(signer.sign(version, sums))
+    });
+    let err = get(&github, "0.6.0", &client()).unwrap_err();
+    assert!(matches!(err, Error::UnknownVersion(_)), "{err}");
+    assert_eq!(get(&github, "0.7.0", &client()).unwrap().mirror, None);
+    // The release has no signature.
+    let github = broken(503);
+    let err = get(&github, "0.5.0", &client()).unwrap_err();
+    assert!(matches!(err, Error::Http(_)), "{err}");
+    // The user has a mirror of GitHub.
+    let own = broken(503);
+    let mut mirrors = zan_http::Mirrors::default();
+    mirrors
+        .add(&github.url("/download"), &own.url("/gh"))
+        .unwrap();
+    let with_own = Client::new(Config {
+        mirrors,
+        ..client().config().clone()
+    })
+    .unwrap();
+    let asked = github.requests().len();
+    let err = get(&github, "0.6.0", &with_own).unwrap_err();
+    assert!(matches!(err, Error::Http(_)), "{err}");
+    let err = get(&github, "0.5.0", &with_own).unwrap_err();
+    assert_eq!(err.code(), Code::SettingInvalid);
+    assert!(
+        err.to_string().starts_with("zan 0.5.0 has no signature"),
+        "{err}"
+    );
+    assert_eq!(own.requests().len(), 1);
+    assert_eq!(github.requests().len(), asked);
+    assert_eq!(mirror.requests().len(), 0);
 }
 
 #[test]

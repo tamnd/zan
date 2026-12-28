@@ -20,6 +20,11 @@ pub const DEFAULT_LATEST: &str = "https://github.com/tamnd/zan/releases/latest";
 /// The URL with one directory for each release tag of zan.
 pub const DEFAULT_DOWNLOAD: &str = "https://github.com/tamnd/zan/releases/download";
 
+/// A copy of the releases of zan, for the days on which GitHub does not
+/// answer. It has the form of [`DEFAULT_DOWNLOAD`], and its file `latest` is
+/// the tag of the newest release.
+pub const DEFAULT_MIRROR: &str = "https://releases.zan.tamnd.com";
+
 /// The largest release archive that zan downloads.
 pub const MAX_ARCHIVE: u64 = 256 << 20;
 
@@ -27,6 +32,7 @@ const MAX_LIST: u64 = 16 << 20;
 const MAX_SUMS: u64 = 1 << 20;
 const MAX_PAGE: u64 = 1 << 20;
 const MAX_SIGNATURE: u64 = 64 << 10;
+const MAX_TAG: u64 = 1 << 10;
 
 /// Where zan finds releases.
 #[derive(Clone, PartialEq, Eq)]
@@ -42,6 +48,10 @@ pub struct Source {
     /// form of [`DEFAULT_LATEST`]. With `None`, zan asks only the release
     /// list.
     pub latest: Option<String>,
+    /// A copy of the releases, in the form of [`DEFAULT_MIRROR`]. zan asks
+    /// it only if the server of `download` does not answer, and only for
+    /// signed releases.
+    pub mirror: Option<String>,
     /// The public key that the signature of a release must match, as
     /// minisign writes it.
     pub key: String,
@@ -54,6 +64,7 @@ impl std::fmt::Debug for Source {
             .field("download", &self.download)
             .field("token", &self.token.as_ref().map(|_| "<hidden>"))
             .field("latest", &self.latest)
+            .field("mirror", &self.mirror)
             .field("key", &self.key)
             .finish()
     }
@@ -67,7 +78,8 @@ impl Source {
     /// `ZAN_RELEASES_URL` sets the release list. Then zan does not ask
     /// github.com for the newest release. `ZAN_GITHUB_TOKEN` or
     /// `GITHUB_TOKEN` sets the token. `ZAN_RELEASE_KEY` sets the public key
-    /// for a download URL with builds that somebody else signed.
+    /// for a download URL with builds that somebody else signed. Only the
+    /// GitHub releases with the key of zan have a mirror.
     pub fn from_lookup(
         lookup: impl Fn(&str) -> Option<OsString>,
         receipt_url: Option<&str>,
@@ -80,19 +92,23 @@ impl Source {
         let download = var("ZAN_INSTALLER_DOWNLOAD_URL")
             .or_else(|| receipt_url.map(str::to_owned))
             .unwrap_or_else(|| DEFAULT_DOWNLOAD.to_owned());
+        let download = download.trim_end_matches('/');
         let api = var("ZAN_RELEASES_URL");
+        let key = var("ZAN_RELEASE_KEY");
         Self {
+            mirror: ([DEFAULT_DOWNLOAD, DEFAULT_MIRROR].contains(&download) && key.is_none())
+                .then(|| DEFAULT_MIRROR.to_owned()),
             latest: api.is_none().then(|| DEFAULT_LATEST.to_owned()),
             api: api.unwrap_or_else(|| DEFAULT_API.to_owned()),
-            download: download.trim_end_matches('/').to_owned(),
+            download: download.to_owned(),
             token: var("ZAN_GITHUB_TOKEN").or_else(|| var("GITHUB_TOKEN")),
-            key: var("ZAN_RELEASE_KEY").unwrap_or_else(|| RELEASE_KEY.to_owned()),
+            key: key.unwrap_or_else(|| RELEASE_KEY.to_owned()),
         }
     }
 
     /// The URL of a file of the release `version`.
     pub fn file_url(&self, version: &Version, file: &str) -> String {
-        format!("{}/{}/{file}", self.download, version.tag())
+        file_url(&self.download, version, file)
     }
 
     /// Find the newest release that has an archive for `target`. It is
@@ -106,6 +122,10 @@ impl Source {
     ///
     /// In the list, zan skips drafts. It skips pre-releases such as
     /// `0.2.0-rc.1` too, unless `current` is a pre-release.
+    ///
+    /// If GitHub gives no answer at all, zan asks the mirror of the source.
+    /// If the user has set a mirror of the page, but not of the API, zan
+    /// asks only the page on that mirror.
     pub fn latest(
         &self,
         client: &Client,
@@ -117,14 +137,87 @@ impl Source {
             Ok(version) => return Ok(version),
             Err(why) => why,
         };
-        self.ask_list(client, &asset, current)
-            .map_err(|list| match (redirect, list) {
-                (None, list) if !list.is_rate_limited() => list,
-                (redirect, list) => Error::Latest {
-                    redirect,
-                    list: Box::new(list),
-                },
-            })
+        let mirrors = &client.config().mirrors;
+        if let (Some(page), Some(message)) = (&self.latest, &redirect)
+            && mirrors.find(page).is_some()
+            && mirrors.find(&self.api).is_none()
+        {
+            return Err(Error::LatestOnMirror(message.clone()));
+        }
+        let list = match self.ask_list(client, &asset, current) {
+            Ok(version) => return Ok(version),
+            Err(e) => e,
+        };
+        if redirect.is_some()
+            && (list.is_outage() || list.is_rate_limited())
+            && let Some(version) = self.ask_mirror(client, target, current)
+        {
+            return Ok(version);
+        }
+        Err(match (redirect, list) {
+            (None, list) if !list.is_rate_limited() => list,
+            (redirect, list) => Error::Latest {
+                redirect,
+                list: Box::new(list),
+            },
+        })
+    }
+
+    /// The mirror of this source. A mirror that the user has set for the
+    /// releases comes first: then zan asks no other server.
+    fn mirror(&self, client: &Client) -> Option<&str> {
+        let config = client.config();
+        self.mirror
+            .as_deref()
+            .filter(|_| !config.offline && config.mirrors.find(&self.download).is_none())
+    }
+
+    /// Ask the mirror for the newest release. zan checks the signature here,
+    /// so the mirror cannot name a version that does not exist.
+    fn ask_mirror(&self, client: &Client, target: &str, current: &Version) -> Option<Version> {
+        let mirror = self.mirror(client)?;
+        let body = client
+            .get(&format!("{mirror}/latest"))
+            .limit(MAX_TAG)
+            .bytes()
+            .ok()?;
+        let version = version_of_tag(std::str::from_utf8(&body).ok()?.trim())?;
+        if version <= *current {
+            return Some(current.clone());
+        }
+        if !signature::is_signed(&version) {
+            return None;
+        }
+        self.checksum_at(mirror, client, &version, target).ok()?;
+        Some(version)
+    }
+
+    /// Run `get` with the download URL. If that server does not answer, run
+    /// it with the mirror. All files of one `get` come from one server.
+    fn on_a_server<T>(
+        &self,
+        client: &Client,
+        version: &Version,
+        get: impl Fn(&str) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let signed = signature::is_signed(version);
+        if !signed && let Some(found) = client.config().mirrors.find(&self.download) {
+            return Err(Error::NotSigned {
+                version: version.to_string(),
+                upstream: found.upstream,
+            });
+        }
+        let error = match get(&self.download) {
+            Err(e) if signed && e.is_outage() => e,
+            result => return result,
+        };
+        let Some(mirror) = self.mirror(client) else {
+            return Err(error);
+        };
+        get(mirror).map_err(|e| match e {
+            Error::Http(_) | Error::UnknownVersion(_) => error,
+            e => e,
+        })
     }
 
     /// Ask the page of the newest release. The error is why the page gave
@@ -138,12 +231,8 @@ impl Source {
         let Some(page) = &self.latest else {
             return Err(None);
         };
-        // The page never gives a pre-release. A mirror of github.com would
-        // give its own redirect, so zan asks the release list as before.
-        if current.is_pre_release()
-            || client.config().offline
-            || client.config().mirrors.find(page).is_some()
-        {
+        // The page never gives a pre-release.
+        if current.is_pre_release() || client.config().offline {
             return Err(None);
         }
         // No token: it is only for the API.
@@ -153,12 +242,19 @@ impl Source {
             .location()
             .map_err(|e| Some(e.to_string()))?
             .ok_or_else(|| Some(format!("{page} did not redirect to a release")))?;
-        let version = tag_from_location(page, &location).ok_or_else(|| {
-            let shown: String = location.chars().take(200).collect();
-            Some(format!(
-                "{page} redirected to {shown}, which is not a release of zan"
-            ))
-        })?;
+        // A mirror can give the redirect of GitHub, or one to itself.
+        let on_mirror = || {
+            let found = client.config().mirrors.find(page)?;
+            tag_from_location(&found.url, &location)
+        };
+        let version = tag_from_location(page, &location)
+            .or_else(on_mirror)
+            .ok_or_else(|| {
+                let shown: String = location.chars().take(200).collect();
+                Some(format!(
+                    "{page} redirected to {shown}, which is not a release of zan"
+                ))
+            })?;
         if version <= *current {
             return Ok(current.clone());
         }
@@ -214,15 +310,27 @@ impl Source {
         version: &Version,
         target: &str,
     ) -> Result<Sha256, Error> {
+        self.on_a_server(client, version, |server| {
+            self.checksum_at(server, client, version, target)
+        })
+    }
+
+    fn checksum_at(
+        &self,
+        server: &str,
+        client: &Client,
+        version: &Version,
+        target: &str,
+    ) -> Result<Sha256, Error> {
         let sums = client
-            .get(&self.file_url(version, "sha256.sum"))
+            .get(&file_url(server, version, "sha256.sum"))
             .limit(MAX_SUMS)
             .bytes()
             .map_err(|e| match e.kind() {
                 ErrorKind::NotFound(_) => Error::UnknownVersion(version.to_string()),
                 _ => Error::Http(e),
             })?;
-        self.check_signature(client, version, &sums)?;
+        self.check_signature(server, client, version, &sums)?;
         let asset = archive_name(target);
         find_checksum(&String::from_utf8_lossy(&sums), &asset).ok_or(Error::NoChecksum { asset })
     }
@@ -231,6 +339,7 @@ impl Source {
     /// releases up to zan 0.5.0 have none.
     fn check_signature(
         &self,
+        server: &str,
         client: &Client,
         version: &Version,
         sums: &[u8],
@@ -243,7 +352,7 @@ impl Source {
             message,
         };
         let signature = client
-            .get(&self.file_url(version, SIGNATURE))
+            .get(&file_url(server, version, SIGNATURE))
             .limit(MAX_SIGNATURE)
             .bytes()
             .map_err(|e| match e.kind() {
@@ -261,15 +370,27 @@ impl Source {
         version: &Version,
         target: &str,
     ) -> Result<Release, Error> {
+        self.on_a_server(client, version, |server| {
+            self.download_at(server, client, version, target)
+        })
+    }
+
+    fn download_at(
+        &self,
+        server: &str,
+        client: &Client,
+        version: &Version,
+        target: &str,
+    ) -> Result<Release, Error> {
         let unknown = |e: zan_http::Error| match e.kind() {
             ErrorKind::NotFound(_) => Error::UnknownVersion(version.to_string()),
             _ => Error::Http(e),
         };
         let asset = archive_name(target);
-        let expected = self.checksum(client, version, target)?;
+        let expected = self.checksum_at(server, client, version, target)?;
         let get = || {
             client
-                .get(&self.file_url(version, &asset))
+                .get(&file_url(server, version, &asset))
                 .limit(MAX_ARCHIVE)
                 .bytes()
         };
@@ -293,6 +414,7 @@ impl Source {
             asset,
             sha256: actual,
             binary,
+            mirror: (server != self.download).then(|| server.to_owned()),
         })
     }
 }
@@ -308,6 +430,8 @@ pub struct Release {
     pub sha256: Sha256,
     /// The bytes of the `zan` binary from the archive.
     pub binary: Vec<u8>,
+    /// The mirror that gave the files, if the first server did not answer.
+    pub mirror: Option<String>,
 }
 
 impl std::fmt::Debug for Release {
@@ -317,6 +441,7 @@ impl std::fmt::Debug for Release {
             .field("asset", &self.asset)
             .field("sha256", &self.sha256)
             .field("binary", &format_args!("{} bytes", self.binary.len()))
+            .field("mirror", &self.mirror)
             .finish()
     }
 }
@@ -395,10 +520,20 @@ fn tag_from_location(page: &str, location: &str) -> Option<Version> {
             .filter(|rest| rest.starts_with('/'))?
     };
     let tag = path.strip_prefix(dir)?.strip_prefix("tag/")?;
+    version_of_tag(tag)
+}
+
+/// The version of a release tag such as `v0.6.0`.
+fn version_of_tag(tag: &str) -> Option<Version> {
     if tag.contains(['/', '?', '#', '%']) || !tag.starts_with('v') {
         return None;
     }
     tag.parse().ok()
+}
+
+/// The URL of a file of the release `version` on `server`.
+fn file_url(server: &str, version: &Version, file: &str) -> String {
+    format!("{server}/{}/{file}", version.tag())
 }
 
 /// Find the SHA-256 of `asset` in a checksum file.
@@ -522,6 +657,8 @@ mod tests {
         assert_eq!(s.key, RELEASE_KEY);
         let own = Source::from_lookup(vars(&[("ZAN_RELEASE_KEY", "RWS")]), None);
         assert_eq!(own.key, "RWS");
+        assert_eq!(s.mirror.as_deref(), Some(DEFAULT_MIRROR));
+        assert_eq!(own.mirror, None);
         let s2 = Source::from_lookup(
             vars(&[("ZAN_RELEASES_URL", "https://r.example/list")]),
             None,
@@ -538,6 +675,7 @@ mod tests {
             Some("https://m.example/zan/"),
         );
         assert_eq!(s.download, "https://m.example/zan");
+        assert_eq!(s.mirror, None);
         assert!(!format!("{s:?}").contains("\"t\""));
         let s = Source::from_lookup(
             vars(&[("ZAN_INSTALLER_DOWNLOAD_URL", "https://o.example")]),

@@ -35,8 +35,8 @@ pub use receipt::{
     DEFAULT_PROXIES, ELAN_PROXY, Manager, PathEdit, RECEIPT, Receipt, SCHEMA, zan_home,
 };
 pub use release::{
-    DEFAULT_API, DEFAULT_DOWNLOAD, DEFAULT_LATEST, MAX_ARCHIVE, Release, Source, find_checksum,
-    parse_releases,
+    DEFAULT_API, DEFAULT_DOWNLOAD, DEFAULT_LATEST, DEFAULT_MIRROR, MAX_ARCHIVE, Release, Source,
+    find_checksum, parse_releases,
 };
 pub use replace::{Replaced, cleanup_old, same_file};
 pub use signature::{RELEASE_KEY, SIGNATURE, is_signed};

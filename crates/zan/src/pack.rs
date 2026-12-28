@@ -576,9 +576,6 @@ fn binaries(
         None => zan_self::zan_home(|name| std::env::var_os(name)).map_err(|e| e.to_diagnostic())?,
     };
     let source = crate::selfcmd::release_source(&home);
-    if let Some(e) = crate::selfcmd::mirror_error("zan pack", &client.config().mirrors, &source) {
-        return Err(e);
-    }
     let version = Version::current();
     let mut binaries = BTreeMap::new();
     for &platform in platforms {

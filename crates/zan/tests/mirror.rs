@@ -501,15 +501,41 @@ fn the_toolchain_file_of_another_repository() {
     assert_eq!(world.upstream.seen().len(), seen);
 }
 
-/// The SHA-256 of a zan release comes from the server of the release.
+/// A release without a signature does not come from a mirror. For the other
+/// releases, zan asks only the mirror.
 #[test]
-fn self_update_does_not_use_a_mirror() {
+fn self_update_with_a_mirror() {
     let world = World::new();
     world.project("path = \"dep\"");
+    let bin = Path::new(BIN);
+    let receipt = serde_json::json!({
+        "schema": 1,
+        "installer": "install.sh",
+        "version": "0.5.0",
+        "target": "x86_64-unknown-linux-gnu",
+        "install_dir": bin.parent().unwrap(),
+        "binary": bin.file_name().unwrap().to_str().unwrap(),
+        "proxies": [],
+        "download_url": null,
+        "path_edits": [],
+    });
+    world.file("data/receipt.json", &receipt.to_string());
     let mirrors = format!("https://github.com={}", world.mirror.url("/gh"));
-    let out = world.zan(&mirrors, &["self", "update"]);
-    check_failed(&out, &["https://github.com", "ZAN_INSTALLER_DOWNLOAD_URL"]);
+    let update = |version: &str| world.zan(&mirrors, &["self", "update", "--version", version]);
+    check_failed(
+        &update("0.4.0"),
+        &[
+            "error[Z0309]: zan 0.4.0 has no signature",
+            "https://github.com",
+            "ZAN_INSTALLER_DOWNLOAD_URL",
+        ],
+    );
     assert_eq!(world.mirror.seen(), Vec::<String>::new());
+    check_failed(&update("999.0.0"), &["zan 999.0.0 does not exist"]);
+    let seen = world.mirror.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let file = "GET /gh/tamnd/zan/releases/download/v999.0.0/sha256.sum ";
+    assert!(seen[0].starts_with(file), "{seen:?}");
     assert_eq!(world.upstream.seen(), Vec::<String>::new());
 }
 
@@ -538,8 +564,8 @@ fn doctor(world: &World, mirrors: &str, json: bool) -> String {
 }
 
 /// With a mirror for each host, `zan doctor` asks only the mirror. It says
-/// that it does not check an ssh or a file mirror, and that `zan self
-/// update` cannot use a mirror of github.com.
+/// that it does not check an ssh or a file mirror, and that the mirror does
+/// not give the newest release of zan.
 #[test]
 fn doctor_asks_the_mirrors_and_no_upstream_host() {
     let world = World::new();
@@ -552,7 +578,8 @@ fn doctor_asks_the_mirrors_and_no_upstream_host() {
     );
     let stdout = doctor(&world, &mirrors, false);
     assert_eq!(world.upstream.seen(), Vec::<String>::new(), "{stdout}");
-    assert_eq!(world.mirror.seen().len(), 1, "{stdout}");
+    let seen = world.mirror.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}\n{stdout}");
     let host = mirror.trim_start_matches("http://");
     let line = |start: &str| stdout.lines().find(|l| l.starts_with(start)).unwrap_or("");
     let answers = line(&format!("  ✓ network: {host} answers ("));
@@ -570,8 +597,8 @@ fn doctor_asks_the_mirrors_and_no_upstream_host() {
     }
     assert!(!stdout.contains("  ✗ network"), "{stdout}");
     assert!(
-        line("  ! install: `zan self update` cannot use the mirror of https://github.com")
-            .ends_with("so zan did not ask for a new release"),
+        line("  ! install: your mirror does not give the newest release of zan: ")
+            .contains("/gh/tamnd/zan/releases/latest"),
         "{stdout}"
     );
 
@@ -588,7 +615,6 @@ fn doctor_asks_the_mirrors_and_no_upstream_host() {
         .find(|c| c["check"] == "latest")
         .unwrap();
     assert_eq!(latest["status"], "warn", "{latest}");
-    assert_eq!(latest["code"], "Z0309", "{latest}");
     assert_eq!(world.upstream.seen(), Vec::<String>::new());
 }
 

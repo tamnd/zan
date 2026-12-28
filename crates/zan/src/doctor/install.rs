@@ -9,6 +9,8 @@ use zan_self::{DEFAULT_PROXIES, ELAN_PROXY, Manager, Source, Version};
 
 use super::{Check, Doctor, env};
 
+const NETWORK: &str = "check the network, the proxy variables and the CA bundle";
+
 /// The version, the install method and the copies of zan on `PATH`.
 pub(super) fn install(d: &mut Doctor<'_>) {
     let check = match (&d.receipt, d.exe.as_deref()) {
@@ -87,8 +89,7 @@ fn copies_on_path(d: &Doctor<'_>) -> Vec<PathBuf> {
     copies
 }
 
-/// Ask GitHub for the newest release of zan. See [`Source::latest`]. With
-/// a mirror for the releases, ask nothing and give a note.
+/// Ask GitHub for the newest release of zan. See [`Source::latest`].
 fn latest(d: &mut Doctor<'_>) {
     if d.global.offline {
         d.push(Check::warn(
@@ -101,51 +102,42 @@ fn latest(d: &mut Doctor<'_>) {
     let url = d.receipt.as_ref().and_then(|r| r.download_url.clone());
     let source = Source::from_lookup(env, url.as_deref());
     let config = crate::net::config(d.global);
-    // With a mirror for the releases, `zan self update` stops, so zan asks
-    // no host. This is a note, not a problem.
-    if let Some(e) = config.as_ref().ok().and_then(|config| {
-        crate::selfcmd::mirror_error(crate::selfcmd::UPDATE, &config.mirrors, &source)
-    }) {
-        let mut check = Check::warn(
-            "install",
-            "latest",
-            format!("{}, so zan did not ask for a new release", e.message()),
-        )
-        .code(e.code());
-        if let Some(hint) = e.hints().first() {
-            check = check.fix(hint.clone());
-        }
-        d.push(check);
-        return;
-    }
     let Some(target) = zan_self::TARGET else {
         return;
     };
     let current = Version::current();
-    let result = config
+    let failed = |message: String| Check::fail("network", "releases", message);
+    let client = config
         .map_err(|e| e.message().to_owned())
         .and_then(|config| {
             zan_http::Client::new(super::hosts::quick(config)).map_err(|e| e.to_string())
-        })
-        .map_err(|e| (format!("cannot read the releases of zan: {e}"), None))
-        .and_then(|client| {
-            source.latest(&client, target, &current).map_err(|e| {
-                let message = match &e {
-                    zan_self::Error::Latest { .. } => e.to_string(),
-                    _ => format!("cannot read the releases of zan: {e}"),
-                };
-                (message, e.rate_limit_hint())
-            })
         });
-    d.push(match result {
+    let client = match client {
+        Ok(client) => client,
+        Err(e) => {
+            d.push(failed(format!("cannot read the releases of zan: {e}")).fix(NETWORK));
+            return;
+        }
+    };
+    d.push(match source.latest(&client, target, &current) {
         Ok(latest) if latest > current => {
             Check::warn("install", "latest", format!("zan {latest} is out"))
                 .fix("`zan self update`")
         }
         Ok(_) => Check::ok("install", "latest", format!("zan {current} is the newest")),
-        Err((message, Some(hint))) => Check::fail("network", "releases", message).fix(hint),
-        Err((message, None)) => Check::fail("network", "releases", message)
-            .fix("check the network, the proxy variables and the CA bundle"),
+        // Only the updates of zan need this, so it is a note.
+        Err(zan_self::Error::LatestOnMirror(why)) => Check::warn(
+            "install",
+            "latest",
+            format!("your mirror does not give the newest release of zan: {why}"),
+        ),
+        Err(e) => {
+            let message = match &e {
+                zan_self::Error::Latest { .. } => e.to_string(),
+                _ => format!("cannot read the releases of zan: {e}"),
+            };
+            failed(message).fix(e.rate_limit_hint().unwrap_or_else(|| NETWORK.to_owned()))
+        }
     });
 }
 
