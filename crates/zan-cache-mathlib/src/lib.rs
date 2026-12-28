@@ -38,6 +38,8 @@
 mod clones;
 mod download;
 mod error;
+#[cfg(unix)]
+mod modes;
 mod pack;
 mod parallel;
 mod proof;

@@ -59,7 +59,12 @@ pub(super) fn sync(
         ));
         return Ok(());
     };
-    let away = away(ws, &pins(&manifest)?.0);
+    let built = crate::vendor::built(ws, &manifest)?;
+    let built = built.as_ref().unwrap_or(&manifest);
+    if let Some(old) = crate::shared::check(ws, &manifest, built) {
+        return Err(refused.detail(old.message()));
+    }
+    let away = away(ws, &pins(built)?.0);
     if !away.is_empty() {
         return Err(refused.detail(super::check::not_at_pin(&away)));
     }

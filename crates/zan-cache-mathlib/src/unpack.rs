@@ -260,7 +260,23 @@ impl Unpacker {
                 move_files(&stage.full.join(inside), &self.root.join(package))?;
             }
         }
+        #[cfg(unix)]
+        self.open(items);
         Ok(())
+    }
+
+    /// Let other users read the build files of `items`, see [`crate::modes`].
+    #[cfg(unix)]
+    fn open(&self, items: &[Item]) {
+        let modules = items.iter().map(|item| {
+            let package = match &item.package {
+                Some(package) => self.root.join(package),
+                None if item.in_mathlib => self.root.join(&self.mathlib_dir),
+                None => self.root.clone(),
+            };
+            (package, item.module.clone())
+        });
+        crate::modes::open(&self.root, modules);
     }
 
     /// Unpack the files that come from `items` until the channel closes.

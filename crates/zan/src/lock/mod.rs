@@ -713,7 +713,7 @@ fn is_commit(text: &str) -> bool {
 }
 
 /// The first line of `lean-toolchain` in `dir`, trimmed.
-fn read_toolchain(dir: &Path) -> Option<String> {
+pub(crate) fn read_toolchain(dir: &Path) -> Option<String> {
     let text = fs::read_to_string(dir.join(TOOLCHAIN_FILE)).ok()?;
     let line = text.lines().next()?.trim();
     (!line.is_empty()).then(|| line.to_owned())

@@ -55,6 +55,7 @@ mod selfcmd;
 mod serve;
 #[cfg(unix)]
 mod setup;
+mod shared;
 mod sync;
 mod timings;
 mod tool;

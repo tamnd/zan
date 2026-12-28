@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use zan_errors::Code;
 use zan_fs::LinkMode;
+use zan_manifest::{Manifest, PackageEntry};
 use zan_output::format;
 use zan_store::{ObjectId, TMP, TMP_AGE, Tree};
 use zan_toolchain::{GcRequest, InstalledToolchain, KEEP_DAYS, Source, projects};
@@ -719,6 +720,21 @@ pub(super) fn link_mode(d: &mut Doctor<'_>) {
     let target = project.clone().unwrap_or_else(|| tmp.clone());
     let works = match probe(&tmp, &target) {
         Ok(works) => works,
+        // The store of another user, or of a container image.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            let detail = format!(
+                "you cannot write in the store {}, so zan uses only what is in it",
+                d.show(store.root())
+            );
+            let check = Check::warn("link mode", "probe", detail);
+            d.push(check.fix("if the store is yours, give your user write access to it"));
+            return;
+        }
         Err(e) => {
             d.push(Check::fail(
                 "link mode",
@@ -826,13 +842,18 @@ pub(super) fn project(d: &mut Doctor<'_>) {
     }];
     let mut checks = Vec::new();
     let manifest = manifest(&root, &mut parts, &mut checks);
-    let packages = root.join(
-        manifest
-            .as_ref()
-            .and_then(|m| m.packages_dir.clone())
-            .unwrap_or_else(|| format!("{}/packages", zan_manifest::DEFAULT_LAKE_DIR)),
-    );
-    toolchain_file(&root, &packages, &mut parts, &mut checks);
+    let mathlib = manifest
+        .as_ref()
+        .and_then(|m| {
+            Some((
+                m,
+                m.packages
+                    .iter()
+                    .find(|p| p.name.to_string_unescaped() == "mathlib")?,
+            ))
+        })
+        .map(|(m, entry)| package_dir(&root, m, entry));
+    toolchain_file(&root, mathlib.as_deref(), &mut parts, &mut checks);
     let lake = root.join(
         manifest
             .as_ref()
@@ -860,12 +881,23 @@ pub(super) fn project(d: &mut Doctor<'_>) {
     d.checks.extend(checks);
 }
 
-/// Read `lake-manifest.json` and check that the git packages are there.
-fn manifest(
-    root: &Path,
-    parts: &mut Vec<String>,
-    checks: &mut Vec<Check>,
-) -> Option<zan_manifest::Manifest> {
+/// The directory of the package `entry` of the project in `root`.
+fn package_dir(root: &Path, manifest: &Manifest, entry: &PackageEntry) -> PathBuf {
+    match &entry.source {
+        zan_manifest::Source::Path { dir, .. } => root.join(dir),
+        zan_manifest::Source::Git { .. } => {
+            let packages = manifest
+                .packages_dir
+                .clone()
+                .unwrap_or_else(|| format!("{}/packages", zan_manifest::DEFAULT_LAKE_DIR));
+            root.join(packages).join(entry.name.to_string_unescaped())
+        }
+    }
+}
+
+/// Read `lake-manifest.json` with the package overrides, and check that the
+/// packages are there.
+fn manifest(root: &Path, parts: &mut Vec<String>, checks: &mut Vec<Check>) -> Option<Manifest> {
     let bytes = match fs::read(root.join(zan_manifest::DEFAULT_MANIFEST_FILE)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -892,39 +924,56 @@ fn manifest(
             return None;
         }
     };
+    // Copies of `zan vendor` and shared packages are not in the usual place.
+    let manifest = fs::read(root.join(zan_manifest::OVERRIDES_FILE))
+        .ok()
+        .and_then(|bytes| manifest.with_overrides(&zan_manifest::parse(&bytes).ok()?))
+        .unwrap_or(manifest);
     parts.push(format::count(
         u64::try_from(manifest.packages.len()).unwrap_or(u64::MAX),
         "package",
         "packages",
     ));
-    let dir = root.join(
-        manifest
-            .packages_dir
-            .clone()
-            .unwrap_or_else(|| format!("{}/packages", zan_manifest::DEFAULT_LAKE_DIR)),
-    );
-    let missing: Vec<String> = manifest
-        .packages
-        .iter()
-        .filter(|p| matches!(p.source, zan_manifest::Source::Git { .. }))
-        .map(|p| p.name.to_string_unescaped())
-        .filter(|name| !dir.join(name).is_dir())
-        .collect();
-    if !missing.is_empty() {
+    let missing = |git: bool| -> Vec<String> {
+        let packages = manifest.packages.iter();
+        packages
+            .filter(|p| matches!(p.source, zan_manifest::Source::Git { .. }) == git)
+            .filter(|p| !package_dir(root, &manifest, p).is_dir())
+            .map(|p| p.name.to_string_unescaped())
+            .collect()
+    };
+    let clones = missing(true);
+    if !clones.is_empty() {
         checks.push(
             Check::warn(
                 "project",
                 "packages",
-                format!("not cloned yet: {}", missing.join(", ")),
+                format!("not cloned yet: {}", clones.join(", ")),
             )
             .fix("`lake build` clones them"),
+        );
+    }
+    let dirs = missing(false);
+    if !dirs.is_empty() {
+        checks.push(
+            Check::warn(
+                "project",
+                "packages",
+                format!("the directory is missing: {}", dirs.join(", ")),
+            )
+            .fix("put the directory back, or run `zan sync`"),
         );
     }
     Some(manifest)
 }
 
 /// Check that `lean-toolchain` names a version, and the version of Mathlib.
-fn toolchain_file(root: &Path, packages: &Path, parts: &mut Vec<String>, checks: &mut Vec<Check>) {
+fn toolchain_file(
+    root: &Path,
+    mathlib: Option<&Path>,
+    parts: &mut Vec<String>,
+    checks: &mut Vec<Check>,
+) {
     let Ok(text) = fs::read_to_string(root.join("lean-toolchain")) else {
         checks.push(
             Check::warn(
@@ -953,7 +1002,8 @@ fn toolchain_file(root: &Path, packages: &Path, parts: &mut Vec<String>, checks:
         return;
     }
     parts.push(format!("toolchain {name}"));
-    let Ok(mathlib) = fs::read_to_string(packages.join("mathlib").join("lean-toolchain")) else {
+    let Some(Ok(mathlib)) = mathlib.map(|dir| fs::read_to_string(dir.join("lean-toolchain")))
+    else {
         return;
     };
     let mathlib = mathlib.trim();

@@ -197,6 +197,10 @@ pub(crate) fn build(
             );
             return Ok(Ran::Lake(None));
         }
+        Err(e) if zan_build::lock::is_not_writable(&e) => {
+            note_lake(&format!("you cannot write in {}", root.display()), out);
+            return Ok(Ran::Lake(None));
+        }
         Err(e) => return Err(e.to_diagnostic()),
     };
     let printer = Printer::new(global.verbose > 0);
@@ -260,7 +264,9 @@ fn to_lake(root: &Path, why: &str, out: &Output) -> Result<Ran, Diagnostic> {
     let lock = zan_build::lock::take(root, LockOptions::shared(), |pid| wait_line(root, pid, out));
     match lock {
         Ok(lock) => Ok(Ran::Lake(Some(lock))),
-        Err(e) if zan_build::lock::is_unsupported(&e) => Ok(Ran::Lake(None)),
+        Err(e) if zan_build::lock::is_unsupported(&e) || zan_build::lock::is_not_writable(&e) => {
+            Ok(Ran::Lake(None))
+        }
         Err(e) => Err(e.to_diagnostic()),
     }
 }

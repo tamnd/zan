@@ -90,11 +90,17 @@ pub(super) fn run(
         let built = crate::vendor::built(ws, manifest)?;
         if let Some(built) = &built {
             crate::vendor::warn_old(ws, manifest, built, out);
+            missing.extend(crate::shared::check(ws, manifest, built));
         }
         let (pins, user_urls) = pins(built.as_ref().unwrap_or(manifest))?;
         let away = sources(ws, &cx.dirs.cache, &pins, &user_urls, &mut missing);
         checked.commits = pins.len();
-        if !args.no_artifacts && crate::cache_get::depends_on_mathlib(ws) {
+        let mut builds = !args.no_artifacts && crate::cache_get::depends_on_mathlib(ws);
+        if builds && let Some(shared) = crate::shared::Mathlib::of(ws) {
+            missing.extend(shared.not_built());
+            builds = false;
+        }
+        if builds {
             checked.archives = archives(
                 ws,
                 &cx.dirs.cache,
@@ -105,7 +111,6 @@ pub(super) fn run(
         }
         checked.unchecked = unchecked(ws, manifest);
         if args.hashes {
-            let builds = !args.no_artifacts && crate::cache_get::depends_on_mathlib(ws);
             let verbose = global.verbose > 0;
             let hashed = super::hashes::check(ws, &pins, &away, builds, verbose, &mut missing, out);
             checked.hashes = Some(hashed);

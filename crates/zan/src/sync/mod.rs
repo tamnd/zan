@@ -112,6 +112,7 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
         Err(e) => return Err(e),
     };
     update::recover(ws, global, out)?;
+    crate::shared::refresh(ws, out)?;
     let start = read_manifest(ws, DEFAULT_MANIFEST_FILE)?;
     for warning in update::tidy(ws, &packages_dir(start.as_ref().map(|(_, m)| m)))? {
         out.warn_diagnostic(&warning);
@@ -130,7 +131,7 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
             let known = update::known_revs(last.disk.start.manifest.bytes.as_deref(), dir);
             let mut runner =
                 Runner::new(last.disk.ws, dir, git, last.disk.user_urls, &known).keep_in_place();
-            let result = runner.run_all(&last.resolution.steps);
+            let result = runner.run_all(&last.steps(out)?);
             done.add(&mut runner, out);
             result
         };
@@ -355,7 +356,8 @@ fn in_store(ws: &Path, pin: &Pin, user_urls: &BTreeSet<String>, git: &mut LazyGi
 /// What the artifacts step did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Artifacts {
-    /// The project uses no Mathlib, or `--no-artifacts`.
+    /// The project uses no Mathlib or the one of the shared packages, or
+    /// `--no-artifacts`.
     None,
     /// zan got the Mathlib cache.
     Got,
@@ -374,6 +376,12 @@ fn artifacts(
     out: &Output,
 ) -> Result<Artifacts, Diagnostic> {
     if args.no_artifacts || !crate::cache_get::depends_on_mathlib(ws) {
+        return Ok(Artifacts::None);
+    }
+    if let Some(shared) = crate::shared::Mathlib::of(ws) {
+        if let Some(diagnostic) = shared.not_built() {
+            out.warn_diagnostic(&diagnostic);
+        }
         return Ok(Artifacts::None);
     }
     if toolchain.is_none() {

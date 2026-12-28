@@ -1,0 +1,153 @@
+name: images
+
+# Build the container images with Lean and with Mathlib, check them in
+# containers that cannot write and have no network, and publish them as
+# ghcr.io/tamnd/zan:lean-<version> and ghcr.io/tamnd/zan:mathlib-<version>.
+#
+# A pull request builds the images of the newest Mathlib with the zan of the
+# branch and publishes nothing. The other runs use the released zan. The
+# weekly run gives new images of Lean and the updates of Debian.
+on:
+  pull_request:
+    paths:
+      - crates/zan/src/shared.rs
+      - Dockerfile
+      - images/**
+      - .github/images/**
+      - .github/workflows/images.yml
+  schedule:
+    - cron: "17 4 * * 2"
+  workflow_dispatch:
+    inputs:
+      zan:
+        description: The released zan, for example 0.5.0. Empty is the newest
+        default: ""
+      count:
+        description: The number of Mathlib releases, from the newest on
+        default: "3"
+      push:
+        description: Publish the images
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  IMAGE: ghcr.io/tamnd/zan
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tags: ${{ steps.plan.outputs.tags }}
+      runners: ${{ steps.plan.outputs.runners }}
+      push: ${{ steps.plan.outputs.push }}
+    steps:
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          COUNT: ${{ inputs.count || '3' }}
+          PUSH: ${{ inputs.push || github.event_name == 'schedule' }}
+        run: |
+          runners='["ubuntu-latest", "ubuntu-24.04-arm"]'
+          if [ "${EVENT}" = pull_request ]; then
+            COUNT=1
+            runners='["ubuntu-latest"]'
+          fi
+          tags="$(git ls-remote --tags --refs https://github.com/leanprover-community/mathlib4 'v4.*' \
+            | sed 's|.*refs/tags/||' | grep -E '^v4\.[0-9]+\.[0-9]+$' | sort -rV | head -n "${COUNT}" \
+            | jq -Rnc '[inputs]')"
+          {
+            echo "tags=${tags}"
+            echo "runners=${runners}"
+            echo "push=${PUSH}"
+          } | tee -a "${GITHUB_OUTPUT}"
+
+  build:
+    name: ${{ matrix.lean }} (${{ matrix.runner }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ${{ fromJSON(needs.plan.outputs.tags) }}
+        runner: ${{ fromJSON(needs.plan.outputs.runners) }}
+    env:
+      LEAN: ${{ matrix.lean }}
+      ZAN_VERSION: ${{ inputs.zan || 'latest' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the base image with the zan of this branch
+        if: github.event_name == 'pull_request'
+        run: |
+          cargo build --release --locked -p zan
+          mkdir -p dist/amd64
+          cp target/release/zan LICENSE dist/amd64/
+          touch dist/amd64/THIRD_PARTY_LICENSES.txt
+          docker build -t "${IMAGE}:${ZAN_VERSION}" .
+          rm -rf target
+      - name: Build the image with Lean
+        run: |
+          docker build -f images/lean.Dockerfile -t "${IMAGE}:lean-${LEAN}" \
+            --build-arg "BASE=${IMAGE}:${ZAN_VERSION}" --build-arg "LEAN=${LEAN}" images
+      - name: Build the image with Mathlib
+        run: |
+          docker build --progress plain -f images/mathlib.Dockerfile -t "${IMAGE}:mathlib-${LEAN}" \
+            --build-arg "BASE=${IMAGE}:lean-${LEAN}" --build-arg "MATHLIB=${LEAN}" images
+      - name: Check the images
+        run: bash .github/images/check.sh "${IMAGE}:lean-${LEAN}" "${IMAGE}:mathlib-${LEAN}"
+      - name: Publish the images of this architecture
+        if: needs.plan.outputs.push == 'true'
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          ARCH: ${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
+        run: |
+          echo "${TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+          for name in lean mathlib; do
+            docker tag "${IMAGE}:${name}-${LEAN}" "${IMAGE}:${name}-${LEAN}-${ARCH}"
+            docker push "${IMAGE}:${name}-${LEAN}-${ARCH}"
+          done
+
+  publish:
+    name: Publish ${{ matrix.lean }}
+    needs: [plan, build]
+    if: needs.plan.outputs.push == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        lean: ${{ fromJSON(needs.plan.outputs.tags) }}
+    env:
+      LEAN: ${{ matrix.lean }}
+      TOKEN: ${{ github.token }}
+      ACTOR: ${{ github.actor }}
+    steps:
+      - name: Give both architectures one name
+        run: |
+          echo "${TOKEN}" | docker login ghcr.io -u "${ACTOR}" --password-stdin
+          for name in lean mathlib; do
+            docker buildx imagetools create -t "${IMAGE}:${name}-${LEAN}" \
+              "${IMAGE}:${name}-${LEAN}-amd64" "${IMAGE}:${name}-${LEAN}-arm64"
+            docker manifest inspect -v "${IMAGE}:${name}-${LEAN}-amd64" \
+              | jq '[.. | .layers? // empty | .[].size] | add'
+          done

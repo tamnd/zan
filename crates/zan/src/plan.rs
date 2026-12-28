@@ -188,6 +188,7 @@ pub(crate) fn load_with(
     let cx = Context::new(global)?;
     let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref())
         .map_err(|e| e.to_diagnostic())?;
+    crate::shared::refresh(&found.dir, &Output::new(global))?;
     let settings = zan_toolchain::Settings::load(&cx.dirs).map_err(|e| e.to_diagnostic())?;
     let active = crate::active::find(&cx, global.toolchain.as_deref(), &settings)?;
     zan_workspace::lake_version(Some(&active.name.to_string()))?;

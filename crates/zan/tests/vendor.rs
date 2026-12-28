@@ -1,10 +1,10 @@
-//! `zan vendor` on a workspace whose root `app` requires `a` and `b` from
+//! `zan vendor` and `ZAN_SHARED_PACKAGES` on a workspace whose root `app` requires `a` and `b` from
 //! Git repositories on the disk. `LAKE_PKG_URL_MAP` has their `file://`
 //! URLs. No test uses Lean or the network.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -18,6 +18,8 @@ struct App {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     urls: BTreeMap<&'static str, String>,
+    /// The value of `ZAN_SHARED_PACKAGES`.
+    shared: Option<PathBuf>,
 }
 
 impl App {
@@ -36,6 +38,7 @@ impl App {
             _tmp: tmp,
             root,
             urls: BTreeMap::new(),
+            shared: None,
         };
         app.write(
             "home/.gitconfig",
@@ -149,6 +152,9 @@ impl App {
             }
         }
         self.env(&mut command);
+        if let Some(dir) = &self.shared {
+            command.env("ZAN_SHARED_PACKAGES", dir);
+        }
         command
             .env("NO_COLOR", "1")
             .env("ZAN_CACHE_DIR", self.root.join("cache"))
@@ -174,6 +180,45 @@ impl App {
 
     fn ok(&self, args: &[&str]) -> String {
         self.run(0, args)
+    }
+}
+
+impl App {
+    /// The directory `opt` has the packages of the workspace, and the
+    /// workspace has none.
+    fn share() -> Option<Self> {
+        let mut app = App::new()?;
+        app.move_packages();
+        Some(app)
+    }
+
+    fn move_packages(&mut self) {
+        for file in ["lakefile.toml", "lake-manifest.json", "lean-toolchain"] {
+            self.write(&format!("opt/{file}"), &self.read(&format!("ws/{file}")));
+        }
+        fs::rename(self.root.join("ws/.lake"), self.root.join("opt/.lake")).unwrap();
+        self.shared = Some(self.root.join("opt"));
+    }
+
+    fn sync(&self) -> String {
+        self.ok(&["sync", "--no-toolchain"])
+    }
+
+    /// The packages that the overrides take from `opt`.
+    fn taken(&self) -> Vec<String> {
+        let file = format!("ws/{OVERRIDES}");
+        if !self.exists(&file) {
+            return Vec::new();
+        }
+        let overrides = self.json(&file);
+        let opt = self.root.join("opt/.lake/packages");
+        let mut taken: Vec<String> = dirs(&overrides)
+            .into_iter()
+            .filter(|(name, dir)| Path::new(dir) == opt.join(name))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        taken.sort_unstable();
+        taken
     }
 }
 
@@ -399,5 +444,176 @@ fn a_record_cannot_name_a_directory_outside() {
         app.run(1, &["vendor"]);
         assert!(app.exists("home/.gitconfig"), "{name}");
         assert!(app.exists("ws/lakefile.toml"), "{name}");
+    }
+}
+
+#[test]
+fn a_project_uses_the_packages_of_another_directory() {
+    let Some(mut app) = App::share() else { return };
+    let manifest = app.read("ws/lake-manifest.json");
+    // zan needs no Git repository and no store for these packages.
+    app.remove("up");
+    app.remove("cache");
+    let text = app.ok(&["sync", "--no-toolchain", "--offline"]);
+    assert!(text.contains("the build uses 2 packages in "), "{text}");
+    assert_eq!(app.taken(), ["a", "b"]);
+    assert!(!app.exists("ws/.lake/packages"));
+    assert_eq!(app.read("ws/lake-manifest.json"), manifest);
+
+    let overrides = app.read(&format!("ws/{OVERRIDES}"));
+    let text = app.ok(&["sync", "--no-toolchain", "--offline"]);
+    assert!(!text.contains("the build uses"), "{text}");
+    app.ok(&["sync", "--check", "--offline", "--no-toolchain"]);
+    let text = app.ok(&["lock", "--check"]);
+    assert!(!text.contains("did not check"), "{text}");
+    // The project keeps them also with no variable.
+    app.shared = None;
+    app.ok(&["sync", "--no-toolchain", "--offline"]);
+    assert_eq!(app.read(&format!("ws/{OVERRIDES}")), overrides);
+
+    let packages = |app: &App| -> Vec<String> {
+        let out = app.zan(&["doctor"]).stdout;
+        let lines = String::from_utf8_lossy(&out).into_owned();
+        let wrong = |line: &&str| line.contains("not cloned") || line.contains("is missing: ");
+        lines.lines().filter(wrong).map(str::to_owned).collect()
+    };
+    assert_eq!(packages(&app), Vec::<String>::new());
+    app.remove("opt/.lake/packages/b");
+    let missing = packages(&app);
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(missing[0].contains("the directory is missing: b"));
+}
+
+/// The files of Mathlib belong to the shared directory. zan does not get
+/// them for each project, because it possibly cannot write there.
+#[test]
+fn the_build_files_of_a_shared_mathlib_come_from_its_project() {
+    let Some(mut app) = App::new() else { return };
+    app.repo("mathlib");
+    app.require(&["a", "b", "mathlib"]);
+    app.ok(&["update"]);
+    app.move_packages();
+    let sync = ["sync", "--no-toolchain", "--offline"];
+    let check = ["sync", "--check", "--no-toolchain", "--offline"];
+    let text = app.ok(&sync);
+    assert!(text.contains("has no build files"), "{text}");
+    assert_eq!(app.taken(), ["a", "b", "mathlib"]);
+    let text = app.run(1, &check);
+    assert!(text.contains("has no build files"), "{text}");
+    app.run(1, &["cache", "get", "--offline"]);
+
+    app.write(
+        "opt/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean",
+        "",
+    );
+    let text = app.ok(&sync);
+    assert!(!text.contains("build files"), "{text}");
+    assert!(!text.contains("Mathlib cache"), "{text}");
+    app.ok(&check);
+    let text = app.ok(&["cache", "get", "--offline"]);
+    assert!(text.contains("uses the built Mathlib in"), "{text}");
+    assert!(!app.exists("cache/mathlib-v1"));
+}
+
+#[test]
+fn an_empty_value_gives_the_project_its_own_clones() {
+    let Some(mut app) = App::share() else { return };
+    app.sync();
+    assert_eq!(app.taken(), ["a", "b"]);
+    app.shared = Some(PathBuf::new());
+    app.sync();
+    assert!(!app.exists(&format!("ws/{OVERRIDES}")));
+    assert!(app.exists("ws/.lake/packages/a/lakefile.toml"));
+    assert!(app.exists("ws/.lake/packages/b/lakefile.toml"));
+}
+
+/// Mathlib that is built for one commit of a dependency does not fit
+/// another commit.
+#[test]
+fn a_project_uses_all_shared_packages_or_none() {
+    let Some(app) = App::share() else { return };
+    app.sync();
+    app.advance("a", "second\n");
+    let text = app.run(1, &["sync", "--check", "--offline", "--no-toolchain"]);
+    assert!(text.contains("are not at the commits"), "{text}");
+    let text = app.sync();
+    assert!(
+        text.contains("the project has another commit of a"),
+        "{text}"
+    );
+    assert!(!app.exists(&format!("ws/{OVERRIDES}")));
+    assert_eq!(app.read("ws/.lake/packages/a/src/README"), "second\n");
+    assert!(app.exists("ws/.lake/packages/b/lakefile.toml"));
+    // The project has all its clones now, so zan says no more about it.
+    let text = app.sync();
+    assert!(!text.contains("does not use the packages"), "{text}");
+}
+
+#[test]
+fn the_toolchain_of_the_shared_packages_must_be_the_same() {
+    let Some(app) = App::share() else { return };
+    app.write("ws/lean-toolchain", "v4.37.1\n");
+    app.sync();
+    assert_eq!(app.taken(), ["a", "b"]);
+    app.write("ws/lean-toolchain", "leanprover/lean4:v4.36.0\n");
+    let text = app.sync();
+    assert!(
+        text.contains(
+            "built with leanprover/lean4:v4.37.1, and the project has leanprover/lean4:v4.36.0"
+        ),
+        "{text}"
+    );
+    assert_eq!(app.taken(), [""; 0]);
+}
+
+#[test]
+fn an_update_does_not_clone_a_shared_package() {
+    let Some(app) = App::share() else { return };
+    app.ok(&["update"]);
+    assert_eq!(app.taken(), ["a", "b"]);
+    assert!(!app.exists("ws/.lake/packages/a"));
+    app.advance("a", "second\n");
+    app.ok(&["update"]);
+    assert_eq!(app.taken(), [""; 0]);
+    assert_eq!(app.read("ws/.lake/packages/a/src/README"), "second\n");
+}
+
+#[test]
+fn an_entry_of_the_user_counts_more_than_the_shared_packages() {
+    let Some(app) = App::share() else { return };
+    let own = r#"{"schemaVersion": "1.1.0", "packages": [{"type": "path", "name": "b", "dir": "../up/b", "inherited": false}]}"#;
+    app.write(&format!("ws/{OVERRIDES}"), own);
+    let text = app.sync();
+    assert!(text.contains("has another source for b"), "{text}");
+    assert_eq!(app.read(&format!("ws/{OVERRIDES}")), own);
+    assert!(app.exists("ws/.lake/packages/a/lakefile.toml"));
+}
+
+#[test]
+fn vendor_replaces_the_shared_packages() {
+    let Some(app) = App::share() else { return };
+    app.sync();
+    let text = app.run(1, &["pack", "ws.zpack"]);
+    assert!(text.contains("a bundle needs its own clones"), "{text}");
+    app.ok(&["vendor"]);
+    let overrides = app.json(&format!("ws/{OVERRIDES}"));
+    let mut found = dirs(&overrides);
+    found.sort_unstable();
+    assert_eq!(found, [("a", "vendor/a"), ("b", "vendor/b")]);
+    let text = app.sync();
+    assert!(!text.contains("does not use the packages"), "{text}");
+    assert_eq!(app.json(&format!("ws/{OVERRIDES}")), overrides);
+}
+
+#[test]
+fn a_shared_directory_must_have_packages() {
+    let Some(mut app) = App::share() else { return };
+    for (dir, why) in [
+        (PathBuf::from("opt"), "is not an absolute path"),
+        (app.root.join("up"), "has no lake-manifest.json"),
+    ] {
+        app.shared = Some(dir);
+        let text = app.run(1, &["sync", "--no-toolchain"]);
+        assert!(text.contains(why), "{text}");
     }
 }

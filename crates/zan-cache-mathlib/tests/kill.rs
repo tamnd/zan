@@ -509,7 +509,9 @@ impl Bench {
         // `.hash` files: a kill between a file and its `.hash` leaves a
         // module that Lake finds up to date, because Lake hashes the file
         // again when the `.hash` file is missing. So the compare accepts a
-        // missing `.hash` file when the file beside it is correct.
+        // missing `.hash` file when the file beside it is correct. And it
+        // accepts the mode 0600 that `leantar` gives each file, because zan
+        // changes only the modes of files that it unpacked itself.
         let no_list = round.is_multiple_of(8);
         if no_list {
             let _ = fs::remove_dir_all(&lists);
@@ -545,6 +547,8 @@ impl Bench {
             for path in hashes {
                 got.insert(path.clone(), reference[&path].clone());
             }
+            let private = open_private(reference, &mut got);
+            let _ = write!(note, ", {private} private files");
         }
         let diff = differences(reference, &got, 10);
         let left = fs::read_dir(&lists).map_or(0, Iterator::count);
@@ -558,6 +562,22 @@ impl Bench {
             failure,
         }
     }
+}
+
+/// Give each file of `got` that has the bytes of `reference` and the mode
+/// of a file of `leantar` the mode of `reference`. Give their number.
+fn open_private(reference: &Listing, got: &mut Listing) -> usize {
+    let mut count = 0;
+    for (path, (mode, size, hash)) in got.iter_mut() {
+        let Some((want, want_size, want_hash)) = reference.get(path) else {
+            continue;
+        };
+        if *mode == 0o600 && mode != want && size == want_size && hash == want_hash {
+            *mode = *want;
+            count += 1;
+        }
+    }
+    count
 }
 
 /// The `.hash` files of `reference` that are missing in `got`, where the
@@ -610,7 +630,8 @@ fn tree_files(store: &Path) -> Listing {
 // so that the repair downloads them again, and some remove the lists of
 // the killed run. After the last run, the files
 // must be the same as after a run that nobody stopped. Only a round with
-// no lists can lack a `.hash` file, and only beside a correct file.
+// no lists can lack a `.hash` file, and only beside a correct file. Only
+// there can a correct file still have the mode that `leantar` gave it.
 #[test]
 #[allow(clippy::print_stdout, reason = "the seed and the counts of the test")]
 fn a_killed_unpack_ends_with_the_files_of_a_plain_unpack() {
