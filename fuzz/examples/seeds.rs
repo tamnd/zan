@@ -27,7 +27,13 @@ const FILES: [(&str, &str, &str); 15] = [
     ("version", "zan-version/tests/fixtures", "-tags.txt"),
 ];
 
-const TEXTS: [(&str, &str); 14] = [
+const TEXTS: [(&str, &str); 20] = [
+    ("hash", "import Lean\r\n\r\ndef x := 1\n"),
+    ("hash", "00000000000006bb"),
+    ("paths", ".lake/packages\nmathlib"),
+    ("paths", ".lake/packages\n../../x/.git/hooks"),
+    ("paths", "./deps//q/\n/opt/a:b/con.txt/c."),
+    ("store", STEPS),
     (
         "version",
         "4.37.1\n4.38.0-rc2\n4.38.0-rc10\n>=4.0.0, <5\n^1.2 || 2.*",
@@ -67,6 +73,10 @@ const TEXTS: [(&str, &str); 14] = [
         "{\"schema\":\"zan-probe/1\",\"probe\":{\"epoch\":3,\"lean_githash\":\"0\"},\"requires\":[{\"name\":\"a\",\"scope\":\"\",\"version\":null,\"src\":null,\"options\":{},\"static\":true,\"pos\":null}]}",
     ),
 ];
+
+/// Steps for the test of the store: three bytes for each.
+const STEPS: &str = "\0\x01\0\0\x02\x01\x02\x06\x04\x04\0\0\x07\x01\0\0\x01\0\
+    \x04\0\0\x05\0\0\x06\0\x01\x06\0\0\x06\x01\0";
 
 fn main() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));

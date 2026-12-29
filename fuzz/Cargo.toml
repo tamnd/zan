@@ -15,10 +15,13 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+serde_json = "1"
 tempfile = "3.27.0"
 zan-catalogue = { path = "../crates/zan-catalogue" }
 zan-fetch = { path = "../crates/zan-fetch" }
+zan-fs = { path = "../crates/zan-fs" }
 zan-git = { path = "../crates/zan-git" }
+zan-hash = { path = "../crates/zan-hash" }
 zan-http = { path = "../crates/zan-http" }
 zan-imports = { path = "../crates/zan-imports" }
 zan-lakefile = { path = "../crates/zan-lakefile" }
@@ -28,6 +31,7 @@ zan-pack = { path = "../crates/zan-pack" }
 zan-pool = { path = "../crates/zan-pool" }
 zan-probe = { path = "../crates/zan-probe" }
 zan-reservoir = { path = "../crates/zan-reservoir" }
+zan-resolver = { path = "../crates/zan-resolver" }
 zan-self = { path = "../crates/zan-self" }
 zan-store = { path = "../crates/zan-store" }
 zan-toolchain = { path = "../crates/zan-toolchain" }
@@ -55,6 +59,13 @@ bench = false
 [[bin]]
 name = "config"
 path = "targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hash"
+path = "targets/hash.rs"
 test = false
 doc = false
 bench = false
@@ -102,6 +113,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "paths"
+path = "targets/paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "probe"
 path = "targets/probe.rs"
 test = false
@@ -111,6 +129,13 @@ bench = false
 [[bin]]
 name = "program"
 path = "targets/program.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store"
+path = "targets/store.rs"
 test = false
 doc = false
 bench = false
