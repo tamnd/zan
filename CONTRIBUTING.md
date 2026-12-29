@@ -48,7 +48,9 @@ $ cargo +nightly run --release --example seeds
 $ cargo +nightly fuzz run manifest
 ```
 
-The first command copies real files from the other tests, as a start. When you add code that reads a new kind of file, add a target too. When a target finds a fault, fix it and add the input to the unit tests of the crate.
+The first command copies real files from the other tests, as a start. The tests `store`, `paths`, `hash` and `version` look for wrong results too: each one compares the code of zan with a simple model of it.
+
+When you add code that reads a new kind of file, add a target too. When a target finds a fault, fix it and add the input to the unit tests of the crate.
 
 ## Dependencies
 
