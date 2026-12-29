@@ -473,19 +473,223 @@ fn a_damaged_store_repository_is_made_again() {
 #[cfg(unix)]
 #[test]
 fn a_killed_checkout_leaves_a_store_that_works() {
-    use std::process::Command;
     use std::time::Duration;
 
     let fx = Fixture::new();
     let store = fx.store("store");
     for (round, ms) in [20_u64, 60, 120, 250, 500].into_iter().enumerate() {
-        let mut child = kill_helper_command(&fx, round).spawn().unwrap();
+        let child = kill_helper_command(&fx, &store, round).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(ms));
-        let group = format!("-{}", child.id());
-        let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
-        let _ = child.wait();
+        kill(child);
     }
     assert_store_works(&fx, &store);
+}
+
+/// The crash points of a checkout, with the counts at which the test kills
+/// [`kill_helper`]. The first pack has no old one to remove, so the test
+/// kills it at the removals of the second one.
+#[cfg(all(unix, debug_assertions))]
+const POINTS: [(&str, std::ops::RangeInclusive<u32>); 13] = [
+    ("git-checkout-renamed", 1..=1),
+    ("git-checkout-written", 1..=1),
+    ("git-fetched", 1..=1),
+    ("git-objects-fetched", 1..=2),
+    ("git-pack-removed", 4..=6),
+    ("git-pack-renamed", 1..=3),
+    ("git-pack-written", 1..=1),
+    ("git-ref-written", 1..=1),
+    ("git-repo-moved", 1..=1),
+    ("git-repo-renamed", 1..=1),
+    ("git-repo-written", 1..=1),
+    ("git-tree-copied", 1..=1),
+    ("git-tree-written", 1..=1),
+];
+
+/// The crash points of an import.
+#[cfg(all(unix, debug_assertions))]
+const IMPORT_POINTS: [(&str, std::ops::RangeInclusive<u32>); 2] =
+    [("git-import-renamed", 1..=3), ("git-import-synced", 1..=1)];
+
+/// The tests kill a process at each crash point of this crate.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn the_lists_have_each_crash_point() {
+    let mut found = Vec::new();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for entry in fs::read_dir(src).unwrap() {
+        let text = fs::read_to_string(entry.unwrap().path()).unwrap();
+        for call in text.split("crash_point(\"").skip(1) {
+            found.push(call.split('"').next().unwrap().to_owned());
+        }
+    }
+    found.sort();
+    let mut lists: Vec<&str> = POINTS.iter().map(|(name, _)| *name).collect();
+    lists.extend(IMPORT_POINTS.iter().map(|(name, _)| *name));
+    lists.sort_unstable();
+    assert_eq!(found, lists);
+}
+
+/// Kills a process at each crash point of a checkout, each time with a new
+/// store. Then the package is complete or not there, the same checkout
+/// works, and so does the store.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn a_checkout_killed_at_each_point_can_run_again() {
+    let fx = Fixture::new();
+    if !makes_packs(&fx) {
+        return;
+    }
+    for rev in &fx.revs {
+        clone_of(&fx, rev);
+    }
+    let kills: Vec<(&str, u32)> = POINTS
+        .into_iter()
+        .flat_map(|(point, counts)| counts.map(move |count| (point, count)))
+        .collect();
+    for (first, some) in kills.chunks(4).enumerate() {
+        std::thread::scope(|scope| {
+            for (i, &(point, count)) in some.iter().enumerate() {
+                let fx = &fx;
+                // A failure prints the name of its thread.
+                std::thread::Builder::new()
+                    .name(format!("{point} {count}"))
+                    .spawn_scoped(scope, move || {
+                        check_kill_of_a_checkout(fx, 4 * first + i, point, count);
+                    })
+                    .unwrap();
+            }
+        });
+    }
+}
+
+/// One kill of [`a_checkout_killed_at_each_point_can_run_again`].
+#[cfg(all(unix, debug_assertions))]
+fn check_kill_of_a_checkout(fx: &Fixture, round: usize, point: &str, count: u32) {
+    let store = fx.store(&format!("store-{round}"));
+    kill_at(fx, kill_helper_command(fx, &store, round), point, count);
+    let remote = fx.remote();
+    let repos = GitStore::new(&store, fx.zan_git());
+    let repo = repos.open(&remote).unwrap();
+    let mut checkouts = 0;
+    for (i, rev) in fx.revs.iter().rev().enumerate() {
+        for name in ["one", "two"] {
+            let parent = fx.path(&format!("kill-{round}-{i}-{name}"));
+            if !parent.exists() {
+                continue;
+            }
+            let pkg = parent.join("dep");
+            if !pkg.exists() {
+                repo.checkout(rev, &pkg, &fx.url, &remote).unwrap();
+            }
+            assert_like_a_clone(fx, &pkg, &clone_of(fx, rev));
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+            checkouts += 1;
+        }
+    }
+    assert!(checkouts > 0);
+    assert_store_works(fx, &store);
+    let left = names_with_prefix(store.tmp(), "git-");
+    assert_eq!(left, Vec::<String>::new());
+}
+
+/// Kills a process at each crash point of an import. Then the store has the
+/// complete commit or does not take it as there, and the same import works.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn an_import_killed_at_each_point_can_run_again() {
+    let fx = Fixture::new();
+    if !makes_packs(&fx) {
+        return;
+    }
+    let remote = fx.remote();
+    let rev = &fx.revs[2];
+    let pack = fx.path("good.pack");
+    let first = fx.store("first");
+    GitStore::new(&first, fx.zan_git())
+        .open(&remote)
+        .unwrap()
+        .export_pack(rev, &remote, &pack)
+        .unwrap();
+    fx.go_offline();
+    let mut round = 0;
+    for (point, counts) in IMPORT_POINTS {
+        for count in counts {
+            let store = fx.store(&format!("store-{round}"));
+            let mut helper = kill_helper_command(&fx, &store, round);
+            helper.env("ZAN_TEST_KILL_PACK", &pack);
+            kill_at(&fx, helper, point, count);
+            let repos = GitStore::new(&store, fx.zan_git());
+            let repo = repos.open(&remote).unwrap();
+            assert!(!repo.has(rev), "{point} {count}");
+            import(&store, &repo, repos.git(), rev, &pack);
+            assert!(repo.has(rev) && repo.has_all(rev));
+            let pkg = fx.path(&format!("import-{round}/dep"));
+            fx.checkout(&repos, rev, &pkg);
+            assert_eq!(fx.git(&pkg, &["status", "--porcelain"]), "");
+            fx.git(repo.path(), &["fsck", "--connectivity-only"]);
+            round += 1;
+        }
+    }
+}
+
+/// Whether this git can make the pack of a revision.
+#[cfg(unix)]
+fn makes_packs(fx: &Fixture) -> bool {
+    let first = GitVersion {
+        major: 2,
+        minor: 29,
+        patch: 0,
+    };
+    fx.zan_git().version() >= first
+}
+
+/// Imports a copy of the file `pack` as the pack of `rev`.
+#[cfg(unix)]
+fn import(
+    store: &zan_store::Store,
+    repo: &zan_git::Repo<'_>,
+    git: &zan_git::Git,
+    rev: &Rev,
+    pack: &Path,
+) {
+    let dir = tempfile::tempdir_in(store.tmp()).unwrap();
+    let quarantine = zan_git::Quarantine::new(git, &dir.path().join("q"), rev).unwrap();
+    fs::copy(pack, quarantine.pack()).unwrap();
+    repo.import_pack(&quarantine).unwrap();
+}
+
+/// Kills `child` and the processes that it started.
+#[cfg(unix)]
+fn kill(mut child: std::process::Child) {
+    let group = format!("-{}", child.id());
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &group])
+        .status();
+    let _ = child.wait();
+}
+
+/// Starts `helper` and kills it when it comes to `point` for the `count`th
+/// time.
+#[cfg(all(unix, debug_assertions))]
+fn kill_at(fx: &Fixture, mut helper: std::process::Command, point: &str, count: u32) {
+    use std::time::{Duration, Instant};
+
+    let file = fx.path(&format!("at-{point}-{count}"));
+    let mut plan = std::ffi::OsString::from(format!("{point}:{count}:"));
+    plan.push(&file);
+    let mut child = helper.env("ZAN_TEST_CRASH_POINT", plan).spawn().unwrap();
+    let start = Instant::now();
+    while !file.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("{point} {count}: the process ended with {status}");
+        }
+        if start.elapsed() > Duration::from_mins(2) {
+            kill(child);
+            panic!("{point} {count}: the process did not come there");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kill(child);
 }
 
 /// git writes the refs of a fetch one after the other. Here zan and git
@@ -522,14 +726,14 @@ kill -KILL "$PPID"
     );
     fs::write(&git, script).unwrap();
     fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
-    let status = kill_helper_command(&fx, 0)
+    let status = kill_helper_command(&fx, &store, 0)
         .env("ZAN_TEST_GIT", &git)
         .status()
         .unwrap();
     assert_eq!(status.signal(), Some(9), "{status}");
     let repos = GitStore::new(&store, fx.zan_git());
     let repo = repos.open(&fx.remote()).unwrap();
-    assert!(repo.has_commit(&fx.revs[0]).unwrap());
+    assert!(repo.has_commit(&fx.revs[2]).unwrap());
     assert_store_works(&fx, &store);
 }
 
@@ -539,25 +743,36 @@ fn assert_store_works(fx: &Fixture, store: &zan_store::Store) {
     let repos = GitStore::new(store, fx.zan_git());
     let remote = fx.remote();
     let repo = repos.open(&remote).unwrap();
-    let pkg = fx.path("last/dep");
+    let pkg = store.root().with_extension("last").join("dep");
     for rev in &fx.revs {
         let _ = fs::remove_dir_all(&pkg);
         repo.checkout(rev, &pkg, &fx.url, &remote).unwrap();
-        let clone = fx.path("clone");
-        let _ = fs::remove_dir_all(&clone);
-        fx.lake_clone(rev, &clone);
-        assert_like_a_clone(fx, &pkg, &clone);
+        assert_like_a_clone(fx, &pkg, &clone_of(fx, rev));
     }
     fx.git(repo.path(), &["fsck", "--no-progress"]);
 }
 
+/// The clone of `rev` by Lake, for each comparison of a test.
+#[cfg(unix)]
+fn clone_of(fx: &Fixture, rev: &Rev) -> std::path::PathBuf {
+    let clone = fx.path(&format!("clone-{rev}"));
+    if !clone.exists() {
+        fx.lake_clone(rev, &clone);
+    }
+    clone
+}
+
 /// The command that runs [`kill_helper`] in its own process group.
 #[cfg(unix)]
-fn kill_helper_command(fx: &Fixture, round: usize) -> std::process::Command {
+fn kill_helper_command(
+    fx: &Fixture,
+    store: &zan_store::Store,
+    round: usize,
+) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
-    let revs: Vec<String> = fx.revs.iter().map(ToString::to_string).collect();
+    let revs: Vec<String> = fx.revs.iter().rev().map(ToString::to_string).collect();
     let mut helper = std::process::Command::new(std::env::current_exe().unwrap());
     helper
         .args([
@@ -568,6 +783,7 @@ fn kill_helper_command(fx: &Fixture, round: usize) -> std::process::Command {
             "--test-threads=1",
         ])
         .env("ZAN_TEST_KILL_ROOT", fx.root.path())
+        .env("ZAN_TEST_KILL_STORE", store.root())
         .env("ZAN_TEST_KILL_ROUND", round.to_string())
         .env("ZAN_TEST_KILL_REVS", revs.join(","))
         .stdout(Stdio::null())
@@ -576,9 +792,10 @@ fn kill_helper_command(fx: &Fixture, round: usize) -> std::process::Command {
     helper
 }
 
-/// The child of [`a_killed_checkout_leaves_a_store_that_works`]. It
-/// removes the store repository and checks out again, until it is killed.
-/// So the kill can stop a fetch, a lazy fetch or a `read-tree`.
+/// The child of the tests that kill zan. It checks out again and again,
+/// until it is killed. Before each checkout it removes the repository of the
+/// store or damages it, and it also makes packs. So the kill can stop each
+/// step of a checkout. With `ZAN_TEST_KILL_PACK` it imports that pack.
 #[cfg(unix)]
 #[test]
 #[ignore = "a helper process of the tests that kill zan"]
@@ -603,20 +820,45 @@ fn kill_helper() {
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
     ];
     let git = zan_git::Git::find_with_env(common::program(), env).unwrap();
-    let store = zan_store::Store::open(root.join("store")).unwrap();
+    let store = std::env::var_os("ZAN_TEST_KILL_STORE").unwrap();
+    let store = zan_store::Store::open(store).unwrap();
     let repos = GitStore::new(&store, git);
     let url = common::file_url(&root.join("up.git"));
     let remote = zan_git::RemoteUrl::parse(&url, zan_git::Origin::User).unwrap();
     let repo = repos.open(&remote).unwrap();
+    if let Some(pack) = std::env::var_os("ZAN_TEST_KILL_PACK") {
+        import(&store, &repo, repos.git(), &revs[0], Path::new(&pack));
+        return;
+    }
     let mut i = 0;
     loop {
-        // As `zan cache clean`: move the repository away, then remove it.
-        let old = root.join(format!("old-{round}-{i}"));
-        if fs::rename(repo.path(), &old).is_ok() {
-            fs::remove_dir_all(&old).unwrap();
+        let rev = &revs[i % 3];
+        if i % 3 == 1 {
+            // As after a power loss: a repository with no `config`.
+            fs::remove_file(repo.path().join("config")).unwrap();
+        } else {
+            // As `zan cache clean`: move the repository away, then remove it.
+            let old = root.join(format!("old-{round}-{i}"));
+            if fs::rename(repo.path(), &old).is_ok() {
+                fs::remove_dir_all(&old).unwrap();
+            }
         }
-        let dir = root.join(format!("kill-{round}-{i}/dep"));
-        repo.checkout(&revs[i % 3], &dir, &url, &remote).unwrap();
+        if i % 3 == 2 {
+            // The oldest commit. It is the only one that zan copies from a
+            // store tree, because the other ones have a symbolic link.
+            repo.make_pack(rev, &remote).unwrap();
+        }
+        let checkout = |name: &str| {
+            let dir = root.join(format!("kill-{round}-{i}-{name}/dep"));
+            repo.checkout(rev, &dir, &url, &remote).unwrap();
+        };
+        checkout("one");
+        if i % 3 == 0 {
+            // A pack with no index: the next checkout makes it again.
+            let idx = repo.path().join(PACKS).join(format!("{rev}.idx"));
+            zan_store::remove_tree(&idx).unwrap();
+            checkout("two");
+        }
         i += 1;
     }
 }

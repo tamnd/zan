@@ -11,7 +11,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use zan_fs::{LinkMode, LockFile, LockOptions};
+use zan_fs::{LinkMode, LockFile, LockOptions, crash_point};
 use zan_store::Store;
 
 use crate::error::Error;
@@ -148,6 +148,7 @@ impl Repo<'_> {
         let (pack, idx, tags) = self.pack_paths(rev);
         for old in [&idx, &pack, &tags] {
             zan_store::remove_tree(old).map_err(Error::io("remove", old))?;
+            crash_point("git-pack-removed");
         }
         Ok(())
     }
@@ -211,6 +212,7 @@ impl Repo<'_> {
         let idx_bytes = fs::read(&new_idx).map_err(Error::io("read", &new_idx))?;
         let tags = self.tags_in(&idx_bytes, rev.as_str().len() / 2)?;
         fs::write(&new_tags, tags).map_err(Error::io("write", &new_tags))?;
+        crash_point("git-pack-written");
 
         let (pack, idx, tag_file) = self.pack_paths(rev);
         let dir = self.path().join(PACKS);
@@ -219,6 +221,7 @@ impl Repo<'_> {
         for (from, to) in [(&new_tags, &tag_file), (&new_pack, &pack), (&new_idx, &idx)] {
             sync_read_only(from)?;
             zan_fs::rename(from, to).map_err(Error::io("rename", from))?;
+            crash_point("git-pack-renamed");
         }
         zan_fs::sync_dir(&dir)?;
         Ok(RevPack {

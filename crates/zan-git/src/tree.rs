@@ -364,6 +364,7 @@ fn seal_tree(
     fs::write(&index_path, index.with_stats(&stats)).map_err(Error::io("write", &index_path))?;
     let core_path = build.path().join("core");
     fs::write(&core_path, core_text(probed)).map_err(Error::io("write", &core_path))?;
+    zan_fs::crash_point("git-tree-written");
     build.publish(COPY)?;
     Ok(true)
 }
@@ -447,6 +448,7 @@ fn use_tree(tree: &Path, dir: &Path, core: &str, fresh: bool) -> Result<Used, Fa
     let tmp = git_dir.join("index.zan-new");
     let target = git_dir.join("index");
     fs::write(&tmp, index.with_stats(&stats)).map_err(Error::io("write", &tmp))?;
+    zan_fs::crash_point("git-tree-copied");
     zan_fs::rename(&tmp, &target).map_err(Error::io("rename", &tmp))?;
     Ok(Used::Copied)
 }

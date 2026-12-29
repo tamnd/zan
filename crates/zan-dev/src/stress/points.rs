@@ -143,7 +143,10 @@ mod tests {
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         for entry in fs::read_dir(crates).unwrap() {
             let dir = entry.unwrap().path();
-            if dir.join("src").is_dir() && !dir.ends_with("zan-dev") {
+            // The stress test has no Git packages. The tests of zan-git kill
+            // a process at each of its points.
+            let own = !dir.ends_with("zan-dev") && !dir.ends_with("zan-git");
+            if dir.join("src").is_dir() && own {
                 names(&dir.join("src"), &mut found);
             }
         }
