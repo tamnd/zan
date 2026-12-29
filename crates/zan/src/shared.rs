@@ -218,7 +218,8 @@ fn has_clones(ws: &Path, manifest: &Manifest, at_pin: bool) -> bool {
     })
 }
 
-fn packages_dir(manifest: &Manifest) -> String {
+/// The directory of the packages, with `/` between the parts.
+pub(crate) fn packages_dir(manifest: &Manifest) -> String {
     let dir = manifest.packages_dir.as_deref();
     normalize(dir.unwrap_or(DEFAULT_PACKAGES_DIR))
 }

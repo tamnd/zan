@@ -1224,7 +1224,7 @@ const CLONE_MANIFEST: (u64, u64, u64) = (1, 1, 0);
 ///
 /// zan clones only the packages that are not on disk. It never changes a
 /// checkout that is there.
-fn zan_can_clone(root: &Path) -> bool {
+pub(crate) fn zan_can_clone(root: &Path) -> bool {
     if root.join(zan_manifest::OVERRIDES_FILE).exists()
         || std::env::var_os("LAKE_PKG_URL_MAP").is_some_and(|v| !v.is_empty())
     {

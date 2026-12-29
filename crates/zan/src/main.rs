@@ -30,6 +30,7 @@ mod engine;
 mod executables;
 mod explain;
 mod export;
+mod fetch;
 mod gate;
 mod gc_data;
 mod graph;

@@ -8,6 +8,9 @@
 //! may build, that zan does not know, or whose custom target does not
 //! match never stops the build.
 //!
+//! If the project has no clone of Mathlib yet, zan gets Mathlib and its
+//! build files before the gate plans the build (see [`crate::fetch`]).
+//!
 //! `zan build` always has the gate. The `lake` proxy has it only for
 //! `lake build`. The proxy reads the lakefiles as `zan build` does, but it
 //! runs the probe only if the probe is built, and a part that zan does not
@@ -241,6 +244,11 @@ impl Allow {
                 self.packages.push((name.to_owned(), by.clone()));
             }
         }
+    }
+
+    /// Whether Lake can compile the package `name`.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.by(name).is_some()
     }
 
     /// What lets Lake compile the package `name`, if something does.
@@ -1072,6 +1080,17 @@ enum Proxy {
     },
 }
 
+impl Proxy {
+    /// Lake does not run, because of `diagnostic`.
+    fn stop(diagnostic: Diagnostic) -> Self {
+        Proxy::Checked {
+            verdict: Verdict::Stop(diagnostic),
+            warnings: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+}
+
 /// The gate of the `lake` proxy. `args[0]` is the program, and Lake runs
 /// in `cwd`. An error stops the build, and Lake does not start. When the
 /// gate is off or cannot check the command, Lake runs as it runs with no
@@ -1389,6 +1408,10 @@ fn lake_build(
         project: None,
         ..global.clone()
     };
+    // Lake would clone Mathlib and then compile it.
+    if let Err(diagnostic) = crate::fetch::before_lake(root, &global, out) {
+        return Proxy::stop(diagnostic);
+    }
     // The probe reads a lakefile with no saved output, as for `zan build`,
     // and saves the output for the next run. It runs only if it is built:
     // its compile takes seconds (3.5 s for a new toolchain on a GitHub
@@ -1424,13 +1447,7 @@ fn lake_build(
             out,
         ) {
             Moved::Skip(why) => return Proxy::Skip(why),
-            Moved::Stop(diagnostic) => {
-                return Proxy::Checked {
-                    verdict: Verdict::Stop(diagnostic),
-                    warnings: Vec::new(),
-                    notes: Vec::new(),
-                };
-            }
+            Moved::Stop(diagnostic) => return Proxy::stop(diagnostic),
             Moved::Unsure(why) => {
                 let verbose = is_verbose(words);
                 match planned((root, &movers), targets, &global, (why, verbose)) {

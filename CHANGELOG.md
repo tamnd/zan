@@ -8,6 +8,8 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - On Linux, a further project with the same Mathlib is ready a little sooner. zan no longer looks for old build files in directories that it has just made.
 - The preview build engine (`--engine auto`) now also does the first build of a new project with no dependencies. Before, Lake did this build, only to write `lake-manifest.json`.
+- `zan build` and `lake build` in a fresh clone of a Mathlib project now first get Mathlib and its build files. Before, Lake could start to compile all of Mathlib. `zan run`, `zan test`, `zan lint` and `zan watch` do the same.
+- `zan build` outside a project now says that there is no project. Before, it said that no version of Lean is set.
 
 ### Fixed
 

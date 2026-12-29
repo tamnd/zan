@@ -13,6 +13,7 @@
 //! must not run it outside that sandbox. zan thus plans this build only
 //! with the outputs of the probe that an earlier command saved.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::json;
@@ -164,7 +165,7 @@ fn run_checked(
         Some(Allow::load(args.allow_build.as_deref(), &root)?)
     };
     let mut check = || match &allow {
-        Some(allow) => check(tool, &args.args, (global, out), allow),
+        Some(allow) => check(tool, &args.args, &root, (global, out), allow),
         None => Ok(()),
     };
     check()?;
@@ -187,11 +188,12 @@ fn run_checked(
     Ok(crate::proxy::exit(status))
 }
 
-/// Plan what `tool` builds for `words`, and check it with the gate. If zan
-/// cannot plan it, zan warns and Lake runs.
+/// Plan what `tool` builds for `words` in the project in `root`, and check
+/// it with the gate. If zan cannot plan it, zan warns and Lake runs.
 fn check(
     tool: Tool,
     words: &[String],
+    root: &Path,
     (global, out): (&GlobalArgs, &Output),
     allow: &Allow,
 ) -> Result<(), Diagnostic> {
@@ -201,8 +203,14 @@ fn check(
             crate::build::cannot_plan(out, &format!("`lake {}` has `{flag}`", tool.name()));
             return Ok(());
         }
-        Build::Lint(lint) => (Some(lint), Lakefiles::Probe, Command::Lint(words)),
-        Build::Defaults => (None, Lakefiles::Saved, Command::Check(words)),
+        Build::Lint(lint) => {
+            crate::fetch::before_build(root, allow, global, out)?;
+            (Some(lint), Lakefiles::Probe, Command::Lint(words))
+        }
+        Build::Defaults => {
+            crate::fetch::before_check(root, allow, global, out)?;
+            (None, Lakefiles::Saved, Command::Check(words))
+        }
     };
     let project = match crate::plan::load_with(global, "the command", lakefiles) {
         Ok(project) => project,

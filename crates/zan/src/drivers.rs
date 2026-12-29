@@ -456,7 +456,9 @@ impl<'a> Test<'a> {
         let allow = if crate::gate::is_off() {
             None
         } else {
-            Some(Allow::load(args.allow_build.as_deref(), &root)?)
+            let allow = Allow::load(args.allow_build.as_deref(), &root)?;
+            crate::fetch::before_build(&root, &allow, global, out)?;
+            Some(allow)
         };
         let mut words = args.drivers.clone();
         if !args.args.is_empty() {

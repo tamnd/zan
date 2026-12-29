@@ -39,7 +39,12 @@ fn program(args: &RunArgs, global: &GlobalArgs, out: &Output) -> Result<ExitCode
         .map_err(|e| e.to_diagnostic())?
         .dir;
     build::hold(&root, global, "`zan run`")?;
-    proxy::install_active(global)?;
+    if gate::is_off() {
+        proxy::install_active(global)?;
+    } else {
+        let allow = gate::Allow::load(args.allow_build.as_deref(), &root)?;
+        crate::fetch::before_build(&root, &allow, global, out)?;
+    }
     let project = match crate::plan::load(global, "the program") {
         Ok(project) => project,
         Err(diagnostic) => {
