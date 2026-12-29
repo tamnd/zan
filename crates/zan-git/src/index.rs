@@ -126,6 +126,11 @@ impl Index {
             return None;
         }
         let count = usize::try_from(be32(&bytes, 8)?).ok()?;
+        // Each entry has at least its fixed part, so a bad count cannot
+        // make a huge vector.
+        if count > body / FIXED {
+            return None;
+        }
         let mut entries = Vec::with_capacity(count);
         let mut at = HEADER;
         for _ in 0..count {
@@ -313,6 +318,13 @@ mod tests {
         let mut bad_sum = good.clone();
         *bad_sum.last_mut().unwrap() ^= 1;
         assert!(Index::parse(bad_sum).is_none());
+        // A count that is too large, with a good sum.
+        let mut many = good.clone();
+        let body = many.len() - HASH;
+        many[8..12].fill(0xff);
+        let sum = Sha1::digest(&many[..body]);
+        many[body..].copy_from_slice(&sum);
+        assert!(Index::parse(many).is_none());
         // git writes zeros in place of the sum with `index.skipHash`.
         let mut zeros = good.clone();
         let body = zeros.len() - HASH;
