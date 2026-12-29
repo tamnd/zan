@@ -582,7 +582,8 @@ fn clone_new(source: &Source<'_>, rel: &Path, tree: &Path) -> Result<bool, Error
 /// other module, zan removes the trace and the build files, clones the
 /// build files and clones the trace last. If zan stops in between, the
 /// module has no trace that zan can read, and the next `get` clones or
-/// unpacks it again. On macOS a package with no build directory in the
+/// unpacks it again. A module whose directories zan just made has nothing
+/// to remove. On macOS a package with no build directory in the
 /// project gets its whole build directory with one `clonefile`. The
 /// caller holds the lock of the project.
 pub(crate) fn clone_into(
@@ -601,9 +602,11 @@ pub(crate) fn clone_into(
         .filter(|file| !whole.iter().any(|package| file.starts_with(package)))
         .filter_map(|file| file.parent())
         .collect();
+    let mut fresh = HashSet::new();
     for dir in dirs {
-        let path = root.join(dir);
-        fs::create_dir_all(&path).map_err(|e| Error::io("create", &path, e))?;
+        if make_dir(&root.join(dir))? {
+            fresh.insert(dir);
+        }
     }
     let (done, single): (Vec<_>, Vec<_>) = plan
         .modules
@@ -612,8 +615,14 @@ pub(crate) fn clone_into(
         .partition(|((_, package), _)| whole.contains(package));
     let jobs = CLONE_THREADS.min(threads.max(1));
     let results = parallel::map(&single, jobs, |((name, package), hash)| {
-        let keep = !changed.contains(hash);
-        clone_module(tree, root, files, (name, package), keep)
+        let old = if is_fresh(&fresh, name, package) {
+            Old::Absent
+        } else if changed.contains(hash) {
+            Old::Wrong
+        } else {
+            Old::Unknown
+        };
+        clone_module(tree, root, files, (name, package), old)
     });
     let mut linked = Linked {
         linked: done.len(),
@@ -630,14 +639,51 @@ pub(crate) fn clone_into(
     Ok(linked)
 }
 
-/// Clone one module, given with its package, from `tree` into `root`. With
-/// `keep`, files that are in place stay, and the result is then `false`.
+/// What the project has of a module before zan clones it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Old {
+    /// Nothing: zan just made the directories of the module.
+    Absent,
+    /// A wrong file, so no file stays.
+    Wrong,
+    /// zan has to look.
+    Unknown,
+}
+
+/// Make the directory `path` with its parents. The result is `true` if it
+/// was not there.
+fn make_dir(path: &Path) -> Result<bool, Error> {
+    let made = match fs::create_dir(path) {
+        Ok(()) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    };
+    fs::create_dir_all(path).map_err(|e| Error::io("create", path, e))?;
+    Ok(made)
+}
+
+/// zan made both directories with build files of the module, so there is no
+/// old file to look for. A new project has about 140,000 names to look for,
+/// and on a slow machine that takes a second.
+fn is_fresh(fresh: &HashSet<&Path>, name: &Name, package: &Path) -> bool {
+    [LIB_DIR, IR_DIR].iter().all(|build| {
+        package
+            .join(build)
+            .join(module_path(name, "trace"))
+            .parent()
+            .is_some_and(|dir| fresh.contains(dir))
+    })
+}
+
+/// Clone one module, given with its package, from `tree` into `root`. Files
+/// that are in place stay if `old` allows it, and the result is then
+/// `false`.
 fn clone_module(
     tree: &Path,
     root: &Path,
     files: &HashSet<PathBuf>,
     (name, package): (&Name, &Path),
-    keep: bool,
+    old: Old,
 ) -> Result<bool, Error> {
     let trace = package.join(LIB_DIR).join(module_path(name, "trace"));
     if !files.contains(&trace) {
@@ -661,10 +707,12 @@ fn clone_module(
             }
         }
     }
-    if keep && in_place(tree, root, &trace, &mine) {
+    if old == Old::Unknown && in_place(tree, root, &trace, &mine) {
         return Ok(false);
     }
-    unchecked::remove_module(&root.join(package), &name.to_string())?;
+    if old != Old::Absent {
+        unchecked::remove_module(&root.join(package), &name.to_string())?;
+    }
     for file in &mine {
         clone_file(&tree.join(file), &root.join(file))?;
     }
@@ -805,6 +853,28 @@ mod tests {
         }
         fs::write(&file, b"1234").unwrap();
         assert_ne!(listing(&root).unwrap().0, text);
+    }
+
+    #[test]
+    fn only_a_module_in_new_directories_has_no_old_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = Path::new("p");
+        let [lib, ir] = [LIB_DIR, IR_DIR].map(|build| package.join(build));
+        // The top directory of the C files is there, the others are new.
+        fs::create_dir_all(dir.path().join(&ir)).unwrap();
+        let dirs = [lib.clone(), lib.join("A"), ir.clone(), ir.join("A")];
+        let fresh: HashSet<&Path> = dirs
+            .iter()
+            .filter(|rel| make_dir(&dir.path().join(rel)).unwrap())
+            .map(PathBuf::as_path)
+            .collect();
+        assert_eq!(fresh.len(), 3);
+        assert!(is_fresh(&fresh, &Name::parse("A.B"), package));
+        assert!(!is_fresh(&fresh, &Name::parse("A"), package));
+        assert!(!is_fresh(&fresh, &Name::parse("A.B"), Path::new("q")));
+        for rel in &dirs {
+            assert!(!make_dir(&dir.path().join(rel)).unwrap());
+        }
     }
 
     #[test]
