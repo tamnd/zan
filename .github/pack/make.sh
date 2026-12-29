@@ -50,8 +50,13 @@ mathlib)
   ;;
 esac
 
+# With `--json` the error is on stdout too: print it, or the log has no reason.
 time zan --json pack "${out}/course.zanpack" \
-  --platform linux-x86_64,macos-aarch64,windows-x86_64 > "${out}/pack.json"
+  --platform linux-x86_64,macos-aarch64,windows-x86_64 > "${out}/pack.json" || {
+  status=$?
+  grep '"type":"error"' "${out}/pack.json" >&2 || tail -n 5 "${out}/pack.json" >&2
+  exit "${status}"
+}
 jq -c 'select(.type == "pack")' "${out}/pack.json"
 jq -er 'select(.type == "pack").id' "${out}/pack.json" > "${out}/id"
 ls -l "${out}/course.zanpack"
