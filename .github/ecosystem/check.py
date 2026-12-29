@@ -11,7 +11,9 @@ Each build runs at the same path, WORK/case, from a new copy of the clone:
 1. Lake: `lake exe cache get` when the project uses Mathlib, then
    `lake build`, and `lake test` when the project has a test driver. This is
    the `lake` of the toolchain, with no zan.
-2. zan: `zan sync`, `zan build` and `zan test`, with no other options.
+2. zan: `zan sync`, `zan build` and `zan test`, with no other options. If the
+   tests take Lake more than an hour, zan does not run them, because a job on
+   GitHub has only six hours.
 3. The engine of zan, when it knows the toolchain: the packages stay, the
    build files of the project go away, and `zan build --engine native` runs.
 
@@ -82,6 +84,8 @@ SHOWN = 40
 # How often Lake builds a module again whose files differ, and for how many.
 ROUNDS = 8
 MODULES = 5
+# Tests that take Lake longer than this, in seconds, do not run with zan.
+LONG_TESTS = 3600
 MODULE_FILE = re.compile(r"\./(?:lib/lean|ir)/([\w/]+)\.[a-z.]+")
 
 
@@ -215,8 +219,12 @@ class Check:
         side["no-build"] = self.no_build()
         side["test"] = None
         if self.call("lake", [self.lake, "check-test"], env)[0] == 0:
+            before = self.changed()
+            began = time.monotonic()
             side["test"], _ = self.call("lake", [self.lake, "test"], env)
-        side["git"] = self.changed()
+            self.result["long tests"] = time.monotonic() - began > LONG_TESTS
+        # Tests can change files of the project.
+        side["git"] = before if self.result.get("long tests") else self.changed()
         # Only the files of the project stay, for the diff of a trace.
         self.keep("lake")
         # The next side gets its files of Mathlib from the network.
@@ -252,7 +260,10 @@ class Check:
         if side["build"] == 0 and self.digests() != before:
             self.faults.append("the second `zan build` changed files")
         side["test"] = None
-        if lake["test"] is not None:
+        if self.result.get("long tests"):
+            # Nothing to compare: the summary says so.
+            side["test"] = lake["test"]
+        elif lake["test"] is not None:
             side["test"], _ = self.call("zan", [self.zan, "test", *command[2:]], env)
         side["git"] = self.changed()
         self.keep("zan")

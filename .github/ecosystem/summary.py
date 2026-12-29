@@ -26,6 +26,8 @@ def main():
         notes = [r["why"]] if "why" in r else r["faults"][:3]
         if r.get("asked"):
             notes.append("zan asked before it compiled a library")
+        if r.get("long tests"):
+            notes.append("the tests take more than an hour, so only Lake ran them")
         if r.get("unstable"):
             notes.append(f"{len(r['unstable'])} files also differ between two builds of Lake")
         note = "; ".join(notes).replace("|", "/").replace("\n", " ")[:400]
