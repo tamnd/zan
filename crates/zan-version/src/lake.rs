@@ -15,8 +15,6 @@
 use std::cmp::Ordering;
 use std::fmt;
 
-use crate::LeanRelease;
-
 /// Parse a natural number as `String.toNat?` of Lean does: ASCII digits,
 /// with one `_` between two digits as a separator.
 ///
@@ -200,11 +198,11 @@ impl StdVer {
         Ok(StdVer { core, special })
     }
 
-    /// Compare two versions in zan's order: the order of [`LeanRelease`],
-    /// where `rc10` comes after `rc2`. Lake compares suffixes as text, so
-    /// for Lake `4.40.0-rc10 < 4.40.0-rc2`. When a version is not a Lean
-    /// release (for example the suffix is `beta`, or a number does not
-    /// fit in 16 bits), this is Lake's order.
+    /// Compare two versions in zan's order: the order of
+    /// [`crate::LeanRelease`], where `rc10` comes after `rc2`. Lake compares suffixes as text, so
+    /// for Lake `4.40.0-rc10 < 4.40.0-rc2`. Text after the number counts
+    /// last: `rc2 < rc2-patch1 < rc10`. Other suffixes, for example
+    /// `beta`, compare as text.
     ///
     /// ```
     /// use std::cmp::Ordering;
@@ -216,16 +214,13 @@ impl StdVer {
     /// assert_eq!(rc10.zan_cmp(&rc2), Ordering::Greater);
     /// ```
     pub fn zan_cmp(&self, other: &StdVer) -> Ordering {
-        let release = |v: &StdVer| match LeanRelease::parse(&format!("v{v}")) {
-            r @ LeanRelease::Version { .. } => Some(r),
-            _ => None,
-        };
-        if let (Some(a), Some(b)) = (release(self), release(other))
-            && let Some(ord) = a.partial_cmp(&b)
-        {
-            return ord;
+        if self.special.is_empty() || other.special.is_empty() {
+            return self.cmp(other);
         }
-        self.cmp(other)
+        self.core
+            .cmp(&other.core)
+            .then_with(|| suffix_key(&self.special).cmp(&suffix_key(&other.special)))
+            .then_with(|| self.special.cmp(&other.special))
     }
 
     fn of_core(core: SemVerCore) -> StdVer {
@@ -234,6 +229,27 @@ impl StdVer {
             special: String::new(),
         }
     }
+}
+
+/// The parts of a suffix in the order in which they count: `rc` or `m`, the
+/// length and the digits of its number, and the text after it. All other
+/// suffixes are only text.
+///
+/// All suffixes need the same kind of key. With one rule for `rc2` and
+/// `rc10` and another one for `rc1x`, the order can go in a circle.
+fn suffix_key(suffix: &str) -> (&str, usize, &str, &str) {
+    for kind in ["rc", "m"] {
+        if let Some(rest) = suffix.strip_prefix(kind)
+            && rest.starts_with(|c: char| c.is_ascii_digit())
+        {
+            let rest = rest.trim_start_matches('0');
+            let end = rest.find(|c: char| !c.is_ascii_digit());
+            let (number, text) = rest.split_at(end.unwrap_or(rest.len()));
+            // The number zero has no digits here, but it has a length.
+            return (kind, number.len() + 1, number, text);
+        }
+    }
+    (suffix, 0, "", "")
 }
 
 impl Ord for StdVer {
@@ -1044,14 +1060,47 @@ mod tests {
     }
 
     #[test]
+    fn zan_order_has_no_circles() {
+        let suffixes = [
+            "beta10",
+            "beta2",
+            "m1",
+            "m5",
+            "m10",
+            "nightly",
+            "rc",
+            "rc0",
+            "rc00",
+            "rc02",
+            "rc2",
+            "rc2-patch1",
+            "rc10",
+            "rc10x",
+            "rc70000",
+            "rc99999999999999999999",
+            "rcx",
+        ];
+        let versions: Vec<StdVer> = suffixes
+            .iter()
+            .map(|suffix| StdVer::parse(&format!("4.0.0-{suffix}")).unwrap())
+            .chain([StdVer::parse("4.0.0").unwrap()])
+            .collect();
+        for (i, a) in versions.iter().enumerate() {
+            for (j, b) in versions.iter().enumerate() {
+                assert_eq!(a.zan_cmp(b), i.cmp(&j), "{a} and {b}");
+            }
+        }
+    }
+
+    #[test]
     fn zan_order() {
         let v = |s: &str| StdVer::parse(s).unwrap();
         assert!(v("4.40.0-rc10").zan_cmp(&v("4.40.0-rc2")).is_gt());
         assert!(v("4.40.0-rc10").zan_cmp(&v("4.40.0")).is_lt());
         assert!(v("4.40.0-m5").zan_cmp(&v("4.40.0-rc1")).is_lt());
-        // Not Lean releases: Lake's order.
+        // Not Lean releases.
         assert!(v("1.0.0-beta10").zan_cmp(&v("1.0.0-beta2")).is_lt());
-        assert!(v("70000.0.0-rc10").zan_cmp(&v("70000.0.0-rc2")).is_lt());
+        assert!(v("70000.0.0-rc10").zan_cmp(&v("70000.0.0-rc2")).is_gt());
 
         let range = VerRange::parse(">=4.40.0-rc2").unwrap();
         assert!(!range.test(&v("4.40.0-rc10")));
