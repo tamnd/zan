@@ -75,7 +75,7 @@ pub(super) fn check(cwd: &Path, project: Option<&Project<'_>>, setting: Option<u
     };
     check.extra(
         "long_paths_enabled",
-        setting.map_or(Value::Null, Value::from),
+        setting.map_or(Value::Null, |value| Value::from(value != 0)),
     )
 }
 
@@ -274,7 +274,7 @@ mod tests {
         let check = check(Path::new(r"\\?\C:\work"), None, Some(1));
         assert_eq!(check.status, Status::Ok);
         assert_eq!(check.detail, "current directory: 7 characters");
-        assert_eq!(check.to_json()["long_paths_enabled"], 1);
+        assert_eq!(check.to_json()["long_paths_enabled"], true);
     }
 
     #[test]

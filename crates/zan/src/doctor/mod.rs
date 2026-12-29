@@ -127,7 +127,7 @@ impl Check {
 
     fn to_json(&self) -> Value {
         let mut data = json!({
-            "area": self.area,
+            "area": self.area.to_lowercase().replace(' ', "-"),
             "check": self.name,
             "status": self.status.as_str(),
             "detail": self.detail,
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(
             check.to_json(),
             json!({
-                "area": "PATH",
+                "area": "path",
                 "check": "proxies",
                 "status": "fail",
                 "detail": "lake comes first",

@@ -122,7 +122,7 @@ use commit::native;
 pub(crate) use commit::{NewFile, Snapshot, fs_error, write_files};
 use hooks::MATHLIB;
 pub(crate) use plain::{
-    Change, cache_note, changes, check_names, mathlib_clone_pins, not_the_pin_of_mathlib,
+    Change, cache_note, changes, check_names, mathlib_clone_pins, not_the_pin_of_mathlib, pin_of,
     show_changes,
 };
 use source::{EarlyRefs, RealSource};

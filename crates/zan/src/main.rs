@@ -517,10 +517,8 @@ impl Output {
 
     fn error(&self, message: &str, exit: Exit) -> ExitCode {
         if self.mode() == Mode::Json {
-            // An error with a code has `exit_code`. `exit` is the old name.
             let event = Event::new("error", self.elapsed_ms())
                 .field("message", message)
-                .field("exit", exit.code())
                 .field("exit_code", exit.code());
             let _ = event.write_to(io::stdout().lock());
         } else {

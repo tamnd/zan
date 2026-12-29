@@ -517,7 +517,7 @@ fn report(event: &str, rev: &str, done: &Put, out: &Output) {
         MappingsOutcome::Replaced => "replaced",
         MappingsOutcome::Same => "same",
         MappingsOutcome::Different => "different",
-        MappingsOutcome::NotCompared { .. } => "not_compared",
+        MappingsOutcome::NotCompared { .. } => "not-compared",
     };
     out.done(
         &Event::new(event, out.elapsed_ms())

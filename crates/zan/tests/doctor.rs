@@ -189,7 +189,7 @@ fn a_lake_before_zan_on_path_is_a_problem() {
     let data = result["data"].as_array().unwrap();
     let shadowed: Vec<_> = data.iter().filter(|c| c["status"] == "fail").collect();
     assert_eq!(shadowed.len(), 1, "{stdout}");
-    assert_eq!(shadowed[0]["area"], "PATH");
+    assert_eq!(shadowed[0]["area"], "path");
     assert_eq!(shadowed[0]["check"], "shadowed");
     assert_eq!(shadowed[0]["code"], "Z0511");
     assert!(shadowed[0]["fix"].as_str().unwrap().starts_with("move "));

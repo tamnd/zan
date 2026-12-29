@@ -258,7 +258,7 @@ impl Plan {
                             map.insert("kind".to_owned(), kind.into());
                         }
                         if let Some(job) = e.job {
-                            map.insert("job".to_owned(), job.into());
+                            map.insert("job".to_owned(), job.to_lowercase().into());
                         }
                     }
                     v
@@ -297,10 +297,10 @@ impl Plan {
 impl File {
     fn to_json(&self) -> Value {
         let (action, reason) = match &self.make {
-            Make::UpToDate => ("up_to_date", None),
+            Make::UpToDate => ("up-to-date", None),
             Make::Restores => ("restores", None),
             Make::Makes(why) => ("builds", Some(why)),
-            Make::MayMake(why) => ("may_build", Some(why)),
+            Make::MayMake(why) => ("may-build", Some(why)),
             Make::Unknown(why) => ("unknown", Some(why)),
         };
         json!({

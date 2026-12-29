@@ -1,6 +1,6 @@
 //! The table of [`super::ANSWERS`].
 
-use super::Kind::{Bool, Choice, Count, List, Number, Object, Text};
+use super::Kind::{Bool, Choice, Count, List, Object, Text};
 use super::{Answer, Field, Kind, answer, field};
 
 /// The commands with no `result` line. Their program or their text has
@@ -262,7 +262,6 @@ const CACHE_GET: &[Field] = &[
         Count,
         "The modules that zan linked from the store.",
     ),
-    field("seconds", Number, "The time of the work."),
 ];
 
 const CACHE_GET_LAKE: &[Field] = &[field(
@@ -272,7 +271,7 @@ const CACHE_GET_LAKE: &[Field] = &[field(
 )];
 
 const CACHE_GET_PACKAGE: &[Field] = &[
-    field("package", Text, "The name."),
+    field("name", Text, "The name."),
     field("rev", Text, "The commit."),
     field("artifacts", Count, "The files of the build."),
     field("present", Count, "The files that were there before."),
@@ -401,7 +400,7 @@ const CACHE_PUT: &[Field] = &[
     field("bytes", Count, "The size of the uploads."),
     field(
         "mappings",
-        Choice(&["uploaded", "replaced", "same", "different", "not_compared"]),
+        Choice(&["uploaded", "replaced", "same", "different", "not-compared"]),
         "What zan did with the list of the files. `different` means that the cache has another list, and zan did not replace it.",
     ),
 ];
@@ -519,7 +518,6 @@ const UPDATE_DRY_RUN: &[Field] = &[
 ];
 
 const UPGRADE: &[Field] = &[
-    field("version", Count, "The version of this format. It is 1."),
     field("package", Text, "The package that you upgrade."),
     field("rev", Text, "Its new revision."),
     field(
@@ -535,7 +533,7 @@ const UPGRADE: &[Field] = &[
     field("packages", List(&Object(NEW_PIN)), "The changed packages."),
     field(
         "build",
-        Choice(&["not run", "skipped", "ok", "failed"]),
+        Choice(&["not-run", "skipped", "ok", "failed"]),
         "The build that tests the upgrade.",
     ),
     field("applied", Bool, "The project has the new versions."),
@@ -558,9 +556,19 @@ const NEW_REQUIRE: &[Field] = &[
 ];
 
 const NEW_PIN: &[Field] = &[
-    field("package", Text, "The name."),
-    field("old", Text, "The short commit before, or `-` if it is new."),
-    field("new", Text, "The short commit after, or `-` if it is gone."),
+    field("name", Text, "The name."),
+    field(
+        "old",
+        Text,
+        "The commit or the directory before, or `null` if the package is new.",
+    )
+    .or_null(),
+    field(
+        "new",
+        Text,
+        "The commit or the directory after, or `null` if the package is gone.",
+    )
+    .or_null(),
     field("why", Text, "Why it changed."),
 ];
 
@@ -877,8 +885,8 @@ const PLAN_MODULE: &[Field] = &[
     field("kind", Choice(UNKNOWN), "The kind of the reason.").when("it is in `unknown`"),
     field(
         "job",
-        Choice(&["Replayed", "Reused", "Unpacked"]),
-        "The word of Lake for this job.",
+        Choice(&["replayed", "reused", "unpacked"]),
+        "The word that Lake prints for this job.",
     )
     .when("it is in `restores`"),
 ];
@@ -911,7 +919,7 @@ const PLAN_FILE: &[Field] = &[
     field("file", Text, "The path."),
     field(
         "action",
-        Choice(&["up_to_date", "restores", "builds", "may_build", "unknown"]),
+        Choice(&["up-to-date", "restores", "builds", "may-build", "unknown"]),
         "What Lake does.",
     ),
     field("reason", Text, "The reason, or `null`.").or_null(),
@@ -947,7 +955,7 @@ const TEST: &[Field] = &[field(
 
 const DRIVER: &[Field] = &[
     field(
-        "driver",
+        "name",
         Text,
         "The driver, or `null` for the one that Lake runs.",
     )
@@ -1114,7 +1122,7 @@ const HASHES: &[Field] = &[
 ];
 
 const HASHED: &[Field] = &[
-    field("package", Text, "The name."),
+    field("name", Text, "The name."),
     field("changed", TEXTS, "The changed source files.").when("zan compared the source"),
     field("untracked", TEXTS, "The files that are not in Git.").when("zan compared the source"),
     field(
@@ -1330,15 +1338,15 @@ const DOCTOR: &[Field] = &[
         "area",
         Choice(&[
             "install",
-            "PATH",
+            "path",
             "elan",
             "toolchains",
             "store",
-            "link mode",
+            "link-mode",
             "project",
             "system",
             "network",
-            "Windows",
+            "windows",
             "editor",
             "completions",
         ]),
@@ -1351,8 +1359,8 @@ const DOCTOR: &[Field] = &[
     field("code", Text, "The error code, or `null`.").or_null(),
     field(
         "long_paths_enabled",
-        Number,
-        "The Windows setting for long paths, or `null` if zan did not find it.",
+        Bool,
+        "Windows allows long paths, or `null` if zan did not find the setting.",
     )
     .or_null()
     .when("the check is about long paths on Windows"),
