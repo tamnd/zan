@@ -199,10 +199,10 @@ impl StdVer {
     }
 
     /// Compare two versions in zan's order: the order of
-    /// [`crate::LeanRelease`], where `rc10` comes after `rc2`. Lake compares suffixes as text, so
-    /// for Lake `4.40.0-rc10 < 4.40.0-rc2`. Text after the number counts
-    /// last: `rc2 < rc2-patch1 < rc10`. Other suffixes, for example
-    /// `beta`, compare as text.
+    /// [`crate::LeanRelease`], where `rc10` comes after `rc2`. Lake
+    /// compares suffixes as text, so for Lake `4.40.0-rc10 < 4.40.0-rc2`.
+    /// Text after the number counts last: `rc2 < rc2-patch1 < rc10`. Other
+    /// suffixes, for example `beta`, compare as text.
     ///
     /// ```
     /// use std::cmp::Ordering;
