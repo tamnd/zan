@@ -38,6 +38,18 @@ Some tests need a Lean toolchain or network access. These tests are ignored by d
 
 We use insta for snapshot tests of command output. When the output changes on purpose, review the new snapshots with `cargo insta review` and commit them with your change.
 
+## Fuzz tests
+
+zan reads many files that it did not write: lakefiles, manifests, archives, answers of servers. A wrong file must give an error, and never a crash. The tests in `fuzz/targets` try this with millions of damaged files each night. To run one of them, for example `manifest`, install [cargo-fuzz](https://rust-fuzz.github.io/book/cargo-fuzz.html) and a nightly Rust toolchain:
+
+```console
+$ cd fuzz
+$ cargo +nightly run --release --example seeds
+$ cargo +nightly fuzz run manifest
+```
+
+The first command copies real files from the other tests, as a start. When you add code that reads a new kind of file, add a target too. When a target finds a fault, fix it and add the input to the unit tests of the crate.
+
 ## Dependencies
 
 Each crate that zan uses needs an audit. We use [cargo-vet](https://mozilla.github.io/cargo-vet/) for this, and CI runs `cargo vet --locked`. When you add or update a crate:

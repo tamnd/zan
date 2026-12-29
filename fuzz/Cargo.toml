@@ -1,0 +1,144 @@
+# Fuzz tests for the code that reads files from outside. CONTRIBUTING.md
+# tells how to run them. This is an own workspace, so that the crates of
+# zan never depend on these tools.
+[package]
+name = "zan-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tempfile = "3.27.0"
+zan-catalogue = { path = "../crates/zan-catalogue" }
+zan-fetch = { path = "../crates/zan-fetch" }
+zan-git = { path = "../crates/zan-git" }
+zan-http = { path = "../crates/zan-http" }
+zan-imports = { path = "../crates/zan-imports" }
+zan-lakefile = { path = "../crates/zan-lakefile" }
+zan-manifest = { path = "../crates/zan-manifest" }
+zan-olean = { path = "../crates/zan-olean" }
+zan-pack = { path = "../crates/zan-pack" }
+zan-pool = { path = "../crates/zan-pool" }
+zan-probe = { path = "../crates/zan-probe" }
+zan-reservoir = { path = "../crates/zan-reservoir" }
+zan-self = { path = "../crates/zan-self" }
+zan-store = { path = "../crates/zan-store" }
+zan-toolchain = { path = "../crates/zan-toolchain" }
+zan-trace = { path = "../crates/zan-trace" }
+zan-version = { path = "../crates/zan-version" }
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "archive"
+path = "targets/archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "catalogue"
+path = "targets/catalogue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "imports"
+path = "targets/imports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lakefile"
+path = "targets/lakefile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "olean"
+path = "targets/olean.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pack"
+path = "targets/pack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "probe"
+path = "targets/probe.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "program"
+path = "targets/program.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trace"
+path = "targets/trace.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree"
+path = "targets/tree.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "version"
+path = "targets/version.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web"
+path = "targets/web.rs"
+test = false
+doc = false
+bench = false

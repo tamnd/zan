@@ -124,7 +124,8 @@ impl Number {
         if self.negative {
             out.push('-');
         }
-        if self.exponent == 0 {
+        // Lean before v4.37.0 writes `0.e-20` for `0e-30`, which is not JSON.
+        if self.exponent == 0 || self.digits == "0" {
             out.push_str(&self.digits);
             return;
         }
@@ -670,6 +671,24 @@ mod tests {
             parse("\"\\u0001\u{7f}\"").unwrap().render(),
             "\"\\u0001\u{7f}\""
         );
+    }
+
+    #[test]
+    fn numbers_that_are_written_can_be_read() {
+        for (text, wanted) in [
+            ("4.0", "4"),
+            ("0.0", "0"),
+            ("-0.0", "0"),
+            ("0e-30", "0"),
+            ("0.000e-99999", "0"),
+            ("1e-30", "0.0000000001e-20"),
+            ("-1.50e-2", "-0.015"),
+            ("1.5e3", "1500"),
+        ] {
+            let written = parse(text).unwrap().render();
+            assert_eq!(written, wanted, "{text}");
+            assert_eq!(parse(&written).unwrap().render(), wanted, "{text}");
+        }
     }
 
     #[test]

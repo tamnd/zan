@@ -230,7 +230,7 @@ fn fixed_digits(s: &str, n: usize) -> Option<u32> {
 fn parse_nightly(s: &str) -> Option<LeanRelease> {
     let rest = s.strip_prefix("nightly-")?;
     let (date, rev) = if rest.len() > 10 {
-        let (date, suffix) = rest.split_at(10);
+        let (date, suffix) = rest.split_at_checked(10)?;
         let rev: u8 = number(suffix.strip_prefix("-rev")?)?;
         if rev == 0 {
             return None;
@@ -336,6 +336,8 @@ mod tests {
             "nightly-2026-12-20-rev0",
             "nightly-2026-12-20-rev",
             "nightly-2026-1-20",
+            // The tenth byte is in the middle of a letter.
+            "nightly-2026-12-1é",
             "nightly",
             "pr-release-",
             "pr-release-012",

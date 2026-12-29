@@ -11,6 +11,16 @@ updates:
     labels: ["type: chore", "area: deps"]
     cooldown:
       default-days: 7
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+    groups:
+      fuzz:
+        patterns: ["*"]
+    labels: ["type: chore", "area: deps"]
+    cooldown:
+      default-days: 7
   - package-ecosystem: github-actions
     directory: /
     schedule:
