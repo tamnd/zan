@@ -81,8 +81,9 @@ The crates without an audit are in `supply-chain/config.toml`. Most of them were
 ## Releases
 
 1. Change the version in `Cargo.toml` and add a `## <version>` section to `CHANGELOG.md`.
-2. Push the tag `v<version>`. The release workflow builds the archives, signs the checksum file, makes the GitHub release, and publishes the crates and the container image.
-3. Run `installer/packages.sh <version> <sha256.sum> <directory>` with the checksum file of the release. Commit `zan.rb` to `Formula/` in `tamnd/homebrew-tap` and `zan.json` to `bucket/` in `tamnd/scoop-bucket`.
+2. Start the checks with `python3 .github/release/checks.py start <branch> <file>`, and look at them with `state <file>`. All must pass. For 1.0, add `--all`: it starts the checks for every exit criterion of the first five milestones.
+3. Push the tag `v<version>`. The release workflow builds the archives, signs the checksum file, makes the GitHub release, and publishes the crates and the container image.
+4. Run `installer/packages.sh <version> <sha256.sum> <directory>` with the checksum file of the release. Commit `zan.rb` to `Formula/` in `tamnd/homebrew-tap` and `zan.json` to `bucket/` in `tamnd/scoop-bucket`.
 
 ## Writing rules
 
