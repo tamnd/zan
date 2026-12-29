@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zan_errors::Code;
-use zan_fs::{LinkMode, LockOptions};
+use zan_fs::{LinkMode, LockOptions, crash_point};
 use zan_store::Store;
 
 use crate::config;
@@ -821,9 +821,11 @@ impl Repo<'_> {
         for (from, to) in &files {
             sync_read_only(from)?;
             zan_fs::rename(from, to).map_err(Error::io("rename", from.as_path()))?;
+            crash_point("git-import-renamed");
         }
         zan_fs::sync_dir(&dir)?;
         self.remove_ref(rev)?;
+        crash_point("git-import-synced");
         self.write_ref(rev, &lock)
     }
 
@@ -895,6 +897,7 @@ impl Repo<'_> {
                         ]);
                     git.run_with_stdin(fetch, "fetch", Some(from), Stdio::from(input))
                 });
+            crash_point("git-objects-fetched");
             zan_fs::clean_file(&file);
             fetched?;
         }
@@ -918,9 +921,13 @@ impl Repo<'_> {
         let tmp = PathBuf::from(tmp);
         let done = self
             .checkout_into(rev, &tmp, to, from, pack)
-            .and_then(|()| zan_fs::rename(&tmp, to.dir).map_err(Error::io("rename", &tmp)));
-        if done.is_err() {
-            zan_fs::clean_dir(&tmp);
+            .and_then(|()| {
+                crash_point("git-checkout-written");
+                zan_fs::rename(&tmp, to.dir).map_err(Error::io("rename", &tmp))
+            });
+        match done {
+            Ok(()) => crash_point("git-checkout-renamed"),
+            Err(_) => zan_fs::clean_dir(&tmp),
         }
         done
     }
@@ -979,6 +986,7 @@ impl Repo<'_> {
         if self.path.exists() {
             let old = self.staging();
             zan_fs::rename(&self.path, &old).map_err(Error::io("rename", &self.path))?;
+            crash_point("git-repo-moved");
             // The next call removes what stays.
             zan_fs::clean_dir(&old);
         }
@@ -994,21 +1002,30 @@ impl Repo<'_> {
     fn create(&self) -> Result<(), Error> {
         let staging = self.staging();
         let result = write_bare(&staging, self.url.normalized()).and_then(|()| {
+            crash_point("git-repo-written");
             zan_fs::rename(&staging, &self.path).map_err(Error::io("rename", &staging))
         });
-        if result.is_err() {
-            zan_fs::clean_dir(&staging);
+        match result {
+            Ok(()) => crash_point("git-repo-renamed"),
+            Err(_) => zan_fs::clean_dir(&staging),
         }
         result
     }
 
-    /// Removes the staging directories of a stopped zan. One that stays is
+    /// Removes the staging directories of a stopped zan, and its lists of
+    /// objects to fetch, which are files. One that stays is
     /// not a problem, because the names are unique: the next call and
     /// `zan gc` try again. So this does not wait for a busy one.
     #[allow(clippy::disallowed_methods, reason = "this does not wait")]
     fn remove_old_staging(&self) -> Result<(), Error> {
         let prefix = format!("git-{}-", self.id);
-        remove_dirs_with_prefix(&self.store.tmp, &prefix, |p| fs::remove_dir_all(p))?;
+        remove_dirs_with_prefix(&self.store.tmp, &prefix, |p| {
+            if p.is_dir() {
+                fs::remove_dir_all(p)
+            } else {
+                fs::remove_file(p)
+            }
+        })?;
         Ok(())
     }
 
@@ -1110,7 +1127,9 @@ impl Repo<'_> {
             }
             self.fetch_refs(from, &[rev.as_str()], lock)?;
         }
+        crash_point("git-fetched");
         self.write_ref(rev, lock)?;
+        crash_point("git-ref-written");
         if !self.has(rev) {
             return Err(Error::NotFetched {
                 url: self.store.git.shown(from),
