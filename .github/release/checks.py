@@ -14,7 +14,9 @@ the runs to FILE, so that `state` shows these runs and no others. To repeat a
 check, use `start` with the same FILE and `--only NAME`.
 
 `state` prints a table for the release issue. It exits with 1 while a run is
-open or after one failed. Some workflows measure a time and do not judge it:
+open, after one failed, or while an issue has the label `release-blocker`. It
+also shows the nightly runs of the last week that failed: a person must make
+sure that each of their faults is corrected. Some workflows measure a time and do not judge it:
 the table says which numbers to read in the run and what the limit is.
 
 The script needs `gh`, with the right to start workflows.
@@ -61,8 +63,9 @@ CHECKS = {
     "fuzz": ("fuzz.yml", True, "", "", {"seconds": "3000"}),
     "stress": ("stress.yml", True, "1.9 3.6 6.5", "", {"seconds": "7200", "crash-kills": "100"}),
     "new-project": ("new-project.yml", True, "1.3 2.5 2.8", "", {}),
-    "vscode": ("vscode-flows.yml", False, "1.2", "", {}),
-    "bench": ("bench.yml", False, "1.4 1.5 1.6 1.7 3.4",
+    "ecosystem": ("ecosystem.yml", True, "6.2", "", {}),
+    "vscode": ("vscode-flows.yml", True, "1.2", "", {}),
+    "bench": ("bench.yml", True, "1.4 1.5 1.6 1.7 3.4",
               ("1.4: repeated `cache get` < 20 ms; 1.5: cold `cache get` < 30 s; 1.6: `lake env` < 5 ms and < 15 MB; "
                "1.7 and 3.4: repeated `setup-file` < 5 ms, all of Mathlib < 25 ms"),
               {"env-runs": "200"}),
@@ -76,6 +79,7 @@ CHECKS = {
     "build-engine": ("build-engine.yml", False, "4.1 4.2 4.5", "", {}),
     "images": ("images.yml", False, "5.3", "5.3: one more project < 50 MB", {}),
 }
+NIGHTLY = ("fuzz.yml", "stress.yml")
 ELSEWHERE = {"2.7": "the speed table in `docs/speed.md` of tamnd/setup-zan"}
 
 
@@ -115,6 +119,26 @@ def start(ref, file, names):
         print(f"{name}: https://github.com/{REPO}/actions/runs/{run}", flush=True)
 
 
+def blockers():
+    """The open issues that stop each release."""
+    found = json.loads(gh("issue", "list", "-R", REPO, "-l", "release-blocker", "--json", "number,title,url"))
+    for issue in found:
+        print(f"\nStops the release: [#{issue['number']} {issue['title']}]({issue['url']})")
+    return not found
+
+
+def nightly():
+    """The nightly runs of the last week that did not pass."""
+    since = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 7 * 86400))
+    for workflow in NIGHTLY:
+        runs = json.loads(gh("api", f"repos/{REPO}/actions/workflows/{workflow}/runs?event=schedule"
+                             f"&status=completed&per_page=100&created=%3E%3D{since}"))["workflow_runs"]
+        bad = [run for run in runs if run["conclusion"] != "success"]
+        print(f"\n{workflow}: {len(runs)} nightly runs since {since}, {len(bad)} did not pass")
+        for run in bad:
+            print(f"- [{run['conclusion']} at {run['head_sha'][:8]}]({run['html_url']}): is each fault corrected?")
+
+
 def show(file):
     state = json.loads(file.read_text())
     good = True
@@ -134,7 +158,8 @@ def show(file):
     every = {c for check in CHECKS.values() for c in check[2].split()} | ELSEWHERE.keys()
     if left := sorted(every - known, key=lambda c: [int(x) for x in c.split(".")]):
         print(f"\nCriteria with no run here: {', '.join(left)}")
-    return good
+    nightly()
+    return blockers() and good
 
 
 def main():
