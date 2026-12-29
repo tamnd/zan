@@ -242,28 +242,38 @@ fn projects(dir: &Path, problems: &mut Vec<String>) -> Result<u64> {
             continue;
         }
         count += 1;
-        let tree = match Tree::decode(&fs::read(dir.join(&name))?) {
-            Ok(tree) => tree,
-            Err(e) => {
-                problems.push(format!("projects/{name} is not valid: {e}"));
-                continue;
-            }
-        };
-        let label = format!("projects/{project}");
-        // The store is not needed: a project keeps its files after a prune.
-        for entry in tree.entries() {
-            let Node::File { object, .. } = entry.node else {
-                continue;
-            };
-            let path = join(&dir.join(project), &entry.path);
-            match fs::read(&path) {
-                Ok(bytes) if ObjectId::of(&bytes) == object => {}
-                Ok(_) => problems.push(format!("{label}/{} has other content", entry.path)),
-                Err(e) => problems.push(format!("{label}/{}: {e}", entry.path)),
-            }
-        }
+        project_files(dir, project, problems)?;
     }
     Ok(count)
+}
+
+/// Compare the files of a finished project with its tree. The store is not
+/// needed: a project keeps its files after a prune.
+pub(super) fn project_files(
+    dir: &Path,
+    project: &str,
+    problems: &mut Vec<String>,
+) -> io::Result<()> {
+    let label = format!("projects/{project}");
+    let tree = match Tree::decode(&fs::read(dir.join(format!("{project}.tree")))?) {
+        Ok(tree) => tree,
+        Err(e) => {
+            problems.push(format!("{label}.tree is not valid: {e}"));
+            return Ok(());
+        }
+    };
+    for entry in tree.entries() {
+        let Node::File { object, .. } = entry.node else {
+            continue;
+        };
+        let path = join(&dir.join(project), &entry.path);
+        match fs::read(&path) {
+            Ok(bytes) if ObjectId::of(&bytes) == object => {}
+            Ok(_) => problems.push(format!("{label}/{} has other content", entry.path)),
+            Err(e) => problems.push(format!("{label}/{}: {e}", entry.path)),
+        }
+    }
+    Ok(())
 }
 
 /// Install each toolchain in the store and in a new store, compare the
