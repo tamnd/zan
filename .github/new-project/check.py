@@ -25,7 +25,8 @@ Each file, link and directory must be the same, apart from:
 - Git's own data and Lake's compiled configuration,
 - the build of the program `cache`, which zan does not need,
 - `Batteries.Tactic.OpenPrivate`, which Lake compiles for that program,
-- the records of zan in `.lake/zan`.
+- the records of zan in `.lake/zan`, and an empty `.lake` in a package without
+  build files, which zan makes before it writes these records.
 
 Then Lake must find Mathlib up to date in the project of zan.
 
@@ -59,6 +60,7 @@ ZAN_ONLY = re.compile(r"^\.lake/zan(/|$)")
 CACHE_PROGRAM = re.compile(
     r"^\.lake/packages/mathlib/\.lake/build/(bin(/|$)|(lib/lean|ir)/Cache([./]|$))"
 )
+PACKAGE_LAKE = re.compile(r"^\.lake/packages/[^/]+/\.lake$")
 OPEN_PRIVATE = re.compile(
     r"^\.lake/packages/batteries/\.lake/build/(lib/lean|ir)/Batteries/Tactic/OpenPrivate\."
 )
@@ -205,6 +207,8 @@ def files(args, result):
             continue
         side = "different" if file in one and file in two else "only Lake" if file in one else "only zan"
         reason = known(file, side)
+        if side == "only zan" and PACKAGE_LAKE.search(file) and not any((ours / file).iterdir()):
+            reason = "empty `.lake` of a package"
         if reason:
             key = f"{side}: {reason}"
             result["known"][key] = result["known"].get(key, 0) + 1
