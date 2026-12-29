@@ -131,7 +131,7 @@ fn clone(
     }
     if !files.changed.is_empty() || !files.untracked.is_empty() || !files.filters.is_empty() {
         hashed.json.push(json!({
-            "package": pin.name,
+            "name": pin.name,
             "changed": files.changed,
             "untracked": files.untracked,
             "filters": files.filters,
@@ -197,7 +197,7 @@ fn build_files(ws: &Path, missing: &mut Vec<Diagnostic>, hashed: &mut Hashed) {
             .hint("Run `zan cache get --force` to download and unpack them again"),
         );
         hashed.json.push(json!({
-            "package": name,
+            "name": name,
             "build_files": bad.iter().map(|bad| json!({
                 "module": bad.module,
                 "path": bad.path.to_string_lossy().replace('\\', "/"),

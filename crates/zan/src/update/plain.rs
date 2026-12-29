@@ -406,19 +406,29 @@ fn pin_conflicts(
 pub(crate) struct Change {
     /// The package.
     pub(crate) package: String,
-    /// The old pin, or `-`.
-    pub(crate) old: String,
-    /// The new pin, or `-`.
-    pub(crate) new: String,
+    /// The old source, or `None` for a new package.
+    pub(crate) old: Option<Source>,
+    /// The new source, or `None` for a removed package.
+    pub(crate) new: Option<Source>,
     /// Why it changed.
     pub(crate) why: String,
 }
 
-/// How a pin shows in the table: a short commit, or the directory.
-fn pin_of(entry: &PackageEntry) -> String {
-    match &entry.source {
-        Source::Git { rev, .. } => short(rev).to_owned(),
-        Source::Path { dir, .. } => dir.clone(),
+/// The pin of a package: the commit, or the directory.
+pub(crate) fn pin_of(source: &Source) -> &str {
+    match source {
+        Source::Git { rev, .. } => rev,
+        Source::Path { dir, .. } => dir,
+    }
+}
+
+/// How a pin shows in the table: a short commit, the directory, or `-` if
+/// there is none.
+fn shown(source: Option<&Source>) -> &str {
+    match source {
+        Some(Source::Git { rev, .. }) => short(rev),
+        Some(Source::Path { dir, .. }) => dir,
+        None => "-",
     }
 }
 
@@ -493,8 +503,8 @@ pub(crate) fn changes(
         if let Some(why) = why(before, entry, origins.get(&entry.name)) {
             rows.push(Change {
                 package: entry.name.to_string_unescaped(),
-                old: before.map_or_else(|| "-".to_owned(), pin_of),
-                new: pin_of(entry),
+                old: before.map(|entry| entry.source.clone()),
+                new: Some(entry.source.clone()),
                 why,
             });
         }
@@ -503,8 +513,8 @@ pub(crate) fn changes(
         if !new.packages.iter().any(|e| e.name == entry.name) {
             rows.push(Change {
                 package: entry.name.to_string_unescaped(),
-                old: pin_of(entry),
-                new: "-".to_owned(),
+                old: Some(entry.source.clone()),
+                new: None,
                 why: "removed".to_owned(),
             });
         }
@@ -518,18 +528,16 @@ pub(crate) fn table(rows: &[Change]) -> Vec<String> {
     if rows.is_empty() {
         return Vec::new();
     }
-    let header = Change {
-        package: "Package".to_owned(),
-        old: "Old".to_owned(),
-        new: "New".to_owned(),
-        why: "Why".to_owned(),
-    };
-    let all: Vec<&Change> = std::iter::once(&header).chain(rows).collect();
-    let width =
-        |f: fn(&Change) -> &str| all.iter().map(|c| f(c).chars().count()).max().unwrap_or(0);
-    let (p, o, n) = (width(|c| &c.package), width(|c| &c.old), width(|c| &c.new));
+    let rows = rows.iter().map(|row| {
+        let (old, new) = (shown(row.old.as_ref()), shown(row.new.as_ref()));
+        [&*row.package, old, new, &*row.why]
+    });
+    let header = ["Package", "Old", "New", "Why"];
+    let all: Vec<[&str; 4]> = std::iter::once(header).chain(rows).collect();
+    let width = |i: usize| all.iter().map(|c| c[i].chars().count()).max().unwrap_or(0);
+    let (p, o, n) = (width(0), width(1), width(2));
     all.iter()
-        .map(|c| format!("{:p$}  {:o$}  {:n$}  {}", c.package, c.old, c.new, c.why))
+        .map(|[package, old, new, why]| format!("{package:p$}  {old:o$}  {new:n$}  {why}"))
         .collect()
 }
 
@@ -540,8 +548,8 @@ pub(crate) fn show_changes(rows: &[Change], out: &Output) {
             out.event(
                 &OutEvent::new("update.change", out.elapsed_ms())
                     .field("package", row.package.clone())
-                    .field("old", row.old.clone())
-                    .field("new", row.new.clone())
+                    .field("old", row.old.as_ref().map(pin_of))
+                    .field("new", row.new.as_ref().map(pin_of))
                     .field("why", row.why.clone()),
             );
         }
@@ -639,8 +647,8 @@ mod tests {
                 ("gone", "removed"),
             ]
         );
-        assert_eq!(rows[0].old, "aaaaaaa");
-        assert_eq!(rows[0].new, "bbbbbbb");
+        assert_eq!(shown(rows[0].old.as_ref()), "aaaaaaa");
+        assert_eq!(shown(rows[0].new.as_ref()), "bbbbbbb");
         let lines = table(&rows);
         assert_eq!(lines.len(), 5);
         assert!(

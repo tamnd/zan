@@ -503,7 +503,7 @@ impl<'a> Test<'a> {
         self.check_own()?;
         let status = self.lake(&test_words(&self.args.args), &mut || self.check_own())?;
         self.out
-            .data(json!({ "drivers": [{ "driver": null, "ok": status.success() }] }));
+            .data(json!({ "drivers": [{ "name": null, "ok": status.success() }] }));
         Ok(crate::proxy::exit(status))
     }
 
@@ -603,7 +603,7 @@ impl<'a> Test<'a> {
                     self.check(project, std::slice::from_ref(&target))
                 })
             })?;
-            results.push(json!({ "driver": driver.label, "ok": status.success() }));
+            results.push(json!({ "name": driver.label, "ok": status.success() }));
             self.out.data(json!({ "drivers": results }));
             if status.success() {
                 continue;

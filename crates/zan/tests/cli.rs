@@ -92,7 +92,7 @@ fn json_errors_go_to_stdout() {
     assert_eq!(text(&out.stderr), "");
     let line = text(&out.stdout);
     assert!(line.contains(r#""type":"error""#), "{line}");
-    assert!(line.contains(r#""exit":1"#), "{line}");
+    assert!(line.contains(r#""exit_code":1"#), "{line}");
     let last: serde_json::Value = serde_json::from_str(line.lines().last().unwrap()).unwrap();
     assert_eq!(last["type"], "result", "{line}");
     assert_eq!(last["ok"], false, "{line}");
@@ -219,7 +219,7 @@ fn options_with_no_effect_are_usage_errors() {
     assert_eq!(out.status.code(), Some(2));
     let line = text(&out.stdout);
     assert!(line.contains(r#""type":"error""#), "{line}");
-    assert!(line.contains(r#""exit":2"#), "{line}");
+    assert!(line.contains(r#""exit_code":2"#), "{line}");
 }
 
 #[test]

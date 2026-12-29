@@ -1295,8 +1295,9 @@ def stamps(plan, cache):
 
 
 def files(plan):
-    """Each object file, static library and executable of the plan."""
-    return {f["target"]: (f["action"], f.get("reason") or "") for f in plan["objects"] + plan["links"]}
+    """Each object file, static library and executable of the plan, with the
+    name of a list of modules (`LISTS`) as its action."""
+    return {f["target"]: (f["action"].replace("-", "_"), f.get("reason") or "") for f in plan["objects"] + plan["links"]}
 
 
 def paths(plan):
@@ -1451,7 +1452,7 @@ def compare(plan, code, log, graph, no_build):
             if code == 0 or not at_import:
                 fault = "OTHER"
         elif name == "restores":
-            if lake not in ("restores", "fresh") or (entry.get("job") and verb != entry["job"]):
+            if lake not in ("restores", "fresh") or (entry.get("job") and (verb or "").lower() != entry["job"]):
                 fault = "OTHER"
         elif name == "up_to_date" and lake != "fresh" and (did or code == 0):
             # In a build that fails, Lake can stop each importer first.
@@ -1997,7 +1998,7 @@ def self_test():
     assert compare(plan, 0, again, {}, True)[0] == []
     assert [f[:2] for f in compare(plan, 0, log, {}, True)[0]] == [("OTHER", "Multi.Crlf")]
     # zan says that Lake restores the module, but Lake changes nothing.
-    says = {"up_to_date": [], "restores": [{"module": "Multi.Crlf", "reason": "Lake restores it", "job": "Reused"}]}
+    says = {"up_to_date": [], "restores": [{"module": "Multi.Crlf", "reason": "Lake restores it", "job": "reused"}]}
     assert compare(plan | says, 0, log, {}, True)[0] == []
     assert [f[:2] for f in compare(plan | says, 0, again, {}, True)[0]] == [("OTHER", "Multi.Crlf")]
 
@@ -2133,7 +2134,7 @@ needs = ["Loose:static"]
     plan = {name: [] for name in LISTS} | {"exact": True, "not_planned": [], "objects": [], "links": []}
     log = ("\u2139 [1/2] Replayed Loose\n"
            "trace: restored artifact from cache to: /p/.lake/build/lib/lean/Loose.ilean\n\u2714 [2/2] Ran Loose:irArts\n")
-    says = {"restores": [{"module": "Loose", "reason": "Lake restores it", "job": "Replayed"}]}
+    says = {"restores": [{"module": "Loose", "reason": "Lake restores it", "job": "replayed"}]}
     assert compare(plan | says, 0, log, {}, True)[0] == []
     assert project(plan | says, 0, log, set()) == ("work", "work")
     # It is a difference if zan says up to date, and Lake did nothing if the

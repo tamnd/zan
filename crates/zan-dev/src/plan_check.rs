@@ -174,7 +174,7 @@ impl Lists {
             .iter()
             .filter_map(|v| {
                 let module = v.get("module")?.as_str()?.to_owned();
-                let job = v.get("job").and_then(Value::as_str).map(str::to_owned);
+                let job = v.get("job").and_then(Value::as_str).map(as_lake_prints);
                 Some((module, job))
             })
             .collect();
@@ -254,6 +254,13 @@ impl Lists {
         }
         out
     }
+}
+
+/// The verb of a job from the plan, with a capital letter as in the output of
+/// Lake.
+fn as_lake_prints(job: &str) -> String {
+    let (first, rest) = job.split_at(job.len().min(1));
+    first.to_uppercase() + rest
 }
 
 /// The verb of a job that failed, as `reportJob` prints it.
@@ -369,6 +376,12 @@ Build completed successfully (9 jobs).
         assert_eq!(lists(&[], &["B"]).problems(&jobs).len(), 2);
         let replayed = super::jobs("✔ [1/1] Replayed A\n");
         assert_eq!(lists(&["A"], &["A"]).problems(&replayed).len(), 1);
+    }
+
+    #[test]
+    fn the_plan_gives_the_verb_in_lowercase() {
+        assert_eq!(super::as_lake_prints("reused"), "Reused");
+        assert_eq!(super::as_lake_prints(""), "");
     }
 
     fn restored(list: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {

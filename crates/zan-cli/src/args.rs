@@ -58,8 +58,6 @@ pub enum LinkModeArg {
     Hardlink,
     /// zan unpacks the files into the project, and copies the files that a tree linked.
     Copy,
-    /// No effect in this version: zan unpacks the files into the project.
-    Symlink,
 }
 
 /// The value of `--resolver`.

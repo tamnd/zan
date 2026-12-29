@@ -632,7 +632,7 @@ jobs:
           jq -e '.up_to_date == ["Main"] and (.builds | length) == 0' "$out/after.json" > /dev/null \
             || fail "after: Main is not up to date"
           jq -e '.exact and ([.objects[], .links[] | [.target, .action]]
-            == [["Main:c.o.export", "up_to_date"], ["planexe:exe", "up_to_date"]])' \
+            == [["Main:c.o.export", "up-to-date"], ["planexe:exe", "up-to-date"]])' \
             "$out/after.json" > /dev/null || fail "after: the executable is not up to date"
           exit "$status"
       - name: Check the build gate

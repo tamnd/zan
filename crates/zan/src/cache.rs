@@ -262,7 +262,7 @@ fn get_one(
     })?;
     let event = |(artifacts, present, downloaded, bytes): (usize, usize, usize, u64)| {
         Event::new("cache_get", out.elapsed_ms())
-            .field("package", query.package.as_str())
+            .field("name", query.package.as_str())
             .field("rev", query.rev.as_str())
             .field("artifacts", artifacts)
             .field("present", present)
