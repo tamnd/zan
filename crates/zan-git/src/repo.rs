@@ -824,14 +824,7 @@ impl Repo<'_> {
         }
         zan_fs::sync_dir(&dir)?;
         self.remove_ref(rev)?;
-        let mut cmd = self.store.git.local();
-        cmd.arg("--git-dir")
-            .arg(&self.path)
-            .args(["update-ref", "--no-deref"])
-            .arg(format!("refs/zan/{rev}"))
-            .arg(rev.as_str());
-        self.store.git.run_locked(cmd, "update-ref", None, &lock)?;
-        Ok(())
+        self.write_ref(rev, &lock)
     }
 
     /// The trees and files of `rev` that git knows of and the store does
@@ -1072,6 +1065,19 @@ impl Repo<'_> {
         }
     }
 
+    /// Writes the ref of `rev`, which says that the store has the commit
+    /// (see [`Repo::has`]). The caller does this last.
+    fn write_ref(&self, rev: &Rev, lock: &RepoLock) -> Result<(), Error> {
+        let mut cmd = self.store.git.local();
+        cmd.arg("--git-dir")
+            .arg(&self.path)
+            .args(["update-ref", "--no-deref"])
+            .arg(format!("refs/zan/{rev}"))
+            .arg(rev.as_str());
+        self.store.git.run_locked(cmd, "update-ref", None, lock)?;
+        Ok(())
+    }
+
     fn fetch_locked(&self, rev: &Rev, from: &RemoteUrl, lock: &RepoLock) -> Result<bool, Error> {
         if self.has(rev) {
             return Ok(false);
@@ -1093,16 +1099,18 @@ impl Repo<'_> {
         // fetch gets the revision and the tags. If it fails for a cause
         // other than the network or a password, for example a tag that
         // conflicts with a local one, zan fetches the revision alone.
-        let rev_spec = format!("+{rev}:refs/zan/{rev}");
-        let both = [rev_spec.as_str(), "+refs/tags/*:refs/tags/*"];
+        //
+        // The fetch does not write the ref of the revision. git writes the
+        // refs one after the other, so a zan that is killed there could
+        // leave this ref and no tags, and no later fetch would get them.
+        let both = [rev.as_str(), "+refs/tags/*:refs/tags/*"];
         if let Err(err) = self.fetch_refs(from, &both, lock) {
             if matches!(err.code(), Code::AuthRequired | Code::HostUnreachable) {
                 return Err(err);
             }
-            if !self.has(rev) {
-                self.fetch_refs(from, &[rev_spec.as_str()], lock)?;
-            }
+            self.fetch_refs(from, &[rev.as_str()], lock)?;
         }
+        self.write_ref(rev, lock)?;
         if !self.has(rev) {
             return Err(Error::NotFetched {
                 url: self.store.git.shown(from),

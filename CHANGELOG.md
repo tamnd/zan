@@ -8,6 +8,10 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - On Linux, a further project with the same Mathlib is ready a little sooner. zan no longer looks for old build files in directories that it has just made.
 
+### Fixed
+
+- If zan was killed while it downloaded a library, the library could stay without its Git tags, and `git describe` failed in it. The next `zan sync` now gets the tags.
+
 ## 0.7.0 - 2026-12-29
 
 This release prepares 1.0. The output of `--json` gets its last changes of names, so check your scripts if they read it. After this release we plan no more breaking changes before 1.0. There is also a quieter way to try the preview build engine, and zan can still install Lean when its download server is down.
