@@ -2,7 +2,8 @@
 //! the binary. These tests use no network.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -219,6 +220,35 @@ fn proxy(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}{EXE}"))
 }
 
+/// True if the files have the same bytes. The binary of a debug build has
+/// hundreds of megabytes, so no test reads it as a whole.
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    let (mut a, mut b) = (File::open(a).unwrap(), File::open(b).unwrap());
+    let len = a.metadata().unwrap().len();
+    if len != b.metadata().unwrap().len() {
+        return false;
+    }
+    let (mut left, mut right) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    let mut rest = usize::try_from(len).unwrap();
+    while rest > 0 {
+        let part = rest.min(left.len());
+        a.read_exact(&mut left[..part]).unwrap();
+        b.read_exact(&mut right[..part]).unwrap();
+        if left[..part] != right[..part] {
+            return false;
+        }
+        rest -= part;
+    }
+    true
+}
+
+/// A zan of another version: a copy with one more byte.
+fn make_older_zan(to: &Path) {
+    let mut file = File::create(to).unwrap();
+    io::copy(&mut File::open(BIN).unwrap(), &mut file).unwrap();
+    file.write_all(&[0]).unwrap();
+}
+
 /// The proxies on a machine with no elan. `elan` is the last one.
 const PROXIES: [&str; 9] = [
     "zanx",
@@ -270,9 +300,8 @@ fn install_makes_the_proxies_once() {
     assert!(!err.contains("PATH"), "{err}");
     // On Windows `same_file` does not know hard links, so the test
     // compares the bytes.
-    let data = fs::read(&zan).unwrap();
     for name in PROXIES {
-        assert!(fs::read(proxy(&bin, name)).unwrap() == data, "{name}");
+        assert!(same_bytes(&proxy(&bin, name), &zan), "{name}");
     }
     assert!(!root.join("zan-home").join(zan_self::RECEIPT).exists());
 
@@ -312,10 +341,8 @@ fn install_relinks_the_proxies_of_an_older_zan() {
     let bin = root.join("bin");
     // `cargo install` writes a new file, so the proxies stay links to the
     // older zan. Here the older zan is a copy with one more byte.
-    let mut older = fs::read(BIN).unwrap();
-    older.push(0);
     fs::create_dir_all(&bin).unwrap();
-    fs::write(proxy(&bin, "lean"), &older).unwrap();
+    make_older_zan(&proxy(&bin, "lean"));
     let zan = copy_zan(&bin);
     let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
     let err = text(&out.stderr);
@@ -325,7 +352,7 @@ fn install_relinks_the_proxies_of_an_older_zan() {
         err.contains("Linked 1 proxy of an older zan to this zan: lean"),
         "{err}"
     );
-    assert!(fs::read(proxy(&bin, "lean")).unwrap() == fs::read(&zan).unwrap());
+    assert!(same_bytes(&proxy(&bin, "lean"), &zan));
 }
 
 #[test]
@@ -430,10 +457,8 @@ fn install_keeps_the_elan_that_zan_made() {
     let bin = root.join("bin");
     let out = run_on_path(&zan, root, &["self", "install"], &[&bin]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    let mut older = fs::read(BIN).unwrap();
-    older.push(0);
     fs::remove_file(proxy(&bin, "elan")).unwrap();
-    fs::write(proxy(&bin, "elan"), &older).unwrap();
+    make_older_zan(&proxy(&bin, "elan"));
     let elan = root.join(".elan").join("bin");
     fs::create_dir_all(&elan).unwrap();
     fs::write(proxy(&elan, "elan"), "elan").unwrap();
@@ -496,8 +521,11 @@ fn a_proxy_of_the_receipt_is_the_installed_zan() {
     assert_eq!(plan.binary, zan);
 }
 
-/// The files below `dir` with their bytes and times.
-fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+/// The path, the size, the hash and the time of a file.
+type FileState = (PathBuf, u64, [u8; 32], std::time::SystemTime);
+
+/// The files below `dir`.
+fn files(dir: &Path) -> Vec<FileState> {
     let mut found = Vec::new();
     let mut dirs = vec![dir.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -507,8 +535,12 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
             if meta.is_dir() {
                 dirs.push(entry.path());
             } else {
-                let data = fs::read(entry.path()).unwrap();
-                found.push((entry.path(), data, meta.modified().unwrap()));
+                let mut hasher = blake3::Hasher::new();
+                hasher
+                    .update_reader(File::open(entry.path()).unwrap())
+                    .unwrap();
+                let hash = *hasher.finalize().as_bytes();
+                found.push((entry.path(), meta.len(), hash, meta.modified().unwrap()));
             }
         }
     }
@@ -518,16 +550,16 @@ fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
 
 /// Wait until `dir` has the files `want`. On Windows `cmd` deletes a name
 /// of the running zan a moment after zan exits.
-fn wait_for_files(dir: &Path, want: &[(PathBuf, Vec<u8>, std::time::SystemTime)]) {
+fn wait_for_files(dir: &Path, want: &[FileState]) {
     for _ in 0..40 {
         if files(dir) == want {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    let names = |list: &[(PathBuf, Vec<u8>, std::time::SystemTime)]| {
+    let names = |list: &[FileState]| {
         list.iter()
-            .map(|(path, data, time)| format!("{} {} {time:?}", path.display(), data.len()))
+            .map(|(path, len, _, time)| format!("{} {len} {time:?}", path.display()))
             .collect::<Vec<_>>()
     };
     assert_eq!(names(&files(dir)), names(want));
@@ -575,7 +607,10 @@ fn install_as_elan_and_restore() {
     assert!(!err.contains("warning"), "{err}");
     assert!(!proxy(&bin, "elan").exists());
     for name in ["elan", "lean", "lake"] {
-        assert!(fs::read(proxy(&elan_bin, name)).unwrap() == fs::read(BIN).unwrap());
+        assert!(
+            same_bytes(&proxy(&elan_bin, name), Path::new(BIN)),
+            "{name}"
+        );
     }
 
     // The path that vscode-lean4 always uses now runs zan as elan.
@@ -627,8 +662,10 @@ fn install_as_elan_and_restore() {
     let mut want = before;
     for file in &mut want {
         if file.0 == proxy(&elan_bin, "lake") {
-            file.1 = b"a new elan".to_vec();
-            file.2 = fs::metadata(&file.0).unwrap().modified().unwrap();
+            let meta = fs::metadata(&file.0).unwrap();
+            file.1 = meta.len();
+            file.2 = *blake3::hash(b"a new elan").as_bytes();
+            file.3 = meta.modified().unwrap();
         }
     }
     wait_for_files(&elan, &want);
@@ -742,12 +779,6 @@ fn working_elan(root: &Path) -> PathBuf {
     elan
 }
 
-/// The bytes of zan, read once.
-fn bin_bytes() -> &'static Vec<u8> {
-    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    BYTES.get_or_init(|| fs::read(BIN).unwrap())
-}
-
 /// True if `a` and `b` are names of one file. A missing file is no match.
 /// On Windows zan makes copies, so there it is always false.
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -779,7 +810,7 @@ fn programs_work(root: &Path, bin: &Path) -> usize {
         if is_zan(name) {
             count += 1;
             if !same_file(&file, &zan) {
-                assert!(fs::read(&file).unwrap() == *bin_bytes(), "{name}");
+                assert!(same_bytes(&file, Path::new(BIN)), "{name}");
             }
         }
     }
