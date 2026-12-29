@@ -2,6 +2,12 @@
 
 All notable changes to zan are in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). zan uses [Semantic Versioning](https://semver.org/). Before 1.0, a minor release can contain breaking changes. We list each breaking change under "Breaking".
 
+## Unreleased
+
+### Changed
+
+- On Linux, a further project with the same Mathlib is ready a little sooner. zan no longer looks for old build files in directories that it has just made.
+
 ## 0.7.0 - 2026-12-29
 
 This release prepares 1.0. The output of `--json` gets its last changes of names, so check your scripts if they read it. After this release we plan no more breaking changes before 1.0. There is also a quieter way to try the preview build engine, and zan can still install Lean when its download server is down.
