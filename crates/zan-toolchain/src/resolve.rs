@@ -26,6 +26,9 @@ pub struct Target<'a> {
     pub sha256: [u8; 32],
     /// The URL of the archive.
     pub url: String,
+    /// A second URL of the same archive, for when the server of `url` does
+    /// not answer.
+    pub second_url: Option<String>,
 }
 
 impl Target<'_> {
@@ -33,6 +36,30 @@ impl Target<'_> {
     /// `leanprover--lean4---v4.37.1`.
     pub fn dir_name(&self) -> String {
         self.name.dir_name()
+    }
+
+    /// Run `get` with [`url`](Self::url). If that server does not answer,
+    /// run it with [`second_url`](Self::second_url). When both fail, the
+    /// error is the one of the first server.
+    ///
+    /// A mirror of `url` is the only server that zan asks.
+    pub fn on_a_server<T>(
+        &self,
+        client: &zan_http::Client,
+        mut get: impl FnMut(&str) -> Result<T, zan_fetch::Error>,
+    ) -> Result<T, zan_fetch::Error> {
+        let error = match get(&self.url) {
+            Err(e) if e.is_outage() => e,
+            result => return result,
+        };
+        let has_mirror = client.config().mirrors.find(&self.url).is_some();
+        match &self.second_url {
+            Some(url) if !has_mirror => get(url).map_err(|e| match e {
+                zan_fetch::Error::Http(_) => error,
+                e => e,
+            }),
+            _ => Err(error),
+        }
     }
 }
 
@@ -147,6 +174,7 @@ pub fn resolve<'a>(
         asset: release.asset_name(platform),
     })?;
     let url = origin.url(release, platform);
+    let second_url = zan_catalogue::github_url(&url);
     Ok(Target {
         name,
         channel,
@@ -155,6 +183,7 @@ pub fn resolve<'a>(
         asset,
         sha256,
         url,
+        second_url,
     })
 }
 
@@ -177,6 +206,12 @@ mod tests {
         assert_eq!(
             target.url,
             "https://releases.lean-lang.org/lean4/v4.37.1/lean-4.37.1-linux.tar.zst"
+        );
+        assert_eq!(
+            target.second_url.as_deref(),
+            Some(
+                "https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux.tar.zst"
+            )
         );
         // Without the `v`, and with the origin.
         for name in ["4.37.1", "leanprover/lean4:v4.37.1", " v4.37.1\n"] {
@@ -201,6 +236,7 @@ mod tests {
         assert_eq!(nightly.name.origin, LEAN4_NIGHTLY);
         assert!(nightly.release.tag.starts_with("nightly-"));
         assert!(nightly.url.contains("lean4-nightly/releases/download"));
+        assert_eq!(nightly.second_url, None);
 
         assert!(matches!(
             canonical("leanprover/lean4:lean-toolchain", cwd(), embedded()),

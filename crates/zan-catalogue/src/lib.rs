@@ -45,6 +45,16 @@ pub const LEAN4_TEMPLATE: &str =
 /// The asset URL template of [`LEAN4_NIGHTLY`].
 pub const LEAN4_NIGHTLY_TEMPLATE: &str = "https://github.com/leanprover/lean4-nightly/releases/download/{tag}/lean-{version}-{platform}.tar.zst";
 
+/// The second URL of a [`LEAN4`] archive: its place on GitHub.
+/// `releases.lean-lang.org` sends each download there. `None` if `url` is
+/// not on that server.
+pub fn github_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://releases.lean-lang.org/lean4/")?;
+    Some(format!(
+        "https://github.com/leanprover/lean4/releases/download/{rest}"
+    ))
+}
+
 /// The binary form of the embedded catalogue.
 pub const EMBEDDED: &[u8] = include_bytes!("../data/catalogue.bin");
 

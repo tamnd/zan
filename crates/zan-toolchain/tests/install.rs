@@ -406,6 +406,49 @@ fn a_mirror_serves_the_archive_and_the_catalogue_checks_it() {
     assert!(e.hints().iter().any(|h| h.contains("mirror")), "{text}");
 }
 
+/// When the first server gives no answer, zan gets the same archive from the
+/// second one. With a mirror, zan asks only the mirror.
+#[test]
+fn a_second_server_helps_in_an_outage() {
+    let a = archive("4.0.0");
+    let down = Server::start(|_, _| Reply::status(502));
+    let up = serve(vec![("/v4.0.0/lean.tar.zst".into(), a.clone())]);
+    let catalogue = catalogue(&down, &[("4.0.0", &a)], None);
+    let mut target = zan_toolchain::resolve("4.0.0", cwd(), &catalogue, Platform::Linux).unwrap();
+    let install = |client: &Client, target: &zan_toolchain::Target<'_>| {
+        let s = setup();
+        let mut events = Vec::new();
+        let result = zan_toolchain::install(&s.store, client, target, &mut |e| events.push(e));
+        let second = events.iter().filter(|e| **e == Event::SecondServer).count();
+        (result, second)
+    };
+
+    // With no second server, the error is the one of the first.
+    let (result, second) = install(&client(), &target);
+    assert!(result.unwrap_err().to_string().contains("HTTP 502"));
+    assert_eq!(second, 0);
+
+    target.second_url = Some(up.url("/v4.0.0/lean.tar.zst"));
+    let (result, second) = install(&client(), &target);
+    assert!(matches!(result, Ok(Outcome::Installed(_))), "{result:?}");
+    assert_eq!((second, up.requests().len()), (1, 1));
+
+    // Neither has the file.
+    target.second_url = Some(up.url("/none"));
+    let (result, second) = install(&client(), &target);
+    assert!(result.unwrap_err().to_string().contains(&target.url));
+    assert_eq!((second, up.requests().len()), (1, 2));
+
+    // The mirror is the only server.
+    let mut config = client().config().clone();
+    let upstream = "https://up.invalid/lean4";
+    config.mirrors.add(upstream, &down.url("/m")).unwrap();
+    target.url = format!("{upstream}/v4.0.0/lean.tar.zst");
+    let (result, second) = install(&Client::new(config).unwrap(), &target);
+    assert!(result.unwrap_err().to_string().contains("HTTP 502"));
+    assert_eq!((second, up.requests().len()), (0, 2));
+}
+
 /// A computer with no network installs from the archive in a bundle. The
 /// checks are the ones of a download.
 #[test]

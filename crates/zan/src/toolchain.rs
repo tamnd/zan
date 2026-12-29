@@ -448,6 +448,13 @@ impl<'a> Bar<'a> {
                     format::bytes(self.size)
                 ));
             }
+            zan_toolchain::Event::SecondServer => {
+                self.clear();
+                self.started = Instant::now();
+                self.out.note(
+                    "releases.lean-lang.org does not answer, so zan gets the archive from GitHub",
+                );
+            }
             zan_toolchain::Event::Progress(progress) => self.progress(progress),
             zan_toolchain::Event::Storing => {
                 self.clear();
