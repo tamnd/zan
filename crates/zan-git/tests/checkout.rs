@@ -473,43 +473,70 @@ fn a_damaged_store_repository_is_made_again() {
 #[cfg(unix)]
 #[test]
 fn a_killed_checkout_leaves_a_store_that_works() {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     use std::time::Duration;
 
     let fx = Fixture::new();
     let store = fx.store("store");
-    let exe = std::env::current_exe().unwrap();
     for (round, ms) in [20_u64, 60, 120, 250, 500].into_iter().enumerate() {
-        let mut child = Command::new(&exe)
-            .args([
-                "--exact",
-                "kill_helper",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("ZAN_TEST_KILL_ROOT", fx.root.path())
-            .env("ZAN_TEST_KILL_ROUND", round.to_string())
-            .env(
-                "ZAN_TEST_KILL_REVS",
-                fx.revs
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = kill_helper_command(&fx, round).spawn().unwrap();
         std::thread::sleep(Duration::from_millis(ms));
         let group = format!("-{}", child.id());
         let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
         let _ = child.wait();
     }
+    assert_store_works(&fx, &store);
+}
+
+/// git writes the refs of a fetch one after the other. Here zan and git
+/// are killed after the commit is in the store and before its tags are.
+/// The next checkout must get the tags.
+#[cfg(unix)]
+#[test]
+fn a_fetch_killed_before_the_tags_gets_them_later() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    let fx = Fixture::new();
+    let store = fx.store("store");
+    // A git whose fetch leaves out the tags and then kills zan.
+    let git = fx.path("git");
+    let script = format!(
+        r#"#!/bin/sh
+fetch=
+for arg; do
+    [ "$arg" = fetch ] && fetch=yes
+done
+[ "$fetch" ] || exec '{git}' "$@"
+for arg; do
+    shift
+    case "$arg" in
+        +refs/tags/*) ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
+'{git}' "$@"
+kill -KILL "$PPID"
+"#,
+        git = fx.program.display()
+    );
+    fs::write(&git, script).unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let status = kill_helper_command(&fx, 0)
+        .env("ZAN_TEST_GIT", &git)
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(9), "{status}");
     let repos = GitStore::new(&store, fx.zan_git());
+    let repo = repos.open(&fx.remote()).unwrap();
+    assert!(repo.has_commit(&fx.revs[0]).unwrap());
+    assert_store_works(&fx, &store);
+}
+
+/// Each commit can be checked out of `store`, and is as a clone.
+#[cfg(unix)]
+fn assert_store_works(fx: &Fixture, store: &zan_store::Store) {
+    let repos = GitStore::new(store, fx.zan_git());
     let remote = fx.remote();
     let repo = repos.open(&remote).unwrap();
     let pkg = fx.path("last/dep");
@@ -519,9 +546,34 @@ fn a_killed_checkout_leaves_a_store_that_works() {
         let clone = fx.path("clone");
         let _ = fs::remove_dir_all(&clone);
         fx.lake_clone(rev, &clone);
-        assert_like_a_clone(&fx, &pkg, &clone);
+        assert_like_a_clone(fx, &pkg, &clone);
     }
     fx.git(repo.path(), &["fsck", "--no-progress"]);
+}
+
+/// The command that runs [`kill_helper`] in its own process group.
+#[cfg(unix)]
+fn kill_helper_command(fx: &Fixture, round: usize) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let revs: Vec<String> = fx.revs.iter().map(ToString::to_string).collect();
+    let mut helper = std::process::Command::new(std::env::current_exe().unwrap());
+    helper
+        .args([
+            "--exact",
+            "kill_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("ZAN_TEST_KILL_ROOT", fx.root.path())
+        .env("ZAN_TEST_KILL_ROUND", round.to_string())
+        .env("ZAN_TEST_KILL_REVS", revs.join(","))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    helper
 }
 
 /// The child of [`a_killed_checkout_leaves_a_store_that_works`]. It
@@ -529,7 +581,7 @@ fn a_killed_checkout_leaves_a_store_that_works() {
 /// So the kill can stop a fetch, a lazy fetch or a `read-tree`.
 #[cfg(unix)]
 #[test]
-#[ignore = "a helper process of a_killed_checkout_leaves_a_store_that_works"]
+#[ignore = "a helper process of the tests that kill zan"]
 fn kill_helper() {
     let Some(root) = std::env::var_os("ZAN_TEST_KILL_ROOT") else {
         return;
