@@ -185,6 +185,12 @@ impl std::error::Error for Error {
 }
 
 impl Error {
+    /// Whether a server gave no answer or an answer such as 503, so another
+    /// server with the same file can help.
+    pub fn is_outage(&self) -> bool {
+        matches!(self, Error::Http(e) if e.kind().is_transient())
+    }
+
     /// Take out an HTTP error that came through a read. The body of a
     /// response gives its errors as I/O errors, and the reader of the
     /// archive keeps them in [`Error::Read`].

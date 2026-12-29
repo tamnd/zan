@@ -718,8 +718,13 @@ impl Parts<'_> {
             sha256: Some(Sha256(target.sha256)),
             size: Some(target.asset.size),
         };
-        let result = download_file(self.client, &target.url, &path, &expected, &mut |p| {
-            bar.event(zan_toolchain::Event::Progress(p));
+        let result = target.on_a_server(self.client, |url| {
+            if url != target.url {
+                bar.event(zan_toolchain::Event::SecondServer);
+            }
+            download_file(self.client, url, &path, &expected, &mut |p| {
+                bar.event(zan_toolchain::Event::Progress(p));
+            })
         });
         bar.clear();
         result.map_err(|e| e.to_diagnostic())?;

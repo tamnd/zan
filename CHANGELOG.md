@@ -7,6 +7,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Added
 
 - `zan build --engine auto` is a new preview: zan builds the project itself when it can, and Lake does the rest. Unlike `--engine native`, it does not print a note each time that Lake does the build, and a build that is up to date is as fast as without the option.
+- If `releases.lean-lang.org` does not answer, zan now gets a version of Lean from GitHub. The checksum must be the same as always.
 
 ### Changed
 

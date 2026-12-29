@@ -23,6 +23,8 @@ pub enum Event {
     },
     /// zan starts the download.
     Downloading,
+    /// The first server does not answer, and zan asks the second one.
+    SecondServer,
     /// Bytes of the archive arrived.
     Progress(zan_http::Progress),
     /// The download is complete, and zan adds the files to the store.
@@ -261,15 +263,20 @@ fn fetch(
         on_event(Event::Downloading);
     }
     let unpacked = match from {
-        Archive::Url(client) => zan_fetch::download_until(
-            client,
-            &target.url,
-            staging.path(),
-            &expected,
-            &options,
-            stop,
-            &mut |progress| on_event(Event::Progress(progress)),
-        )?,
+        Archive::Url(client) => target.on_a_server(client, |url| {
+            if url != target.url {
+                on_event(Event::SecondServer);
+            }
+            zan_fetch::download_until(
+                client,
+                url,
+                staging.path(),
+                &expected,
+                &options,
+                stop,
+                &mut |progress| on_event(Event::Progress(progress)),
+            )
+        })?,
         Archive::File(archive) => {
             let file = File::open(archive).map_err(Error::io("open", archive))?;
             zan_fetch::unpack(file, staging.path(), &expected, &options)?
