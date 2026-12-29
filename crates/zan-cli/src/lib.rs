@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
 pub mod args;
+pub mod data;
 pub mod dispatch;
 pub mod settings;
 pub mod unavailable;

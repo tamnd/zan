@@ -15,6 +15,7 @@ exclude = ["tests/**"]
 clap.workspace = true
 clap_complete.workspace = true
 clap_complete_nushell.workspace = true
+serde_json.workspace = true
 zan-errors.workspace = true
 zan-output.workspace = true
 

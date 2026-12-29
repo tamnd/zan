@@ -475,7 +475,7 @@ fn remove(args: &PackagesArgs, global: &GlobalArgs, out: &Output) -> Result<Ende
             .collect();
         if to_update.is_empty() {
             let written = write_files(&ws, &[plan.new_lakefile()]).map_err(|e| changed(&ws, e))?;
-            out.data(json!({ "written": written }));
+            out.data(json!({ "written": written, "changed": 0 }));
             show_lines(&plan.lines, out);
             crate::proxy::note_project(session.cx, &ws, &opened.active.name.to_string());
             return Ok(Ended::Done);
@@ -753,7 +753,7 @@ fn write(
     let disk = last.disk;
     let new = last.files(&[plan.new_lakefile()]);
     let written = write_files(disk.ws, &new).map_err(|e| changed(disk.ws, e))?;
-    out.data(json!({ "written": written }));
+    out.data(json!({ "written": written, "changed": null }));
     if written.contains(&plan.lakefile.rel) {
         show_lines(&plan.lines, out);
     }
@@ -775,7 +775,9 @@ fn write(
     }
     let start = Instant::now();
     let steps = &last.steps(out)?;
-    run_steps(disk, git, steps, out).map_err(|d| checkout_failed(d, &written, manifest_file))?;
+    let ran = run_steps(disk, git, steps, out)
+        .map_err(|d| checkout_failed(d, &written, manifest_file))?;
+    out.add_data("changed", ran.changed);
     let checkouts = steps
         .iter()
         .filter(|s| matches!(s, Step::Checkout { .. }))

@@ -16,7 +16,7 @@ use zan_manifest::DEFAULT_MANIFEST_FILE;
 use zan_output::format;
 use zan_workspace::Found;
 
-use super::{Done, artifacts, last_line, pins, toolchain};
+use super::{Done, artifacts, last_line, no_packages, pins, toolchain};
 use crate::Output;
 use crate::lock::{clone_head, read_manifest};
 use crate::toolchain::Context;
@@ -53,10 +53,7 @@ pub(super) fn sync(
         file
     };
     let Some((_, manifest)) = read_manifest(ws, &manifest_file)? else {
-        out.summary(&format!(
-            "{} has no dependencies, so zan sync has nothing to check out",
-            found.config_file()
-        ));
+        no_packages(found.config_file(), &[], out);
         return Ok(());
     };
     let built = crate::vendor::built(ws, &manifest)?;

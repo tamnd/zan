@@ -78,7 +78,10 @@ fn publish(args: &PublishArgs, global: &GlobalArgs, out: &Output) -> Result<Exit
     }
     advise(&package, &repo, out);
     if !args.no_verify {
-        let code = verify(global, out)?;
+        let code = verify(global, out);
+        // The data of the build and the tests is not that of this command.
+        out.data(Value::Null);
+        let code = code?;
         if code != ExitCode::SUCCESS {
             out.note("zan published nothing");
             return Ok(code);

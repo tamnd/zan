@@ -5,6 +5,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use serde_json::{Map, Value, json};
 use zan_cli::args::GlobalArgs;
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_output::path::display_path;
@@ -341,18 +342,17 @@ pub(crate) fn install(as_elan: bool, out: &Output) -> Result<(), Diagnostic> {
             homes.push(own);
         }
     }
-    let mut taken = false;
+    let mut taken = Vec::new();
     for elan in homes {
         let done = zan_self::take_over(&home, &exe, &Version::current(), &elan)
             .map_err(|e| e.to_diagnostic())?;
         let bin = elan.join("bin");
-        out.done(
-            &Event::new("elan.take_over", out.elapsed_ms())
-                .field("dir", bin.to_string_lossy().into_owned())
-                .field("replaced", names(&done.replaced))
-                .field("linked", names(&done.linked))
-                .field("unchanged", names(&done.unchanged)),
-        );
+        let event = Event::new("elan.take_over", out.elapsed_ms())
+            .field("dir", bin.to_string_lossy().into_owned())
+            .field("replaced", names(&done.replaced))
+            .field("linked", names(&done.linked))
+            .field("unchanged", names(&done.unchanged));
+        out.event(&event);
         if done.replaced.is_empty() && done.linked.is_empty() {
             out.summary(&format!("The programs in {} are this zan", show(&bin)));
         } else {
@@ -362,17 +362,20 @@ pub(crate) fn install(as_elan: bool, out: &Output) -> Result<(), Diagnostic> {
                 show(&bin)
             ));
         }
-        taken = true;
+        taken.push(event.data());
     }
     // A package manager removes only its own files, and then there is no zan
     // to give the names back.
-    if taken && let Some(manager) = package_manager(&exe, &home) {
+    if !taken.is_empty()
+        && let Some(manager) = package_manager(&exe, &home)
+    {
         out.summary(&format!(
             "{} does not know the names of elan. After it updates zan, run `zan self install --as-elan`. \
              Before it removes zan, run `zan elan restore`",
             manager.name()
         ));
     }
+    out.add_data("taken_over", taken);
     check_path(&exe, out);
     Ok(())
 }
@@ -400,33 +403,30 @@ fn count_names(count: usize) -> String {
 /// `zan elan restore`: give the names of elan back.
 pub(crate) fn restore_elan(out: &Output) -> Result<(), Diagnostic> {
     let home = zan_self::zan_home(env).map_err(|e| e.to_diagnostic())?;
-    let mut changed = false;
+    let mut dirs = Vec::new();
     for elan in zan_self::takeovers(&home, env) {
         let restored = zan_self::restore(&home, &elan).map_err(|e| e.to_diagnostic())?;
         if let Some(restored) = restored {
-            report_restored(&restored, out);
-            changed = true;
+            dirs.push(report_restored(&restored, out));
         }
     }
-    if !changed {
-        out.done(&Event::new("elan.restore", out.elapsed_ms()).field("changed", false));
+    out.data(json!({ "changed": !dirs.is_empty(), "dirs": dirs }));
+    if dirs.is_empty() {
         out.summary("zan has no name of elan. zan changed nothing");
     }
     Ok(())
 }
 
-/// Tell what zan gave back to elan.
-fn report_restored(restored: &zan_self::Restored, out: &Output) {
+/// Tell what zan gave back to elan. Gives the fields of the event.
+fn report_restored(restored: &zan_self::Restored, out: &Output) -> Map<String, Value> {
     let bin = restored.elan_home.join("bin");
-    out.done(
-        &Event::new("elan.restore", out.elapsed_ms())
-            .field("dir", bin.to_string_lossy().into_owned())
-            .field("restored", names(&restored.restored))
-            .field("removed", names(&restored.removed))
-            .field("kept", names(&restored.kept))
-            .field("lost", names(&restored.lost))
-            .field("changed", true),
-    );
+    let event = Event::new("elan.restore", out.elapsed_ms())
+        .field("dir", bin.to_string_lossy().into_owned())
+        .field("restored", names(&restored.restored))
+        .field("removed", names(&restored.removed))
+        .field("kept", names(&restored.kept))
+        .field("lost", names(&restored.lost));
+    out.event(&event);
     if !restored.lost.is_empty() {
         warn(
             out,
@@ -441,6 +441,7 @@ fn report_restored(restored: &zan_self::Restored, out: &Output) {
         count_names(restored.restored.len() + restored.kept.len()),
         show(&bin)
     ));
+    event.data()
 }
 
 /// The names of programs, with no `.exe`.
@@ -466,6 +467,11 @@ fn install_proxies(taken: bool, out: &Output) -> Result<Option<PathBuf>, Diagnos
             &Event::new("self.install", out.elapsed_ms())
                 .field("dir", dir.to_string_lossy().into_owned())
                 .field("manager", manager.name().replace('`', ""))
+                .field("made", names(&[]))
+                .field("relinked", names(&[]))
+                .field("unchanged", names(&[]))
+                .field("kept", names(&[]))
+                .field("elan", None::<String>)
                 .field("changed", false),
         );
         out.summary(&format!(

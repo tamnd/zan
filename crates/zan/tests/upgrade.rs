@@ -285,6 +285,10 @@ fn upgrade_a_package_with_no_build() {
         stderr.contains("dep asks for v2 already, so zan changed nothing"),
         "{stderr}"
     );
+    let run = home.zan(&ws, &["upgrade", "dep", "--no-build", "--json"]);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let data = r#""data":{"package":"dep","rev":"v2","applied":false}"#;
+    assert!(stdout.contains(data), "{run:?}");
 }
 
 #[test]

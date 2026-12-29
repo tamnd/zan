@@ -502,6 +502,8 @@ impl<'a> Test<'a> {
     fn run_own(&self) -> Result<ExitCode, Diagnostic> {
         self.check_own()?;
         let status = self.lake(&test_words(&self.args.args), &mut || self.check_own())?;
+        self.out
+            .data(json!({ "drivers": [{ "driver": null, "ok": status.success() }] }));
         Ok(crate::proxy::exit(status))
     }
 

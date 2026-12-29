@@ -2225,6 +2225,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_complete_nushell",
+ "serde_json",
  "zan-errors",
  "zan-output",
 ]

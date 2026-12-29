@@ -93,6 +93,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
+use serde_json::json;
 use zan_cli::args::{GlobalArgs, ResolverArg, UpdateArgs};
 use zan_errors::{Code, Diagnostic};
 use zan_fs::{LockError, LockFile, LockOptions};
@@ -1654,6 +1655,7 @@ fn finish(
         for file in &files {
             out.summary(&format!("would write {file}"));
         }
+        out.data(json!({ "would_write": files, "would_change": steps.len() }));
         if files.is_empty() {
             out.summary(if job.plain() && steps.is_empty() {
                 "Already up to date: zan would write no file"
@@ -2152,6 +2154,7 @@ fn show_plan(steps: &[&Step], out: &Output) {
 fn show_written(written: &[String], changed: usize, out: &Output) {
     if out.mode() == zan_output::Mode::Json {
         out.done_inside(
+            &["update"],
             &OutEvent::new("update.done", out.elapsed_ms())
                 .field("written", written.to_vec())
                 .field("changed", changed),
