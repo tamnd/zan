@@ -1814,14 +1814,14 @@ jobs:
   # through the proxy.
   #
   # On a pull request only Windows runs: macOS uses the Unix code of the
-  # Linux jobs, and its runners are the slowest queue. macOS runs on
-  # workflow_dispatch and in the weekly schedule.
+  # Linux jobs, and its runners are the slowest queue. macOS and ARM Linux
+  # run on workflow_dispatch and in the weekly schedule.
   gate-os:
     name: The build gate on ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest"]') || fromJSON('["windows-latest", "macos-latest"]') }}
+        os: ${{ github.event_name == 'pull_request' && fromJSON('["windows-latest"]') || fromJSON('["windows-latest", "macos-latest", "ubuntu-24.04-arm"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:

@@ -9,8 +9,8 @@ name: build_engine_real
 # byte. A build that zan gives to Lake fails, except the clean build of
 # Aesop, where Lake can download a build of Batteries first. The job of the
 # Mathlib project fails if the engine built no edit of a module that
-# imports Mathlib. It also runs on macOS and Windows, with fewer edits on
-# Windows, where it takes long to copy the files of Mathlib.
+# imports Mathlib. It also runs on ARM Linux, macOS and Windows, with fewer
+# edits on Windows, where it takes long to copy the files of Mathlib.
 # The jobs measure no times. See .github/build-engine/real.py.
 #
 # The jobs are long, so they run only when the engine or this test changes,
@@ -76,6 +76,15 @@ jobs:
           - project: batteries
             tag: v4.37.0
             os: ubuntu-latest
+          - project: batteries
+            tag: v4.38.0-rc2
+            os: ubuntu-24.04-arm
+          - project: aesop
+            tag: v4.37.1
+            os: ubuntu-24.04-arm
+          - project: mathlib
+            tag: v4.37.1
+            os: ubuntu-24.04-arm
           - project: batteries
             tag: v4.35.0
             os: windows-latest

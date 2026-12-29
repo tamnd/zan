@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
         tag: [v4.35.0, v4.36.0, v4.37.0, v4.37.1, v4.38.0-rc2]
         include:
           - os: windows-latest
