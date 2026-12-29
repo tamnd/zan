@@ -23,6 +23,7 @@ These changes are only in the output of `--json`:
 ### Fixed
 
 - With `--json`, some commands had fields in `data` only sometimes, for example `zan vendor` in a project with no packages. Now the fields are always there.
+- A package with unusual version tags, such as `v4.0.0-rc2`, `v4.0.0-rc10` and `v4.0.0-rc1x` together, could stop zan with an internal error.
 
 ## 0.6.0 - 2026-12-29
 
