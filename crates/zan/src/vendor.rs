@@ -157,7 +157,7 @@ fn vendor(args: &VendorArgs, global: &GlobalArgs, out: &Output) -> Result<(), Di
         dir,
     };
     if place.wanted().next().is_none() && place.record.is_none() {
-        out.data(json!({ "packages": 0 }));
+        out.done(&place.done_event(&Done::default(), out));
         out.summary("The project has no Git packages, so there is nothing to copy");
         return Ok(());
     }
@@ -778,6 +778,7 @@ impl Place<'_> {
             wrong.push(format!("the project does not need {}", self.rel(&name)));
         }
         if wrong.is_empty() {
+            out.done(&self.done_event(&Done::default(), out));
             out.summary(&format!(
                 "{} in {} {} the manifest",
                 format::count(total, "copy", "copies"),
@@ -796,16 +797,19 @@ impl Place<'_> {
             .hint("Run `zan vendor` to update the copies"))
     }
 
+    /// The event at the end of `zan vendor`.
+    fn done_event(&self, done: &Done, out: &Output) -> Event {
+        Event::new("vendor.done", out.elapsed_ms())
+            .field("dir", self.dir.clone())
+            .field("packages", self.wanted().count())
+            .field("copied", done.copied)
+            .field("removed", done.removed)
+    }
+
     fn last_line(&self, done: &Done, first: bool, out: &Output) {
         let total = self.wanted().count();
         if out.mode() == Mode::Json {
-            out.done(
-                &Event::new("vendor.done", out.elapsed_ms())
-                    .field("dir", self.dir.clone())
-                    .field("packages", total)
-                    .field("copied", done.copied)
-                    .field("removed", done.removed),
-            );
+            out.done(&self.done_event(done, out));
             return;
         }
         let packages = format::count(total as u64, "package", "packages");

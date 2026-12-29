@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use zan_cli::AVAILABLE;
 use zan_toolchain::{KEYS, ZanToml};
 
+use crate::answers::answers;
 use crate::variables::VARIABLES;
 
 /// Write the reference to stdout, or to the file of `--out`.
@@ -107,6 +108,7 @@ fn describe(command: &Command, name: &str) -> Value {
         "help": help.map(ToString::to_string),
         "arguments": own().filter(|arg| arg.is_positional()).map(option).collect::<Vec<_>>(),
         "options": own().filter(|arg| !arg.is_positional()).map(option).collect::<Vec<_>>(),
+        "answers": answers(name),
     })
 }
 

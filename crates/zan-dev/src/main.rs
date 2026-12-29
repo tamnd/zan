@@ -56,6 +56,7 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+mod answers;
 mod bench;
 mod catalogue;
 mod lakefile_corpus;

@@ -181,6 +181,36 @@ fn clone_of(ws: &Path, name: &str) -> PathBuf {
     ws.join(".lake").join("packages").join(name)
 }
 
+/// The `data` of `zan add` and `zan remove`. A debug build of zan also checks its fields.
+#[test]
+fn add_and_remove_with_json() {
+    if !git_works() {
+        return;
+    }
+    let home = Home::new();
+    let (url, _) = home.package("dep", V38);
+    let ws = home.workspace(APP);
+    let data = |args: &[&str]| {
+        let run = home.zan(&ws, args);
+        assert!(run.status.success(), "{run:?}");
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        let last = stdout.lines().last().unwrap();
+        let result: serde_json::Value = serde_json::from_str(last).unwrap();
+        result["data"].clone()
+    };
+    let files = serde_json::json!(["lakefile.toml", "lake-manifest.json"]);
+    let add = ["add", "dep", "--git", &url, "--json"];
+    let first = data(&add);
+    assert_eq!(first["written"], files);
+    assert_eq!(first["changed"], 1);
+    let again = data(&add);
+    assert_eq!(again["written"], serde_json::json!([]));
+    assert_eq!(again["changed"], 0);
+    let removed = data(&["remove", "dep", "--json"]);
+    assert_eq!(removed["written"], files);
+    assert_eq!(removed["changed"], 0);
+}
+
 #[test]
 fn add_then_remove_a_git_package() {
     if !git_works() {

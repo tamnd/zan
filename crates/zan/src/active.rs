@@ -181,8 +181,7 @@ pub(crate) fn show(global: &GlobalArgs, out: &Output) -> Result<(), Diagnostic> 
                 .field(
                     "source",
                     found.location.as_ref().map(|(_, s)| source_name(*s)),
-                )
-                .field("index_age_seconds", serde_json::Value::Null),
+                ),
         );
         return Ok(());
     }
@@ -495,7 +494,11 @@ pub(crate) fn default(
     let cx = Context::new(global)?;
     if toolchain.trim() == "none" {
         zan_toolchain::set_default(&cx.dirs, None).map_err(|e| e.to_diagnostic())?;
-        out.done(&Event::new("toolchain.default", out.elapsed_ms()).field("name", None::<String>));
+        out.done(
+            &Event::new("toolchain.default", out.elapsed_ms())
+                .field("name", None::<String>)
+                .field("resolved", None::<String>),
+        );
         out.summary("Removed the default toolchain of zan");
         return Ok(());
     }

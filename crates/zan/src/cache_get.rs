@@ -1054,6 +1054,7 @@ fn report(
         event = event.field("closure", format!("{closure:016x}"));
     }
     out.done_inside(
+        &["cache get"],
         &event
             .field("modules", summary.modules)
             .field("cached", summary.cached)

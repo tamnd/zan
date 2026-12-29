@@ -674,6 +674,7 @@ pub(crate) fn gc(args: &GcArgs, global: &GlobalArgs, out: &Output) -> Result<(),
     out.done(
         &data.fields(
             pruned_event("gc.done", out, &pruned)
+                .field("object_trees", pruned.trees)
                 .field("toolchains", removed)
                 .field("bytes", bytes),
         ),
@@ -1125,6 +1126,7 @@ fn report_plan(
         out.done(
             &data.fields(
                 pruned_event("gc.plan", out, pruned)
+                    .field("object_trees", pruned.trees)
                     .field("toolchains", removals.len() as u64)
                     .field("toolchain_bytes", toolchain_bytes),
             ),

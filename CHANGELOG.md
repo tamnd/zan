@@ -8,6 +8,22 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 - `zan build --engine auto` is a new preview: zan builds the project itself when it can, and Lake does the rest. Unlike `--engine native`, it does not print a note each time that Lake does the build, and a build that is up to date is as fast as without the option.
 
+### Changed
+
+- With `--json`, `zan add`, `zan remove` and `zan update --promote` now also have `changed` in `data`, the number of packages that zan checked out or changed.
+
+### Breaking
+
+These changes are only in the output of `--json`:
+
+- `zan cache get --lake` now has all packages in `data`, in the list `packages`. Before, `data` was only about the last one.
+- `zan elan restore` now has one entry for each directory in `data`, in the list `dirs`. Before, `data` was only about the last one.
+- `zan toolchain show` no longer has `index_age_seconds`, which was always `null`.
+
+### Fixed
+
+- With `--json`, some commands had fields in `data` only sometimes, for example `zan vendor` in a project with no packages. Now the fields are always there.
+
 ## 0.6.0 - 2026-12-29
 
 This release is about trust. Each release of zan now has a signature and a list of its parts, and you can build the Linux programs yourself and compare them. If GitHub does not answer, zan installs and updates from a second server. The preview build engine works with five versions of Lean, and on Windows too.

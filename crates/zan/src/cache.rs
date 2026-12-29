@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
 use zan_cache_lake::config::{ENDPOINT_DEPRECATION, LakeEnv, PackageCache, Services};
 use zan_cache_lake::{Getter, LakeCache, RevisionQuery, Scope, Service, host_platform};
 use zan_cli::args::{CacheGetArgs, GlobalArgs};
@@ -83,6 +84,7 @@ pub(crate) fn get(
     let getter = Getter::new(&client, &store, LakeCache::new(cache_dir)).force(args.force);
 
     let mut failed = Vec::new();
+    let mut done = Vec::new();
     for package in &packages {
         let service = match pick_service(package, chosen.as_ref(), &services, &pkg_caches, out) {
             Ok(Some(service)) => service,
@@ -99,10 +101,12 @@ pub(crate) fn get(
             ));
             continue;
         };
-        if let Err(e) = get_one(&getter, &service, &query, out) {
-            failed.push((package.name.clone(), e));
+        match get_one(&getter, &service, &query, out) {
+            Ok(event) => done.push(event.data()),
+            Err(e) => failed.push((package.name.clone(), e)),
         }
     }
+    out.data(json!({ "packages": done }));
     if failed.is_empty() {
         return Ok(());
     }
@@ -225,12 +229,13 @@ fn pick_service(
     Ok(Some(service.clone()))
 }
 
+/// Get the artifacts of one package. Gives the event that says what zan did.
 fn get_one(
     getter: &Getter<'_>,
     service: &Service,
     query: &RevisionQuery,
     out: &Output,
-) -> Result<(), Diagnostic> {
+) -> Result<Event, Diagnostic> {
     let caption = service.caption(&query.scope);
     let fetched = getter
         .fetch_revision(service, query)
@@ -255,22 +260,24 @@ fn get_one(
         }
         .to_diagnostic()
     })?;
+    let event = |(artifacts, present, downloaded, bytes): (usize, usize, usize, u64)| {
+        Event::new("cache_get", out.elapsed_ms())
+            .field("package", query.package.as_str())
+            .field("rev", query.rev.as_str())
+            .field("artifacts", artifacts)
+            .field("present", present)
+            .field("downloaded", downloaded)
+            .field("bytes", bytes)
+    };
     if descrs.is_empty() {
         out.warn(&format!("{}: no artifacts to download", query.package));
-        return Ok(());
+        return Ok(event((0, 0, 0, 0)));
     }
     let done = getter
         .download(service, &query.scope, &descrs)
         .map_err(|e| e.to_diagnostic())?;
-    out.done(
-        &Event::new("cache_get", out.elapsed_ms())
-            .field("package", query.package.as_str())
-            .field("rev", query.rev.as_str())
-            .field("artifacts", done.wanted)
-            .field("present", done.present)
-            .field("downloaded", done.placed)
-            .field("bytes", done.bytes),
-    );
+    let event = event((done.wanted, done.present, done.placed, done.bytes));
+    out.event(&event);
     out.summary(&format!(
         "{}: {} downloaded ({}), {} in the cache",
         query.package,
@@ -278,7 +285,7 @@ fn get_one(
         format::bytes(done.bytes),
         done.present
     ));
-    Ok(())
+    Ok(event)
 }
 
 /// The Git dependencies in `lake-manifest.json`, with the cache settings

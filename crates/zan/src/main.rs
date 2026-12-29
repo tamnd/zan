@@ -144,18 +144,13 @@ fn run_zan(mut args: Vec<OsString>) -> ExitCode {
     }
 
     let out = Output::new(&cli.global);
-    // The program of these commands, or their text, has stdout for itself.
-    // `lake check --json` writes one JSON value.
-    let own_stdout = matches!(
-        cli.command,
-        Command::GenerateShellCompletion(_)
-            | Command::Help(_)
-            | Command::Check(_)
-            | Command::Tool(ToolCommand::Run { .. })
-            | Command::Pool(_)
-    );
+    let path = cli.command.path();
     let code = run_command(cli, &out);
-    if own_stdout { code } else { out.end(code) }
+    if zan_cli::data::OWN_STDOUT.contains(&path.as_str()) {
+        code
+    } else {
+        out.end(&path, code)
+    }
 }
 
 /// Run the command that the user gave.
@@ -339,6 +334,9 @@ struct Last {
     result: Option<Event>,
     /// The `data` of the other commands.
     data: Option<Value>,
+    /// The `data` of a command that zan also runs as a part of others, and
+    /// the commands whose `data` it is.
+    inside: Option<(&'static [&'static str], Value)>,
 }
 
 impl Output {
@@ -390,18 +388,25 @@ impl Output {
     }
 
     /// Write an event as [`Output::done`] does, for work that is most often
-    /// a part of another command. The data of that command stays.
-    fn done_inside(&self, event: &Event) {
+    /// a part of another command. Its fields are the `data` of `commands`
+    /// only.
+    fn done_inside(&self, commands: &'static [&'static str], event: &Event) {
         self.event(event);
-        if self.last().data.is_none() {
-            self.data(event.data());
-        }
+        self.last().inside = Some((commands, event.data().into()));
     }
 
     /// Set the `data` of the `result` event.
     fn data(&self, data: impl Into<Value>) {
-        if self.mode() == Mode::Json {
+        // A debug build checks the data in each mode, see `end`.
+        if self.mode() == Mode::Json || cfg!(debug_assertions) {
             self.last().data = Some(data.into());
+        }
+    }
+
+    /// Add a field to the `data` that the command has.
+    fn add_data(&self, name: &str, value: impl Into<Value>) {
+        if let Some(Value::Object(data)) = &mut self.last().data {
+            data.insert(name.to_owned(), value.into());
         }
     }
 
@@ -410,24 +415,52 @@ impl Output {
     }
 
     /// Write the `result` event, the last line of each command with
-    /// `--json`. `code` is the exit code of zan.
-    fn end(&self, code: ExitCode) -> ExitCode {
-        if self.mode() == Mode::Json {
-            let Last { result, data } = std::mem::take(&mut *self.last());
-            // `ExitCode` does not give its number, only a comparison.
-            let number = (0..=u8::MAX).find(|&n| ExitCode::from(n) == code);
-            let now = self.elapsed_ms();
-            let fields = |event: Event| {
-                event
-                    .field("ok", code == ExitCode::SUCCESS)
-                    .field("exit_code", number)
-                    .field("elapsed_ms", now)
-            };
-            let event = match result {
-                Some(own) => fields(own.at(now)),
-                None => fields(Event::new(RESULT, now)).field("data", data),
-            };
+    /// `--json`. `command` is the name of the command, and `code` is the
+    /// exit code of zan.
+    ///
+    /// # Panics
+    ///
+    /// In a debug build, if the fields are not those of
+    /// [`zan_cli::data::ANSWERS`]. So each test of a command also tests what
+    /// the documentation says about its result.
+    fn end(&self, command: &str, code: ExitCode) -> ExitCode {
+        let json = self.mode() == Mode::Json;
+        if !json && !cfg!(debug_assertions) {
+            return code;
+        }
+        let Last {
+            result,
+            data,
+            inside,
+        } = std::mem::take(&mut *self.last());
+        let inside = inside.filter(|(of, _)| of.contains(&command));
+        let data = data.or(inside.map(|(_, data)| data));
+        if !json && data.is_none() {
+            // Some commands make their data only for JSON.
+            return code;
+        }
+        // `ExitCode` does not give its number, only a comparison.
+        let number = (0..=u8::MAX).find(|&n| ExitCode::from(n) == code);
+        let now = self.elapsed_ms();
+        let fields = |event: Event| {
+            event
+                .field("ok", code == ExitCode::SUCCESS)
+                .field("exit_code", number)
+                .field("elapsed_ms", now)
+        };
+        let event = match result {
+            Some(own) => fields(own.at(now)),
+            None => fields(Event::new(RESULT, now)).field("data", data),
+        };
+        if json {
             let _ = event.write_to(io::stdout().lock());
+        }
+        if cfg!(debug_assertions) {
+            let faults = zan_cli::data::faults(command, &event.data());
+            assert!(
+                faults.is_empty(),
+                "the result of `zan {command}` is not as in zan_cli::data: {faults:#?}"
+            );
         }
         code
     }
@@ -519,7 +552,7 @@ fn asks_json(args: &[OsString]) -> bool {
 /// last line here too.
 fn json_usage_error(message: &str) -> ExitCode {
     let out = Output::of(Printer::new(Mode::Json, false), false);
-    out.end(out.error(message, Exit::Usage))
+    out.end("", out.error(message, Exit::Usage))
 }
 
 fn usage_error(message: &str) -> ExitCode {

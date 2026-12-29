@@ -146,10 +146,7 @@ fn sync(args: &SyncArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diagno
     let Some((_, manifest)) = read_manifest(ws, &manifest_file)? else {
         // The check of the lock step says that a root with `require`s
         // needs a manifest, so this root has none.
-        out.summary(&format!(
-            "{} has no dependencies, so zan sync has nothing to check out",
-            found.config_file()
-        ));
+        no_packages(found.config_file(), &written, out);
         return Ok(());
     };
     let store = Store::open(&cx.dirs.cache).map_err(|e| e.to_diagnostic())?;
@@ -403,6 +400,31 @@ fn artifacts(
     Ok(Artifacts::Got)
 }
 
+/// Show the last line for a project with no manifest.
+fn no_packages(config_file: &str, written: &[String], out: &Output) {
+    out.done(&done_event(0, 0, &[], written, false, out));
+    out.summary(&format!(
+        "{config_file} has no dependencies, so zan sync has nothing to check out"
+    ));
+}
+
+/// The event at the end of `zan sync`.
+fn done_event(
+    packages: usize,
+    checked_out: usize,
+    kept: &[String],
+    written: &[String],
+    mathlib_cache: bool,
+    out: &Output,
+) -> Event {
+    Event::new("sync.done", out.elapsed_ms())
+        .field("packages", packages)
+        .field("checked_out", checked_out)
+        .field("kept", kept.to_vec())
+        .field("written", written.to_vec())
+        .field("mathlib_cache", mathlib_cache)
+}
+
 /// Show the last line. If zan left a clone as it is, the line names it and
 /// does not say that the workspace matches the manifest.
 fn last_line(
@@ -416,14 +438,8 @@ fn last_line(
     let kept = names(&done.kept, &packages_dir(Some(manifest)));
     let total = manifest.packages.len();
     if out.mode() == Mode::Json {
-        out.done(
-            &Event::new("sync.done", out.elapsed_ms())
-                .field("packages", total)
-                .field("checked_out", done.changed)
-                .field("kept", kept.clone())
-                .field("written", written.to_vec())
-                .field("mathlib_cache", artifacts == Artifacts::Got),
-        );
+        let got = artifacts == Artifacts::Got;
+        out.done(&done_event(total, done.changed, &kept, written, got, out));
         return;
     }
     let packages = format::count(total as u64, "package", "packages");
