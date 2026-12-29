@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zan_fs::{LinkMode, Linker};
+use zan_fs::{LinkMode, Linker, crash_point};
 
 use crate::error::Error;
 use crate::store::{Staging, Store, sync_tree, unique};
@@ -63,6 +63,7 @@ impl Store {
                         }
                         Err(e) => return Err(e.into()),
                     }
+                    crash_point("checkout-linked");
                 }
                 Node::Symlink { target } => links.push((path, target)),
             }
@@ -71,8 +72,10 @@ impl Store {
             symlink(target, &path).map_err(Error::io("create symlink", &path))?;
         }
         sync_tree(root)?;
+        crash_point("checkout-synced");
         match zan_fs::rename(root, dest) {
             Ok(()) => {
+                crash_point("checkout-renamed");
                 staging.keep();
                 zan_fs::sync_dir(&parent)?;
                 Ok(Checkout {

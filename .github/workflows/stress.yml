@@ -1,8 +1,10 @@
 name: Stress
 
 # The long form of the stress test of the store: 64 processes on one store
-# for 30 minutes, with a new seed each night. Start it by hand to run a
-# seed again or for another time.
+# for 30 minutes, with a new seed each night. It kills processes at random
+# moments and at the named crash points of the store. Start it by hand to
+# run a seed again or for another time. Before a release it runs for two
+# hours, with 100 kills at each crash point.
 
 on:
   schedule:
@@ -15,6 +17,9 @@ on:
       seed:
         description: The seed. Empty gives a new seed.
         default: ""
+      crash-kills:
+        description: The run fails if a crash point has fewer kills
+        default: "20"
 
 permissions:
   contents: read
@@ -33,7 +38,7 @@ jobs:
   stress:
     name: Stress (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -48,8 +53,9 @@ jobs:
         env:
           STRESS_SECONDS: ${{ inputs.seconds || '1800' }}
           STRESS_SEED: ${{ inputs.seed }}
+          CRASH_KILLS: ${{ inputs.crash-kills || '20' }}
         run: |
-          args=(--seconds "${STRESS_SECONDS}")
+          args=(--seconds "${STRESS_SECONDS}" --crash-kills "${CRASH_KILLS}")
           if [ -n "${STRESS_SEED}" ]; then
             args+=(--seed "${STRESS_SEED}")
           fi

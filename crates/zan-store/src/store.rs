@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zan_fs::{AtomicOptions, LockFile, LockOptions};
+use zan_fs::{AtomicOptions, LockFile, LockOptions, crash_point};
 
 use crate::adopt::set_read_only_path;
 use crate::error::Error;
@@ -213,6 +213,7 @@ impl Store {
             .map_err(Error::io("set the time of", &part))?;
         set_read_only(&file, exec).map_err(Error::io("set the permissions of", &part))?;
         drop(file);
+        crash_point("object-written");
         let added = self.commit_object(&part, &id, exec, size)?;
         guard.0 = None;
         Ok(Object {
@@ -360,6 +361,7 @@ impl Store {
                 )]
                 let renamed = fs::rename(file, &target);
                 if renamed.is_ok() {
+                    crash_point("object-named");
                     hook(Step::Refresh, &target);
                     new_name(&target);
                 }
@@ -453,8 +455,10 @@ impl Store {
         let committed = {
             let _lock = self.name_lock()?;
             hook(Step::Name, path);
+            crash_point("tree-written");
             let committed = file.commit();
             if committed.is_ok() {
+                crash_point("tree-named");
                 hook(Step::Refresh, path);
                 new_name(path);
             }
@@ -549,6 +553,7 @@ impl Store {
         if self.sync {
             self.sync_names(&path)?;
         }
+        crash_point("publish-synced");
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(Error::io("create directory", parent))?;
         }
@@ -565,10 +570,12 @@ impl Store {
         if fs::symlink_metadata(dest).is_ok() {
             return Err(Error::Exists(dest.to_path_buf()));
         }
+        crash_point("publish-renewed");
         let renamed = zan_fs::rename(&path, dest);
         drop(lock);
         match renamed {
             Ok(()) => {
+                crash_point("publish-renamed");
                 staging.keep();
                 if let Some(parent) = dest.parent().filter(|_| self.sync) {
                     zan_fs::sync_dir(parent)?;

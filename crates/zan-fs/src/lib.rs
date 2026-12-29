@@ -10,6 +10,7 @@ mod atomic;
 mod busy;
 mod cachedir;
 mod clone;
+mod crash;
 mod error;
 mod link;
 mod lock;
@@ -27,6 +28,7 @@ pub use cachedir::{
     ensure_cachedir_tag, is_cachedir,
 };
 pub use clone::{CloneGroup, clone_dir, clone_group, clones_by_default, is_mine, loaded_by_dyld};
+pub use crash::crash_point;
 pub use error::{Error, Result};
 pub use link::{LinkMode, Linker, UnknownLinkMode, clone_or_copy, hard_link, link_or_copy};
 pub use lock::{

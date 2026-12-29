@@ -2,18 +2,24 @@
 //!
 //! ```text
 //! zan-dev stress [--seed N] [--procs N] [--seconds N] [--kill-ms N]
-//!                [--grace-ms N] [--no-faults] [--dir DIR] [--keep]
+//!                [--grace-ms N] [--crash-workers N] [--crash-kills N]
+//!                [--no-faults] [--dir DIR] [--keep]
 //! ```
 //!
 //! The driver starts a local HTTP server with three small toolchains, and
 //! `--procs` worker processes (64) on one store. Each worker adds files and
-//! checks them out into a project, reads toolchains, installs, uninstalls,
-//! prunes and runs gc, in a loop. On average every `--kill-ms` milliseconds
+//! checks them out into a project, adopts a directory as a project, reads
+//! toolchains, installs, uninstalls, prunes and runs gc, in a loop. On average every `--kill-ms` milliseconds
 //! (200), the driver kills a random worker and starts a new one in its
 //! slot. Prune uses a grace period of `--grace-ms` milliseconds (2000), so
 //! that objects become old during the run. After `--seconds` (60), the
 //! driver stops the workers and checks the whole store. See section 18.5
 //! of the spec.
+//!
+//! At each moment, `--crash-workers` of the workers (4) have a crash point:
+//! a named place between two steps of the store, where the worker stops and
+//! the driver kills it. With `--crash-kills N`, the run fails if a point had
+//! fewer than N kills. A release build has no crash points.
 //!
 //! The run prints its seed. With the same seed, each slot runs the same
 //! operations, and the kills come at the same times in the same slots. The
@@ -27,6 +33,7 @@
 //! the prunes that removed the object, and the report checks them.
 
 mod check;
+mod points;
 mod server;
 mod trace;
 mod worker;
@@ -39,6 +46,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use points::Points;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -54,6 +63,8 @@ struct Options {
     seconds: u64,
     kill_ms: u64,
     grace_ms: u64,
+    crash_workers: u64,
+    crash_kills: u64,
     faults: bool,
     dir: Option<PathBuf>,
     keep: bool,
@@ -66,6 +77,8 @@ fn parse_options(args: &[String]) -> Result<Options> {
         seconds: 60,
         kill_ms: 200,
         grace_ms: 2000,
+        crash_workers: 4,
+        crash_kills: 0,
         faults: true,
         dir: None,
         keep: false,
@@ -79,6 +92,8 @@ fn parse_options(args: &[String]) -> Result<Options> {
             "--seconds" => options.seconds = value()?.parse()?,
             "--kill-ms" => options.kill_ms = value()?.parse()?,
             "--grace-ms" => options.grace_ms = value()?.parse()?,
+            "--crash-workers" => options.crash_workers = value()?.parse()?,
+            "--crash-kills" => options.crash_kills = value()?.parse()?,
             "--no-faults" => options.faults = false,
             "--dir" => options.dir = Some(PathBuf::from(value()?)),
             "--keep" => options.keep = true,
@@ -114,7 +129,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         (temp.path().to_path_buf(), Some(temp))
     };
     println!("stress: directory {}", root.display());
-    for dir in ["log", "projects", "config"] {
+    for dir in ["log", "projects", "config", points::DIR] {
         fs::create_dir_all(root.join(dir))?;
     }
     zan_store::Store::open(root.join("store"))?;
@@ -163,11 +178,12 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     );
 
     let replay = format!(
-        "zan-dev stress --seed {seed} --procs {} --seconds {} --kill-ms {} --grace-ms {}{}",
+        "zan-dev stress --seed {seed} --procs {} --seconds {} --kill-ms {} --grace-ms {} --crash-workers {}{}",
         options.procs,
         options.seconds,
         options.kill_ms,
         options.grace_ms,
+        options.crash_workers,
         if options.faults { "" } else { " --no-faults" }
     );
     for note in &notes {
@@ -212,28 +228,33 @@ fn new_seed() -> u64 {
 }
 
 /// A worker process in a slot.
-struct Slot {
+struct Worker {
     child: Child,
     generation: u64,
 }
 
-/// What the driver needs to start a worker.
-struct Spawner<'a> {
+/// The driver: it starts the workers, kills some of them, and stops them
+/// at the end.
+struct Driver<'a> {
     exe: PathBuf,
     root: &'a Path,
     port: u16,
     seed: u64,
     grace_ms: u64,
+    points: Points,
+    workers: Vec<Worker>,
+    problems: Vec<String>,
 }
 
-impl Spawner<'_> {
-    fn spawn(&self, slot: u64, generation: u64) -> Result<Slot> {
+impl Driver<'_> {
+    fn spawn(&mut self, slot: u64, generation: u64) -> Result<Worker> {
         let err = File::create(
             self.root
                 .join("log")
                 .join(format!("{slot}-{generation}.err")),
         )?;
-        let child = Command::new(&self.exe)
+        let mut command = Command::new(&self.exe);
+        command
             .arg("stress")
             .arg("worker")
             .arg("--root")
@@ -243,28 +264,120 @@ impl Spawner<'_> {
             .args(["--slot", &slot.to_string()])
             .args(["--gen", &generation.to_string()])
             .args(["--grace-ms", &self.grace_ms.to_string()])
+            .env_remove(points::VARIABLE)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(err)
-            .spawn()?;
-        Ok(Slot { child, generation })
+            .stderr(err);
+        if let Some(point) = self.points.arm(slot, generation) {
+            command.env(points::VARIABLE, point);
+        }
+        Ok(Worker {
+            child: command.spawn()?,
+            generation,
+        })
+    }
+
+    /// Start a new worker in the place of one that ended.
+    fn replace(&mut self, slot: u64) -> Result<()> {
+        let i = usize::try_from(slot)?;
+        self.workers[i] = self.spawn(slot, self.workers[i].generation + 1)?;
+        Ok(())
+    }
+
+    /// Kill a worker, and start a new one in its place. The result is
+    /// `false` if the worker ended before.
+    fn kill(&mut self, slot: u64) -> Result<bool> {
+        let worker = &mut self.workers[usize::try_from(slot)?];
+        if worker.child.try_wait()?.is_some() {
+            return Ok(false);
+        }
+        // The worker can exit between the check and the kill.
+        let _ = worker.child.kill();
+        worker.child.wait()?;
+        self.replace(slot)?;
+        Ok(true)
+    }
+
+    /// Replace each worker that ended, and kill each one that waits at its
+    /// crash point.
+    fn look(&mut self) -> Result<()> {
+        for slot in 0..self.workers.len() as u64 {
+            let worker = &mut self.workers[usize::try_from(slot)?];
+            let generation = worker.generation;
+            if let Some(status) = worker.child.try_wait()? {
+                self.problems.push(format!(
+                    "worker {slot}.{generation} stopped before the end: {status}"
+                ));
+                self.replace(slot)?;
+            } else if self.points.is_reached(slot, generation) {
+                self.points.count(slot);
+                self.kill(slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait until each worker has finished its operation. Each round looks
+    /// at all the workers: one that waits at its crash point can hold a lock
+    /// that another one needs.
+    fn stop(&mut self) -> Result<()> {
+        fs::write(self.root.join("stop"), "")?;
+        let stop = Instant::now();
+        let mut running: Vec<(u64, Worker)> = (0..).zip(self.workers.drain(..)).collect();
+        while !running.is_empty() {
+            let late = stop.elapsed() > STOP_WAIT;
+            for (slot, mut worker) in std::mem::take(&mut running) {
+                let name = format!("worker {slot}.{}", worker.generation);
+                if let Some(status) = worker.child.try_wait()? {
+                    if !status.success() {
+                        self.problems.push(format!("{name} exited with {status}"));
+                    }
+                } else if self.points.is_reached(slot, worker.generation) {
+                    let _ = worker.child.kill();
+                    worker.child.wait()?;
+                    self.points.count(slot);
+                } else if late {
+                    let _ = worker.child.kill();
+                    worker.child.wait()?;
+                    let wait = STOP_WAIT.as_secs();
+                    self.problems
+                        .push(format!("{name} did not stop in {wait} s"));
+                } else {
+                    running.push((slot, worker));
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        println!(
+            "stress: stopped the workers in {:.1} s",
+            stop.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 }
 
 /// Run the workers, kill some of them, and stop them at the end. Gives the
-/// problems: workers that exited before the end or with an error.
+/// problems: workers that exited before the end or with an error, and
+/// crash points with too few kills.
 fn drive(options: &Options, seed: u64, root: &Path, port: u16) -> Result<Vec<String>> {
-    let spawner = Spawner {
+    let points = Points::new(
+        root,
+        options.crash_workers,
+        Rng::new(seed).fork(u64::MAX, 1),
+    );
+    let mut driver = Driver {
         exe: std::env::current_exe()?,
         root,
         port,
         seed,
         grace_ms: options.grace_ms,
+        points,
+        workers: Vec::new(),
+        problems: Vec::new(),
     };
-    let mut problems = Vec::new();
-    let mut slots = Vec::new();
     for slot in 0..options.procs {
-        slots.push(spawner.spawn(slot, 0)?);
+        let worker = driver.spawn(slot, 0)?;
+        driver.workers.push(worker);
     }
     let mut rng = Rng::new(seed).fork(u64::MAX, 0);
     let start = Instant::now();
@@ -276,25 +389,9 @@ fn drive(options: &Options, seed: u64, root: &Path, port: u16) -> Result<Vec<Str
         if now >= deadline {
             break;
         }
-        for (i, slot) in (0u64..).zip(slots.iter_mut()) {
-            if let Some(status) = slot.child.try_wait()? {
-                problems.push(format!(
-                    "worker {i}.{} stopped before the end: {status}",
-                    slot.generation
-                ));
-                *slot = spawner.spawn(i, slot.generation + 1)?;
-            }
-        }
+        driver.look()?;
         if options.kill_ms > 0 && now >= next_kill {
-            let i = rng.below(options.procs);
-            let slot = &mut slots[usize::try_from(i)?];
-            if slot.child.try_wait()?.is_none() {
-                // The worker can exit between the check and the kill.
-                let _ = slot.child.kill();
-                slot.child.wait()?;
-                kills += 1;
-                *slot = spawner.spawn(i, slot.generation + 1)?;
-            }
+            kills += u64::from(driver.kill(rng.below(options.procs))?);
             next_kill += rng.exp(options.kill_ms);
             continue;
         }
@@ -309,38 +406,26 @@ fn drive(options: &Options, seed: u64, root: &Path, port: u16) -> Result<Vec<Str
                 .min(Duration::from_millis(10)),
         );
     }
+    driver.stop()?;
 
-    fs::write(root.join("stop"), "")?;
-    let stop = Instant::now();
-    for (i, slot) in (0u64..).zip(slots.iter_mut()) {
-        loop {
-            if let Some(status) = slot.child.try_wait()? {
-                if !status.success() {
-                    problems.push(format!(
-                        "worker {i}.{} exited with {status}",
-                        slot.generation
-                    ));
-                }
-                break;
-            }
-            if stop.elapsed() > STOP_WAIT {
-                let _ = slot.child.kill();
-                slot.child.wait()?;
-                problems.push(format!(
-                    "worker {i}.{} did not stop in {} s",
-                    slot.generation,
-                    STOP_WAIT.as_secs()
-                ));
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
+    println!("stress: killed {kills} workers at random moments");
+    if options.crash_workers > 0 {
+        let counts: Vec<String> = driver
+            .points
+            .kills()
+            .map(|(name, kills)| format!("{kills} {name}"))
+            .collect();
+        println!("stress: killed at crash points: {}", counts.join(", "));
+    }
+    for (name, kills) in driver.points.kills() {
+        if kills < options.crash_kills {
+            driver.problems.push(format!(
+                "{kills} kills at the crash point {name}, and the run needs {}",
+                options.crash_kills
+            ));
         }
     }
-    println!(
-        "stress: killed {kills} workers, stopped the others in {:.1} s",
-        stop.elapsed().as_secs_f64()
-    );
-    Ok(problems)
+    Ok(driver.problems)
 }
 
 /// Read the logs of the workers. Gives the count of each result of each
