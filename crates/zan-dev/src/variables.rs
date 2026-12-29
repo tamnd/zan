@@ -154,5 +154,9 @@ pub(crate) const INTERNAL: &[(&str, &str)] = &[
     ("ZAN_REFRESH", "its option has no effect yet"),
     ("ZAN_SETUP_FILE_NATIVE", "for tests of `lake setup-file`"),
     ("ZAN_TEST_CATALOGUE", "for tests of `zan pack`"),
+    (
+        "ZAN_TEST_CRASH_POINT",
+        "for the stress test, in debug builds",
+    ),
     ("ZAN_TLS_NO_REVOCATION", "its option has no effect yet"),
 ];

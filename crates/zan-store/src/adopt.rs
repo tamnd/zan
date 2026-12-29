@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 
+use zan_fs::crash_point;
+
 use crate::error::Error;
 use crate::id::ObjectId;
 use crate::store::{State, Step, Store, hash_reader, hook, refresh, remove_file, unique};
@@ -274,6 +276,7 @@ impl Store {
                 hook(Step::Name, &target);
                 let linked = share(path, &target, clone);
                 if linked.is_ok() {
+                    crash_point("adopt-linked");
                     hook(Step::Refresh, &target);
                     if clone {
                         refresh(&target);

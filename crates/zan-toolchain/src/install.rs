@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use zan_fetch::{Expected, ExtractOptions, Limits, Sha256};
-use zan_fs::LockOptions;
+use zan_fs::{LockOptions, crash_point};
 use zan_store::{Adopted, ObjectId, Staging, Store, TreeId};
 
 use crate::changed::{ChangedSource, changed_sources, restore};
@@ -165,6 +165,7 @@ fn install_from(
     if stop.load(Ordering::Acquire) {
         return Err(Error::Stopped(target.name.to_string()));
     }
+    crash_point("install-adopted");
     let receipt = Receipt {
         name: target.name.to_string(),
         tree: adopted.tree.id(),
@@ -173,6 +174,7 @@ fn install_from(
     };
     let path = staging.path().join(RECEIPT);
     fs::write(&path, receipt.encode()).map_err(Error::io("write", &path))?;
+    crash_point("install-receipt");
     store.publish_tree(staging, &dest, &adopted.tree)?;
     crate::gc::mark_used_in(&toolchains, &dir);
 
@@ -285,6 +287,8 @@ fn fetch(
     if stop.load(Ordering::Acquire) {
         return Err(Error::Stopped(target.name.to_string()));
     }
+
+    crash_point("install-unpacked");
 
     on_event(Event::Storing);
     let known: HashMap<String, ObjectId> = unpacked

@@ -47,8 +47,9 @@ const POOL: u64 = 400;
 const KEEP_PROJECTS: usize = 3;
 
 /// The operations and their weights.
-const OPS: [(Op, u64); 6] = [
-    (Op::Add, 30),
+const OPS: [(Op, u64); 7] = [
+    (Op::Add, 25),
+    (Op::Adopt, 5),
     (Op::Read, 20),
     (Op::Install, 15),
     (Op::Uninstall, 10),
@@ -60,6 +61,8 @@ const OPS: [(Op, u64); 6] = [
 enum Op {
     /// Put files, write a tree and check it out into a project.
     Add,
+    /// Write files, and take their directory into the store as a project.
+    Adopt,
     /// Read the files of an installed toolchain and check their hashes.
     Read,
     /// Install a toolchain.
@@ -76,6 +79,7 @@ impl Op {
     fn name(self) -> &'static str {
         match self {
             Op::Add => "add",
+            Op::Adopt => "adopt",
             Op::Read => "read",
             Op::Install => "install",
             Op::Uninstall => "uninstall",
@@ -279,6 +283,7 @@ impl Worker {
     fn run_op(&mut self, op: Op) -> std::result::Result<Done, Failure> {
         match op {
             Op::Add => self.add(),
+            Op::Adopt => self.adopt(),
             Op::Read => self.read(),
             Op::Install => self.install(),
             Op::Uninstall => self.uninstall(),
@@ -311,10 +316,7 @@ impl Worker {
             puts.insert((object.id, exec), put);
             entries.push(Entry::file(format!("src/f{i}"), object.id, exec));
         }
-        let own = format!(
-            "slot {} generation {} file {}\n",
-            self.slot, self.generation, self.count
-        );
+        let own = self.own_file();
         let put = SystemTime::now();
         let object = self.store.put_bytes(own.as_bytes(), false)?;
         puts.insert((object.id, false), put);
@@ -335,6 +337,43 @@ impl Worker {
             failure.missing |= missing;
             return Err(failure);
         }
+        self.finish(name, &tree)
+    }
+
+    /// Write some files of the pool and one new file into a staging
+    /// directory, make them objects and move the directory to
+    /// `projects/<slot>-<gen>-<n>`. An install does the same, but nearly all
+    /// of its files are in the store, because the workers install the three
+    /// toolchains again and again. Here at least one object is new.
+    fn adopt(&mut self) -> std::result::Result<Done, Failure> {
+        let staging = self.store.staging("adopt")?;
+        let src = staging.path().join("src");
+        fs::create_dir(&src).map_err(|e| io_failure("create", &src, &e))?;
+        for i in 0..3 + self.rng.below(5) {
+            let file = src.join(format!("f{i}"));
+            let (bytes, _) = pool_file(self.rng.below(POOL));
+            fs::write(&file, bytes).map_err(|e| io_failure("write", &file, &e))?;
+        }
+        let own = staging.path().join("own");
+        fs::write(&own, self.own_file()).map_err(|e| io_failure("write", &own, &e))?;
+        let tree = self.store.adopt(staging.path())?.tree;
+        let name = format!("{}-{}-{}", self.slot, self.generation, self.count);
+        let dest = self.root.join("projects").join(&name);
+        self.store.publish_tree(staging, &dest, &tree)?;
+        self.finish(name, &tree)
+    }
+
+    /// The content of a file that no other project has.
+    fn own_file(&self) -> String {
+        format!(
+            "slot {} generation {} file {}\n",
+            self.slot, self.generation, self.count
+        )
+    }
+
+    /// Mark a project as finished, and delete the oldest one.
+    fn finish(&mut self, name: String, tree: &Tree) -> std::result::Result<Done, Failure> {
+        let projects = self.root.join("projects");
         let part = projects.join(format!(".{name}.tree.part"));
         let done = projects.join(format!("{name}.tree"));
         fs::write(&part, tree.encode()).map_err(|e| io_failure("write", &part, &e))?;

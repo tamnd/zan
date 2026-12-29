@@ -35,7 +35,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use zan_fs::{LockError, LockFile, LockOptions};
+use zan_fs::{LockError, LockFile, LockOptions, crash_point};
 
 use crate::error::Error;
 use crate::id::{ObjectId, TreeId};
@@ -361,6 +361,7 @@ impl Store {
                 }
                 if !options.dry_run {
                     remove_read_only(&path)?;
+                    crash_point("prune-object");
                 }
                 pruned.objects += 1;
                 pruned.object_bytes += disk_bytes(&meta);
@@ -405,6 +406,7 @@ impl Store {
             }
             if !options.dry_run {
                 remove_read_only(&path)?;
+                crash_point("prune-tree");
             }
             pruned.trees += 1;
             pruned.tree_bytes += disk_bytes(&meta);
@@ -459,7 +461,7 @@ impl Store {
             young.restarted.extend(inodes.intersection(&links));
             if !options.dry_run {
                 match remove_tree_once(path) {
-                    Ok(()) => {}
+                    Ok(()) => crash_point("prune-trash"),
                     // The next prune removes the rest.
                     Err(e) if busy_in_trash(&e) => continue,
                     Err(e) => return Err(Error::io("remove", path)(e)),
@@ -497,6 +499,7 @@ impl Store {
             if !options.dry_run && !remove_tmp(&path, &mut pruned.busy)? {
                 continue;
             }
+            crash_point("prune-tmp");
             pruned.tmp += 1;
             pruned.tmp_bytes += bytes;
         }
@@ -532,7 +535,7 @@ impl Store {
         // virus scanner can hold a file for a short time, so zan tries again
         // for some time.
         match zan_fs::rename(path, &trash) {
-            Ok(()) => {}
+            Ok(()) => crash_point("release-renamed"),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) if zan_fs::is_busy(&source) => {
                 return Err(Error::InUse {
