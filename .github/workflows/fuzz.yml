@@ -1,8 +1,9 @@
 name: fuzz
 
 # Give wrong and damaged files to each part of zan that reads files from
-# outside. See the directory fuzz for the tests. Each night, each test gets
-# an hour. It starts from the inputs that the last night found.
+# outside, and compare some parts with a simple model. See the directory
+# fuzz for the tests. Each night, each test gets 50 minutes, four at a time.
+# It starts from the inputs that the last night found.
 #
 # On a pull request, each test gets a minute. No command has `--locked`: a
 # new version of zan changes the lock file here, and that is no fault.
@@ -64,7 +65,7 @@ jobs:
         env:
           # The test of archives makes many small files, so keep them in memory.
           TMPDIR: /dev/shm
-          TIME: ${{ github.event_name == 'schedule' && '3600' || inputs.seconds || '60' }}
+          TIME: ${{ github.event_name == 'schedule' && '3000' || inputs.seconds || '60' }}
         run: bash run.sh "$TIME"
       - name: Keep the inputs that failed
         if: failure()
