@@ -279,7 +279,7 @@ fn trace(epoch: Epoch, input: &ModuleInput<'_>) -> Result<BuildTrace, Unknown> {
         .iter()
         .fold(Hash::NIL, |h, arg| h.mix(Hash::of_hashable(str_hash(arg))));
     let package_id = match input.package_id {
-        Some(id) => format!("(some {id})"),
+        Some(id) => some(id),
         None => "none".to_owned(),
     };
     Ok(top
@@ -308,6 +308,17 @@ fn trace(epoch: Epoch, input: &ModuleInput<'_>) -> Result<BuildTrace, Unknown> {
             lean_args,
             format!("Module.leanArgs: #[{}]", input.lean_args.join(", ")),
         )))
+}
+
+/// `toString (some text)`. Lean puts a text with white space in parentheses,
+/// if it does not start with a bracket (`addParenHeuristic`).
+fn some(text: &str) -> String {
+    let bracket = text.starts_with(['(', '[', '{']) || text.starts_with("#[");
+    if !bracket && text.contains([' ', '\t', '\r', '\n']) {
+        format!("(some ({text}))")
+    } else {
+        format!("(some {text})")
+    }
 }
 
 /// The `libs` input with no native libraries.
@@ -373,6 +384,22 @@ pub fn recorded_extra_dep(epoch: Epoch, file: &TraceFile) -> Option<BuildTrace> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn some_puts_parentheses_as_lean_does() {
+        for (text, caption) in [
+            ("w", "(some w)"),
+            ("a-name.b", "(some a-name.b)"),
+            ("a name", "(some (a name))"),
+            ("(a name", "(some (a name)"),
+            ("#a name", "(some (#a name))"),
+            ("#[a name", "(some #[a name)"),
+            // Lean knows only four white space characters.
+            ("a\u{a0}name", "(some a\u{a0}name)"),
+        ] {
+            assert_eq!(some(text), caption);
+        }
+    }
 
     #[test]
     fn native_libs_are_unknown_also_when_platform_independent() {

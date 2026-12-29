@@ -7,6 +7,7 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 ### Changed
 
 - On Linux, a further project with the same Mathlib is ready a little sooner. zan no longer looks for old build files in directories that it has just made.
+- The preview build engine (`--engine auto`) now also does the first build of a new project with no dependencies. Before, Lake did this build, only to write `lake-manifest.json`.
 
 ### Fixed
 
