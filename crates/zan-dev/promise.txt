@@ -1,0 +1,2264 @@
+zan 0.7.0
+option zan -q
+option zan --quiet
+option zan --quiet: no value
+option zan --quiet: more than once
+option zan -v
+option zan --verbose
+option zan --verbose: no value
+option zan --verbose: more than once
+option zan --color
+option zan --color: a value
+option zan --color: also from ZAN_COLOR
+option zan --color: can be "auto"
+option zan --color: can be "always"
+option zan --color: can be "never"
+option zan --no-progress
+option zan --no-progress: no value
+option zan --no-progress: also from ZAN_NO_PROGRESS
+option zan --json
+option zan --json: no value
+option zan --json: also from ZAN_JSON
+option zan --offline
+option zan --offline: no value
+option zan --offline: also from ZAN_OFFLINE
+option zan --locked
+option zan --locked: no value
+option zan --locked: also from ZAN_LOCKED
+option zan --frozen
+option zan --frozen: no value
+option zan --frozen: also from ZAN_FROZEN
+option zan -C
+option zan --directory
+option zan --directory: a value
+option zan --project
+option zan --project: a value
+option zan --project: also from ZAN_PROJECT
+option zan --toolchain
+option zan --toolchain: a value
+option zan --cache-dir
+option zan --cache-dir: a value
+option zan --cache-dir: also from ZAN_CACHE_DIR
+option zan --link-mode
+option zan --link-mode: a value
+option zan --link-mode: also from ZAN_LINK_MODE
+option zan --link-mode: can be "clone"
+option zan --link-mode: can be "hardlink"
+option zan --link-mode: can be "copy"
+option zan -j
+option zan --jobs
+option zan --jobs: a value
+option zan --jobs: also from ZAN_JOBS
+option zan --mem
+option zan --mem: a value
+option zan --mem: also from ZAN_MEM
+option zan --mirror
+option zan --mirror: a value
+option zan --mirror: more than once
+option zan --mirror: also from ZAN_MIRROR
+option zan --native-tls
+option zan --native-tls: no value
+option zan --native-tls: also from ZAN_NATIVE_TLS
+option zan --cert
+option zan --cert: a value
+option zan --cert: also from ZAN_CA_BUNDLE
+command new
+command new: needs PATH
+argument new 1
+option new --template
+option new --template: a value
+option new --template: can be "std"
+option new --template: can be "lib"
+option new --template: can be "exe"
+option new --template: can be "math"
+option new --template: can be "math-lax"
+option new --mathlib
+option new --mathlib: a value or none
+option new --lean
+option new --lean: no value
+option new --no-artifacts
+option new --no-artifacts: no value
+json new: a result line
+json new: data is object
+json new: data is never null after a success
+json new: data.name is text
+json new: data.name is never null
+json new: data.name is always there
+json new: data.path is text
+json new: data.path is never null
+json new: data.path is always there
+json new: data.template is text
+json new: data.template is never null
+json new: data.template is always there
+json new: data.template can be "std"
+json new: data.template can be "exe"
+json new: data.template can be "lib"
+json new: data.template can be "math-lax"
+json new: data.template can be "math"
+json new: data.config is text
+json new: data.config is never null
+json new: data.config is always there
+json new: data.toolchain is text
+json new: data.toolchain is never null
+json new: data.toolchain is always there
+json new: data.installed is true or false
+json new: data.installed is never null
+json new: data.installed is always there
+json new: data.files is list of texts
+json new: data.files is always there
+command init
+command init: needs nothing
+argument init 1
+option init --template
+option init --template: a value
+option init --template: can be "std"
+option init --template: can be "lib"
+option init --template: can be "exe"
+option init --template: can be "math"
+option init --template: can be "math-lax"
+option init --mathlib
+option init --mathlib: a value or none
+option init --lean
+option init --lean: no value
+option init --no-artifacts
+option init --no-artifacts: no value
+json init: a result line
+json init: data is object
+json init: data is never null after a success
+json init: data.name is text
+json init: data.name is never null
+json init: data.name is always there
+json init: data.path is text
+json init: data.path is never null
+json init: data.path is always there
+json init: data.template is text
+json init: data.template is never null
+json init: data.template is always there
+json init: data.template can be "std"
+json init: data.template can be "exe"
+json init: data.template can be "lib"
+json init: data.template can be "math-lax"
+json init: data.template can be "math"
+json init: data.config is text
+json init: data.config is never null
+json init: data.config is always there
+json init: data.toolchain is text
+json init: data.toolchain is never null
+json init: data.toolchain is always there
+json init: data.installed is true or false
+json init: data.installed is never null
+json init: data.installed is always there
+json init: data.files is list of texts
+json init: data.files is always there
+command add
+command add: needs PACKAGES
+argument add 1
+argument add 1: more than once
+option add --git
+option add --git: a value
+option add --rev
+option add --rev: a value
+option add --path
+option add --path: a value
+option add --scope
+option add --scope: a value
+json add: a result line
+json add: data is object
+json add: data is never null after a success
+json add: data.written is list of texts
+json add: data.written is never null
+json add: data.written is always there
+json add: data.changed is number
+json add: data.changed is always there
+command remove
+command remove: needs PACKAGES
+argument remove 1
+argument remove 1: more than once
+json remove: a result line
+json remove: data is object
+json remove: data is never null after a success
+json remove: data.written is list of texts
+json remove: data.written is never null
+json remove: data.written is always there
+json remove: data.changed is number
+json remove: data.changed is always there
+command update
+command update: needs nothing
+argument update 1
+argument update 1: more than once
+option update --toolchain-update
+option update --toolchain-update: no value
+option update --no-toolchain-update
+option update --no-toolchain-update: no value
+option update --dry-run
+option update --dry-run: no value
+option update --lake-compat
+option update --lake-compat: no value
+option update --no-hooks
+option update --no-hooks: no value
+option update --promote
+option update --promote: no value
+option update --resolver
+option update --resolver: a value
+option update --resolver: "lake" if it is left out
+option update --resolver: can be "lake"
+json update: a result line
+json update: data is object
+json update: data.written is list of texts
+json update: data.written is never null
+json update: data.written is always there
+json update: data.changed is number
+json update: data.changed is always there
+json update (`--dry-run`): data is object
+json update (`--dry-run`): data is never null after a success
+json update (`--dry-run`): data.would_write is list of texts
+json update (`--dry-run`): data.would_write is never null
+json update (`--dry-run`): data.would_write is always there
+json update (`--dry-run`): data.would_change is number
+json update (`--dry-run`): data.would_change is never null
+json update (`--dry-run`): data.would_change is always there
+command upgrade
+command upgrade: needs nothing
+argument upgrade 1
+option upgrade --to
+option upgrade --to: a value
+option upgrade --dry-run
+option upgrade --dry-run: no value
+option upgrade --no-build
+option upgrade --no-build: no value
+json upgrade: a result line
+json upgrade: data is object
+json upgrade: data is never null after a success
+json upgrade: data.package is text
+json upgrade: data.package is never null
+json upgrade: data.package is always there
+json upgrade: data.rev is text
+json upgrade: data.rev is never null
+json upgrade: data.rev is always there
+json upgrade: data.toolchain is object
+json upgrade: data.toolchain is never null
+json upgrade: data.toolchain is always there
+json upgrade: data.toolchain.old is text
+json upgrade: data.toolchain.old is never null
+json upgrade: data.toolchain.old is always there
+json upgrade: data.toolchain.new is text
+json upgrade: data.toolchain.new is never null
+json upgrade: data.toolchain.new is always there
+json upgrade: data.requires is list of objects
+json upgrade: data.requires is never null
+json upgrade: data.requires is always there
+json upgrade: data.requires[].name is text
+json upgrade: data.requires[].name is never null
+json upgrade: data.requires[].name is always there
+json upgrade: data.requires[].old is text
+json upgrade: data.requires[].old is always there
+json upgrade: data.requires[].new is text
+json upgrade: data.requires[].new is never null
+json upgrade: data.requires[].new is always there
+json upgrade: data.packages is list of objects
+json upgrade: data.packages is never null
+json upgrade: data.packages is always there
+json upgrade: data.packages[].name is text
+json upgrade: data.packages[].name is never null
+json upgrade: data.packages[].name is always there
+json upgrade: data.packages[].old is text
+json upgrade: data.packages[].old is always there
+json upgrade: data.packages[].new is text
+json upgrade: data.packages[].new is always there
+json upgrade: data.packages[].why is text
+json upgrade: data.packages[].why is never null
+json upgrade: data.packages[].why is always there
+json upgrade: data.build is text
+json upgrade: data.build is never null
+json upgrade: data.build is always there
+json upgrade: data.build can be "not-run"
+json upgrade: data.build can be "skipped"
+json upgrade: data.build can be "ok"
+json upgrade: data.build can be "failed"
+json upgrade: data.applied is true or false
+json upgrade: data.applied is never null
+json upgrade: data.applied is always there
+json upgrade (a package that is at this revision already): data is object
+json upgrade (a package that is at this revision already): data is never null after a success
+json upgrade (a package that is at this revision already): data.package is text
+json upgrade (a package that is at this revision already): data.package is never null
+json upgrade (a package that is at this revision already): data.package is always there
+json upgrade (a package that is at this revision already): data.rev is text
+json upgrade (a package that is at this revision already): data.rev is never null
+json upgrade (a package that is at this revision already): data.rev is always there
+json upgrade (a package that is at this revision already): data.applied is true or false
+json upgrade (a package that is at this revision already): data.applied is never null
+json upgrade (a package that is at this revision already): data.applied is always there
+command sync
+command sync: needs nothing
+option sync --no-artifacts
+option sync --no-artifacts: no value
+option sync --no-toolchain
+option sync --no-toolchain: no value
+option sync --check
+option sync --check: no value
+option sync --hashes
+option sync --hashes: no value
+json sync: a result line
+json sync: data is object
+json sync: data is never null after a success
+json sync: data.packages is number
+json sync: data.packages is never null
+json sync: data.packages is always there
+json sync: data.checked_out is number
+json sync: data.checked_out is never null
+json sync: data.checked_out is always there
+json sync: data.kept is list of texts
+json sync: data.kept is never null
+json sync: data.kept is always there
+json sync: data.written is list of texts
+json sync: data.written is never null
+json sync: data.written is always there
+json sync: data.mathlib_cache is true or false
+json sync: data.mathlib_cache is never null
+json sync: data.mathlib_cache is always there
+json sync (`--check`): data is object
+json sync (`--check`): data is never null after a success
+json sync (`--check`): data.missing is list of texts
+json sync (`--check`): data.missing is never null
+json sync (`--check`): data.missing is always there
+json sync (`--check`): data.toolchain is true or false
+json sync (`--check`): data.toolchain is never null
+json sync (`--check`): data.toolchain is always there
+json sync (`--check`): data.commits is number
+json sync (`--check`): data.commits is never null
+json sync (`--check`): data.commits is always there
+json sync (`--check`): data.archives is number
+json sync (`--check`): data.archives is always there
+json sync (`--check`): data.not_checked is list of texts
+json sync (`--check`): data.not_checked is never null
+json sync (`--check`): data.not_checked is always there
+json sync (`--check`): data.hashes is object
+json sync (`--check`): data.hashes is always there
+json sync (`--check`): data.hashes.clones is number
+json sync (`--check`): data.hashes.clones is never null
+json sync (`--check`): data.hashes.clones is always there
+json sync (`--check`): data.hashes.modules is number
+json sync (`--check`): data.hashes.modules is never null
+json sync (`--check`): data.hashes.modules is always there
+json sync (`--check`): data.hashes.modules_not_checked is number
+json sync (`--check`): data.hashes.modules_not_checked is never null
+json sync (`--check`): data.hashes.modules_not_checked is always there
+json sync (`--check`): data.hashes.packages is list of objects
+json sync (`--check`): data.hashes.packages is never null
+json sync (`--check`): data.hashes.packages is always there
+json sync (`--check`): data.hashes.packages[].name is text
+json sync (`--check`): data.hashes.packages[].name is never null
+json sync (`--check`): data.hashes.packages[].name is always there
+json sync (`--check`): data.hashes.packages[].changed is list of texts
+json sync (`--check`): data.hashes.packages[].changed is never null
+json sync (`--check`): data.hashes.packages[].untracked is list of texts
+json sync (`--check`): data.hashes.packages[].untracked is never null
+json sync (`--check`): data.hashes.packages[].filters is list of texts
+json sync (`--check`): data.hashes.packages[].filters is never null
+json sync (`--check`): data.hashes.packages[].build_files is list of objects
+json sync (`--check`): data.hashes.packages[].build_files is never null
+json sync (`--check`): data.hashes.packages[].build_files[].module is text
+json sync (`--check`): data.hashes.packages[].build_files[].module is never null
+json sync (`--check`): data.hashes.packages[].build_files[].module is always there
+json sync (`--check`): data.hashes.packages[].build_files[].path is text
+json sync (`--check`): data.hashes.packages[].build_files[].path is never null
+json sync (`--check`): data.hashes.packages[].build_files[].path is always there
+json sync (`--check`): data.hashes.packages[].build_files[].why is text
+json sync (`--check`): data.hashes.packages[].build_files[].why is never null
+json sync (`--check`): data.hashes.packages[].build_files[].why is always there
+command lock
+command lock: needs nothing
+option lock --check
+option lock --check: no value
+option lock --normalize
+option lock --normalize: no value
+json lock: a result line
+json lock: data is object
+json lock: data is never null after a success
+json lock: data.written is list of texts
+json lock: data.written is never null
+json lock: data.written is always there
+json lock (`--check`): data is object
+json lock (`--check`): data is never null after a success
+json lock (`--check`): data.differences is number
+json lock (`--check`): data.differences is never null
+json lock (`--check`): data.differences is always there
+json lock (`--check`): data.not_checked is list of texts
+json lock (`--check`): data.not_checked is never null
+json lock (`--check`): data.not_checked is always there
+json lock (`--check`): data.ignored is list of texts
+json lock (`--check`): data.ignored is never null
+json lock (`--check`): data.ignored is always there
+json lock (`--normalize`): data is object
+json lock (`--normalize`): data is never null after a success
+json lock (`--normalize`): data.file is text
+json lock (`--normalize`): data.file is never null
+json lock (`--normalize`): data.file is always there
+json lock (`--normalize`): data.changed is true or false
+json lock (`--normalize`): data.changed is never null
+json lock (`--normalize`): data.changed is always there
+command tree
+command tree: needs nothing
+option tree --depth
+option tree --depth: a value
+option tree --invert
+option tree --invert: a value
+option tree --toolchains
+option tree --toolchains: no value
+json tree: a result line
+json tree: data is object
+json tree: data is never null after a success
+json tree: data.root is object
+json tree: data.root is never null
+json tree: data.root is always there
+json tree: data.root.name is text
+json tree: data.root.name is never null
+json tree: data.root.name is always there
+json tree: data.root.toolchain is text
+json tree: data.root.toolchain is always there
+json tree: data.root.requires is list of objects
+json tree: data.root.requires is always there
+json tree: data.root.requires[].name is text
+json tree: data.root.requires[].name is never null
+json tree: data.root.requires[].name is always there
+json tree: data.root.requires[].file is text
+json tree: data.root.requires[].file is never null
+json tree: data.root.requires[].file is always there
+json tree: data.root.requires[].line is number
+json tree: data.root.requires[].line is always there
+json tree: data.root.requires[].rev is text
+json tree: data.root.requires[].rev is always there
+json tree: data.root.not_read is text
+json tree: data.root.not_read is always there
+json tree: data.packages is list of objects
+json tree: data.packages is never null
+json tree: data.packages is always there
+json tree: data.packages[].name is text
+json tree: data.packages[].name is never null
+json tree: data.packages[].name is always there
+json tree: data.packages[].rev is text
+json tree: data.packages[].rev is never null
+json tree: data.packages[].rev is always there
+json tree: data.packages[].input_rev is text
+json tree: data.packages[].input_rev is always there
+json tree: data.packages[].inherited is true or false
+json tree: data.packages[].inherited is never null
+json tree: data.packages[].inherited is always there
+json tree: data.packages[].toolchain is text
+json tree: data.packages[].toolchain is always there
+json tree: data.packages[].missing is true or false
+json tree: data.packages[].missing is never null
+json tree: data.packages[].missing is always there
+json tree: data.packages[].requires is list of objects
+json tree: data.packages[].requires is always there
+json tree: data.packages[].requires[].name is text
+json tree: data.packages[].requires[].name is never null
+json tree: data.packages[].requires[].name is always there
+json tree: data.packages[].requires[].file is text
+json tree: data.packages[].requires[].file is never null
+json tree: data.packages[].requires[].file is always there
+json tree: data.packages[].requires[].line is number
+json tree: data.packages[].requires[].line is always there
+json tree: data.packages[].requires[].rev is text
+json tree: data.packages[].requires[].rev is always there
+json tree: data.packages[].not_read is text
+json tree: data.packages[].not_read is always there
+json tree: data.not_reached is list of texts
+json tree: data.not_reached is never null
+json tree: data.not_reached is always there
+json tree: summary is object
+json tree: summary is never null
+json tree: summary is always there
+json tree: summary.packages is number
+json tree: summary.packages is never null
+json tree: summary.packages is always there
+json tree: summary.missing is number
+json tree: summary.missing is never null
+json tree: summary.missing is always there
+command why
+command why: needs NAME
+argument why 1
+json why: a result line
+json why: data is object
+json why: data is never null after a success
+json why: data.package is text
+json why: data.package is never null
+json why: data.package is always there
+json why: data.root is true or false
+json why: data.root is never null
+json why: data.root is always there
+json why: data.rev is text
+json why: data.rev is always there
+json why: data.input_rev is text
+json why: data.input_rev is always there
+json why: data.pinned_by is object
+json why: data.pinned_by is always there
+json why: data.pinned_by.kind is text
+json why: data.pinned_by.kind is never null
+json why: data.pinned_by.kind is always there
+json why: data.pinned_by.kind can be "manifest"
+json why: data.pinned_by.kind can be "require"
+json why: data.pinned_by.package is text
+json why: data.pinned_by.package is never null
+json why: data.pinned_by.package is always there
+json why: data.pinned_by.file is text
+json why: data.pinned_by.file is never null
+json why: data.pinned_by.file is always there
+json why: data.pinned_by.line is number
+json why: data.chains is list of objects
+json why: data.chains is never null
+json why: data.chains is always there
+json why: data.chains[].steps is list of objects
+json why: data.chains[].steps is never null
+json why: data.chains[].steps is always there
+json why: data.chains[].steps[].package is text
+json why: data.chains[].steps[].package is never null
+json why: data.chains[].steps[].package is always there
+json why: data.chains[].steps[].file is text
+json why: data.chains[].steps[].file is never null
+json why: data.chains[].steps[].file is always there
+json why: data.chains[].steps[].line is number
+json why: data.chains[].steps[].line is always there
+json why: data.chains[].steps[].rev is text
+json why: data.chains[].steps[].rev is always there
+json why: data.chains[].used is true or false
+json why: data.chains[].used is always there
+json why: data.chains_total is number
+json why: data.chains_total is never null
+json why: data.chains_total is always there
+json why: data.chains_cut is true or false
+json why: data.chains_cut is never null
+json why: data.chains_cut is always there
+json why: data.not_read is list of objects
+json why: data.not_read is never null
+json why: data.not_read is always there
+json why: data.not_read[].package is text
+json why: data.not_read[].package is never null
+json why: data.not_read[].package is always there
+json why: data.not_read[].why is text
+json why: data.not_read[].why is never null
+json why: data.not_read[].why is always there
+json why: summary is object
+json why: summary is never null
+json why: summary is always there
+json why: summary.chains is number
+json why: summary.chains is never null
+json why: summary.chains is always there
+command outdated
+command outdated: needs nothing
+json outdated: a result line
+json outdated: data is object
+json outdated: data is never null after a success
+json outdated: data.toolchain is text
+json outdated: data.toolchain is never null
+json outdated: data.toolchain is always there
+json outdated: data.packages is list of objects
+json outdated: data.packages is never null
+json outdated: data.packages is always there
+json outdated: data.packages[].name is text
+json outdated: data.packages[].name is never null
+json outdated: data.packages[].name is always there
+json outdated: data.packages[].kind is text
+json outdated: data.packages[].kind is never null
+json outdated: data.packages[].kind is always there
+json outdated: data.packages[].kind can be "git"
+json outdated: data.packages[].kind can be "path"
+json outdated: data.packages[].inherited is true or false
+json outdated: data.packages[].inherited is never null
+json outdated: data.packages[].inherited is always there
+json outdated: data.packages[].url is text
+json outdated: data.packages[].url is never null
+json outdated: data.packages[].parent is text
+json outdated: data.packages[].current is object
+json outdated: data.packages[].current is never null
+json outdated: data.packages[].current.rev is text
+json outdated: data.packages[].current.rev is always there
+json outdated: data.packages[].current.commit is text
+json outdated: data.packages[].current.commit is never null
+json outdated: data.packages[].current.commit is always there
+json outdated: data.packages[].current.input_rev is text
+json outdated: data.packages[].current.input_rev is always there
+json outdated: data.packages[].compatible is object
+json outdated: data.packages[].compatible.rev is text
+json outdated: data.packages[].compatible.rev is never null
+json outdated: data.packages[].compatible.rev is always there
+json outdated: data.packages[].compatible.commit is text
+json outdated: data.packages[].compatible.commit is never null
+json outdated: data.packages[].compatible.commit is always there
+json outdated: data.packages[].compatible.tag is true or false
+json outdated: data.packages[].compatible.tag is never null
+json outdated: data.packages[].compatible.tag is always there
+json outdated: data.packages[].compatible.rule is text
+json outdated: data.packages[].compatible.rule is never null
+json outdated: data.packages[].compatible.rule is always there
+json outdated: data.packages[].compatible.rule can be "release-tag"
+json outdated: data.packages[].compatible.rule can be "reservoir"
+json outdated: data.packages[].compatible.rule can be "other-tag"
+json outdated: data.packages[].compatible.rule can be "branch-tip"
+json outdated: data.packages[].compatible.rule can be "same-minor"
+json outdated: data.packages[].compatible.rule can be "older"
+json outdated: data.packages[].compatible.rule can be "unchecked"
+json outdated: data.packages[].compatible.toolchain is text
+json outdated: data.packages[].compatible.toolchain is always there
+json outdated: data.packages[].latest is object
+json outdated: data.packages[].latest.rev is text
+json outdated: data.packages[].latest.rev is never null
+json outdated: data.packages[].latest.rev is always there
+json outdated: data.packages[].latest.commit is text
+json outdated: data.packages[].latest.commit is never null
+json outdated: data.packages[].latest.commit is always there
+json outdated: data.packages[].latest.tag is true or false
+json outdated: data.packages[].latest.tag is never null
+json outdated: data.packages[].latest.tag is always there
+json outdated: data.packages[].latest.toolchain is text
+json outdated: data.packages[].latest.toolchain is always there
+json outdated: data.packages[].error is object
+json outdated: data.packages[].error.code is text
+json outdated: data.packages[].error.code is never null
+json outdated: data.packages[].error.code is always there
+json outdated: data.packages[].error.message is text
+json outdated: data.packages[].error.message is never null
+json outdated: data.packages[].error.message is always there
+json outdated: summary is object
+json outdated: summary is never null
+json outdated: summary is always there
+json outdated: summary.packages is number
+json outdated: summary.packages is never null
+json outdated: summary.packages is always there
+json outdated: summary.checked is number
+json outdated: summary.checked is never null
+json outdated: summary.checked is always there
+json outdated: summary.failed is number
+json outdated: summary.failed is never null
+json outdated: summary.failed is always there
+json outdated: summary.pack_bytes is number
+json outdated: summary.pack_bytes is never null
+json outdated: summary.pack_bytes is always there
+command vendor
+command vendor: needs nothing
+argument vendor 1
+option vendor --check
+option vendor --check: no value
+json vendor: a result line
+json vendor: data is object
+json vendor: data is never null after a success
+json vendor: data.dir is text
+json vendor: data.dir is never null
+json vendor: data.dir is always there
+json vendor: data.packages is number
+json vendor: data.packages is never null
+json vendor: data.packages is always there
+json vendor: data.copied is number
+json vendor: data.copied is never null
+json vendor: data.copied is always there
+json vendor: data.removed is number
+json vendor: data.removed is never null
+json vendor: data.removed is always there
+command pack
+command pack: needs FILE
+argument pack 1
+option pack --platform
+option pack --platform: a value
+option pack --platform: more than once
+option pack --platform: can be "linux-x86_64"
+option pack --platform: can be "linux-aarch64"
+option pack --platform: can be "macos-x86_64"
+option pack --platform: can be "macos-aarch64"
+option pack --platform: can be "windows-x86_64"
+json pack: a result line
+json pack: data is object
+json pack: data is never null after a success
+json pack: data.file is text
+json pack: data.file is never null
+json pack: data.file is always there
+json pack: data.bytes is number
+json pack: data.bytes is never null
+json pack: data.bytes is always there
+json pack: data.id is text
+json pack: data.id is never null
+json pack: data.id is always there
+json pack: data.toolchain is text
+json pack: data.toolchain is never null
+json pack: data.toolchain is always there
+json pack: data.platforms is list of texts
+json pack: data.platforms is never null
+json pack: data.platforms is always there
+json pack: data.not_in_bundle is list of texts
+json pack: data.not_in_bundle is never null
+json pack: data.not_in_bundle is always there
+json pack: data.mathlib_check_ms is number
+json pack: data.mathlib_check_ms is always there
+command pack import
+command pack import: needs FILE
+argument pack import 1
+json pack import: a result line
+json pack import: data is object
+json pack import: data is never null after a success
+json pack import: data.file is text
+json pack import: data.file is never null
+json pack import: data.file is always there
+json pack import: data.id is text
+json pack import: data.id is never null
+json pack import: data.id is always there
+json pack import: data.toolchain is text
+json pack import: data.toolchain is never null
+json pack import: data.toolchain is always there
+json pack import: data.git_new is number
+json pack import: data.git_new is never null
+json pack import: data.git_new is always there
+json pack import: data.git_present is number
+json pack import: data.git_present is never null
+json pack import: data.git_present is always there
+json pack import: data.mathlib_new is number
+json pack import: data.mathlib_new is never null
+json pack import: data.mathlib_new is always there
+json pack import: data.mathlib_present is number
+json pack import: data.mathlib_present is never null
+json pack import: data.mathlib_present is always there
+json pack import: data.mathlib_kept is number
+json pack import: data.mathlib_kept is never null
+json pack import: data.mathlib_kept is always there
+command export nix
+command export nix: needs nothing
+option export nix --out
+option export nix --out: a value
+option export nix --out: "zan.nix" if it is left out
+option export nix --check
+option export nix --check: no value
+json export nix: a result line
+json export nix: data is object
+json export nix: data.file is text
+json export nix: data.file is never null
+json export nix: data.file is always there
+json export nix: data.toolchain is text
+json export nix: data.toolchain is never null
+json export nix: data.toolchain is always there
+json export nix: data.packages is number
+json export nix: data.packages is never null
+json export nix: data.packages is always there
+json export nix: data.mathlib_files is number
+json export nix: data.mathlib_files is never null
+json export nix: data.mathlib_files is always there
+json export nix: data.current is true or false
+json export nix: data.current is never null
+json export nix: data.current is always there
+command publish
+command publish: needs nothing
+option publish --dry-run
+option publish --dry-run: no value
+option publish --no-verify
+option publish --no-verify: no value
+option publish --remote
+option publish --remote: a value
+option publish -y
+option publish --yes
+option publish --yes: no value
+json publish: a result line
+json publish: data is object
+json publish: data is never null after a success
+json publish: data.package is text
+json publish: data.package is never null
+json publish: data.package is always there
+json publish: data.version is text
+json publish: data.version is never null
+json publish: data.version is always there
+json publish: data.tag is text
+json publish: data.tag is never null
+json publish: data.tag is always there
+json publish: data.commit is text
+json publish: data.commit is never null
+json publish: data.commit is always there
+json publish: data.remote is text
+json publish: data.remote is never null
+json publish: data.remote is always there
+json publish: data.dry_run is true or false
+json publish: data.dry_run is never null
+json publish: data.dry_run is always there
+json publish: data.pushed is true or false
+json publish: data.pushed is never null
+json publish: data.pushed is always there
+command build
+command build: needs nothing
+argument build 1
+argument build 1: more than once
+option build --allow-build
+option build --allow-build: a value or none
+option build --allow-build: more than once
+option build --keep-going
+option build --keep-going: no value
+option build --fail-fast
+option build --fail-fast: no value
+option build --timings
+option build --timings: no value
+option build --engine
+option build --engine: a value
+option build --engine: can be "lake"
+option build --verify-with-lake
+option build --verify-with-lake: no value
+json build: a result line
+json build: data is object
+json build: data is never null after a success
+json build: data.builder is text
+json build: data.builder is never null
+json build: data.builder is always there
+json build: data.builder can be "zan"
+json build: data.builder can be "lake"
+json build: data.built is number
+json build: data.built is always there
+json build: data.up_to_date is number
+json build: data.up_to_date is always there
+json build: data.failed is number
+json build: data.failed is always there
+command plan
+command plan: needs nothing
+argument plan 1
+argument plan 1: more than once
+option plan --no-index
+option plan --no-index: no value
+json plan: a result line
+json plan: data is object
+json plan: data is never null after a success
+json plan: data.tag is text
+json plan: data.tag is never null
+json plan: data.tag is always there
+json plan: data.githash is text
+json plan: data.githash is never null
+json plan: data.githash is always there
+json plan: data.exact is true or false
+json plan: data.exact is never null
+json plan: data.exact is always there
+json plan: data.why_not_exact is text
+json plan: data.why_not_exact is always there
+json plan: data.counts is object
+json plan: data.counts is never null
+json plan: data.counts is always there
+json plan: data.counts.builds is number
+json plan: data.counts.builds is never null
+json plan: data.counts.builds is always there
+json plan: data.counts.restores is number
+json plan: data.counts.restores is never null
+json plan: data.counts.restores is always there
+json plan: data.counts.may_build is number
+json plan: data.counts.may_build is never null
+json plan: data.counts.may_build is always there
+json plan: data.counts.mismatch is number
+json plan: data.counts.mismatch is never null
+json plan: data.counts.mismatch is always there
+json plan: data.counts.unknown is number
+json plan: data.counts.unknown is never null
+json plan: data.counts.unknown is always there
+json plan: data.counts.up_to_date is number
+json plan: data.counts.up_to_date is never null
+json plan: data.counts.up_to_date is always there
+json plan: data.counts.objects is number
+json plan: data.counts.objects is never null
+json plan: data.counts.objects is always there
+json plan: data.counts.links is number
+json plan: data.counts.links is never null
+json plan: data.counts.links is always there
+json plan: data.builds is list of objects
+json plan: data.builds is never null
+json plan: data.builds is always there
+json plan: data.builds[].module is text
+json plan: data.builds[].module is never null
+json plan: data.builds[].module is always there
+json plan: data.builds[].package is text
+json plan: data.builds[].package is always there
+json plan: data.builds[].reason is text
+json plan: data.builds[].reason is never null
+json plan: data.builds[].reason is always there
+json plan: data.builds[].kind is text
+json plan: data.builds[].kind is never null
+json plan: data.builds[].kind can be "untested-lake"
+json plan: data.builds[].kind can be "custom-target"
+json plan: data.builds[].kind can be "native-libs"
+json plan: data.builds[].kind can be "postpone-compile"
+json plan: data.builds[].kind can be "platform-target"
+json plan: data.builds[].kind can be "not-utf8"
+json plan: data.builds[].kind can be "imports-itself"
+json plan: data.builds[].kind can be "missing-artifact"
+json plan: data.builds[].kind can be "import"
+json plan: data.builds[].kind can be "ambiguous"
+json plan: data.builds[].kind can be "missing-source"
+json plan: data.builds[].kind can be "header"
+json plan: data.builds[].kind can be "cycle"
+json plan: data.builds[].kind can be "trace"
+json plan: data.builds[].kind can be "config"
+json plan: data.builds[].kind can be "artifact"
+json plan: data.builds[].kind can be "cache-service"
+json plan: data.builds[].kind can be "checkout"
+json plan: data.builds[].kind can be "hidden"
+json plan: data.builds[].job is text
+json plan: data.builds[].job is never null
+json plan: data.builds[].job can be "replayed"
+json plan: data.builds[].job can be "reused"
+json plan: data.builds[].job can be "unpacked"
+json plan: data.restores is list of objects
+json plan: data.restores is never null
+json plan: data.restores is always there
+json plan: data.restores[].module is text
+json plan: data.restores[].module is never null
+json plan: data.restores[].module is always there
+json plan: data.restores[].package is text
+json plan: data.restores[].package is always there
+json plan: data.restores[].reason is text
+json plan: data.restores[].reason is never null
+json plan: data.restores[].reason is always there
+json plan: data.restores[].kind is text
+json plan: data.restores[].kind is never null
+json plan: data.restores[].kind can be "untested-lake"
+json plan: data.restores[].kind can be "custom-target"
+json plan: data.restores[].kind can be "native-libs"
+json plan: data.restores[].kind can be "postpone-compile"
+json plan: data.restores[].kind can be "platform-target"
+json plan: data.restores[].kind can be "not-utf8"
+json plan: data.restores[].kind can be "imports-itself"
+json plan: data.restores[].kind can be "missing-artifact"
+json plan: data.restores[].kind can be "import"
+json plan: data.restores[].kind can be "ambiguous"
+json plan: data.restores[].kind can be "missing-source"
+json plan: data.restores[].kind can be "header"
+json plan: data.restores[].kind can be "cycle"
+json plan: data.restores[].kind can be "trace"
+json plan: data.restores[].kind can be "config"
+json plan: data.restores[].kind can be "artifact"
+json plan: data.restores[].kind can be "cache-service"
+json plan: data.restores[].kind can be "checkout"
+json plan: data.restores[].kind can be "hidden"
+json plan: data.restores[].job is text
+json plan: data.restores[].job is never null
+json plan: data.restores[].job can be "replayed"
+json plan: data.restores[].job can be "reused"
+json plan: data.restores[].job can be "unpacked"
+json plan: data.may_build is list of objects
+json plan: data.may_build is never null
+json plan: data.may_build is always there
+json plan: data.may_build[].module is text
+json plan: data.may_build[].module is never null
+json plan: data.may_build[].module is always there
+json plan: data.may_build[].package is text
+json plan: data.may_build[].package is always there
+json plan: data.may_build[].reason is text
+json plan: data.may_build[].reason is never null
+json plan: data.may_build[].reason is always there
+json plan: data.may_build[].kind is text
+json plan: data.may_build[].kind is never null
+json plan: data.may_build[].kind can be "untested-lake"
+json plan: data.may_build[].kind can be "custom-target"
+json plan: data.may_build[].kind can be "native-libs"
+json plan: data.may_build[].kind can be "postpone-compile"
+json plan: data.may_build[].kind can be "platform-target"
+json plan: data.may_build[].kind can be "not-utf8"
+json plan: data.may_build[].kind can be "imports-itself"
+json plan: data.may_build[].kind can be "missing-artifact"
+json plan: data.may_build[].kind can be "import"
+json plan: data.may_build[].kind can be "ambiguous"
+json plan: data.may_build[].kind can be "missing-source"
+json plan: data.may_build[].kind can be "header"
+json plan: data.may_build[].kind can be "cycle"
+json plan: data.may_build[].kind can be "trace"
+json plan: data.may_build[].kind can be "config"
+json plan: data.may_build[].kind can be "artifact"
+json plan: data.may_build[].kind can be "cache-service"
+json plan: data.may_build[].kind can be "checkout"
+json plan: data.may_build[].kind can be "hidden"
+json plan: data.may_build[].job is text
+json plan: data.may_build[].job is never null
+json plan: data.may_build[].job can be "replayed"
+json plan: data.may_build[].job can be "reused"
+json plan: data.may_build[].job can be "unpacked"
+json plan: data.mismatch is list of objects
+json plan: data.mismatch is never null
+json plan: data.mismatch is always there
+json plan: data.mismatch[].module is text
+json plan: data.mismatch[].module is never null
+json plan: data.mismatch[].module is always there
+json plan: data.mismatch[].package is text
+json plan: data.mismatch[].package is always there
+json plan: data.mismatch[].reason is text
+json plan: data.mismatch[].reason is never null
+json plan: data.mismatch[].reason is always there
+json plan: data.mismatch[].kind is text
+json plan: data.mismatch[].kind is never null
+json plan: data.mismatch[].kind can be "untested-lake"
+json plan: data.mismatch[].kind can be "custom-target"
+json plan: data.mismatch[].kind can be "native-libs"
+json plan: data.mismatch[].kind can be "postpone-compile"
+json plan: data.mismatch[].kind can be "platform-target"
+json plan: data.mismatch[].kind can be "not-utf8"
+json plan: data.mismatch[].kind can be "imports-itself"
+json plan: data.mismatch[].kind can be "missing-artifact"
+json plan: data.mismatch[].kind can be "import"
+json plan: data.mismatch[].kind can be "ambiguous"
+json plan: data.mismatch[].kind can be "missing-source"
+json plan: data.mismatch[].kind can be "header"
+json plan: data.mismatch[].kind can be "cycle"
+json plan: data.mismatch[].kind can be "trace"
+json plan: data.mismatch[].kind can be "config"
+json plan: data.mismatch[].kind can be "artifact"
+json plan: data.mismatch[].kind can be "cache-service"
+json plan: data.mismatch[].kind can be "checkout"
+json plan: data.mismatch[].kind can be "hidden"
+json plan: data.mismatch[].job is text
+json plan: data.mismatch[].job is never null
+json plan: data.mismatch[].job can be "replayed"
+json plan: data.mismatch[].job can be "reused"
+json plan: data.mismatch[].job can be "unpacked"
+json plan: data.unknown is list of objects
+json plan: data.unknown is never null
+json plan: data.unknown is always there
+json plan: data.unknown[].module is text
+json plan: data.unknown[].module is never null
+json plan: data.unknown[].module is always there
+json plan: data.unknown[].package is text
+json plan: data.unknown[].package is always there
+json plan: data.unknown[].reason is text
+json plan: data.unknown[].reason is never null
+json plan: data.unknown[].reason is always there
+json plan: data.unknown[].kind is text
+json plan: data.unknown[].kind is never null
+json plan: data.unknown[].kind can be "untested-lake"
+json plan: data.unknown[].kind can be "custom-target"
+json plan: data.unknown[].kind can be "native-libs"
+json plan: data.unknown[].kind can be "postpone-compile"
+json plan: data.unknown[].kind can be "platform-target"
+json plan: data.unknown[].kind can be "not-utf8"
+json plan: data.unknown[].kind can be "imports-itself"
+json plan: data.unknown[].kind can be "missing-artifact"
+json plan: data.unknown[].kind can be "import"
+json plan: data.unknown[].kind can be "ambiguous"
+json plan: data.unknown[].kind can be "missing-source"
+json plan: data.unknown[].kind can be "header"
+json plan: data.unknown[].kind can be "cycle"
+json plan: data.unknown[].kind can be "trace"
+json plan: data.unknown[].kind can be "config"
+json plan: data.unknown[].kind can be "artifact"
+json plan: data.unknown[].kind can be "cache-service"
+json plan: data.unknown[].kind can be "checkout"
+json plan: data.unknown[].kind can be "hidden"
+json plan: data.unknown[].job is text
+json plan: data.unknown[].job is never null
+json plan: data.unknown[].job can be "replayed"
+json plan: data.unknown[].job can be "reused"
+json plan: data.unknown[].job can be "unpacked"
+json plan: data.up_to_date is list of texts
+json plan: data.up_to_date is never null
+json plan: data.up_to_date is always there
+json plan: data.objects is list of objects
+json plan: data.objects is never null
+json plan: data.objects is always there
+json plan: data.objects[].target is text
+json plan: data.objects[].target is never null
+json plan: data.objects[].target is always there
+json plan: data.objects[].package is text
+json plan: data.objects[].package is never null
+json plan: data.objects[].package is always there
+json plan: data.objects[].file is text
+json plan: data.objects[].file is never null
+json plan: data.objects[].file is always there
+json plan: data.objects[].action is text
+json plan: data.objects[].action is never null
+json plan: data.objects[].action is always there
+json plan: data.objects[].action can be "up-to-date"
+json plan: data.objects[].action can be "restores"
+json plan: data.objects[].action can be "builds"
+json plan: data.objects[].action can be "may-build"
+json plan: data.objects[].action can be "unknown"
+json plan: data.objects[].reason is text
+json plan: data.objects[].reason is always there
+json plan: data.links is list of objects
+json plan: data.links is never null
+json plan: data.links is always there
+json plan: data.links[].target is text
+json plan: data.links[].target is never null
+json plan: data.links[].target is always there
+json plan: data.links[].package is text
+json plan: data.links[].package is never null
+json plan: data.links[].package is always there
+json plan: data.links[].file is text
+json plan: data.links[].file is never null
+json plan: data.links[].file is always there
+json plan: data.links[].action is text
+json plan: data.links[].action is never null
+json plan: data.links[].action is always there
+json plan: data.links[].action can be "up-to-date"
+json plan: data.links[].action can be "restores"
+json plan: data.links[].action can be "builds"
+json plan: data.links[].action can be "may-build"
+json plan: data.links[].action can be "unknown"
+json plan: data.links[].reason is text
+json plan: data.links[].reason is always there
+json plan: data.not_planned is list of texts
+json plan: data.not_planned is never null
+json plan: data.not_planned is always there
+command why-rebuild
+command why-rebuild: needs MODULE
+argument why-rebuild 1
+json why-rebuild: a result line
+json why-rebuild: data is object
+json why-rebuild: data is never null after a success
+json why-rebuild: data.module is text
+json why-rebuild: data.module is always there
+json why-rebuild: data.verdict is text
+json why-rebuild: data.verdict is never null
+json why-rebuild: data.verdict is always there
+json why-rebuild: data.verdict can be "up-to-date"
+json why-rebuild: data.verdict can be "rebuilds"
+json why-rebuild: data.verdict can be "may-rebuild"
+json why-rebuild: data.verdict can be "restores"
+json why-rebuild: data.verdict can be "unknown"
+json why-rebuild: data.chain is list of objects
+json why-rebuild: data.chain is never null
+json why-rebuild: data.chain is always there
+json why-rebuild: data.chain[].module is text
+json why-rebuild: data.chain[].module is never null
+json why-rebuild: data.chain[].module is always there
+json why-rebuild: data.chain[].action is text
+json why-rebuild: data.chain[].action is never null
+json why-rebuild: data.chain[].action is always there
+json why-rebuild: data.chain[].action can be "up-to-date"
+json why-rebuild: data.chain[].action can be "builds"
+json why-rebuild: data.chain[].action can be "restores"
+json why-rebuild: data.chain[].action can be "may-build"
+json why-rebuild: data.chain[].action can be "mismatch"
+json why-rebuild: data.chain[].action can be "unknown"
+json why-rebuild: data.cause is object
+json why-rebuild: data.cause is always there
+json why-rebuild: data.cause.kind is text
+json why-rebuild: data.cause.kind is never null
+json why-rebuild: data.cause.kind is always there
+json why-rebuild: data.cause.kind can be "toolchain"
+json why-rebuild: data.cause.kind can be "source"
+json why-rebuild: data.cause.kind can be "option"
+json why-rebuild: data.cause.kind can be "setting"
+json why-rebuild: data.cause.kind can be "imports"
+json why-rebuild: data.cause.kind can be "import-artifacts"
+json why-rebuild: data.cause.kind can be "extra-dep"
+json why-rebuild: data.cause.kind can be "libs"
+json why-rebuild: data.cause.kind can be "platform"
+json why-rebuild: data.cause.kind can be "inputs"
+json why-rebuild: data.cause.kind can be "dep-hash"
+json why-rebuild: data.cause.kind can be "no-trace"
+json why-rebuild: data.cause.kind can be "artifact"
+json why-rebuild: data.cause.kind can be "build"
+json why-rebuild: data.cause.kind can be "restore"
+json why-rebuild: data.cause.kind can be "download"
+json why-rebuild: data.cause.kind can be "mismatch"
+json why-rebuild: data.cause.kind can be "unknown"
+json why-rebuild: data.cause.input is text
+json why-rebuild: data.cause.input is never null
+json why-rebuild: data.cause.input is always there
+json why-rebuild: data.cause.recorded is text
+json why-rebuild: data.cause.recorded is always there
+json why-rebuild: data.cause.current is text
+json why-rebuild: data.cause.current is always there
+json why-rebuild: data.cause.text is text
+json why-rebuild: data.cause.text is never null
+json why-rebuild: data.cause.text is always there
+json why-rebuild: data.cause.unknown_kind is text
+json why-rebuild: data.cause.unknown_kind is always there
+json why-rebuild: data.cause.unknown_kind can be "untested-lake"
+json why-rebuild: data.cause.unknown_kind can be "custom-target"
+json why-rebuild: data.cause.unknown_kind can be "native-libs"
+json why-rebuild: data.cause.unknown_kind can be "postpone-compile"
+json why-rebuild: data.cause.unknown_kind can be "platform-target"
+json why-rebuild: data.cause.unknown_kind can be "not-utf8"
+json why-rebuild: data.cause.unknown_kind can be "imports-itself"
+json why-rebuild: data.cause.unknown_kind can be "missing-artifact"
+json why-rebuild: data.cause.unknown_kind can be "import"
+json why-rebuild: data.cause.unknown_kind can be "ambiguous"
+json why-rebuild: data.cause.unknown_kind can be "missing-source"
+json why-rebuild: data.cause.unknown_kind can be "header"
+json why-rebuild: data.cause.unknown_kind can be "cycle"
+json why-rebuild: data.cause.unknown_kind can be "trace"
+json why-rebuild: data.cause.unknown_kind can be "config"
+json why-rebuild: data.cause.unknown_kind can be "artifact"
+json why-rebuild: data.cause.unknown_kind can be "cache-service"
+json why-rebuild: data.cause.unknown_kind can be "checkout"
+json why-rebuild: data.cause.unknown_kind can be "hidden"
+command run
+command run: also exe
+command run: needs nothing
+argument run 1
+argument run 1: more than once
+option run --allow-build
+option run --allow-build: a value or none
+option run --allow-build: more than once
+option run --engine
+option run --engine: a value
+option run --engine: can be "lake"
+option run --verify-with-lake
+option run --verify-with-lake: no value
+json run: a result line
+json run (a build that failed. If it works, stdout is the output of the program): data is object
+json run (a build that failed. If it works, stdout is the output of the program): data is never null after a success
+json run (a build that failed. If it works, stdout is the output of the program): data.builder is text
+json run (a build that failed. If it works, stdout is the output of the program): data.builder is never null
+json run (a build that failed. If it works, stdout is the output of the program): data.builder is always there
+json run (a build that failed. If it works, stdout is the output of the program): data.builder can be "zan"
+json run (a build that failed. If it works, stdout is the output of the program): data.builder can be "lake"
+json run (a build that failed. If it works, stdout is the output of the program): data.built is number
+json run (a build that failed. If it works, stdout is the output of the program): data.built is always there
+json run (a build that failed. If it works, stdout is the output of the program): data.up_to_date is number
+json run (a build that failed. If it works, stdout is the output of the program): data.up_to_date is always there
+json run (a build that failed. If it works, stdout is the output of the program): data.failed is number
+json run (a build that failed. If it works, stdout is the output of the program): data.failed is always there
+command test
+command test: needs nothing
+argument test 1
+argument test 1: more than once
+argument test 2
+argument test 2: more than once
+option test --allow-build
+option test --allow-build: a value or none
+option test --allow-build: more than once
+json test: a result line
+json test: data is object
+json test: data is never null after a success
+json test: data.drivers is list of objects
+json test: data.drivers is never null
+json test: data.drivers is always there
+json test: data.drivers[].name is text
+json test: data.drivers[].name is always there
+json test: data.drivers[].ok is true or false
+json test: data.drivers[].ok is never null
+json test: data.drivers[].ok is always there
+command check
+command check: needs nothing
+argument check 1
+argument check 1: more than once
+option check --allow-build
+option check --allow-build: a value or none
+option check --allow-build: more than once
+command lint
+command lint: needs nothing
+argument lint 1
+argument lint 1: more than once
+option lint --allow-build
+option lint --allow-build: a value or none
+option lint --allow-build: more than once
+json lint: a result line
+json lint: data is object
+json lint: data is never null after a success
+json lint: data.lake is list of texts
+json lint: data.lake is never null
+json lint: data.lake is always there
+command toolchain install
+command toolchain install: needs TOOLCHAINS
+argument toolchain install 1
+argument toolchain install 1: more than once
+json toolchain install: a result line
+json toolchain install: data is object
+json toolchain install: data is never null after a success
+json toolchain install: data.paths is list of texts
+json toolchain install: data.paths is never null
+json toolchain install: data.paths is always there
+command toolchain list
+command toolchain list: needs nothing
+json toolchain list: a result line
+json toolchain list: data is object
+json toolchain list: data is never null after a success
+json toolchain list: data.toolchains is list of objects
+json toolchain list: data.toolchains is never null
+json toolchain list: data.toolchains is always there
+json toolchain list: data.toolchains[].name is text
+json toolchain list: data.toolchains[].name is never null
+json toolchain list: data.toolchains[].name is always there
+json toolchain list: data.toolchains[].path is text
+json toolchain list: data.toolchains[].path is never null
+json toolchain list: data.toolchains[].path is always there
+json toolchain list: data.toolchains[].source is text
+json toolchain list: data.toolchains[].source is never null
+json toolchain list: data.toolchains[].source is always there
+json toolchain list: data.toolchains[].source can be "zan"
+json toolchain list: data.toolchains[].source can be "elan"
+json toolchain list: data.toolchains[].bytes is number
+json toolchain list: data.toolchains[].bytes is never null
+json toolchain list: data.available is object
+json toolchain list: data.available is never null
+json toolchain list: data.available is always there
+json toolchain list: data.available.stable is text
+json toolchain list: data.available.stable is never null
+json toolchain list: data.available.beta is text
+json toolchain list: data.available.beta is never null
+json toolchain list: data.available.nightly is text
+json toolchain list: data.available.nightly is never null
+command toolchain uninstall
+command toolchain uninstall: needs TOOLCHAINS
+argument toolchain uninstall 1
+argument toolchain uninstall 1: more than once
+json toolchain uninstall: a result line
+json toolchain uninstall: data is object
+json toolchain uninstall: data is never null after a success
+json toolchain uninstall: data.removed is list of texts
+json toolchain uninstall: data.removed is never null
+json toolchain uninstall: data.removed is always there
+command toolchain pin
+command toolchain pin: needs nothing
+argument toolchain pin 1
+option toolchain pin --override
+option toolchain pin --override: no value
+option toolchain pin --path
+option toolchain pin --path: a value
+option toolchain pin --unset
+option toolchain pin --unset: no value
+option toolchain pin --channel
+option toolchain pin --channel: no value
+json toolchain pin: a result line
+json toolchain pin: data is object
+json toolchain pin: data is never null after a success
+json toolchain pin: data.name is text
+json toolchain pin: data.name is never null
+json toolchain pin: data.name is always there
+json toolchain pin: data.resolved is text
+json toolchain pin: data.resolved is never null
+json toolchain pin: data.resolved is always there
+json toolchain pin: data.path is text
+json toolchain pin: data.path is never null
+json toolchain pin: data.path is always there
+json toolchain pin: data.old is text
+json toolchain pin: data.old is always there
+json toolchain pin: data.changed is true or false
+json toolchain pin: data.changed is never null
+json toolchain pin: data.changed is always there
+json toolchain pin (`--override`): data is object
+json toolchain pin (`--override`): data is never null after a success
+json toolchain pin (`--override`): data.path is text
+json toolchain pin (`--override`): data.path is never null
+json toolchain pin (`--override`): data.path is always there
+json toolchain pin (`--override`): data.name is text
+json toolchain pin (`--override`): data.name is never null
+json toolchain pin (`--override`): data.name is always there
+json toolchain pin (`--override`): data.resolved is text
+json toolchain pin (`--override`): data.resolved is never null
+json toolchain pin (`--override`): data.resolved is always there
+json toolchain pin (`--override --unset`): data is object
+json toolchain pin (`--override --unset`): data is never null after a success
+json toolchain pin (`--override --unset`): data.path is text
+json toolchain pin (`--override --unset`): data.path is never null
+json toolchain pin (`--override --unset`): data.path is always there
+json toolchain pin (`--override --unset`): data.old is text
+json toolchain pin (`--override --unset`): data.old is always there
+command toolchain default
+command toolchain default: needs TOOLCHAIN
+argument toolchain default 1
+json toolchain default: a result line
+json toolchain default: data is object
+json toolchain default: data is never null after a success
+json toolchain default: data.name is text
+json toolchain default: data.name is always there
+json toolchain default: data.resolved is text
+json toolchain default: data.resolved is always there
+command toolchain which
+command toolchain which: needs TOOL
+argument toolchain which 1
+json toolchain which: a result line
+json toolchain which: data is object
+json toolchain which: data is never null after a success
+json toolchain which: data.name is text
+json toolchain which: data.name is never null
+json toolchain which: data.name is always there
+json toolchain which: data.program is text
+json toolchain which: data.program is never null
+json toolchain which: data.program is always there
+json toolchain which: data.path is text
+json toolchain which: data.path is never null
+json toolchain which: data.path is always there
+command toolchain show
+command toolchain show: needs nothing
+json toolchain show: a result line
+json toolchain show: data is object
+json toolchain show: data is never null after a success
+json toolchain show: data.name is text
+json toolchain show: data.name is never null
+json toolchain show: data.name is always there
+json toolchain show: data.channel is text
+json toolchain show: data.channel is always there
+json toolchain show: data.reason is object
+json toolchain show: data.reason is never null
+json toolchain show: data.reason is always there
+json toolchain show: data.reason.kind is text
+json toolchain show: data.reason.kind is never null
+json toolchain show: data.reason.kind is always there
+json toolchain show: data.reason.kind can be "argument"
+json toolchain show: data.reason.kind can be "environment"
+json toolchain show: data.reason.kind can be "override"
+json toolchain show: data.reason.kind can be "toolchain-file"
+json toolchain show: data.reason.kind can be "leanpkg-file"
+json toolchain show: data.reason.kind can be "in-toolchain-dir"
+json toolchain show: data.reason.kind can be "default"
+json toolchain show: data.reason.path is text
+json toolchain show: data.reason.path is always there
+json toolchain show: data.installed is true or false
+json toolchain show: data.installed is never null
+json toolchain show: data.installed is always there
+json toolchain show: data.path is text
+json toolchain show: data.path is always there
+json toolchain show: data.source is text
+json toolchain show: data.source is always there
+json toolchain show: data.source can be "zan"
+json toolchain show: data.source can be "elan"
+command cache get
+command cache get: needs nothing
+argument cache get 1
+argument cache get 1: more than once
+option cache get --service
+option cache get --service: a value
+option cache get --rev
+option cache get --rev: a value
+option cache get --mathlib
+option cache get --mathlib: no value
+option cache get --lake
+option cache get --lake: no value
+option cache get --force
+option cache get --force: no value
+option cache get --needed
+option cache get --needed: no value
+json cache get: a result line
+json cache get: data is object
+json cache get: data.backend is text
+json cache get: data.backend is never null
+json cache get: data.backend is always there
+json cache get: data.needed is true or false
+json cache get: data.needed is never null
+json cache get: data.needed is always there
+json cache get: data.leantar is text
+json cache get: data.leantar is never null
+json cache get: data.leantar is always there
+json cache get: data.leantar can be "fork"
+json cache get: data.leantar can be "toolchain"
+json cache get: data.leantar_failures is number
+json cache get: data.leantar_failures is never null
+json cache get: data.leantar_failures is always there
+json cache get: data.closure is text
+json cache get: data.closure is never null
+json cache get: data.modules is number
+json cache get: data.modules is never null
+json cache get: data.modules is always there
+json cache get: data.cached is number
+json cache get: data.cached is never null
+json cache get: data.cached is always there
+json cache get: data.downloaded is number
+json cache get: data.downloaded is never null
+json cache get: data.downloaded is always there
+json cache get: data.bytes is number
+json cache get: data.bytes is never null
+json cache get: data.bytes is always there
+json cache get: data.missing is number
+json cache get: data.missing is never null
+json cache get: data.missing is always there
+json cache get: data.unpacked is number
+json cache get: data.unpacked is never null
+json cache get: data.unpacked is always there
+json cache get: data.up_to_date is number
+json cache get: data.up_to_date is never null
+json cache get: data.up_to_date is always there
+json cache get: data.linked is number
+json cache get: data.linked is never null
+json cache get: data.linked is always there
+json cache get (`--lake`): data is object
+json cache get (`--lake`): data is never null after a success
+json cache get (`--lake`): data.packages is list of objects
+json cache get (`--lake`): data.packages is never null
+json cache get (`--lake`): data.packages is always there
+json cache get (`--lake`): data.packages[].name is text
+json cache get (`--lake`): data.packages[].name is never null
+json cache get (`--lake`): data.packages[].name is always there
+json cache get (`--lake`): data.packages[].rev is text
+json cache get (`--lake`): data.packages[].rev is never null
+json cache get (`--lake`): data.packages[].rev is always there
+json cache get (`--lake`): data.packages[].artifacts is number
+json cache get (`--lake`): data.packages[].artifacts is never null
+json cache get (`--lake`): data.packages[].artifacts is always there
+json cache get (`--lake`): data.packages[].present is number
+json cache get (`--lake`): data.packages[].present is never null
+json cache get (`--lake`): data.packages[].present is always there
+json cache get (`--lake`): data.packages[].downloaded is number
+json cache get (`--lake`): data.packages[].downloaded is never null
+json cache get (`--lake`): data.packages[].downloaded is always there
+json cache get (`--lake`): data.packages[].bytes is number
+json cache get (`--lake`): data.packages[].bytes is never null
+json cache get (`--lake`): data.packages[].bytes is always there
+command cache put
+command cache put: needs MAPPINGS
+argument cache put 1
+option cache put --package
+option cache put --package: a value
+option cache put --service
+option cache put --service: a value
+option cache put --scope
+option cache put --scope: a value
+option cache put --repo
+option cache put --repo: a value
+option cache put --platform
+option cache put --platform: a value
+option cache put --force-overwrite
+option cache put --force-overwrite: no value
+option cache put --max-transfers
+option cache put --max-transfers: a value
+option cache put --max-transfers: "16" if it is left out
+json cache put: a result line
+json cache put: data is object
+json cache put: data is never null after a success
+json cache put: data.rev is text
+json cache put: data.rev is never null
+json cache put: data.rev is always there
+json cache put: data.artifacts is number
+json cache put: data.artifacts is never null
+json cache put: data.artifacts is always there
+json cache put: data.uploaded is number
+json cache put: data.uploaded is never null
+json cache put: data.uploaded is always there
+json cache put: data.present is number
+json cache put: data.present is never null
+json cache put: data.present is always there
+json cache put: data.bytes is number
+json cache put: data.bytes is never null
+json cache put: data.bytes is always there
+json cache put: data.mappings is text
+json cache put: data.mappings is never null
+json cache put: data.mappings is always there
+json cache put: data.mappings can be "uploaded"
+json cache put: data.mappings can be "replaced"
+json cache put: data.mappings can be "same"
+json cache put: data.mappings can be "different"
+json cache put: data.mappings can be "not-compared"
+command cache stage
+command cache stage: needs MAPPINGS DIR
+argument cache stage 1
+argument cache stage 2
+option cache stage --force-overwrite
+option cache stage --force-overwrite: no value
+json cache stage: a result line
+json cache stage: data is object
+json cache stage: data is never null after a success
+json cache stage: data.dir is text
+json cache stage: data.dir is never null
+json cache stage: data.dir is always there
+json cache stage: data.artifacts is number
+json cache stage: data.artifacts is never null
+json cache stage: data.artifacts is always there
+json cache stage: data.copied is number
+json cache stage: data.copied is never null
+json cache stage: data.copied is always there
+json cache stage: data.kept is number
+json cache stage: data.kept is never null
+json cache stage: data.kept is always there
+json cache stage: data.bytes is number
+json cache stage: data.bytes is never null
+json cache stage: data.bytes is always there
+command cache unstage
+command cache unstage: needs DIR
+argument cache unstage 1
+argument cache unstage 2
+option cache unstage --service
+option cache unstage --service: a value
+option cache unstage --scope
+option cache unstage --scope: a value
+option cache unstage --repo
+option cache unstage --repo: a value
+option cache unstage --force-overwrite
+option cache unstage --force-overwrite: no value
+json cache unstage: a result line
+json cache unstage: data is object
+json cache unstage: data is never null after a success
+json cache unstage: data.package is text
+json cache unstage: data.package is never null
+json cache unstage: data.package is always there
+json cache unstage: data.artifacts is number
+json cache unstage: data.artifacts is never null
+json cache unstage: data.artifacts is always there
+json cache unstage: data.placed is number
+json cache unstage: data.placed is never null
+json cache unstage: data.placed is always there
+json cache unstage: data.kept is number
+json cache unstage: data.kept is never null
+json cache unstage: data.kept is always there
+json cache unstage: data.bytes is number
+json cache unstage: data.bytes is never null
+json cache unstage: data.bytes is always there
+json cache unstage: data.outputs is number
+json cache unstage: data.outputs is never null
+json cache unstage: data.outputs is always there
+json cache unstage: data.outputs_kept is number
+json cache unstage: data.outputs_kept is never null
+json cache unstage: data.outputs_kept is always there
+command cache put-staged
+command cache put-staged: needs DIR
+argument cache put-staged 1
+option cache put-staged --rev
+option cache put-staged --rev: a value
+option cache put-staged --service
+option cache put-staged --service: a value
+option cache put-staged --scope
+option cache put-staged --scope: a value
+option cache put-staged --repo
+option cache put-staged --repo: a value
+option cache put-staged --platform
+option cache put-staged --platform: a value
+option cache put-staged --force-overwrite
+option cache put-staged --force-overwrite: no value
+option cache put-staged --max-transfers
+option cache put-staged --max-transfers: a value
+option cache put-staged --max-transfers: "16" if it is left out
+json cache put-staged: a result line
+json cache put-staged: data is object
+json cache put-staged: data is never null after a success
+json cache put-staged: data.rev is text
+json cache put-staged: data.rev is never null
+json cache put-staged: data.rev is always there
+json cache put-staged: data.artifacts is number
+json cache put-staged: data.artifacts is never null
+json cache put-staged: data.artifacts is always there
+json cache put-staged: data.uploaded is number
+json cache put-staged: data.uploaded is never null
+json cache put-staged: data.uploaded is always there
+json cache put-staged: data.present is number
+json cache put-staged: data.present is never null
+json cache put-staged: data.present is always there
+json cache put-staged: data.bytes is number
+json cache put-staged: data.bytes is never null
+json cache put-staged: data.bytes is always there
+json cache put-staged: data.mappings is text
+json cache put-staged: data.mappings is never null
+json cache put-staged: data.mappings is always there
+json cache put-staged: data.mappings can be "uploaded"
+json cache put-staged: data.mappings can be "replaced"
+json cache put-staged: data.mappings can be "same"
+json cache put-staged: data.mappings can be "different"
+json cache put-staged: data.mappings can be "not-compared"
+command cache clean
+command cache clean: needs nothing
+json cache clean: a result line
+json cache clean: data is object
+json cache clean: data.path is text
+json cache clean: data.path is never null
+json cache clean: data.path is always there
+json cache clean: data.entries is number
+json cache clean: data.entries is never null
+json cache clean: data.entries is always there
+json cache clean: data.bytes is number
+json cache clean: data.bytes is never null
+json cache clean: data.bytes is always there
+json cache clean: data.busy is list of texts
+json cache clean: data.busy is never null
+json cache clean: data.busy is always there
+command cache prune
+command cache prune: needs nothing
+option cache prune --ci
+option cache prune --ci: no value
+option cache prune --dry-run
+option cache prune --dry-run: no value
+json cache prune: a result line
+json cache prune: data is object
+json cache prune: data.objects is number
+json cache prune: data.objects is never null
+json cache prune: data.objects is always there
+json cache prune: data.tmp is number
+json cache prune: data.tmp is never null
+json cache prune: data.tmp is always there
+json cache prune: data.compiled is number
+json cache prune: data.compiled is never null
+json cache prune: data.compiled is always there
+json cache prune: data.buckets is list of texts
+json cache prune: data.buckets is never null
+json cache prune: data.buckets is always there
+json cache prune: data.bytes is number
+json cache prune: data.bytes is never null
+json cache prune: data.bytes is always there
+json cache prune: data.linked is number
+json cache prune: data.linked is never null
+json cache prune: data.linked is always there
+json cache prune: data.young is number
+json cache prune: data.young is never null
+json cache prune: data.young is always there
+json cache prune: data.young_bytes is number
+json cache prune: data.young_bytes is never null
+json cache prune: data.young_bytes is always there
+json cache prune: data.young_until_ms is number
+json cache prune: data.young_until_ms is always there
+json cache prune: data.busy is number
+json cache prune: data.busy is never null
+json cache prune: data.busy is always there
+json cache prune: data.trees is number
+json cache prune: data.trees is never null
+json cache prune: data.trees is always there
+json cache prune: data.dry_run is true or false
+json cache prune: data.dry_run is never null
+json cache prune: data.dry_run is always there
+json cache prune: data.toolchains is number
+json cache prune: data.toolchains is never null
+json cache prune: data.toolchains is always there
+json cache prune: data.entries is number
+json cache prune: data.entries is never null
+json cache prune: data.entries is always there
+json cache prune: data.entry_bytes is number
+json cache prune: data.entry_bytes is never null
+json cache prune: data.entry_bytes is always there
+command cache dir
+command cache dir: needs nothing
+json cache dir: a result line
+json cache dir: data is object
+json cache dir: data is never null after a success
+json cache dir: data.path is text
+json cache dir: data.path is never null
+json cache dir: data.path is always there
+command cache size
+command cache size: needs nothing
+json cache size: a result line
+json cache size: data is object
+json cache size: data is never null after a success
+json cache size: data.path is text
+json cache size: data.path is never null
+json cache size: data.path is always there
+json cache size: data.exists is true or false
+json cache size: data.exists is never null
+json cache size: data.exists is always there
+json cache size: data.bytes is number
+json cache size: data.bytes is never null
+json cache size: data.bytes is always there
+json cache size: data.shared is number
+json cache size: data.shared is never null
+json cache size: data.shared is always there
+json cache size: data.buckets is list of objects
+json cache size: data.buckets is never null
+json cache size: data.buckets is always there
+json cache size: data.buckets[].name is text
+json cache size: data.buckets[].name is never null
+json cache size: data.buckets[].name is always there
+json cache size: data.buckets[].bytes is number
+json cache size: data.buckets[].bytes is never null
+json cache size: data.buckets[].bytes is always there
+json cache size: data.buckets[].shared is number
+json cache size: data.buckets[].shared is never null
+json cache size: data.buckets[].shared is always there
+json cache size: data.buckets[].files is number
+json cache size: data.buckets[].files is never null
+json cache size: data.buckets[].files is always there
+json cache size: data.buckets[].dirs is number
+json cache size: data.buckets[].dirs is never null
+json cache size: data.buckets[].dirs is always there
+json cache size: data.projects is list of objects
+json cache size: data.projects is never null
+json cache size: data.projects is always there
+json cache size: data.projects[].path is text
+json cache size: data.projects[].path is never null
+json cache size: data.projects[].path is always there
+json cache size: data.projects[].exists is true or false
+json cache size: data.projects[].exists is never null
+json cache size: data.projects[].exists is always there
+json cache size: data.projects[].toolchain is text
+json cache size: data.projects[].toolchain is never null
+json cache size: data.projects[].toolchain is always there
+json cache size: data.projects[].own_bytes is number
+json cache size: data.projects[].own_bytes is never null
+json cache size: data.projects[].own_bytes is always there
+json cache size: data.projects[].shared_bytes is number
+json cache size: data.projects[].shared_bytes is never null
+json cache size: data.projects[].shared_bytes is always there
+json cache size: data.projects[].archives is number
+json cache size: data.projects[].archives is never null
+json cache size: data.projects[].archives is always there
+json cache size: data.projects[].archive_bytes is number
+json cache size: data.projects[].archive_bytes is never null
+json cache size: data.projects[].archive_bytes is always there
+command cache verify
+command cache verify: needs nothing
+json cache verify: a result line
+json cache verify: data is object
+json cache verify: data.trees is number
+json cache verify: data.trees is never null
+json cache verify: data.trees is always there
+json cache verify: data.modules is number
+json cache verify: data.modules is never null
+json cache verify: data.modules is always there
+json cache verify: data.damaged is number
+json cache verify: data.damaged is never null
+json cache verify: data.damaged is always there
+command gc
+command gc: needs nothing
+option gc --dry-run
+option gc --dry-run: no value
+option gc --keep-days
+option gc --keep-days: a value
+json gc: a result line
+json gc: data is object
+json gc: data.objects is number
+json gc: data.objects is never null
+json gc: data.objects is always there
+json gc: data.tmp is number
+json gc: data.tmp is never null
+json gc: data.tmp is always there
+json gc: data.compiled is number
+json gc: data.compiled is never null
+json gc: data.compiled is always there
+json gc: data.buckets is list of texts
+json gc: data.buckets is never null
+json gc: data.buckets is always there
+json gc: data.bytes is number
+json gc: data.bytes is never null
+json gc: data.bytes is always there
+json gc: data.linked is number
+json gc: data.linked is never null
+json gc: data.linked is always there
+json gc: data.young is number
+json gc: data.young is never null
+json gc: data.young is always there
+json gc: data.young_bytes is number
+json gc: data.young_bytes is never null
+json gc: data.young_bytes is always there
+json gc: data.young_until_ms is number
+json gc: data.young_until_ms is always there
+json gc: data.busy is number
+json gc: data.busy is never null
+json gc: data.busy is always there
+json gc: data.object_trees is number
+json gc: data.object_trees is never null
+json gc: data.object_trees is always there
+json gc: data.toolchains is number
+json gc: data.toolchains is never null
+json gc: data.toolchains is always there
+json gc: data.toolchain_bytes is number
+json gc: data.toolchain_bytes is never null
+json gc: data.archives is number
+json gc: data.archives is never null
+json gc: data.archives is always there
+json gc: data.archive_bytes is number
+json gc: data.archive_bytes is never null
+json gc: data.archive_bytes is always there
+json gc: data.archives_kept_unknown is number
+json gc: data.archives_kept_unknown is never null
+json gc: data.archives_kept_unknown is always there
+json gc: data.archives_kept_unknown_bytes is number
+json gc: data.archives_kept_unknown_bytes is never null
+json gc: data.archives_kept_unknown_bytes is always there
+json gc: data.archives_busy is true or false
+json gc: data.archives_busy is never null
+json gc: data.archives_busy is always there
+json gc: data.trees is number
+json gc: data.trees is never null
+json gc: data.trees is always there
+json gc: data.tree_bytes is number
+json gc: data.tree_bytes is never null
+json gc: data.tree_bytes is always there
+json gc: data.trees_kept_unused is number
+json gc: data.trees_kept_unused is never null
+json gc: data.trees_kept_unused is always there
+json gc: data.trees_kept_unused_bytes is number
+json gc: data.trees_kept_unused_bytes is never null
+json gc: data.trees_kept_unused_bytes is always there
+json gc: data.trees_busy is number
+json gc: data.trees_busy is never null
+json gc: data.trees_busy is always there
+json gc: data.packs is number
+json gc: data.packs is never null
+json gc: data.packs is always there
+json gc: data.pack_bytes is number
+json gc: data.pack_bytes is never null
+json gc: data.pack_bytes is always there
+json gc: data.package_trees is number
+json gc: data.package_trees is never null
+json gc: data.package_trees is always there
+json gc: data.package_tree_bytes is number
+json gc: data.package_tree_bytes is never null
+json gc: data.package_tree_bytes is always there
+json gc: data.hash_lists is number
+json gc: data.hash_lists is never null
+json gc: data.hash_lists is always there
+json gc: data.hash_list_bytes is number
+json gc: data.hash_list_bytes is never null
+json gc: data.hash_list_bytes is always there
+json gc: data.toolchain_files is number
+json gc: data.toolchain_files is never null
+json gc: data.toolchain_files is always there
+json gc: data.toolchain_file_bytes is number
+json gc: data.toolchain_file_bytes is never null
+json gc: data.toolchain_file_bytes is always there
+json gc: data.tools is number
+json gc: data.tools is never null
+json gc: data.tools is always there
+json gc: data.tool_bytes is number
+json gc: data.tool_bytes is never null
+json gc: data.tool_bytes is always there
+json gc: data.tools_kept_unused is number
+json gc: data.tools_kept_unused is never null
+json gc: data.tools_kept_unused is always there
+json gc: data.tools_kept_unused_bytes is number
+json gc: data.tools_kept_unused_bytes is never null
+json gc: data.tools_kept_unused_bytes is always there
+json gc: data.tools_busy is number
+json gc: data.tools_busy is never null
+json gc: data.tools_busy is always there
+json gc: data.lake_bytes is number
+json gc: data.lake_bytes is never null
+json gc: data.lake_bytes is always there
+json gc: data.lake_old_bytes is number
+json gc: data.lake_old_bytes is never null
+json gc: data.lake_old_bytes is always there
+json gc: data.projects is number
+json gc: data.projects is never null
+json gc: data.projects is always there
+json gc: data.projects_missing is number
+json gc: data.projects_missing is never null
+json gc: data.projects_missing is always there
+command tool run
+command tool run: needs TOOL
+argument tool run 1
+argument tool run 2
+argument tool run 2: more than once
+option tool run --exe
+option tool run --exe: a value
+option tool run -y
+option tool run --yes
+option tool run --yes: no value
+command pool
+command pool: needs nothing
+option pool --import
+option pool --import: a value
+option pool --import: more than once
+option pool -w
+option pool --workers
+option pool --workers: a value
+option pool --threads-per-worker
+option pool --threads-per-worker: a value
+option pool --timeout
+option pool --timeout: a value
+option pool --timeout: "60" if it is left out
+option pool --worker-mem
+option pool --worker-mem: a value
+option pool --max-requests
+option pool --max-requests: a value
+option pool --listen
+option pool --listen: a value
+command self update
+command self update: needs nothing
+option self update --version
+option self update --version: a value
+option self update --dry-run
+option self update --dry-run: no value
+json self update: a result line
+json self update: data is object
+json self update: data is never null after a success
+json self update: data.from is text
+json self update: data.from is never null
+json self update: data.from is always there
+json self update: data.to is text
+json self update: data.to is never null
+json self update: data.to is always there
+json self update: data.binary is text
+json self update: data.binary is never null
+json self update: data.binary is always there
+json self update: data.relinked is number
+json self update: data.relinked is never null
+json self update: data.relinked is always there
+json self update: data.asset is text
+json self update: data.asset is never null
+json self update: data.asset is always there
+json self update: data.sha256 is text
+json self update: data.sha256 is never null
+json self update: data.sha256 is always there
+json self update: data.dry_run is true or false
+json self update: data.dry_run is never null
+json self update: data.dry_run is always there
+json self update: data.changed is true or false
+json self update: data.changed is never null
+json self update: data.changed is always there
+command self install
+command self install: needs nothing
+option self install --as-elan
+option self install --as-elan: no value
+json self install: a result line
+json self install: data is object
+json self install: data is never null after a success
+json self install: data.dir is text
+json self install: data.dir is never null
+json self install: data.dir is always there
+json self install: data.manager is text
+json self install: data.manager is always there
+json self install: data.made is list of texts
+json self install: data.made is never null
+json self install: data.made is always there
+json self install: data.relinked is list of texts
+json self install: data.relinked is never null
+json self install: data.relinked is always there
+json self install: data.unchanged is list of texts
+json self install: data.unchanged is never null
+json self install: data.unchanged is always there
+json self install: data.kept is list of texts
+json self install: data.kept is never null
+json self install: data.kept is always there
+json self install: data.elan is text
+json self install: data.elan is always there
+json self install: data.changed is true or false
+json self install: data.changed is never null
+json self install: data.changed is always there
+json self install: data.taken_over is list of objects
+json self install: data.taken_over is never null
+json self install: data.taken_over is always there
+json self install: data.taken_over[].dir is text
+json self install: data.taken_over[].dir is never null
+json self install: data.taken_over[].dir is always there
+json self install: data.taken_over[].replaced is list of texts
+json self install: data.taken_over[].replaced is never null
+json self install: data.taken_over[].replaced is always there
+json self install: data.taken_over[].linked is list of texts
+json self install: data.taken_over[].linked is never null
+json self install: data.taken_over[].linked is always there
+json self install: data.taken_over[].unchanged is list of texts
+json self install: data.taken_over[].unchanged is never null
+json self install: data.taken_over[].unchanged is always there
+command self uninstall
+command self uninstall: needs nothing
+option self uninstall --purge
+option self uninstall --purge: no value
+option self uninstall -y
+option self uninstall --yes
+option self uninstall --yes: no value
+json self uninstall: a result line
+json self uninstall: data is object
+json self uninstall: data is never null after a success
+json self uninstall: data.version is text
+json self uninstall: data.version is never null
+json self uninstall: data.version is always there
+json self uninstall: data.manager is text
+json self uninstall: data.manager is always there
+json self uninstall: data.binary_removed is true or false
+json self uninstall: data.binary_removed is never null
+json self uninstall: data.binary_removed is always there
+json self uninstall: data.files is number
+json self uninstall: data.files is never null
+json self uninstall: data.files is always there
+json self uninstall: data.path_edits is number
+json self uninstall: data.path_edits is never null
+json self uninstall: data.path_edits is always there
+json self uninstall: data.elan_restored is list of texts
+json self uninstall: data.elan_restored is never null
+json self uninstall: data.elan_restored is always there
+json self uninstall: data.purged is list of texts
+json self uninstall: data.purged is never null
+json self uninstall: data.purged is always there
+json self uninstall: data.bytes is number
+json self uninstall: data.bytes is never null
+json self uninstall: data.bytes is always there
+json self uninstall: data.next is text
+json self uninstall: data.next is always there
+command elan restore
+command elan restore: needs nothing
+json elan restore: a result line
+json elan restore: data is object
+json elan restore: data is never null after a success
+json elan restore: data.changed is true or false
+json elan restore: data.changed is never null
+json elan restore: data.changed is always there
+json elan restore: data.dirs is list of objects
+json elan restore: data.dirs is never null
+json elan restore: data.dirs is always there
+json elan restore: data.dirs[].dir is text
+json elan restore: data.dirs[].dir is never null
+json elan restore: data.dirs[].dir is always there
+json elan restore: data.dirs[].restored is list of texts
+json elan restore: data.dirs[].restored is never null
+json elan restore: data.dirs[].restored is always there
+json elan restore: data.dirs[].removed is list of texts
+json elan restore: data.dirs[].removed is never null
+json elan restore: data.dirs[].removed is always there
+json elan restore: data.dirs[].kept is list of texts
+json elan restore: data.dirs[].kept is never null
+json elan restore: data.dirs[].kept is always there
+json elan restore: data.dirs[].lost is list of texts
+json elan restore: data.dirs[].lost is never null
+json elan restore: data.dirs[].lost is always there
+command doctor
+command doctor: needs nothing
+option doctor --deep
+option doctor --deep: no value
+option doctor --network
+option doctor --network: no value
+option doctor --report
+option doctor --report: no value
+json doctor: a result line
+json doctor: data is list of objects
+json doctor: data is never null after a success
+json doctor: data[].area is text
+json doctor: data[].area is never null
+json doctor: data[].area is always there
+json doctor: data[].area can be "install"
+json doctor: data[].area can be "path"
+json doctor: data[].area can be "elan"
+json doctor: data[].area can be "toolchains"
+json doctor: data[].area can be "store"
+json doctor: data[].area can be "link-mode"
+json doctor: data[].area can be "project"
+json doctor: data[].area can be "system"
+json doctor: data[].area can be "network"
+json doctor: data[].area can be "windows"
+json doctor: data[].area can be "editor"
+json doctor: data[].area can be "completions"
+json doctor: data[].check is text
+json doctor: data[].check is never null
+json doctor: data[].check is always there
+json doctor: data[].status is text
+json doctor: data[].status is never null
+json doctor: data[].status is always there
+json doctor: data[].status can be "ok"
+json doctor: data[].status can be "warn"
+json doctor: data[].status can be "fail"
+json doctor: data[].detail is text
+json doctor: data[].detail is never null
+json doctor: data[].detail is always there
+json doctor: data[].fix is text
+json doctor: data[].fix is always there
+json doctor: data[].code is text
+json doctor: data[].code is always there
+json doctor: data[].long_paths_enabled is true or false
+json doctor: summary is object
+json doctor: summary is never null
+json doctor: summary is always there
+json doctor: summary.problems is number
+json doctor: summary.problems is never null
+json doctor: summary.problems is always there
+json doctor: summary.warnings is number
+json doctor: summary.warnings is never null
+json doctor: summary.warnings is always there
+json doctor: summary.network is true or false
+json doctor: summary.network is never null
+json doctor: summary.network is always there
+json doctor: report is text
+json doctor: report is never null
+command generate-shell-completion
+command generate-shell-completion: needs SHELL
+argument generate-shell-completion 1
+argument generate-shell-completion 1: can be "bash"
+argument generate-shell-completion 1: can be "elvish"
+argument generate-shell-completion 1: can be "fish"
+argument generate-shell-completion 1: can be "nushell"
+argument generate-shell-completion 1: can be "powershell"
+argument generate-shell-completion 1: can be "zsh"
+command help
+command help: needs nothing
+argument help 1
+argument help 1: more than once
+variable ZAN_ALLOW_BUILD
+variable ZAN_BUILD_ENGINE
+variable ZAN_BUILD_GATE
+variable ZAN_CACHE_DIR
+variable ZAN_CA_BUNDLE
+variable ZAN_COLOR
+variable ZAN_CONFIG_DIR
+variable ZAN_FROZEN
+variable ZAN_GITHUB_TOKEN
+variable ZAN_HOME
+variable ZAN_HTTP_TIMEOUT
+variable ZAN_INSTALLER_DOWNLOAD_URL
+variable ZAN_JOBS
+variable ZAN_JSON
+variable ZAN_LEANTAR
+variable ZAN_LEANTAR_URL
+variable ZAN_LINK_MODE
+variable ZAN_LOCKED
+variable ZAN_LOCK_TIMEOUT
+variable ZAN_MEM
+variable ZAN_MIRROR
+variable ZAN_NATIVE_TLS
+variable ZAN_NO_OVERRIDE_NOTICE
+variable ZAN_NO_PROGRESS
+variable ZAN_NO_SYNC
+variable ZAN_OBJECT_CACHE
+variable ZAN_OFFLINE
+variable ZAN_PROJECT
+variable ZAN_QUIET
+variable ZAN_RELEASES_URL
+variable ZAN_RELEASE_KEY
+variable ZAN_SHARED_PACKAGES
+variable ZAN_TOOLCHAIN
+variable ZAN_TRACE_INDEX
+variable ZAN_VERBOSE
+setting allow-build of a project
+setting allow-build of the user
+setting test.drivers of a project
+setting toolchain.default of the user
+code Z0101 OfflineMissing
+code Z0102 RequestFailed
+code Z0103 TlsVerify
+code Z0104 ProxyConfig
+code Z0105 RateLimited
+code Z0106 VerifyFailed
+code Z0107 AuthRequired
+code Z0108 HostUnreachable
+code Z0109 GitNotFound
+code Z0201 RefuseBuild
+code Z0202 BuildFailed
+code Z0203 UnknownModule
+code Z0204 ImportCycle
+code Z0205 ProcessKilled
+code Z0206 ArtifactMissing
+code Z0207 OleanMismatch
+code Z0208 TraceMismatch
+code Z0209 UnknownTarget
+code Z0210 NativeFailed
+code Z0211 BuildAllowed
+code Z0212 NoDelegate
+code Z0213 VerifyBuild
+code Z0214 WatchLimit
+code Z0301 LakefileExists
+code Z0302 LakefileLean
+code Z0303 UnknownPackage
+code Z0304 NoProject
+code Z0305 LakefileInvalid
+code Z0306 LakefileEval
+code Z0307 ManifestUnreadable
+code Z0308 ManifestOutOfDate
+code Z0309 SettingInvalid
+code Z0310 ToolchainFileInvalid
+code Z0311 PackageModified
+code Z0312 GitMissing
+code Z0313 CaseCollision
+code Z0314 UnknownKey
+code Z0315 PackageNameInvalid
+code Z0316 GitInitFailed
+code Z0317 LakefileEdit
+code Z0318 LakefileSandbox
+code Z0319 HashMismatch
+code Z0320 PackagesChange
+code Z0321 ToolNotAllowed
+code Z0322 NotReady
+code Z0401 NoSolution
+code Z0402 UpgradeFailed
+code Z0403 ToolchainConflict
+code Z0404 VersionNotFound
+code Z0405 NameConflict
+code Z0406 NoMathlibTag
+code Z0407 NewerNeedsToolchain
+code Z0408 PinConflict
+code Z0409 MathlibNotRelease
+code Z0410 UnsafePackagePath
+code Z0411 RequirementsUnknown
+code Z0501 UnknownToolchain
+code Z0502 NoPlatformBuild
+code Z0503 ChecksumMismatch
+code Z0504 UnsafeArchive
+code Z0505 ObjectCorrupt
+code Z0506 DiskFull
+code Z0507 LockTimeout
+code Z0508 PermissionDenied
+code Z0509 StoreTooNew
+code Z0510 LinkFallback
+code Z0511 PathShadowed
+code Z0512 UnmanagedToolchain
+code Z0513 FilesInUse
+code Z0514 LinkTargetMissing
+code Z0515 ToolchainLinked
+code Z0516 DirInUse
+code Z0517 ProjectsUnreadable
+code Z0518 LeanTooOld
+code Z0601 SetupNeedsBuild
+code Z0602 SetupRefuseBuild
+code Z0603 ServerStart
+code Z0604 WorkerReplaced
+code Z0605 PoolMemory
+code Z0606 DumpStateSchema
+code Z0607 PoolStart
+code Z0901 Internal
+code Z0902 ToolOutput
+code Z0903 Invariant

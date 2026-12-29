@@ -27,7 +27,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// All commands that this version runs, in the order of the help.
-fn reference() -> Value {
+pub(crate) fn reference() -> Value {
     let mut zan = zan_cli::command();
     zan.build();
     let global: Vec<Value> = shown(&zan).map(option).collect();
@@ -149,11 +149,14 @@ fn option(arg: &Arg) -> Value {
         .filter(|_| takes && !arg.is_hide_default_value_set())
         .map(|value| value.to_string_lossy())
         .collect();
+    let many = matches!(arg.get_action(), ArgAction::Append | ArgAction::Count)
+        || takes && arg.get_num_args().is_some_and(|n| n.max_values() > 1);
     let help = arg.get_long_help().or_else(|| arg.get_help());
     json!({
         "names": names,
         "values": values.unwrap_or_default(),
         "value_optional": takes && arg.get_num_args().is_some_and(|n| n.min_values() == 0),
+        "many": many,
         "required": arg.is_required_set(),
         "choices": choices,
         "default": defaults.first(),

@@ -30,7 +30,7 @@ The other changes are only in the output of `--json`. They are here now so that 
 - An `error` line no longer has `exit`. Use `exit_code`, which has the same number and is in all errors.
 - The entries of each list `packages` now have the name of the package in `name`. This changes `zan cache get --lake`, `zan upgrade` and `zan sync --check --hashes`, where it was in `package`.
 - `zan test` has the name of a driver in `name`, and no longer in `driver`.
-- Values with two words now always have a hyphen, such as `up-to-date` and `may-build` in `action` of `zan plan`, `not-run` in `build` of `zan upgrade`, and `not-compared` in `mappings` of `zan cache put`. The areas of `zan doctor` and `job` of `zan plan` are in lowercase, such as `link-mode` and `replayed`.
+- Values with two words now always have a hyphen, such as `up-to-date` and `may-build` in `action` of `zan plan`, `not-run` in `build` of `zan upgrade`, and `not-compared` in `mappings` of `zan cache put` and `zan cache put-staged`. The areas of `zan doctor` and `job` of `zan plan` are in lowercase, such as `link-mode` and `replayed`.
 - `zan upgrade` has the full commits in `old` and `new` of `packages`. A new or removed package has `null` there, and no longer `-`. The field `version` is gone.
 - `long_paths_enabled` of `zan doctor` is `true` or `false`, and no longer `1` or `0`.
 - `zan cache get` no longer has `seconds`. The time is in `elapsed_ms`.

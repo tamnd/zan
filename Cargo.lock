@@ -2242,6 +2242,7 @@ dependencies = [
  "toml_edit",
  "zan-catalogue",
  "zan-cli",
+ "zan-errors",
  "zan-fetch",
  "zan-fs",
  "zan-hash",

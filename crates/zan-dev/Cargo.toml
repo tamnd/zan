@@ -16,6 +16,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 zan-catalogue.workspace = true
 zan-cli.workspace = true
+zan-errors.workspace = true
 zan-fetch.workspace = true
 zan-fs.workspace = true
 zan-hash.workspace = true
