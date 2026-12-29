@@ -24,6 +24,13 @@
 //! object, for example a hard link that fails because a prune is deleting
 //! the object. The report checks in `trace/` that no prune removed such
 //! an object in its grace period, so `late` does not hide a store bug.
+//!
+//! A worker that starts in the place of a killed one first checks and
+//! deletes the projects that the killed one left (`clean` in the log). So
+//! the store stays small in a long run, and a project with a lost file
+//! shows up soon.
+//!
+//! A worker with a crash point mostly runs the operation that gets there.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -37,7 +44,7 @@ use zan_http::{Client, Config};
 use zan_store::{Entry, Node, ObjectId, PruneOptions, Store, StoreLock, Tree, TreeId};
 use zan_toolchain::{Dirs, InstalledToolchain, Outcome};
 
-use super::{Result, Rng, server, trace};
+use super::{Result, Rng, check, points, server, trace};
 
 /// The number of different files that `add` chooses from. The adds share
 /// them, so most adds find objects that are in the store.
@@ -45,6 +52,10 @@ const POOL: u64 = 400;
 
 /// The number of projects that a worker keeps. It deletes the oldest.
 const KEEP_PROJECTS: usize = 3;
+
+/// One in this many projects of killed workers stays for the check at the
+/// end.
+const KEEP_KILLED: u64 = 20;
 
 /// The operations and their weights.
 const OPS: [(Op, u64); 7] = [
@@ -58,7 +69,7 @@ const OPS: [(Op, u64); 7] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
     /// Put files, write a tree and check it out into a project.
     Add,
     /// Write files, and take their directory into the store as a project.
@@ -171,6 +182,8 @@ struct Worker {
     grace: Duration,
     projects: VecDeque<String>,
     count: u64,
+    /// The crash point of the worker, and the operation that gets there.
+    aim: Option<(&'static str, Op)>,
 }
 
 /// The entry point of `zan-dev stress worker`.
@@ -207,6 +220,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         grace: Duration::from_millis(grace_ms),
         projects: VecDeque::new(),
         count: 0,
+        aim: std::env::var(points::VARIABLE)
+            .ok()
+            .and_then(|value| points::aim(&value)),
         root,
     };
     let mut log = OpenOptions::new().create(true).append(true).open(
@@ -215,6 +231,19 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             .join("log")
             .join(format!("{slot}-{generation}.txt")),
     )?;
+    let start = Instant::now();
+    let line = match worker.clean() {
+        Ok(()) => format!("clean ok {}\n", start.elapsed().as_millis()),
+        Err(f) => {
+            let message = f.message.replace('\n', " ");
+            format!(
+                "clean fail {} {} {message}\n",
+                start.elapsed().as_millis(),
+                f.code
+            )
+        }
+    };
+    log.write_all(line.as_bytes())?;
     let stop = worker.root.join("stop");
     while !stop.exists() {
         let op = worker.pick();
@@ -268,7 +297,64 @@ fn pool_file(index: u64) -> (Vec<u8>, bool) {
 }
 
 impl Worker {
+    /// Check and delete the projects that the killed worker before this one
+    /// left. Some of the finished ones stay for the check at the end.
+    fn clean(&mut self) -> std::result::Result<(), Failure> {
+        let Some(before) = self.generation.checked_sub(1) else {
+            return Ok(());
+        };
+        let projects = self.root.join("projects");
+        let prefix = format!("{}-{before}-", self.slot);
+        let list = |e| io_failure("list", &projects, &e);
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&projects).map_err(list)? {
+            names.push(
+                entry
+                    .map_err(list)?
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        for name in names.iter().filter(|name| name.starts_with(&prefix)) {
+            // The marker of a project goes with the project.
+            if name.strip_suffix(".tree").is_some() {
+                continue;
+            }
+            let marker = projects.join(format!("{name}.tree"));
+            if marker.exists() {
+                let mut problems = Vec::new();
+                check::project_files(&projects, name, &mut problems)
+                    .map_err(|e| io_failure("read", &marker, &e))?;
+                if let Some(first) = problems.into_iter().next() {
+                    return Err(problem(first));
+                }
+                if self.rng.below(KEEP_KILLED) == 0 {
+                    continue;
+                }
+            }
+            self.delete_project(name)?;
+        }
+        // The rest of a checkout, or of the file that marks a project.
+        let rest = [format!(".zan-new-{prefix}"), format!(".{prefix}")];
+        for name in names
+            .iter()
+            .filter(|n| rest.iter().any(|r| n.starts_with(r)))
+        {
+            let path = projects.join(name);
+            zan_store::remove_tree(&path).map_err(|e| io_failure("remove", &path, &e))?;
+        }
+        Ok(())
+    }
+
+    /// The next operation. A worker with a crash point takes the operation
+    /// that gets there three times out of four.
     fn pick(&mut self) -> Op {
+        if let Some((_, op)) = self.aim
+            && self.rng.below(4) != 0
+        {
+            return op;
+        }
         let total: u64 = OPS.iter().map(|(_, w)| w).sum();
         let mut roll = self.rng.below(total);
         for (op, weight) in OPS {
@@ -288,6 +374,9 @@ impl Worker {
             Op::Install => self.install(),
             Op::Uninstall => self.uninstall(),
             Op::Prune => {
+                if self.aim.is_some_and(|(point, _)| point == "prune-tmp") {
+                    self.leave_tmp()?;
+                }
                 let lock = self.store.lock(|_| {})?;
                 self.prune(&lock)
             }
@@ -382,12 +471,24 @@ impl Worker {
         if self.projects.len() > KEEP_PROJECTS
             && let Some(old) = self.projects.pop_front()
         {
-            let tree = projects.join(format!("{old}.tree"));
-            fs::remove_file(&tree).map_err(|e| io_failure("remove", &tree, &e))?;
-            let dir = projects.join(&old);
-            zan_store::remove_tree(&dir).map_err(|e| io_failure("remove", &dir, &e))?;
+            self.delete_project(&old)?;
         }
         Ok(Done::Ok)
+    }
+
+    /// Delete a project: first the file that marks it as finished, if there
+    /// is one, then its directory.
+    fn delete_project(&self, name: &str) -> std::result::Result<(), Failure> {
+        let projects = self.root.join("projects");
+        let tree = projects.join(format!("{name}.tree"));
+        match fs::remove_file(&tree) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(io_failure("remove", &tree, &e));
+            }
+            _ => {}
+        }
+        let dir = projects.join(name);
+        zan_store::remove_tree(&dir).map_err(|e| io_failure("remove", &dir, &e))
     }
 
     /// Write the object of a failed checkout to the trace, with the time
@@ -512,6 +613,19 @@ impl Worker {
                 }
             }
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Leave what a kill leaves of a work directory that zan is removing. A
+    /// prune removes it at once. All the workers prune, so without this the
+    /// worker of the point in `prune_tmp` seldom finds something there.
+    fn leave_tmp(&self) -> std::result::Result<(), Failure> {
+        let dir = self.store.staging("gone.stress")?.keep();
+        let file = dir.join("rest");
+        match fs::write(&file, "rest") {
+            // The prune of another worker was faster.
+            Err(e) if dir.exists() => Err(io_failure("write", &file, &e)),
+            _ => Ok(()),
         }
     }
 
