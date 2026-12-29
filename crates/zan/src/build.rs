@@ -251,6 +251,10 @@ fn gated(
         return Ok((root, None, None));
     }
     let allow = Allow::load(args.allow_build.as_deref(), &root)?;
+    // `zan run` got them before it loaded `project`.
+    if project.is_none() {
+        crate::fetch::before_build(&root, &allow, global, out)?;
+    }
     let (root, planned) = check(&args.targets, command, project, (global, out), &allow)?;
     Ok((root, Some(allow), planned))
 }
@@ -460,12 +464,12 @@ pub(crate) fn check_project(
     }
 }
 
-/// The root of the workspace, found with no lakefile read. If zan cannot
-/// find it, Lake runs in the current directory and gives its own error.
+/// The root of the workspace, found with no lakefile read.
 pub(crate) fn root(global: &GlobalArgs) -> Result<PathBuf, Diagnostic> {
     let cx = crate::toolchain::Context::new(global)?;
-    let found = zan_workspace::find_root(&cx.cwd, global.project.as_deref());
-    Ok(found.map_or(cx.cwd, |found| found.dir))
+    zan_workspace::find_root(&cx.cwd, global.project.as_deref())
+        .map(|found| found.dir)
+        .map_err(|e| e.to_diagnostic())
 }
 
 /// The warning when zan cannot plan the build.

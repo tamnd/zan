@@ -71,6 +71,10 @@ fn watch(args: &WatchArgs, global: &GlobalArgs, out: &Output) -> Result<(), Diag
     // A toolchain that zan cannot get is an error now, not a warning in
     // each round.
     crate::proxy::lake_command_in(&root, global.toolchain.as_deref(), &["build"], &[], global)?;
+    if !crate::gate::is_off() {
+        let allow = crate::gate::Allow::load(None, &root)?;
+        crate::fetch::before_build(&root, &allow, global, out)?;
+    }
     let _lock = lock(&root)?;
     child::catch_stop();
     let files = zan_toolchain::canonical_dir(&root);

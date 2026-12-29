@@ -142,11 +142,13 @@ impl Repos {
             .env("ZAN_CONFIG_DIR", self.root.join("config"))
             .env("ZAN_HOME", self.root.join("zan-home"))
             .env("ELAN_HOME", self.root.join("elan"))
-            .env("RESERVOIR_API_URL", "http://127.0.0.1:9/api/v1")
-            .env(
-                "LAKE_PKG_URL_MAP",
-                serde_json::to_string(&self.urls).unwrap(),
-            );
+            .env("RESERVOIR_API_URL", "http://127.0.0.1:9/api/v1");
+        if self.urls.is_empty() {
+            command.env_remove("LAKE_PKG_URL_MAP");
+        } else {
+            let map = serde_json::to_string(&self.urls).unwrap();
+            command.env("LAKE_PKG_URL_MAP", map);
+        }
         self.env(&mut command);
         command.envs(self.vars.iter().map(|(k, v)| (k, v)));
         command
@@ -892,6 +894,139 @@ fn sync_gets_the_mathlib_cache_and_then_does_nothing() {
         ),
         "{text}"
     );
+}
+
+/// A project that requires Mathlib, as it is after `git clone` on a
+/// computer that has the toolchain: with a manifest and no `.lake`. The
+/// store has Mathlib and its cache file from an earlier `zan sync`, so
+/// `unpacks` is 1. `bin/lake` writes each `lake build` to `lake.log`.
+#[cfg(unix)]
+fn fresh_clone() -> (Repos, PathBuf, common::CacheServer) {
+    let mut r = Repos::new();
+    let url = r.mathlib();
+    let ws = r.workspace("mathlib", &url);
+    fs::write(ws.join("lean-toolchain"), format!("{V36}\n")).unwrap();
+    let server = common::CacheServer::start();
+    r.vars = vec![
+        ("MATHLIB_CACHE_GET_URL", server.url.clone()),
+        ("HTTPS_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("HTTP_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ALL_PROXY", "http://127.0.0.1:9".to_owned()),
+        ("ZAN_HTTP_TIMEOUT", "5".to_owned()),
+    ];
+    // With a map, only Lake can clone the packages.
+    r.urls.clear();
+    common::write_program(
+        &r.root
+            .join("cache/toolchains-v1/leanprover--lean4---v4.36.0/bin/lake"),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = build ]; then echo \"$*\" >> '{}'; exit 0; fi\nfor out; do :; done\ncp '{}' \"$out\"\n",
+            r.root.join("lake.log").display(),
+            r.root.join(MATHLIB_TOML).display()
+        ),
+    );
+    r.ok(&ws, &["sync"]);
+    assert_eq!(r.unpacks(), 1);
+    fs::remove_dir_all(ws.join(".lake")).unwrap();
+    (r, ws, server)
+}
+
+#[cfg(unix)]
+impl Repos {
+    /// The number of times that `lake build` ran.
+    fn builds(&self) -> usize {
+        fs::read_to_string(self.root.join("lake.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_in_a_fresh_clone_gets_mathlib_first() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws, _server) = fresh_clone();
+    let manifest = fs::read(ws.join("lake-manifest.json")).unwrap();
+    let text = r.ok(&ws, &["build"]);
+    assert!(
+        clone(&ws, "mathlib").join("Mathlib.lean").is_file(),
+        "{text}"
+    );
+    assert_eq!((r.unpacks(), r.builds()), (2, 1), "{text}");
+    // The next build has all.
+    let text = r.ok(&ws, &["build"]);
+    assert_eq!((r.unpacks(), r.builds()), (2, 2), "{text}");
+    assert_eq!(fs::read(ws.join("lake-manifest.json")).unwrap(), manifest);
+
+    // The `lake` of zan does the same.
+    fs::remove_dir_all(ws.join(".lake")).unwrap();
+    let lake = r.root.join("bin/lake");
+    fs::create_dir_all(r.root.join("bin")).unwrap();
+    std::os::unix::fs::symlink(BIN, &lake).unwrap();
+    let mut command = Command::new(&lake);
+    let zan = r.command(&ws, &["build"]);
+    command.arg("build").current_dir(&ws);
+    for (key, value) in zan.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let out = command.output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert!(
+        clone(&ws, "mathlib").join("Mathlib.lean").is_file(),
+        "{text}"
+    );
+    assert_eq!((r.unpacks(), r.builds()), (3, 3), "{text}");
+
+    // The store has all files, so this needs no network.
+    fs::remove_dir_all(ws.join(".lake")).unwrap();
+    let text = r.ok(&ws, &["build", "--offline"]);
+    assert_eq!((r.unpacks(), r.builds()), (4, 4), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_build_in_a_fresh_clone_that_gets_no_cache() {
+    if !git_works() {
+        return;
+    }
+    let (r, ws, _server) = fresh_clone();
+    // `zan check` cannot get Mathlib, and Lake would compile it.
+    let out = r.zan(&ws, &["check"]);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("error[Z0201]"), "{text}");
+    assert!(text.contains("Run `zan sync`"), "{text}");
+    // With `--frozen`, zan and Lake take the packages as they are.
+    let text = r.ok(&ws, &["build", "--frozen"]);
+    assert!(!clone(&ws, "mathlib").exists(), "{text}");
+    assert_eq!((r.unpacks(), r.builds()), (1, 1), "{text}");
+    // Lake can compile Mathlib, so zan gets only the source.
+    let text = r.ok(&ws, &["build", "--allow-build=mathlib"]);
+    assert!(
+        clone(&ws, "mathlib").join("Mathlib.lean").is_file(),
+        "{text}"
+    );
+    assert_eq!((r.unpacks(), r.builds()), (1, 2), "{text}");
+}
+
+#[test]
+fn a_build_with_no_project() {
+    let r = Repos::new();
+    let empty = r.root.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    for command in ["build", "test", "lint", "check", "watch"] {
+        let out = r.zan(&empty, &[command]);
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{command}: {text}");
+        assert!(text.starts_with("error[Z0304]: "), "{command}: {text}");
+    }
 }
 
 /// The variables of a `get` that downloads from `server` only, and asks

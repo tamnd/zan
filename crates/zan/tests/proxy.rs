@@ -3057,6 +3057,11 @@ fn the_build_gate_runs_the_probe_only_when_it_is_built() {
     home.file("p/lean-toolchain", "v4.38.0-rc2\n");
     home.file("p/lakefile.lean", "import Lake\nopen Lake DSL\npackage p\n");
     home.file("p/lake-manifest.json", MATHLIB_MANIFEST);
+    // zan does not get a package that is there.
+    home.file(
+        "p/.lake/packages/mathlib/.git/HEAD",
+        "1111111111111111111111111111111111111111\n",
+    );
     home.program("v4.38.0-rc2", "lake", ECHO_LAKE);
     // A `lean` that counts its runs: a compile of the probe would run it.
     home.program(
@@ -3275,9 +3280,6 @@ fn the_build_gate_lets_lake_run_when_it_cannot_check() {
         "build -U",
         "build --unknown-flag",
         "build -- A",
-        // The checkout of mathlib is not there.
-        "build",
-        "build -q A",
     ];
     let run = |line: &str, gate: bool| {
         let mut command = home.command(&lake, &project, &[bin]);
@@ -3313,8 +3315,10 @@ fn the_build_gate_lets_lake_run_when_it_cannot_check() {
         "p/.lake/packages/mathlib/.git/HEAD",
         "1111111111111111111111111111111111111111\n",
     );
-    let with = check("build A");
-    assert_eq!(text(&with.stderr), "", "build A");
+    for line in ["build", "build -q A", "build A"] {
+        let with = check(line);
+        assert_eq!(text(&with.stderr), "", "{line}");
+    }
     // With `-v`, the proxy says why it did not check the build.
     let note = "note: the build gate of zan does not check this build: ";
     for line in ["build -v -K x=1", "build -v", "-v build --old"] {
