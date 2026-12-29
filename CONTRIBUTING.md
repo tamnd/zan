@@ -84,6 +84,8 @@ The crates without an audit are in `supply-chain/config.toml`. Most of them were
 2. Start the checks with `python3 .github/release/checks.py start <branch> <file>`, and look at them with `state <file>`. All must pass. An open issue with the label `release-blocker` stops the release, and `state` shows it. For 1.0, add `--all`: it starts the checks for every exit criterion of the first five milestones.
 3. Push the tag `v<version>`. The release workflow builds the archives, signs the checksum file, makes the GitHub release, and publishes the crates and the container image.
 4. Run `installer/packages.sh <version> <sha256.sum> <directory>` with the checksum file of the release. Commit `zan.rb` to `Formula/` in `tamnd/homebrew-tap` and `zan.json` to `bucket/` in `tamnd/scoop-bucket`.
+5. Wait until `https://releases.zan.tamnd.com/latest` gives the new version. This takes at most 30 minutes. Then start `release-check.yml` with `version` and `from`, `images.yml` with `zan`, `count=3` and `push=true`, `nix.yml` with `release`, and `rebuild.yml` with `version`. They install the release from each channel, make the images with Lean, and build the archives again.
+6. Release the docs in `tamnd/zan-site`: set `VERSION` in `tools/build.py`. Then start `examples.yml` there. It runs the commands of the docs with the new version.
 
 ## Writing rules
 
