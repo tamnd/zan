@@ -21,8 +21,6 @@ pub enum Kind {
     Bool,
     /// A whole number that is not negative.
     Count,
-    /// A number.
-    Number,
     Text,
     /// One of these texts.
     Choice(&'static [&'static str]),
@@ -34,7 +32,7 @@ impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Kind::Bool => f.write_str("true or false"),
-            Kind::Count | Kind::Number => f.write_str("number"),
+            Kind::Count => f.write_str("number"),
             Kind::Text | Kind::Choice(_) => f.write_str("text"),
             Kind::Object(_) => f.write_str("object"),
             Kind::List(Kind::Object(_)) => f.write_str("list of objects"),
@@ -213,9 +211,7 @@ fn value(found: &Value, kind: Kind, at: &str, faults: &mut Vec<String>) {
             true
         }
         (Kind::Choice(known), Value::String(found)) => known.contains(&found.as_str()),
-        (Kind::Bool, Value::Bool(_))
-        | (Kind::Number, Value::Number(_))
-        | (Kind::Text, Value::String(_)) => true,
+        (Kind::Bool, Value::Bool(_)) | (Kind::Text, Value::String(_)) => true,
         (Kind::Count, found) => found.is_u64(),
         _ => false,
     };
@@ -259,14 +255,31 @@ mod tests {
         }
     }
 
+    /// Lowercase words with `joint` between them.
+    fn words(name: &str, joint: char) -> bool {
+        name.split(joint).all(|word| {
+            let mut chars = word.chars();
+            chars.next().is_some_and(|c| c.is_ascii_lowercase())
+                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+    }
+
     /// Two answers of a command need a text that tells them apart, and
-    /// each field has a help text and is there once.
+    /// each field has a help text and is there once. All commands name
+    /// things in the same way: `snake_case` for a field, words with `-` for
+    /// a value, and `name` for the name of a package in a list of packages.
     #[test]
     fn the_table_is_complete() {
         fn look(at: &str, lists: &[&[Field]]) {
             let mut names = Vec::new();
             for field in lists.iter().copied().flatten() {
                 let at = format!("{at}.{}", field.name);
+                assert!(words(field.name, '_'), "{at}");
+                if field.name == "packages"
+                    && let Kind::List(Kind::Object(item)) = field.kind
+                {
+                    assert_eq!(item[0].name, "name", "{at}");
+                }
                 assert!(!names.contains(&field.name), "{at} is there twice");
                 names.push(field.name);
                 assert!(field.help.ends_with('.'), "{at}");
@@ -277,7 +290,10 @@ mod tests {
             match kind {
                 Kind::Object(fields) => look(at, &[fields]),
                 Kind::List(kind) => inside(at, *kind),
-                Kind::Choice(choices) => assert!(choices.len() > 1, "{at}"),
+                Kind::Choice(choices) => {
+                    assert!(choices.len() > 1, "{at}");
+                    assert!(choices.iter().all(|c| words(c, '-')), "{at}: {choices:?}");
+                }
                 _ => {}
             }
         }

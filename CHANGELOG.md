@@ -14,8 +14,17 @@ All notable changes to zan are in this file. The format follows [Keep a Changelo
 
 ### Breaking
 
-These changes are only in the output of `--json`:
+- `--link-mode symlink` is gone. It never had an effect: zan unpacked the files into the project.
 
+The other changes are only in the output of `--json`. They are here now so that the names can stay the same after 1.0:
+
+- An `error` line no longer has `exit`. Use `exit_code`, which has the same number and is in all errors.
+- The entries of each list `packages` now have the name of the package in `name`. This changes `zan cache get --lake`, `zan upgrade` and `zan sync --check --hashes`, where it was in `package`.
+- `zan test` has the name of a driver in `name`, and no longer in `driver`.
+- Values with two words now always have a hyphen, such as `up-to-date` and `may-build` in `action` of `zan plan`, `not-run` in `build` of `zan upgrade`, and `not-compared` in `mappings` of `zan cache put`. The areas of `zan doctor` and `job` of `zan plan` are in lowercase, such as `link-mode` and `replayed`.
+- `zan upgrade` has the full commits in `old` and `new` of `packages`. A new or removed package has `null` there, and no longer `-`. The field `version` is gone.
+- `long_paths_enabled` of `zan doctor` is `true` or `false`, and no longer `1` or `0`.
+- `zan cache get` no longer has `seconds`. The time is in `elapsed_ms`.
 - `zan cache get --lake` now has all packages in `data`, in the list `packages`. Before, `data` was only about the last one.
 - `zan elan restore` now has one entry for each directory in `data`, in the list `dirs`. Before, `data` was only about the last one.
 - `zan toolchain show` no longer has `index_age_seconds`, which was always `null`.

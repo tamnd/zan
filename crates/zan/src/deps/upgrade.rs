@@ -686,7 +686,6 @@ impl Upgrading<'_> {
     fn report(&self, last: &Last<'_>) -> Report {
         let rows = Self::rows(last);
         let json = json!({
-            "version": 1,
             "package": self.target.name,
             "rev": self.target.rev,
             "toolchain": {
@@ -699,12 +698,12 @@ impl Upgrading<'_> {
                 "new": e.new,
             })).collect::<Vec<_>>(),
             "packages": rows.iter().map(|row| json!({
-                "package": row.package,
-                "old": row.old,
-                "new": row.new,
+                "name": row.package,
+                "old": row.old.as_ref().map(update::pin_of),
+                "new": row.new.as_ref().map(update::pin_of),
                 "why": row.why,
             })).collect::<Vec<_>>(),
-            "build": if self.build { "not run" } else { "skipped" },
+            "build": if self.build { "not-run" } else { "skipped" },
             "applied": !self.build,
         });
         Report { json }
@@ -724,7 +723,7 @@ impl Upgrading<'_> {
             out.summary(&format!("would run `lake build` with {}", last.toolchain));
         }
         let mut report = self.report(last);
-        report.ended("not run", false);
+        report.ended("not-run", false);
         out.data(report.json);
     }
 

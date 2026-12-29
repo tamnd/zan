@@ -1063,8 +1063,7 @@ fn report(
             .field("missing", summary.missing)
             .field("unpacked", summary.unpacked)
             .field("up_to_date", summary.up_to_date)
-            .field("linked", summary.linked)
-            .field("seconds", elapsed.as_secs_f64()),
+            .field("linked", summary.linked),
     );
     let mut parts = Vec::new();
     if summary.downloaded > 0 {
@@ -1634,7 +1633,6 @@ fn link_mode_from_env() -> Option<LinkModeArg> {
         "clone" => Some(LinkModeArg::Clone),
         "hardlink" => Some(LinkModeArg::Hardlink),
         "copy" => Some(LinkModeArg::Copy),
-        "symlink" => Some(LinkModeArg::Symlink),
         _ => None,
     }
 }
