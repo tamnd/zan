@@ -24,6 +24,8 @@ These changes are only in the output of `--json`:
 
 - With `--json`, some commands had fields in `data` only sometimes, for example `zan vendor` in a project with no packages. Now the fields are always there.
 - A package with unusual version tags, such as `v4.0.0-rc2`, `v4.0.0-rc10` and `v4.0.0-rc1x` together, could stop zan with an internal error.
+- A wrong `lean-toolchain` with an accent or another special letter in the date of a nightly no longer stops zan with an internal error.
+- zan wrote a zero with a large negative exponent, such as `0e-30`, as text that is not JSON. It now writes `0`.
 
 ## 0.6.0 - 2026-12-29
 

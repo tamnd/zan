@@ -1,0 +1,86 @@
+name: fuzz
+
+# Give wrong and damaged files to each part of zan that reads files from
+# outside. See the directory fuzz for the tests. Each night, each test gets
+# an hour. It starts from the inputs that the last night found.
+#
+# On a pull request, each test gets a minute. No command has `--locked`: a
+# new version of zan changes the lock file here, and that is no fault.
+on:
+  schedule:
+    - cron: "23 0 * * *"
+  pull_request:
+    paths:
+      - fuzz/**
+      - .github/workflows/fuzz.yml
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "The time for each test, in seconds"
+        default: "600"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUSTUP_TOOLCHAIN: nightly
+
+jobs:
+  fuzz:
+    name: Fuzz tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install nightly --profile minimal --component rustfmt,clippy
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Check the code of the tests
+        run: |
+          cargo fmt --check
+          cargo clippy --bins --examples -- -D warnings
+      - name: Get the inputs of the last run
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Add the real files
+        run: cargo run --release --example seeds
+      - name: Run the tests
+        env:
+          # The test of archives makes many small files, so keep them in memory.
+          TMPDIR: /dev/shm
+          TIME: ${{ github.event_name == 'schedule' && '3600' || inputs.seconds || '60' }}
+        run: bash run.sh "$TIME"
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failed-inputs
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+      - name: Remove inputs that add nothing
+        if: github.event_name != 'pull_request' && !cancelled()
+        run: |
+          host=$(rustc --print host-tuple)
+          cargo fuzz list | xargs -P 4 -I '{}' cargo fuzz cmin --target "$host" '{}' > /dev/null 2>&1
+      - name: Save the inputs for the next run
+        if: github.event_name != 'pull_request' && !cancelled()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
