@@ -15,6 +15,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+serde_json = "1"
 tempfile = "3.27.0"
 zan-catalogue = { path = "../crates/zan-catalogue" }
 zan-fetch = { path = "../crates/zan-fetch" }

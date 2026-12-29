@@ -1861,6 +1861,7 @@ name = "zan-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "serde_json",
  "tempfile",
  "zan-catalogue",
  "zan-fetch",
