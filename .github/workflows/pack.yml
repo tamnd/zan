@@ -8,9 +8,10 @@ name: pack
 # The receiver starts with no zan, no Lean and an empty home directory.
 #
 # `zan pack` puts the zan release with its own version into the bundle. With
-# `zan: branch`, both sides use zan built from this branch, and this fails
-# between a new version number and its release. With `zan: bundle`, the maker
-# uses the newest release, and the receiver has only the zan in the bundle.
+# `zan: branch`, both sides use zan built from this branch. A version that has
+# no release yet gets the number of the newest one, see
+# .github/pack/version.sh. With `zan: bundle`, the maker uses the newest
+# release, and the receiver has only the zan in the bundle.
 #
 # A pull request uses a small project with one package. For the project with
 # all of Mathlib, and for macOS, start the workflow by hand.
@@ -60,7 +61,10 @@ jobs:
           persist-credentials: false
       - name: Build zan
         if: inputs.zan != 'bundle'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          bash .github/pack/version.sh
           cargo build --release --locked -p zan
           mkdir -p "${RUNNER_TEMP}/bin"
           cp target/release/zan "${RUNNER_TEMP}/bin/"
@@ -105,8 +109,11 @@ jobs:
       - name: Build zan
         if: inputs.zan != 'bundle'
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          bash .github/pack/version.sh
           cargo build --release --locked -p zan
           exe=; [ "${RUNNER_OS}" != Windows ] || exe=.exe
           cp "target/release/zan${exe}" "${RUNNER_TEMP}/"
