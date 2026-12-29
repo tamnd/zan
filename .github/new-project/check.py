@@ -11,8 +11,8 @@ need together:
 1. One project for each of two Mathlib versions, then three more. The five
    projects may use at most 1.2 times the space of the first two.
 2. More projects, each with the files of the store in memory. One more project
-   must need less than 200 MB. This is the median too: on btrfs about one
-   project in ten needs 30 MiB more than all others, with the same files.
+   must need less than 200 MB. The median counts, because on btrfs about one
+   project in ten takes 30 MiB more than the others, with the same files.
 3. Lake must find Mathlib up to date in the last project.
 
 The criterion also says that the build files are there in less than 5 s. But
