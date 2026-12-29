@@ -14,8 +14,9 @@ the runs to FILE, so that `state` shows these runs and no others. To repeat a
 check, use `start` with the same FILE and `--only NAME`.
 
 `state` prints a table for the release issue. It exits with 1 while a run is
-open, after one failed, or while an issue has the label `release-blocker`. It
-also shows the nightly runs of the last week that failed: a person must make
+open, after one failed, or while an issue has the label `release-blocker` or
+`P0`. For a release with checks of `--all`, an open `P1` and a median time to
+correct a `P1` of 7 days or more also give 1. It also shows the nightly runs of the last week that failed: a person must make
 sure that each of their faults is corrected. Some workflows measure a time and do not judge it:
 the table says which numbers to read in the run and what the limit is.
 
@@ -23,13 +24,18 @@ The script needs `gh`, with the right to start workflows.
 """
 
 import argparse
+import datetime
 import json
 import pathlib
+import statistics
 import subprocess
 import sys
 import time
 
 REPO = "tamnd/zan"
+# Criterion 6.3: the days that count, and the limit for the median time to correct a P1.
+QUARTER = 90
+FIX_DAYS = 7
 EDITS = "multi:{0}:40 native:{0}:40 exe:{0}:20 gate:{0}:40 batteries:{0}:10"
 
 
@@ -119,12 +125,39 @@ def start(ref, file, names):
         print(f"{name}: https://github.com/{REPO}/actions/runs/{run}", flush=True)
 
 
-def blockers():
-    """The open issues that stop each release."""
-    found = json.loads(gh("issue", "list", "-R", REPO, "-l", "release-blocker", "--json", "number,title,url"))
-    for issue in found:
-        print(f"\nStops the release: [#{issue['number']} {issue['title']}]({issue['url']})")
-    return not found
+def issues(label, state):
+    fields = "number,title,url,createdAt,closedAt,stateReason"
+    return json.loads(gh("issue", "list", "-R", REPO, "-l", label, "-s", state, "-L", "1000", "--json", fields))
+
+
+def bugs(strict):
+    """Whether the open issues and the time to correct a P1 permit the release (criterion 6.3)."""
+    good = True
+    seen = set()
+    for label, stops in (("release-blocker", True), ("P0", True), ("P1", strict)):
+        for issue in issues(label, "open"):
+            good &= not stops
+            if issue["number"] not in seen:
+                what = "Stops the release" if stops else "Open, stops 1.0"
+                print(f"\n{what}: {label} [#{issue['number']} {issue['title']}]({issue['url']})")
+            seen.add(issue["number"])
+    days = fix_days(issues("P1", "closed"), datetime.datetime.now(datetime.timezone.utc))
+    if not days:
+        print(f"\nNo P1 was corrected in the last {QUARTER} days")
+        return good
+    median = statistics.median(days)
+    print(f"\nP1 corrected in the last {QUARTER} days: {len(days)}, median {median:.1f} days (must be less than {FIX_DAYS})")
+    return good and (median < FIX_DAYS or not strict)
+
+
+def fix_days(closed, now):
+    """The days from the report to the correction, of each issue that was corrected in the last quarter."""
+    days = []
+    for issue in closed:
+        start, end = (datetime.datetime.fromisoformat(issue[key]) for key in ("createdAt", "closedAt"))
+        if issue["stateReason"] == "COMPLETED" and now - end <= datetime.timedelta(days=QUARTER):
+            days.append((end - start) / datetime.timedelta(days=1))
+    return days
 
 
 def nightly():
@@ -159,7 +192,7 @@ def show(file):
     if left := sorted(every - known, key=lambda c: [int(x) for x in c.split(".")]):
         print(f"\nCriteria with no run here: {', '.join(left)}")
     nightly()
-    return blockers() and good
+    return bugs(strict=any(not CHECKS[name][1] for name in state["runs"])) and good
 
 
 def main():

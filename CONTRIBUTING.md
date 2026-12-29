@@ -78,10 +78,24 @@ The crates without an audit are in `supply-chain/config.toml`. Most of them were
 - Add one `type:` label and one or more `area:` labels.
 - CI must pass before a merge. We squash commits when we merge.
 
+## Bugs
+
+Two labels mark the bugs that cannot wait:
+
+| Label | Meaning | What we do |
+|---|---|---|
+| `P0` | zan loses or damages files, gives a wrong result with no error, or has a security problem | Correct it first, and make a patch release |
+| `P1` | A usual command fails or hangs on a supported system, and there is no simple way around it | Correct it in less than 7 days |
+
+- All other bugs have no such label.
+- Open an issue for each `P0` and `P1`, also when you find the bug yourself and have the correction. The issue shows how long the bug was open.
+- Close the issue when the correction is on `main`.
+- Do not open an issue for a security problem that is not public. [SECURITY.md](SECURITY.md) tells you how to report it.
+
 ## Releases
 
 1. Change the version in `Cargo.toml` and add a `## <version>` section to `CHANGELOG.md`. Run `cargo run -p zan-dev -- promise --out crates/zan-dev/promise.txt`. A line that goes away in this file is a breaking change, so the changelog must have it.
-2. Start the checks with `python3 .github/release/checks.py start <branch> <file>`, and look at them with `state <file>`. All must pass. An open issue with the label `release-blocker` stops the release, and `state` shows it. For 1.0, add `--all`: it starts the checks for every exit criterion of the first five milestones.
+2. Start the checks with `python3 .github/release/checks.py start <branch> <file>`, and look at them with `state <file>`. All must pass. An open issue with the label `release-blocker` or `P0` stops the release, and `state` shows it. For 1.0, add `--all`: it starts the checks for every exit criterion of the first five milestones, and an open `P1` stops the release too.
 3. Push the tag `v<version>`. The release workflow builds the archives, signs the checksum file, makes the GitHub release, and publishes the crates and the container image.
 4. Run `installer/packages.sh <version> <sha256.sum> <directory>` with the checksum file of the release. Commit `zan.rb` to `Formula/` in `tamnd/homebrew-tap` and `zan.json` to `bucket/` in `tamnd/scoop-bucket`.
 5. Wait until `https://releases.zan.tamnd.com/latest` gives the new version. This takes at most 30 minutes. Then start `release-check.yml` with `version` and `from`, `images.yml` with `zan`, `count=3` and `push=true`, `nix.yml` with `release`, and `rebuild.yml` with `version`. They install the release from each channel, make the images with Lean, and build the archives again.
