@@ -49,12 +49,48 @@ python3 installer/build.py x86_64-unknown-linux-musl dist
 
 Compare the file in `dist` with `sha256.sum` of the release. A job of this repository does this each week. The programs for macOS and Windows still differ from one build to the next.
 
+## What zan trusts
+
+This table shows how zan checks each kind of data that it downloads:
+
+| Data | Check | What you still trust |
+|---|---|---|
+| Lean toolchains | SHA-256 in the catalogue of zan | GitHub, when the catalogue was made |
+| Libraries | The Git commit in `lake-manifest.json` | The author of the library |
+| Branches, tags and the answers of Reservoir | HTTPS, and limits on size, names and URLs | The server |
+| Mathlib build files | HTTPS, then the hashes in each file | The Mathlib server |
+| Build files of a Lake cache service | HTTPS, then the Lake hash of each file | The service |
+| `leantar`, the program that unpacks the Mathlib build files | SHA-256 in zan | The releases of `tamnd/leantar` |
+| A bundle of `zan pack` | The catalogue, the Git commits, and the hashes in the bundle | For Mathlib build files, the person who made the bundle |
+| zan (`zan self update`) | Signature and SHA-256 | The release key of zan |
+
+The hashes of Lake are 64 bits long and are not cryptographic. They find damage, but not an attack.
+
+These things are not a security problem in zan:
+
+- A `lakefile.lean` or a Lean file runs code. zan runs the code of a lakefile to read it, as Lake does, and zan has no sandbox. `lake check` has one.
+- A program that runs as your user changes the store or the build files of a project.
+
 ## Scope
 
 These areas are important for security in zan:
 
-- The verification of downloaded toolchains and artifacts.
-- The signature of the releases, and `zan self update`.
-- The extraction of archives. zan must reject absolute paths, `..` entries and symbolic links that point outside the target directory.
-- The store and its file permissions.
-- The installer scripts.
+| Area | Rules | Code |
+|---|---|---|
+| Downloads | Only HTTPS, except to this computer. No credentials to a different host. A limit on the size. | `crates/zan-http` |
+| Archives | No absolute paths, no `..`, no link that points outside the target directory, no two entries for one path, a limit on the size. | `crates/zan-fetch` |
+| Git | Only HTTPS and SSH for a URL that a dependency gives. | `crates/zan-git` |
+| Store | A file gets its name from its BLAKE3 hash and never changes. | `crates/zan-store` |
+| Paths that a dependency gives | zan writes no package outside the directory for packages, and nothing into the `.git` directory of another package. | `crates/zan-resolver/src/path.rs` |
+| Bundles of `zan pack` | Nothing in a bundle is trusted. | `crates/zan-pack`, `crates/zan/src/pack_import.rs` |
+| Updates | No version without a signature after 0.5.0. | `crates/zan-self` |
+| Installers | The SHA-256 of the archive is in the script. | `installer/` |
+| Releases | A tag starts the workflow. The secrets are in an environment that only tags `v*` can use. | `.github/workflows/release.yml` |
+
+## How we test it
+
+- Fuzz tests run each night on the code that reads files from outside. See `fuzz/`.
+- `cargo-deny` and `cargo-vet` check each dependency in CI. See `supply-chain/`.
+- The compiler warns about `unsafe` code, and CI does not accept warnings. A comment at each `unsafe` block says why it is correct.
+
+No person outside the project has reviewed the security of zan yet. We want this review before 1.0.
