@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-zan is in early development. We fix security problems only in the latest release.
+We fix security problems only in the latest release.
 
 ## Report a problem
 
@@ -25,9 +25,9 @@ minisign -V -P RWSOXvF4G6rVE32ZHKutsyVvm/OaZEtER5KvDF0B8MPx4ka2zRsGXgFT -m sha25
 sha256sum --check --ignore-missing sha256.sum
 ```
 
-The first command also writes the version, for example `zan 0.6.0`. The public key is in this file and in `crates/zan-self/release.pub`.
+The first command also writes the version, for example `zan 0.7.0`. The public key is in this file and in `crates/zan-self/release.pub`.
 
-If GitHub does not answer, the newest release is also at `https://releases.zan.tamnd.com/<tag>/`, for example `https://releases.zan.tamnd.com/v0.6.0/sha256.sum`. `zan self update` uses this copy only for releases with a signature.
+If GitHub does not answer, the newest release is also at `https://releases.zan.tamnd.com/<tag>/`, for example `https://releases.zan.tamnd.com/v0.7.0/sha256.sum`. `zan self update` uses this copy only for releases with a signature.
 
 GitHub also keeps a record of the workflow that built each archive. Check it with `gh attestation verify <archive> --repo tamnd/zan`.
 
@@ -40,7 +40,7 @@ Each release after 0.5.0 has the file `zan.cdx.json`. It lists the crates that z
 After 0.5.0 you can build the Linux archives of a release from the source and get the same files, byte for byte. You need the Ubuntu version that `.github/workflows/release.yml` names for the target, and for the `musl` targets the package `musl-tools`. The archive for x86-64, for example:
 
 ```sh
-git clone --branch v0.6.0 https://github.com/tamnd/zan
+git clone --branch v0.7.0 https://github.com/tamnd/zan
 cd zan
 rustup target add x86_64-unknown-linux-musl
 python3 installer/third-party-licenses.py THIRD_PARTY_LICENSES.txt
