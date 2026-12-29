@@ -15,6 +15,10 @@
 //! `--verbose`, it writes why on stderr. When the engine stops in the middle of a build,
 //! Lake finds the modules that the engine built up to date.
 //!
+//! Lake writes `lake-manifest.json` in the first build of a project. For a
+//! project with no `require`, the engine writes the same file. With a
+//! `require`, zan has no plan without a manifest, and Lake does the build.
+//!
 //! The engine takes `.lake/zan/build.lock` exclusive for the whole build.
 //! If zan had to wait for the lock, it plans again, because the other
 //! build can have changed the files. When the engine gives the build to
@@ -41,6 +45,7 @@ use zan_cli::value::MemLimit;
 use zan_errors::{Code, Diagnostic, Exit};
 use zan_fs::{LockFile, LockOptions};
 use zan_imports::Name;
+use zan_manifest::{DEFAULT_MANIFEST_FILE, Format};
 
 use crate::Output;
 use crate::gate::Planned;
@@ -172,11 +177,12 @@ pub(crate) fn build(
     // With `auto`, it is normal that Lake does some builds.
     let tell = engine == EngineArg::Native || global.verbose > 0;
     let config = match planned.as_deref() {
-        Some(planned) => config(root, planned, args, global),
+        Some(planned) => new_manifest(root, &planned.project)
+            .and_then(|manifest| Ok((config(root, planned, args, global)?, manifest))),
         None => Err(Why::Lake("zan has no plan of the build".to_owned())),
     };
-    let config = match config {
-        Ok(config) => config,
+    let (config, manifest) = match config {
+        Ok(both) => both,
         Err(Why::Error(diagnostic)) => return Err(diagnostic),
         Err(Why::Lake(why)) => {
             drop(held);
@@ -196,6 +202,13 @@ pub(crate) fn build(
         Ok(lock) => lock,
         Err(e) => return no_lock(root, &e, tell, out),
     };
+    // Lake also writes it before it builds, and keeps it if a module fails.
+    let file = root.join(DEFAULT_MANIFEST_FILE);
+    if let Some(text) = manifest.filter(|_| !file.exists()) {
+        zan_fs::write_atomic(&file, text.as_bytes())
+            .map_err(|e| crate::update::fs_error(&e).to_diagnostic())?;
+        out.summary(&format!("Wrote {DEFAULT_MANIFEST_FILE}"));
+    }
     let printer = Printer::new(global.verbose > 0);
     let killed = Mutex::new(Vec::new());
     let on_event = |event: &zan_build::Event<'_>| {
@@ -314,9 +327,6 @@ fn check_root(root: &Path) -> Result<(), Why> {
         )
         .into());
     }
-    if !root.join("lake-manifest.json").is_file() {
-        return Err("Lake first writes lake-manifest.json".to_owned().into());
-    }
     if root.join(zan_cache_mathlib::tree::RECORD).exists() {
         return Err("the project links a Mathlib build tree".to_owned().into());
     }
@@ -324,6 +334,29 @@ fn check_root(root: &Path) -> Result<(), Why> {
         return Err("LAKE_OVERRIDE_LEAN is set".to_owned().into());
     }
     Ok(())
+}
+
+/// The text of the manifest that Lake writes before its first build of a
+/// project, or `None` if the project has a manifest. zan plans no build of a
+/// project with `require`s and no manifest, so the new one has no packages.
+fn new_manifest(root: &Path, project: &Project) -> Result<Option<String>, Why> {
+    if project.ws.manifest.is_some() {
+        return Ok(None);
+    }
+    // Something is there, but it is no file, such as a broken link.
+    let odd = root.join(DEFAULT_MANIFEST_FILE).symlink_metadata().is_ok();
+    if odd || project.ws.manifest_file != DEFAULT_MANIFEST_FILE {
+        return Err("Lake first writes its manifest".to_owned().into());
+    }
+    if project.ws.config.post_update_hooks != Some(0) {
+        return Err("Lake first runs the post_update hooks of the project"
+            .to_owned()
+            .into());
+    }
+    let tag = &project.loaded.workspace.tag;
+    let format = Format::of_toolchain(tag)
+        .ok_or_else(|| format!("zan does not know the manifest that Lake of {tag} writes"))?;
+    Ok(Some(project.ws.resolver_root().empty_manifest(format)))
 }
 
 /// The configuration of the engine for the plan, or why the engine does

@@ -139,7 +139,7 @@ def main():
         unstable.update((prefix, path) for path in known)
         print(row, flush=True)
         rows.append(row)
-    for name, check in [("auto", auto)] + ([] if WINDOWS else [("stale plan", stale_plan)]):
+    for name, check in [("auto", auto), ("no manifest", no_manifest)] + ([] if WINDOWS else [("stale plan", stale_plan)]):
         row = {"case": name}
         try:
             check(zan, lake, src, work / "case", row)
@@ -214,8 +214,8 @@ def which(zan, project, tool):
 
 
 def manifest(lake, project):
-    """Write `lake-manifest.json`. The engine gives a project with no
-    manifest to Lake, because Lake writes it in the first build."""
+    """Write `lake-manifest.json`. The engine gives a project with a
+    `require` and no manifest to Lake."""
     run([lake, "update"], cwd=project, env=lake_env())
     if not (project / "lake-manifest.json").is_file():
         sys.exit(f"lake update wrote no manifest in {project}")
@@ -589,6 +589,90 @@ def auto(zan, lake, src, case, row):
     row["files"] = len(build_files(case, ["w", "dep"]))
     if no_build != 0:
         raise Failure(f"lake build --no-build exited with {no_build}")
+
+
+# The lakefile of a project with no manifest, and why zan gives the first
+# build to Lake.
+NO_MANIFEST = [
+    ("lakefile.toml", 'name = "w"\ndefaultTargets = ["W"]\n\n[[lean_lib]]\nname = "W"\n', None),
+    (
+        "lakefile.toml",
+        """name = "a-name.with a dot"
+defaultTargets = ["W"]
+packagesDir = "deps/lake"
+fixedToolchain = true
+
+[[lean_lib]]
+name = "W"
+""",
+        None,
+    ),
+    (
+        "lakefile.lean",
+        "import Lake\nopen Lake DSL\n\npackage «my-w»\n\n@[default_target]\nlean_lib W\n",
+        None,
+    ),
+    (
+        "lakefile.lean",
+        """import Lake
+open Lake DSL
+
+package w
+
+post_update pkg do
+  IO.FS.writeFile (pkg.dir / "hook.txt") "ran"
+
+@[default_target]
+lean_lib W
+""",
+        "post_update hooks",
+    ),
+]
+
+
+def no_manifest(zan, lake, src, case, row):
+    """The first build of a project with no `lake-manifest.json`. zan must
+    write the file that Lake writes, also if a module has an error."""
+    toolchain = (src / "w" / "lean-toolchain").read_text()
+
+    def first(lakefile, text, module, use_zan):
+        if case.exists():
+            shutil.rmtree(case)
+        w = case / "w"
+        write(w / "lean-toolchain", toolchain)
+        write(w / lakefile, text)
+        write(w / "W.lean", module)
+        tool, env = (zan, zan_env()) if use_zan else (lake, lake_env())
+        done = run([tool, "build"], cwd=w, env=env, check=False)
+        files = {
+            path.name: path.read_bytes()
+            for path in w.iterdir()
+            if path.is_file()
+        }
+        return done, files | build_files(case, ["w"])
+
+    good, bad = "def w : Nat := 1\n", 'def w : Nat := "one"\n'
+    checks = [(*project, good) for project in NO_MANIFEST] + [(*NO_MANIFEST[0], bad)]
+    for i, (lakefile, text, why, module) in enumerate(checks):
+        ours, zan_files = first(lakefile, text, module, True)
+        theirs, lake_files = first(lakefile, text, module, False)
+        log = ours.stdout + ours.stderr
+        if (theirs.returncode == 0) != (module == good):
+            raise Failure(f"project {i}: lake build: {theirs.stdout}{theirs.stderr}")
+        if ours.returncode != theirs.returncode:
+            raise Failure(f"project {i}: exit code {ours.returncode}: {log}")
+        if (FALLBACK in log) != (why is not None) or (why or "") not in log:
+            raise Failure(f"project {i}: another builder than expected: {log}")
+        if "lake-manifest.json" not in lake_files:
+            raise Failure(f"project {i}: Lake wrote no manifest")
+        differ = sorted(
+            name
+            for name in zan_files.keys() | lake_files.keys()
+            if zan_files.get(name) != lake_files.get(name)
+        )
+        if differ:
+            raise Failure(f"project {i}: these files differ: {differ}")
+    row["zan"] = f"{len(checks)} projects, the same files"
 
 
 def stale_plan(zan, lake, src, case, row):

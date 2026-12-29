@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use zan_imports::Name;
-use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Manifest, PackageEntry};
+use zan_manifest::{DEFAULT_CONFIG_FILE, DEFAULT_MANIFEST_FILE, Format, Manifest, PackageEntry};
 use zan_reservoir::{GitSource, Version};
 use zan_version::lake::{StdVer, ToolchainVer, VerRange};
 
@@ -57,6 +57,34 @@ impl Root {
             lake_dir: zan_manifest::DEFAULT_LAKE_DIR.to_owned(),
             packages_dir: ".lake/packages".to_owned(),
             fixed_toolchain: false,
+        }
+    }
+
+    /// The text of the manifest that Lake writes for a root with no
+    /// `require`s, for example before the first build.
+    ///
+    /// ```
+    /// use zan_imports::Name;
+    /// use zan_manifest::Format;
+    ///
+    /// let root = zan_resolver::Root::new(Name::from_strs(["demo"]));
+    /// let text = root.empty_manifest(Format::V1_3);
+    /// assert!(text.starts_with("{\"version\": \"1.3.0\",\n"));
+    /// assert!(text.contains("\"packages\": [],\n \"name\": \"demo\""));
+    /// ```
+    pub fn empty_manifest(&self, format: Format) -> String {
+        self.manifest(format, Vec::new()).to_text(format)
+    }
+
+    /// The manifest of the root with `packages`.
+    pub(crate) fn manifest(&self, format: Format, packages: Vec<PackageEntry>) -> Manifest {
+        Manifest {
+            version: format.version(),
+            name: self.name.clone(),
+            lake_dir: self.lake_dir.clone(),
+            packages_dir: Some(self.packages_dir.clone()),
+            fixed_toolchain: self.fixed_toolchain,
+            packages,
         }
     }
 }
@@ -1028,16 +1056,8 @@ impl<'a> Resolver<'a> {
                 packages.push(entry);
             }
         }
-        let root = &self.input.root;
         let format = self.epoch.format();
-        let manifest = Manifest {
-            version: format.version(),
-            name: root.name.clone(),
-            lake_dir: root.lake_dir.clone(),
-            packages_dir: Some(root.packages_dir.clone()),
-            fixed_toolchain: root.fixed_toolchain,
-            packages,
-        };
+        let manifest = self.input.root.manifest(format, packages);
         let text = manifest.to_text(format);
         Resolution {
             manifest,
